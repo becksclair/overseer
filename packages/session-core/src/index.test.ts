@@ -69,7 +69,14 @@ describe("session reducer", () => {
     ];
     const mutations = [
       { type: "TaskProgress", payload: { message: "Late" } },
-      { type: "TaskQuestion", payload: { questionId: "q-1", prompt: "Late?" } },
+      {
+        type: "TaskQuestion",
+        payload: {
+          questionId: "q-1",
+          prompt: "Late?",
+          questions: [{ header: "Timing", question: "Late?", options: [] }],
+        },
+      },
       { type: "TaskApprovalRequired", payload: { approvalId: "a-1", prompt: "Late?" } },
       {
         type: "TaskArtifact",

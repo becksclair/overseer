@@ -284,6 +284,62 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("durably preserves ordered question answers before dispatch", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    ledger.commitCommand(command(epoch), () => [accepted("accepted-question-task")]);
+    ledger.commitCommand(
+      command(epoch, {
+        eventId: "question-response-event",
+        commandId: "question-response-command",
+        type: "QuestionRespond",
+        payload: {
+          questionId: "question-1",
+          answers: [["Desktop", "Android"], ["A custom answer"]],
+        },
+      }),
+      () => [],
+    );
+    expect(ledger.recoverOperatorActions()).toEqual([
+      {
+        commandId: "question-response-command",
+        sessionId: "session-1",
+        taskId: "task-1",
+        kind: "question_reply",
+        requestId: "question-1",
+        answers: [["Desktop", "Android"], ["A custom answer"]],
+        state: "pending",
+      },
+    ]);
+    ledger.close();
+  });
+
+  test("reads a newly committed action without invoking crash recovery", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    ledger.commitCommand(command(epoch), () => [accepted("accepted-overlap-task")]);
+    for (const [commandId, questionId] of [
+      ["question-response-1", "question-1"],
+      ["question-response-2", "question-2"],
+    ] as const) {
+      ledger.commitCommand(
+        command(epoch, {
+          eventId: `event-${commandId}`,
+          commandId,
+          type: "QuestionRespond",
+          payload: { questionId, answers: [["Desktop"]] },
+        }),
+        () => [],
+      );
+    }
+    expect(ledger.claimOperatorAction("question-response-1")?.state).toBe("dispatching");
+    expect(ledger.pendingOperatorAction("question-response-2")?.state).toBe("pending");
+    expect(
+      ledger.transitionOperatorAction("question-response-1", "dispatching", "completed").state,
+    ).toBe("completed");
+    ledger.close();
+  });
+
   test("atomically accepts one pending operator task and deduplicates its dispatch", () => {
     const ledger = new Ledger(":memory:");
     const epoch1 = ledger.beginConnection("session-1", "openai", "desktop");

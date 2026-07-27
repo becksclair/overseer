@@ -24,7 +24,16 @@ export type OperatorAction =
       requestId: string;
       reply: "once" | "always" | "reject";
       commandId: string;
-    };
+    }
+  | { kind: "question"; requestId: string; answers: string[][]; commandId: string };
+
+export type OperatorQuestion = {
+  header: string;
+  question: string;
+  options: { label: string; description: string }[];
+  multiple?: boolean;
+  custom?: boolean;
+};
 
 export type OperatorResult =
   | { kind: "accepted"; commandId: string; providerMessageId?: string }
@@ -39,6 +48,7 @@ export type OperatorEvent =
       sessionID: string;
       requestId: string;
       prompt: string;
+      questions: OperatorQuestion[];
       verbatim: unknown;
     }
   | {
@@ -174,7 +184,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
           }),
           "session.abort",
         );
-      } else {
+      } else if (action.kind === "permission") {
         if (action.reply === "always") {
           const rejected = {
             kind: "rejected",
@@ -190,6 +200,15 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
             reply: action.reply,
           }),
           "permission.reply",
+        );
+      } else {
+        dataOrThrow(
+          await this.client.question.reply({
+            requestID: action.requestId,
+            directory: this.target.directory,
+            answers: action.answers,
+          }),
+          "question.reply",
         );
       }
       const accepted = { kind: "accepted", commandId: action.commandId } as const;
@@ -220,17 +239,30 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
         const p = event.properties ?? {};
         const eventId = String(event.id ?? crypto.randomUUID());
         if (event.type === "question.asked" && p.sessionID === target.sessionID) {
-          const prompt = Array.isArray(p.questions)
-            ? p.questions
-                .map((question: { question?: unknown }) => String(question.question ?? ""))
-                .join("\n")
-            : JSON.stringify(p);
+          const questions: OperatorQuestion[] = Array.isArray(p.questions)
+            ? p.questions.map((question: any) => ({
+                header: String(question.header ?? ""),
+                question: String(question.question ?? ""),
+                options: Array.isArray(question.options)
+                  ? question.options.map((option: any) => ({
+                      label: String(option.label ?? ""),
+                      description: String(option.description ?? ""),
+                    }))
+                  : [],
+                ...(typeof question.multiple === "boolean" ? { multiple: question.multiple } : {}),
+                ...(typeof question.custom === "boolean" ? { custom: question.custom } : {}),
+              }))
+            : [];
+          const prompt = questions.map((question) => question.question).join("\n");
+          if (!p.id || questions.length === 0 || questions.some((question) => !question.question))
+            continue;
           yield {
             kind: "question",
             eventId,
             sessionID: p.sessionID,
             requestId: p.id ?? p.questionID,
             prompt: String(prompt),
+            questions,
             verbatim: p,
           };
         } else if (event.type === "permission.asked" && p.sessionID === target.sessionID) {

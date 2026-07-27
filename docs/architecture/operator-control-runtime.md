@@ -39,7 +39,9 @@ pending → dispatching → active → completed | failed | cancelled
 - After an accepted cancellation or failed OpenCode turn, the ledger persists a settling fence until the provider emits its terminal idle/cancelled event. This survives daemon restart and prevents late events from the prior turn being attributed to a newly accepted task.
 - Terminal task state and its normalized terminal event commit atomically.
 
-Cancellation and approval replies use a second durable action outbox. They are committed as `pending`, claimed as `dispatching` before the SDK call, resumed only while provably pending, and quarantined as `indeterminate` after an interrupted attempt. A terminal task event atomically closes any remaining control actions for that task.
+Cancellation, approval replies, and question answers use a second durable action outbox. They are committed as `pending`, claimed as `dispatching` before the SDK call, resumed only while provably pending, and quarantined as `indeterminate` after an interrupted attempt. A terminal task event atomically closes any remaining control actions for that task.
+
+OpenCode questions retain the SDK's ordered multi-question structure. `TaskQuestion` carries the request ID and each question's header, prompt, options, multiple-selection flag, and custom-answer flag. The desktop renders an explicit form and submits `QuestionRespond { questionId, answers: string[][] }`; each outer answer entry corresponds to the question at the same index. The voice model can surface that work is waiting, but has no question-response or approval tool and cannot submit on the user's behalf.
 
 Every OpenCode prompt carries the stable Overseer command ID as a correlation marker. This is forward compatibility for later reconciliation, not evidence that provider-history lookup is currently authoritative.
 
@@ -49,17 +51,18 @@ The adapter subscribes only to the configured operator session and persists:
 
 - bounded tool-state progress;
 - allowlisted permission name and patterns;
-- normalized user questions;
+- allowlisted structured user questions and answer choices;
 - finalized assistant text;
 - completion, failure, and cancellation.
 
-Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden reasoning, credentials, and raw tool payloads do not enter the ledger. A control client may submit commands only with the source established during its authenticated desktop/Android bootstrap. Steering, cancellation, and approval commands require a task ID; cancellation and approval must match both the session and task identity of the active task.
+Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden reasoning, credentials, and raw tool payloads do not enter the ledger. A control client may submit commands only with the source established during its authenticated desktop/Android bootstrap. Steering, cancellation, approval, and question-response commands require a task ID and must match both the session and task identity of the active task.
 
 ## Running and validating
 
 ```bash
 OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start
 OVERSEER_CONTROL_TOKEN=... bun run spike:control-opencode
+bun run spike:opencode-question
 ```
 
 The retained live validation bound the persisted operator thread and observed, in order:

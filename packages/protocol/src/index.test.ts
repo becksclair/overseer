@@ -59,7 +59,7 @@ describe("protocol envelopes", () => {
     ).toThrow("Consult traffic must be excluded from ingestion");
   });
 
-  test("requires task identity on task steering, cancellation, and approval", () => {
+  test("requires task identity on task steering, cancellation, approval, and questions", () => {
     for (const command of [
       { type: "TaskSteer", payload: { instruction: "Go" } },
       { type: "TaskCancel", payload: {} },
@@ -67,10 +67,28 @@ describe("protocol envelopes", () => {
         type: "ApprovalRespond",
         payload: { approvalId: "approval-1", decision: "approve" },
       },
+      {
+        type: "QuestionRespond",
+        payload: { questionId: "question-1", answers: [["yes"]] },
+      },
     ]) {
       expect(() =>
         parseCommandEnvelope({ ...base, ...command, commandId: `command-${command.type}` }),
       ).toThrow("requires taskId");
     }
+  });
+
+  test("preserves ordered structured operator questions and answers", () => {
+    const command = parseCommandEnvelope({
+      ...base,
+      commandId: "question-command",
+      taskId: "task-1",
+      type: "QuestionRespond",
+      payload: { questionId: "question-1", answers: [["A", "B"], ["custom answer"]] },
+    });
+    expect(command.payload).toEqual({
+      questionId: "question-1",
+      answers: [["A", "B"], ["custom answer"]],
+    });
   });
 });

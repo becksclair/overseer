@@ -39,6 +39,7 @@ function fakeClient(events: unknown[] = []) {
       abort: async () => ({ data: undefined }),
     },
     permission: { reply: async () => ({ data: true }) },
+    question: { reply: async () => ({ data: true }) },
     event: {
       subscribe: async () => ({
         stream: (async function* () {
@@ -76,6 +77,74 @@ describe("OpenCode operator", () => {
       commandId: "c2",
     });
     expect(result.kind).toBe("rejected");
+  });
+
+  test("replies to structured questions with the pinned SDK shape", async () => {
+    const client = fakeClient();
+    let request: unknown;
+    client.question.reply = async (value: unknown) => {
+      request = value;
+      return { data: true };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    expect(
+      await operator.dispatch({
+        kind: "question",
+        requestId: "q1",
+        answers: [["Alpha", "Beta"], ["A custom answer"]],
+        commandId: "c-question",
+      }),
+    ).toEqual({ kind: "accepted", commandId: "c-question" });
+    expect(request).toEqual({
+      requestID: "q1",
+      directory: "/project",
+      answers: [["Alpha", "Beta"], ["A custom answer"]],
+    });
+  });
+
+  test("normalizes the full multi-question event contract", async () => {
+    const operator = await OpenCodeOperator.bind(
+      fakeClient([
+        {
+          payload: {
+            type: "question.asked",
+            properties: {
+              id: "q1",
+              sessionID: "s1",
+              questions: [
+                {
+                  header: "Targets",
+                  question: "Which targets?",
+                  options: [{ label: "Desktop", description: "Electron app" }],
+                  multiple: true,
+                  custom: true,
+                },
+              ],
+            },
+          },
+        },
+      ]),
+      target,
+    );
+    const seen: OperatorEvent[] = [];
+    for await (const event of await operator.events()) seen.push(event);
+    expect(seen[0]).toEqual({
+      kind: "question",
+      eventId: expect.any(String),
+      sessionID: "s1",
+      requestId: "q1",
+      prompt: "Which targets?",
+      questions: [
+        {
+          header: "Targets",
+          question: "Which targets?",
+          options: [{ label: "Desktop", description: "Electron app" }],
+          multiple: true,
+          custom: true,
+        },
+      ],
+      verbatim: expect.any(Object),
+    });
   });
 
   test("bounds recent command reconciliation", async () => {

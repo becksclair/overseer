@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -79,8 +79,9 @@ export type DurableOperatorAction = {
   commandId: string;
   sessionId: string;
   taskId: string;
-  kind: "abort" | "permission_once" | "permission_reject";
+  kind: "abort" | "permission_once" | "permission_reject" | "question_reply";
   requestId?: string;
+  answers?: string[][];
   state: OperatorActionState;
   lastError?: string;
 };
@@ -90,6 +91,7 @@ type OperatorActionRow = {
   task_id: string;
   kind: DurableOperatorAction["kind"];
   request_id: string | null;
+  answers_json: string | null;
   state: OperatorActionState;
   last_error: string | null;
 };
@@ -234,6 +236,7 @@ export class Ledger {
       });
     if (version < 2) this.migrateDispatches();
     if (version < 3) this.migrateOperatorRuntimeState();
+    if (version < 4) this.migrateQuestionActions();
   }
 
   private migrateDispatches(): void {
@@ -283,6 +286,34 @@ export class Ledger {
         ) STRICT;
         INSERT OR IGNORE INTO operator_runtime_state (singleton, settling) VALUES (1, 0);
         PRAGMA user_version = 3;
+      `);
+    });
+  }
+
+  private migrateQuestionActions(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        ALTER TABLE operator_actions RENAME TO operator_actions_v3;
+        CREATE TABLE operator_actions (
+          command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('abort','permission_once','permission_reject','question_reply')),
+          request_id TEXT,
+          answers_json TEXT,
+          state TEXT NOT NULL CHECK (state IN ('pending','dispatching','completed','indeterminate','failed')),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        ) STRICT;
+        INSERT INTO operator_actions
+          (command_id, session_id, task_id, kind, request_id, state, last_error, created_at, updated_at, completed_at)
+        SELECT command_id, session_id, task_id, kind, request_id, state, last_error, created_at, updated_at, completed_at
+        FROM operator_actions_v3;
+        DROP TABLE operator_actions_v3;
+        CREATE INDEX operator_actions_task ON operator_actions(session_id, task_id, state);
+        PRAGMA user_version = 4;
       `);
     });
   }
@@ -475,25 +506,36 @@ export class Ledger {
             completedAt,
             completedAt,
           );
-      } else if (command.type === "TaskCancel" || command.type === "ApprovalRespond") {
+      } else if (
+        command.type === "TaskCancel" ||
+        command.type === "ApprovalRespond" ||
+        command.type === "QuestionRespond"
+      ) {
         const kind =
           command.type === "TaskCancel"
             ? "abort"
-            : command.payload.decision === "approve"
-              ? "permission_once"
-              : "permission_reject";
+            : command.type === "QuestionRespond"
+              ? "question_reply"
+              : command.payload.decision === "approve"
+                ? "permission_once"
+                : "permission_reject";
         this.database
           .query(`
             INSERT INTO operator_actions (
-              command_id, session_id, task_id, kind, request_id, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+              command_id, session_id, task_id, kind, request_id, answers_json, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
           `)
           .run(
             command.commandId,
             command.sessionId,
             command.taskId!,
             kind,
-            command.type === "ApprovalRespond" ? command.payload.approvalId : null,
+            command.type === "ApprovalRespond"
+              ? command.payload.approvalId
+              : command.type === "QuestionRespond"
+                ? command.payload.questionId
+                : null,
+            command.type === "QuestionRespond" ? JSON.stringify(command.payload.answers) : null,
             completedAt,
             completedAt,
           );
@@ -569,11 +611,16 @@ export class Ledger {
         .query<OperatorActionRow, [string, string]>(`
           UPDATE operator_actions SET state = 'dispatching', updated_at = ?
           WHERE command_id = ? AND state = 'pending' RETURNING
-            command_id, session_id, task_id, kind, request_id, state, last_error
+            command_id, session_id, task_id, kind, request_id, answers_json, state, last_error
         `)
         .get(new Date().toISOString(), commandId);
       return row ? this.mapOperatorAction(row) : null;
     });
+  }
+
+  pendingOperatorAction(commandId: string): DurableOperatorAction | null {
+    const action = this.operatorAction(commandId);
+    return action?.state === "pending" ? action : null;
   }
 
   transitionOperatorAction(
@@ -703,7 +750,7 @@ export class Ledger {
   private operatorActionRows(): DurableOperatorAction[] {
     return this.database
       .query<OperatorActionRow, []>(`
-        SELECT command_id, session_id, task_id, kind, request_id, state, last_error
+        SELECT command_id, session_id, task_id, kind, request_id, answers_json, state, last_error
         FROM operator_actions WHERE state IN ('pending','dispatching','indeterminate')
         ORDER BY rowid
       `)
@@ -714,7 +761,7 @@ export class Ledger {
   private operatorAction(commandId: string): DurableOperatorAction | null {
     const row = this.database
       .query<OperatorActionRow, [string]>(`
-        SELECT command_id, session_id, task_id, kind, request_id, state, last_error
+        SELECT command_id, session_id, task_id, kind, request_id, answers_json, state, last_error
         FROM operator_actions WHERE command_id = ?
       `)
       .get(commandId);
@@ -728,6 +775,7 @@ export class Ledger {
       taskId: row.task_id,
       kind: row.kind,
       ...(row.request_id ? { requestId: row.request_id } : {}),
+      ...(row.answers_json ? { answers: JSON.parse(row.answers_json) as string[][] } : {}),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),
     };

@@ -16,6 +16,7 @@
     "spike:environment": "bun run spikes/environment.ts",
     "spike:opencode": "bun run spikes/opencode-contract.ts",
     "spike:opencode-control": "bun run spikes/opencode-control.ts",
+    "spike:opencode-question": "bun run spikes/opencode-question.ts",
     "spike:realtime": "bun run spikes/realtime-contracts.ts",
     "spike:openai-webrtc": "bun run spikes/openai-webrtc.ts",
     "spike:control-security": "bun run spikes/control-security.ts",

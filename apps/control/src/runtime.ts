@@ -49,6 +49,7 @@ function decision(
       ];
     case "TaskCancel":
     case "ApprovalRespond":
+    case "QuestionRespond":
       if (!active) throw new Error("No active operator task");
       if (active.sessionId !== command.sessionId)
         throw new Error(`Task ${active.taskId} belongs to another session`);
@@ -96,6 +97,13 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
         reply: command.payload.decision === "approve" ? "once" : "reject",
         commandId: command.commandId,
       };
+    case "QuestionRespond":
+      return {
+        kind: "question",
+        requestId: command.payload.questionId,
+        answers: command.payload.answers,
+        commandId: command.commandId,
+      };
     default:
       return undefined;
   }
@@ -118,6 +126,15 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
 function actionFromDurable(action: DurableOperatorAction): OperatorAction {
   if (action.kind === "abort") return { kind: "abort", commandId: action.commandId };
   if (!action.requestId) throw new Error(`Operator action ${action.commandId} has no request ID`);
+  if (action.kind === "question_reply") {
+    if (!action.answers) throw new Error(`Operator action ${action.commandId} has no answers`);
+    return {
+      kind: "question",
+      requestId: action.requestId,
+      answers: action.answers,
+      commandId: action.commandId,
+    };
+  }
   return {
     kind: "permission",
     requestId: action.requestId,
@@ -329,19 +346,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const action = controlAction(command);
         if (!action) return;
         if (action.kind === "prompt") throw new Error("Unexpected prompt control action");
-        await dispatchControl({
-          commandId: command.commandId,
-          sessionId: command.sessionId,
-          taskId: command.taskId!,
-          kind:
-            action.kind === "abort"
-              ? "abort"
-              : action.reply === "once"
-                ? "permission_once"
-                : "permission_reject",
-          ...(action.kind === "permission" ? { requestId: action.requestId } : {}),
-          state: "pending",
-        });
+        const pending = ledger.pendingOperatorAction(command.commandId);
+        if (!pending) throw new Error(`Missing operator action ${command.commandId}`);
+        await dispatchControl(pending);
       },
     });
   } catch (error) {
@@ -373,7 +380,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         append(task, {
           ...base,
           type: "TaskQuestion",
-          payload: { questionId: event.requestId, prompt: event.prompt },
+          payload: {
+            questionId: event.requestId,
+            prompt: event.prompt,
+            questions: event.questions,
+          },
         });
         break;
       case "approval":

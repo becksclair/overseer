@@ -34,6 +34,10 @@ const commandPayloadSchemas = {
     decision: z.enum(["approve", "deny"]),
     response: z.string().min(1).optional(),
   }),
+  QuestionRespond: z.object({
+    questionId: z.string().min(1),
+    answers: z.array(z.array(z.string().min(1)).min(1)).min(1),
+  }),
   HistoryDeleteSession: z.object({ targetSessionId: z.string().min(1) }),
   HistoryDeleteAll: z.object({}),
 } as const;
@@ -49,7 +53,21 @@ const eventPayloadSchemas = {
   AssistantTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
   TaskAccepted: z.object({ title: z.string().min(1).optional() }),
   TaskProgress: z.object({ message: z.string().min(1) }),
-  TaskQuestion: z.object({ questionId: z.string().min(1), prompt: z.string().min(1) }),
+  TaskQuestion: z.object({
+    questionId: z.string().min(1),
+    prompt: z.string().min(1),
+    questions: z
+      .array(
+        z.object({
+          header: z.string(),
+          question: z.string().min(1),
+          options: z.array(z.object({ label: z.string().min(1), description: z.string() })),
+          multiple: z.boolean().optional(),
+          custom: z.boolean().optional(),
+        }),
+      )
+      .min(1),
+  }),
   TaskApprovalRequired: z.object({
     approvalId: z.string().min(1),
     prompt: z.string().min(1),
@@ -90,6 +108,7 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
   z.object({ type: z.literal("TaskCancel"), payload: commandPayloadSchemas.TaskCancel }),
   z.object({ type: z.literal("ApprovalRespond"), payload: commandPayloadSchemas.ApprovalRespond }),
+  z.object({ type: z.literal("QuestionRespond"), payload: commandPayloadSchemas.QuestionRespond }),
   z.object({
     type: z.literal("HistoryDeleteSession"),
     payload: commandPayloadSchemas.HistoryDeleteSession,
@@ -153,7 +172,8 @@ export const commandEnvelopeSchema = envelopeBaseSchema
     if (
       (value.type === "TaskSteer" ||
         value.type === "TaskCancel" ||
-        value.type === "ApprovalRespond") &&
+        value.type === "ApprovalRespond" ||
+        value.type === "QuestionRespond") &&
       value.taskId === undefined
     ) {
       context.addIssue({
