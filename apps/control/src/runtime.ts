@@ -28,10 +28,15 @@ function taskId(command: CommandEnvelope): string {
   return command.taskId ?? command.commandId;
 }
 
-function decision(command: CommandEnvelope, active: ActiveTask | undefined): EventDraft[] {
+function decision(
+  command: CommandEnvelope,
+  active: ActiveTask | undefined,
+  operatorSettling: boolean,
+): EventDraft[] {
   switch (command.type) {
     case "TaskSteer":
       if (active) throw new Error(`Operator is already handling task ${active.taskId}`);
+      if (operatorSettling) throw new Error("Operator is still settling the previous task");
       return [
         {
           eventId: `accepted:${command.commandId}`,
@@ -156,6 +161,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : {}),
       }
     : undefined;
+  let operatorSettling = ledger.operatorSettling();
   const eventAbort = new AbortController();
   let operatorEvents: AsyncIterable<OperatorEvent>;
   try {
@@ -278,6 +284,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (claimed.kind === "abort") {
+      ledger.setOperatorSettling(true);
+      operatorSettling = true;
       append(
         task,
         {
@@ -299,7 +307,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
-      decide: (command) => decision(command, active),
+      decide: (command) => decision(command, active, operatorSettling),
       afterCommit: async (command, commit) => {
         if (commit.duplicate) return;
         if (command.type === "TaskSteer") {
@@ -336,7 +344,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const handleOperatorEvent = (event: OperatorEvent) => {
     const task = active;
-    if (!task || task.state === "indeterminate") return;
+    if (!task) {
+      if (event.kind === "completed" || event.kind === "cancelled") {
+        ledger.setOperatorSettling(false);
+        operatorSettling = false;
+      }
+      return;
+    }
+    if (task.state === "indeterminate") return;
     const base = {
       eventId: `opencode:${event.eventId}:${event.kind}`,
       source: "operator" as const,
@@ -385,8 +400,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           "completed",
         );
         active = undefined;
+        ledger.setOperatorSettling(false);
+        operatorSettling = false;
         break;
       case "failed":
+        ledger.setOperatorSettling(true);
+        operatorSettling = true;
         append(
           task,
           {
@@ -405,6 +424,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       case "cancelled":
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
         active = undefined;
+        ledger.setOperatorSettling(false);
+        operatorSettling = false;
         break;
     }
   };

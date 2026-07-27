@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -233,6 +233,7 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 1");
       });
     if (version < 2) this.migrateDispatches();
+    if (version < 3) this.migrateOperatorRuntimeState();
   }
 
   private migrateDispatches(): void {
@@ -271,6 +272,35 @@ export class Ledger {
         PRAGMA user_version = 2;
       `);
     });
+  }
+
+  private migrateOperatorRuntimeState(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS operator_runtime_state (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          settling INTEGER NOT NULL CHECK (settling IN (0, 1))
+        ) STRICT;
+        INSERT OR IGNORE INTO operator_runtime_state (singleton, settling) VALUES (1, 0);
+        PRAGMA user_version = 3;
+      `);
+    });
+  }
+
+  operatorSettling(): boolean {
+    return (
+      this.database
+        .query<{ settling: number }, []>(
+          "SELECT settling FROM operator_runtime_state WHERE singleton = 1",
+        )
+        .get()?.settling === 1
+    );
+  }
+
+  setOperatorSettling(settling: boolean): void {
+    this.database
+      .query("UPDATE operator_runtime_state SET settling = ? WHERE singleton = 1")
+      .run(settling ? 1 : 0);
   }
 
   private transaction<T>(operation: () => T): T {

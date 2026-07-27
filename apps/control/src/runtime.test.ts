@@ -467,6 +467,170 @@ describe("operator runtime", () => {
     }
   });
 
+  test("fences a new task until the cancelled OpenCode turn becomes idle", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operator });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "task-a")));
+      await until(() => operator.actions.length === 1);
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "cancel-a"),
+          type: "TaskCancel",
+          payload: {},
+        }),
+      );
+      await until(
+        () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCancelled",
+      );
+
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "task-b-too-early"),
+          taskId: "task-2",
+        }),
+      );
+      expect(await inbox.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("settling the previous task") },
+      });
+
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "late-a-text",
+        sessionID: "operator-session",
+        messageID: "message-a",
+        text: "Late result from task A",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "idle-a", sessionID: "operator-session" });
+      await Bun.sleep(10);
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "task-b"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => operator.actions.length === 3);
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", commandId: "task-b" });
+      expect(
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.some(
+            (event) =>
+              event.type === "AssistantTurnFinal" &&
+              event.payload.text === "Late result from task A",
+          ),
+      ).toBeFalse();
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("restores the cancellation settling fence across runtime restart", async () => {
+    const ledger = new Ledger(":memory:");
+    const firstOperator = new FakeOperator();
+    const firstRuntime = await createOperatorRuntime({ operator: firstOperator, ledger });
+    const firstInbox = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+    firstInbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "voice-1",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const firstSession = await firstInbox.type("session");
+    firstInbox.socket.send(
+      JSON.stringify(taskCommand("voice-1", firstSession.connectionEpoch, "restart-task-a")),
+    );
+    await until(() => firstOperator.actions.length === 1);
+    firstInbox.socket.send(
+      JSON.stringify({
+        ...taskCommand("voice-1", firstSession.connectionEpoch, "restart-cancel-a"),
+        type: "TaskCancel",
+        payload: {},
+      }),
+    );
+    await until(() => ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCancelled");
+    expect(ledger.operatorSettling()).toBeTrue();
+    firstInbox.socket.close();
+    await firstRuntime.close();
+
+    const secondOperator = new FakeOperator();
+    const secondRuntime = await createOperatorRuntime({ operator: secondOperator, ledger });
+    try {
+      const secondInbox = await Inbox.open(`ws://127.0.0.1:${secondRuntime.port}/v1/control`);
+      secondInbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const secondSession = await secondInbox.type("session");
+      secondInbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", secondSession.connectionEpoch, "restart-task-b-early"),
+          taskId: "task-2",
+        }),
+      );
+      expect(await secondInbox.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("settling the previous task") },
+      });
+
+      secondOperator.emit({
+        kind: "assistant-text",
+        eventId: "restart-late-a-text",
+        sessionID: "operator-session",
+        messageID: "message-a",
+        text: "Late result after restart",
+        finalized: true,
+      });
+      secondOperator.emit({
+        kind: "completed",
+        eventId: "restart-idle-a",
+        sessionID: "operator-session",
+      });
+      await until(() => !ledger.operatorSettling());
+      secondInbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", secondSession.connectionEpoch, "restart-task-b"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => secondOperator.actions.length === 1);
+      expect(secondOperator.actions[0]).toMatchObject({
+        kind: "prompt",
+        commandId: "restart-task-b",
+      });
+      expect(
+        ledger
+          .replay("voice-1", 0)
+          .events.some(
+            (event) =>
+              event.type === "AssistantTurnFinal" &&
+              event.payload.text === "Late result after restart",
+          ),
+      ).toBeFalse();
+      secondInbox.socket.close();
+    } finally {
+      await secondRuntime.close();
+      ledger.close();
+    }
+  });
+
   test("ignores a stale control result after the task terminates", async () => {
     const operator = new DeferredAbortOperator();
     const errors: unknown[] = [];

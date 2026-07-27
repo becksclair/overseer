@@ -36,6 +36,7 @@ pending → dispatching → active → completed | failed | cancelled
 - `dispatching` is committed before the SDK call. A restart converts it to `indeterminate` because OpenCode may already have accepted it.
 - `active` is restored after restart and continues to occupy the single task slot.
 - `indeterminate` is never retried automatically. It remains visible as task progress and blocks another task. An explicit task cancellation can abandon it and release the slot; richer provider reconciliation is deferred until authoritative command-ID lookup is proven.
+- After an accepted cancellation or failed OpenCode turn, the ledger persists a settling fence until the provider emits its terminal idle/cancelled event. This survives daemon restart and prevents late events from the prior turn being attributed to a newly accepted task.
 - Terminal task state and its normalized terminal event commit atomically.
 
 Cancellation and approval replies use a second durable action outbox. They are committed as `pending`, claimed as `dispatching` before the SDK call, resumed only while provably pending, and quarantined as `indeterminate` after an interrupted attempt. A terminal task event atomically closes any remaining control actions for that task.
