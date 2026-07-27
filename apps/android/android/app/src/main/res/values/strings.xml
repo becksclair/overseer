@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Overseer</string>
+    <string name="title_activity_main">Overseer</string>
+    <string name="package_name">com.heliasar.overseer</string>
+    <string name="custom_url_scheme">com.heliasar.overseer</string>
+</resources>

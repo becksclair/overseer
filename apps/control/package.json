@@ -1,0 +1,14 @@
+{
+  "name": "@overseer/control",
+  "private": true,
+  "type": "module",
+  "exports": "./src/ledger.ts",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@overseer/protocol": "workspace:*",
+    "@overseer/session-core": "workspace:*"
+  }
+}

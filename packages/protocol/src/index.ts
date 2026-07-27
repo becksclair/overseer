@@ -1,0 +1,159 @@
+import { z } from "zod";
+
+export const PROTOCOL_VERSION = 1 as const;
+
+export const providerSchema = z.enum(["openai", "gemini"]);
+export const sourceSchema = z.enum([
+  "desktop",
+  "android",
+  "openai",
+  "gemini",
+  "operator",
+  "consult",
+  "system",
+]);
+export const ingestionPolicySchema = z.enum(["eligible", "exclude"]);
+export const sessionOwnerSchema = z.enum(["desktop", "android", "operator", "none"]);
+
+const commandPayloadSchemas = {
+  PairDevice: z.object({
+    deviceId: z.string().min(1),
+    displayName: z.string().min(1),
+    publicKey: z.string().min(1),
+  }),
+  RevokeDevice: z.object({ deviceId: z.string().min(1) }),
+  SessionStart: z.object({}),
+  SessionResume: z.object({ afterSequence: z.number().int().nonnegative() }),
+  SessionRelease: z.object({}),
+  ClientAck: z.object({ throughSequence: z.number().int().nonnegative() }),
+  OperatorHandoff: z.object({ owner: sessionOwnerSchema }),
+  TaskSteer: z.object({ instruction: z.string().min(1) }),
+  TaskCancel: z.object({ reason: z.string().min(1).optional() }),
+  ApprovalRespond: z.object({
+    approvalId: z.string().min(1),
+    decision: z.enum(["approve", "deny"]),
+    response: z.string().min(1).optional(),
+  }),
+  HistoryDeleteSession: z.object({ targetSessionId: z.string().min(1) }),
+  HistoryDeleteAll: z.object({}),
+} as const;
+
+const eventPayloadSchemas = {
+  SessionReady: z.object({
+    owner: sessionOwnerSchema,
+    resumed: z.boolean(),
+    replayFrom: z.number().int().nonnegative().optional(),
+  }),
+  SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
+  UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
+  AssistantTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
+  TaskAccepted: z.object({ title: z.string().min(1).optional() }),
+  TaskProgress: z.object({ message: z.string().min(1) }),
+  TaskQuestion: z.object({ questionId: z.string().min(1), prompt: z.string().min(1) }),
+  TaskApprovalRequired: z.object({
+    approvalId: z.string().min(1),
+    prompt: z.string().min(1),
+    choices: z.array(z.string().min(1)).optional(),
+  }),
+  TaskArtifact: z.object({
+    artifactId: z.string().min(1),
+    kind: z.string().min(1),
+    uri: z.string().min(1),
+    title: z.string().min(1).optional(),
+  }),
+  TaskCompleted: z.object({ summary: z.string().optional() }),
+  TaskFailed: z.object({ code: z.string().min(1), message: z.string().min(1), retryable: z.boolean() }),
+  TaskCancelled: z.object({ reason: z.string().optional() }),
+  HistoryDeleted: z.object({
+    scope: z.enum(["session", "all"]),
+    targetSessionId: z.string().min(1).optional(),
+  }),
+  SessionError: z.object({ code: z.string().min(1), message: z.string().min(1), retryable: z.boolean() }),
+} as const;
+
+export const commandSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("PairDevice"), payload: commandPayloadSchemas.PairDevice }),
+  z.object({ type: z.literal("RevokeDevice"), payload: commandPayloadSchemas.RevokeDevice }),
+  z.object({ type: z.literal("SessionStart"), payload: commandPayloadSchemas.SessionStart }),
+  z.object({ type: z.literal("SessionResume"), payload: commandPayloadSchemas.SessionResume }),
+  z.object({ type: z.literal("SessionRelease"), payload: commandPayloadSchemas.SessionRelease }),
+  z.object({ type: z.literal("ClientAck"), payload: commandPayloadSchemas.ClientAck }),
+  z.object({ type: z.literal("OperatorHandoff"), payload: commandPayloadSchemas.OperatorHandoff }),
+  z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
+  z.object({ type: z.literal("TaskCancel"), payload: commandPayloadSchemas.TaskCancel }),
+  z.object({ type: z.literal("ApprovalRespond"), payload: commandPayloadSchemas.ApprovalRespond }),
+  z.object({ type: z.literal("HistoryDeleteSession"), payload: commandPayloadSchemas.HistoryDeleteSession }),
+  z.object({ type: z.literal("HistoryDeleteAll"), payload: commandPayloadSchemas.HistoryDeleteAll }),
+]);
+
+export const eventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("SessionReady"), payload: eventPayloadSchemas.SessionReady }),
+  z.object({ type: z.literal("SessionOwnerChanged"), payload: eventPayloadSchemas.SessionOwnerChanged }),
+  z.object({ type: z.literal("UserTurnFinal"), payload: eventPayloadSchemas.UserTurnFinal }),
+  z.object({ type: z.literal("AssistantTurnFinal"), payload: eventPayloadSchemas.AssistantTurnFinal }),
+  z.object({ type: z.literal("TaskAccepted"), payload: eventPayloadSchemas.TaskAccepted }),
+  z.object({ type: z.literal("TaskProgress"), payload: eventPayloadSchemas.TaskProgress }),
+  z.object({ type: z.literal("TaskQuestion"), payload: eventPayloadSchemas.TaskQuestion }),
+  z.object({ type: z.literal("TaskApprovalRequired"), payload: eventPayloadSchemas.TaskApprovalRequired }),
+  z.object({ type: z.literal("TaskArtifact"), payload: eventPayloadSchemas.TaskArtifact }),
+  z.object({ type: z.literal("TaskCompleted"), payload: eventPayloadSchemas.TaskCompleted }),
+  z.object({ type: z.literal("TaskFailed"), payload: eventPayloadSchemas.TaskFailed }),
+  z.object({ type: z.literal("TaskCancelled"), payload: eventPayloadSchemas.TaskCancelled }),
+  z.object({ type: z.literal("HistoryDeleted"), payload: eventPayloadSchemas.HistoryDeleted }),
+  z.object({ type: z.literal("SessionError"), payload: eventPayloadSchemas.SessionError }),
+]);
+
+const envelopeBaseSchema = z.object({
+  protocolVersion: z.literal(PROTOCOL_VERSION),
+  sessionId: z.string().min(1),
+  provider: providerSchema,
+  connectionEpoch: z.number().int().positive(),
+  eventId: z.string().min(1),
+  causationId: z.string().min(1).optional(),
+  taskId: z.string().min(1).optional(),
+  source: sourceSchema,
+  ingestionPolicy: ingestionPolicySchema,
+  createdAt: z.iso.datetime({ offset: true }),
+});
+
+const consultIsExcluded = <T extends { source: string; ingestionPolicy: string }>(value: T) =>
+  value.source !== "consult" || value.ingestionPolicy === "exclude";
+
+export const commandEnvelopeSchema = envelopeBaseSchema
+  .extend({
+    commandId: z.string().min(1),
+    sequence: z.never().optional(),
+  })
+  .and(commandSchema)
+  .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" });
+
+export const eventEnvelopeSchema = envelopeBaseSchema
+  .extend({
+    commandId: z.string().min(1).optional(),
+    sequence: z.number().int().positive(),
+  })
+  .and(eventSchema)
+  .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
+  .superRefine((value, context) => {
+    if (value.type.startsWith("Task") && value.taskId === undefined) {
+      context.addIssue({ code: "custom", message: `${value.type} requires taskId`, path: ["taskId"] });
+    }
+    if (value.type === "HistoryDeleted" && value.payload.scope === "session" && value.payload.targetSessionId === undefined) {
+      context.addIssue({ code: "custom", message: "Session deletion requires targetSessionId", path: ["payload", "targetSessionId"] });
+    }
+  });
+
+export type Provider = z.infer<typeof providerSchema>;
+export type SessionOwner = z.infer<typeof sessionOwnerSchema>;
+export type Command = z.infer<typeof commandSchema>;
+export type Event = z.infer<typeof eventSchema>;
+export type CommandEnvelope = z.infer<typeof commandEnvelopeSchema>;
+export type EventEnvelope = z.infer<typeof eventEnvelopeSchema>;
+
+export function parseCommandEnvelope(input: unknown): CommandEnvelope {
+  return commandEnvelopeSchema.parse(input);
+}
+
+export function parseEventEnvelope(input: unknown): EventEnvelope {
+  return eventEnvelopeSchema.parse(input);
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#071411" />
+    <title>Overseer device spike</title>
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">OVERSEER / DEVICE SPIKE</p>
+      <h1>Android device gates</h1>
+      <p id="platform">Inspecting runtime…</p>
+      <div class="actions">
+        <button id="microphone" type="button">Run audio gate</button>
+        <button id="secure" type="button">Run Keystore gate</button>
+        <button id="revoke" type="button">Revoke credential</button>
+      </div>
+      <pre id="result" aria-live="polite">Ready</pre>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

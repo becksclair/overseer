@@ -1,0 +1,12 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./apps/android" },
+    { "path": "./apps/control" },
+    { "path": "./packages/provider-gemini" },
+    { "path": "./packages/provider-openai" },
+    { "path": "./packages/protocol" },
+    { "path": "./packages/session-core" },
+    { "path": "./packages/opencode-operator" }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@overseer/android",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc -b",
+    "sync": "bun run build && cap sync android",
+    "build:android": "bun run sync && mise exec java@21 -- ./android/gradlew -p android :app:assembleDebug --console=plain",
+    "install:android": "bun run sync && mise exec java@21 -- ./android/gradlew -p android :app:installDebug --console=plain"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.4.2",
+    "@capacitor/core": "8.4.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.4.2",
+    "vite": "8.1.5"
+  }
+}

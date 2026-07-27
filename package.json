@@ -1,0 +1,30 @@
+{
+  "name": "overseer",
+  "private": true,
+  "packageManager": "bun@1.3.14",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run --filter '*' build",
+    "check": "bun run typecheck && bun test",
+    "typecheck": "tsc -b",
+    "spike:environment": "bun run spikes/environment.ts",
+    "spike:opencode": "bun run spikes/opencode-contract.ts",
+    "spike:opencode-control": "bun run spikes/opencode-control.ts",
+    "spike:realtime": "bun run spikes/realtime-contracts.ts",
+    "spike:openai-webrtc": "bun run spikes/openai-webrtc.ts",
+    "spike:control-security": "bun run spikes/control-security.ts",
+    "spike:desktop-openai": "bun run spikes/desktop-openai-electron.ts",
+    "android:sync": "bun run --cwd apps/android sync",
+    "android:build": "bun run --cwd apps/android build:android",
+    "android:install": "bun run --cwd apps/android install:android"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14",
+    "playwright-core": "1.62.0",
+    "typescript": "5.9.3",
+    "@opencode-ai/sdk": "1.18.7"
+  }
+}

@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Overseer desktop spike</title>
+<script>
+  window.runSpike = async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const context = new AudioContext();
+    const destination = context.createMediaStreamDestination();
+    const source = context.createMediaStreamSource(stream);
+    source.connect(destination);
+    const peer = new RTCPeerConnection();
+    const channel = peer.createDataChannel("oai-events");
+    for (const track of destination.stream.getAudioTracks()) peer.addTrack(track, destination.stream);
+    const events = [];
+    const eventTimes = {};
+    let cancelSentAt;
+    channel.onmessage = event => { try { const value = JSON.parse(event.data); if (value.type) { events.push(value.type); eventTimes[value.type] ??= performance.now(); if (value.type === "response.done") eventTimes.responseDoneStatus = value.response?.status; if (value.type === "error") eventTimes.error = { code: value.error?.code, type: value.error?.type, message: value.error?.message }; } } catch {} };
+    let openai = { available: false, reason: "not attempted" };
+    const secret = await window.overseer.mintClientSecret();
+    if (secret.available) {
+      await peer.setLocalDescription(await peer.createOffer());
+      const answer = await fetch("https://api.openai.com/v1/realtime/calls", { method: "POST", headers: { Authorization: `Bearer ${secret.value}`, "Content-Type": "application/sdp" }, body: peer.localDescription.sdp });
+      const location = answer.headers.get("location") ?? "";
+      const callId = location.split("/").pop() ?? "";
+      await peer.setRemoteDescription({ type: "answer", sdp: await answer.text() });
+      const sidebandPromise = callId ? window.overseer.sideband(callId) : Promise.resolve({ attempted: false, reason: "Location header absent" });
+      const started = performance.now();
+      while (channel.readyState !== "open" && performance.now() - started < 15000) await new Promise(resolve => setTimeout(resolve, 50));
+      if (channel.readyState === "open") {
+        channel.send(JSON.stringify({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_text", text: "Speak continuously for at least ten seconds about why reliable voice operators need explicit cancellation." }] } }));
+        channel.send(JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"], instructions: "Speak continuously for at least ten seconds about why reliable voice operators need explicit cancellation." } }));
+        const responseStarted = performance.now();
+        while (!eventTimes["output_audio_buffer.started"] && performance.now() - responseStarted < 10000) await new Promise(resolve => setTimeout(resolve, 50));
+        if (eventTimes["output_audio_buffer.started"]) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          cancelSentAt = performance.now();
+          channel.send(JSON.stringify({ type: "response.cancel" }));
+          channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+          while (!eventTimes["output_audio_buffer.cleared"] && performance.now() - cancelSentAt < 5000) await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }
+      const sideband = await sidebandPromise;
+      openai = { available: true, pass: answer.ok && peer.connectionState === "connected" && channel.readyState === "open", connectionState: peer.connectionState, dataChannelState: channel.readyState, callIdPresent: Boolean(callId), events, error: eventTimes.error, audioStarted: Boolean(eventTimes["output_audio_buffer.started"]), audioCleared: Boolean(eventTimes["output_audio_buffer.cleared"]), cancelToClearMs: cancelSentAt && eventTimes["output_audio_buffer.cleared"] ? Math.round(eventTimes["output_audio_buffer.cleared"] - cancelSentAt) : undefined, responseDoneStatus: eventTimes.responseDoneStatus, sideband };
+    }
+    const result = { microphone: { pass: stream.getAudioTracks().length > 0, tracks: stream.getAudioTracks().length, settings: stream.getAudioTracks()[0]?.getSettings() }, speaker: { audioContextState: context.state, sampleRate: context.sampleRate }, openai };
+    peer.close(); stream.getTracks().forEach(track => track.stop()); await context.close(); return result;
+  };
+</script>
