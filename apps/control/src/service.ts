@@ -172,8 +172,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           const command = parseCommandEnvelope(value);
-          if (command.sessionId !== data.sessionId || command.connectionEpoch !== data.epoch)
-            throw new Error("Session or connection epoch mismatch");
+          if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
           if (command.type === "ClientAck") {

@@ -1,21 +1,114 @@
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const { spawn } = require("node:child_process");
 const path = require("node:path");
+const WebSocketClient = require("ws");
 
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 if (process.argv.includes("--fake-media")) {
   app.commandLine.appendSwitch("use-fake-ui-for-media-stream");
   app.commandLine.appendSwitch("use-fake-device-for-media-stream");
+  const fixture = process.argv.find((argument) => argument.startsWith("--audio-fixture="));
+  if (fixture) app.commandLine.appendSwitch("use-file-for-fake-audio-capture", fixture.slice(16));
+}
+
+const controlSockets = new Map();
+
+function settlePending(record, result) {
+  for (const pending of record.pending.values()) {
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  }
+  record.pending.clear();
+}
+
+async function waitForRenderer(window, expression, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await window.webContents.executeJavaScript(expression)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`renderer condition timed out: ${expression}`);
+}
+
+async function runVoiceHarness(window) {
+  const startedAt = Date.now();
+  let stage = "connect-voice";
+  try {
+    await window.webContents.executeJavaScript(`
+      window.__overseerHarnessErrors = [];
+      window.addEventListener("error", (event) => window.__overseerHarnessErrors.push(String(event.error ?? event.message)));
+      window.addEventListener("unhandledrejection", (event) => window.__overseerHarnessErrors.push(String(event.reason)));
+      document.querySelector("#start-session").click();
+    `);
+    await waitForRenderer(
+      window,
+      'document.querySelector("#connection-status")?.textContent === "Voice connected"',
+      20_000,
+    );
+    const connectedMs = Date.now() - startedAt;
+    stage = "wait-for-agent-speech";
+    await waitForRenderer(
+      window,
+      'document.querySelector(".voice-orb")?.getAttribute("data-activity") === "speaking"',
+      30_000,
+    );
+    const responseStartedMs = Date.now() - startedAt;
+    stage = "wait-for-agent-speech-end";
+    await waitForRenderer(
+      window,
+      'document.querySelector(".voice-orb")?.getAttribute("data-activity") !== "speaking"',
+      30_000,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    const rendererErrors = await window.webContents.executeJavaScript(
+      "window.__overseerHarnessErrors.length",
+    );
+    await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
+    console.log(
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0, connectedMs, responseStartedMs, rendererErrors })}`,
+    );
+  } catch (error) {
+    console.log(
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: false, stage, error: String(error) })}`,
+    );
+  } finally {
+    setTimeout(() => app.quit(), 100);
+  }
+}
+
+function closeControl(webContentsId) {
+  const record = controlSockets.get(webContentsId);
+  controlSockets.delete(webContentsId);
+  if (!record) return;
+  settlePending(record, {
+    sent: false,
+    uncertain: true,
+    reason: "control connection closed before acknowledgement",
+  });
+  if (record.socket.readyState < WebSocketClient.CLOSING)
+    record.socket.close(1000, "client closed");
+}
+
+function controlUrl() {
+  const value = process.env.OVERSEER_CONTROL_URL ?? "ws://127.0.0.1:8787/v1/control";
+  const url = new URL(value);
+  if (url.protocol !== "ws:" && url.protocol !== "wss:")
+    throw new Error("OVERSEER_CONTROL_URL must use ws or wss");
+  return url.toString();
 }
 
 function createWindow() {
   const window = new BrowserWindow({
-    width: 480,
-    height: 320,
-    show: false,
+    width: 520,
+    height: 720,
+    minWidth: 420,
+    minHeight: 600,
+    show: !process.argv.includes("--spike") && !process.argv.includes("--voice-harness"),
+    backgroundColor: "#0d0d10",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
+      nodeIntegration: false,
       sandbox: true,
     },
   });
@@ -23,7 +116,9 @@ function createWindow() {
     callback(permission === "media"),
   );
   window.webContents.once("did-finish-load", () => {
-    if (process.argv.includes("--spike")) {
+    if (process.argv.includes("--voice-harness")) {
+      void runVoiceHarness(window);
+    } else if (process.argv.includes("--spike")) {
       void window.webContents
         .executeJavaScript("window.runSpike()")
         .then(async (first) => {
@@ -50,27 +145,187 @@ function createWindow() {
         });
     }
   });
+  window.webContents.once("destroyed", () => closeControl(window.webContents.id));
   void window.loadFile(path.join(__dirname, "renderer.html"));
 }
+
+ipcMain.handle("control-connect", async (event, bootstrap) => {
+  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
+  if (
+    !bootstrap ||
+    typeof bootstrap !== "object" ||
+    (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
+    typeof bootstrap.sessionId !== "string" ||
+    !bootstrap.sessionId ||
+    typeof bootstrap.clientId !== "string" ||
+    !bootstrap.clientId ||
+    !Number.isInteger(bootstrap.afterSequence) ||
+    bootstrap.afterSequence < 0
+  )
+    return { available: false, reason: "invalid control bootstrap" };
+
+  closeControl(event.sender.id);
+  let socket;
+  try {
+    socket = new WebSocketClient(controlUrl(), {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Client-Id": bootstrap.clientId,
+      },
+      handshakeTimeout: 8_000,
+      maxPayload: 512 * 1024,
+    });
+  } catch (error) {
+    return { available: false, reason: error instanceof Error ? error.message : "connect failed" };
+  }
+  const record = { socket, pending: new Map() };
+  controlSockets.set(event.sender.id, record);
+  socket.on("message", (data) => {
+    const raw = String(data);
+    let message;
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      message = undefined;
+    }
+    if (message?.type === "command" && typeof message.commandId === "string") {
+      const pending = record.pending.get(message.commandId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        record.pending.delete(message.commandId);
+        pending.resolve({ sent: true, duplicate: message.duplicate === true });
+      }
+    } else if (message?.type === "error" && record.pending.size === 1) {
+      const [commandId, pending] = record.pending.entries().next().value;
+      clearTimeout(pending.timer);
+      record.pending.delete(commandId);
+      pending.resolve({
+        sent: false,
+        reason: message.error?.message ?? "control command failed",
+      });
+      return;
+    }
+    if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
+  });
+  socket.on("close", (code, reason) => {
+    settlePending(record, {
+      sent: false,
+      uncertain: true,
+      reason: "control disconnected before command acknowledgement",
+    });
+    if (controlSockets.get(event.sender.id) === record) controlSockets.delete(event.sender.id);
+    if (!event.sender.isDestroyed())
+      event.sender.send(
+        "control-status",
+        JSON.stringify({ connected: false, code, reason: String(reason) }),
+      );
+  });
+  socket.on("error", () => {
+    /* the connect result or close status carries the bounded failure */
+  });
+
+  return await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      socket.terminate();
+      resolve({ available: false, reason: "control connection timed out" });
+    }, 8_000);
+    socket.once("open", () => {
+      clearTimeout(timer);
+      socket.send(
+        JSON.stringify({
+          type: bootstrap.mode,
+          sessionId: bootstrap.sessionId,
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: bootstrap.afterSequence,
+        }),
+      );
+      resolve({ available: true });
+    });
+    socket.once("unexpected-response", (_request, response) => {
+      clearTimeout(timer);
+      resolve({ available: false, reason: `control HTTP ${response.statusCode}` });
+    });
+    socket.once("error", (error) => {
+      clearTimeout(timer);
+      resolve({ available: false, reason: error.message });
+    });
+  });
+});
+
+ipcMain.handle("control-send", (event, message) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record || record.socket.readyState !== WebSocketClient.OPEN)
+    return { sent: false, reason: "control is disconnected" };
+  const payload = JSON.stringify(message);
+  if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
+  if (message?.type === "ClientAck") {
+    record.socket.send(payload);
+    return { sent: true };
+  }
+  if (typeof message?.commandId !== "string" || !message.commandId)
+    return { sent: false, reason: "control command is missing commandId" };
+  if (record.pending.has(message.commandId))
+    return { sent: false, reason: "control command is already pending" };
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      record.pending.delete(message.commandId);
+      resolve({ sent: false, uncertain: true, reason: "control acknowledgement timed out" });
+    }, 8_000);
+    record.pending.set(message.commandId, { resolve, timer });
+    record.socket.send(payload, (error) => {
+      if (!error) return;
+      clearTimeout(timer);
+      record.pending.delete(message.commandId);
+      resolve({ sent: false, reason: error.message });
+    });
+  });
+});
+
+ipcMain.handle("control-disconnect", (event) => {
+  closeControl(event.sender.id);
+  return { disconnected: true };
+});
 
 ipcMain.handle("openai-create-call", async (_event, sdp) => {
   const key = process.env.OPENAI_API_KEY;
   if (!key) return { available: false, reason: "OPENAI_API_KEY is absent" };
-  if (!process.argv.includes("--spike"))
-    return { available: false, reason: "spike mode is disabled" };
-  if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > 1_000_000) {
+  if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > 1_000_000)
     return { available: false, reason: "invalid SDP offer" };
-  }
   const body = new FormData();
   body.set("sdp", sdp);
   body.set(
     "session",
-    JSON.stringify({ type: "realtime", model: "gpt-realtime", output_modalities: ["audio"] }),
+    JSON.stringify({
+      type: "realtime",
+      model: "gpt-realtime",
+      output_modalities: ["audio"],
+      audio: { output: { voice: "marin" } },
+      instructions:
+        "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. Never claim delegated work completed until its tool output says so.",
+      tools: [
+        {
+          type: "function",
+          name: "delegate_to_operator",
+          description:
+            "Delegate consequential or tool-using work to Overseer's durable OpenCode operator.",
+          parameters: {
+            type: "object",
+            properties: { instruction: { type: "string" } },
+            required: ["instruction"],
+            additionalProperties: false,
+          },
+        },
+      ],
+      tool_choice: "auto",
+    }),
   );
   const response = await fetch("https://api.openai.com/v1/realtime/calls", {
     method: "POST",
     headers: { Authorization: `Bearer ${key}` },
     body,
+    signal: AbortSignal.timeout(20_000),
   });
   const answerSdp = await response.text();
   const location = response.headers.get("location") ?? "";
@@ -88,10 +343,9 @@ ipcMain.handle("openai-create-call", async (_event, sdp) => {
 ipcMain.handle("openai-sideband-probe", async (_event, callId) => {
   const key = process.env.OPENAI_API_KEY;
   if (!process.argv.includes("--spike"))
-    return { attempted: false, reason: "spike mode is disabled" };
-  if (!key || typeof callId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(callId)) {
+    return { attempted: false, reason: "sideband probe is available only in spike mode" };
+  if (!key || typeof callId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(callId))
     return { attempted: false, reason: "missing key or invalid call id" };
-  }
   return await new Promise((resolve) => {
     const worker = spawn("bun", ["run", "apps/desktop/sideband-worker.ts", callId], {
       cwd: process.cwd(),

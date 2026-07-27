@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while a dedicated OpenCode operator thread remains authoritative for consequential reasoning, tools, permissions, and task outcomes.
 
-> **Status:** the contract spikes and durable operator/control spine are green. `overseerd` now exposes the authenticated desktop control socket, binds the persisted OpenCode operator thread, and carries one crash-safe task from durable acceptance through normalized completion. The desktop voice UI is the next layer.
+> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, barge-in controls, and a codex-voice TTS/transcription loopback smoke test. Daemon-owned OpenAI signaling/sideband and the broader delegated-action scenarios remain before the KDE/OpenAI vertical is complete.
 
 ## First workable slice
 
@@ -80,19 +80,19 @@ The thread is verified by configured identity at startup, never inferred from ti
 
 ## Technology stack
 
-| Layer                  | Choice                                                                                    |
-| ---------------------- | ----------------------------------------------------------------------------------------- |
-| Repository and runtime | Bun workspaces with exact dependency pins                                                 |
-| Language               | Strict TypeScript; Java only at the current Android-native boundary                       |
-| Quality toolchain      | Oxlint, Oxfmt, and native TypeScript 7; TypeScript 6 API only for Capacitor tooling       |
-| Shared UI              | React and Vite                                                                            |
-| Desktop                | Electron                                                                                  |
-| Android                | Capacitor 8 with focused native plugins where WebView behavior is insufficient            |
-| Control service        | Bun HTTP/WebSocket service                                                                |
-| Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions       |
-| Protocol validation    | Zod discriminated unions                                                                  |
-| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.7` behind an adapter                                |
-| Tests                  | Bun tests plus focused Electron, protocol, service, and physical-device integration tests |
+| Layer                  | Choice                                                                                       |
+| ---------------------- | -------------------------------------------------------------------------------------------- |
+| Repository and runtime | Bun workspaces with exact dependency pins                                                    |
+| Language               | Strict TypeScript; Java only at the current Android-native boundary                          |
+| Quality toolchain      | Oxlint, Oxfmt, and native TypeScript 7; TypeScript 6 API only for Capacitor tooling          |
+| Shared UI              | React and Vite                                                                               |
+| Desktop                | Electron                                                                                     |
+| Android                | Capacitor 8 with focused native plugins where WebView behavior is insufficient               |
+| Control service        | Bun HTTP/WebSocket service                                                                   |
+| Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions          |
+| Protocol validation    | Zod discriminated unions                                                                     |
+| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.7` behind an adapter                                   |
+| Tests                  | Bun tests, Kate-in-the-middle synthetic voice acceptance, and focused physical-device checks |
 
 Plain SQLite is an accepted first-slice tradeoff: app-level history encryption is deferred, but the storage boundary must permit migration later.
 
@@ -129,15 +129,17 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 ## Delivery order
 
-1. Freeze the observed environment and prove the OpenCode server/thread/approval contract.
+1. ~~Freeze the observed environment and prove the OpenCode server/thread/approval contract.~~
 2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and deletion semantics.~~
-3. Complete the KDE desktop OpenAI vertical. The durable control/operator spine is implemented; the voice client integration and UI remain.
+3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, and synthetic caller/listener smoke test are implemented; daemon-owned signaling/sideband and automatic delegated-action/barge-in scenarios remain.
 4. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
 5. Add history, QR enrollment, revocation, and verbatim approval UX.
 6. Complete both providers on a physical foreground Android device.
 7. Run failure, security, reconnect, cancellation, deletion, and full acceptance scenarios.
 
 Acceptance is staged: KDE/OpenAI first, foreground Android/OpenAI second, then Gemini on the established clients. Each vertical gets one bounded end-to-end task loop; platform-specific routing and interruption checks run when the corresponding live feature and hardware exist.
+
+The current checkpoint passed the full workspace check (45 tests, 148 assertions), every package build, the live Kate-in-the-middle caller/listener scenario, and an exhaustive review of desktop lifecycle, command recovery, audio-route isolation, process cleanup, transcript oracles, and animation hot-path allocation. The next implementation increment is the automatic delegated-action scenario over the existing durable control path, followed by deterministic interruption and barge-in coverage.
 
 ## Spike commands
 
@@ -152,6 +154,8 @@ bun run spike:opencode-control
 bun run spike:realtime
 bun run spike:openai-webrtc
 bun run spike:control-opencode
+bun run spike:desktop-openai
+bun run spike:desktop-voice-loopback
 bun run android:build
 bun run android:install
 ```
@@ -177,3 +181,4 @@ The architecture note is the behavioral specification. The implementation plan i
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
+The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).

@@ -94,11 +94,32 @@ describe("control service", () => {
       expect((await inbox.next("command")).duplicate).toBeFalse();
       inbox.socket.send(JSON.stringify(taskCommand));
       expect((await inbox.next("command")).duplicate).toBeTrue();
-      inbox.socket.send("not-json");
-      expect(await inbox.next("error")).toMatchObject({
+      inbox.socket.close();
+
+      const resumed = await SocketInbox.open(
+        `ws://127.0.0.1:${service.port}/v1/control?token=test`,
+      );
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      await resumed.next("session");
+      resumed.socket.send(JSON.stringify(taskCommand));
+      expect((await resumed.next("command")).duplicate).toBeTrue();
+      resumed.socket.send(JSON.stringify(command(session.connectionEpoch, "cmd-stale")));
+      expect(await resumed.next("error")).toMatchObject({
+        error: { message: expect.stringContaining("Stale connection epoch") },
+      });
+      resumed.socket.send("not-json");
+      expect(await resumed.next("error")).toMatchObject({
         error: { code: "invalid_message" },
       });
-      inbox.socket.close();
+      resumed.socket.close();
     } finally {
       await service.close();
     }

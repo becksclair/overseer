@@ -69,6 +69,8 @@ SessionReady → TaskAccepted → AssistantTurnFinal → TaskCompleted
 
 The operator returned exactly `OVERSEER_RUNTIME_READY`. Local coverage also exercises authentication, bad-message rejection, duplicate commands, replay ordering, database-enforced single-task ownership, cross-session cancellation rejection, pending recovery, dispatch quarantine, active-task restoration, and atomic terminal release.
 
-## Next integration layer
+## Desktop integration status
 
-The KDE OpenAI shell can now replace its spike-only control path with this WebSocket contract. After that, `codex-voice` will provide deterministic OpenAI-compatible TTS utterances for real media-path acceptance tests: task delegation, tool behavior, consult-assisted responses, VAD boundaries, interruption, and barge-in timing without relying on a person speaking each test phrase.
+The KDE OpenAI shell now uses this authenticated WebSocket contract from Electron's main process while keeping the control token out of the sandboxed renderer. The shell has also completed the first `codex-voice` synthetic caller/listener smoke scenario: generated speech traverses the real fake-microphone/WebRTC path, Electron output is isolated through a temporary PipeWire sink, and captured agent speech is transcribed back into a semantic assertion.
+
+The harness is the basis for the next bounded scenarios: automatic operator delegation, tool behavior, consult-assisted responses, VAD boundaries, interruption, and barge-in timing without relying on a person speaking each test phrase. Daemon-owned OpenAI signaling and production sideband attachment remain separate integration work.
