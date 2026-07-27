@@ -2,7 +2,7 @@
 
 ## Result
 
-The smallest KDE Electron shell reached a real OpenAI Realtime WebRTC connection and acquired the host microphone and speaker audio path. A renderer reload repeated both checks successfully. A sustained generated audio response was interrupted and cleared successfully. Server-side sideband attachment was attempted against the real `Location` call ID but failed with WebSocket close code `1002`; sideband tool forwarding is therefore not proven.
+The smallest KDE Electron shell reached a real OpenAI Realtime WebRTC connection and acquired the host microphone and speaker audio path. A sustained generated audio response was interrupted and cleared successfully. The daemon-created call also accepted a sideband WebSocket using the same durable credential: the sideband sent `session.update` and received `session.updated` while WebRTC remained connected. An earlier two-pass run separately proved renderer reload; the latest sideband validation used one bounded call.
 
 Command:
 
@@ -14,15 +14,17 @@ Observed (credentials and ephemeral values omitted):
 
 ```json
 {
-  "microphone": { "pass": true, "tracks": 1, "sampleRate": 48000, "channelCount": 1 },
-  "speaker": { "audioContextState": "running", "sampleRate": 48000 },
-  "openai": {
-    "available": true, "pass": true, "connectionState": "connected", "dataChannelState": "open",
-    "callIdPresent": true, "audioStarted": true, "audioCleared": true,
-    "cancelToClearMs": 221, "responseDoneStatus": "cancelled",
-    "sideband": { "attempted": true, "pass": false, "reason": "sideband closed", "closeCode": 1002 }
+  "first": {
+    "microphone": { "pass": true, "tracks": 1, "sampleRate": 48000, "channelCount": 1 },
+    "speaker": { "audioContextState": "running", "sampleRate": 48000 },
+    "openai": {
+      "available": true, "pass": true, "connectionState": "connected", "dataChannelState": "open",
+      "callIdPresent": true, "audioStarted": true, "audioCleared": true,
+      "cancelToClearMs": 324, "responseDoneStatus": "cancelled",
+      "sideband": { "attempted": true, "pass": true, "events": ["session.updated"] }
+    }
   },
-  "rendererReloadPass": true
+  "rendererReloadPass": null
 }
 ```
 
@@ -30,10 +32,10 @@ The run was repeated after removing Chromium fake-media flags. The default PipeW
 
 ## Bounded implementation
 
-- `apps/desktop/main.cjs` creates a sandboxed BrowserWindow, grants only the `media` permission for the spike, mints a short-lived OpenAI client secret in the main process, and exercises renderer reload.
-- `apps/desktop/renderer.html` calls `getUserMedia`, routes microphone audio through `AudioContext`, negotiates `/v1/realtime/calls`, and sends `response.cancel` plus `output_audio_buffer.clear` on the data channel.
-- `apps/desktop/sideband-worker.ts` attempts a server-side monitoring WebSocket using the call ID from the SDP response `Location` header; it records only sanitized status/event evidence.
-- `packages/provider-openai` contains the durable client-secret and event/barging-in contracts; its two tests pass.
+- `apps/desktop/main.cjs` creates a sandboxed BrowserWindow, grants only the `media` permission for the spike, creates the Realtime call with the durable server credential, and returns only SDP plus the call ID to the renderer.
+- `apps/desktop/renderer.html` calls `getUserMedia`, routes microphone audio through `AudioContext`, applies the daemon-provided SDP answer, and sends `response.cancel` plus `output_audio_buffer.clear` on the data channel.
+- `apps/desktop/sideband-worker.ts` joins `wss://api.openai.com/v1/realtime?call_id=…` with the same durable identity, sends a harmless `session.update`, and requires the `session.updated` acknowledgement.
+- `packages/provider-openai` contains the client-secret, sideband URL, and event/barging-in contracts; its three tests pass.
 
 ## Environment and KDE constraints
 
@@ -50,7 +52,7 @@ The production shell should use a KDE/Wayland-native portal or compositor-suppor
 
 ## Open items
 
-- OpenAI daemon sideband attachment and tool forwarding were not available from the browser-only Realtime endpoint; require a server-side sideband experiment and explicit authentication boundary.
-- Sustained barge-in is now proven for one run: `output_audio_buffer.started` arrived, `response.cancel` plus `output_audio_buffer.clear` produced `output_audio_buffer.cleared` in 221 ms, and `response.done` reported `status=cancelled`.
-- The call ID was present in the `Location` header, but the sideband WebSocket closed with code 1002 before `session.created`; daemon attachment and tool forwarding remain blocked on this runtime/API path.
+- OpenAI daemon sideband attachment and bidirectional session control are proven. A real function-call/output round trip remains an integration test rather than a transport blocker.
+- Sustained barge-in is proven: `output_audio_buffer.started` arrived, then `response.cancel` plus `output_audio_buffer.clear` produced `output_audio_buffer.cleared` in 324 ms and `response.done` reported `cancelled` in the latest retained run.
+- The original `1002` was caused by joining with both `model` and `call_id`. Existing-call attachment uses `call_id` alone, and the credential that creates the call also owns its sideband.
 - Device routing, Bluetooth/wired headset transitions, suspend/resume, and permission revocation remain untested.

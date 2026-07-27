@@ -27,6 +27,11 @@ export function parseRealtimeEvent(data: string): OpenAiRealtimeEvent | undefine
   }
 }
 
+export function sidebandUrl(callId: string): string {
+  if (!/^[A-Za-z0-9_-]{1,256}$/.test(callId)) throw new Error("Invalid Realtime call ID");
+  return `wss://api.openai.com/v1/realtime?call_id=${encodeURIComponent(callId)}`;
+}
+
 export async function mintClientSecret(apiKey: string, signal?: AbortSignal): Promise<{ value: string; expiresAt?: number }> {
   const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
     method: "POST",

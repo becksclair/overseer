@@ -45,11 +45,13 @@ No credentials, ephemeral tokens, or pairing material are recorded in this docum
 - The backend minted a short-lived Realtime client secret without exposing the durable API key.
 - System Chromium negotiated a real WebRTC offer/answer against `/v1/realtime/calls`.
 - The peer reached `connected`, the data channel opened, and `session.created` arrived.
+- A daemon-created call accepted `wss://api.openai.com/v1/realtime?call_id=…` using the same durable credential; a sideband `session.update` received `session.updated` while WebRTC remained active.
+- Sustained audio was interrupted with `response.cancel` plus `output_audio_buffer.clear`; the latest validation received `output_audio_buffer.cleared` in 324 ms and `response.done` reported `cancelled`.
 
 ### Still to prove during integration
 
-- Real microphone and speaker audio through the KDE Electron shell.
-- Daemon sideband attachment, tool forwarding, barge-in, and reconnect behavior.
+- A real function-call/output round trip over the proven daemon sideband.
+- Sideband and WebRTC reconnect behavior.
 
 ## Gemini Live
 

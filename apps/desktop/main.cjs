@@ -33,17 +33,28 @@ function createWindow() {
   void window.loadFile(path.join(__dirname, "renderer.html"));
 }
 
-ipcMain.handle("openai-client-secret", async () => {
+ipcMain.handle("openai-create-call", async (_event, sdp) => {
   const key = process.env.OPENAI_API_KEY;
   if (!key) return { available: false, reason: "OPENAI_API_KEY is absent" };
-  const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
+  if (!process.argv.includes("--spike")) return { available: false, reason: "spike mode is disabled" };
+  if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > 1_000_000) {
+    return { available: false, reason: "invalid SDP offer" };
+  }
+  const body = new FormData();
+  body.set("sdp", sdp);
+  body.set("session", JSON.stringify({ type: "realtime", model: "gpt-realtime", output_modalities: ["audio"] }));
+  const response = await fetch("https://api.openai.com/v1/realtime/calls", {
     method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ session: { type: "realtime", model: "gpt-realtime", output_modalities: ["audio"] } }),
+    headers: { Authorization: `Bearer ${key}` },
+    body,
   });
-  const body = await response.json();
-  if (!response.ok || !body.value) return { available: false, reason: `client secret HTTP ${response.status}` };
-  return { available: true, value: body.value };
+  const answerSdp = await response.text();
+  const location = response.headers.get("location") ?? "";
+  const callId = location.split("/").pop() ?? "";
+  if (!response.ok || !/^[A-Za-z0-9_-]{1,256}$/.test(callId) || !answerSdp.startsWith("v=0")) {
+    return { available: false, reason: `call creation HTTP ${response.status}`, callIdPresent: Boolean(callId) };
+  }
+  return { available: true, answerSdp, callId };
 });
 
 ipcMain.handle("openai-sideband-probe", async (_event, callId) => {
@@ -60,8 +71,11 @@ ipcMain.handle("openai-sideband-probe", async (_event, callId) => {
     });
     let output = "";
     worker.stdout.on("data", chunk => { output += String(chunk); });
-    worker.on("close", () => { try { resolve(JSON.parse(output.trim())); } catch { resolve({ attempted: true, pass: false, reason: "sideband worker produced no result" }); } });
-    setTimeout(() => worker.kill("SIGTERM"), 10_000);
+    const workerTimer = setTimeout(() => worker.kill("SIGTERM"), 10_000);
+    worker.on("close", () => {
+      clearTimeout(workerTimer);
+      try { resolve(JSON.parse(output.trim())); } catch { resolve({ attempted: true, pass: false, reason: "sideband worker produced no result" }); }
+    });
   });
 });
 
