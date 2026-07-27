@@ -1,7 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import { connectOpenCodeOperator, stableOperatorTarget } from "@overseer/opencode-operator";
+import {
+  connectOpenCodeOperator,
+  stableOperatorTarget,
+  type OperatorProfile,
+} from "@overseer/opencode-operator";
 import { createOperatorRuntime } from "./runtime.ts";
 
 type OperatorState = { sessionID: string };
@@ -10,6 +14,13 @@ function required(name: string): string {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required`);
   return value;
+}
+
+function operatorProfile(): OperatorProfile {
+  const profile = process.env.OVERSEER_OPERATOR_PROFILE ?? "development";
+  if (profile !== "development" && profile !== "release")
+    throw new Error("OVERSEER_OPERATOR_PROFILE must be development or release");
+  return profile;
 }
 
 function bearerMatches(request: Request, expected: string): boolean {
@@ -27,7 +38,7 @@ export async function main(): Promise<void> {
 
   const operator = await connectOpenCodeOperator(
     process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
-    stableOperatorTarget(directory, operatorState.sessionID),
+    stableOperatorTarget(directory, operatorState.sessionID, operatorProfile()),
   );
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });

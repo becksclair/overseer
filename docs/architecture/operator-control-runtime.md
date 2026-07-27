@@ -12,7 +12,7 @@
 - durable client acknowledgement cursors and explicit history deletion;
 - one integrated OpenCode operator task at a time.
 
-The production entrypoint requires `OVERSEER_CONTROL_TOKEN`, reads the existing operator session ID from `.overseer/operator.json`, verifies that the session is rooted in this project and configured for `overseer` on `openai/gpt-5.6-terra-fast` with the `medium` variant, and never creates a replacement thread.
+The production entrypoint requires `OVERSEER_CONTROL_TOKEN`, reads the existing operator session ID from `.overseer/operator.json`, verifies that the session is rooted in this project and configured for the active `overseer` profile, and never creates a replacement thread. Development currently uses `openai/gpt-5.6-terra` with the `low` variant on the normal tier. `OVERSEER_OPERATOR_PROFILE=release` explicitly selects `openai/gpt-5.6-terra-fast`, `medium`, on priority and requires a matching pinned thread identity.
 
 ## Dispatch and recovery contract
 

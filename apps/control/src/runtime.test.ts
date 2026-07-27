@@ -15,8 +15,8 @@ class FakeOperator {
     agent: "overseer",
     model: {
       providerID: "openai",
-      modelID: "gpt-5.6-terra-fast",
-      variant: "medium",
+      modelID: "gpt-5.6-terra",
+      variant: "low",
     },
   } as const;
   readonly client = {} as OpenCodeOperatorInterface["client"];

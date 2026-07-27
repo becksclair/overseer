@@ -1,17 +1,19 @@
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 
 export const OPERATOR_AGENT = "overseer" as const;
-export const OPERATOR_MODEL = {
-  providerID: "openai",
-  modelID: "gpt-5.6-terra-fast",
-  variant: "medium",
+export const OPERATOR_PROFILES = {
+  development: { providerID: "openai", modelID: "gpt-5.6-terra", variant: "low" },
+  release: { providerID: "openai", modelID: "gpt-5.6-terra-fast", variant: "medium" },
 } as const;
+export type OperatorProfile = keyof typeof OPERATOR_PROFILES;
+export type OperatorModel = (typeof OPERATOR_PROFILES)[OperatorProfile];
+export const OPERATOR_MODEL = OPERATOR_PROFILES.development;
 
 export type OperatorTarget = {
   directory: string;
   sessionID: string;
   agent: typeof OPERATOR_AGENT;
-  model: typeof OPERATOR_MODEL;
+  model: OperatorModel;
 };
 
 export type OperatorAction =
@@ -76,9 +78,13 @@ function dataOrThrow<T>(result: Response<T>, label: string): T {
 }
 
 /** The adapter must only bind to this persisted target; it never creates sessions. */
-export function stableOperatorTarget(directory: string, sessionID: string): OperatorTarget {
+export function stableOperatorTarget(
+  directory: string,
+  sessionID: string,
+  profile: OperatorProfile = "development",
+): OperatorTarget {
   if (!directory || !sessionID) throw new Error("directory and sessionID are required");
-  return { directory, sessionID, agent: OPERATOR_AGENT, model: OPERATOR_MODEL };
+  return { directory, sessionID, agent: OPERATOR_AGENT, model: OPERATOR_PROFILES[profile] };
 }
 
 export class OpenCodeOperator implements OpenCodeOperatorContract {

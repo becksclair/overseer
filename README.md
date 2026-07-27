@@ -66,15 +66,19 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 
 ## Operator configuration
 
-The first slice uses a stable, dedicated OpenCode thread in `/home/bex/projects/overseer`:
+Development and acceptance testing use the normal tier to conserve priority capacity:
 
 ```yaml
 operator:
   backend: opencode
-  model: openai/gpt-5.6-terra-fast
-  variant: medium
-  service_tier: priority
+  model: openai/gpt-5.6-terra
+  variant: low
+  service_tier: normal
 ```
+
+The release profile remains `openai/gpt-5.6-terra-fast`, variant `medium`, on the priority tier. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or tier.
+
+`overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
 
 The thread is verified by configured identity at startup, never inferred from title, recency, or current UI focus. `overseerd` reuses the existing OpenCode `1.18.7` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
 

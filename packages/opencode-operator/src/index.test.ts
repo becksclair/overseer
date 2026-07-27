@@ -3,6 +3,7 @@ import {
   OpenCodeOperator,
   OPERATOR_AGENT,
   OPERATOR_MODEL,
+  OPERATOR_PROFILES,
   stableOperatorTarget,
   type OperatorEvent,
 } from "./index.ts";
@@ -51,6 +52,10 @@ function fakeClient(events: unknown[] = []) {
 const target = stableOperatorTarget("/project", "s1");
 
 describe("OpenCode operator", () => {
+  test("selects development and release profiles explicitly", () => {
+    expect(stableOperatorTarget("/project", "s1").model).toBe(OPERATOR_PROFILES.development);
+    expect(stableOperatorTarget("/project", "s1", "release").model).toBe(OPERATOR_PROFILES.release);
+  });
   test("binds an existing session and reconciles accepted commands", async () => {
     const operator = await OpenCodeOperator.bind(fakeClient(), target);
     const first = await operator.dispatch({ kind: "prompt", text: "hello", commandId: "c1" });
@@ -97,7 +102,7 @@ describe("OpenCode operator", () => {
             model: {
               providerID: OPERATOR_MODEL.providerID,
               modelID: OPERATOR_MODEL.modelID,
-              variant: "low",
+              variant: "medium",
             },
           },
           parts: [],
