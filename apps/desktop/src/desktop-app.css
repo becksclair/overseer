@@ -179,7 +179,8 @@ button {
   border-color: #8f8af66b;
 }
 
-.approval {
+.approval,
+.question {
   display: none;
   gap: 9px;
   padding: 12px;
@@ -188,14 +189,48 @@ button {
   background: #2b1c342e;
 }
 
-.approval[data-visible="true"] {
+.approval[data-visible="true"],
+.question[data-visible="true"] {
   display: grid;
 }
 
-.approval p {
+.approval p,
+.question p {
   margin: 0;
   font-size: 13px;
   line-height: 1.45;
+}
+
+.question fieldset {
+  border: 0;
+  margin: 14px 0 0;
+  padding: 0;
+}
+
+.question legend {
+  font-weight: 650;
+}
+
+.question-option {
+  align-items: flex-start;
+  cursor: pointer;
+  display: flex;
+  gap: 9px;
+  margin-top: 9px;
+}
+
+.question-option input {
+  margin-top: 3px;
+}
+
+.question-custom {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  margin-top: 10px;
+  padding: 10px 12px;
+  width: 100%;
 }
 
 @media (max-height: 660px) {

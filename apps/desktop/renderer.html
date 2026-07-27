@@ -35,6 +35,15 @@
       </section>
 
       <section class="composer">
+        <form class="question" id="question" data-visible="false">
+          <span class="eyebrow">Operator needs your answer</span>
+          <div id="question-fields"></div>
+          <div class="approval-actions">
+            <button class="button button--primary" id="question-submit" type="submit">
+              Send answer
+            </button>
+          </div>
+        </form>
         <div class="approval" id="approval" data-visible="false">
           <span class="eyebrow">Operator approval required</span>
           <p id="approval-prompt"></p>

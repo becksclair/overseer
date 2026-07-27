@@ -26,6 +26,9 @@ const activityLabel = element<HTMLElement>("#activity-label");
 const timeline = element<HTMLElement>("#timeline");
 const taskForm = element<HTMLFormElement>("#task-form");
 const taskInput = element<HTMLInputElement>("#task-input");
+const questionForm = element<HTMLFormElement>("#question");
+const questionFields = element<HTMLElement>("#question-fields");
+const questionSubmit = element<HTMLButtonElement>("#question-submit");
 const approval = element<HTMLElement>("#approval");
 const approvalPrompt = element<HTMLElement>("#approval-prompt");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
@@ -37,6 +40,14 @@ const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
 let identity: ControlIdentity | undefined;
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
+let pendingQuestion:
+  | {
+      questionId: string;
+      taskId: string;
+      questions: Extract<EventEnvelope, { type: "TaskQuestion" }>["payload"]["questions"];
+    }
+  | undefined;
+let questionSubmitting = false;
 let running = false;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
@@ -82,6 +93,51 @@ function entry(label: string, text: string, kind: "voice" | "operator" | "error"
   item.append(heading, content);
   timeline.append(item);
   timeline.scrollTop = timeline.scrollHeight;
+}
+
+function renderQuestion() {
+  questionFields.replaceChildren();
+  questionSubmit.disabled = questionSubmitting;
+  if (!pendingQuestion) {
+    questionForm.dataset.visible = "false";
+    return;
+  }
+  pendingQuestion.questions.forEach((question, index) => {
+    const fieldset = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = question.header || question.question;
+    fieldset.append(legend);
+    if (question.header) {
+      const prompt = document.createElement("p");
+      prompt.textContent = question.question;
+      fieldset.append(prompt);
+    }
+    const inputType = question.multiple ? "checkbox" : "radio";
+    for (const option of question.options) {
+      const label = document.createElement("label");
+      label.className = "question-option";
+      const input = document.createElement("input");
+      input.type = inputType;
+      input.name = `question-${index}`;
+      input.value = option.label;
+      const text = document.createElement("span");
+      text.textContent = option.description
+        ? `${option.label} — ${option.description}`
+        : option.label;
+      label.append(input, text);
+      fieldset.append(label);
+    }
+    if (question.custom || question.options.length === 0) {
+      const input = document.createElement("input");
+      input.className = "question-custom";
+      input.name = `question-${index}-custom`;
+      input.placeholder = "Your answer…";
+      input.autocomplete = "off";
+      fieldset.append(input);
+    }
+    questionFields.append(fieldset);
+  });
+  questionForm.dataset.visible = "true";
 }
 
 function frequencyBands(analyser: AnalyserNode | undefined): VoiceOrbAudioBands {
@@ -229,6 +285,10 @@ function clearTaskState(taskId: string | undefined) {
     pendingApproval = undefined;
     approval.dataset.visible = "false";
   }
+  if (pendingQuestion?.taskId === taskId) {
+    pendingQuestion = undefined;
+    renderQuestion();
+  }
   if (activeTaskId !== taskId) return;
   activeTaskId = undefined;
   cancelButton.disabled = true;
@@ -254,6 +314,14 @@ function handleControlEvent(event: EventEnvelope) {
       break;
     case "TaskQuestion":
       entry("Question", event.payload.prompt, "operator");
+      if (event.taskId) {
+        pendingQuestion = {
+          questionId: event.payload.questionId,
+          taskId: event.taskId,
+          questions: event.payload.questions,
+        };
+        renderQuestion();
+      }
       break;
     case "TaskApprovalRequired":
       if (event.taskId) {
@@ -586,6 +654,43 @@ async function answerApproval(decision: "approve" | "deny") {
 
 approveButton.addEventListener("click", () => void answerApproval("approve").catch(showError));
 denyButton.addEventListener("click", () => void answerApproval("deny").catch(showError));
+
+async function answerQuestion() {
+  if (!pendingQuestion || questionSubmitting) return;
+  const pending = pendingQuestion;
+  const data = new FormData(questionForm);
+  const answers = pending.questions.map((_, index) => {
+    const selected = data.getAll(`question-${index}`).map(String);
+    const custom = String(data.get(`question-${index}-custom`) ?? "").trim();
+    return custom ? [...selected, custom] : selected;
+  });
+  if (answers.some((answer) => answer.length === 0)) {
+    throw new Error("Answer every operator question before sending");
+  }
+  questionSubmitting = true;
+  questionSubmit.disabled = true;
+  try {
+    await sendCommand(
+      "QuestionRespond",
+      { questionId: pending.questionId, answers },
+      pending.taskId,
+    );
+    if (
+      pendingQuestion?.questionId === pending.questionId &&
+      pendingQuestion.taskId === pending.taskId
+    ) {
+      pendingQuestion = undefined;
+    }
+  } finally {
+    questionSubmitting = false;
+    renderQuestion();
+  }
+}
+
+questionForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void answerQuestion().catch(showError);
+});
 
 type VoiceHarnessWindow = Window & {
   overseerInjectHarnessAudio?: (encodedWav: string) => Promise<void>;

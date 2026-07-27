@@ -50,7 +50,7 @@ Each scenario needs an outcome-specific oracle. The spoken transcript is support
 | Casual turn                   | Semantic spoken response; no operator task accepted                                                                                                               |
 | Read-only delegation          | One correlated handoff, `TaskAccepted`, finalized operator result, terminal task event, and faithful spoken delivery                                              |
 | Mutating delegation           | One correlated handoff, no mutation before any required approval, durable authoritative outcome, and no invented completion                                       |
-| Operator question or approval | Verbatim prompt and correlated response; voice alone never counts as approval                                                                                     |
+| Operator question or approval | Structured/verbatim prompt and correlated explicit UI response; voice alone never answers or approves                                                             |
 | Consult-assisted result       | Consult is invoked through the backend contract; read-only memory boundary holds; only the normalized user-visible result reaches durable history                 |
 | VAD boundaries                | Controlled speech/silence fixture produces the expected turn boundaries with measured timestamps and no false extra delegation                                    |
 | Barge-in                      | Second utterance begins at a known playback offset; captured output stops within the asserted window; accepted backend work continues unless separately cancelled |
