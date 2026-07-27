@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 
 type Discovery = {
   openai_base_url: string;
@@ -38,6 +39,17 @@ type DesktopResult = {
     correlated: boolean;
     spokenAfterDurable: boolean;
   };
+  approval?: {
+    accepted: number;
+    required: number;
+    responses: number;
+    completed: number;
+    correlated: boolean;
+    promptPreserved: boolean;
+    ordered: boolean;
+    markerAbsentBeforeApproval: boolean;
+    markerExistsAfterApproval: boolean;
+  };
   stage?: string;
   error?: string;
 };
@@ -54,15 +66,23 @@ if (
   scenario !== "casual-answer" &&
   scenario !== "read-only-delegation" &&
   scenario !== "barge-in-delegation" &&
-  scenario !== "backend-cancellation"
+  scenario !== "backend-cancellation" &&
+  scenario !== "approval-delegation"
 )
   throw new Error(`Unsupported voice scenario: ${scenario}`);
+const approvalMarker = join(
+  process.cwd(),
+  ".overseer",
+  `approval-${process.pid}-${crypto.randomUUID()}`,
+);
 const prompt =
-  scenario === "backend-cancellation"
-    ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
-    : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-      ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
-      : "What number comes immediately after seven? Answer briefly.";
+  scenario === "approval-delegation"
+    ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
+    : scenario === "backend-cancellation"
+      ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
+      : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+        ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+        : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
@@ -75,6 +95,10 @@ const sinkName = `overseer_kate_${process.pid}`;
 const monitorName = `${sinkName}.monitor`;
 const port = 18_000 + (process.pid % 1_000);
 const controlToken = crypto.randomUUID();
+const operatorState = join(temporary, "operator.json");
+const openCodeUrl = process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595";
+const openCodeClient = createOpencodeClient({ baseUrl: openCodeUrl, directory: process.cwd() });
+let harnessSessionId: string | undefined;
 let sinkModule: string | undefined;
 let control: ChildProcess | undefined;
 let capture: ChildProcess | undefined;
@@ -86,10 +110,16 @@ let sinkRouter: Promise<void> | undefined;
 let loopbackSinkId: string | undefined;
 const movedSinkInputs = new Map<string, string>();
 let sinkRouteAttempts = 0;
+const cleanupErrors: string[] = [];
 
 function enterStage(next: string): void {
   stage = next;
   console.error(JSON.stringify({ stage }));
+}
+
+function recordCleanupError(operation: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : (JSON.stringify(error) ?? String(error));
+  cleanupErrors.push(`${operation}: ${detail.slice(0, 500)}`);
 }
 
 function discoveryPath(): string {
@@ -346,11 +376,13 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
     .replaceAll(/[^A-Z0-9]+/g, " ")
     .trim();
   const matches =
-    scenario === "backend-cancellation"
-      ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
-      : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-        ? /(^| )BUN( |$)/.test(normalized)
-        : /(^| )(EIGHT|8)( |$)/.test(normalized);
+    scenario === "approval-delegation"
+      ? /(^| )APPROVED( |$)/.test(normalized)
+      : scenario === "backend-cancellation"
+        ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
+        : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+          ? /(^| )BUN( |$)/.test(normalized)
+          : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
 }
 
@@ -440,6 +472,23 @@ try {
   await Bun.sleep(250);
 
   enterStage("start-control-service");
+  if (scenario === "approval-delegation") {
+    const created = await openCodeClient.session.create({
+      directory: process.cwd(),
+      title: "Overseer approval voice acceptance",
+      agent: "overseer",
+      model: { providerID: "openai", id: "gpt-5.6-terra", variant: "low" },
+      metadata: { purpose: "overseer-disposable-approval-acceptance" },
+    });
+    if (created.error || !created.data?.id)
+      throw new Error(
+        `unable to create approval harness session: ${JSON.stringify(created.error)}`,
+      );
+    harnessSessionId = created.data.id;
+    await writeFile(operatorState, `${JSON.stringify({ sessionID: harnessSessionId })}\n`, {
+      mode: 0o600,
+    });
+  }
   control = spawn("bun", ["run", "apps/control/src/main.ts"], {
     cwd: process.cwd(),
     stdio: ["ignore", "pipe", "pipe"],
@@ -449,6 +498,7 @@ try {
       OVERSEER_DATABASE: join(temporary, "overseer.sqlite"),
       OVERSEER_HOST: "127.0.0.1",
       OVERSEER_PORT: String(port),
+      ...(harnessSessionId ? { OVERSEER_OPERATOR_STATE: operatorState } : {}),
     },
   });
   await waitForOutput(control, /overseerd listening/, 15_000);
@@ -469,6 +519,7 @@ try {
       ...(scenario === "backend-cancellation"
         ? [`--secondary-fixture=${cancellationFixture}`]
         : []),
+      ...(scenario === "approval-delegation" ? [`--approval-marker=${approvalMarker}`] : []),
       `--audio-fixture=${inputFixture}%noloop`,
     ],
     {
@@ -484,7 +535,7 @@ try {
   );
   const desktopResult = await waitForDesktopResult(
     desktop,
-    scenario === "backend-cancellation" ? 160_000 : 90_000,
+    scenario === "backend-cancellation" || scenario === "approval-delegation" ? 180_000 : 90_000,
   );
   if (!desktopResult.pass)
     throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
@@ -516,6 +567,7 @@ try {
         delegation: desktopResult.delegation,
         bargeIn: desktopResult.bargeIn,
         cancellation: desktopResult.cancellation,
+        approval: desktopResult.approval,
         audibleStop,
         sinkRouteAttempts,
         sinkInputsRouted: movedSinkInputs.size,
@@ -543,8 +595,33 @@ try {
   await stopChild(desktop, "SIGTERM").catch(() => {});
   await stopChild(capture, "SIGINT").catch(() => {});
   await stopChild(control, "SIGTERM").catch(() => {});
+  if (harnessSessionId) {
+    try {
+      const aborted = await openCodeClient.session.abort({
+        directory: process.cwd(),
+        sessionID: harnessSessionId,
+      });
+      if (aborted.error) recordCleanupError("session.abort", aborted.error);
+    } catch (error) {
+      recordCleanupError("session.abort", error);
+    }
+    try {
+      const deleted = await openCodeClient.session.delete({
+        directory: process.cwd(),
+        sessionID: harnessSessionId,
+      });
+      if (deleted.error) recordCleanupError("session.delete", deleted.error);
+    } catch (error) {
+      recordCleanupError("session.delete", error);
+    }
+  }
   if (sinkModule) spawnSync("pactl", ["unload-module", sinkModule]);
   if (process.env.OVERSEER_KEEP_VOICE_FIXTURES !== "1")
     await rm(temporary, { recursive: true, force: true });
   else console.error(`Retained loopback artifacts at ${temporary}`);
+  await rm(approvalMarker, { force: true });
+  if (cleanupErrors.length > 0) {
+    console.error(JSON.stringify({ stage: "cleanup", errors: cleanupErrors }));
+    process.exitCode = 1;
+  }
 }

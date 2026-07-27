@@ -324,6 +324,16 @@ function handleRealtime(raw: string) {
     return;
   }
   const type = typeof event.type === "string" ? event.type : "";
+  if (type === "error") {
+    const realtimeError = event.error as { message?: unknown } | undefined;
+    entry(
+      "Realtime error",
+      typeof realtimeError?.message === "string"
+        ? realtimeError.message
+        : "Realtime request failed",
+      "error",
+    );
+  }
   if (type === "input_audio_buffer.speech_started") {
     document.documentElement.dataset.harnessSpeechStarted = String(performance.now());
     document.documentElement.dataset.harnessSpeechStartedEpoch = String(Date.now());
