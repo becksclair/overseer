@@ -1,19 +1,18 @@
 {
   "name": "overseer",
   "private": true,
-  "packageManager": "bun@1.3.14",
   "workspaces": [
     "apps/*",
     "packages/*"
   ],
   "scripts": {
     "build": "bun run --filter '*' build",
-    "check": "bun run lint && bun run typecheck && bun test",
+    "check": "bun run format:check && bun run lint && bun run typecheck && bun test",
     "format": "oxfmt -c .oxfmtrc.json .",
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
     "lint": "oxlint -c .oxlintrc.json .",
     "lint:fix": "oxlint -c .oxlintrc.json --fix .",
-    "typecheck": "tsc -b",
+    "typecheck": "node_modules/@typescript/native/bin/tsc -b",
     "spike:environment": "bun run spikes/environment.ts",
     "spike:opencode": "bun run spikes/opencode-contract.ts",
     "spike:opencode-control": "bun run spikes/opencode-control.ts",
@@ -28,9 +27,11 @@
   "devDependencies": {
     "@opencode-ai/sdk": "1.18.7",
     "@types/bun": "1.3.14",
+    "@typescript/native": "npm:typescript@7.0.2",
     "oxfmt": "0.60.0",
     "oxlint": "1.75.0",
     "playwright-core": "1.62.0",
-    "typescript": "7.0.2"
-  }
+    "typescript": "6.0.3"
+  },
+  "packageManager": "bun@1.3.14"
 }

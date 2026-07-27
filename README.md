@@ -53,14 +53,14 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 
 ## Authority boundaries
 
-| Concern | Authority |
-|---|---|
-| Audio, playback, mute, and platform lifecycle | Active client |
-| Turn-taking, barge-in, acknowledgement, and spoken delivery | Selected realtime provider |
-| Consequential task interpretation and planning | OpenCode operator |
-| Tools, mutations, artifacts, approvals, and completion status | OpenCode operator |
-| Identity, ordering, replay, correlation, pairing, and history | `overseerd` |
-| Durable autobiographical memory | Honcho through explicit promotion policy |
+| Concern                                                       | Authority                                |
+| ------------------------------------------------------------- | ---------------------------------------- |
+| Audio, playback, mute, and platform lifecycle                 | Active client                            |
+| Turn-taking, barge-in, acknowledgement, and spoken delivery   | Selected realtime provider               |
+| Consequential task interpretation and planning                | OpenCode operator                        |
+| Tools, mutations, artifacts, approvals, and completion status | OpenCode operator                        |
+| Identity, ordering, replay, correlation, pairing, and history | `overseerd`                              |
+| Durable autobiographical memory                               | Honcho through explicit promotion policy |
 
 `overseerd` is not another reasoning agent. It transports and normalizes decisions; it does not interpret intent, choose tools, approve actions, or rewrite outcomes. OpenCode approval requests are mirrored verbatim in Overseer, and voice alone never constitutes approval.
 
@@ -80,18 +80,19 @@ The thread is verified by configured identity at startup, never inferred from ti
 
 ## Technology stack
 
-| Layer | Choice |
-|---|---|
-| Repository and runtime | Bun workspaces with exact dependency pins |
-| Language | Strict TypeScript; Java only at the current Android-native boundary |
-| Shared UI | React and Vite |
-| Desktop | Electron |
-| Android | Capacitor 8 with focused native plugins where WebView behavior is insufficient |
-| Control service | Bun HTTP/WebSocket service |
-| Persistence | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions |
-| Protocol validation | Zod discriminated unions |
-| OpenCode integration | Exact-pinned `@opencode-ai/sdk` `1.18.7` behind an adapter |
-| Tests | Bun tests plus focused Electron, protocol, service, and physical-device integration tests |
+| Layer                  | Choice                                                                                    |
+| ---------------------- | ----------------------------------------------------------------------------------------- |
+| Repository and runtime | Bun workspaces with exact dependency pins                                                 |
+| Language               | Strict TypeScript; Java only at the current Android-native boundary                       |
+| Quality toolchain      | Oxlint, Oxfmt, and native TypeScript 7; TypeScript 6 API only for Capacitor tooling       |
+| Shared UI              | React and Vite                                                                            |
+| Desktop                | Electron                                                                                  |
+| Android                | Capacitor 8 with focused native plugins where WebView behavior is insufficient            |
+| Control service        | Bun HTTP/WebSocket service                                                                |
+| Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions       |
+| Protocol validation    | Zod discriminated unions                                                                  |
+| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.7` behind an adapter                                |
+| Tests                  | Bun tests plus focused Electron, protocol, service, and physical-device integration tests |
 
 Plain SQLite is an accepted first-slice tradeoff: app-level history encryption is deferred, but the storage boundary must permit migration later.
 
