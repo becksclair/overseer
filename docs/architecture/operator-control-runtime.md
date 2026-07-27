@@ -43,6 +43,12 @@ Cancellation, approval replies, and question answers use a second durable action
 
 OpenCode questions retain the SDK's ordered multi-question structure. `TaskQuestion` carries the request ID and each question's header, prompt, options, multiple-selection flag, and custom-answer flag. The desktop renders an explicit form and submits `QuestionRespond { questionId, answers: string[][] }`; each outer answer entry corresponds to the question at the same index. The voice model can surface that work is waiting, but has no question-response or approval tool and cannot submit on the user's behalf.
 
+### Question-ID authority decision
+
+OpenCode remains authoritative for whether a question ID is outstanding, stale, or already answered. Overseer deliberately does not maintain a second outstanding-question registry: the current authenticated, single-operator topology already fences session and active-task identity, the desktop prevents ordinary duplicate submission, the durable action lane prevents unsafe retry after an indeterminate dispatch, and OpenCode rejects invalid or consumed request IDs. An in-memory allowlist would become incorrect across restart or event-order gaps, while durable local consumption would not close the crash window where OpenCode accepts a reply before Overseer records completion.
+
+Reconsider a durable answered-question projection only when a concrete requirement needs it: multiple answering clients or daemon workers, per-client answering authority, authoritative outstanding/answered state after reconnect, measured stale-reply failures, provider question-status reconciliation, or a locally queryable interaction history. If that happens, prefer an authoritative normalized answered event after observed provider acceptance and derive outstanding/answered/indeterminate state from events plus the existing action ledger; add a separate interaction table only when atomic claims across independent actors are required.
+
 Every OpenCode prompt carries the stable Overseer command ID as a correlation marker. This is forward compatibility for later reconciliation, not evidence that provider-history lookup is currently authoritative.
 
 ## Normalization and trust boundary
