@@ -14,40 +14,48 @@ const base = {
 
 describe("protocol envelopes", () => {
   test("accepts a versioned client command without a sequence", () => {
-    expect(parseCommandEnvelope({
-      ...base,
-      commandId: "command-1",
-      type: "SessionResume",
-      payload: { afterSequence: 4 },
-    }).type).toBe("SessionResume");
+    expect(
+      parseCommandEnvelope({
+        ...base,
+        commandId: "command-1",
+        type: "SessionResume",
+        payload: { afterSequence: 4 },
+      }).type,
+    ).toBe("SessionResume");
   });
 
   test("rejects a client-assigned event sequence", () => {
-    expect(() => parseCommandEnvelope({
-      ...base,
-      commandId: "command-1",
-      sequence: 5,
-      type: "SessionStart",
-      payload: {},
-    })).toThrow();
+    expect(() =>
+      parseCommandEnvelope({
+        ...base,
+        commandId: "command-1",
+        sequence: 5,
+        type: "SessionStart",
+        payload: {},
+      }),
+    ).toThrow();
   });
 
   test("accepts a server event with a positive sequence", () => {
-    expect(parseEventEnvelope({
-      ...base,
-      sequence: 1,
-      type: "SessionReady",
-      payload: { owner: "android", resumed: false },
-    }).sequence).toBe(1);
+    expect(
+      parseEventEnvelope({
+        ...base,
+        sequence: 1,
+        type: "SessionReady",
+        payload: { owner: "android", resumed: false },
+      }).sequence,
+    ).toBe(1);
   });
 
   test("rejects consult traffic marked ingestion-eligible", () => {
-    expect(() => parseEventEnvelope({
-      ...base,
-      source: "consult",
-      sequence: 1,
-      type: "AssistantTurnFinal",
-      payload: { turnId: "turn-1", text: "private consultation" },
-    })).toThrow("Consult traffic must be excluded from ingestion");
+    expect(() =>
+      parseEventEnvelope({
+        ...base,
+        source: "consult",
+        sequence: 1,
+        type: "AssistantTurnFinal",
+        payload: { turnId: "turn-1", text: "private consultation" },
+      }),
+    ).toThrow("Consult traffic must be excluded from ingestion");
   });
 });

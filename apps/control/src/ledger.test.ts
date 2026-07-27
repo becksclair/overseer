@@ -17,10 +17,7 @@ function databasePath(): string {
   return join(directory, "overseer.sqlite");
 }
 
-function command(
-  epoch: number,
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
+function command(epoch: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     protocolVersion: 1,
     sessionId: "session-1",
@@ -55,15 +52,21 @@ describe("SQLite ledger", () => {
     const ledger = new Ledger(path);
     const epoch = ledger.beginConnection("session-1", "openai", "android");
     let visibleDuringPublish = false;
-    ledger.appendEvent("session-1", epoch, {
-      eventId: "ready-1",
-      source: "system",
-      ingestionPolicy: "eligible",
-      type: "SessionReady",
-      payload: { owner: "android", resumed: false },
-    }, (published) => {
-      visibleDuringPublish = ledger.replay("session-1", 0).events[0]?.eventId === published.eventId;
-    });
+    ledger.appendEvent(
+      "session-1",
+      epoch,
+      {
+        eventId: "ready-1",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionReady",
+        payload: { owner: "android", resumed: false },
+      },
+      (published) => {
+        visibleDuringPublish =
+          ledger.replay("session-1", 0).events[0]?.eventId === published.eventId;
+      },
+    );
     ledger.appendEvent("session-1", epoch, {
       eventId: "turn-1",
       source: "android",
@@ -102,20 +105,26 @@ describe("SQLite ledger", () => {
     expect(duplicate.duplicate).toBeTrue();
     expect(duplicate.outcome).toEqual(first.outcome);
     expect(ledger.replay("session-1", 0).events).toHaveLength(1);
-    expect(() => ledger.commitCommand(command(epoch, { payload: { instruction: "Different" } }))).toThrow("command_id_reuse");
+    expect(() =>
+      ledger.commitCommand(command(epoch, { payload: { instruction: "Different" } })),
+    ).toThrow("command_id_reuse");
     ledger.close();
   });
 
   test("rolls back sequence allocation when event validation fails", () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.beginConnection("session-1", "openai", "android");
-    expect(() => ledger.commitCommand(command(epoch), () => [{
-      eventId: "invalid-task-event",
-      source: "operator",
-      ingestionPolicy: "eligible",
-      type: "TaskAccepted",
-      payload: { title: "Missing task ID" },
-    }])).toThrow("requires taskId");
+    expect(() =>
+      ledger.commitCommand(command(epoch), () => [
+        {
+          eventId: "invalid-task-event",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          payload: { title: "Missing task ID" },
+        },
+      ]),
+    ).toThrow("requires taskId");
     expect(ledger.replay("session-1", 0).events).toEqual([]);
     const committed = ledger.appendEvent("session-1", epoch, {
       eventId: "ready-after-rollback",
@@ -134,13 +143,15 @@ describe("SQLite ledger", () => {
     const firstEpoch = ledger.beginConnection("session-1", "openai", "android");
     const secondEpoch = ledger.beginConnection("session-1", "openai", "desktop");
     expect(secondEpoch).toBe(firstEpoch + 1);
-    expect(() => ledger.appendEvent("session-1", firstEpoch, {
-      eventId: "stale",
-      source: "openai",
-      ingestionPolicy: "eligible",
-      type: "SessionReady",
-      payload: { owner: "desktop", resumed: true },
-    })).toThrow("Stale connection epoch");
+    expect(() =>
+      ledger.appendEvent("session-1", firstEpoch, {
+        eventId: "stale",
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type: "SessionReady",
+        payload: { owner: "desktop", resumed: true },
+      }),
+    ).toThrow("Stale connection epoch");
     ledger.appendEvent("session-1", secondEpoch, {
       eventId: "current",
       source: "system",
@@ -173,14 +184,20 @@ describe("SQLite ledger", () => {
     expect(first.outcome.deletionEvents?.[0]?.type).toBe("HistoryDeleted");
     expect(duplicate.outcome).toEqual(first.outcome);
     expect(() => ledger.replay("session-1", 0)).toThrow("Deleted session");
-    expect(() => ledger.beginConnection("session-1", "openai", "android")).toThrow("cannot be reused");
-    const receipt = ledger.database.query<{ envelope_json: string | null }, [string]>(`
+    expect(() => ledger.beginConnection("session-1", "openai", "android")).toThrow(
+      "cannot be reused",
+    );
+    const receipt = ledger.database
+      .query<{ envelope_json: string | null }, [string]>(`
       SELECT envelope_json FROM command_receipts WHERE command_id = ?
-    `).get("command-1");
+    `)
+      .get("command-1");
     expect(receipt?.envelope_json).toBeNull();
-    const deletionReceipt = ledger.database.query<{ envelope_json: string | null }, [string]>(`
+    const deletionReceipt = ledger.database
+      .query<{ envelope_json: string | null }, [string]>(`
       SELECT envelope_json FROM command_receipts WHERE command_id = ?
-    `).get("delete-command-1");
+    `)
+      .get("delete-command-1");
     expect(deletionReceipt?.envelope_json).toBeNull();
     ledger.close();
   });
@@ -198,7 +215,9 @@ describe("SQLite ledger", () => {
     });
     const result = ledger.commitCommand(deletion);
     expect(result.outcome.deletionEvents).toHaveLength(2);
-    expect(() => ledger.beginConnection("session-2", "gemini", "desktop")).toThrow("cannot be reused");
+    expect(() => ledger.beginConnection("session-2", "gemini", "desktop")).toThrow(
+      "cannot be reused",
+    );
     expect(ledger.beginConnection("session-3", "openai", "android")).toBe(1);
     expect(ledger.commitCommand(deletion).outcome).toEqual(result.outcome);
     ledger.close();
@@ -207,17 +226,24 @@ describe("SQLite ledger", () => {
   test("refuses to persist consult events", () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.beginConnection("session-1", "openai", "android");
-    expect(() => ledger.appendEvent("session-1", epoch, {
-      eventId: "consult-1",
-      source: "consult",
-      ingestionPolicy: "exclude",
-      type: "AssistantTurnFinal",
-      payload: { turnId: "turn-1", text: "private" },
-    })).toThrow("Consult events are not persisted");
-    expect(() => ledger.commitCommand(command(epoch, {
-      source: "consult",
-      ingestionPolicy: "exclude",
-    }), () => [accepted("consult-derived-1")])).toThrow("Consult commands are not persisted");
+    expect(() =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: "consult-1",
+        source: "consult",
+        ingestionPolicy: "exclude",
+        type: "AssistantTurnFinal",
+        payload: { turnId: "turn-1", text: "private" },
+      }),
+    ).toThrow("Consult events are not persisted");
+    expect(() =>
+      ledger.commitCommand(
+        command(epoch, {
+          source: "consult",
+          ingestionPolicy: "exclude",
+        }),
+        () => [accepted("consult-derived-1")],
+      ),
+    ).toThrow("Consult commands are not persisted");
     expect(ledger.replay("session-1", 0).events).toEqual([]);
     ledger.close();
   });

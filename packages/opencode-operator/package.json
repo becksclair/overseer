@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "exports": "./src/index.ts",
-  "scripts": { "build": "tsc -b", "typecheck": "tsc -b" },
-  "dependencies": { "@opencode-ai/sdk": "1.18.7" }
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@opencode-ai/sdk": "1.18.7"
+  }
 }

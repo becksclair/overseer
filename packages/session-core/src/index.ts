@@ -48,7 +48,8 @@ function taskFor(state: SessionState, event: EventEnvelope): TaskState {
   if (event.taskId === undefined) throw new Error(`${event.type} is missing taskId`);
   const existing = state.tasks[event.taskId];
   if (existing !== undefined) return existing;
-  if (event.type !== "TaskAccepted") throw new Error(`${event.type} references unknown task ${event.taskId}`);
+  if (event.type !== "TaskAccepted")
+    throw new Error(`${event.type} references unknown task ${event.taskId}`);
   return { id: event.taskId, status: "accepted", progress: [], artifacts: [] };
 }
 
@@ -61,14 +62,18 @@ function mutableTaskFor(state: SessionState, event: EventEnvelope): TaskState {
 }
 
 export function reduceSession(state: SessionState, event: EventEnvelope): SessionState {
-  if (event.sessionId !== state.sessionId) throw new Error(`Event belongs to session ${event.sessionId}`);
-  if (event.provider !== state.provider) throw new Error(`Provider changed from ${state.provider} to ${event.provider}`);
+  if (event.sessionId !== state.sessionId)
+    throw new Error(`Event belongs to session ${event.sessionId}`);
+  if (event.provider !== state.provider)
+    throw new Error(`Provider changed from ${state.provider} to ${event.provider}`);
   if (event.sequence <= state.lastSequence) return state;
   if (event.sequence !== state.lastSequence + 1) {
     throw new Error(`Sequence gap: expected ${state.lastSequence + 1}, received ${event.sequence}`);
   }
   if (event.connectionEpoch < state.connectionEpoch) {
-    throw new Error(`Stale connection epoch ${event.connectionEpoch}; current epoch is ${state.connectionEpoch}`);
+    throw new Error(
+      `Stale connection epoch ${event.connectionEpoch}; current epoch is ${state.connectionEpoch}`,
+    );
   }
 
   const next: SessionState = {
@@ -104,7 +109,11 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
     }
     case "TaskProgress": {
       const task = mutableTaskFor(next, event);
-      next.tasks[task.id] = { ...task, status: "active", progress: [...task.progress, event.payload.message] };
+      next.tasks[task.id] = {
+        ...task,
+        status: "active",
+        progress: [...task.progress, event.payload.message],
+      };
       return next;
     }
     case "TaskQuestion": {
@@ -121,7 +130,11 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
       next.tasks[task.id] = {
         ...task,
         status: "waiting",
-        approval: { id: event.payload.approvalId, prompt: event.payload.prompt, choices: event.payload.choices },
+        approval: {
+          id: event.payload.approvalId,
+          prompt: event.payload.prompt,
+          choices: event.payload.choices,
+        },
       };
       return next;
     }
@@ -129,12 +142,15 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
       const task = mutableTaskFor(next, event);
       next.tasks[task.id] = {
         ...task,
-        artifacts: [...task.artifacts, {
-          id: event.payload.artifactId,
-          kind: event.payload.kind,
-          uri: event.payload.uri,
-          title: event.payload.title,
-        }],
+        artifacts: [
+          ...task.artifacts,
+          {
+            id: event.payload.artifactId,
+            kind: event.payload.kind,
+            uri: event.payload.uri,
+            title: event.payload.title,
+          },
+        ],
       };
       return next;
     }
@@ -169,6 +185,10 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
   }
 }
 
-export function replaySession(sessionId: string, provider: Provider, events: readonly EventEnvelope[]): SessionState {
+export function replaySession(
+  sessionId: string,
+  provider: Provider,
+  events: readonly EventEnvelope[],
+): SessionState {
   return events.reduce(reduceSession, initialSessionState(sessionId, provider));
 }

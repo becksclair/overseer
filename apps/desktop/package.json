@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "main": "main.cjs",
-  "scripts": { "start": "electron .", "spike": "bun run ../../spikes/desktop-openai-electron.ts" },
-  "devDependencies": { "electron": "42.3.0" }
+  "scripts": {
+    "start": "electron .",
+    "spike": "bun run ../../spikes/desktop-openai-electron.ts"
+  },
+  "devDependencies": {
+    "electron": "42.3.0"
+  }
 }

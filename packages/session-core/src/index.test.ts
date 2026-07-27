@@ -37,10 +37,15 @@ describe("session reducer", () => {
     const ready = event(1, { type: "SessionReady", payload: { owner: "android", resumed: false } });
     const state = reduceSession(initialSessionState("session-1", "openai"), ready);
     expect(reduceSession(state, ready)).toBe(state);
-    expect(() => reduceSession(state, event(3, {
-      type: "UserTurnFinal",
-      payload: { turnId: "turn-1", text: "gap" },
-    }))).toThrow("Sequence gap");
+    expect(() =>
+      reduceSession(
+        state,
+        event(3, {
+          type: "UserTurnFinal",
+          payload: { turnId: "turn-1", text: "gap" },
+        }),
+      ),
+    ).toThrow("Sequence gap");
   });
 
   test("deletion removes replayable history and records a tombstoned state", () => {
@@ -66,7 +71,10 @@ describe("session reducer", () => {
       { type: "TaskProgress", payload: { message: "Late" } },
       { type: "TaskQuestion", payload: { questionId: "q-1", prompt: "Late?" } },
       { type: "TaskApprovalRequired", payload: { approvalId: "a-1", prompt: "Late?" } },
-      { type: "TaskArtifact", payload: { artifactId: "artifact-1", kind: "file", uri: "/tmp/late" } },
+      {
+        type: "TaskArtifact",
+        payload: { artifactId: "artifact-1", kind: "file", uri: "/tmp/late" },
+      },
     ];
     for (const terminal of terminals) {
       const finalized = replaySession("session-1", "openai", [
@@ -74,8 +82,9 @@ describe("session reducer", () => {
         event(2, { ...terminal, taskId: "task-1" }),
       ]);
       for (const mutation of mutations) {
-        expect(() => reduceSession(finalized, event(3, { ...mutation, taskId: "task-1" })))
-          .toThrow("cannot mutate terminal task");
+        expect(() => reduceSession(finalized, event(3, { ...mutation, taskId: "task-1" }))).toThrow(
+          "cannot mutate terminal task",
+        );
       }
     }
   });

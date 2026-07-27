@@ -19,7 +19,10 @@ localStorage.setItem("overseer-spike-boots", String(boots));
 platform.textContent = `${Capacitor.getPlatform()} / native=${Capacitor.isNativePlatform()} / boot=${boots}`;
 
 document.addEventListener("visibilitychange", () => {
-  localStorage.setItem("overseer-last-visibility", `${document.visibilityState}:${new Date().toISOString()}`);
+  localStorage.setItem(
+    "overseer-last-visibility",
+    `${document.visibilityState}:${new Date().toISOString()}`,
+  );
 });
 
 microphone.addEventListener("click", async () => {
@@ -53,18 +56,26 @@ microphone.addEventListener("click", async () => {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const trackStayedLive = track?.readyState === "live";
     const speakerProbe = context.state === "running";
-    result.textContent = JSON.stringify({
-      pass: Boolean(track) && trackStayedLive && peak > 0 && speakerProbe,
-      captureMs: Math.round(performance.now() - startedAt),
-      peak,
-      sampleRate: track?.getSettings().sampleRate,
-      channelCount: track?.getSettings().channelCount,
-      speakerProbe,
-      inputs: devices.filter((device) => device.kind === "audioinput").length,
-      outputs: devices.filter((device) => device.kind === "audiooutput").length,
-    }, null, 2);
+    result.textContent = JSON.stringify(
+      {
+        pass: Boolean(track) && trackStayedLive && peak > 0 && speakerProbe,
+        captureMs: Math.round(performance.now() - startedAt),
+        peak,
+        sampleRate: track?.getSettings().sampleRate,
+        channelCount: track?.getSettings().channelCount,
+        speakerProbe,
+        inputs: devices.filter((device) => device.kind === "audioinput").length,
+        outputs: devices.filter((device) => device.kind === "audiooutput").length,
+      },
+      null,
+      2,
+    );
   } catch (error) {
-    result.textContent = JSON.stringify({ pass: false, error: error instanceof Error ? error.message : String(error) }, null, 2);
+    result.textContent = JSON.stringify(
+      { pass: false, error: error instanceof Error ? error.message : String(error) },
+      null,
+      2,
+    );
   } finally {
     stream?.getTracks().forEach((item) => item.stop());
     if (context && context.state !== "closed") await context.close().catch(() => undefined);
@@ -79,13 +90,21 @@ secure.addEventListener("click", async () => {
       ? { stored: true }
       : await SecureCredential.storeCredential({ credential: crypto.randomUUID() });
     const verified = await SecureCredential.status();
-    result.textContent = JSON.stringify({
-      pass: stored.stored && verified.present && verified.decryptable,
-      recovered: before.present && before.decryptable,
-      ...verified,
-    }, null, 2);
+    result.textContent = JSON.stringify(
+      {
+        pass: stored.stored && verified.present && verified.decryptable,
+        recovered: before.present && before.decryptable,
+        ...verified,
+      },
+      null,
+      2,
+    );
   } catch (error) {
-    result.textContent = JSON.stringify({ pass: false, error: error instanceof Error ? error.message : String(error) }, null, 2);
+    result.textContent = JSON.stringify(
+      { pass: false, error: error instanceof Error ? error.message : String(error) },
+      null,
+      2,
+    );
   }
 });
 
@@ -93,8 +112,20 @@ revoke.addEventListener("click", async () => {
   try {
     const revoked = await SecureCredential.revoke();
     const verified = await SecureCredential.status();
-    result.textContent = JSON.stringify({ pass: revoked.revoked && !verified.present, revoked: revoked.revoked, present: verified.present }, null, 2);
+    result.textContent = JSON.stringify(
+      {
+        pass: revoked.revoked && !verified.present,
+        revoked: revoked.revoked,
+        present: verified.present,
+      },
+      null,
+      2,
+    );
   } catch (error) {
-    result.textContent = JSON.stringify({ pass: false, error: error instanceof Error ? error.message : String(error) }, null, 2);
+    result.textContent = JSON.stringify(
+      { pass: false, error: error instanceof Error ? error.message : String(error) },
+      null,
+      2,
+    );
   }
 });

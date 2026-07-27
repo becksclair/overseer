@@ -10,7 +10,7 @@ describe("OpenAI realtime transport", () => {
 
   test("ignores malformed data channel messages", () => {
     expect(parseRealtimeEvent("not json")).toBeUndefined();
-    expect(parseRealtimeEvent("{}")) .toBeUndefined();
+    expect(parseRealtimeEvent("{}")).toBeUndefined();
     expect(parseRealtimeEvent('{"type":"session.created"}')?.type).toBe("session.created");
   });
 

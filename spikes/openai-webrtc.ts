@@ -16,7 +16,7 @@ const secretResponse = await fetch("https://api.openai.com/v1/realtime/client_se
   }),
   signal: AbortSignal.timeout(15_000),
 });
-const secretBody = await secretResponse.json() as { value?: string };
+const secretBody = (await secretResponse.json()) as { value?: string };
 if (!secretResponse.ok || !secretBody.value) {
   throw new Error(`client secret request failed with ${secretResponse.status}`);
 }
@@ -39,7 +39,9 @@ try {
       try {
         const event = JSON.parse(String(message.data)) as { type?: string };
         if (event.type) eventTypes.add(event.type);
-      } catch { /* ignore non-JSON diagnostics */ }
+      } catch {
+        /* ignore non-JSON diagnostics */
+      }
     });
 
     await peer.setLocalDescription(await peer.createOffer());

@@ -17,7 +17,12 @@ export type OperatorTarget = {
 export type OperatorAction =
   | { kind: "prompt"; text: string; commandId: string }
   | { kind: "abort"; commandId: string }
-  | { kind: "permission"; requestId: string; reply: "once" | "always" | "reject"; commandId: string };
+  | {
+      kind: "permission";
+      requestId: string;
+      reply: "once" | "always" | "reject";
+      commandId: string;
+    };
 
 export type OperatorResult =
   | { kind: "accepted"; commandId: string; providerMessageId?: string }

@@ -18,9 +18,15 @@ Observed (credentials and ephemeral values omitted):
     "microphone": { "pass": true, "tracks": 1, "sampleRate": 48000, "channelCount": 1 },
     "speaker": { "audioContextState": "running", "sampleRate": 48000 },
     "openai": {
-      "available": true, "pass": true, "connectionState": "connected", "dataChannelState": "open",
-      "callIdPresent": true, "audioStarted": true, "audioCleared": true,
-      "cancelToClearMs": 324, "responseDoneStatus": "cancelled",
+      "available": true,
+      "pass": true,
+      "connectionState": "connected",
+      "dataChannelState": "open",
+      "callIdPresent": true,
+      "audioStarted": true,
+      "audioCleared": true,
+      "cancelToClearMs": 324,
+      "responseDoneStatus": "cancelled",
       "sideband": { "attempted": true, "pass": true, "events": ["session.updated"] }
     }
   },
@@ -39,14 +45,14 @@ The run was repeated after removing Chromium fake-media flags. The default PipeW
 
 ## Environment and KDE constraints
 
-| Check | Result |
-|---|---|
-| Desktop/session | KDE Plasma on Wayland (`XDG_SESSION_TYPE=wayland`, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0`) |
-| Chromium | 150.0.7871.46 |
-| Electron | system `/usr/bin/electron` (Electron 39 runtime) |
-| Audio server | PipeWire 1.6.7 via PulseAudio protocol; default source/sink 48 kHz stereo |
-| Global shortcut service | `org.kde.KGlobalAccel` D-Bus service is not present in this session; no registration proof |
-| Overlay | KWin reports Wayland mode; X11-only tools such as `xdotool` cannot provide a Wayland global-overlay contract |
+| Check                   | Result                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Desktop/session         | KDE Plasma on Wayland (`XDG_SESSION_TYPE=wayland`, `WAYLAND_DISPLAY=wayland-0`, `DISPLAY=:0`)                |
+| Chromium                | 150.0.7871.46                                                                                                |
+| Electron                | system `/usr/bin/electron` (Electron 39 runtime)                                                             |
+| Audio server            | PipeWire 1.6.7 via PulseAudio protocol; default source/sink 48 kHz stereo                                    |
+| Global shortcut service | `org.kde.KGlobalAccel` D-Bus service is not present in this session; no registration proof                   |
+| Overlay                 | KWin reports Wayland mode; X11-only tools such as `xdotool` cannot provide a Wayland global-overlay contract |
 
 The production shell should use a KDE/Wayland-native portal or compositor-supported shortcut/overlay path, with XWayland behavior treated as a separate compatibility target. This spike intentionally does not claim a global shortcut or always-on-top overlay contract.
 

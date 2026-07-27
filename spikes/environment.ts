@@ -26,13 +26,19 @@ try {
   server = { error: error instanceof Error ? error.message : String(error) };
 }
 
-console.log(JSON.stringify({
-  recordedAt: new Date().toISOString(),
-  project: process.cwd(),
-  commands: results,
-  server,
-  credentialsPresent: {
-    openai: Boolean(process.env.OPENAI_API_KEY),
-    gemini: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY),
-  },
-}, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      recordedAt: new Date().toISOString(),
+      project: process.cwd(),
+      commands: results,
+      server,
+      credentialsPresent: {
+        openai: Boolean(process.env.OPENAI_API_KEY),
+        gemini: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY),
+      },
+    },
+    null,
+    2,
+  ),
+);

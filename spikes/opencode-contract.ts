@@ -36,22 +36,33 @@ if (persisted) {
 }
 
 if (!session) {
-  session = unwrap(await client.session.create({
-    directory,
-    title: "Overseer Operator",
-    agent,
-    model: { providerID: model.providerID, id: model.modelID, variant: model.variant },
-    metadata: { purpose: "overseer-operator", schemaVersion: 1 },
-  }), "session.create");
+  session = unwrap(
+    await client.session.create({
+      directory,
+      title: "Overseer Operator",
+      agent,
+      model: { providerID: model.providerID, id: model.modelID, variant: model.variant },
+      metadata: { purpose: "overseer-operator", schemaVersion: 1 },
+    }),
+    "session.create",
+  );
   await mkdir(`${directory}/.overseer`, { recursive: true, mode: 0o700 });
-  await writeFile(statePath, `${JSON.stringify({ sessionID: session.id }, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(statePath, `${JSON.stringify({ sessionID: session.id }, null, 2)}\n`, {
+    mode: 0o600,
+  });
 }
 
-unwrap(await client.v2.session.switchAgent({ sessionID: session.id, agent }), "session.switchAgent");
-unwrap(await client.v2.session.switchModel({
-  sessionID: session.id,
-  model: { providerID: model.providerID, id: model.modelID, variant: model.variant },
-}), "session.switchModel");
+unwrap(
+  await client.v2.session.switchAgent({ sessionID: session.id, agent }),
+  "session.switchAgent",
+);
+unwrap(
+  await client.v2.session.switchModel({
+    sessionID: session.id,
+    model: { providerID: model.providerID, id: model.modelID, variant: model.variant },
+  }),
+  "session.switchModel",
+);
 
 const eventTypes = new Set<string>();
 const eventAbort = new AbortController();
@@ -71,15 +82,20 @@ const eventTask = (async () => {
   }
 })();
 
-const prompt = unwrap(await client.session.prompt({
-  directory,
-  sessionID: session.id,
-  model: { providerID: model.providerID, modelID: model.modelID },
-  agent,
-  variant: model.variant,
-  tools: {},
-  parts: [{ type: "text", text: "Reply with exactly OVERSEER_OPERATOR_READY. Do not call tools." }],
-}), "session.prompt");
+const prompt = unwrap(
+  await client.session.prompt({
+    directory,
+    sessionID: session.id,
+    model: { providerID: model.providerID, modelID: model.modelID },
+    agent,
+    variant: model.variant,
+    tools: {},
+    parts: [
+      { type: "text", text: "Reply with exactly OVERSEER_OPERATOR_READY. Do not call tools." },
+    ],
+  }),
+  "session.prompt",
+);
 
 await Bun.sleep(250);
 eventAbort.abort();
@@ -89,31 +105,40 @@ const text = prompt.parts
   .filter((part): part is typeof part & { text: string } => part.type === "text" && "text" in part)
   .map((part) => part.text)
   .join("");
-const reattached = unwrap(await client.session.get({ directory, sessionID: session.id }), "session.reattach");
+const reattached = unwrap(
+  await client.session.get({ directory, sessionID: session.id }),
+  "session.reattach",
+);
 
-console.log(JSON.stringify({
-  pass: text.trim() === "OVERSEER_OPERATOR_READY" && reattached.id === session.id,
-  endpoint: baseUrl,
-  serverVersion: "version" in health ? health.version : null,
-  sdkVersion: "1.18.7",
-  versionMatch: "version" in health && health.version === "1.18.7",
-  projectID: project.id,
-  projectWorktree: project.worktree,
-  sessionID: session.id,
-  model,
-  agent,
-  serviceTier: {
-    requested: "priority",
-    proven: model.modelID.endsWith("-fast") && text.trim() === "OVERSEER_OPERATOR_READY",
-    evidence: "OpenCode accepted and used the configured -fast model",
-  },
-  response: text,
-  observedEventTypes: [...eventTypes].toSorted(),
-  contracts: {
-    stableIdentity: reattached.id === session.id,
-    prompt: text.trim() === "OVERSEER_OPERATOR_READY",
-    eventStream: eventTypes.size > 0,
-    approvalMethods: typeof client.permission.respond === "function",
-    cancellationMethod: typeof client.session.abort === "function",
-  },
-}, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      pass: text.trim() === "OVERSEER_OPERATOR_READY" && reattached.id === session.id,
+      endpoint: baseUrl,
+      serverVersion: "version" in health ? health.version : null,
+      sdkVersion: "1.18.7",
+      versionMatch: "version" in health && health.version === "1.18.7",
+      projectID: project.id,
+      projectWorktree: project.worktree,
+      sessionID: session.id,
+      model,
+      agent,
+      serviceTier: {
+        requested: "priority",
+        proven: model.modelID.endsWith("-fast") && text.trim() === "OVERSEER_OPERATOR_READY",
+        evidence: "OpenCode accepted and used the configured -fast model",
+      },
+      response: text,
+      observedEventTypes: [...eventTypes].toSorted(),
+      contracts: {
+        stableIdentity: reattached.id === session.id,
+        prompt: text.trim() === "OVERSEER_OPERATOR_READY",
+        eventStream: eventTypes.size > 0,
+        approvalMethods: typeof client.permission.respond === "function",
+        cancellationMethod: typeof client.session.abort === "function",
+      },
+    },
+    null,
+    2,
+  ),
+);

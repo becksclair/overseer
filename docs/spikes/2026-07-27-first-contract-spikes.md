@@ -8,15 +8,15 @@ No credentials, ephemeral tokens, or pairing material are recorded in this docum
 
 ## Environment
 
-| Component | Observed |
-|---|---|
-| Bun | `1.3.14` |
-| OpenCode CLI / SDK / server | `1.18.7` |
-| OpenCode endpoint | development machine tailnet, port `9595` |
-| Java | `21.0.2` pinned for Android; Java 26 rejected by Gradle 8.14.3 |
-| Android | Samsung SM-S948B, Android 16 / API 36 |
-| Android WebView | Chromium 151 |
-| Capacitor | `8.4.2` |
+| Component                   | Observed                                                       |
+| --------------------------- | -------------------------------------------------------------- |
+| Bun                         | `1.3.14`                                                       |
+| OpenCode CLI / SDK / server | `1.18.7`                                                       |
+| OpenCode endpoint           | development machine tailnet, port `9595`                       |
+| Java                        | `21.0.2` pinned for Android; Java 26 rejected by Gradle 8.14.3 |
+| Android                     | Samsung SM-S948B, Android 16 / API 36                          |
+| Android WebView             | Chromium 151                                                   |
+| Capacitor                   | `8.4.2`                                                        |
 
 ## OpenCode operator
 

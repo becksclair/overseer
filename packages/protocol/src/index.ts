@@ -62,13 +62,21 @@ const eventPayloadSchemas = {
     title: z.string().min(1).optional(),
   }),
   TaskCompleted: z.object({ summary: z.string().optional() }),
-  TaskFailed: z.object({ code: z.string().min(1), message: z.string().min(1), retryable: z.boolean() }),
+  TaskFailed: z.object({
+    code: z.string().min(1),
+    message: z.string().min(1),
+    retryable: z.boolean(),
+  }),
   TaskCancelled: z.object({ reason: z.string().optional() }),
   HistoryDeleted: z.object({
     scope: z.enum(["session", "all"]),
     targetSessionId: z.string().min(1).optional(),
   }),
-  SessionError: z.object({ code: z.string().min(1), message: z.string().min(1), retryable: z.boolean() }),
+  SessionError: z.object({
+    code: z.string().min(1),
+    message: z.string().min(1),
+    retryable: z.boolean(),
+  }),
 } as const;
 
 export const commandSchema = z.discriminatedUnion("type", [
@@ -82,19 +90,34 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
   z.object({ type: z.literal("TaskCancel"), payload: commandPayloadSchemas.TaskCancel }),
   z.object({ type: z.literal("ApprovalRespond"), payload: commandPayloadSchemas.ApprovalRespond }),
-  z.object({ type: z.literal("HistoryDeleteSession"), payload: commandPayloadSchemas.HistoryDeleteSession }),
-  z.object({ type: z.literal("HistoryDeleteAll"), payload: commandPayloadSchemas.HistoryDeleteAll }),
+  z.object({
+    type: z.literal("HistoryDeleteSession"),
+    payload: commandPayloadSchemas.HistoryDeleteSession,
+  }),
+  z.object({
+    type: z.literal("HistoryDeleteAll"),
+    payload: commandPayloadSchemas.HistoryDeleteAll,
+  }),
 ]);
 
 export const eventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("SessionReady"), payload: eventPayloadSchemas.SessionReady }),
-  z.object({ type: z.literal("SessionOwnerChanged"), payload: eventPayloadSchemas.SessionOwnerChanged }),
+  z.object({
+    type: z.literal("SessionOwnerChanged"),
+    payload: eventPayloadSchemas.SessionOwnerChanged,
+  }),
   z.object({ type: z.literal("UserTurnFinal"), payload: eventPayloadSchemas.UserTurnFinal }),
-  z.object({ type: z.literal("AssistantTurnFinal"), payload: eventPayloadSchemas.AssistantTurnFinal }),
+  z.object({
+    type: z.literal("AssistantTurnFinal"),
+    payload: eventPayloadSchemas.AssistantTurnFinal,
+  }),
   z.object({ type: z.literal("TaskAccepted"), payload: eventPayloadSchemas.TaskAccepted }),
   z.object({ type: z.literal("TaskProgress"), payload: eventPayloadSchemas.TaskProgress }),
   z.object({ type: z.literal("TaskQuestion"), payload: eventPayloadSchemas.TaskQuestion }),
-  z.object({ type: z.literal("TaskApprovalRequired"), payload: eventPayloadSchemas.TaskApprovalRequired }),
+  z.object({
+    type: z.literal("TaskApprovalRequired"),
+    payload: eventPayloadSchemas.TaskApprovalRequired,
+  }),
   z.object({ type: z.literal("TaskArtifact"), payload: eventPayloadSchemas.TaskArtifact }),
   z.object({ type: z.literal("TaskCompleted"), payload: eventPayloadSchemas.TaskCompleted }),
   z.object({ type: z.literal("TaskFailed"), payload: eventPayloadSchemas.TaskFailed }),
@@ -136,10 +159,22 @@ export const eventEnvelopeSchema = envelopeBaseSchema
   .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
   .superRefine((value, context) => {
     if (value.type.startsWith("Task") && value.taskId === undefined) {
-      context.addIssue({ code: "custom", message: `${value.type} requires taskId`, path: ["taskId"] });
+      context.addIssue({
+        code: "custom",
+        message: `${value.type} requires taskId`,
+        path: ["taskId"],
+      });
     }
-    if (value.type === "HistoryDeleted" && value.payload.scope === "session" && value.payload.targetSessionId === undefined) {
-      context.addIssue({ code: "custom", message: "Session deletion requires targetSessionId", path: ["payload", "targetSessionId"] });
+    if (
+      value.type === "HistoryDeleted" &&
+      value.payload.scope === "session" &&
+      value.payload.targetSessionId === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Session deletion requires targetSessionId",
+        path: ["payload", "targetSessionId"],
+      });
     }
   });
 
