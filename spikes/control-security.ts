@@ -27,7 +27,7 @@ const allowedOrigin = "https://overseer.tailnet.invalid";
 const server = Bun.serve<{ deviceId: string }>({
   hostname: "127.0.0.1",
   port: 0,
-  fetch(request, server) {
+  fetch(request, bunServer) {
     const url = new URL(request.url);
     if (url.pathname === "/pair" && request.method === "POST") {
       return request.json().then((body: unknown) => {
@@ -57,7 +57,7 @@ const server = Bun.serve<{ deviceId: string }>({
       SELECT device_id FROM devices WHERE token_hash = ? AND revoked_at IS NULL
     `).get(hash(bearer));
     if (device === null) return new Response("unauthorized", { status: 401 });
-    if (!server.upgrade(request, { data: { deviceId: device.device_id } })) return new Response("upgrade failed", { status: 400 });
+    if (!bunServer.upgrade(request, { data: { deviceId: device.device_id } })) return new Response("upgrade failed", { status: 400 });
   },
   websocket: {
     message(socket, message) {

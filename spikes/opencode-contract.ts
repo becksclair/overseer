@@ -108,7 +108,7 @@ console.log(JSON.stringify({
     evidence: "OpenCode accepted and used the configured -fast model",
   },
   response: text,
-  observedEventTypes: [...eventTypes].sort(),
+  observedEventTypes: [...eventTypes].toSorted(),
   contracts: {
     stableIdentity: reattached.id === session.id,
     prompt: text.trim() === "OVERSEER_OPERATOR_READY",

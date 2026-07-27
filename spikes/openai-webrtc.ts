@@ -60,7 +60,7 @@ try {
       pass: peer.connectionState === "connected" && channel.readyState === "open",
       connectionState: peer.connectionState,
       dataChannelState: channel.readyState,
-      eventTypes: [...eventTypes].sort(),
+      eventTypes: [...eventTypes].toSorted(),
     };
     peer.close();
     oscillator.stop();
