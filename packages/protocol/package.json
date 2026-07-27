@@ -4,8 +4,8 @@
   "type": "module",
   "exports": "./src/index.ts",
   "scripts": {
-    "build": "tsc -b",
-    "typecheck": "tsc -b"
+    "build": "../../node_modules/@typescript/native/bin/tsc -b",
+    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
   },
   "dependencies": {
     "zod": "4.4.3"

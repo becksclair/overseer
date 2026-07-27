@@ -82,7 +82,8 @@
           channel.send(JSON.stringify({ type: "response.cancel" }));
           channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
           while (
-            !eventTimes["output_audio_buffer.cleared"] &&
+            (!eventTimes["output_audio_buffer.cleared"] ||
+              eventTimes.responseDoneStatus === undefined) &&
             performance.now() - cancelSentAt < 5000
           )
             await new Promise((resolve) => setTimeout(resolve, 50));
@@ -94,6 +95,9 @@
         pass:
           peer.connectionState === "connected" &&
           channel.readyState === "open" &&
+          Boolean(eventTimes["output_audio_buffer.started"]) &&
+          Boolean(eventTimes["output_audio_buffer.cleared"]) &&
+          eventTimes.responseDoneStatus === "cancelled" &&
           sideband.pass === true,
         connectionState: peer.connectionState,
         dataChannelState: channel.readyState,

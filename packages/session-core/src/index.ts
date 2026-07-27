@@ -47,7 +47,12 @@ export function initialSessionState(sessionId: string, provider: Provider): Sess
 function taskFor(state: SessionState, event: EventEnvelope): TaskState {
   if (event.taskId === undefined) throw new Error(`${event.type} is missing taskId`);
   const existing = state.tasks[event.taskId];
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    if (event.type === "TaskAccepted") {
+      throw new Error(`TaskAccepted cannot replace existing task ${event.taskId}`);
+    }
+    return existing;
+  }
   if (event.type !== "TaskAccepted")
     throw new Error(`${event.type} references unknown task ${event.taskId}`);
   return { id: event.taskId, status: "accepted", progress: [], artifacts: [] };

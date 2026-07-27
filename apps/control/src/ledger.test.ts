@@ -223,6 +223,42 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("keys deletion tombstones by command identity when event IDs are reused", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch1 = ledger.beginConnection("session-1", "openai", "android");
+    const epoch2 = ledger.beginConnection("session-2", "openai", "android");
+    ledger.commitCommand(
+      command(epoch1, {
+        eventId: "shared-delete-event",
+        commandId: "delete-command-1",
+        type: "HistoryDeleteSession",
+        taskId: undefined,
+        payload: { targetSessionId: "session-1" },
+      }),
+    );
+    ledger.commitCommand(
+      command(epoch2, {
+        sessionId: "session-2",
+        eventId: "shared-delete-event",
+        commandId: "delete-command-2",
+        type: "HistoryDeleteSession",
+        taskId: undefined,
+        payload: { targetSessionId: "session-2" },
+      }),
+    );
+    const tombstones = ledger.database
+      .query<{ tombstone_id: string; command_id: string }, []>(`
+        SELECT tombstone_id, command_id FROM deletion_tombstones ORDER BY command_id
+      `)
+      .all();
+    expect(tombstones.map(({ command_id }) => command_id)).toEqual([
+      "delete-command-1",
+      "delete-command-2",
+    ]);
+    expect(new Set(tombstones.map(({ tombstone_id }) => tombstone_id)).size).toBe(2);
+    ledger.close();
+  });
+
   test("refuses to persist consult events", () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.beginConnection("session-1", "openai", "android");

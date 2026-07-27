@@ -88,4 +88,27 @@ describe("session reducer", () => {
       }
     }
   });
+
+  test("rejects TaskAccepted for an existing task before and after termination", () => {
+    const accepted = reduceSession(
+      initialSessionState("session-1", "openai"),
+      event(1, { type: "TaskAccepted", taskId: "task-1", payload: { title: "Work" } }),
+    );
+    expect(() =>
+      reduceSession(
+        accepted,
+        event(2, { type: "TaskAccepted", taskId: "task-1", payload: { title: "Replace" } }),
+      ),
+    ).toThrow("cannot replace existing task");
+    const completed = reduceSession(
+      accepted,
+      event(2, { type: "TaskCompleted", taskId: "task-1", payload: { summary: "Done" } }),
+    );
+    expect(() =>
+      reduceSession(
+        completed,
+        event(3, { type: "TaskAccepted", taskId: "task-1", payload: { title: "Restart" } }),
+      ),
+    ).toThrow("cannot replace existing task");
+  });
 });

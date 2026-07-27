@@ -28,12 +28,18 @@ public class SecureCredentialPlugin extends Plugin {
         return getContext().getSharedPreferences(STORE, Context.MODE_PRIVATE);
     }
 
-    private SecretKey key() throws Exception {
+    private SecretKey existingKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (store.containsAlias(ALIAS)) {
             return ((KeyStore.SecretKeyEntry) store.getEntry(ALIAS, null)).getSecretKey();
         }
+        return null;
+    }
+
+    private SecretKey key() throws Exception {
+        SecretKey existing = existingKey();
+        if (existing != null) return existing;
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(
             ALIAS,
@@ -90,7 +96,9 @@ public class SecureCredentialPlugin extends Plugin {
             byte[] ciphertext = new byte[packed.remaining()];
             packed.get(ciphertext);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
+            SecretKey existing = existingKey();
+            if (existing == null) throw new IllegalStateException("Credential key is absent");
+            cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, iv));
             result.put("decryptable", cipher.doFinal(ciphertext).length > 0);
             call.resolve(result);
         } catch (Exception error) {
@@ -102,7 +110,13 @@ public class SecureCredentialPlugin extends Plugin {
     @PluginMethod
     public void revoke(PluginCall call) {
         try {
-            preferences().edit().remove(VALUE).commit();
+            boolean removed = preferences().edit().remove(VALUE).commit();
+            if (!removed && preferences().contains(VALUE)) {
+                JSObject result = new JSObject();
+                result.put("revoked", false);
+                call.resolve(result);
+                return;
+            }
             KeyStore store = KeyStore.getInstance("AndroidKeyStore");
             store.load(null);
             if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);

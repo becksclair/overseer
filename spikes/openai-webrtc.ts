@@ -70,6 +70,7 @@ try {
     return output;
   }, secretBody.value);
   console.log(JSON.stringify(result, null, 2));
+  if (!result.pass) process.exitCode = 1;
 } finally {
   await browser.close();
 }

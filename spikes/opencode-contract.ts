@@ -1,6 +1,11 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 
+const deadline = setTimeout(() => {
+  console.error("OpenCode contract spike timed out after 30 seconds");
+  process.exit(1);
+}, 30_000);
+
 const directory = process.env.OVERSEER_PROJECT_DIR ?? "/home/bex/projects/overseer";
 const baseUrl = process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595";
 const statePath = `${directory}/.overseer/operator.json`;
@@ -142,3 +147,4 @@ console.log(
     2,
   ),
 );
+clearTimeout(deadline);

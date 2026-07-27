@@ -16,9 +16,10 @@ describe("GeminiTurnAssembler", () => {
       input: "Capital of France?",
       output: "Paris",
       serverText: "Paris",
-      complete: true,
+      serverComplete: true,
     });
     expect(assembler.retainedTurns).toBe(1);
+    expect(result?.serverComplete).toBeTrue();
     expect(assembler.release("t1")).toBeTrue();
     expect(assembler.retainedTurns).toBe(0);
   });

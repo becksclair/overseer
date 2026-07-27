@@ -508,7 +508,7 @@ export class Ledger {
       ) VALUES (?, 'session', ?, ?, ?, ?, ?)
     `)
       .run(
-        command.eventId,
+        JSON.stringify(["session", command.commandId, targetSessionId]),
         targetSessionId,
         target.history_generation,
         target.last_event_sequence,
@@ -546,7 +546,7 @@ export class Ledger {
         deleted_through_sequence, command_id, deleted_at
       ) VALUES (?, 'all', NULL, ?, NULL, ?, ?)
     `)
-      .run(command.eventId, generation - 1, command.commandId, now);
+      .run(JSON.stringify(["all", command.commandId]), generation - 1, command.commandId, now);
 
     const events = sessions.map((session) => {
       const deletionEvent = this.appendEventInside(
@@ -571,7 +571,7 @@ export class Ledger {
         ) VALUES (?, 'session', ?, ?, ?, ?, ?)
       `)
         .run(
-          `${command.eventId}:${session.session_id}`,
+          JSON.stringify(["session", command.commandId, session.session_id]),
           session.session_id,
           session.history_generation,
           session.last_event_sequence,

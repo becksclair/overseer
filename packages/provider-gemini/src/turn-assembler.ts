@@ -8,7 +8,7 @@ export interface GeminiTurn {
   input: string;
   output: string;
   serverText: string;
-  complete: boolean;
+  serverComplete: boolean;
 }
 
 export class GeminiTurnAssembler {
@@ -20,19 +20,21 @@ export class GeminiTurnAssembler {
       input: "",
       output: "",
       serverText: "",
-      complete: false,
+      serverComplete: false,
     };
     if (event.kind === "input-transcript") turn.input += event.text;
     if (event.kind === "output-transcript") turn.output += event.text;
     if (event.kind === "server-content") {
       turn.serverText += event.text ?? "";
-      turn.complete ||= event.complete;
+      turn.serverComplete ||= event.complete;
     }
     this.#turns.set(event.turn, turn);
     return { ...turn };
   }
 
   release(turn: string): boolean {
+    // Server completion only covers server-content. Callers must wait until all
+    // independently delivered transcript streams are drained before releasing.
     return this.#turns.delete(turn);
   }
 

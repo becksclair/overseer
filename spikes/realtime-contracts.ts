@@ -166,3 +166,6 @@ const [openai, google] = await Promise.all([openAi(), gemini()]);
 console.log(
   JSON.stringify({ recordedAt: new Date().toISOString(), openai, gemini: google }, null, 2),
 );
+if (!("pass" in openai && openai.pass === true && "pass" in google && google.pass === true)) {
+  process.exitCode = 1;
+}
