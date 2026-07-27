@@ -6,6 +6,22 @@ export type ControlIdentity = {
   connectionEpoch: number;
 };
 
+export type RealtimeResponseState = { active: boolean; pending: boolean };
+
+export function advanceRealtimeResponse(
+  state: RealtimeResponseState,
+  event: "created" | "tool-output" | "done",
+): { state: RealtimeResponseState; requestResponse: boolean } {
+  if (event === "created") return { state: { ...state, active: true }, requestResponse: false };
+  if (event === "tool-output")
+    return state.active
+      ? { state: { active: true, pending: true }, requestResponse: false }
+      : { state, requestResponse: true };
+  return state.pending
+    ? { state: { active: false, pending: false }, requestResponse: true }
+    : { state: { ...state, active: false }, requestResponse: false };
+}
+
 export function createDesktopCommand(
   identity: ControlIdentity,
   type: CommandEnvelope["type"],

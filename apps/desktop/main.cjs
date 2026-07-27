@@ -1,5 +1,6 @@
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const { spawn } = require("node:child_process");
+const { readFile } = require("node:fs/promises");
 const path = require("node:path");
 const WebSocketClient = require("ws");
 
@@ -12,6 +13,7 @@ if (process.argv.includes("--fake-media")) {
 }
 
 const controlSockets = new Map();
+const voiceHarnessEnabled = process.argv.includes("--voice-harness");
 
 function settlePending(record, result) {
   for (const pending of record.pending.values()) {
@@ -32,6 +34,9 @@ async function waitForRenderer(window, expression, timeoutMs) {
 
 async function runVoiceHarness(window) {
   const startedAt = Date.now();
+  const scenario =
+    process.argv.find((argument) => argument.startsWith("--voice-scenario="))?.slice(17) ??
+    "casual-answer";
   let stage = "connect-voice";
   try {
     await window.webContents.executeJavaScript(`
@@ -46,26 +51,133 @@ async function runVoiceHarness(window) {
       20_000,
     );
     const connectedMs = Date.now() - startedAt;
-    stage = "wait-for-agent-speech";
-    await waitForRenderer(
-      window,
-      'document.querySelector(".voice-orb")?.getAttribute("data-activity") === "speaking"',
-      30_000,
-    );
-    const responseStartedMs = Date.now() - startedAt;
-    stage = "wait-for-agent-speech-end";
-    await waitForRenderer(
-      window,
-      'document.querySelector(".voice-orb")?.getAttribute("data-activity") !== "speaking"',
-      30_000,
-    );
+    let responseStartedMs;
+    let bargeIn;
+    if (scenario === "barge-in-delegation") {
+      stage = "wait-for-active-delegated-speech";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Task accepted") && document.querySelector(".voice-orb")?.getAttribute("data-activity") === "speaking"',
+        30_000,
+      );
+      const fixturePath = process.argv
+        .find((argument) => argument.startsWith("--barge-fixture="))
+        ?.slice(16);
+      if (!fixturePath) throw new Error("barge-in scenario requires --barge-fixture");
+      const fixture = (await readFile(fixturePath)).toString("base64");
+      await window.webContents.executeJavaScript(`
+        delete document.documentElement.dataset.harnessSpeechStarted;
+        delete document.documentElement.dataset.harnessSpeechStartedEpoch;
+        delete document.documentElement.dataset.harnessAudioCleared;
+        delete document.documentElement.dataset.harnessResponseStatus;
+        window.overseerInjectHarnessAudio(${JSON.stringify(fixture)});
+      `);
+      stage = "wait-for-barge-in-clear";
+      await waitForRenderer(
+        window,
+        'document.documentElement.dataset.harnessAudioCleared !== undefined && document.documentElement.dataset.harnessResponseStatus === "cancelled"',
+        15_000,
+      );
+      const timing = await window.webContents.executeJavaScript(`({
+        speechStarted: Number(document.documentElement.dataset.harnessSpeechStarted),
+        speechStartedAt: Number(document.documentElement.dataset.harnessSpeechStartedEpoch),
+        audioCleared: Number(document.documentElement.dataset.harnessAudioCleared),
+      })`);
+      bargeIn = {
+        speechStarted: Number.isFinite(timing.speechStarted),
+        speechStartedAt: timing.speechStartedAt,
+        audioCleared: Number.isFinite(timing.audioCleared),
+        responseCancelled: true,
+        clearMs: Math.max(0, Math.round(timing.audioCleared - timing.speechStarted)),
+        observedAt: timing.speechStartedAt,
+      };
+    }
+    if (scenario === "read-only-delegation" || scenario === "barge-in-delegation") {
+      stage = "wait-for-operator-completion";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Completed")',
+        60_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+      if (scenario === "read-only-delegation") {
+        stage = "wait-for-spoken-operator-result";
+        await waitForRenderer(
+          window,
+          'document.documentElement.dataset.operatorResultSpoken === "true"',
+          30_000,
+        );
+      }
+    } else {
+      stage = "wait-for-agent-speech";
+      await waitForRenderer(
+        window,
+        'document.querySelector(".voice-orb")?.getAttribute("data-activity") === "speaking"',
+        30_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+    }
+    if (scenario !== "barge-in-delegation") {
+      stage = "wait-for-agent-speech-end";
+      await waitForRenderer(
+        window,
+        'document.querySelector(".voice-orb")?.getAttribute("data-activity") !== "speaking"',
+        30_000,
+      );
+    }
     await new Promise((resolve) => setTimeout(resolve, 5_000));
     const rendererErrors = await window.webContents.executeJavaScript(
       "window.__overseerHarnessErrors.length",
     );
+    const events = controlSockets.get(window.webContents.id)?.events ?? [];
+    const taskAccepted = events.filter((event) => event.type === "TaskAccepted");
+    const assistantFinal = events.filter((event) => event.type === "AssistantTurnFinal");
+    const taskCompleted = events.filter((event) => event.type === "TaskCompleted");
+    const delegatedTaskId = taskAccepted[0]?.taskId;
+    const delegation = {
+      accepted: taskAccepted.length,
+      assistantFinal: assistantFinal.length,
+      completed: taskCompleted.length,
+      correlated:
+        typeof delegatedTaskId === "string" &&
+        taskCompleted.length === 1 &&
+        taskCompleted[0]?.taskId === delegatedTaskId &&
+        assistantFinal.length === 1 &&
+        assistantFinal[0]?.taskId === delegatedTaskId,
+      ordered:
+        events.findIndex((event) => event.type === "TaskAccepted") <
+          events.findIndex((event) => event.type === "AssistantTurnFinal") &&
+        events.findIndex((event) => event.type === "AssistantTurnFinal") <
+          events.findIndex((event) => event.type === "TaskCompleted"),
+    };
+    const delegationPass =
+      (scenario !== "read-only-delegation" && scenario !== "barge-in-delegation") ||
+      (delegation.accepted === 1 &&
+        delegation.assistantFinal === 1 &&
+        delegation.completed === 1 &&
+        delegation.correlated &&
+        delegation.ordered);
+    const taskCompletedAt = taskCompleted[0]?.receivedAt;
+    const bargeInResult = bargeIn
+      ? {
+          speechStarted: bargeIn.speechStarted,
+          audioCleared: bargeIn.audioCleared,
+          responseCancelled: bargeIn.responseCancelled,
+          clearMs: bargeIn.clearMs,
+          speechStartedAt: bargeIn.speechStartedAt,
+          operatorContinued:
+            typeof taskCompletedAt === "number" && taskCompletedAt > bargeIn.observedAt,
+        }
+      : undefined;
+    const bargeInPass =
+      scenario !== "barge-in-delegation" ||
+      (bargeInResult?.speechStarted === true &&
+        bargeInResult.audioCleared === true &&
+        bargeInResult.responseCancelled === true &&
+        bargeInResult.operatorContinued === true);
     await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0, connectedMs, responseStartedMs, rendererErrors })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult })}`,
     );
   } catch (error) {
     console.log(
@@ -179,7 +291,11 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   } catch (error) {
     return { available: false, reason: error instanceof Error ? error.message : "connect failed" };
   }
-  const record = { socket, pending: new Map() };
+  const record = {
+    socket,
+    pending: new Map(),
+    ...(voiceHarnessEnabled ? { events: [] } : {}),
+  };
   controlSockets.set(event.sender.id, record);
   socket.on("message", (data) => {
     const raw = String(data);
@@ -189,6 +305,13 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     } catch {
       message = undefined;
     }
+    if (
+      record.events &&
+      message?.type === "event" &&
+      message.event &&
+      typeof message.event === "object"
+    )
+      record.events.push({ ...message.event, receivedAt: Date.now() });
     if (message?.type === "command" && typeof message.commandId === "string") {
       const pending = record.pending.get(message.commandId);
       if (pending) {

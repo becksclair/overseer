@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while a dedicated OpenCode operator thread remains authoritative for consequential reasoning, tools, permissions, and task outcomes.
 
-> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, barge-in controls, and a codex-voice TTS/transcription loopback smoke test. Daemon-owned OpenAI signaling/sideband and the broader delegated-action scenarios remain before the KDE/OpenAI vertical is complete.
+> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, and codex-voice caller/listener acceptance. Read-only delegation and synthetic-utterance barge-in are proven end to end; explicit backend cancellation and broader delegated-action scenarios remain before the KDE/OpenAI vertical is complete.
 
 ## First workable slice
 
@@ -135,7 +135,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 1. ~~Freeze the observed environment and prove the OpenCode server/thread/approval contract.~~
 2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and deletion semantics.~~
-3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, and synthetic caller/listener smoke test are implemented; daemon-owned signaling/sideband and automatic delegated-action/barge-in scenarios remain.
+3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, first automatic read-only delegation, and deterministic barge-in are implemented; explicit backend cancellation and broader delegated-action scenarios remain.
 4. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
 5. Add history, QR enrollment, revocation, and verbatim approval UX.
 6. Complete both providers on a physical foreground Android device.
@@ -143,7 +143,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 Acceptance is staged: KDE/OpenAI first, foreground Android/OpenAI second, then Gemini on the established clients. Each vertical gets one bounded end-to-end task loop; platform-specific routing and interruption checks run when the corresponding live feature and hardware exist.
 
-The current checkpoint passed the full workspace check (45 tests, 148 assertions), every package build, the live Kate-in-the-middle caller/listener scenario, and an exhaustive review of desktop lifecycle, command recovery, audio-route isolation, process cleanup, transcript oracles, and animation hot-path allocation. The next implementation increment is the automatic delegated-action scenario over the existing durable control path, followed by deterministic interruption and barge-in coverage.
+The current checkpoint passes the full workspace check, every package build, and the live Kate-in-the-middle delegation and barge-in scenarios. Barge-in injects a second TTS utterance only after an operator task is accepted and agent playback begins; the gate requires provider speech detection, audio-clear acknowledgement, a cancelled voice response, and later completion of the same backend task. The next implementation increment is explicit correlated backend cancellation.
 
 ## Spike commands
 
@@ -160,6 +160,8 @@ bun run spike:openai-webrtc
 bun run spike:control-opencode
 bun run spike:desktop-openai
 bun run spike:desktop-voice-loopback
+bun run spike:desktop-delegation
+bun run spike:desktop-barge-in
 bun run android:build
 bun run android:install
 ```

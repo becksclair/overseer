@@ -22,6 +22,8 @@
     "spike:control-opencode": "bun run spikes/control-opencode-e2e.ts",
     "spike:desktop-openai": "bun run spikes/desktop-openai-electron.ts",
     "spike:desktop-voice-loopback": "bun run spikes/desktop-voice-loopback.ts",
+    "spike:desktop-delegation": "OVERSEER_VOICE_SCENARIO=read-only-delegation bun run spikes/desktop-voice-loopback.ts",
+    "spike:desktop-barge-in": "OVERSEER_VOICE_SCENARIO=barge-in-delegation bun run spikes/desktop-voice-loopback.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android"

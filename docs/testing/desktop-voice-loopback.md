@@ -24,7 +24,16 @@ It uses the active `codex-voice` discovery file for both ends of the test:
 
 The default scenario asks which number comes immediately after seven. Its oracle requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
 
-The initial smoke scenario has passed in consecutive live runs. It proves TTS generation, microphone injection, provider VAD, OpenAI WebRTC, agent response, Electron playback, isolated PCM capture, and transcription as one path. It does not yet prove operator delegation, consult behavior, or barge-in; those are the next named scenarios.
+The casual smoke, first read-only delegation, and barge-in scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path and the captured spoken response transcribes the `BUN` semantic marker. The renderer defers tool-result `response.create` until any active acknowledgement response reaches `response.done`, preventing the authoritative answer from being dropped.
+
+The barge-in fixture waits for both `TaskAccepted` and active agent playback, then dynamically replaces the outgoing WebRTC track with a second codex-voice utterance. It requires provider speech detection, `output_audio_buffer.cleared`, a cancelled response, captured playback entering sustained silence within 1.5 seconds, and `TaskCompleted` after the provider-confirmed interruption. This proves that audible speech stops while interruption does not implicitly cancel accepted backend work. Provider clear latency and captured stop latency are both recorded. Consult behavior and explicit backend cancellation remain future named scenarios.
+
+Run the delegated scenario with:
+
+```bash
+bun run spike:desktop-delegation
+bun run spike:desktop-barge-in
+```
 
 ## Scenario contracts
 

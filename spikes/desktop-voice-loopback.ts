@@ -11,9 +11,25 @@ type Discovery = {
 
 type DesktopResult = {
   pass: boolean;
+  scenario?: string;
   connectedMs?: number;
   responseStartedMs?: number;
   rendererErrors?: number;
+  delegation?: {
+    accepted: number;
+    assistantFinal: number;
+    completed: number;
+    correlated: boolean;
+    ordered: boolean;
+  };
+  bargeIn?: {
+    speechStarted: boolean;
+    audioCleared: boolean;
+    responseCancelled: boolean;
+    clearMs: number;
+    operatorContinued: boolean;
+    speechStartedAt: number;
+  };
   stage?: string;
   error?: string;
 };
@@ -25,10 +41,22 @@ type PactlSinkInput = {
   properties?: Record<string, string>;
 };
 
-const prompt = "What number comes immediately after seven? Answer briefly.";
+const scenario = process.env.OVERSEER_VOICE_SCENARIO ?? "casual-answer";
+if (
+  scenario !== "casual-answer" &&
+  scenario !== "read-only-delegation" &&
+  scenario !== "barge-in-delegation"
+)
+  throw new Error(`Unsupported voice scenario: ${scenario}`);
+const prompt =
+  scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+    ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+    : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
+const bargeNative = join(temporary, "barge-native.wav");
+const bargeFixture = join(temporary, "barge-48k.wav");
 const outputCapture = join(temporary, "agent-output.wav");
 const sinkName = `overseer_kate_${process.pid}`;
 const monitorName = `${sinkName}.monitor`;
@@ -37,6 +65,7 @@ const controlToken = crypto.randomUUID();
 let sinkModule: string | undefined;
 let control: ChildProcess | undefined;
 let capture: ChildProcess | undefined;
+let captureStartedAt: number | undefined;
 let desktop: ChildProcess | undefined;
 let stage = "bootstrap";
 let routeSinkInputs = false;
@@ -211,20 +240,24 @@ async function routeNewSinkInputs(baseline: Set<string>): Promise<void> {
   }
 }
 
-async function synthesize(discovery: Discovery): Promise<void> {
+async function synthesizeSpeech(discovery: Discovery, text: string, output: string): Promise<void> {
   const response = await fetch(`${discovery.openai_base_url}/audio/speech`, {
     method: "POST",
     headers: { Authorization: `Bearer ${discovery.token}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: "gpt-4o-mini-tts",
-      input: prompt,
+      input: text,
       response_format: "wav",
       speed: 1,
     }),
     signal: AbortSignal.timeout(60_000),
   });
   if (!response.ok) throw new Error(`codex-voice speech returned HTTP ${response.status}`);
-  await writeFile(inputNative, Buffer.from(await response.arrayBuffer()));
+  await writeFile(output, Buffer.from(await response.arrayBuffer()));
+}
+
+async function synthesize(discovery: Discovery): Promise<void> {
+  await synthesizeSpeech(discovery, prompt, inputNative);
   requireCommand("ffmpeg", [
     "-hide_banner",
     "-loglevel",
@@ -242,6 +275,24 @@ async function synthesize(discovery: Discovery): Promise<void> {
     "pcm_s16le",
     inputFixture,
   ]);
+  if (scenario === "barge-in-delegation") {
+    await synthesizeSpeech(discovery, "Stop speaking, please.", bargeNative);
+    requireCommand("ffmpeg", [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      bargeNative,
+      "-ar",
+      "48000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      bargeFixture,
+    ]);
+  }
 }
 
 async function transcribe(discovery: Discovery): Promise<{ length: number; matches: boolean }> {
@@ -260,8 +311,49 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
     .toUpperCase()
     .replaceAll(/[^A-Z0-9]+/g, " ")
     .trim();
-  const matches = /(^| )(EIGHT|8)( |$)/.test(normalized);
+  const matches =
+    scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+      ? /(^| )BUN( |$)/.test(normalized)
+      : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
+}
+
+function measureAudibleStop(speechStartedAt: number | undefined) {
+  if (!captureStartedAt || !speechStartedAt)
+    return { pass: false, reason: "missing capture or speech timing" };
+  const result = spawnSync(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-i",
+      outputCapture,
+      "-af",
+      "silencedetect=noise=-45dB:d=0.25",
+      "-f",
+      "null",
+      "-",
+    ],
+    { encoding: "utf8" },
+  );
+  const diagnostics = result.stderr;
+  const intervals: Array<{ start: number; end: number }> = [];
+  let openStart: number | undefined;
+  for (const match of diagnostics.matchAll(/silence_(start|end): ([0-9.]+)/g)) {
+    const time = Number(match[2]);
+    if (match[1] === "start") openStart = time;
+    else if (openStart !== undefined) {
+      intervals.push({ start: openStart, end: time });
+      openStart = undefined;
+    }
+  }
+  const interruptionOffset = (speechStartedAt - captureStartedAt) / 1_000;
+  const silence = intervals.find(
+    ({ start, end }) =>
+      start >= interruptionOffset && start <= interruptionOffset + 1.5 && end - start >= 0.25,
+  );
+  return silence === undefined
+    ? { pass: false, reason: "captured playback did not stop within 1500 ms" }
+    : { pass: true, stopMs: Math.max(0, Math.round((silence.start - interruptionOffset) * 1_000)) };
 }
 
 try {
@@ -287,6 +379,7 @@ try {
     .map((line) => line.trim().split(/\s+/))
     .find(([, name]) => name === sinkName)?.[0];
   if (!loopbackSinkId) throw new Error("temporary loopback sink was not published");
+  captureStartedAt = Date.now();
   capture = spawn(
     "ffmpeg",
     [
@@ -311,15 +404,18 @@ try {
   await Bun.sleep(250);
 
   enterStage("start-control-service");
-  control = spawn(
-    "bun",
-    [
-      "-e",
-      `import { createControlService } from "./apps/control/src/service.ts"; const service=createControlService({hostname:"127.0.0.1",port:${port}}); console.log("control-ready"); await new Promise(()=>{});`,
-    ],
-    { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
-  );
-  await waitForOutput(control, /control-ready/, 8_000);
+  control = spawn("bun", ["run", "apps/control/src/main.ts"], {
+    cwd: process.cwd(),
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      OVERSEER_CONTROL_TOKEN: controlToken,
+      OVERSEER_DATABASE: join(temporary, "overseer.sqlite"),
+      OVERSEER_HOST: "127.0.0.1",
+      OVERSEER_PORT: String(port),
+    },
+  });
+  await waitForOutput(control, /overseerd listening/, 15_000);
 
   enterStage("launch-desktop");
   const baselineSinkInputs = new Set(listSinkInputs().keys());
@@ -332,6 +428,8 @@ try {
       "apps/desktop/main.cjs",
       "--fake-media",
       "--voice-harness",
+      `--voice-scenario=${scenario}`,
+      ...(scenario === "barge-in-delegation" ? [`--barge-fixture=${bargeFixture}`] : []),
       `--audio-fixture=${inputFixture}%noloop`,
     ],
     {
@@ -347,25 +445,35 @@ try {
   );
   const desktopResult = await waitForDesktopResult(desktop);
   if (!desktopResult.pass)
-    throw new Error(
-      `Desktop voice driver failed at ${desktopResult.stage ?? "unknown"}: ${desktopResult.error ?? "renderer error"}`,
-    );
+    throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
   await Bun.sleep(500);
   enterStage("finalize-capture");
   await stopChild(capture, "SIGINT");
   enterStage("transcribe-agent");
   const transcript = await transcribe(discovery);
-  const pass = transcript.matches;
+  const audibleStop =
+    scenario === "barge-in-delegation"
+      ? measureAudibleStop(desktopResult.bargeIn?.speechStartedAt)
+      : undefined;
+  const transcriptRequired = scenario !== "barge-in-delegation";
+  const pass =
+    desktopResult.pass &&
+    (!transcriptRequired || transcript.matches) &&
+    (scenario !== "barge-in-delegation" || audibleStop?.pass === true);
   console.log(
     JSON.stringify(
       {
         pass,
-        scenario: "casual-answer",
+        scenario,
         connectedMs: desktopResult.connectedMs,
         responseStartedMs: desktopResult.responseStartedMs,
         transcriptLength: transcript.length,
         transcriptMatched: transcript.matches,
+        transcriptRequired,
         rendererErrors: desktopResult.rendererErrors,
+        delegation: desktopResult.delegation,
+        bargeIn: desktopResult.bargeIn,
+        audibleStop,
         sinkRouteAttempts,
         sinkInputsRouted: movedSinkInputs.size,
       },
@@ -378,7 +486,7 @@ try {
   console.error(
     JSON.stringify({
       pass: false,
-      scenario: "casual-answer",
+      scenario,
       stage,
       error: error instanceof Error ? error.message : String(error),
     }),

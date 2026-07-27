@@ -3,9 +3,11 @@ import "./voice-orb.css";
 import type { EventEnvelope } from "@overseer/protocol";
 import {
   activityForRealtimeEvent,
+  advanceRealtimeResponse,
   createDesktopCommand,
   delegatedInstruction,
   type ControlIdentity,
+  type RealtimeResponseState,
 } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "./voice-orb.ts";
 
@@ -48,6 +50,9 @@ let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask = Promise.resolve();
+let realtimeResponse: RealtimeResponseState = { active: false, pending: false };
+let toolResultResponsePending = false;
+let toolResultResponseActive = false;
 const toolCalls = new Map<string, string>();
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
@@ -169,7 +174,14 @@ function sendRealtimeToolOutput(callId: string, output: Record<string, unknown>)
       item: { type: "function_call_output", call_id: callId, output: JSON.stringify(output) },
     }),
   );
-  channel.send(JSON.stringify({ type: "response.create" }));
+  const next = advanceRealtimeResponse(realtimeResponse, "tool-output");
+  realtimeResponse = next.state;
+  toolResultResponsePending = true;
+  if (next.requestResponse) {
+    toolResultResponsePending = false;
+    toolResultResponseActive = true;
+    channel.send(JSON.stringify({ type: "response.create" }));
+  }
 }
 
 function sendToolResult(event: EventEnvelope) {
@@ -291,6 +303,30 @@ function handleRealtime(raw: string) {
     return;
   }
   const type = typeof event.type === "string" ? event.type : "";
+  if (type === "input_audio_buffer.speech_started") {
+    document.documentElement.dataset.harnessSpeechStarted = String(performance.now());
+    document.documentElement.dataset.harnessSpeechStartedEpoch = String(Date.now());
+  }
+  if (type === "output_audio_buffer.cleared")
+    document.documentElement.dataset.harnessAudioCleared = String(performance.now());
+  if (type === "response.done") {
+    const response = event.response as { status?: unknown } | undefined;
+    if (typeof response?.status === "string")
+      document.documentElement.dataset.harnessResponseStatus = response.status;
+  }
+  if (type === "response.created")
+    realtimeResponse = advanceRealtimeResponse(realtimeResponse, "created").state;
+  if (type === "response.done") {
+    const next = advanceRealtimeResponse(realtimeResponse, "done");
+    realtimeResponse = next.state;
+    if (next.requestResponse && channel?.readyState === "open") {
+      if (toolResultResponsePending) {
+        toolResultResponsePending = false;
+        toolResultResponseActive = true;
+      }
+      channel.send(JSON.stringify({ type: "response.create" }));
+    }
+  }
   const next = activityForRealtimeEvent(type, activity);
   if (next !== activity) {
     if (activity === "speaking" && type === "input_audio_buffer.speech_started") interruptSpeech();
@@ -312,6 +348,10 @@ function handleRealtime(raw: string) {
     entry("You", event.transcript);
   if (type === "response.output_audio_transcript.done" && typeof event.transcript === "string")
     entry("Voice", event.transcript);
+  if (type === "response.output_audio_transcript.done" && toolResultResponseActive) {
+    document.documentElement.dataset.operatorResultSpoken = "true";
+    toolResultResponseActive = false;
+  }
 }
 
 function interruptSpeech() {
@@ -434,6 +474,10 @@ async function stopSession() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
+  realtimeResponse = { active: false, pending: false };
+  toolResultResponsePending = false;
+  toolResultResponseActive = false;
+  delete document.documentElement.dataset.operatorResultSpoken;
   identity = undefined;
   taskInput.disabled = true;
   startButton.textContent = "Start voice";
@@ -500,6 +544,36 @@ async function answerApproval(decision: "approve" | "deny") {
 
 approveButton.addEventListener("click", () => void answerApproval("approve").catch(showError));
 denyButton.addEventListener("click", () => void answerApproval("deny").catch(showError));
+
+type VoiceHarnessWindow = Window & {
+  overseerInjectHarnessAudio?: (encodedWav: string) => Promise<void>;
+};
+
+(window as VoiceHarnessWindow).overseerInjectHarnessAudio = async (encodedWav) => {
+  if (!audioContext || !peer || !microphone) throw new Error("Voice media is not active");
+  const bytes = Uint8Array.from(atob(encodedWav), (character) => character.charCodeAt(0));
+  const buffer = await audioContext.decodeAudioData(bytes.buffer);
+  const sender = peer.getSenders().find((candidate) => candidate.track?.kind === "audio");
+  const originalTrack = microphone.getAudioTracks()[0];
+  if (!sender || !originalTrack) throw new Error("Outgoing voice track is unavailable");
+  const destination = audioContext.createMediaStreamDestination();
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(destination);
+  const injectedTrack = destination.stream.getAudioTracks()[0];
+  if (!injectedTrack) throw new Error("Synthetic voice track is unavailable");
+  await sender.replaceTrack(injectedTrack);
+  try {
+    await new Promise<void>((resolve) => {
+      source.addEventListener("ended", () => resolve(), { once: true });
+      source.start();
+    });
+  } finally {
+    await sender.replaceTrack(originalTrack);
+    injectedTrack.stop();
+    source.disconnect();
+  }
+};
 
 setActivity("idle");
 taskInput.disabled = true;

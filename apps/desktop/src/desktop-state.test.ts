@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   activityForRealtimeEvent,
+  advanceRealtimeResponse,
   createDesktopCommand,
   delegatedInstruction,
 } from "./desktop-state.ts";
@@ -22,6 +23,23 @@ describe("desktop voice state", () => {
       }),
     ).toEqual({ callId: "call-1", instruction: "Inspect the project" });
     expect(delegatedInstruction({ type: "response.done" })).toBeUndefined();
+  });
+
+  test("defers tool-result speech until the active response finishes", () => {
+    let response = advanceRealtimeResponse({ active: false, pending: false }, "created");
+    expect(response).toEqual({
+      state: { active: true, pending: false },
+      requestResponse: false,
+    });
+    response = advanceRealtimeResponse(response.state, "tool-output");
+    expect(response).toEqual({
+      state: { active: true, pending: true },
+      requestResponse: false,
+    });
+    expect(advanceRealtimeResponse(response.state, "done")).toEqual({
+      state: { active: false, pending: false },
+      requestResponse: true,
+    });
   });
 
   test("builds a fenced desktop command", () => {
