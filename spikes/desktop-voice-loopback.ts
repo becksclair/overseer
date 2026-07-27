@@ -30,6 +30,14 @@ type DesktopResult = {
     operatorContinued: boolean;
     speechStartedAt: number;
   };
+  cancellation?: {
+    accepted: number;
+    cancelCommands: number;
+    cancelled: number;
+    completed: number;
+    correlated: boolean;
+    spokenAfterDurable: boolean;
+  };
   stage?: string;
   error?: string;
 };
@@ -45,18 +53,23 @@ const scenario = process.env.OVERSEER_VOICE_SCENARIO ?? "casual-answer";
 if (
   scenario !== "casual-answer" &&
   scenario !== "read-only-delegation" &&
-  scenario !== "barge-in-delegation"
+  scenario !== "barge-in-delegation" &&
+  scenario !== "backend-cancellation"
 )
   throw new Error(`Unsupported voice scenario: ${scenario}`);
 const prompt =
-  scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-    ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
-    : "What number comes immediately after seven? Answer briefly.";
+  scenario === "backend-cancellation"
+    ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
+    : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+      ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+      : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
 const bargeNative = join(temporary, "barge-native.wav");
 const bargeFixture = join(temporary, "barge-48k.wav");
+const cancellationNative = join(temporary, "cancellation-native.wav");
+const cancellationFixture = join(temporary, "cancellation-48k.wav");
 const outputCapture = join(temporary, "agent-output.wav");
 const sinkName = `overseer_kate_${process.pid}`;
 const monitorName = `${sinkName}.monitor`;
@@ -116,7 +129,10 @@ async function waitForOutput(
   });
 }
 
-async function waitForDesktopResult(child: ChildProcess): Promise<DesktopResult> {
+async function waitForDesktopResult(
+  child: ChildProcess,
+  timeoutMs = 90_000,
+): Promise<DesktopResult> {
   return await new Promise<DesktopResult>((resolve, reject) => {
     let output = "";
     const finish = (result?: DesktopResult, error?: Error) => {
@@ -129,7 +145,7 @@ async function waitForDesktopResult(child: ChildProcess): Promise<DesktopResult>
     };
     const timer = setTimeout(
       () => finish(undefined, new Error("Timed out waiting for the desktop voice result")),
-      90_000,
+      timeoutMs,
     );
     const receive = (chunk: Buffer | string) => {
       output += String(chunk);
@@ -293,6 +309,24 @@ async function synthesize(discovery: Discovery): Promise<void> {
       bargeFixture,
     ]);
   }
+  if (scenario === "backend-cancellation") {
+    await synthesizeSpeech(discovery, "Cancel that task now.", cancellationNative);
+    requireCommand("ffmpeg", [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      cancellationNative,
+      "-ar",
+      "48000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      cancellationFixture,
+    ]);
+  }
 }
 
 async function transcribe(discovery: Discovery): Promise<{ length: number; matches: boolean }> {
@@ -312,9 +346,11 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
     .replaceAll(/[^A-Z0-9]+/g, " ")
     .trim();
   const matches =
-    scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-      ? /(^| )BUN( |$)/.test(normalized)
-      : /(^| )(EIGHT|8)( |$)/.test(normalized);
+    scenario === "backend-cancellation"
+      ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
+      : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+        ? /(^| )BUN( |$)/.test(normalized)
+        : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
 }
 
@@ -430,6 +466,9 @@ try {
       "--voice-harness",
       `--voice-scenario=${scenario}`,
       ...(scenario === "barge-in-delegation" ? [`--barge-fixture=${bargeFixture}`] : []),
+      ...(scenario === "backend-cancellation"
+        ? [`--secondary-fixture=${cancellationFixture}`]
+        : []),
       `--audio-fixture=${inputFixture}%noloop`,
     ],
     {
@@ -443,7 +482,10 @@ try {
       },
     },
   );
-  const desktopResult = await waitForDesktopResult(desktop);
+  const desktopResult = await waitForDesktopResult(
+    desktop,
+    scenario === "backend-cancellation" ? 160_000 : 90_000,
+  );
   if (!desktopResult.pass)
     throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
   await Bun.sleep(500);
@@ -473,6 +515,7 @@ try {
         rendererErrors: desktopResult.rendererErrors,
         delegation: desktopResult.delegation,
         bargeIn: desktopResult.bargeIn,
+        cancellation: desktopResult.cancellation,
         audibleStop,
         sinkRouteAttempts,
         sinkInputsRouted: movedSinkInputs.size,

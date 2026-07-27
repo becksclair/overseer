@@ -4,6 +4,7 @@ import {
   advanceRealtimeResponse,
   createDesktopCommand,
   delegatedInstruction,
+  operatorCancellation,
 } from "./desktop-state.ts";
 
 describe("desktop voice state", () => {
@@ -23,6 +24,24 @@ describe("desktop voice state", () => {
       }),
     ).toEqual({ callId: "call-1", instruction: "Inspect the project" });
     expect(delegatedInstruction({ type: "response.done" })).toBeUndefined();
+  });
+
+  test("parses only the explicit operator cancellation tool", () => {
+    expect(
+      operatorCancellation({
+        type: "response.function_call_arguments.done",
+        name: "cancel_operator_task",
+        call_id: "call-2",
+        arguments: "{}",
+      }),
+    ).toEqual({ callId: "call-2" });
+    expect(
+      operatorCancellation({
+        type: "response.function_call_arguments.done",
+        name: "delegate_to_operator",
+        call_id: "call-1",
+      }),
+    ).toBeUndefined();
   });
 
   test("defers tool-result speech until the active response finishes", () => {

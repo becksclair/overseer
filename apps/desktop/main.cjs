@@ -53,6 +53,7 @@ async function runVoiceHarness(window) {
     const connectedMs = Date.now() - startedAt;
     let responseStartedMs;
     let bargeIn;
+    let cancellation;
     if (scenario === "barge-in-delegation") {
       stage = "wait-for-active-delegated-speech";
       await waitForRenderer(
@@ -92,6 +93,37 @@ async function runVoiceHarness(window) {
         observedAt: timing.speechStartedAt,
       };
     }
+    if (scenario === "backend-cancellation") {
+      stage = "wait-for-delegated-task";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Task accepted")',
+        30_000,
+      );
+      const fixturePath = process.argv
+        .find((argument) => argument.startsWith("--secondary-fixture="))
+        ?.slice(20);
+      if (!fixturePath) throw new Error("cancellation scenario requires --secondary-fixture");
+      const fixture = (await readFile(fixturePath)).toString("base64");
+      await window.webContents.executeJavaScript(`
+        delete document.documentElement.dataset.operatorResultSpoken;
+        delete document.documentElement.dataset.operatorResultSpokenAt;
+        window.overseerInjectHarnessAudio(${JSON.stringify(fixture)});
+      `);
+      stage = "wait-for-operator-cancellation";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Cancelled")',
+        30_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+      stage = "wait-for-spoken-cancellation";
+      await waitForRenderer(
+        window,
+        'document.documentElement.dataset.operatorResultSpoken === "true"',
+        30_000,
+      );
+    }
     if (scenario === "read-only-delegation" || scenario === "barge-in-delegation") {
       stage = "wait-for-operator-completion";
       await waitForRenderer(
@@ -108,7 +140,7 @@ async function runVoiceHarness(window) {
           30_000,
         );
       }
-    } else {
+    } else if (scenario !== "backend-cancellation") {
       stage = "wait-for-agent-speech";
       await waitForRenderer(
         window,
@@ -133,6 +165,15 @@ async function runVoiceHarness(window) {
     const taskAccepted = events.filter((event) => event.type === "TaskAccepted");
     const assistantFinal = events.filter((event) => event.type === "AssistantTurnFinal");
     const taskCompleted = events.filter((event) => event.type === "TaskCompleted");
+    const taskCancelled = events.filter((event) => event.type === "TaskCancelled");
+    const commands = controlSockets.get(window.webContents.id)?.commands ?? [];
+    const cancelCommands = [
+      ...new Map(
+        commands
+          .filter((command) => command.type === "TaskCancel")
+          .map((command) => [command.commandId, command]),
+      ).values(),
+    ];
     const delegatedTaskId = taskAccepted[0]?.taskId;
     const delegation = {
       accepted: taskAccepted.length,
@@ -157,6 +198,33 @@ async function runVoiceHarness(window) {
         delegation.completed === 1 &&
         delegation.correlated &&
         delegation.ordered);
+    if (scenario === "backend-cancellation") {
+      const spokenAt = await window.webContents.executeJavaScript(
+        "Number(document.documentElement.dataset.operatorResultSpokenAt)",
+      );
+      cancellation = {
+        accepted: taskAccepted.length,
+        cancelCommands: cancelCommands.length,
+        cancelled: taskCancelled.length,
+        completed: taskCompleted.length,
+        correlated:
+          typeof delegatedTaskId === "string" &&
+          cancelCommands[0]?.taskId === delegatedTaskId &&
+          taskCancelled[0]?.taskId === delegatedTaskId,
+        spokenAfterDurable:
+          Number.isFinite(spokenAt) &&
+          typeof taskCancelled[0]?.receivedAt === "number" &&
+          spokenAt >= taskCancelled[0].receivedAt,
+      };
+    }
+    const cancellationPass =
+      scenario !== "backend-cancellation" ||
+      (cancellation.accepted === 1 &&
+        cancellation.cancelCommands === 1 &&
+        cancellation.cancelled === 1 &&
+        cancellation.completed === 0 &&
+        cancellation.correlated &&
+        cancellation.spokenAfterDurable);
     const taskCompletedAt = taskCompleted[0]?.receivedAt;
     const bargeInResult = bargeIn
       ? {
@@ -177,11 +245,21 @@ async function runVoiceHarness(window) {
         bargeInResult.operatorContinued === true);
     await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation })}`,
     );
   } catch (error) {
+    const diagnostics = await window.webContents
+      .executeJavaScript(`({
+        entries: Array.from(document.querySelectorAll(".entry")).map((entry) => ({
+          label: entry.querySelector(".entry__label")?.textContent,
+          text: entry.querySelector(".entry__text")?.textContent,
+        })),
+        errors: window.__overseerHarnessErrors,
+      })`)
+      .catch(() => undefined);
+    const record = controlSockets.get(window.webContents.id);
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: false, stage, error: String(error) })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: false, stage, error: String(error), diagnostics, eventTypes: record?.events?.map((event) => event.type), commandTypes: record?.commands?.map((command) => command.type) })}`,
     );
   } finally {
     setTimeout(() => app.quit(), 100);
@@ -294,7 +372,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   const record = {
     socket,
     pending: new Map(),
-    ...(voiceHarnessEnabled ? { events: [] } : {}),
+    ...(voiceHarnessEnabled ? { events: [], commands: [] } : {}),
   };
   controlSockets.set(event.sender.id, record);
   socket.on("message", (data) => {
@@ -391,6 +469,7 @@ ipcMain.handle("control-send", (event, message) => {
     return { sent: false, reason: "control command is missing commandId" };
   if (record.pending.has(message.commandId))
     return { sent: false, reason: "control command is already pending" };
+  if (record.commands) record.commands.push({ ...message, sentAt: Date.now() });
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       record.pending.delete(message.commandId);
@@ -426,7 +505,7 @@ ipcMain.handle("openai-create-call", async (_event, sdp) => {
       output_modalities: ["audio"],
       audio: { output: { voice: "marin" } },
       instructions:
-        "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. Never claim delegated work completed until its tool output says so.",
+        "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so.",
       tools: [
         {
           type: "function",
@@ -437,6 +516,17 @@ ipcMain.handle("openai-create-call", async (_event, sdp) => {
             type: "object",
             properties: { instruction: { type: "string" } },
             required: ["instruction"],
+            additionalProperties: false,
+          },
+        },
+        {
+          type: "function",
+          name: "cancel_operator_task",
+          description:
+            "Cancel the currently active delegated operator task after the user explicitly asks to cancel it.",
+          parameters: {
+            type: "object",
+            properties: {},
             additionalProperties: false,
           },
         },

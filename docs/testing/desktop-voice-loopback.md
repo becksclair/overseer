@@ -24,15 +24,18 @@ It uses the active `codex-voice` discovery file for both ends of the test:
 
 The default scenario asks which number comes immediately after seven. Its oracle requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
 
-The casual smoke, first read-only delegation, and barge-in scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path and the captured spoken response transcribes the `BUN` semantic marker. The renderer defers tool-result `response.create` until any active acknowledgement response reaches `response.done`, preventing the authoritative answer from being dropped.
+The casual smoke, first read-only delegation, barge-in, and backend-cancellation scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path and the captured spoken response transcribes the `BUN` semantic marker. The renderer defers tool-result `response.create` until any active acknowledgement response reaches `response.done`, preventing the authoritative answer from being dropped.
 
-The barge-in fixture waits for both `TaskAccepted` and active agent playback, then dynamically replaces the outgoing WebRTC track with a second codex-voice utterance. It requires provider speech detection, `output_audio_buffer.cleared`, a cancelled response, captured playback entering sustained silence within 1.5 seconds, and `TaskCompleted` after the provider-confirmed interruption. This proves that audible speech stops while interruption does not implicitly cancel accepted backend work. Provider clear latency and captured stop latency are both recorded. Consult behavior and explicit backend cancellation remain future named scenarios.
+The barge-in fixture waits for both `TaskAccepted` and active agent playback, then dynamically replaces the outgoing WebRTC track with a second codex-voice utterance. It requires provider speech detection, `output_audio_buffer.cleared`, a cancelled response, captured playback entering sustained silence within 1.5 seconds, and `TaskCompleted` after the provider-confirmed interruption. This proves that audible speech stops while interruption does not implicitly cancel accepted backend work. Provider clear latency and captured stop latency are both recorded.
+
+The backend-cancellation fixture injects “Cancel that task now” after durable acceptance. It passes only with exactly one unique `TaskCancel` correlated to the accepted task, exactly one `TaskCancelled`, no `TaskCompleted`, and captured speech whose transcript confirms cancellation after the durable cancellation timestamp. The runtime treats OpenCode's abort-induced `failed` event as provisional while the durable abort request is in flight, so an accepted abort produces the authoritative cancellation outcome. Consult behavior remains a future named scenario.
 
 Run the delegated scenario with:
 
 ```bash
 bun run spike:desktop-delegation
 bun run spike:desktop-barge-in
+bun run spike:desktop-cancellation
 ```
 
 ## Scenario contracts

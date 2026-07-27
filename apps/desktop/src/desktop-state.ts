@@ -77,3 +77,15 @@ export function delegatedInstruction(
     return undefined;
   }
 }
+
+export function operatorCancellation(
+  event: Record<string, unknown>,
+): { callId: string } | undefined {
+  if (
+    event.type !== "response.function_call_arguments.done" ||
+    event.name !== "cancel_operator_task" ||
+    typeof event.call_id !== "string"
+  )
+    return undefined;
+  return { callId: event.call_id };
+}
