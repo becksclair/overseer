@@ -25,7 +25,7 @@ Observed (credentials and ephemeral values omitted):
       "callIdPresent": true,
       "audioStarted": true,
       "audioCleared": true,
-      "cancelToClearMs": 324,
+      "cancelToClearMs": 257,
       "responseDoneStatus": "cancelled",
       "sideband": { "attempted": true, "pass": true, "events": ["session.updated"] }
     }
@@ -39,7 +39,7 @@ The run was repeated after removing Chromium fake-media flags. The default PipeW
 ## Bounded implementation
 
 - `apps/desktop/main.cjs` creates a sandboxed BrowserWindow, grants only the `media` permission for the spike, creates the Realtime call with the durable server credential, and returns only SDP plus the call ID to the renderer.
-- `apps/desktop/renderer.html` calls `getUserMedia`, routes microphone audio through `AudioContext`, applies the daemon-provided SDP answer, and sends `response.cancel` plus `output_audio_buffer.clear` on the data channel.
+- `apps/desktop/renderer.html` calls `getUserMedia`, routes microphone audio through `AudioContext`, applies the daemon-provided SDP answer, and sends `response.cancel` plus `output_audio_buffer.clear` on the data channel. The spike passes only when audio started, the clear was acknowledged, `response.done` reports `cancelled`, the media/control connection remains open, and the sideband probe passes.
 - `apps/desktop/sideband-worker.ts` joins `wss://api.openai.com/v1/realtime?call_id=…` with the same durable identity, sends a harmless `session.update`, and requires the `session.updated` acknowledgement.
 - `packages/provider-openai` contains the client-secret, sideband URL, and event/barging-in contracts; its three tests pass.
 
@@ -59,6 +59,6 @@ The production shell should use a KDE/Wayland-native portal or compositor-suppor
 ## Open items
 
 - OpenAI daemon sideband attachment and bidirectional session control are proven. A real function-call/output round trip remains an integration test rather than a transport blocker.
-- Sustained barge-in is proven: `output_audio_buffer.started` arrived, then `response.cancel` plus `output_audio_buffer.clear` produced `output_audio_buffer.cleared` in 324 ms and `response.done` reported `cancelled` in the latest retained run.
+- Sustained barge-in is proven: `output_audio_buffer.started` arrived, then `response.cancel` plus `output_audio_buffer.clear` produced `output_audio_buffer.cleared` in 257 ms and `response.done` reported `cancelled` in the latest retained run.
 - The original `1002` was caused by joining with both `model` and `call_id`. Existing-call attachment uses `call_id` alone, and the credential that creates the call also owns its sideband.
 - Device routing, Bluetooth/wired headset transitions, suspend/resume, and permission revocation remain untested.

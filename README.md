@@ -157,6 +157,8 @@ bun run android:install
 
 `spike:opencode-control` must run against an OpenCode server that loaded this repository's `opencode.json`. A long-running server needs a restart after that file is first added. The spike harness never prints provider credentials or ephemeral tokens.
 
+Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero. The OpenCode contract spike is bounded by a 30-second deadline. Workspace package scripts invoke the pinned native TypeScript 7 compiler explicitly; TypeScript 6 remains installed only for Capacitor's compiler-API compatibility boundary.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:

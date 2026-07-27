@@ -15,6 +15,7 @@
 - Wi-Fi was disabled during the test; validated LTE took over and the phone reached the development machine's tailnet address. Wi-Fi was restored afterward.
 - Android reported the built-in speaker as the active communication device, and the WebAudio output context ran a bounded tone probe. No wired route was attached.
 - A native Capacitor plugin generated a 256-bit AES/GCM key in Android Keystore, encrypted a probe enrollment token, recovered and decrypted it after app reinstall/relaunch, and revoked both ciphertext and key. No token or key value crossed the reported test output.
+- Credential status is lookup-only and never creates a replacement key when the alias is missing. Revocation deletes the key only after encrypted SharedPreferences removal succeeds; a failed ciphertext removal reports `revoked: false` and preserves the key so the stored value is not orphaned irrecoverably.
 - The Android crash buffer remained empty during the exercised flows.
 
 ## Failed or blocked

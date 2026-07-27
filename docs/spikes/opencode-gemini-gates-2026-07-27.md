@@ -14,8 +14,12 @@ Priority tier passed: OpenCode accepted and used `openai/gpt-5.6-terra-fast`, va
 
 ## Gemini Live
 
-`spikes/realtime-contracts.ts` passed against the live API with an ephemeral token, constrained setup, declared tool call, correlated tool response, five audio chunks, output transcript, turn completion, and a resumable session update. The provider turn assembler test passed for out-of-order input/output/server events.
+`spikes/realtime-contracts.ts` passed against the live API with an ephemeral token, constrained setup, declared tool call, correlated tool response, five audio chunks, output transcript, turn completion, and a resumable session update. The provider turn assembler test passed for out-of-order input/output/server events. Server-content completion is recorded as `serverComplete`, not whole-turn completion: independently delivered input and output transcripts may arrive afterward, and the integration releases retained turn state only after all expected streams drain.
 
 The current evidence does not prove continuous physical microphone capture, GoAway-triggered reconnection, or a deliberately non-resumable boundary. Those require the provider integration harness and audio lifecycle work.
 
 No credentials, ephemeral tokens, or raw provider transcripts are recorded here.
+
+## Gate behavior
+
+Live provider spikes return a non-zero exit status when a required provider is unavailable or a live assertion fails; a printed diagnostic is not a successful gate. The OpenCode contract spike has a 30-second hard deadline so an SDK prompt stall fails boundedly rather than hanging the validation run.

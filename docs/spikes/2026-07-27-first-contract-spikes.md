@@ -46,7 +46,7 @@ No credentials, ephemeral tokens, or pairing material are recorded in this docum
 - System Chromium negotiated a real WebRTC offer/answer against `/v1/realtime/calls`.
 - The peer reached `connected`, the data channel opened, and `session.created` arrived.
 - A daemon-created call accepted `wss://api.openai.com/v1/realtime?call_id=…` using the same durable credential; a sideband `session.update` received `session.updated` while WebRTC remained active.
-- Sustained audio was interrupted with `response.cancel` plus `output_audio_buffer.clear`; the latest validation received `output_audio_buffer.cleared` in 324 ms and `response.done` reported `cancelled`.
+- Sustained audio was interrupted with `response.cancel` plus `output_audio_buffer.clear`; the latest validation received `output_audio_buffer.cleared` in 257 ms and `response.done` reported `cancelled`. The gate now requires audio start, clear acknowledgement, cancelled terminal status, connected WebRTC/data channel, and a passing sideband probe.
 
 ### Still to prove during integration
 
