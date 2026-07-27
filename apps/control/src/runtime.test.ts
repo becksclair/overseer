@@ -693,6 +693,58 @@ describe("operator runtime", () => {
     }
   });
 
+  test("attributes an OpenCode failure emitted during an accepted abort to cancellation", async () => {
+    const operator = new DeferredAbortOperator();
+    const runtime = await createOperatorRuntime({ operator });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => operator.actions.length === 1);
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "cancel-c1"),
+          type: "TaskCancel",
+          payload: {},
+        }),
+      );
+      await until(() => operator.actions.length === 2);
+      operator.emit({
+        kind: "failed",
+        eventId: "abort-failure",
+        sessionID: "operator-session",
+        message: "Request aborted",
+      });
+      await Bun.sleep(10);
+      expect(
+        runtime.ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskFailed"),
+      ).toBeFalse();
+
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel-c1" });
+      await until(
+        () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCancelled",
+      );
+
+      expect(
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => ["TaskFailed", "TaskCancelled"].includes(event.type))
+          .map((event) => event.type),
+      ).toEqual(["TaskCancelled"]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("does not complete a task from an idle event before its finalized assistant turn", async () => {
     const operator = new DeferredPromptOperator();
     const runtime = await createOperatorRuntime({ operator });

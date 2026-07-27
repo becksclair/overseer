@@ -162,6 +162,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     : undefined;
   let operatorSettling = ledger.operatorSettling();
+  const abortsInFlight = new Set<string>();
+  const failuresDuringAbort = new Map<string, OperatorEvent>();
   const eventAbort = new AbortController();
   let operatorEvents: AsyncIterable<OperatorEvent>;
   try {
@@ -241,6 +243,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     let result: OperatorResult;
+    if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
     try {
       result = await options.operator.dispatch(actionFromDurable(claimed));
     } catch {
@@ -250,6 +253,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         reason: "OpenCode control dispatch threw",
       };
     }
+    if (claimed.kind === "abort") abortsInFlight.delete(task.taskId);
     if (!active || active.commandId !== task.commandId) return;
     if (result.kind === "indeterminate") {
       ledger.transitionOperatorAction(
@@ -281,9 +285,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         type: "TaskProgress",
         payload: { message: safeFailure(result) },
       });
+      const deferredFailure = failuresDuringAbort.get(task.taskId);
+      failuresDuringAbort.delete(task.taskId);
+      if (deferredFailure) handleOperatorEvent(deferredFailure);
       return;
     }
     if (claimed.kind === "abort") {
+      failuresDuringAbort.delete(task.taskId);
       ledger.setOperatorSettling(true);
       operatorSettling = true;
       append(
@@ -342,7 +350,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     throw error;
   }
 
-  const handleOperatorEvent = (event: OperatorEvent) => {
+  function handleOperatorEvent(event: OperatorEvent) {
     const task = active;
     if (!task) {
       if (event.kind === "completed" || event.kind === "cancelled") {
@@ -404,6 +412,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorSettling = false;
         break;
       case "failed":
+        if (abortsInFlight.has(task.taskId)) {
+          failuresDuringAbort.set(task.taskId, event);
+          return;
+        }
         ledger.setOperatorSettling(true);
         operatorSettling = true;
         append(
@@ -428,7 +440,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorSettling = false;
         break;
     }
-  };
+  }
 
   const eventTask = (async () => {
     try {
