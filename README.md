@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while a dedicated OpenCode operator thread remains authoritative for consequential reasoning, tools, permissions, and task outcomes.
 
-> **Status:** the contract spikes are green and the Phase 2 control foundation is implemented: runtime-validated protocol envelopes, a deterministic replay reducer, and a crash-tested SQLite ledger. Desktop integration is the next vertical.
+> **Status:** the contract spikes and durable operator/control spine are green. `overseerd` now exposes the authenticated desktop control socket, binds the persisted OpenCode operator thread, and carries one crash-safe task from durable acceptance through normalized completion. The desktop voice UI is the next layer.
 
 ## First workable slice
 
@@ -131,7 +131,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 1. Freeze the observed environment and prove the OpenCode server/thread/approval contract.
 2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and deletion semantics.~~
-3. Complete the KDE desktop OpenAI vertical.
+3. Complete the KDE desktop OpenAI vertical. The durable control/operator spine is implemented; the voice client integration and UI remain.
 4. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
 5. Add history, QR enrollment, revocation, and verbatim approval UX.
 6. Complete both providers on a physical foreground Android device.
@@ -151,6 +151,7 @@ bun run spike:opencode
 bun run spike:opencode-control
 bun run spike:realtime
 bun run spike:openai-webrtc
+bun run spike:control-opencode
 bun run android:build
 bun run android:install
 ```
@@ -158,6 +159,8 @@ bun run android:install
 `spike:opencode-control` must run against an OpenCode server that loaded this repository's `opencode.json`. A long-running server needs a restart after that file is first added. The spike harness never prints provider credentials or ephemeral tokens.
 
 Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero. The OpenCode contract spike is bounded by a 30-second deadline. Workspace package scripts invoke the pinned native TypeScript 7 compiler explicitly; TypeScript 6 remains installed only for Capacitor's compiler-API compatibility boundary.
+
+`spike:control-opencode` expects a running `overseerd` plus `OVERSEER_CONTROL_TOKEN`. It sends one bounded no-tool task through the authenticated WebSocket and requires ordered `TaskAccepted`, finalized assistant text, and `TaskCompleted` events.
 
 ## Documentation
 
@@ -173,3 +176,4 @@ The architecture note is the behavioral specification. The implementation plan i
 
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
+The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).

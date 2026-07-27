@@ -283,4 +283,135 @@ describe("SQLite ledger", () => {
     expect(ledger.replay("session-1", 0).events).toEqual([]);
     ledger.close();
   });
+
+  test("atomically accepts one pending operator task and deduplicates its dispatch", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch1 = ledger.beginConnection("session-1", "openai", "desktop");
+    const firstCommand = command(epoch1, {
+      source: "desktop",
+      eventId: "steer-1",
+      commandId: "steer-command-1",
+      taskId: "task-1",
+    });
+    ledger.commitCommand(firstCommand, () => [accepted("accepted-1")]);
+    ledger.commitCommand(firstCommand, () => [accepted("must-not-run")]);
+    expect(ledger.recoverTaskDispatches()).toEqual([
+      expect.objectContaining({
+        commandId: "steer-command-1",
+        sessionId: "session-1",
+        taskId: "task-1",
+        state: "pending",
+      }),
+    ]);
+
+    const epoch2 = ledger.beginConnection("session-2", "openai", "desktop");
+    expect(() =>
+      ledger.commitCommand(
+        command(epoch2, {
+          sessionId: "session-2",
+          source: "desktop",
+          eventId: "steer-2",
+          commandId: "steer-command-2",
+          taskId: "task-2",
+        }),
+        () => [{ ...accepted("accepted-2"), taskId: "task-2" }],
+      ),
+    ).toThrow();
+    expect(ledger.replay("session-2", 0).events).toEqual([]);
+    ledger.close();
+  });
+
+  test("quarantines an interrupted dispatch instead of retrying it after restart", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, {
+        source: "desktop",
+        eventId: "steer-1",
+        commandId: "steer-command-1",
+      }),
+      () => [accepted("accepted-1")],
+    );
+    expect(ledger.claimTaskDispatch("steer-command-1")?.state).toBe("dispatching");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.recoverTaskDispatches()[0]?.state).toBe("indeterminate");
+    expect(ledger.replay("session-1", 0).events.map(({ type }) => type)).toEqual([
+      "TaskAccepted",
+      "TaskProgress",
+    ]);
+    expect(ledger.claimTaskDispatch("steer-command-1")).toBeNull();
+    ledger.close();
+  });
+
+  test("restores active work and atomically releases the slot with its terminal event", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, {
+        source: "desktop",
+        eventId: "steer-1",
+        commandId: "steer-command-1",
+      }),
+      () => [accepted("accepted-1")],
+    );
+    ledger.claimTaskDispatch("steer-command-1");
+    ledger.transitionTaskDispatch("steer-command-1", "dispatching", "active");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.recoverTaskDispatches()[0]?.state).toBe("active");
+    ledger.appendTaskEvent(
+      "steer-command-1",
+      {
+        eventId: "completed-1",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "Done" },
+      },
+      "completed",
+    );
+    expect(ledger.recoverTaskDispatches()).toEqual([]);
+    expect(ledger.replay("session-1", 0).events.at(-1)?.type).toBe("TaskCompleted");
+    ledger.close();
+  });
+
+  test("durably quarantines an interrupted cancellation action", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, {
+        source: "desktop",
+        eventId: "steer-1",
+        commandId: "steer-command-1",
+      }),
+      () => [accepted("accepted-1")],
+    );
+    ledger.claimTaskDispatch("steer-command-1");
+    ledger.transitionTaskDispatch("steer-command-1", "dispatching", "active");
+    ledger.commitCommand(
+      command(epoch, {
+        source: "desktop",
+        eventId: "cancel-1",
+        commandId: "cancel-command-1",
+        type: "TaskCancel",
+        payload: { reason: "Stop" },
+      }),
+    );
+    expect(ledger.recoverOperatorActions()[0]).toEqual(
+      expect.objectContaining({ commandId: "cancel-command-1", state: "pending", kind: "abort" }),
+    );
+    expect(ledger.claimOperatorAction("cancel-command-1")?.state).toBe("dispatching");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.recoverOperatorActions()[0]?.state).toBe("indeterminate");
+    expect(ledger.claimOperatorAction("cancel-command-1")).toBeNull();
+    ledger.close();
+  });
 });

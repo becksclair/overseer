@@ -1,0 +1,160 @@
+import { describe, expect, test } from "bun:test";
+import { createControlService } from "./service.ts";
+
+type Message = Record<string, any>;
+
+class SocketInbox {
+  readonly socket: WebSocket;
+  readonly #messages: Message[] = [];
+  readonly #waiters: Array<(message: Message) => void> = [];
+
+  private constructor(socket: WebSocket) {
+    this.socket = socket;
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data)) as Message;
+      const waiter = this.#waiters.shift();
+      if (waiter) waiter(message);
+      else this.#messages.push(message);
+    });
+  }
+
+  static async open(url: string): Promise<SocketInbox> {
+    const inbox = new SocketInbox(new WebSocket(url));
+    await new Promise<void>((resolve, reject) => {
+      inbox.socket.addEventListener("open", () => resolve(), { once: true });
+      inbox.socket.addEventListener("error", () => reject(new Error("websocket open failed")), {
+        once: true,
+      });
+    });
+    return inbox;
+  }
+
+  async next(type?: string): Promise<Message> {
+    for (;;) {
+      const message =
+        this.#messages.shift() ??
+        (await Promise.race([
+          new Promise<Message>((resolve) => this.#waiters.push(resolve)),
+          Bun.sleep(2_000).then(() => {
+            throw new Error(`websocket timeout waiting for ${type ?? "next message"}`);
+          }),
+        ]));
+      if (!type || message.type === type) return message;
+    }
+  }
+}
+
+const command = (epoch: number, id = "cmd-1") => ({
+  protocolVersion: 1,
+  sessionId: "session-1",
+  provider: "openai",
+  connectionEpoch: epoch,
+  eventId: `event-${id}`,
+  commandId: id,
+  source: "desktop",
+  ingestionPolicy: "eligible",
+  createdAt: new Date().toISOString(),
+  type: "TaskSteer",
+  taskId: "task-1",
+  payload: { instruction: "go" },
+});
+
+describe("control service", () => {
+  test("serves health and commits authenticated websocket commands idempotently", async () => {
+    const service = createControlService({
+      authenticate: (request) => new URL(request.url).searchParams.get("token") === "test",
+      decide: (input) => [
+        {
+          eventId: `accepted-${input.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: input.taskId ?? input.commandId,
+          payload: { title: "Accepted" },
+        },
+      ],
+    });
+    try {
+      expect((await fetch(`http://127.0.0.1:${service.port}/health`)).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${service.port}/v1/control`)).status).toBe(401);
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control?token=test`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.next("session");
+      expect((await inbox.next("event")).event.type).toBe("SessionReady");
+      const taskCommand = command(session.connectionEpoch);
+      inbox.socket.send(JSON.stringify(taskCommand));
+      expect((await inbox.next("event")).event.type).toBe("TaskAccepted");
+      expect((await inbox.next("command")).duplicate).toBeFalse();
+      inbox.socket.send(JSON.stringify(taskCommand));
+      expect((await inbox.next("command")).duplicate).toBeTrue();
+      inbox.socket.send("not-json");
+      expect(await inbox.next("error")).toMatchObject({
+        error: { code: "invalid_message" },
+      });
+      inbox.socket.close();
+    } finally {
+      await service.close();
+    }
+  });
+
+  test("resume replays old events before the new ready event", async () => {
+    const service = createControlService({
+      decide: (input) => [
+        {
+          eventId: `accepted-${input.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: input.taskId ?? input.commandId,
+          payload: {},
+        },
+      ],
+    });
+    try {
+      const first = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await first.next("session");
+      await first.next("event");
+      first.socket.send(JSON.stringify(command(session.connectionEpoch)));
+      await first.next("event");
+      await first.next("command");
+      first.socket.close();
+
+      const resumed = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 1,
+        }),
+      );
+      await resumed.next("session");
+      const replay = await resumed.next("event");
+      const ready = await resumed.next("event");
+      expect(replay.replay).toBeTrue();
+      expect(replay.event.sequence).toBe(2);
+      expect(ready.replay).toBeUndefined();
+      expect(ready.event.type).toBe("SessionReady");
+      expect(ready.event.sequence).toBe(3);
+      resumed.socket.close();
+    } finally {
+      await service.close();
+    }
+  });
+});

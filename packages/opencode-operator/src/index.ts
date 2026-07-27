@@ -1,4 +1,4 @@
-import type { OpencodeClient } from "@opencode-ai/sdk/v2/client";
+import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 
 export const OPERATOR_AGENT = "overseer" as const;
 export const OPERATOR_MODEL = {
@@ -29,15 +29,287 @@ export type OperatorResult =
   | { kind: "rejected"; commandId: string; reason: string }
   | { kind: "indeterminate"; commandId: string; reason: string };
 
-export interface OpenCodeOperator {
-  readonly target: OperatorTarget;
-  readonly client: OpencodeClient;
-  dispatch(action: OperatorAction): Promise<OperatorResult>;
-  reconcile(commandId: string): Promise<OperatorResult | undefined>;
+export type OperatorEvent =
+  | { kind: "progress"; eventId: string; sessionID: string; messageID?: string; text: string }
+  | {
+      kind: "question";
+      eventId: string;
+      sessionID: string;
+      requestId: string;
+      prompt: string;
+      verbatim: unknown;
+    }
+  | {
+      kind: "approval";
+      eventId: string;
+      sessionID: string;
+      requestId: string;
+      prompt: string;
+      verbatim: unknown;
+    }
+  | { kind: "completed"; eventId: string; sessionID: string; messageID?: string }
+  | { kind: "failed"; eventId: string; sessionID: string; message: string; verbatim?: unknown }
+  | { kind: "cancelled"; eventId: string; sessionID: string; messageID?: string }
+  | {
+      kind: "assistant-text";
+      eventId: string;
+      sessionID: string;
+      messageID: string;
+      text: string;
+      finalized: true;
+    };
+
+type Response<T> = { data?: T; error?: unknown };
+
+function reason(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === "string" ? error : (JSON.stringify(error) ?? "Unknown OpenCode error");
 }
 
-/** The adapter must only bind to this persisted target; it must not auto-create a session. */
+class RejectedError extends Error {}
+
+const COMMAND_CACHE_LIMIT = 256;
+
+function dataOrThrow<T>(result: Response<T>, label: string): T {
+  if (result.error) throw new RejectedError(`${label}: ${reason(result.error)}`);
+  return result.data as T;
+}
+
+/** The adapter must only bind to this persisted target; it never creates sessions. */
 export function stableOperatorTarget(directory: string, sessionID: string): OperatorTarget {
   if (!directory || !sessionID) throw new Error("directory and sessionID are required");
   return { directory, sessionID, agent: OPERATOR_AGENT, model: OPERATOR_MODEL };
 }
+
+export class OpenCodeOperator implements OpenCodeOperatorContract {
+  readonly target: OperatorTarget;
+  readonly client: OpencodeClient;
+  #commands = new Map<string, OperatorResult>();
+  #started = false;
+
+  private constructor(client: OpencodeClient, target: OperatorTarget) {
+    this.client = client;
+    this.target = target;
+  }
+
+  #remember(commandId: string, result: OperatorResult): OperatorResult {
+    this.#commands.set(commandId, result);
+    if (this.#commands.size > COMMAND_CACHE_LIMIT) {
+      const oldest = this.#commands.keys().next().value;
+      if (oldest !== undefined) this.#commands.delete(oldest);
+    }
+    return result;
+  }
+
+  static async bind(client: OpencodeClient, target: OperatorTarget): Promise<OpenCodeOperator> {
+    const session = dataOrThrow(
+      await client.session.get({ sessionID: target.sessionID, directory: target.directory }),
+      "session.get",
+    );
+    if (!session || session.id !== target.sessionID || session.directory !== target.directory)
+      throw new Error("configured OpenCode session identity does not match target");
+    const sessionIdentity = session as typeof session & {
+      agent?: string;
+      model?: { providerID?: string; id?: string; variant?: string };
+    };
+    let identityMatches =
+      sessionIdentity.agent === target.agent &&
+      sessionIdentity.model?.providerID === target.model.providerID &&
+      sessionIdentity.model?.id === target.model.modelID &&
+      sessionIdentity.model?.variant === target.model.variant;
+    const messages = dataOrThrow(
+      await client.session.messages({
+        sessionID: target.sessionID,
+        directory: target.directory,
+        limit: 50,
+      }),
+      "session.messages",
+    );
+    const user = messages.toReversed().find((entry) => entry.info.role === "user");
+    if (
+      !identityMatches &&
+      sessionIdentity.agent === undefined &&
+      sessionIdentity.model === undefined
+    )
+      identityMatches =
+        !!user &&
+        user.info.role === "user" &&
+        user.info.agent === target.agent &&
+        user.info.model.providerID === target.model.providerID &&
+        user.info.model.modelID === target.model.modelID &&
+        user.info.model.variant === target.model.variant;
+    if (!identityMatches)
+      throw new Error("configured OpenCode session agent/model identity does not match target");
+    const operator = new OpenCodeOperator(client, target);
+    operator.#started = true;
+    return operator;
+  }
+
+  async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (!this.#started) throw new Error("operator is not bound");
+    const prior = this.#commands.get(action.commandId);
+    if (prior) return prior;
+    try {
+      if (action.kind === "prompt") {
+        const result = await this.client.session.promptAsync({
+          sessionID: this.target.sessionID,
+          directory: this.target.directory,
+          agent: this.target.agent,
+          model: { providerID: this.target.model.providerID, modelID: this.target.model.modelID },
+          variant: this.target.model.variant,
+          parts: [{ type: "text", text: action.text }],
+        });
+        dataOrThrow(result, "session.promptAsync");
+      } else if (action.kind === "abort") {
+        dataOrThrow(
+          await this.client.session.abort({
+            sessionID: this.target.sessionID,
+            directory: this.target.directory,
+          }),
+          "session.abort",
+        );
+      } else {
+        if (action.reply === "always") {
+          const rejected = {
+            kind: "rejected",
+            commandId: action.commandId,
+            reason: "always permission is not supported by the operator policy",
+          } as const;
+          return this.#remember(action.commandId, rejected);
+        }
+        dataOrThrow(
+          await this.client.permission.reply({
+            requestID: action.requestId,
+            directory: this.target.directory,
+            reply: action.reply,
+          }),
+          "permission.reply",
+        );
+      }
+      const accepted = { kind: "accepted", commandId: action.commandId } as const;
+      return this.#remember(action.commandId, accepted);
+    } catch (error) {
+      const kind = error instanceof RejectedError ? "rejected" : "indeterminate";
+      const result = { kind, commandId: action.commandId, reason: reason(error) } as const;
+      return this.#remember(action.commandId, result);
+    }
+  }
+
+  async reconcile(commandId: string): Promise<OperatorResult | undefined> {
+    return this.#commands.get(commandId);
+  }
+
+  async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const subscribed = await this.client.event.subscribe(
+      { directory: this.target.directory },
+      { signal, sseMaxRetryAttempts: 0 },
+    );
+    const target = this.target;
+    return (async function* (): AsyncIterable<OperatorEvent> {
+      for await (const envelope of subscribed.stream) {
+        if (signal?.aborted) return;
+        const raw = envelope as { payload?: unknown };
+        const event = (raw.payload ?? envelope) as any;
+        if (!event || typeof event.type !== "string") continue;
+        const p = event.properties ?? {};
+        const eventId = String(event.id ?? crypto.randomUUID());
+        if (event.type === "question.asked" && p.sessionID === target.sessionID) {
+          const prompt = Array.isArray(p.questions)
+            ? p.questions
+                .map((question: { question?: unknown }) => String(question.question ?? ""))
+                .join("\n")
+            : JSON.stringify(p);
+          yield {
+            kind: "question",
+            eventId,
+            sessionID: p.sessionID,
+            requestId: p.id ?? p.questionID,
+            prompt: String(prompt),
+            verbatim: p,
+          };
+        } else if (event.type === "permission.asked" && p.sessionID === target.sessionID) {
+          const permission = String(p.permission ?? "Permission requested");
+          const patterns = Array.isArray(p.patterns) ? p.patterns.map(String) : [];
+          const prompt = patterns.length > 0 ? `${permission}: ${patterns.join(", ")}` : permission;
+          yield {
+            kind: "approval",
+            eventId,
+            sessionID: p.sessionID,
+            requestId: p.id,
+            prompt: String(prompt),
+            verbatim: { permission, patterns },
+          };
+        } else if (
+          event.type === "message.part.updated" &&
+          p.part?.sessionID === target.sessionID &&
+          p.part.type === "text"
+        ) {
+          const id = p.part.messageID;
+          if (p.part.time?.end)
+            yield {
+              kind: "assistant-text",
+              eventId,
+              sessionID: target.sessionID,
+              messageID: id,
+              text: p.part.text,
+              finalized: true,
+            };
+        } else if (
+          event.type === "message.part.updated" &&
+          p.part?.sessionID === target.sessionID &&
+          p.part.type === "tool"
+        ) {
+          const state = p.part.state;
+          yield {
+            kind: "progress",
+            eventId,
+            sessionID: target.sessionID,
+            messageID: p.part.messageID,
+            text: typeof state === "string" ? state : (state?.status ?? "tool"),
+          };
+        } else if (event.type === "session.idle" && p.sessionID === target.sessionID)
+          yield { kind: "completed", eventId, sessionID: p.sessionID };
+        else if (event.type === "session.error" && p.sessionID === target.sessionID)
+          yield {
+            kind: "failed",
+            eventId,
+            sessionID: p.sessionID,
+            message: reason(p.error),
+            verbatim: p.error,
+          };
+        else if (
+          event.type === "message.updated" &&
+          p.info?.sessionID === target.sessionID &&
+          p.info?.role === "assistant" &&
+          p.info?.error
+        )
+          yield {
+            kind: "failed",
+            eventId,
+            sessionID: target.sessionID,
+            message: reason(p.info.error),
+            verbatim: p.info.error,
+          };
+      }
+    })();
+  }
+}
+
+export async function connectOpenCodeOperator(
+  baseUrl: string,
+  target: OperatorTarget,
+): Promise<OpenCodeOperator> {
+  if (!baseUrl) throw new Error("OpenCode base URL is required");
+  const client = createOpencodeClient({ baseUrl, directory: target.directory });
+  return await OpenCodeOperator.bind(client, target);
+}
+
+export interface OpenCodeOperatorContract {
+  readonly target: OperatorTarget;
+  readonly client: OpencodeClient;
+  dispatch(action: OperatorAction): Promise<OperatorResult>;
+  reconcile(commandId: string): Promise<OperatorResult | undefined>;
+  events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>>;
+}
+
+export type { OpenCodeOperatorContract as OpenCodeOperatorInterface };

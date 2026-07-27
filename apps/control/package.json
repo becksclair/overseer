@@ -2,12 +2,17 @@
   "name": "@overseer/control",
   "private": true,
   "type": "module",
-  "exports": "./src/ledger.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./ledger": "./src/ledger.ts"
+  },
   "scripts": {
     "build": "../../node_modules/@typescript/native/bin/tsc -b",
+    "start": "bun run src/main.ts",
     "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
   },
   "dependencies": {
+    "@overseer/opencode-operator": "workspace:*",
     "@overseer/protocol": "workspace:*",
     "@overseer/session-core": "workspace:*"
   }

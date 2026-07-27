@@ -28,6 +28,7 @@
     "apps/control": {
       "name": "@overseer/control",
       "dependencies": {
+        "@overseer/opencode-operator": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@overseer/session-core": "workspace:*",
       },

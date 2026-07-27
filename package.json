@@ -19,6 +19,7 @@
     "spike:realtime": "bun run spikes/realtime-contracts.ts",
     "spike:openai-webrtc": "bun run spikes/openai-webrtc.ts",
     "spike:control-security": "bun run spikes/control-security.ts",
+    "spike:control-opencode": "bun run spikes/control-opencode-e2e.ts",
     "spike:desktop-openai": "bun run spikes/desktop-openai-electron.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",

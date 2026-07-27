@@ -58,4 +58,19 @@ describe("protocol envelopes", () => {
       }),
     ).toThrow("Consult traffic must be excluded from ingestion");
   });
+
+  test("requires task identity on task steering, cancellation, and approval", () => {
+    for (const command of [
+      { type: "TaskSteer", payload: { instruction: "Go" } },
+      { type: "TaskCancel", payload: {} },
+      {
+        type: "ApprovalRespond",
+        payload: { approvalId: "approval-1", decision: "approve" },
+      },
+    ]) {
+      expect(() =>
+        parseCommandEnvelope({ ...base, ...command, commandId: `command-${command.type}` }),
+      ).toThrow("requires taskId");
+    }
+  });
 });

@@ -148,7 +148,21 @@ export const commandEnvelopeSchema = envelopeBaseSchema
     sequence: z.never().optional(),
   })
   .and(commandSchema)
-  .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" });
+  .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
+  .superRefine((value, context) => {
+    if (
+      (value.type === "TaskSteer" ||
+        value.type === "TaskCancel" ||
+        value.type === "ApprovalRespond") &&
+      value.taskId === undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: `${value.type} requires taskId`,
+        path: ["taskId"],
+      });
+    }
+  });
 
 export const eventEnvelopeSchema = envelopeBaseSchema
   .extend({

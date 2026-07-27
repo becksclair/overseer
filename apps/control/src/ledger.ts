@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -23,7 +23,8 @@ export type EventDraft = Event & {
 };
 
 export type CommandOutcome = {
-  status: "succeeded";
+  status: "accepted" | "succeeded";
+  taskState?: "pending";
   eventRefs: Array<{ sessionId: string; sequence: number; eventId: string }>;
   deletionEvents?: EventEnvelope[];
 };
@@ -54,6 +55,66 @@ type ReceiptRow = {
 };
 
 type EventJsonRow = { envelope_json: string };
+
+type TaskDispatchRow = {
+  command_id: string;
+  session_id: string;
+  task_id: string;
+  connection_epoch: number;
+  instruction: string;
+  state: TaskDispatchState;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+};
+
+export type OperatorActionState =
+  | "pending"
+  | "dispatching"
+  | "completed"
+  | "indeterminate"
+  | "failed";
+export type DurableOperatorAction = {
+  commandId: string;
+  sessionId: string;
+  taskId: string;
+  kind: "abort" | "permission_once" | "permission_reject";
+  requestId?: string;
+  state: OperatorActionState;
+  lastError?: string;
+};
+type OperatorActionRow = {
+  command_id: string;
+  session_id: string;
+  task_id: string;
+  kind: DurableOperatorAction["kind"];
+  request_id: string | null;
+  state: OperatorActionState;
+  last_error: string | null;
+};
+
+export type TaskDispatchState =
+  | "pending"
+  | "dispatching"
+  | "active"
+  | "indeterminate"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type TaskDispatch = {
+  commandId: string;
+  sessionId: string;
+  taskId: string;
+  connectionEpoch: number;
+  instruction: string;
+  state: TaskDispatchState;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+};
 
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
@@ -92,8 +153,9 @@ export class Ledger {
       );
     if (version === SCHEMA_VERSION) return;
 
-    this.transaction(() => {
-      this.database.exec(`
+    if (version === 0)
+      this.transaction(() => {
+        this.database.exec(`
         CREATE TABLE authority_state (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           history_generation INTEGER NOT NULL CHECK (history_generation >= 1),
@@ -167,7 +229,46 @@ export class Ledger {
 
         CREATE INDEX session_events_type ON session_events(session_id, event_type, sequence);
         CREATE INDEX command_receipts_session ON command_receipts(session_id);
-        PRAGMA user_version = 1;
+      `);
+        this.database.exec("PRAGMA user_version = 1");
+      });
+    if (version < 2) this.migrateDispatches();
+  }
+
+  private migrateDispatches(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS task_dispatches (
+          command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          instruction TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending','dispatching','active','indeterminate','completed','failed','cancelled')),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS task_dispatches_one_nonterminal
+          ON task_dispatches ((1))
+          WHERE state IN ('pending','dispatching','active','indeterminate');
+        CREATE INDEX IF NOT EXISTS task_dispatches_session ON task_dispatches(session_id);
+        CREATE TABLE IF NOT EXISTS operator_actions (
+          command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('abort','permission_once','permission_reject')),
+          request_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('pending','dispatching','completed','indeterminate','failed')),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS operator_actions_task
+          ON operator_actions(session_id, task_id, state);
+        PRAGMA user_version = 2;
       `);
     });
   }
@@ -287,7 +388,8 @@ export class Ledger {
               );
 
       const outcome: CommandOutcome = {
-        status: "succeeded",
+        status: command.type === "TaskSteer" ? "accepted" : "succeeded",
+        ...(command.type === "TaskSteer" ? { taskState: "pending" as const } : {}),
         eventRefs: events.map((event) => ({
           sessionId: event.sessionId,
           sequence: event.sequence,
@@ -326,11 +428,301 @@ export class Ledger {
           completedAt,
           historyCommand ? completedAt : null,
         );
+      if (command.type === "TaskSteer") {
+        const taskId = command.taskId ?? command.commandId;
+        this.database
+          .query(`
+          INSERT INTO task_dispatches
+            (command_id, session_id, task_id, connection_epoch, instruction, state, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        `)
+          .run(
+            command.commandId,
+            command.sessionId,
+            taskId,
+            command.connectionEpoch,
+            command.payload.instruction,
+            completedAt,
+            completedAt,
+          );
+      } else if (command.type === "TaskCancel" || command.type === "ApprovalRespond") {
+        const kind =
+          command.type === "TaskCancel"
+            ? "abort"
+            : command.payload.decision === "approve"
+              ? "permission_once"
+              : "permission_reject";
+        this.database
+          .query(`
+            INSERT INTO operator_actions (
+              command_id, session_id, task_id, kind, request_id, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+          `)
+          .run(
+            command.commandId,
+            command.sessionId,
+            command.taskId!,
+            kind,
+            command.type === "ApprovalRespond" ? command.payload.approvalId : null,
+            completedAt,
+            completedAt,
+          );
+      }
       return { duplicate: false, outcome, events };
     });
 
     if (!committed.duplicate) for (const event of committed.events) publish?.(event);
     return committed;
+  }
+
+  recoverTaskDispatches(): TaskDispatch[] {
+    return this.transaction(() => {
+      const interrupted = this.database
+        .query<TaskDispatchRow, []>("SELECT * FROM task_dispatches WHERE state = 'dispatching'")
+        .all();
+      for (const row of interrupted) {
+        const dispatch = this.mapDispatch(row);
+        const session = this.session(dispatch.sessionId);
+        this.appendEventInside(
+          dispatch.sessionId,
+          session.connection_epoch,
+          {
+            eventId: `dispatch-recovery:${dispatch.commandId}`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            taskId: dispatch.taskId,
+            type: "TaskProgress",
+            payload: {
+              message: "OpenCode dispatch is indeterminate and requires reconciliation",
+            },
+          },
+          dispatch.commandId,
+        );
+      }
+      this.database
+        .query(
+          `UPDATE task_dispatches SET state = 'indeterminate', updated_at = ? WHERE state = 'dispatching'`,
+        )
+        .run(new Date().toISOString());
+      return this.taskDispatchRows();
+    });
+  }
+
+  claimTaskDispatch(commandId: string): TaskDispatch | null {
+    const now = new Date().toISOString();
+    return this.transaction(() => {
+      const row = this.database
+        .query<TaskDispatchRow, [string, string]>(`
+          UPDATE task_dispatches SET state = 'dispatching', updated_at = ?
+          WHERE command_id = ? AND state = 'pending' RETURNING *
+        `)
+        .get(now, commandId);
+      return row ? this.mapDispatch(row) : null;
+    });
+  }
+
+  recoverOperatorActions(): DurableOperatorAction[] {
+    return this.transaction(() => {
+      this.database
+        .query(`
+          UPDATE operator_actions SET state = 'indeterminate', updated_at = ?
+          WHERE state = 'dispatching'
+        `)
+        .run(new Date().toISOString());
+      return this.operatorActionRows();
+    });
+  }
+
+  claimOperatorAction(commandId: string): DurableOperatorAction | null {
+    return this.transaction(() => {
+      const row = this.database
+        .query<OperatorActionRow, [string, string]>(`
+          UPDATE operator_actions SET state = 'dispatching', updated_at = ?
+          WHERE command_id = ? AND state = 'pending' RETURNING
+            command_id, session_id, task_id, kind, request_id, state, last_error
+        `)
+        .get(new Date().toISOString(), commandId);
+      return row ? this.mapOperatorAction(row) : null;
+    });
+  }
+
+  transitionOperatorAction(
+    commandId: string,
+    expected: OperatorActionState,
+    state: Exclude<OperatorActionState, "pending" | "dispatching">,
+    lastError?: string,
+  ): DurableOperatorAction {
+    return this.transaction(() => {
+      const current = this.operatorAction(commandId);
+      if (!current) throw new Error(`Unknown operator action ${commandId}`);
+      if (current.state !== expected)
+        throw new Error(`Operator action ${commandId} is ${current.state}; expected ${expected}`);
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE operator_actions
+          SET state = ?, last_error = ?, updated_at = ?, completed_at = ?
+          WHERE command_id = ?
+        `)
+        .run(
+          state,
+          lastError ?? null,
+          now,
+          state === "completed" || state === "failed" ? now : null,
+          commandId,
+        );
+      return this.operatorAction(commandId)!;
+    });
+  }
+
+  transitionTaskDispatch(
+    commandId: string,
+    expected: TaskDispatchState | readonly TaskDispatchState[],
+    state: Exclude<TaskDispatchState, "pending" | "dispatching">,
+    lastError?: string,
+  ): TaskDispatch {
+    return this.transaction(() => {
+      const current = this.taskDispatch(commandId);
+      if (!current) throw new Error(`Unknown task dispatch ${commandId}`);
+      const expectedStates = Array.isArray(expected) ? expected : [expected];
+      if (!expectedStates.includes(current.state)) {
+        throw new Error(
+          `Task dispatch ${commandId} is ${current.state}; expected ${expectedStates.join(" or ")}`,
+        );
+      }
+      const now = new Date().toISOString();
+      this.database
+        .query(
+          `UPDATE task_dispatches SET state=?, last_error=?, updated_at=?, completed_at=? WHERE command_id=?`,
+        )
+        .run(
+          state,
+          lastError ?? null,
+          now,
+          ["completed", "failed", "cancelled"].includes(state) ? now : null,
+          commandId,
+        );
+      return this.taskDispatch(commandId)!;
+    });
+  }
+
+  appendTaskEvent(
+    commandId: string,
+    draft: EventDraft,
+    terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
+    publish?: (event: EventEnvelope) => void,
+  ): EventEnvelope {
+    const committed = this.transaction(() => {
+      const dispatch = this.taskDispatch(commandId);
+      if (!dispatch) throw new Error(`Unknown task dispatch ${commandId}`);
+      if (["completed", "failed", "cancelled"].includes(dispatch.state)) {
+        throw new Error(`Task dispatch ${commandId} is already ${dispatch.state}`);
+      }
+      const session = this.session(dispatch.sessionId);
+      const event = this.appendEventInside(
+        dispatch.sessionId,
+        session.connection_epoch,
+        {
+          ...draft,
+          taskId: draft.taskId ?? dispatch.taskId,
+          causationId: draft.causationId ?? commandId,
+        },
+        commandId,
+      );
+      const state =
+        terminalState ??
+        (event.type === "TaskCompleted"
+          ? "completed"
+          : event.type === "TaskFailed"
+            ? "failed"
+            : event.type === "TaskCancelled"
+              ? "cancelled"
+              : undefined);
+      if (state) {
+        const now = new Date().toISOString();
+        this.database
+          .query(
+            `UPDATE task_dispatches SET state=?, updated_at=?, completed_at=? WHERE command_id=?`,
+          )
+          .run(state, now, now, commandId);
+        this.database
+          .query(`
+            UPDATE operator_actions
+            SET state = 'completed', updated_at = ?, completed_at = ?
+            WHERE session_id = ? AND task_id = ?
+              AND state IN ('pending','dispatching','indeterminate')
+          `)
+          .run(now, now, dispatch.sessionId, dispatch.taskId);
+      }
+      return event;
+    });
+    publish?.(committed);
+    return committed;
+  }
+
+  private taskDispatchRows(): TaskDispatch[] {
+    return this.database
+      .query<TaskDispatchRow, []>(`
+        SELECT * FROM task_dispatches
+        WHERE state IN ('pending','dispatching','active','indeterminate') ORDER BY created_at
+      `)
+      .all()
+      .map((row) => this.mapDispatch(row));
+  }
+
+  private operatorActionRows(): DurableOperatorAction[] {
+    return this.database
+      .query<OperatorActionRow, []>(`
+        SELECT command_id, session_id, task_id, kind, request_id, state, last_error
+        FROM operator_actions WHERE state IN ('pending','dispatching','indeterminate')
+        ORDER BY rowid
+      `)
+      .all()
+      .map((row) => this.mapOperatorAction(row));
+  }
+
+  private operatorAction(commandId: string): DurableOperatorAction | null {
+    const row = this.database
+      .query<OperatorActionRow, [string]>(`
+        SELECT command_id, session_id, task_id, kind, request_id, state, last_error
+        FROM operator_actions WHERE command_id = ?
+      `)
+      .get(commandId);
+    return row ? this.mapOperatorAction(row) : null;
+  }
+
+  private mapOperatorAction(row: OperatorActionRow): DurableOperatorAction {
+    return {
+      commandId: row.command_id,
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      kind: row.kind,
+      ...(row.request_id ? { requestId: row.request_id } : {}),
+      state: row.state,
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+    };
+  }
+
+  private taskDispatch(commandId: string): TaskDispatch | null {
+    const row = this.database
+      .query<TaskDispatchRow, [string]>("SELECT * FROM task_dispatches WHERE command_id = ?")
+      .get(commandId);
+    return row ? this.mapDispatch(row) : null;
+  }
+
+  private mapDispatch(row: TaskDispatchRow): TaskDispatch {
+    return {
+      commandId: row.command_id,
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      connectionEpoch: row.connection_epoch,
+      instruction: row.instruction,
+      state: row.state,
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+    };
   }
 
   replay(sessionId: string, afterSequence: number): ReplayBatch {
@@ -500,6 +892,8 @@ export class Ledger {
       WHERE session_id = ?
     `)
       .run(now, targetSessionId);
+    this.database.query("DELETE FROM task_dispatches WHERE session_id = ?").run(targetSessionId);
+    this.database.query("DELETE FROM operator_actions WHERE session_id = ?").run(targetSessionId);
     this.database
       .query(`
       INSERT INTO deletion_tombstones (
@@ -539,6 +933,8 @@ export class Ledger {
       UPDATE command_receipts SET envelope_json = NULL, content_erased_at = ?
     `)
       .run(now);
+    this.database.exec("DELETE FROM task_dispatches");
+    this.database.exec("DELETE FROM operator_actions");
     this.database
       .query(`
       INSERT INTO deletion_tombstones (

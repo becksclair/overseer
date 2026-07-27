@@ -1,0 +1,235 @@
+import { Ledger, type EventDraft } from "./ledger.ts";
+import type { CommandEnvelope, EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
+import { parseCommandEnvelope } from "@overseer/protocol";
+export { Ledger } from "./ledger.ts";
+
+type SocketData = {
+  clientId: string;
+  sessionId?: string;
+  epoch?: number;
+  owner?: SessionOwner;
+};
+export type CommandHandler = (command: CommandEnvelope) => readonly EventDraft[];
+export type AuthPredicate = (request: Request) => boolean | Promise<boolean>;
+export type ControlServiceOptions = {
+  port?: number;
+  hostname?: string;
+  ledger?: Ledger;
+  ledgerPath?: string;
+  authenticate?: AuthPredicate;
+  decide?: CommandHandler;
+  afterCommit?: (
+    command: CommandEnvelope,
+    result: ReturnType<Ledger["commitCommand"]>,
+  ) => void | Promise<void>;
+  onError?: (error: unknown) => void;
+  onSession?: (session: {
+    sessionId: string;
+    provider: Provider;
+    owner: SessionOwner;
+    connectionEpoch: number;
+  }) => void;
+};
+
+const json = (value: unknown, status = 200) => Response.json(value, { status });
+const errorResponse = (code: string, message: string, status = 400) =>
+  json({ error: { code, message } }, status);
+const safeMessage = (error: unknown) => {
+  const message = error instanceof Error ? error.message : "Request rejected";
+  return message.length > 200 ? message.slice(0, 200) : message;
+};
+
+function bootstrap(input: unknown): {
+  mode: "start" | "resume";
+  sessionId: string;
+  provider: Provider;
+  owner: SessionOwner;
+  afterSequence: number;
+} {
+  if (!input || typeof input !== "object")
+    throw new Error("First message must start or resume a session");
+  const value = input as Record<string, unknown>;
+  const type = value.type;
+  const mode =
+    type === "start" || type === "SessionStart"
+      ? "start"
+      : type === "resume" || type === "SessionResume"
+        ? "resume"
+        : null;
+  if (
+    !mode ||
+    typeof value.sessionId !== "string" ||
+    !value.sessionId ||
+    (value.provider !== "openai" && value.provider !== "gemini")
+  )
+    throw new Error("First message must start or resume a session");
+  const payload =
+    value.payload && typeof value.payload === "object"
+      ? (value.payload as Record<string, unknown>)
+      : undefined;
+  const candidateOwner =
+    value.owner ??
+    payload?.owner ??
+    (value.source === "desktop" || value.source === "android" || value.source === "operator"
+      ? value.source
+      : undefined);
+  const owner =
+    candidateOwner === "desktop" || candidateOwner === "android" ? candidateOwner : undefined;
+  if (!owner) throw new Error("Control clients must identify as desktop or android");
+  const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
+  if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
+    throw new Error("Invalid replay cursor");
+  return {
+    mode,
+    sessionId: value.sessionId,
+    provider: value.provider,
+    owner,
+    afterSequence: afterSequence as number,
+  };
+}
+
+export function createControlService(options: ControlServiceOptions = {}) {
+  const ownsLedger = options.ledger === undefined;
+  const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const authenticate = options.authenticate ?? (() => true);
+  const decide = options.decide ?? (() => []);
+  const clients = new Map<unknown, SocketData>();
+  let closed = false;
+
+  const publish = (event: EventEnvelope) => {
+    for (const [socket, data] of clients) {
+      if (data.sessionId === event.sessionId && (socket as any).readyState === 1) {
+        try {
+          (socket as any).send(JSON.stringify({ type: "event", event }));
+        } catch {
+          /* closed concurrently */
+        }
+      }
+    }
+  };
+
+  const server = Bun.serve<SocketData>({
+    hostname: options.hostname ?? "127.0.0.1",
+    port: options.port ?? 0,
+    fetch: async (request, bunServer) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
+      if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
+      if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      const clientId = request.headers.get("x-client-id") || crypto.randomUUID();
+      if (!bunServer.upgrade(request, { data: { clientId } }))
+        return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);
+      return undefined;
+    },
+    websocket: {
+      open(socket) {
+        clients.set(socket, socket.data);
+      },
+      close(socket) {
+        clients.delete(socket);
+      },
+      async message(socket, raw) {
+        if (closed) return;
+        try {
+          const value = JSON.parse(String(raw));
+          const data = socket.data;
+          if (!data.sessionId) {
+            const init = bootstrap(value);
+            const epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+            data.sessionId = init.sessionId;
+            data.epoch = epoch;
+            data.owner = init.owner;
+            options.onSession?.({
+              sessionId: init.sessionId,
+              provider: init.provider,
+              owner: init.owner,
+              connectionEpoch: epoch,
+            });
+            const replay =
+              init.mode === "resume" ? ledger.replay(init.sessionId, init.afterSequence) : null;
+            const ready = ledger.appendEvent(init.sessionId, epoch, {
+              eventId: crypto.randomUUID(),
+              source: "system",
+              ingestionPolicy: "eligible",
+              type: "SessionReady",
+              payload: {
+                owner: init.owner,
+                resumed: init.mode === "resume",
+                ...(init.mode === "resume" ? { replayFrom: init.afterSequence } : {}),
+              },
+            });
+            socket.send(
+              JSON.stringify({
+                type: "session",
+                sessionId: init.sessionId,
+                connectionEpoch: epoch,
+              }),
+            );
+            if (replay)
+              for (const event of replay.events)
+                socket.send(JSON.stringify({ type: "event", event, replay: true }));
+            socket.send(JSON.stringify({ type: "event", event: ready }));
+            return;
+          }
+          const command = parseCommandEnvelope(value);
+          if (command.sessionId !== data.sessionId || command.connectionEpoch !== data.epoch)
+            throw new Error("Session or connection epoch mismatch");
+          if (command.source !== data.owner)
+            throw new Error("Command source does not match client");
+          if (command.type === "ClientAck") {
+            const throughSequence = ledger.acknowledge(
+              data.clientId,
+              data.sessionId,
+              command.payload.throughSequence,
+            );
+            socket.send(JSON.stringify({ type: "ack", throughSequence }));
+            return;
+          }
+          const result = ledger.commitCommand(command, decide, publish);
+          socket.send(
+            JSON.stringify({
+              type: "command",
+              commandId: command.commandId,
+              duplicate: result.duplicate,
+              outcome: result.outcome,
+            }),
+          );
+          if (options.afterCommit)
+            Promise.resolve(options.afterCommit(command, result)).catch((error) =>
+              options.onError?.(error),
+            );
+        } catch (error) {
+          socket.send(
+            JSON.stringify({
+              type: "error",
+              error: { code: "invalid_message", message: safeMessage(error) },
+            }),
+          );
+        }
+      },
+    },
+  });
+
+  return {
+    server,
+    ledger,
+    get port() {
+      return server.port;
+    },
+    appendEvent(sessionId: string, connectionEpoch: number, draft: EventDraft) {
+      return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
+    },
+    publish,
+    async close() {
+      if (closed) return;
+      closed = true;
+      server.stop(true);
+      if (ownsLedger) ledger.close();
+    },
+  };
+}
+
+/** Alias retained for callers that prefer the server-oriented name. */
+export const createControlServer = createControlService;
+
+export type ControlService = ReturnType<typeof createControlService>;
