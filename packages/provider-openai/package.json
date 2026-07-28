@@ -9,6 +9,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@overseer/protocol": "workspace:*",
     "ws": "8.21.1"
   }
 }

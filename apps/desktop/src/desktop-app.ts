@@ -1,6 +1,11 @@
 import "./desktop-app.css";
 import "./voice-orb.css";
-import type { EventEnvelope } from "@overseer/protocol";
+import type { EventEnvelope, VoiceAudioSettings, VoiceSettings } from "@overseer/protocol";
+import {
+  defaultSettingsRecordSchema,
+  sessionSettingsRecordSchema,
+  settingsCapabilitiesSchema,
+} from "@overseer/protocol";
 import {
   activityForRealtimeEvent,
   createDesktopCommand,
@@ -32,6 +37,24 @@ const denyButton = element<HTMLButtonElement>("#approval-deny");
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
   element("#orb-host"),
 );
+const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
+const sessionSettingsForm = element<HTMLFormElement>("#session-settings-form");
+const settingsStatus = element<HTMLElement>("#settings-status");
+const modelSelect = element<HTMLSelectElement>("#settings-model");
+const effortSelect = element<HTMLSelectElement>("#settings-effort");
+const defaultsNoiseSelect = element<HTMLSelectElement>("#defaults-settings-noise");
+const defaultsTurnTypeSelect = element<HTMLSelectElement>("#defaults-settings-turn-type");
+const defaultsThresholdField = element<HTMLElement>("#defaults-settings-threshold-field");
+const defaultsThresholdInput = element<HTMLInputElement>("#defaults-settings-threshold");
+const defaultsEagernessField = element<HTMLElement>("#defaults-settings-eagerness-field");
+const defaultsEagernessSelect = element<HTMLSelectElement>("#defaults-settings-eagerness");
+const noiseSelect = element<HTMLSelectElement>("#settings-noise");
+const turnTypeSelect = element<HTMLSelectElement>("#settings-turn-type");
+const thresholdField = element<HTMLElement>("#settings-threshold-field");
+const thresholdInput = element<HTMLInputElement>("#settings-threshold");
+const eagernessField = element<HTMLElement>("#settings-eagerness-field");
+const eagernessSelect = element<HTMLSelectElement>("#settings-eagerness");
+const settingsApplyState = element<HTMLElement>("#settings-apply-state");
 
 let identity: ControlIdentity | undefined;
 let activeTaskId: string | undefined;
@@ -59,8 +82,109 @@ let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask = Promise.resolve();
 let operatorResultSpeechPending = false;
+let defaultsRevision = 0;
+let defaultsSettings: VoiceSettings | undefined;
+let sessionRevision = 0;
+let sessionAudio: VoiceAudioSettings | undefined;
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+
+const pretty = (value: string) =>
+  value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+function option(select: HTMLSelectElement, value: string, label = pretty(value)) {
+  const item = document.createElement("option");
+  item.value = value;
+  item.textContent = label;
+  select.append(item);
+}
+function renderTurnFields() {
+  const server = turnTypeSelect.value === "server_vad";
+  thresholdField.hidden = !server;
+  eagernessField.hidden = server;
+}
+function renderDefaultTurnFields() {
+  const server = defaultsTurnTypeSelect.value === "server_vad";
+  defaultsThresholdField.hidden = !server;
+  defaultsEagernessField.hidden = server;
+}
+async function loadSettings() {
+  const [capabilitiesResult, defaultsResult] = await Promise.all([
+    window.overseer.settings.capabilities(),
+    window.overseer.settings.defaults(),
+  ]);
+  if (!capabilitiesResult.available) throw new Error(capabilitiesResult.reason);
+  if (!defaultsResult.available) throw new Error(defaultsResult.reason);
+  const capabilities = settingsCapabilitiesSchema.parse(capabilitiesResult.body);
+  const defaults = defaultSettingsRecordSchema.parse(defaultsResult.body);
+  defaultsRevision = defaults.revision;
+  defaultsSettings = defaults.settings;
+  modelSelect.replaceChildren();
+  for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
+    option(modelSelect, model.id, `${model.label} (${model.id})`);
+  effortSelect.replaceChildren();
+  for (const effort of capabilities.operator.thinking_effort) option(effortSelect, effort);
+  defaultsNoiseSelect.replaceChildren();
+  option(defaultsNoiseSelect, "off", "Off (null)");
+  for (const value of capabilities.realtime.input_noise_reduction.filter(Boolean) as string[])
+    option(defaultsNoiseSelect, value);
+  defaultsTurnTypeSelect.replaceChildren();
+  option(defaultsTurnTypeSelect, "server_vad", "Server VAD (server_vad)");
+  option(defaultsTurnTypeSelect, "semantic_vad", "Semantic VAD (semantic_vad)");
+  defaultsEagernessSelect.replaceChildren();
+  for (const value of capabilities.realtime.turn_detection.semantic_vad.eagerness)
+    option(defaultsEagernessSelect, value);
+  noiseSelect.replaceChildren();
+  option(noiseSelect, "off", "Off (null)");
+  for (const value of capabilities.realtime.input_noise_reduction.filter(Boolean) as string[])
+    option(noiseSelect, value);
+  turnTypeSelect.replaceChildren();
+  option(turnTypeSelect, "server_vad", "Server VAD (server_vad)");
+  option(turnTypeSelect, "semantic_vad", "Semantic VAD (semantic_vad)");
+  eagernessSelect.replaceChildren();
+  for (const value of capabilities.realtime.turn_detection.semantic_vad.eagerness)
+    option(eagernessSelect, value);
+  modelSelect.value = defaults.settings.realtime.model;
+  effortSelect.value = defaults.settings.operator.thinking_effort;
+  const defaultInput = defaults.settings.realtime.audio.input;
+  defaultsNoiseSelect.value = defaultInput.noise_reduction?.type ?? "off";
+  defaultsTurnTypeSelect.value = defaultInput.turn_detection.type;
+  defaultsThresholdInput.value =
+    defaultInput.turn_detection.type === "server_vad"
+      ? String(defaultInput.turn_detection.threshold)
+      : "0.5";
+  defaultsEagernessSelect.value =
+    defaultInput.turn_detection.type === "semantic_vad"
+      ? defaultInput.turn_detection.eagerness
+      : "auto";
+  renderDefaultTurnFields();
+  defaultsForm.hidden = false;
+  settingsStatus.textContent = `Revision ${defaultsRevision}`;
+}
+function setSessionAudio(audio: VoiceAudioSettings, revision: number) {
+  sessionAudio = audio;
+  sessionRevision = revision;
+  const input = audio.input;
+  noiseSelect.value = input.noise_reduction?.type ?? "off";
+  turnTypeSelect.value = input.turn_detection.type;
+  thresholdInput.value =
+    input.turn_detection.type === "server_vad" ? String(input.turn_detection.threshold) : "0.5";
+  eagernessSelect.value =
+    input.turn_detection.type === "semantic_vad" ? input.turn_detection.eagerness : "auto";
+  renderTurnFields();
+}
+async function loadSessionSettings() {
+  if (!identity) return;
+  const result = await window.overseer.settings.session(identity.sessionId);
+  if (!result.available) {
+    sessionSettingsForm.hidden = true;
+    return;
+  }
+  const record = sessionSettingsRecordSchema.parse(result.body);
+  setSessionAudio(record.desired.realtime.audio, record.desiredRevision);
+  settingsApplyState.textContent = `Current session: ${record.state} · revision ${record.appliedRevision}`;
+  settingsApplyState.dataset.state = record.state === "failed" ? "error" : record.state;
+  sessionSettingsForm.hidden = false;
+}
 
 function setStatus(text: string) {
   statusLabel.textContent = text;
@@ -106,17 +230,17 @@ function renderQuestion() {
       fieldset.append(prompt);
     }
     const inputType = question.multiple ? "checkbox" : "radio";
-    for (const option of question.options) {
+    for (const questionOption of question.options) {
       const label = document.createElement("label");
       label.className = "question-option";
       const input = document.createElement("input");
       input.type = inputType;
       input.name = `question-${index}`;
-      input.value = option.label;
+      input.value = questionOption.label;
       const text = document.createElement("span");
-      text.textContent = option.description
-        ? `${option.label} — ${option.description}`
-        : option.label;
+      text.textContent = questionOption.description
+        ? `${questionOption.label} — ${questionOption.description}`
+        : questionOption.label;
       label.append(input, text);
       fieldset.append(label);
     }
@@ -298,6 +422,7 @@ window.overseer.control.onMessage((raw) => {
         connectionEpoch: Number(message.connectionEpoch),
       };
       taskInput.disabled = false;
+      void loadSessionSettings().catch(showError);
       resolveControlReady?.();
       resolveControlReady = undefined;
       rejectControlReady = undefined;
@@ -492,6 +617,7 @@ async function stopSession() {
   delete document.documentElement.dataset.operatorResultSpokenAt;
   operatorResultSpeechPending = false;
   identity = undefined;
+  sessionSettingsForm.hidden = true;
   taskInput.disabled = true;
   startButton.textContent = "Start voice";
   interruptButton.disabled = true;
@@ -593,6 +719,105 @@ async function answerQuestion() {
 questionForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void answerQuestion().catch(showError);
+});
+
+turnTypeSelect.addEventListener("change", renderTurnFields);
+defaultsTurnTypeSelect.addEventListener("change", renderDefaultTurnFields);
+defaultsForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!defaultsSettings) return;
+  const settings: VoiceSettings = {
+    ...defaultsSettings,
+    realtime: {
+      ...defaultsSettings.realtime,
+      model: modelSelect.value as VoiceSettings["realtime"]["model"],
+      audio: {
+        input: {
+          noise_reduction:
+            defaultsNoiseSelect.value === "off"
+              ? null
+              : { type: defaultsNoiseSelect.value as "near_field" | "far_field" },
+          turn_detection:
+            defaultsTurnTypeSelect.value === "server_vad"
+              ? { type: "server_vad", threshold: Number(defaultsThresholdInput.value) }
+              : {
+                  type: "semantic_vad",
+                  eagerness: defaultsEagernessSelect.value as "low" | "medium" | "high" | "auto",
+                },
+        },
+      },
+    },
+    operator: {
+      thinking_effort: effortSelect.value as VoiceSettings["operator"]["thinking_effort"],
+    },
+  };
+  settingsStatus.textContent = "Saving…";
+  void window.overseer.settings
+    .updateDefaults({ expectedRevision: defaultsRevision, settings })
+    .then((result) => {
+      if (!result.available) {
+        settingsStatus.textContent =
+          result.code === "revision_conflict" ? "Conflict: reload defaults" : result.reason;
+        return;
+      }
+      const body = defaultSettingsRecordSchema.parse(result.body);
+      defaultsRevision = body.revision;
+      defaultsSettings = body.settings;
+      settingsStatus.textContent = `Saved · revision ${defaultsRevision}`;
+    })
+    .catch((error) => {
+      settingsStatus.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
+      showError(error);
+    });
+});
+sessionSettingsForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!identity || !sessionAudio) return;
+  const audio: VoiceAudioSettings = {
+    input: {
+      noise_reduction:
+        noiseSelect.value === "off"
+          ? null
+          : { type: noiseSelect.value as "near_field" | "far_field" },
+      turn_detection:
+        turnTypeSelect.value === "server_vad"
+          ? { type: "server_vad", threshold: Number(thresholdInput.value) }
+          : {
+              type: "semantic_vad",
+              eagerness: eagernessSelect.value as "low" | "medium" | "high" | "auto",
+            },
+    },
+  };
+  settingsApplyState.textContent = "Applying…";
+  settingsApplyState.dataset.state = "pending";
+  void window.overseer.settings
+    .updateSession(identity.sessionId, {
+      connectionEpoch: identity.connectionEpoch,
+      expectedRevision: sessionRevision,
+      audio,
+    })
+    .then((result) => {
+      if (!result.available) {
+        settingsApplyState.textContent =
+          result.code === "revision_conflict"
+            ? "Conflict: settings changed elsewhere"
+            : `Error: ${result.reason}`;
+        settingsApplyState.dataset.state = "error";
+        return;
+      }
+      const body = sessionSettingsRecordSchema.parse(result.body);
+      setSessionAudio(body.desired.realtime.audio, body.desiredRevision);
+      settingsApplyState.textContent = `Applied · revision ${body.appliedRevision}`;
+      settingsApplyState.dataset.state = body.state;
+    })
+    .catch((error) => {
+      settingsApplyState.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
+      settingsApplyState.dataset.state = "error";
+      showError(error);
+    });
+});
+void loadSettings().catch((error) => {
+  settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;
 });
 
 type VoiceHarnessWindow = Window & {

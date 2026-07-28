@@ -9,10 +9,11 @@ body {
   margin: 0;
   min-height: 100vh;
   display: grid;
-  place-items: center;
+  place-items: start center;
 }
 main {
-  width: min(32rem, calc(100% - 3rem));
+  width: min(42rem, calc(100% - 2rem));
+  padding: 2rem 0 4rem;
 }
 .eyebrow {
   color: #61d6ba;
@@ -24,7 +25,9 @@ h1 {
   line-height: 0.95;
   margin: 1rem 0;
 }
-button {
+button,
+select,
+input {
   border: 0;
   border-radius: 999px;
   padding: 0.9rem 1.2rem;
@@ -32,6 +35,38 @@ button {
   background: #61d6ba;
   font: inherit;
   font-weight: 700;
+}
+.field {
+  display: grid;
+  gap: 0.35rem;
+  margin: 1rem 0;
+  color: #d9eee9;
+}
+.field > span {
+  font-weight: 700;
+}
+select,
+input {
+  border-radius: 0.5rem;
+  padding: 0.7rem;
+  color: #edf6f4;
+  background: #0b211c;
+  border: 1px solid #326458;
+}
+small {
+  color: #8cb5aa;
+}
+.inline {
+  display: grid;
+  grid-template-columns: 1fr;
+}
+.secondary {
+  border-top: 1px solid #23463e;
+  margin-top: 2rem;
+  padding-top: 1rem;
+}
+h2 {
+  font-size: 1rem;
 }
 .actions {
   display: flex;

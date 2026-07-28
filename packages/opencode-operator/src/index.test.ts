@@ -8,6 +8,7 @@ import {
   stableOperatorTarget,
   type OperatorEvent,
 } from "./index.ts";
+import { OPERATOR_THINKING_EFFORTS } from "@overseer/protocol";
 
 function fakeClient(events: unknown[] = []) {
   return {
@@ -76,6 +77,16 @@ describe("OpenCode operator", () => {
   test("selects development and release profiles explicitly", () => {
     expect(stableOperatorTarget("/project", "s1").model).toBe(OPERATOR_PROFILES.development);
     expect(stableOperatorTarget("/project", "s1", "release").model).toBe(OPERATOR_PROFILES.release);
+    expect(stableOperatorTarget("/project", "s1", "development", "high").model).toEqual({
+      providerID: "openai",
+      modelID: "gpt-5.6-terra",
+      variant: "high",
+    });
+    for (const effort of OPERATOR_THINKING_EFFORTS) {
+      expect(stableOperatorTarget("/project", "s1", "development", effort).model.variant).toBe(
+        effort,
+      );
+    }
   });
 
   test("creates, verifies, and discards a dedicated voice-session operator", async () => {

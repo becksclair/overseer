@@ -1,4 +1,5 @@
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
+import { operatorThinkingEffortSchema, type VoiceSettings } from "@overseer/protocol";
 
 export const OPERATOR_AGENT = "overseer" as const;
 export const OPERATOR_PROFILES = {
@@ -6,8 +7,26 @@ export const OPERATOR_PROFILES = {
   release: { providerID: "openai", modelID: "gpt-5.6-terra-fast", variant: "medium" },
 } as const;
 export type OperatorProfile = keyof typeof OPERATOR_PROFILES;
-export type OperatorModel = (typeof OPERATOR_PROFILES)[OperatorProfile];
+export type OperatorThinkingEffort = VoiceSettings["operator"]["thinking_effort"];
+export type OperatorModel = {
+  providerID: (typeof OPERATOR_PROFILES)[OperatorProfile]["providerID"];
+  modelID: (typeof OPERATOR_PROFILES)[OperatorProfile]["modelID"];
+  variant: OperatorThinkingEffort;
+};
 export const OPERATOR_MODEL = OPERATOR_PROFILES.development;
+
+export function operatorModel(
+  profile: OperatorProfile,
+  thinkingEffort: OperatorThinkingEffort = OPERATOR_PROFILES[profile].variant,
+): OperatorModel {
+  if (thinkingEffort === OPERATOR_PROFILES[profile].variant)
+    return OPERATOR_PROFILES[profile] as OperatorModel;
+  return {
+    providerID: OPERATOR_PROFILES[profile].providerID,
+    modelID: OPERATOR_PROFILES[profile].modelID,
+    variant: operatorThinkingEffortSchema.parse(thinkingEffort),
+  };
+}
 
 export type OperatorTarget = {
   directory: string;
@@ -92,9 +111,15 @@ export function stableOperatorTarget(
   directory: string,
   sessionID: string,
   profile: OperatorProfile = "development",
+  thinkingEffort: OperatorThinkingEffort = OPERATOR_PROFILES[profile].variant,
 ): OperatorTarget {
   if (!directory || !sessionID) throw new Error("directory and sessionID are required");
-  return { directory, sessionID, agent: OPERATOR_AGENT, model: OPERATOR_PROFILES[profile] };
+  return {
+    directory,
+    sessionID,
+    agent: OPERATOR_AGENT,
+    model: operatorModel(profile, thinkingEffort),
+  };
 }
 
 export class OpenCodeOperator implements OpenCodeOperatorContract {
@@ -336,7 +361,11 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
 export interface OpenCodeOperatorManagerContract {
   readonly directory: string;
   readonly profile: OperatorProfile;
-  create(voiceSessionId: string, threadGeneration: number): Promise<OpenCodeOperatorContract>;
+  create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    thinkingEffort?: OperatorThinkingEffort,
+  ): Promise<OpenCodeOperatorContract>;
   bind(target: OperatorTarget): Promise<OpenCodeOperatorContract>;
   discard(operator: OpenCodeOperatorContract): Promise<void>;
 }
@@ -355,10 +384,11 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
   async create(
     voiceSessionId: string,
     threadGeneration: number,
+    thinkingEffort: OperatorThinkingEffort = OPERATOR_PROFILES[this.profile].variant,
   ): Promise<OpenCodeOperatorContract> {
     if (!voiceSessionId || !Number.isInteger(threadGeneration) || threadGeneration < 1)
       throw new Error("voiceSessionId and a positive threadGeneration are required");
-    const model = OPERATOR_PROFILES[this.profile];
+    const model = operatorModel(this.profile, thinkingEffort);
     const created = dataOrThrow(
       await this.client.session.create({
         directory: this.directory,
@@ -374,7 +404,7 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
       }),
       "session.create",
     );
-    const target = stableOperatorTarget(this.directory, created.id, this.profile);
+    const target = stableOperatorTarget(this.directory, created.id, this.profile, thinkingEffort);
     try {
       dataOrThrow(
         await this.client.v2.session.switchAgent({
@@ -417,7 +447,12 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
   }
 
   async bind(target: OperatorTarget): Promise<OpenCodeOperatorContract> {
-    const expected = stableOperatorTarget(this.directory, target.sessionID, this.profile);
+    const expected = stableOperatorTarget(
+      this.directory,
+      target.sessionID,
+      this.profile,
+      operatorThinkingEffortSchema.parse(target.model.variant),
+    );
     if (
       target.directory !== expected.directory ||
       target.agent !== expected.agent ||

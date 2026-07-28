@@ -1,5 +1,12 @@
 import type { FunctionCall } from "@overseer/provider-openai";
-import type { CommandEnvelope, EventEnvelope } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  operatorThinkingEffortSchema,
+  type CommandEnvelope,
+  type EventEnvelope,
+  type VoiceAudioSettings,
+  type VoiceSettings,
+} from "@overseer/protocol";
 import type {
   OpenCodeOperatorManagerContract,
   OpenCodeOperatorInterface,
@@ -36,6 +43,7 @@ export type OperatorRuntimeOptions = Omit<
     createCall(input: {
       voiceSessionId: string;
       sdp: string;
+      settings?: VoiceSettings;
     }): Promise<{ answerSdp: string; providerSessionId: string }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -48,6 +56,11 @@ export type OperatorRuntimeOptions = Omit<
       output: unknown;
       createResponse?: boolean;
     }): Promise<void>;
+    updateSession?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      audio: VoiceAudioSettings;
+    }): Promise<void>;
     closeCall(voiceSessionId: string): void;
     closeAll(): void;
   };
@@ -58,6 +71,7 @@ function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperator
     binding.directory,
     binding.opencodeSessionId,
     operators.profile,
+    operatorThinkingEffortSchema.parse(binding.variant),
   );
   if (
     binding.agent !== target.agent ||
@@ -239,7 +253,17 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
 
 export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const ownsLedger = options.ledger === undefined;
-  const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const ledger =
+    options.ledger ??
+    new Ledger(options.ledgerPath ?? ":memory:", {
+      ...DEFAULT_VOICE_SETTINGS,
+      operator: {
+        thinking_effort:
+          options.operators.profile === "release"
+            ? "medium"
+            : DEFAULT_VOICE_SETTINGS.operator.thinking_effort,
+      },
+    });
   let recovered: TaskDispatch[];
   let recoveredActions: DurableOperatorAction[];
   let recoveredSteers: DurableDelegationSteer[];
@@ -378,11 +402,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     if (session.mode === "start") {
-      const operator = await options.operators.create(session.sessionId, 1);
+      const settings = ledger.defaultSettings().settings;
+      const operator = await options.operators.create(
+        session.sessionId,
+        1,
+        settings.operator.thinking_effort,
+      );
+      const expected = stableOperatorTarget(
+        options.operators.directory,
+        operator.target.sessionID,
+        options.operators.profile,
+        settings.operator.thinking_effort,
+      );
+      if (
+        operator.target.directory !== expected.directory ||
+        operator.target.agent !== expected.agent ||
+        operator.target.model.providerID !== expected.model.providerID ||
+        operator.target.model.modelID !== expected.model.modelID ||
+        operator.target.model.variant !== expected.model.variant
+      ) {
+        await options.operators.discard(operator);
+        throw new Error("Created OpenCode operator does not match the selected settings");
+      }
       const binding = bindingFromOperator(session.sessionId, operator);
       let committed = false;
       return {
         binding,
+        settings,
         commit() {
           sessionOperators.set(session.sessionId, operator);
           committed = true;
@@ -395,6 +441,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     const binding = ledger.operatorBinding(session.sessionId);
     if (!binding) throw new Error(`Unknown session ${session.sessionId}`);
+    const settings = ledger.sessionSettings(session.sessionId);
+    if (settings.desired.operator.thinking_effort !== binding.variant)
+      throw new Error(`Recorded settings and OpenCode binding disagree for ${session.sessionId}`);
     const operator = await options.operators.bind(targetFromBinding(binding, options.operators));
     return {
       commit() {
@@ -688,9 +737,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const settings = ledger.sessionSettings(sessionId);
             const call = await options.openAiRealtime!.createCall({
               voiceSessionId: sessionId,
               sdp,
+              settings: settings.desired,
             });
             try {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -702,7 +753,49 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               connectionEpoch,
               providerSessionId: call.providerSessionId,
             });
+            if (settings.state !== "applied")
+              ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
             return { answerSdp: call.answerSdp };
+          }
+        : undefined,
+      applySessionAudioSettings: options.openAiRealtime?.updateSession
+        ? async ({ sessionId, connectionEpoch, expectedRevision, audio }) => {
+            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const connection = openAiConnections.get(sessionId);
+            if (!connection || connection.connectionEpoch !== connectionEpoch)
+              throw Object.assign(new Error("Voice session has no active OpenAI call"), {
+                code: "unavailable",
+              });
+            const staged = ledger.stageSessionAudioSettings(
+              sessionId,
+              connectionEpoch,
+              expectedRevision,
+              audio.input,
+            );
+            try {
+              await options.openAiRealtime!.updateSession!({
+                voiceSessionId: sessionId,
+                providerSessionId: connection.providerSessionId,
+                audio: staged.desired.realtime.audio,
+              });
+              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              return ledger.completeSessionSettingsApply(sessionId, staged.desiredRevision);
+            } catch (error) {
+              ledger.failSessionSettingsApply(sessionId, staged.desiredRevision, {
+                code:
+                  typeof error === "object" && error !== null && "code" in error
+                    ? String((error as { code: unknown }).code)
+                    : "apply_failed",
+                message: error instanceof Error ? error.message : "Settings application failed",
+                retryable: !(
+                  typeof error === "object" &&
+                  error !== null &&
+                  "code" in error &&
+                  (error as { code: unknown }).code === "provider_rejected"
+                ),
+              });
+              throw error;
+            }
           }
         : undefined,
       decide: (command) => decision(command, active, operatorSettling),

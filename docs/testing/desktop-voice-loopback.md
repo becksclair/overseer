@@ -40,6 +40,8 @@ The approval fixture creates a disposable OpenCode session with the production d
 
 The operator-question fixture creates a disposable Terra/low OpenCode session and begins through a synthesized voice delegation. OpenCode emits one `Target` question with Desktop and Android choices. The driver proves the structured prompt and descriptions reach the explicit desktop form before any response exists, selects Desktop through that form, and requires exactly one task- and question-ID-correlated `QuestionRespond` with `[["Desktop"]]`, one resumed `TaskCompleted`, and transcribed `QUESTION ANSWERED` delivery. The disposable session is removed in `finally`. The voice model receives no question-response tool, so it cannot infer or submit the answer.
 
+Settings acceptance deliberately does not synthesize or transcribe speech: it exercises configuration rather than voice behavior. The Electron `settings-control` driver starts a real call, changes defaults through the rendered controls, applies both provider-native VAD/noise-reduction shapes through the current-session form, and waits for the daemon's acknowledged applied revisions. The `settings-observe` driver starts a fresh call from the changed defaults; ledger evidence must show the selected realtime model snapshot and matching OpenCode effort on that session's exclusive thread. The physical Android debug check uses `adb reverse tcp:8787 tcp:8787`, provisions a temporary Keystore credential, submits the same default controls, then revokes the credential and removes forwards and disposable state. Unit coverage remains authoritative for rejected values, conflict state, failure state, and reconnect resend.
+
 Run the delegated scenario with:
 
 ```bash
@@ -66,6 +68,8 @@ Each scenario needs an outcome-specific oracle. The spoken transcript is support
 | Backend cancellation          | A distinct correlated cancellation command produces the durable OpenCode outcome before the agent claims cancellation                                             |
 | Active steering               | A second synthesized utterance creates one durable same-task steer, changes the last finalized result, and creates no second task/delegation lifecycle            |
 | Reload or reconnect           | Task and dialogue replay without duplicate command, duplicate OpenCode action, or wrong-thread selection                                                          |
+| Settings defaults             | Both clients render only daemon-advertised values; a revision-fenced write changes future-session defaults without mutating an existing session                   |
+| Live audio settings           | The active call acknowledges both VAD/noise-reduction shapes; desired/applied revisions and visible state agree, including reconnect resend and failure cases     |
 
 Deletion acceptance is a separate structured protocol/ledger/OpenCode-adapter lane, never transcript semantics. It requires server-minted target-bound confirmation; stale/reused-token rejection; outstanding-work refusal; durable `deletionOperationId` and intent/freeze; distinct failed versus indeterminate states; verified absence of every current/prior Reset thread generation before local success; restart between backend success and local finalization; idempotent retry; delete-all frozen-target partial-progress counts; and proof that no thread ID is owned by two sessions. A local-only deletion cannot pass.
 

@@ -163,6 +163,62 @@ button {
   gap: 10px;
 }
 
+.settings-panel {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #ffffff12;
+  border-radius: 18px;
+  background: #0c0c10a6;
+}
+.settings-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: start;
+}
+.settings-heading h2,
+.settings-form h2 {
+  margin: 3px 0 0;
+  font-size: 15px;
+}
+.settings-status,
+.api-term,
+.settings-note,
+.settings-apply {
+  color: #a9a7b3;
+  font-size: 11px;
+}
+.settings-form {
+  display: grid;
+  gap: 10px;
+}
+.settings-form label {
+  display: grid;
+  gap: 5px;
+  color: #dddbe5;
+  font-size: 12px;
+}
+.settings-form select,
+.settings-form input {
+  width: 100%;
+  min-height: 36px;
+  border: 1px solid #ffffff18;
+  border-radius: 10px;
+  padding: 0 10px;
+  color: #f5f5f6;
+  background: #15151b;
+}
+.settings-form .button {
+  justify-self: start;
+}
+.settings-apply[data-state="error"] {
+  color: #ffc8cc;
+}
+.settings-apply[data-state="pending"] {
+  color: #e8d39a;
+}
+
 .task-form input {
   min-width: 0;
   flex: 1;

@@ -2,8 +2,15 @@ import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  DEFAULT_VOICE_SETTINGS,
   parseCommandEnvelope,
   parseEventEnvelope,
+  selectableVoiceSettingsSchema,
+  voiceSettingsSchema,
+  type VoiceSettings,
+  type DefaultSettingsRecord,
+  type SessionSettingsRecord,
+  type SettingsApplyState,
   type CommandEnvelope,
   type Event,
   type EventEnvelope,
@@ -11,7 +18,22 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
+
+export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
+
+type DefaultSettingsRow = { revision: number; settings_json: string };
+type SessionSettingsRow = {
+  session_id: string;
+  desired_revision: number;
+  applied_revision: number;
+  apply_state: SettingsApplyState;
+  desired_json: string;
+  applied_json: string;
+  error_code: string | null;
+  error_message: string | null;
+  error_retryable: number | null;
+};
 
 export type EventDraft = Event & {
   eventId: string;
@@ -223,8 +245,10 @@ function commandHash(command: CommandEnvelope): string {
 
 export class Ledger {
   readonly database: Database;
+  readonly #initialSettings: VoiceSettings;
 
-  constructor(path: string) {
+  constructor(path: string, initialSettings: VoiceSettings = DEFAULT_VOICE_SETTINGS) {
+    this.#initialSettings = selectableVoiceSettingsSchema.parse(initialSettings);
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.database = new Database(path, { create: true, strict: true });
     if (path !== ":memory:") chmodSync(path, 0o600);
@@ -339,6 +363,76 @@ export class Ledger {
     if (version < 5) this.migrateOperatorBindings();
     if (version < 6) this.migrateDelegations();
     if (version < 7) this.migrateDelegationSteers();
+    if (version < 8) this.migrateVoiceSettings();
+  }
+
+  private migrateVoiceSettings(): void {
+    this.transaction(() => {
+      const now = new Date().toISOString();
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS voice_settings_defaults (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          schema_version INTEGER NOT NULL,
+          revision INTEGER NOT NULL CHECK (revision >= 1),
+          settings_json TEXT NOT NULL CHECK (json_valid(settings_json)),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS voice_session_settings (
+          session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+          schema_version INTEGER NOT NULL,
+          desired_revision INTEGER NOT NULL CHECK (desired_revision >= 1),
+          applied_revision INTEGER NOT NULL CHECK (applied_revision >= 1),
+          apply_state TEXT NOT NULL CHECK (apply_state IN ('applied','pending','failed')),
+          desired_json TEXT NOT NULL CHECK (json_valid(desired_json)),
+          applied_json TEXT NOT NULL CHECK (json_valid(applied_json)),
+          error_code TEXT,
+          error_message TEXT,
+          error_retryable INTEGER CHECK (error_retryable IS NULL OR error_retryable IN (0, 1)),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      this.database
+        .query(`
+          INSERT OR IGNORE INTO voice_settings_defaults (
+            singleton, schema_version, revision, settings_json, updated_at
+          ) VALUES (1, ?, 1, ?, ?)
+        `)
+        .run(this.#initialSettings.schema_version, JSON.stringify(this.#initialSettings), now);
+      const legacy = this.database
+        .query<{ session_id: string; variant: string }, []>(`
+          SELECT s.session_id, b.variant
+          FROM sessions s
+          JOIN operator_thread_bindings b ON b.voice_session_id = s.session_id
+          WHERE NOT EXISTS (
+            SELECT 1 FROM voice_session_settings v WHERE v.session_id = s.session_id
+          )
+        `)
+        .all();
+      for (const row of legacy) {
+        const settings = voiceSettingsSchema.parse({
+          ...this.#initialSettings,
+          realtime: { ...this.#initialSettings.realtime, model: "gpt-realtime" },
+          operator: { thinking_effort: row.variant },
+        });
+        this.database
+          .query(`
+            INSERT INTO voice_session_settings (
+              session_id, schema_version, desired_revision, applied_revision, apply_state,
+              desired_json, applied_json, created_at, updated_at
+            ) VALUES (?, ?, 1, 1, 'applied', ?, ?, ?, ?)
+          `)
+          .run(
+            row.session_id,
+            settings.schema_version,
+            JSON.stringify(settings),
+            JSON.stringify(settings),
+            now,
+            now,
+          );
+      }
+      this.database.exec("PRAGMA user_version = 8");
+    });
   }
 
   private migrateDispatches(): void {
@@ -548,6 +642,168 @@ export class Ledger {
     }
   }
 
+  defaultSettings(): DefaultSettingsRecord {
+    const row = this.database
+      .query<DefaultSettingsRow, []>(`
+        SELECT revision, settings_json FROM voice_settings_defaults WHERE singleton = 1
+      `)
+      .get();
+    if (row === null) throw new Error("Missing voice settings defaults");
+    return {
+      revision: row.revision,
+      settings: voiceSettingsSchema.parse(JSON.parse(row.settings_json)),
+    };
+  }
+
+  updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
+    const settings = selectableVoiceSettingsSchema.parse(input);
+    return this.transaction(() => {
+      const current = this.defaultSettings();
+      if (current.revision !== expectedRevision)
+        throw Object.assign(
+          new Error(`Settings revision is ${current.revision}, not ${expectedRevision}`),
+          {
+            code: "revision_conflict",
+          },
+        );
+      const revision = current.revision + 1;
+      const updated = this.database
+        .query(`
+          UPDATE voice_settings_defaults
+          SET schema_version = ?, revision = ?, settings_json = ?, updated_at = ?
+          WHERE singleton = 1 AND revision = ?
+        `)
+        .run(
+          settings.schema_version,
+          revision,
+          JSON.stringify(settings),
+          new Date().toISOString(),
+          expectedRevision,
+        );
+      if (updated.changes !== 1)
+        throw Object.assign(new Error("Settings revision changed concurrently"), {
+          code: "revision_conflict",
+        });
+      return { revision, settings };
+    });
+  }
+
+  sessionSettings(sessionId: string): SessionSettingsRecord {
+    const row = this.database
+      .query<SessionSettingsRow, [string]>(`
+        SELECT session_id, desired_revision, applied_revision, apply_state,
+               desired_json, applied_json, error_code, error_message, error_retryable
+        FROM voice_session_settings WHERE session_id = ?
+      `)
+      .get(sessionId);
+    if (row === null) throw new Error(`Session ${sessionId} has no settings snapshot`);
+    return {
+      sessionId: row.session_id,
+      desiredRevision: row.desired_revision,
+      appliedRevision: row.applied_revision,
+      state: row.apply_state,
+      desired: voiceSettingsSchema.parse(JSON.parse(row.desired_json)),
+      applied: voiceSettingsSchema.parse(JSON.parse(row.applied_json)),
+      ...(row.error_code && row.error_message
+        ? {
+            lastError: {
+              code: row.error_code,
+              message: row.error_message,
+              retryable: row.error_retryable === 1,
+            },
+          }
+        : {}),
+    };
+  }
+
+  stageSessionAudioSettings(
+    sessionId: string,
+    connectionEpoch: number,
+    expectedRevision: number,
+    audioInput: unknown,
+  ): SessionSettingsRecord {
+    const audio = voiceSettingsSchema.shape.realtime.shape.audio.shape.input.parse(audioInput);
+    return this.transaction(() => {
+      this.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+      const current = this.sessionSettings(sessionId);
+      if (current.desiredRevision !== expectedRevision)
+        throw Object.assign(
+          new Error(`Settings revision is ${current.desiredRevision}, not ${expectedRevision}`),
+          { code: "revision_conflict" },
+        );
+      if (current.state === "pending")
+        throw Object.assign(new Error("A settings update is already pending"), {
+          code: "apply_pending",
+        });
+      const desired: VoiceSettings = {
+        ...current.desired,
+        realtime: {
+          ...current.desired.realtime,
+          audio: { input: audio },
+        },
+      };
+      const revision = current.desiredRevision + 1;
+      this.database
+        .query(`
+          UPDATE voice_session_settings
+          SET desired_revision = ?, apply_state = 'pending', desired_json = ?,
+              error_code = NULL, error_message = NULL, error_retryable = NULL, updated_at = ?
+          WHERE session_id = ? AND desired_revision = ?
+        `)
+        .run(
+          revision,
+          JSON.stringify(desired),
+          new Date().toISOString(),
+          sessionId,
+          expectedRevision,
+        );
+      return this.sessionSettings(sessionId);
+    });
+  }
+
+  completeSessionSettingsApply(sessionId: string, revision: number): SessionSettingsRecord {
+    return this.transaction(() => {
+      const current = this.sessionSettings(sessionId);
+      if (current.desiredRevision !== revision || current.state === "applied")
+        throw new Error(
+          `Settings revision ${revision} does not require application for ${sessionId}`,
+        );
+      this.database
+        .query(`
+          UPDATE voice_session_settings
+          SET applied_revision = desired_revision, applied_json = desired_json,
+              apply_state = 'applied', error_code = NULL, error_message = NULL,
+              error_retryable = NULL, updated_at = ?
+          WHERE session_id = ? AND desired_revision = ? AND apply_state IN ('pending','failed')
+        `)
+        .run(new Date().toISOString(), sessionId, revision);
+      return this.sessionSettings(sessionId);
+    });
+  }
+
+  failSessionSettingsApply(
+    sessionId: string,
+    revision: number,
+    error: { code: string; message: string; retryable: boolean },
+  ): SessionSettingsRecord {
+    this.database
+      .query(`
+        UPDATE voice_session_settings
+        SET apply_state = 'failed', error_code = ?, error_message = ?, error_retryable = ?,
+            updated_at = ?
+        WHERE session_id = ? AND desired_revision = ? AND apply_state = 'pending'
+      `)
+      .run(
+        error.code,
+        error.message.slice(0, 200),
+        error.retryable ? 1 : 0,
+        new Date().toISOString(),
+        sessionId,
+        revision,
+      );
+    return this.sessionSettings(sessionId);
+  }
+
   operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
     const row = this.database
       .query<OperatorBindingRow, [string]>(`
@@ -587,6 +843,7 @@ export class Ledger {
     provider: Provider,
     owner: SessionOwner,
     binding: OperatorBinding,
+    settings: VoiceSettings = this.defaultSettings().settings,
   ): number {
     if (binding.voiceSessionId !== sessionId)
       throw new Error(`Operator binding belongs to ${binding.voiceSessionId}, not ${sessionId}`);
@@ -635,6 +892,22 @@ export class Ledger {
           binding.providerId,
           binding.modelId,
           binding.variant,
+          now,
+          now,
+        );
+      const snapshot = selectableVoiceSettingsSchema.parse(settings);
+      this.database
+        .query(`
+          INSERT INTO voice_session_settings (
+            session_id, schema_version, desired_revision, applied_revision, apply_state,
+            desired_json, applied_json, created_at, updated_at
+          ) VALUES (?, ?, 1, 1, 'applied', ?, ?, ?, ?)
+        `)
+        .run(
+          sessionId,
+          snapshot.schema_version,
+          JSON.stringify(snapshot),
+          JSON.stringify(snapshot),
           now,
           now,
         );

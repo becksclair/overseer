@@ -19,6 +19,7 @@
       "dependencies": {
         "@capacitor/android": "8.4.2",
         "@capacitor/core": "8.4.2",
+        "@overseer/protocol": "workspace:*",
       },
       "devDependencies": {
         "@capacitor/cli": "8.4.2",
@@ -48,6 +49,7 @@
       "name": "@overseer/opencode-operator",
       "dependencies": {
         "@opencode-ai/sdk": "1.18.7",
+        "@overseer/protocol": "workspace:*",
       },
     },
     "packages/protocol": {
@@ -62,6 +64,7 @@
     "packages/provider-openai": {
       "name": "@overseer/provider-openai",
       "dependencies": {
+        "@overseer/protocol": "workspace:*",
         "ws": "8.21.1",
       },
     },

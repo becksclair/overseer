@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { parseCommandEnvelope, parseEventEnvelope } from "./index.ts";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  defaultSettingsRecordSchema,
+  parseCommandEnvelope,
+  parseEventEnvelope,
+  selectableVoiceSettingsSchema,
+  voiceSettingsSchema,
+} from "./index.ts";
 
 const base = {
   protocolVersion: 1,
@@ -90,5 +97,85 @@ describe("protocol envelopes", () => {
       questionId: "question-1",
       answers: [["A", "B"], ["custom answer"]],
     });
+  });
+});
+
+describe("voice settings contract", () => {
+  test("accepts the provider-native default and both turn-detection shapes", () => {
+    expect(selectableVoiceSettingsSchema.parse(DEFAULT_VOICE_SETTINGS)).toEqual(
+      DEFAULT_VOICE_SETTINGS,
+    );
+    expect(
+      selectableVoiceSettingsSchema.parse({
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: {
+          ...DEFAULT_VOICE_SETTINGS.realtime,
+          audio: {
+            input: {
+              noise_reduction: { type: "far_field" },
+              turn_detection: { type: "semantic_vad", eagerness: "high" },
+            },
+          },
+        },
+      }).realtime.audio.input,
+    ).toEqual({
+      noise_reduction: { type: "far_field" },
+      turn_detection: { type: "semantic_vad", eagerness: "high" },
+    });
+  });
+
+  test("rejects crossed VAD fields, out-of-range thresholds, and arbitrary identifiers", () => {
+    for (const settings of [
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "invented-realtime" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: { thinking_effort: "ultra" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: {
+          ...DEFAULT_VOICE_SETTINGS.realtime,
+          audio: {
+            input: {
+              noise_reduction: null,
+              turn_detection: { type: "server_vad", threshold: 1.1 },
+            },
+          },
+        },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: {
+          ...DEFAULT_VOICE_SETTINGS.realtime,
+          audio: {
+            input: {
+              noise_reduction: null,
+              turn_detection: { type: "semantic_vad", eagerness: "low", threshold: 0.5 },
+            },
+          },
+        },
+      },
+    ])
+      expect(() => selectableVoiceSettingsSchema.parse(settings)).toThrow();
+  });
+
+  test("loads a legacy persisted realtime model but does not accept it as a new choice", () => {
+    const legacy = {
+      ...DEFAULT_VOICE_SETTINGS,
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "gpt-realtime" },
+    };
+    expect(voiceSettingsSchema.parse(legacy).realtime.model).toBe("gpt-realtime");
+    expect(() => selectableVoiceSettingsSchema.parse(legacy)).toThrow(
+      "Realtime model is not selectable",
+    );
+  });
+
+  test("validates the shared daemon response shape", () => {
+    expect(
+      defaultSettingsRecordSchema.parse({ revision: 1, settings: DEFAULT_VOICE_SETTINGS }),
+    ).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
   });
 });

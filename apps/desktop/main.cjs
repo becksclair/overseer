@@ -83,6 +83,109 @@ async function runVoiceHarness(window) {
       20_000,
     );
     const connectedMs = Date.now() - startedAt;
+    if (scenario === "settings-observe") {
+      stage = "observe-session-settings";
+      await waitForRenderer(
+        window,
+        '!document.querySelector("#session-settings-form")?.hidden',
+        10_000,
+      );
+      const observed = await window.webContents.executeJavaScript(`({
+        defaults: {
+          model: document.querySelector("#settings-model").value,
+          effort: document.querySelector("#settings-effort").value,
+        },
+        session: {
+          noise: document.querySelector("#settings-noise").value,
+          turn: document.querySelector("#settings-turn-type").value,
+          state: document.querySelector("#settings-apply-state").textContent,
+        },
+        errors: window.__overseerHarnessErrors.length,
+      })`);
+      await window.webContents.executeJavaScript(
+        'document.querySelector("#start-session").click()',
+      );
+      console.log(
+        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0, scenario, connectedMs, observed })}`,
+      );
+      return;
+    }
+    if (scenario === "settings-control") {
+      stage = "wait-for-settings-ui";
+      await waitForRenderer(
+        window,
+        '!document.querySelector("#defaults-settings-form")?.hidden && !document.querySelector("#session-settings-form")?.hidden',
+        10_000,
+      );
+      stage = "save-default-settings";
+      await window.webContents.executeJavaScript(`(() => {
+        document.querySelector("#settings-model").value = "gpt-realtime-2.1-mini";
+        document.querySelector("#settings-effort").value = "xhigh";
+        document.querySelector("#defaults-settings-noise").value = "far_field";
+        document.querySelector("#defaults-settings-turn-type").value = "semantic_vad";
+        document.querySelector("#defaults-settings-turn-type").dispatchEvent(new Event("change"));
+        document.querySelector("#defaults-settings-eagerness").value = "high";
+        document.querySelector("#defaults-settings-form").requestSubmit();
+      })()`);
+      await waitForRenderer(
+        window,
+        'document.querySelector("#settings-status")?.textContent?.startsWith("Saved")',
+        10_000,
+      );
+      stage = "apply-semantic-audio";
+      await window.webContents.executeJavaScript(`(() => {
+        document.querySelector("#settings-noise").value = "far_field";
+        document.querySelector("#settings-turn-type").value = "semantic_vad";
+        document.querySelector("#settings-turn-type").dispatchEvent(new Event("change"));
+        document.querySelector("#settings-eagerness").value = "high";
+        document.querySelector("#session-settings-form").requestSubmit();
+      })()`);
+      await waitForRenderer(
+        window,
+        'document.querySelector("#settings-apply-state")?.textContent?.startsWith("Applied")',
+        15_000,
+      );
+      const semanticState = await window.webContents.executeJavaScript(
+        'document.querySelector("#settings-apply-state")?.textContent',
+      );
+      stage = "apply-server-vad-audio";
+      await window.webContents.executeJavaScript(`(() => {
+        document.querySelector("#settings-noise").value = "near_field";
+        document.querySelector("#settings-turn-type").value = "server_vad";
+        document.querySelector("#settings-turn-type").dispatchEvent(new Event("change"));
+        document.querySelector("#settings-threshold").value = "0.65";
+        document.querySelector("#session-settings-form").requestSubmit();
+      })()`);
+      await waitForRenderer(
+        window,
+        'document.querySelector("#settings-apply-state")?.textContent === "Applied · revision 3"',
+        15_000,
+      );
+      const observed = await window.webContents.executeJavaScript(`({
+        defaults: {
+          model: document.querySelector("#settings-model").value,
+          effort: document.querySelector("#settings-effort").value,
+          noise: document.querySelector("#defaults-settings-noise").value,
+          turn: document.querySelector("#defaults-settings-turn-type").value,
+          eagerness: document.querySelector("#defaults-settings-eagerness").value,
+          state: document.querySelector("#settings-status").textContent,
+        },
+        session: {
+          noise: document.querySelector("#settings-noise").value,
+          turn: document.querySelector("#settings-turn-type").value,
+          threshold: document.querySelector("#settings-threshold").value,
+          state: document.querySelector("#settings-apply-state").textContent,
+        },
+        errors: window.__overseerHarnessErrors.length,
+      })`);
+      await window.webContents.executeJavaScript(
+        'document.querySelector("#start-session").click()',
+      );
+      console.log(
+        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0, scenario, connectedMs, semanticState, observed })}`,
+      );
+      return;
+    }
     let responseStartedMs;
     let bargeIn;
     let cancellation;
@@ -629,6 +732,49 @@ function controlHttpUrl() {
   return url.toString();
 }
 
+function controlHttpBaseUrl() {
+  const url = new URL(controlUrl());
+  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  url.pathname = "/";
+  url.search = "";
+  return url;
+}
+
+async function controlHttpRequest(endpointPath, options = {}) {
+  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
+  let response;
+  try {
+    const url = new URL(endpointPath, controlHttpBaseUrl());
+    response = await fetch(url, {
+      ...options,
+      headers: { Authorization: `Bearer ${token}`, ...options.headers },
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (error) {
+    return {
+      available: false,
+      reason: error instanceof Error ? error.message : "control request failed",
+    };
+  }
+  const text = await response.text();
+  let body;
+  try {
+    body = text ? JSON.parse(text) : undefined;
+  } catch {
+    body = undefined;
+  }
+  if (!response.ok) {
+    return {
+      available: false,
+      status: response.status,
+      code: body?.error?.code,
+      reason: body?.error?.message ?? `control HTTP ${response.status}`,
+    };
+  }
+  return { available: true, body };
+}
+
 function createWindow() {
   const window = new BrowserWindow({
     width: 520,
@@ -844,6 +990,30 @@ ipcMain.handle("control-send", (event, message) => {
 ipcMain.handle("control-disconnect", (event) => {
   closeControl(event.sender.id);
   return { disconnected: true };
+});
+
+ipcMain.handle("settings-capabilities", () => controlHttpRequest("/v1/settings/capabilities"));
+ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/defaults"));
+ipcMain.handle("settings-defaults-patch", (_event, body) =>
+  controlHttpRequest("/v1/settings/defaults", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }),
+);
+ipcMain.handle("settings-session-get", (_event, sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/settings`);
+});
+ipcMain.handle("settings-session-patch", (_event, sessionId, body) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/settings`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 });
 
 ipcMain.handle("openai-create-call", async (event, sdp) => {

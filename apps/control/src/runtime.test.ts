@@ -277,6 +277,11 @@ class FakeOpenAiRealtime {
   closed = false;
   readonly closedCalls: string[] = [];
   readonly activeSessions = new Set<string>();
+  readonly updates: Array<{
+    voiceSessionId: string;
+    providerSessionId: string;
+    audio: unknown;
+  }> = [];
   #wake: (() => void) | undefined;
 
   async createCall(input: { voiceSessionId: string; sdp: string }) {
@@ -313,6 +318,15 @@ class FakeOpenAiRealtime {
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
     this.outputs.push(input);
+  }
+
+  async updateSession(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    audio: unknown;
+  }): Promise<void> {
+    if (!this.connected) throw new Error("unavailable before settings update");
+    this.updates.push(input);
   }
 
   closeAll(): void {
@@ -377,6 +391,73 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
 }
 
 describe("operator runtime", () => {
+  test("applies provider-native audio settings to the fenced active call", async () => {
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      const response = await fetch(
+        `http://127.0.0.1:${runtime.port}/v1/sessions/voice-1/settings`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            connectionEpoch: session.connectionEpoch,
+            expectedRevision: 1,
+            audio: {
+              input: {
+                noise_reduction: { type: "far_field" },
+                turn_detection: { type: "semantic_vad", eagerness: "medium" },
+              },
+            },
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        desiredRevision: 2,
+        appliedRevision: 2,
+        state: "applied",
+      });
+      expect(openAiRealtime.updates).toEqual([
+        {
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          audio: {
+            input: {
+              noise_reduction: { type: "far_field" },
+              turn_detection: { type: "semantic_vad", eagerness: "medium" },
+            },
+          },
+        },
+      ]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("closes a provider call if its control epoch becomes stale during creation", async () => {
     const openAiRealtime = new DeferredCreateOpenAiRealtime();
     const runtime = await createOperatorRuntime({

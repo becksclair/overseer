@@ -2,6 +2,215 @@ import { z } from "zod";
 
 export const PROTOCOL_VERSION = 1 as const;
 
+export const SETTINGS_SCHEMA_VERSION = 1 as const;
+export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;
+export const LEGACY_OPENAI_REALTIME_MODELS = ["gpt-realtime"] as const;
+export const OPERATOR_THINKING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+
+export const openAiRealtimeModelSchema = z.enum([
+  ...OPENAI_REALTIME_MODELS,
+  ...LEGACY_OPENAI_REALTIME_MODELS,
+]);
+export const selectableOpenAiRealtimeModelSchema = z.enum(OPENAI_REALTIME_MODELS);
+export const operatorThinkingEffortSchema = z.enum(OPERATOR_THINKING_EFFORTS);
+export const openAiNoiseReductionSchema = z.union([
+  z.null(),
+  z.object({ type: z.enum(["near_field", "far_field"]) }).strict(),
+]);
+export const openAiTurnDetectionSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("server_vad"),
+      threshold: z.number().min(0).max(1),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("semantic_vad"),
+      eagerness: z.enum(["low", "medium", "high", "auto"]),
+    })
+    .strict(),
+]);
+
+export const voiceSettingsSchema = z
+  .object({
+    schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
+    realtime: z
+      .object({
+        provider: z.literal("openai"),
+        model: openAiRealtimeModelSchema,
+        audio: z
+          .object({
+            input: z
+              .object({
+                noise_reduction: openAiNoiseReductionSchema,
+                turn_detection: openAiTurnDetectionSchema,
+              })
+              .strict(),
+          })
+          .strict(),
+      })
+      .strict(),
+    operator: z.object({ thinking_effort: operatorThinkingEffortSchema }).strict(),
+  })
+  .strict();
+
+export const selectableVoiceSettingsSchema = voiceSettingsSchema.refine(
+  (value) => OPENAI_REALTIME_MODELS.includes(value.realtime.model as never),
+  { message: "Realtime model is not selectable", path: ["realtime", "model"] },
+);
+
+export const voiceAudioSettingsSchema = voiceSettingsSchema.shape.realtime.shape.audio;
+export type VoiceSettings = z.infer<typeof voiceSettingsSchema>;
+export type VoiceAudioSettings = z.infer<typeof voiceAudioSettingsSchema>;
+
+export const DEFAULT_VOICE_SETTINGS = {
+  schema_version: SETTINGS_SCHEMA_VERSION,
+  realtime: {
+    provider: "openai",
+    model: "gpt-realtime-2.1",
+    audio: {
+      input: {
+        noise_reduction: null,
+        turn_detection: { type: "server_vad", threshold: 0.5 },
+      },
+    },
+  },
+  operator: { thinking_effort: "low" },
+} as const satisfies VoiceSettings;
+
+export const SETTINGS_CAPABILITIES = {
+  schema_version: SETTINGS_SCHEMA_VERSION,
+  realtime: {
+    providers: ["openai"],
+    models: [
+      {
+        id: "gpt-realtime-2.1",
+        label: "GPT Realtime 2.1",
+        description: "Highest-quality supported realtime voice model.",
+        selectable: true,
+      },
+      {
+        id: "gpt-realtime-2.1-mini",
+        label: "GPT Realtime 2.1 mini",
+        description: "Faster, lower-cost supported realtime voice model.",
+        selectable: true,
+      },
+    ],
+    input_noise_reduction: [null, "near_field", "far_field"],
+    turn_detection: {
+      server_vad: { threshold: { minimum: 0, maximum: 1, default: 0.5 } },
+      semantic_vad: { eagerness: ["low", "medium", "high", "auto"] },
+    },
+  },
+  operator: { thinking_effort: OPERATOR_THINKING_EFFORTS },
+  application: {
+    live: ["realtime.audio.input.noise_reduction", "realtime.audio.input.turn_detection"],
+    new_session: ["realtime.provider", "realtime.model", "operator.thinking_effort"],
+  },
+} as const;
+export const settingsCapabilitiesSchema = z
+  .object({
+    schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
+    realtime: z
+      .object({
+        providers: z.tuple([z.literal("openai")]),
+        models: z.array(
+          z
+            .object({
+              id: selectableOpenAiRealtimeModelSchema,
+              label: z.string().min(1),
+              description: z.string().min(1),
+              selectable: z.literal(true),
+            })
+            .strict(),
+        ),
+        input_noise_reduction: z.tuple([z.null(), z.literal("near_field"), z.literal("far_field")]),
+        turn_detection: z
+          .object({
+            server_vad: z
+              .object({
+                threshold: z
+                  .object({
+                    minimum: z.literal(0),
+                    maximum: z.literal(1),
+                    default: z.literal(0.5),
+                  })
+                  .strict(),
+              })
+              .strict(),
+            semantic_vad: z
+              .object({
+                eagerness: z.tuple([
+                  z.literal("low"),
+                  z.literal("medium"),
+                  z.literal("high"),
+                  z.literal("auto"),
+                ]),
+              })
+              .strict(),
+          })
+          .strict(),
+      })
+      .strict(),
+    operator: z
+      .object({
+        thinking_effort: z.tuple([
+          z.literal("none"),
+          z.literal("low"),
+          z.literal("medium"),
+          z.literal("high"),
+          z.literal("xhigh"),
+          z.literal("max"),
+        ]),
+      })
+      .strict(),
+    application: z
+      .object({
+        live: z.array(z.string().min(1)),
+        new_session: z.array(z.string().min(1)),
+      })
+      .strict(),
+  })
+  .strict();
+export type SettingsCapabilities = z.infer<typeof settingsCapabilitiesSchema>;
+
+export const defaultSettingsRecordSchema = z
+  .object({
+    revision: z.number().int().positive(),
+    settings: voiceSettingsSchema,
+  })
+  .strict();
+export const settingsApplyStateSchema = z.enum(["applied", "pending", "failed"]);
+export const sessionSettingsRecordSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    desiredRevision: z.number().int().positive(),
+    appliedRevision: z.number().int().positive(),
+    state: settingsApplyStateSchema,
+    desired: voiceSettingsSchema,
+    applied: voiceSettingsSchema,
+    lastError: z
+      .object({
+        code: z.string().min(1),
+        message: z.string().min(1),
+        retryable: z.boolean(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export const settingsErrorResponseSchema = z
+  .object({
+    error: z.object({ code: z.string().min(1), message: z.string().min(1) }).strict(),
+    current: z.union([defaultSettingsRecordSchema, sessionSettingsRecordSchema]).optional(),
+  })
+  .strict();
+export type DefaultSettingsRecord = z.infer<typeof defaultSettingsRecordSchema>;
+export type SettingsApplyState = z.infer<typeof settingsApplyStateSchema>;
+export type SessionSettingsRecord = z.infer<typeof sessionSettingsRecordSchema>;
+export type SettingsErrorResponse = z.infer<typeof settingsErrorResponseSchema>;
+
 export const providerSchema = z.enum(["openai", "gemini"]);
 export const sourceSchema = z.enum([
   "desktop",

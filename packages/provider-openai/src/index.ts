@@ -1,3 +1,9 @@
+import {
+  DEFAULT_VOICE_SETTINGS,
+  type VoiceAudioSettings,
+  type VoiceSettings,
+} from "@overseer/protocol";
+
 export type OpenAiRealtimeEvent = {
   type: string;
   event_id?: string;
@@ -47,7 +53,7 @@ export async function mintClientSecret(
     body: JSON.stringify({
       session: {
         type: "realtime",
-        model: "gpt-realtime",
+        model: DEFAULT_VOICE_SETTINGS.realtime.model,
         output_modalities: ["audio"],
         audio: { output: { voice: "marin" } },
       },
@@ -161,6 +167,14 @@ type ActiveCall = {
   seen: Set<string>;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   reconnectAttempt: number;
+  settingsUpdate?: {
+    eventId: string;
+    audio: VoiceAudioSettings;
+    lastSocket?: Socket;
+    resolve(): void;
+    reject(error: Error): void;
+    timer: ReturnType<typeof setTimeout>;
+  };
 };
 
 export class OpenAiRealtimeGateway {
@@ -174,6 +188,7 @@ export class OpenAiRealtimeGateway {
   async createCall(input: {
     voiceSessionId: string;
     sdp: string;
+    settings?: VoiceSettings;
   }): Promise<{ answerSdp: string; providerSessionId: string }> {
     if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
       throw new Error("Invalid voice session ID");
@@ -187,9 +202,12 @@ export class OpenAiRealtimeGateway {
       "session",
       JSON.stringify({
         type: "realtime",
-        model: "gpt-realtime",
+        model: (input.settings ?? DEFAULT_VOICE_SETTINGS).realtime.model,
         output_modalities: ["audio"],
-        audio: { output: { voice: "marin" } },
+        audio: {
+          input: (input.settings ?? DEFAULT_VOICE_SETTINGS).realtime.audio.input,
+          output: { voice: "marin" },
+        },
         instructions: REALTIME_INSTRUCTIONS,
         tools: REALTIME_TOOLS,
         tool_choice: "auto",
@@ -233,6 +251,7 @@ export class OpenAiRealtimeGateway {
           return;
         }
         active.connected = true;
+        this.sendSettingsUpdate(active, socket);
         if (!settled) {
           settled = true;
           active.reconnectAttempt = 0;
@@ -277,6 +296,38 @@ export class OpenAiRealtimeGateway {
   private handleMessage(active: ActiveCall, raw: string): void {
     if (active.closed || this.calls.get(active.voiceSessionId) !== active) return;
     const event = parseRealtimeEvent(raw);
+    if (event?.type === "session.updated" && active.settingsUpdate) {
+      const pending = active.settingsUpdate;
+      if (!this.settingsUpdateMatches(event.session, pending.audio)) {
+        clearTimeout(pending.timer);
+        active.settingsUpdate = undefined;
+        pending.reject(new Error("OpenAI returned mismatched session settings"));
+        return;
+      }
+      clearTimeout(pending.timer);
+      active.settingsUpdate = undefined;
+      pending.resolve();
+      return;
+    }
+    if (event?.type === "error" && active.settingsUpdate) {
+      const providerError = event.error as { event_id?: unknown; message?: unknown } | undefined;
+      if (providerError?.event_id === active.settingsUpdate.eventId) {
+        const pending = active.settingsUpdate;
+        clearTimeout(pending.timer);
+        active.settingsUpdate = undefined;
+        pending.reject(
+          Object.assign(
+            new Error(
+              typeof providerError.message === "string"
+                ? providerError.message
+                : "OpenAI rejected session settings",
+            ),
+            { code: "provider_rejected" },
+          ),
+        );
+        return;
+      }
+    }
     if (
       !event ||
       event.type !== "response.function_call_arguments.done" ||
@@ -322,6 +373,68 @@ export class OpenAiRealtimeGateway {
         : {}),
     };
     Promise.resolve(this.opts.onFunctionCall(call)).catch((e) => this.opts.onError?.(e));
+  }
+
+  private settingsUpdateMatches(session: unknown, audio: VoiceAudioSettings): boolean {
+    const input = (session as any)?.audio?.input;
+    if (!input) return false;
+    const actualNoise = input.noise_reduction ?? null;
+    const expectedNoise = audio.input.noise_reduction;
+    if (
+      (expectedNoise === null && actualNoise !== null) ||
+      (expectedNoise !== null && actualNoise?.type !== expectedNoise.type)
+    )
+      return false;
+    const actualTurn = input.turn_detection;
+    const expectedTurn = audio.input.turn_detection;
+    if (actualTurn?.type !== expectedTurn.type) return false;
+    return expectedTurn.type === "server_vad"
+      ? actualTurn.threshold === expectedTurn.threshold
+      : actualTurn.eagerness === expectedTurn.eagerness;
+  }
+
+  private sendSettingsUpdate(active: ActiveCall, socket: Socket): void {
+    const pending = active.settingsUpdate;
+    if (!pending || pending.lastSocket === socket || !active.connected) return;
+    pending.lastSocket = socket;
+    try {
+      socket.send(
+        JSON.stringify({
+          event_id: pending.eventId,
+          type: "session.update",
+          session: { type: "realtime", audio: pending.audio },
+        }),
+      );
+    } catch {
+      pending.lastSocket = undefined;
+    }
+  }
+
+  async updateSession(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    audio: VoiceAudioSettings;
+  }): Promise<void> {
+    const active = this.calls.get(input.voiceSessionId);
+    if (!active || active.closed || active.providerSessionId !== input.providerSessionId)
+      throw new Error("voice session fencing failure");
+    if (active.settingsUpdate)
+      throw Object.assign(new Error("settings update already pending"), {
+        code: "apply_pending",
+      });
+    await this.waitUntilConnected(input);
+    await new Promise<void>((resolve, reject) => {
+      const eventId = `settings_${crypto.randomUUID()}`;
+      const timer = setTimeout(() => {
+        if (active.settingsUpdate?.eventId !== eventId) return;
+        active.settingsUpdate = undefined;
+        reject(
+          Object.assign(new Error("OpenAI session settings update timed out"), { code: "timeout" }),
+        );
+      }, 8_000);
+      active.settingsUpdate = { eventId, audio: input.audio, resolve, reject, timer };
+      if (active.socket) this.sendSettingsUpdate(active, active.socket);
+    });
   }
 
   private scheduleReconnect(active: ActiveCall): void {
@@ -397,6 +510,11 @@ export class OpenAiRealtimeGateway {
     const active = this.calls.get(voiceSessionId);
     if (!active) return;
     active.closed = true;
+    if (active.settingsUpdate) {
+      clearTimeout(active.settingsUpdate.timer);
+      active.settingsUpdate.reject(new Error("Realtime call closed during settings update"));
+      active.settingsUpdate = undefined;
+    }
     if (active.reconnectTimer) clearTimeout(active.reconnectTimer);
     active.socket?.close();
     this.calls.delete(voiceSessionId);

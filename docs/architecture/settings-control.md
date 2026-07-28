@@ -1,0 +1,55 @@
+# Settings control plane
+
+## Implemented boundary
+
+`overseerd` is the only settings authority. It validates and persists one versioned default document plus one complete settings snapshot for every voice session. Desktop and Android render the daemon's capability response and parse responses with the shared protocol schemas; neither client keeps a private model or value allowlist.
+
+The current settings document is:
+
+- OpenAI Realtime provider and model;
+- `audio.input.noise_reduction`: `null`, `near_field`, or `far_field`;
+- `audio.input.turn_detection`: either `server_vad` with threshold `0..1`, or `semantic_vad` with `low`, `medium`, `high`, or `auto` eagerness;
+- OpenCode operator thinking effort: `none`, `low`, `medium`, `high`, `xhigh`, or `max`.
+
+The selectable realtime models are `gpt-realtime-2.1` and `gpt-realtime-2.1-mini`. Persisted pre-settings sessions migrate with readable `gpt-realtime` snapshots, but that legacy model cannot be selected for new defaults. The strict allowlist is deliberate: the provider models endpoint proves account availability but does not publish the per-model audio capability metadata needed to validate arbitrary identifiers.
+
+The provider contract was rechecked on 2026-07-28 against OpenAI's [Realtime client events](https://developers.openai.com/api/reference/resources/realtime/client-events), [Realtime VAD guide](https://developers.openai.com/api/docs/guides/realtime-vad), [Realtime server events](https://developers.openai.com/api/reference/resources/realtime/server-events), and the model pages for [GPT Realtime 2.1](https://developers.openai.com/api/docs/models/gpt-realtime-2.1) and [GPT Realtime 2.1 mini](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini). These are observed provider facts adapted to Overseer's existing ownership boundaries, not a copied external architecture.
+
+## Scope and precedence
+
+Daemon defaults are a template for future voice sessions. Creating a session validates the current defaults and stores the complete snapshot in the same SQLite transaction as the new session and its exclusive OpenCode binding. Later default changes never mutate an existing session.
+
+Each stored document has a schema version and monotonically increasing revision. PATCH requests carry the expected revision and the complete resulting document; stale writers receive `revision_conflict` plus the current record. Arbitrary provider/model/effort identifiers, crossed VAD fields, and out-of-range thresholds are rejected rather than ignored or coerced.
+
+Application semantics are fixed:
+
+- realtime model and operator effort are pinned when a new session and OpenCode thread are created;
+- explicit resume uses the exact recorded session snapshot and binding;
+- noise reduction and turn detection may change on the active OpenAI call through an absolute `session.update`;
+- the desired revision advances before the provider call, while the applied revision advances only after a matching `session.updated` acknowledgement;
+- a sideband reconnect resends the one pending absolute update to the same still-valid provider call;
+- rejection, timeout, stale connection epoch, mismatched call, or duplicate pending update fails closed and preserves desired/applied divergence plus a bounded structured error.
+
+No setting is model-visible prompt content. Credentials, configuration content, and provider frames are not logged.
+
+## Client behavior
+
+The desktop exposes all provider-native defaults and, while a call is active, a separate current-session audio form. It shows revision, pending, applied, conflict, and error state. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings responses.
+
+The Android scaffold exposes the same four default controls from the shared capability contract. In this slice it is a physical-device debug acceptance client only: native code connects to the fixed `http://127.0.0.1:8787` endpoint reached through `adb reverse`, injects the Keystore-held credential without returning it to WebView JavaScript, preserves structured daemon failures, and rejects settings networking in non-debuggable builds. Tailnet HTTPS/WSS, QR pairing, scoped device credentials, revocation UX, and the production foreground Android voice client remain deferred and are not implied by this debug lane.
+
+## Acceptance evidence
+
+Deterministic coverage proves schema rejection, SQLite migration, atomic snapshot creation, optimistic concurrency, failure-state truth, exact model/audio mapping, all operator effort values, reconnect resend, and matching provider acknowledgement.
+
+The retained 2026-07-28 live run additionally proved:
+
+1. desktop defaults round-tripped `gpt-realtime-2.1-mini`, `xhigh`, `far_field`, and semantic VAD/high;
+2. a real OpenAI call acknowledged semantic VAD/far-field and then server VAD `0.65`/near-field, advancing applied revisions exactly once each;
+3. a fresh session used the selected mini model snapshot and created its exclusive OpenCode thread with the selected `xhigh` effort;
+4. the plugged Android debug client loaded the identical capabilities and round-tripped `gpt-realtime-2.1`, `medium`, near-field, and server VAD `0.6` through its UI;
+5. the Keystore credential, ADB forwards, temporary daemon/database/media/profile state, and both disposable OpenCode sessions were removed.
+
+## Deferred scope
+
+This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, production Android transport/pairing, Gemini settings, reset, context snapshots, late outcomes, deletion, worker orchestration, or UI polish. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.

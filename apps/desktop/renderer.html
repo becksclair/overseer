@@ -34,6 +34,65 @@
         <div class="empty">Start a voice session to talk or delegate work.</div>
       </section>
 
+      <section class="settings-panel" aria-label="Voice settings">
+        <div class="settings-heading">
+          <div>
+            <span class="eyebrow">Voice settings</span>
+            <h2>Defaults for new sessions</h2>
+          </div>
+          <span class="settings-status" id="settings-status">Loading…</span>
+        </div>
+        <form id="defaults-settings-form" class="settings-form" hidden>
+          <label
+            >Realtime model <span class="api-term">realtime.model</span
+            ><select id="settings-model"></select
+          ></label>
+          <label
+            >Operator thinking effort <span class="api-term">operator.thinking_effort</span
+            ><select id="settings-effort"></select
+          ></label>
+          <label
+            >Input noise reduction <span class="api-term">realtime.audio.input.noise_reduction</span
+            ><select id="defaults-settings-noise"></select
+          ></label>
+          <label
+            >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
+            ><select id="defaults-settings-turn-type"></select
+          ></label>
+          <label id="defaults-settings-threshold-field"
+            >Server VAD threshold <span class="api-term">server_vad.threshold</span
+            ><input id="defaults-settings-threshold" type="number" min="0" max="1" step="0.01"
+          /></label>
+          <label id="defaults-settings-eagerness-field" hidden
+            >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
+            ><select id="defaults-settings-eagerness"></select
+          ></label>
+          <div class="settings-note">All defaults apply to newly created sessions only.</div>
+          <button class="button button--primary" type="submit">Save defaults</button>
+        </form>
+        <form id="session-settings-form" class="settings-form" hidden>
+          <h2>Current session audio</h2>
+          <label
+            >Input noise reduction <span class="api-term">realtime.audio.input.noise_reduction</span
+            ><select id="settings-noise"></select
+          ></label>
+          <label
+            >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
+            ><select id="settings-turn-type"></select
+          ></label>
+          <label id="settings-threshold-field"
+            >Server VAD threshold <span class="api-term">server_vad.threshold</span
+            ><input id="settings-threshold" type="number" min="0" max="1" step="0.01"
+          /></label>
+          <label id="settings-eagerness-field" hidden
+            >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
+            ><select id="settings-eagerness"></select
+          ></label>
+          <div class="settings-apply" id="settings-apply-state" aria-live="polite"></div>
+          <button class="button button--primary" type="submit">Apply audio</button>
+        </form>
+      </section>
+
       <section class="composer">
         <form class="question" id="question" data-visible="false">
           <span class="eyebrow">Operator needs your answer</span>

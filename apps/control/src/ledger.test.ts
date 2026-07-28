@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
+import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 
 const temporaryDirectories: string[] = [];
@@ -61,6 +62,96 @@ function operatorBinding(voiceSessionId: string, opencodeSessionId: string) {
 }
 
 describe("SQLite ledger", () => {
+  test("persists validated defaults and per-session settings with revision fencing", () => {
+    const ledger = new Ledger(":memory:");
+    expect(ledger.defaultSettings()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
+    const updatedDefaults = ledger.updateDefaultSettings(1, {
+      ...DEFAULT_VOICE_SETTINGS,
+      realtime: {
+        ...DEFAULT_VOICE_SETTINGS.realtime,
+        model: "gpt-realtime-2.1-mini",
+      },
+      operator: { thinking_effort: "medium" },
+    });
+    expect(updatedDefaults.revision).toBe(2);
+    expect(() => ledger.updateDefaultSettings(1, DEFAULT_VOICE_SETTINGS)).toThrow(
+      "Settings revision is 2",
+    );
+    expect(() =>
+      ledger.updateDefaultSettings(2, {
+        ...DEFAULT_VOICE_SETTINGS,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "arbitrary" },
+      }),
+    ).toThrow();
+
+    const epoch = ledger.startSessionConnection(
+      "voice-settings",
+      "openai",
+      "desktop",
+      { ...operatorBinding("voice-settings", "opencode-settings"), variant: "medium" },
+      updatedDefaults.settings,
+    );
+    const initial = ledger.sessionSettings("voice-settings");
+    expect(initial).toMatchObject({
+      desiredRevision: 1,
+      appliedRevision: 1,
+      state: "applied",
+      desired: updatedDefaults.settings,
+    });
+    const staged = ledger.stageSessionAudioSettings("voice-settings", epoch, 1, {
+      noise_reduction: { type: "far_field" },
+      turn_detection: { type: "semantic_vad", eagerness: "low" },
+    });
+    expect(staged).toMatchObject({
+      desiredRevision: 2,
+      appliedRevision: 1,
+      state: "pending",
+    });
+    expect(staged.desired.operator.thinking_effort).toBe("medium");
+    expect(() =>
+      ledger.stageSessionAudioSettings(
+        "voice-settings",
+        epoch,
+        1,
+        staged.desired.realtime.audio.input,
+      ),
+    ).toThrow("Settings revision is 2");
+    expect(ledger.completeSessionSettingsApply("voice-settings", 2)).toMatchObject({
+      desiredRevision: 2,
+      appliedRevision: 2,
+      state: "applied",
+    });
+    ledger.close();
+  });
+
+  test("migrates v7 sessions to explicit legacy snapshots without making the old model selectable", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.startSessionConnection(
+      "legacy-voice",
+      "openai",
+      "desktop",
+      operatorBinding("legacy-voice", "legacy-opencode"),
+    );
+    ledger.database.exec(`
+      DROP TABLE voice_session_settings;
+      DROP TABLE voice_settings_defaults;
+      PRAGMA user_version = 7;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-realtime-2.1");
+    expect(ledger.sessionSettings("legacy-voice")).toMatchObject({
+      state: "applied",
+      desired: {
+        realtime: { model: "gpt-realtime" },
+        operator: { thinking_effort: "low" },
+      },
+    });
+    ledger.close();
+  });
+
   test("durably records terminal delegation callbacks with exact tuple CAS", () => {
     const path = databasePath();
     let ledger = new Ledger(path);

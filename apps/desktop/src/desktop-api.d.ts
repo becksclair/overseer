@@ -6,12 +6,22 @@ type ControlBootstrap = {
 };
 
 type Availability = { available: true } | { available: false; reason: string };
+type SettingsResponse =
+  | { available: true; body: unknown }
+  | { available: false; reason: string; status?: number; code?: string };
 
 interface Window {
   overseer: {
     createCall(
       sdp: string,
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
+    settings: {
+      capabilities(): Promise<SettingsResponse>;
+      defaults(): Promise<SettingsResponse>;
+      updateDefaults(body: unknown): Promise<SettingsResponse>;
+      session(sessionId: string): Promise<SettingsResponse>;
+      updateSession(sessionId: string, body: unknown): Promise<SettingsResponse>;
+    };
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{

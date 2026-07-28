@@ -1,6 +1,18 @@
-import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
-import type { CommandEnvelope, EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
-import { parseCommandEnvelope } from "@overseer/protocol";
+import {
+  Ledger,
+  type EventDraft,
+  type OperatorBinding,
+  type SessionSettingsRecord,
+} from "./ledger.ts";
+import type {
+  CommandEnvelope,
+  EventEnvelope,
+  Provider,
+  SessionOwner,
+  VoiceAudioSettings,
+  VoiceSettings,
+} from "@overseer/protocol";
+import { parseCommandEnvelope, SETTINGS_CAPABILITIES } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
 
 type SocketData = {
@@ -20,6 +32,7 @@ export type SessionBootstrap = {
 };
 export type PreparedSession = {
   binding?: OperatorBinding;
+  settings?: VoiceSettings;
   commit(): void;
   rollback(): void | Promise<void>;
 };
@@ -42,6 +55,12 @@ export type ControlServiceOptions = {
   onError?: (error: unknown) => void;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
+  applySessionAudioSettings?: (request: {
+    sessionId: string;
+    connectionEpoch: number;
+    expectedRevision: number;
+    audio: VoiceAudioSettings;
+  }) => Promise<SessionSettingsRecord>;
   onSession?: (session: {
     sessionId: string;
     provider: Provider;
@@ -53,10 +72,16 @@ export type ControlServiceOptions = {
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
+const settingsErrorResponse = (code: string, message: string, status: number, current?: unknown) =>
+  json({ error: { code, message }, ...(current === undefined ? {} : { current }) }, status);
 const safeMessage = (error: unknown) => {
   const message = error instanceof Error ? error.message : "Request rejected";
   return message.length > 200 ? message.slice(0, 200) : message;
 };
+const errorCode = (error: unknown) =>
+  typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code: unknown }).code)
+    : "invalid_request";
 
 function bootstrap(input: unknown): SessionBootstrap {
   if (!input || typeof input !== "object")
@@ -128,6 +153,85 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
       if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/settings/capabilities" && request.method === "GET")
+        return json(SETTINGS_CAPABILITIES);
+      if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
+        return json(ledger.defaultSettings());
+      if (url.pathname === "/v1/settings/defaults" && request.method === "PATCH") {
+        try {
+          const body = (await request.json()) as Record<string, unknown>;
+          if (!Number.isInteger(body.expectedRevision) || !body.settings)
+            throw new Error("Expected revision and complete settings are required");
+          return json(ledger.updateDefaultSettings(Number(body.expectedRevision), body.settings));
+        } catch (error) {
+          const code = errorCode(error);
+          return settingsErrorResponse(
+            code,
+            safeMessage(error),
+            code === "revision_conflict" ? 409 : 400,
+            code === "revision_conflict" ? ledger.defaultSettings() : undefined,
+          );
+        }
+      }
+      const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);
+      if (sessionSettingsMatch) {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(sessionSettingsMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID");
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
+        if (request.method === "GET") {
+          try {
+            return json(ledger.sessionSettings(sessionId));
+          } catch (error) {
+            return errorResponse("not_found", safeMessage(error), 404);
+          }
+        }
+        if (request.method === "PATCH") {
+          if (!options.applySessionAudioSettings)
+            return errorResponse("unavailable", "Live settings application is unavailable", 503);
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (
+              !Number.isInteger(body.connectionEpoch) ||
+              !Number.isInteger(body.expectedRevision) ||
+              !body.audio
+            )
+              throw new Error(
+                "Connection epoch, expected revision, and audio settings are required",
+              );
+            return json(
+              await options.applySessionAudioSettings({
+                sessionId,
+                connectionEpoch: Number(body.connectionEpoch),
+                expectedRevision: Number(body.expectedRevision),
+                audio: body.audio as VoiceAudioSettings,
+              }),
+            );
+          } catch (error) {
+            const code = errorCode(error);
+            const status =
+              code === "revision_conflict" || code === "apply_pending"
+                ? 409
+                : code === "unavailable"
+                  ? 503
+                  : code === "provider_rejected"
+                    ? 422
+                    : code === "timeout" || code === "apply_failed"
+                      ? 502
+                      : 400;
+            let current: SessionSettingsRecord | undefined;
+            try {
+              current = ledger.sessionSettings(sessionId);
+            } catch {
+              current = undefined;
+            }
+            return settingsErrorResponse(code, safeMessage(error), status, current);
+          }
+        }
+      }
       if (url.pathname === "/v1/openai/calls" && request.method === "POST") {
         if (!options.createOpenAiCall)
           return errorResponse("unavailable", "OpenAI signaling is unavailable", 503);
@@ -194,6 +298,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                           (() => {
                             throw new Error("New session preparation did not provide a binding");
                           })(),
+                        prepared.settings,
                       )
                     : ledger.resumeSessionConnection(init.sessionId, init.provider, init.owner);
                 prepared.commit();

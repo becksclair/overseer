@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createControlService } from "./service.ts";
+import { Ledger } from "./ledger.ts";
+import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 
 type Message = Record<string, any>;
 
@@ -60,6 +62,76 @@ const command = (epoch: number, id = "cmd-1") => ({
 });
 
 describe("control service", () => {
+  test("serves one validated settings contract with revision and session fencing", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("settings-session", "openai", "desktop", {
+      voiceSessionId: "settings-session",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "opencode-settings",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+      applySessionAudioSettings: async (request) => {
+        const staged = ledger.stageSessionAudioSettings(
+          request.sessionId,
+          request.connectionEpoch,
+          request.expectedRevision,
+          request.audio.input,
+        );
+        return ledger.completeSessionSettingsApply(request.sessionId, staged.desiredRevision);
+      },
+    });
+    const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+    try {
+      const base = `http://127.0.0.1:${service.port}/v1`;
+      const capabilities = await fetch(`${base}/settings/capabilities`, { headers });
+      expect(capabilities.status).toBe(200);
+      expect((await capabilities.json()).realtime.models.map((model: any) => model.id)).toEqual([
+        "gpt-realtime-2.1",
+        "gpt-realtime-2.1-mini",
+      ]);
+      const defaults = await fetch(`${base}/settings/defaults`, { headers });
+      expect(await defaults.json()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
+      const conflict = await fetch(`${base}/settings/defaults`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ expectedRevision: 0, settings: DEFAULT_VOICE_SETTINGS }),
+      });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: { code: "revision_conflict" } });
+      const applied = await fetch(`${base}/sessions/settings-session/settings`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          connectionEpoch: epoch,
+          expectedRevision: 1,
+          audio: {
+            input: {
+              noise_reduction: { type: "near_field" },
+              turn_detection: { type: "server_vad", threshold: 0.65 },
+            },
+          },
+        }),
+      });
+      expect(applied.status).toBe(200);
+      expect(await applied.json()).toMatchObject({
+        desiredRevision: 2,
+        appliedRevision: 2,
+        state: "applied",
+      });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("authenticates and validates daemon-owned OpenAI call creation", async () => {
     const requests: unknown[] = [];
     const service = createControlService({
