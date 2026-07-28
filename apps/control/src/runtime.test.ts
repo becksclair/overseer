@@ -271,6 +271,7 @@ class FakeOpenAiRealtime {
     providerSessionId: string;
     providerCallId: string;
     output: unknown;
+    createResponse?: boolean;
   }> = [];
   connected = true;
   closed = false;
@@ -308,6 +309,7 @@ class FakeOpenAiRealtime {
     providerSessionId: string;
     providerCallId: string;
     output: unknown;
+    createResponse?: boolean;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
     this.outputs.push(input);
@@ -528,6 +530,118 @@ describe("operator runtime", () => {
       await runtime.close();
     }
     expect(openAiRealtime.closed).toBeTrue();
+  });
+
+  test("persists and dispatches one same-delegation steer on the recorded operator session", async () => {
+    const operator = new FakeOperator();
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegate-call",
+        name: "delegate_to_operator",
+        instruction: "Inspect the current project",
+      });
+      const dispatch = runtime.ledger.recoverTaskDispatches()[0]!;
+      const delegation = runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!;
+
+      const steerCall = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "steer-call",
+        name: "steer_operator" as const,
+        instruction: "Focus the final answer on the package manager",
+      };
+      openAiRealtime.connected = false;
+      const steering = runtime.handleOpenAiFunctionCall(steerCall);
+      await until(() => operator.actions.length === 2);
+      expect(openAiRealtime.outputs).toEqual([]);
+      openAiRealtime.reconnect();
+      await steering;
+      expect(operator.actions).toHaveLength(2);
+      expect(operator.actions[1]).toEqual({
+        kind: "prompt",
+        text: steerCall.instruction,
+        commandId: expect.any(String),
+      });
+      expect(operator.actions[1]).not.toHaveProperty("taskId");
+      expect(operator.actions[1]).not.toHaveProperty("delegationId");
+      expect((operator.actions[1] as { text: string }).text).not.toContain(delegation.delegationId);
+      expect(runtime.ledger.recoverTaskDispatches()).toHaveLength(1);
+      expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)).toMatchObject({
+        delegationId: delegation.delegationId,
+        callbackState: "waiting_terminal",
+      });
+      expect(
+        runtime.ledger.delegationSteerForProviderCall("voice-1", "rtc_voice_1", "steer-call"),
+      ).toMatchObject({
+        sessionId: "voice-1",
+        delegationId: delegation.delegationId,
+        taskId: dispatch.taskId,
+        state: "completed",
+        instruction: steerCall.instruction,
+      });
+      expect(openAiRealtime.outputs).toEqual([
+        {
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "steer-call",
+          output: { status: "steered" },
+          createResponse: false,
+        },
+      ]);
+
+      await runtime.handleOpenAiFunctionCall(steerCall);
+      expect(operator.actions).toHaveLength(2);
+      expect(openAiRealtime.outputs).toHaveLength(1);
+
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "answer",
+        sessionID: "operator-session",
+        messageID: "message-1",
+        text: "The project uses Bun",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "idle", sessionID: "operator-session" });
+      await until(() => openAiRealtime.outputs.length === 2);
+      expect(openAiRealtime.outputs[1]).toMatchObject({
+        providerCallId: "delegate-call",
+        output: { status: "completed", summary: "The project uses Bun" },
+      });
+      await expect(
+        runtime.handleOpenAiFunctionCall({ ...steerCall, providerCallId: "post-terminal-steer" }),
+      ).rejects.toThrow("No matching active task to steer");
+      expect(operator.actions).toHaveLength(2);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
   });
 
   test("does not dispatch a task before its operator subscription is ready", async () => {

@@ -618,4 +618,153 @@ describe("SQLite ledger", () => {
     expect(ledger.claimOperatorAction("cancel-command-1")).toBeNull();
     ledger.close();
   });
+
+  test("persists one idempotent same-delegation steer without creating a task lifecycle", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, { source: "desktop", eventId: "steer-task", commandId: "task-command" }),
+      () => [accepted("accepted-steer-task")],
+      undefined,
+      {
+        delegationId: "delegation-steer",
+        sessionId: "session-1",
+        taskId: "task-1",
+        commandId: "task-command",
+        providerSessionId: "rtc-1",
+        providerCallId: "call-1",
+      },
+    );
+    ledger.claimTaskDispatch("task-command");
+    ledger.transitionTaskDispatch("task-command", "dispatching", "active");
+
+    const input = {
+      steerId: "steer-1",
+      sessionId: "session-1",
+      delegationId: "delegation-steer",
+      taskId: "task-1",
+      providerSessionId: "rtc-1",
+      providerCallId: "steer-call-1",
+      connectionEpoch: epoch,
+      instruction: "Use the newer constraint.",
+    } as const;
+    expect(ledger.commitDelegationSteer(input)).toEqual(
+      expect.objectContaining({
+        duplicate: false,
+        steer: expect.objectContaining({ state: "pending" }),
+      }),
+    );
+    expect(ledger.commitDelegationSteer(input)).toEqual(
+      expect.objectContaining({
+        duplicate: true,
+        steer: expect.objectContaining({ state: "pending" }),
+      }),
+    );
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT count(*) AS count FROM task_dispatches")
+        .get()?.count,
+    ).toBe(1);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT count(*) AS count FROM delegations")
+        .get()?.count,
+    ).toBe(1);
+    expect(ledger.claimDelegationSteer("steer-1")?.state).toBe("dispatching");
+    expect(ledger.transitionDelegationSteer("steer-1", "dispatching", "completed").state).toBe(
+      "completed",
+    );
+    expect(ledger.recoverDelegationSteers()[0]?.state).toBe("completed");
+    ledger.close();
+  });
+
+  test("fails closed for stale, mismatched, duplicate-provider, and terminal steering", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, { source: "desktop", eventId: "steer-task-2", commandId: "task-command-2" }),
+      () => [accepted("accepted-steer-task-2")],
+      undefined,
+      {
+        delegationId: "delegation-steer-2",
+        sessionId: "session-1",
+        taskId: "task-1",
+        commandId: "task-command-2",
+        providerSessionId: "rtc-2",
+        providerCallId: "call-2",
+      },
+    );
+    ledger.claimTaskDispatch("task-command-2");
+    ledger.transitionTaskDispatch("task-command-2", "dispatching", "active");
+    const base = {
+      steerId: "steer-2",
+      sessionId: "session-1",
+      delegationId: "delegation-steer-2",
+      taskId: "task-1",
+      providerSessionId: "rtc-2",
+      providerCallId: "steer-call-2",
+      connectionEpoch: epoch,
+      instruction: "Clarify this.",
+    } as const;
+    expect(() => ledger.commitDelegationSteer({ ...base, connectionEpoch: epoch - 1 })).toThrow(
+      "Stale connection epoch",
+    );
+    expect(() => ledger.commitDelegationSteer({ ...base, taskId: "wrong-task" })).toThrow(
+      "Steering delegation identity mismatch",
+    );
+    expect(() => ledger.commitDelegationSteer({ ...base, providerCallId: "call-2" })).toThrow(
+      "must differ",
+    );
+    ledger.commitDelegationSteer(base);
+    expect(() => ledger.commitDelegationSteer({ ...base, steerId: "steer-3" })).toThrow(
+      "Duplicate steering provider call",
+    );
+    ledger.appendTaskEvent("task-command-2", {
+      eventId: "completed-steer-task",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskCompleted",
+      payload: { summary: "done" },
+    });
+    expect(() =>
+      ledger.commitDelegationSteer({ ...base, steerId: "steer-4", providerCallId: "steer-call-4" }),
+    ).toThrow("Delegation delegation-steer-2 is terminal");
+    expect(ledger.claimDelegationSteer("steer-2")).toBeNull();
+    ledger.close();
+  });
+
+  test("marks an in-flight steer indeterminate on recovery and refuses a second claim", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    ledger.commitCommand(
+      command(epoch, { source: "desktop", eventId: "steer-task-3", commandId: "task-command-3" }),
+      () => [accepted("accepted-steer-task-3")],
+      undefined,
+      {
+        delegationId: "delegation-steer-3",
+        sessionId: "session-1",
+        taskId: "task-1",
+        commandId: "task-command-3",
+        providerSessionId: "rtc-3",
+        providerCallId: "call-3",
+      },
+    );
+    ledger.claimTaskDispatch("task-command-3");
+    ledger.transitionTaskDispatch("task-command-3", "dispatching", "active");
+    ledger.commitDelegationSteer({
+      steerId: "steer-5",
+      sessionId: "session-1",
+      delegationId: "delegation-steer-3",
+      taskId: "task-1",
+      providerSessionId: "rtc-3",
+      providerCallId: "steer-call-3",
+      connectionEpoch: epoch,
+      instruction: "Keep going.",
+    });
+    expect(ledger.claimDelegationSteer("steer-5")?.state).toBe("dispatching");
+    expect(ledger.recoverDelegationSteers()[0]?.state).toBe("indeterminate");
+    expect(ledger.claimDelegationSteer("steer-5")).toBeNull();
+    ledger.close();
+  });
 });

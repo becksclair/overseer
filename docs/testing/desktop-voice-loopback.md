@@ -26,7 +26,9 @@ It uses the active `codex-voice` discovery file for both ends of the test:
 
 The default scenario asks which number comes immediately after seven. Its oracle requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
 
-The casual smoke, first read-only delegation, barge-in, backend-cancellation, approval-gated mutation, and structured operator-question scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path, the ledger contains exactly one delegation in `sent` callback state with both provider identities present, and the captured spoken response transcribes the `BUN` semantic marker. `overseerd` sends the terminal `function_call_output` and subsequent `response.create`; the renderer neither parses tool calls nor owns provider correlation.
+The casual smoke, first read-only delegation, barge-in, backend-cancellation, active-steering, approval-gated mutation, and structured operator-question scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path, the ledger contains exactly one delegation in `sent` callback state with both provider identities present, and the captured spoken response transcribes the `BUN` semantic marker. `overseerd` sends the terminal `function_call_output` and subsequent `response.create`; the renderer neither parses tool calls nor owns provider correlation.
+
+The active-steering fixture begins one tool-free long operator turn, waits until the realtime agent is listening again, then injects a second synthesized utterance that explicitly calls `steer_operator` with the `OVERSEER_STEERED` correction. It passes only with one task/delegation lifecycle, one unique task ID, one completed durable steer action correlated to the still-active delegation, a last finalized OpenCode result matching the correction, one original terminal callback, matching transcribed speech, and no renderer or cleanup error. The nonterminal steer acknowledgement sends no `response.create`; cancellation remains a separate tool and outcome.
 
 The production reconnect variant runs `OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH=1 bun run spike:desktop-delegation`. It passes only when `overseerd` confirms that it actually closed a connected sideband after dispatch, reconnects that same still-valid provider call without another call POST, and the durable delegation still reaches exactly one `sent` callback. The harness removes the bound disposable OpenCode session on both success and failure.
 
@@ -46,6 +48,7 @@ bun run spike:desktop-barge-in
 bun run spike:desktop-cancellation
 bun run spike:desktop-approval
 bun run spike:desktop-question
+bun run spike:desktop-steering
 ```
 
 ## Scenario contracts
@@ -61,6 +64,7 @@ Each scenario needs an outcome-specific oracle. The spoken transcript is support
 | VAD boundaries                | Controlled speech/silence fixture produces the expected turn boundaries with measured timestamps and no false extra delegation                                    |
 | Barge-in                      | Second utterance begins at a known playback offset; captured output stops within the asserted window; accepted backend work continues unless separately cancelled |
 | Backend cancellation          | A distinct correlated cancellation command produces the durable OpenCode outcome before the agent claims cancellation                                             |
+| Active steering               | A second synthesized utterance creates one durable same-task steer, changes the last finalized result, and creates no second task/delegation lifecycle            |
 | Reload or reconnect           | Task and dialogue replay without duplicate command, duplicate OpenCode action, or wrong-thread selection                                                          |
 
 Deletion acceptance is a separate structured protocol/ledger/OpenCode-adapter lane, never transcript semantics. It requires server-minted target-bound confirmation; stale/reused-token rejection; outstanding-work refusal; durable `deletionOperationId` and intent/freeze; distinct failed versus indeterminate states; verified absence of every current/prior Reset thread generation before local success; restart between backend success and local finalization; idempotent retry; delete-all frozen-target partial-progress counts; and proof that no thread ID is owned by two sessions. A local-only deletion cannot pass.

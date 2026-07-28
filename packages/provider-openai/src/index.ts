@@ -61,7 +61,10 @@ export async function mintClientSecret(
 }
 
 export const REALTIME_INSTRUCTIONS =
-  "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so.";
+  "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. While delegated work is actively underway, use steer_operator only for an explicit user clarification that should affect that same work; do not use it to start new work. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so.";
+
+/** Maximum model-visible text accepted for an in-flight delegation steer. */
+export const MAX_STEER_INSTRUCTION_CHARS = 2_000;
 
 export const REALTIME_TOOLS = [
   {
@@ -82,6 +85,20 @@ export const REALTIME_TOOLS = [
     description:
       "Cancel the currently active delegated operator task after the user explicitly asks to cancel it.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    type: "function",
+    name: "steer_operator",
+    description:
+      "Apply a concise user clarification to the currently active delegated operator work without starting a new task.",
+    parameters: {
+      type: "object",
+      properties: {
+        instruction: { type: "string", minLength: 1, maxLength: MAX_STEER_INSTRUCTION_CHARS },
+      },
+      required: ["instruction"],
+      additionalProperties: false,
+    },
   },
 ] as const;
 
@@ -105,7 +122,7 @@ export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
   providerCallId: string;
-  name: "delegate_to_operator" | "cancel_operator_task";
+  name: "delegate_to_operator" | "cancel_operator_task" | "steer_operator";
   instruction?: string;
 };
 export type GatewayOptions = {
@@ -268,7 +285,12 @@ export class OpenAiRealtimeGateway {
       !idPattern.test(event.call_id)
     )
       return;
-    if (event.name !== "delegate_to_operator" && event.name !== "cancel_operator_task") return;
+    if (
+      event.name !== "delegate_to_operator" &&
+      event.name !== "cancel_operator_task" &&
+      event.name !== "steer_operator"
+    )
+      return;
     if (active.seen.has(event.call_id)) return;
     let args: any = {};
     if (typeof event.arguments === "string") {
@@ -278,18 +300,26 @@ export class OpenAiRealtimeGateway {
         return;
       }
     }
-    if (
-      event.name === "delegate_to_operator" &&
-      (typeof args.instruction !== "string" || !args.instruction.trim())
-    )
-      return;
+    if (!args || typeof args !== "object" || Array.isArray(args)) return;
+    if (event.name === "delegate_to_operator" || event.name === "steer_operator") {
+      if (typeof args.instruction !== "string") return;
+      const instruction = args.instruction.trim();
+      if (
+        !instruction ||
+        (event.name === "steer_operator" && instruction.length > MAX_STEER_INSTRUCTION_CHARS)
+      )
+        return;
+      args.instruction = instruction;
+    }
     active.seen.add(event.call_id);
     const call: FunctionCall = {
       voiceSessionId: active.voiceSessionId,
       providerSessionId: active.providerSessionId,
       providerCallId: event.call_id,
       name: event.name as FunctionCall["name"],
-      ...(event.name === "delegate_to_operator" ? { instruction: args.instruction.trim() } : {}),
+      ...(event.name === "delegate_to_operator" || event.name === "steer_operator"
+        ? { instruction: args.instruction }
+        : {}),
     };
     Promise.resolve(this.opts.onFunctionCall(call)).catch((e) => this.opts.onError?.(e));
   }
@@ -311,6 +341,7 @@ export class OpenAiRealtimeGateway {
     providerSessionId: string;
     providerCallId: string;
     output: unknown;
+    createResponse?: boolean;
   }): Promise<void> {
     const active = this.calls.get(input.voiceSessionId);
     if (!active || active.closed || active.providerSessionId !== input.providerSessionId)
@@ -329,7 +360,8 @@ export class OpenAiRealtimeGateway {
     });
     try {
       active.socket.send(frame);
-      active.socket.send(JSON.stringify({ type: "response.create" }));
+      if (input.createResponse !== false)
+        active.socket.send(JSON.stringify({ type: "response.create" }));
     } catch (error) {
       throw Object.assign(new Error("function output send ambiguous"), {
         code: "ambiguous-send",

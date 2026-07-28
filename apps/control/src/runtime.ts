@@ -10,6 +10,7 @@ import type {
 import { stableOperatorTarget } from "@overseer/opencode-operator";
 import {
   Ledger,
+  type DurableDelegationSteer,
   type DurableOperatorAction,
   type EventDraft,
   type OperatorBinding,
@@ -45,6 +46,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       providerCallId: string;
       output: unknown;
+      createResponse?: boolean;
     }): Promise<void>;
     closeCall(voiceSessionId: string): void;
     closeAll(): void;
@@ -177,6 +179,14 @@ function promptAction(dispatch: TaskDispatch): OperatorAction {
   };
 }
 
+function steerAction(steer: DurableDelegationSteer): OperatorAction {
+  return {
+    kind: "prompt",
+    text: steer.instruction,
+    commandId: steer.steerId,
+  };
+}
+
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   return result.kind === "indeterminate"
     ? "OpenCode dispatch is indeterminate and requires reconciliation"
@@ -232,9 +242,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   let recovered: TaskDispatch[];
   let recoveredActions: DurableOperatorAction[];
+  let recoveredSteers: DurableDelegationSteer[];
   try {
     recovered = ledger.recoverTaskDispatches();
     recoveredActions = ledger.recoverOperatorActions();
+    recoveredSteers = ledger.recoverDelegationSteers();
     if (recovered.length > 1)
       throw new Error("Multiple nonterminal operator tasks violate the slot");
   } catch (error) {
@@ -571,6 +583,103 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  const dispatchSteer = async (
+    pending: DurableDelegationSteer,
+    acknowledge: boolean,
+  ): Promise<void> => {
+    const claimed = ledger.claimDelegationSteer(pending.steerId);
+    if (!claimed) {
+      const current = ledger.delegationSteerForProviderCall(
+        pending.sessionId,
+        pending.providerSessionId,
+        pending.providerCallId,
+      );
+      if (current?.state === "pending")
+        ledger.transitionDelegationSteer(
+          current.steerId,
+          "pending",
+          "failed",
+          "Delegation is no longer active",
+        );
+      return;
+    }
+    const task = active;
+    if (
+      !task ||
+      task.state !== "active" ||
+      task.sessionId !== claimed.sessionId ||
+      task.taskId !== claimed.taskId
+    ) {
+      ledger.transitionDelegationSteer(
+        claimed.steerId,
+        "dispatching",
+        "failed",
+        "Active task no longer matches delegation steer",
+      );
+      return;
+    }
+    let result: OperatorResult;
+    try {
+      const operator = await operatorForSession(claimed.sessionId);
+      const currentTask = active;
+      const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+      if (
+        !currentTask ||
+        currentTask.state !== "active" ||
+        currentTask.sessionId !== claimed.sessionId ||
+        currentTask.taskId !== claimed.taskId ||
+        currentDelegation?.delegationId !== claimed.delegationId ||
+        currentDelegation.callbackState !== "waiting_terminal"
+      ) {
+        ledger.transitionDelegationSteer(
+          claimed.steerId,
+          "dispatching",
+          "failed",
+          "Delegation ended before steer dispatch",
+        );
+        return;
+      }
+      result = await operator.dispatch(steerAction(claimed));
+    } catch {
+      result = {
+        kind: "indeterminate",
+        commandId: claimed.steerId,
+        reason: "OpenCode steer dispatch threw after the attempt began",
+      };
+    }
+    if (result.kind === "indeterminate") {
+      ledger.transitionDelegationSteer(
+        claimed.steerId,
+        "dispatching",
+        "indeterminate",
+        safeFailure(result),
+      );
+      return;
+    }
+    if (result.kind === "rejected") {
+      ledger.transitionDelegationSteer(
+        claimed.steerId,
+        "dispatching",
+        "failed",
+        safeFailure(result),
+      );
+      return;
+    }
+    ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
+    if (!acknowledge || !options.openAiRealtime) return;
+    await options.openAiRealtime.waitUntilConnected({
+      voiceSessionId: claimed.sessionId,
+      providerSessionId: claimed.providerSessionId,
+    });
+    await options.openAiRealtime.sendFunctionOutput({
+      voiceSessionId: claimed.sessionId,
+      providerSessionId: claimed.providerSessionId,
+      providerCallId: claimed.providerCallId,
+      output: { status: "steered" },
+      createResponse: false,
+    });
+  };
+
   try {
     service = createControlService({
       ...options,
@@ -725,9 +834,44 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   for (const action of recoveredActions) {
     if (action.state === "pending") void dispatchControl(action);
   }
+  for (const steer of recoveredSteers) {
+    if (steer.state === "pending") void dispatchSteer(steer, false);
+  }
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
     const connection = assertOpenAiCall(call);
+    if (call.name === "steer_operator") {
+      if (!call.instruction) throw new Error("Steering instruction is missing");
+      const duplicate = ledger.delegationSteerForProviderCall(
+        call.voiceSessionId,
+        call.providerSessionId,
+        call.providerCallId,
+      );
+      if (duplicate) return;
+      const task = active;
+      if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
+        throw new Error("No matching active task to steer");
+      const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+      if (
+        !delegation ||
+        delegation.callbackState !== "waiting_terminal" ||
+        delegation.providerSessionId !== call.providerSessionId
+      )
+        throw new Error("No matching active delegation to steer");
+      const committed = ledger.commitDelegationSteer({
+        steerId: crypto.randomUUID(),
+        sessionId: task.sessionId,
+        delegationId: delegation.delegationId,
+        taskId: task.taskId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+        connectionEpoch: connection.connectionEpoch,
+        instruction: call.instruction,
+      });
+      if (committed.duplicate) return;
+      await dispatchSteer(committed.steer, true);
+      return;
+    }
     if (call.name === "cancel_operator_task") {
       const task = active;
       if (!task || task.sessionId !== call.voiceSessionId)

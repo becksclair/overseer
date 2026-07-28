@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -163,6 +163,46 @@ export type DurableDelegation = DelegationInput & {
   createdAt: string;
   updatedAt: string;
 };
+
+export type DelegationSteerInput = {
+  steerId: string;
+  sessionId: string;
+  delegationId: string;
+  taskId: string;
+  providerSessionId: string;
+  providerCallId: string;
+  connectionEpoch: number;
+  instruction: string;
+};
+export type DelegationSteerState =
+  | "pending"
+  | "dispatching"
+  | "completed"
+  | "indeterminate"
+  | "failed";
+export type DurableDelegationSteer = DelegationSteerInput & {
+  state: DelegationSteerState;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+};
+export type DelegationSteerCommit = { duplicate: boolean; steer: DurableDelegationSteer };
+type DelegationSteerRow = {
+  steer_id: string;
+  session_id: string;
+  delegation_id: string;
+  task_id: string;
+  provider_session_id: string;
+  provider_call_id: string;
+  connection_epoch: number;
+  instruction: string;
+  state: DelegationSteerState;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+};
 type DelegationRow = {
   delegation_id: string;
   session_id: string;
@@ -298,6 +338,7 @@ export class Ledger {
     if (version < 4) this.migrateQuestionActions();
     if (version < 5) this.migrateOperatorBindings();
     if (version < 6) this.migrateDelegations();
+    if (version < 7) this.migrateDelegationSteers();
   }
 
   private migrateDispatches(): void {
@@ -426,6 +467,32 @@ export class Ledger {
         ) STRICT;
         CREATE INDEX delegations_task ON delegations(session_id, task_id);
         PRAGMA user_version = 6;
+      `);
+    });
+  }
+
+  private migrateDelegationSteers(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE delegation_steers (
+          steer_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          provider_session_id TEXT NOT NULL,
+          provider_call_id TEXT NOT NULL,
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          instruction TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending','dispatching','completed','indeterminate','failed')),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          UNIQUE (session_id, provider_session_id, provider_call_id)
+        ) STRICT;
+        CREATE INDEX delegation_steers_task
+          ON delegation_steers(session_id, delegation_id, task_id, state);
+        PRAGMA user_version = 7;
       `);
     });
   }
@@ -1092,6 +1159,164 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
+  /**
+   * Atomically accepts one additional prompt for an already-running delegation.
+   * This deliberately does not create a command receipt, task dispatch, event,
+   * or delegation: the existing task remains the sole lifecycle owner.
+   */
+  commitDelegationSteer(input: DelegationSteerInput): DelegationSteerCommit {
+    if (!input.steerId || !input.sessionId || !input.delegationId || !input.taskId)
+      throw new Error("Steering identity is required");
+    if (!input.providerSessionId || !input.providerCallId)
+      throw new Error("Steering provider correlation is required");
+    if (!input.instruction.trim() || input.instruction.length > 2000)
+      throw new Error("Steering instruction must contain 1-2000 characters");
+
+    return this.transaction(() => {
+      const existing = this.delegationSteer(input.steerId);
+      if (existing) {
+        const same =
+          existing.sessionId === input.sessionId &&
+          existing.delegationId === input.delegationId &&
+          existing.taskId === input.taskId &&
+          existing.providerSessionId === input.providerSessionId &&
+          existing.providerCallId === input.providerCallId &&
+          existing.connectionEpoch === input.connectionEpoch &&
+          existing.instruction === input.instruction;
+        if (!same) throw new Error(`steer_id_reuse: ${input.steerId}`);
+        return { duplicate: true, steer: existing };
+      }
+
+      const session = this.session(input.sessionId);
+      if (session.connection_epoch !== input.connectionEpoch)
+        throw new Error(
+          `Stale connection epoch ${input.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+        );
+      const delegation = this.database
+        .query<DelegationRow, [string, string, string, string]>(`
+          SELECT * FROM delegations
+          WHERE delegation_id = ? AND session_id = ? AND task_id = ?
+            AND provider_session_id = ?
+        `)
+        .get(input.delegationId, input.sessionId, input.taskId, input.providerSessionId);
+      if (!delegation) throw new Error("Steering delegation identity mismatch");
+      if (delegation.provider_call_id === input.providerCallId)
+        throw new Error("Steering provider call must differ from the delegation call");
+      if (delegation.callback_state !== "waiting_terminal")
+        throw new Error(`Delegation ${input.delegationId} is terminal`);
+      const task = this.database
+        .query<{ state: TaskDispatchState; connection_epoch: number }, [string, string]>(`
+          SELECT state, connection_epoch FROM task_dispatches WHERE session_id = ? AND task_id = ?
+        `)
+        .get(input.sessionId, input.taskId);
+      if (!task || task.connection_epoch !== input.connectionEpoch)
+        throw new Error("Steering task identity mismatch");
+      if (task.state !== "active") throw new Error(`Task ${input.taskId} is not active`);
+
+      const now = new Date().toISOString();
+      try {
+        this.database
+          .query(`
+            INSERT INTO delegation_steers (
+              steer_id, session_id, delegation_id, task_id, provider_session_id,
+              provider_call_id, connection_epoch, instruction, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+          `)
+          .run(
+            input.steerId,
+            input.sessionId,
+            input.delegationId,
+            input.taskId,
+            input.providerSessionId,
+            input.providerCallId,
+            input.connectionEpoch,
+            input.instruction,
+            now,
+            now,
+          );
+      } catch (error) {
+        if (String(error).includes("UNIQUE constraint failed: delegation_steers.session_id"))
+          throw new Error("Duplicate steering provider call", { cause: error });
+        throw error;
+      }
+      return { duplicate: false, steer: this.delegationSteer(input.steerId)! };
+    });
+  }
+
+  recoverDelegationSteers(): DurableDelegationSteer[] {
+    return this.transaction(() => {
+      this.database
+        .query(
+          "UPDATE delegation_steers SET state = 'indeterminate', updated_at = ? WHERE state = 'dispatching'",
+        )
+        .run(new Date().toISOString());
+      return this.delegationSteerRows();
+    });
+  }
+
+  claimDelegationSteer(steerId: string): DurableDelegationSteer | null {
+    return this.transaction(() => {
+      const row = this.database
+        .query<DelegationSteerRow, [string, string]>(`
+          UPDATE delegation_steers SET state = 'dispatching', updated_at = ?
+          WHERE steer_id = ? AND state = 'pending'
+            AND EXISTS (
+              SELECT 1 FROM task_dispatches t
+              JOIN delegations d ON d.session_id = t.session_id AND d.task_id = t.task_id
+              WHERE t.session_id = delegation_steers.session_id
+                AND t.task_id = delegation_steers.task_id
+                AND t.state = 'active'
+                AND d.delegation_id = delegation_steers.delegation_id
+                AND d.callback_state = 'waiting_terminal'
+            ) RETURNING *
+        `)
+        .get(new Date().toISOString(), steerId);
+      return row ? this.mapDelegationSteer(row) : null;
+    });
+  }
+
+  transitionDelegationSteer(
+    steerId: string,
+    expected: DelegationSteerState,
+    state: Exclude<DelegationSteerState, "pending" | "dispatching">,
+    lastError?: string,
+  ): DurableDelegationSteer {
+    return this.transaction(() => {
+      const current = this.delegationSteer(steerId);
+      if (!current) throw new Error(`Unknown delegation steer ${steerId}`);
+      if (current.state !== expected)
+        throw new Error(`Delegation steer ${steerId} is ${current.state}; expected ${expected}`);
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE delegation_steers SET state = ?, last_error = ?, updated_at = ?, completed_at = ?
+          WHERE steer_id = ?
+        `)
+        .run(
+          state,
+          lastError ?? null,
+          now,
+          state === "completed" || state === "failed" ? now : null,
+          steerId,
+        );
+      return this.delegationSteer(steerId)!;
+    });
+  }
+
+  delegationSteerForProviderCall(
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegationSteer | null {
+    const row = this.database
+      .query<DelegationSteerRow, [string, string, string]>(`
+        SELECT * FROM delegation_steers
+        WHERE session_id = ? AND provider_session_id = ? AND provider_call_id = ?
+      `)
+      .get(sessionId, providerSessionId, providerCallId);
+    return row ? this.mapDelegationSteer(row) : null;
+  }
+
   private transitionDelegationCallback(
     delegationId: string,
     sessionId: string,
@@ -1135,6 +1360,40 @@ export class Ledger {
         : { callbackOutputJson: row.callback_output_json }),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+    };
+  }
+
+  private delegationSteer(steerId: string): DurableDelegationSteer | null {
+    const row = this.database
+      .query<DelegationSteerRow, [string]>("SELECT * FROM delegation_steers WHERE steer_id = ?")
+      .get(steerId);
+    return row ? this.mapDelegationSteer(row) : null;
+  }
+
+  private delegationSteerRows(): DurableDelegationSteer[] {
+    return this.database
+      .query<DelegationSteerRow, []>(
+        "SELECT * FROM delegation_steers ORDER BY created_at, steer_id",
+      )
+      .all()
+      .map((row) => this.mapDelegationSteer(row));
+  }
+
+  private mapDelegationSteer(row: DelegationSteerRow): DurableDelegationSteer {
+    return {
+      steerId: row.steer_id,
+      sessionId: row.session_id,
+      delegationId: row.delegation_id,
+      taskId: row.task_id,
+      providerSessionId: row.provider_session_id,
+      providerCallId: row.provider_call_id,
+      connectionEpoch: row.connection_epoch,
+      instruction: row.instruction,
+      state: row.state,
+      ...(row.last_error === null ? {} : { lastError: row.last_error }),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
     };
   }
 

@@ -39,6 +39,11 @@ function questionHarnessOperatorInstruction() {
 }
 
 function voiceHarnessOperatorInstruction() {
+  const scenario = process.argv
+    .find((argument) => argument.startsWith("--voice-scenario="))
+    ?.slice(17);
+  if (scenario === "active-steering")
+    return "Draft a detailed fifteen-hundred-word analysis of desktop voice-agent architecture tradeoffs without using any tools. If a follow-up steering instruction arrives, obey it immediately.";
   return approvalHarnessOperatorInstruction() ?? questionHarnessOperatorInstruction();
 }
 
@@ -81,6 +86,7 @@ async function runVoiceHarness(window) {
     let responseStartedMs;
     let bargeIn;
     let cancellation;
+    let steeringResult;
     let approvalResult;
     let questionResult;
     if (scenario === "barge-in-delegation") {
@@ -126,7 +132,7 @@ async function runVoiceHarness(window) {
       stage = "wait-for-delegated-task";
       await waitForRenderer(
         window,
-        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Task accepted")',
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Task accepted") && Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Voice") && document.querySelector(".voice-orb")?.getAttribute("data-activity") === "listening"',
         30_000,
       );
       const fixturePath = process.argv
@@ -147,6 +153,37 @@ async function runVoiceHarness(window) {
       );
       responseStartedMs = Date.now() - startedAt;
       stage = "wait-for-spoken-cancellation";
+      await waitForRenderer(
+        window,
+        'document.documentElement.dataset.operatorResultSpoken === "true"',
+        30_000,
+      );
+    }
+    if (scenario === "active-steering") {
+      stage = "wait-for-active-steering-task";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Task accepted")',
+        30_000,
+      );
+      const fixturePath = process.argv
+        .find((argument) => argument.startsWith("--steering-fixture="))
+        ?.slice(19);
+      if (!fixturePath) throw new Error("active-steering scenario requires --steering-fixture");
+      const fixture = (await readFile(fixturePath)).toString("base64");
+      await window.webContents.executeJavaScript(`
+        delete document.documentElement.dataset.operatorResultSpoken;
+        delete document.documentElement.dataset.operatorResultSpokenAt;
+        window.overseerInjectHarnessAudio(${JSON.stringify(fixture)});
+      `);
+      stage = "wait-for-steered-completion";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Completed")',
+        180_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+      stage = "wait-for-spoken-steered-result";
       await waitForRenderer(
         window,
         'document.documentElement.dataset.operatorResultSpoken === "true"',
@@ -254,7 +291,8 @@ async function runVoiceHarness(window) {
     } else if (
       scenario !== "backend-cancellation" &&
       scenario !== "approval-delegation" &&
-      scenario !== "question-delegation"
+      scenario !== "question-delegation" &&
+      scenario !== "active-steering"
     ) {
       stage = "wait-for-agent-speech";
       await waitForRenderer(
@@ -456,6 +494,34 @@ async function runVoiceHarness(window) {
         cancellation.completed === 0 &&
         cancellation.correlated &&
         cancellation.spokenAfterDurable);
+    if (scenario === "active-steering") {
+      const uniqueTaskIds = new Set(
+        [...taskAccepted, ...taskCompleted, ...assistantFinal]
+          .map((event) => event.taskId)
+          .filter((taskId) => typeof taskId === "string"),
+      );
+      steeringResult = {
+        accepted: taskAccepted.length,
+        assistantFinal: assistantFinal.length,
+        completed: taskCompleted.length,
+        uniqueTask: uniqueTaskIds.size === 1,
+        finalReflectsSteer:
+          assistantFinal.at(-1)?.payload?.text?.trim().toUpperCase() === "OVERSEER_STEERED",
+        ordered:
+          events.findIndex((event) => event.type === "TaskAccepted") <
+            events.findIndex((event) => event.type === "AssistantTurnFinal") &&
+          events.findIndex((event) => event.type === "AssistantTurnFinal") <
+            events.findIndex((event) => event.type === "TaskCompleted"),
+      };
+    }
+    const steeringPass =
+      scenario !== "active-steering" ||
+      (steeringResult.accepted === 1 &&
+        steeringResult.assistantFinal >= 1 &&
+        steeringResult.completed === 1 &&
+        steeringResult.uniqueTask &&
+        steeringResult.finalReflectsSteer &&
+        steeringResult.ordered);
     const taskCompletedAt = taskCompleted[0]?.receivedAt;
     const bargeInResult = bargeIn
       ? {
@@ -476,7 +542,7 @@ async function runVoiceHarness(window) {
         bargeInResult.operatorContinued === true);
     await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation, approval: approvalResult, question: questionResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && steeringPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult })}`,
     );
   } catch (error) {
     const diagnostics = await window.webContents

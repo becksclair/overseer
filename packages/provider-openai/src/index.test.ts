@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   createBargeInController,
+  MAX_STEER_INSTRUCTION_CHARS,
   OpenAiRealtimeGateway,
   parseRealtimeEvent,
+  REALTIME_TOOLS,
   sidebandUrl,
 } from "./index.ts";
 
@@ -22,6 +24,21 @@ describe("OpenAI realtime transport", () => {
   test("joins an existing call without a model query", () => {
     expect(sidebandUrl("rtc_test")).toBe("wss://api.openai.com/v1/realtime?call_id=rtc_test");
     expect(() => sidebandUrl("rtc_test&model=gpt-realtime")).toThrow("Invalid Realtime call ID");
+  });
+
+  test("advertises a bounded typed steer tool", () => {
+    const steer = REALTIME_TOOLS.find((tool) => tool.name === "steer_operator");
+    expect(steer).toMatchObject({
+      type: "function",
+      name: "steer_operator",
+      parameters: {
+        required: ["instruction"],
+        additionalProperties: false,
+        properties: {
+          instruction: { type: "string", minLength: 1, maxLength: MAX_STEER_INSTRUCTION_CHARS },
+        },
+      },
+    });
   });
 
   test("owns call creation and normalizes deduplicated function calls", async () => {
@@ -85,6 +102,139 @@ describe("OpenAI realtime transport", () => {
       },
       { type: "response.create" },
     ]);
+    gateway.closeAll();
+  });
+
+  test("normalizes and deduplicates bounded steer calls without exposing protocol IDs", async () => {
+    const sockets: any[] = [];
+    const received: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: (call) => {
+        received.push(call);
+      },
+      fetch: async () =>
+        new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/v1/realtime/calls/call_steer" },
+        }),
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            socket.sent.push(JSON.parse(value));
+          },
+          close() {},
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await gateway.createCall({ voiceSessionId: "voice-steer", sdp: "v=0\r\n" });
+    const event = JSON.stringify({
+      type: "response.function_call_arguments.done",
+      call_id: "steer-call-1",
+      name: "steer_operator",
+      arguments: JSON.stringify({ instruction: "  focus on the failing test  " }),
+    });
+    sockets[0].onmessage?.({ data: event });
+    sockets[0].onmessage?.({ data: event });
+    await Promise.resolve();
+    expect(received).toEqual([
+      {
+        voiceSessionId: "voice-steer",
+        providerSessionId: "call_steer",
+        providerCallId: "steer-call-1",
+        name: "steer_operator",
+        instruction: "focus on the failing test",
+      },
+    ]);
+    await gateway.sendFunctionOutput({
+      voiceSessionId: "voice-steer",
+      providerSessionId: "call_steer",
+      providerCallId: "steer-call-1",
+      output: { status: "steered" },
+      createResponse: false,
+    });
+    expect(sockets[0].sent).toEqual([
+      {
+        type: "conversation.item.create",
+        item: {
+          type: "function_call_output",
+          call_id: "steer-call-1",
+          output: JSON.stringify({ status: "steered" }),
+        },
+      },
+    ]);
+    gateway.closeAll();
+  });
+
+  test("fails closed on an overlong steer instruction", async () => {
+    const sockets: any[] = [];
+    const received: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: (call) => {
+        received.push(call);
+      },
+      fetch: async () =>
+        new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/calls/call_bound" },
+        }),
+      socketFactory: () => {
+        const socket: any = { close() {} };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await gateway.createCall({ voiceSessionId: "voice-bound", sdp: "v=0\r\n" });
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "response.function_call_arguments.done",
+        call_id: "steer-too-long",
+        name: "steer_operator",
+        arguments: JSON.stringify({ instruction: "x".repeat(MAX_STEER_INSTRUCTION_CHARS + 1) }),
+      }),
+    });
+    await Promise.resolve();
+    expect(received).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  test("fails closed on non-object tool arguments", async () => {
+    const sockets: any[] = [];
+    const received: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: (call) => {
+        received.push(call);
+      },
+      fetch: async () =>
+        new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/calls/call_args" },
+        }),
+      socketFactory: () => {
+        const socket: any = { close() {} };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await gateway.createCall({ voiceSessionId: "voice-args", sdp: "v=0\r\n" });
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "response.function_call_arguments.done",
+        call_id: "bad-args",
+        name: "steer_operator",
+        arguments: "null",
+      }),
+    });
+    await Promise.resolve();
+    expect(received).toHaveLength(0);
     gateway.closeAll();
   });
 

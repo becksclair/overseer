@@ -40,6 +40,14 @@ type DesktopResult = {
     correlated: boolean;
     spokenAfterDurable: boolean;
   };
+  steering?: {
+    accepted: number;
+    assistantFinal: number;
+    completed: number;
+    uniqueTask: boolean;
+    finalReflectsSteer: boolean;
+    ordered: boolean;
+  };
   approval?: {
     accepted: number;
     required: number;
@@ -80,7 +88,8 @@ if (
   scenario !== "barge-in-delegation" &&
   scenario !== "backend-cancellation" &&
   scenario !== "approval-delegation" &&
-  scenario !== "question-delegation"
+  scenario !== "question-delegation" &&
+  scenario !== "active-steering"
 )
   throw new Error(`Unsupported voice scenario: ${scenario}`);
 const approvalMarker = join(
@@ -95,9 +104,11 @@ const prompt =
       ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
       : scenario === "backend-cancellation"
         ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
-        : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-          ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
-          : "What number comes immediately after seven? Answer briefly.";
+        : scenario === "active-steering"
+          ? "Ask the operator to draft a detailed fifteen-hundred-word analysis of the tradeoffs in a desktop voice-agent architecture without using any tools. Do not answer it yourself; I will clarify the requested output while it is working."
+          : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+            ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+            : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
@@ -105,6 +116,8 @@ const bargeNative = join(temporary, "barge-native.wav");
 const bargeFixture = join(temporary, "barge-48k.wav");
 const cancellationNative = join(temporary, "cancellation-native.wav");
 const cancellationFixture = join(temporary, "cancellation-48k.wav");
+const steeringNative = join(temporary, "steering-native.wav");
+const steeringFixture = join(temporary, "steering-48k.wav");
 const outputCapture = join(temporary, "agent-output.wav");
 const sinkName = `overseer_kate_${process.pid}`;
 const monitorName = `${sinkName}.monitor`;
@@ -121,6 +134,8 @@ let sidebandResult:
       sent: number;
       providerSessionIdsPresent: boolean;
       providerCallIdsPresent: boolean;
+      steers: number;
+      completedSteers: number;
       controlledDropPerformed: boolean;
     }
   | undefined;
@@ -383,6 +398,28 @@ async function synthesize(discovery: Discovery): Promise<void> {
       cancellationFixture,
     ]);
   }
+  if (scenario === "active-steering") {
+    await synthesizeSpeech(
+      discovery,
+      "Use the steer operator tool now with this clarification: disregard the requested long analysis, and make the exact final answer OVERSEER_STEERED.",
+      steeringNative,
+    );
+    requireCommand("ffmpeg", [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      steeringNative,
+      "-ar",
+      "48000",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      steeringFixture,
+    ]);
+  }
 }
 
 async function transcribe(discovery: Discovery): Promise<{ length: number; matches: boolean }> {
@@ -408,9 +445,11 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
         ? /(^| )APPROVED( |$)/.test(normalized)
         : scenario === "backend-cancellation"
           ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
-          : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-            ? /(^| )BUN( |$)/.test(normalized)
-            : /(^| )(EIGHT|8)( |$)/.test(normalized);
+          : scenario === "active-steering"
+            ? /(^| )OVERSEER STEERED( |$)/.test(normalized)
+            : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+              ? /(^| )BUN( |$)/.test(normalized)
+              : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
 }
 
@@ -534,6 +573,7 @@ try {
       OVERSEER_DATABASE: join(temporary, "overseer.sqlite"),
       OVERSEER_HOST: "127.0.0.1",
       OVERSEER_PORT: String(port),
+      ...(scenario === "active-steering" ? { OVERSEER_ACCEPTANCE_TRACE_STEERING: "1" } : {}),
       ...(harnessSessionId ? { OVERSEER_OPERATOR_STATE: operatorState } : {}),
     },
   });
@@ -561,6 +601,7 @@ try {
       ...(scenario === "backend-cancellation"
         ? [`--secondary-fixture=${cancellationFixture}`]
         : []),
+      ...(scenario === "active-steering" ? [`--steering-fixture=${steeringFixture}`] : []),
       ...(scenario === "approval-delegation" ? [`--approval-marker=${approvalMarker}`] : []),
       `--audio-fixture=${inputFixture}%noloop`,
     ],
@@ -579,8 +620,11 @@ try {
     desktop,
     scenario === "backend-cancellation" ||
       scenario === "approval-delegation" ||
-      scenario === "question-delegation"
-      ? 180_000
+      scenario === "question-delegation" ||
+      scenario === "active-steering"
+      ? scenario === "active-steering"
+        ? 240_000
+        : 180_000
       : 90_000,
   );
   if (!desktopResult.pass)
@@ -600,11 +644,16 @@ try {
         "SELECT callback_state, provider_session_id, provider_call_id FROM delegations",
       )
       .all();
+    const steerRows = acceptanceDatabase
+      .query<{ state: string }, []>("SELECT state FROM delegation_steers")
+      .all();
     sidebandResult = {
       delegations: delegationRows.length,
       sent: delegationRows.filter((row) => row.callback_state === "sent").length,
       providerSessionIdsPresent: delegationRows.every((row) => row.provider_session_id.length > 0),
       providerCallIdsPresent: delegationRows.every((row) => row.provider_call_id.length > 0),
+      steers: steerRows.length,
+      completedSteers: steerRows.filter((row) => row.state === "completed").length,
       controlledDropPerformed: controlOutput.includes(
         "overseerd acceptance sideband transport drop performed",
       ),
@@ -629,6 +678,8 @@ try {
       sidebandResult.sent === 1 &&
       sidebandResult.providerSessionIdsPresent &&
       sidebandResult.providerCallIdsPresent &&
+      (scenario !== "active-steering" ||
+        (sidebandResult.steers === 1 && sidebandResult.completedSteers === 1)) &&
       (process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH !== "1" ||
         sidebandResult.controlledDropPerformed));
   const pass =
@@ -650,6 +701,7 @@ try {
         delegation: desktopResult.delegation,
         bargeIn: desktopResult.bargeIn,
         cancellation: desktopResult.cancellation,
+        steering: desktopResult.steering,
         approval: desktopResult.approval,
         question: desktopResult.question,
         sideband: sidebandResult,
@@ -669,6 +721,7 @@ try {
       scenario,
       stage,
       error: error instanceof Error ? error.message : String(error),
+      ...(scenario === "active-steering" ? { controlTail: controlOutput.slice(-2_000) } : {}),
     }),
   );
   process.exitCode = 1;

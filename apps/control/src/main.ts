@@ -35,6 +35,7 @@ export async function main(): Promise<void> {
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const token = required("OVERSEER_CONTROL_TOKEN");
+  const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
   let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
   let dropSidebandAfterDispatch =
     process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH === "1";
@@ -43,6 +44,8 @@ export async function main(): Promise<void> {
     async onFunctionCall(call) {
       if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
       await handleOpenAiFunctionCall(call);
+      if (traceSteering && call.name === "steer_operator")
+        console.log("overseerd acceptance steer handled");
       if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {
         dropSidebandAfterDispatch = false;
         if (!openAiRealtime.forceTransportDropForTest(call.voiceSessionId))
@@ -50,7 +53,11 @@ export async function main(): Promise<void> {
         console.log("overseerd acceptance sideband transport drop performed");
       }
     },
-    onError: () => console.error("OpenAI realtime sideband operation failed"),
+    onError: (error) =>
+      console.error(
+        "OpenAI realtime sideband operation failed",
+        traceSteering && error instanceof Error ? error.message : "",
+      ),
   });
   const runtime = await createOperatorRuntime({
     operators,
