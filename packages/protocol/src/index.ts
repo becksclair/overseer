@@ -122,6 +122,139 @@ export const contextSnapshotSchema = z
 export type ContextSnapshotRequest = z.infer<typeof contextSnapshotRequestSchema>;
 export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
 
+export const VOICE_UPDATE_POLICY_VERSION = 1 as const;
+export const VOICE_UPDATE_LIMITS = {
+  maxProgressUpdates: 8,
+  maxWaitingUpdates: 1,
+  maxRows: 11,
+} as const;
+
+export const voiceUpdateKindSchema = z.enum([
+  "accepted",
+  "progress",
+  "waiting_for_question",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+export const voiceUpdateProjectionRequestSchema = z
+  .object({
+    voiceSessionId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    connectionEpoch: z.number().int().positive(),
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+    afterSourceSequence: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const voiceUpdateSchema = z
+  .object({
+    policyVersion: z.literal(VOICE_UPDATE_POLICY_VERSION),
+    voiceSessionId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    connectionEpoch: z.number().int().positive(),
+    sourceSequence: z.number().int().positive(),
+    kind: voiceUpdateKindSchema,
+    terminal: z.boolean(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const terminal = ["completed", "failed", "cancelled"].includes(value.kind);
+    if (value.terminal !== terminal)
+      context.addIssue({
+        code: "custom",
+        message: "Voice update terminal flag does not match its kind",
+        path: ["terminal"],
+      });
+  });
+
+export const voiceUpdateBatchSchema = z
+  .object({
+    policyVersion: z.literal(VOICE_UPDATE_POLICY_VERSION),
+    voiceSessionId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    connectionEpoch: z.number().int().positive(),
+    afterSourceSequence: z.number().int().nonnegative(),
+    throughSourceSequence: z.number().int().nonnegative(),
+    updates: z.array(voiceUpdateSchema).max(VOICE_UPDATE_LIMITS.maxRows),
+    metrics: z
+      .object({
+        retainedUpdates: z.number().int().nonnegative().max(VOICE_UPDATE_LIMITS.maxRows),
+        returnedUpdates: z.number().int().nonnegative().max(VOICE_UPDATE_LIMITS.maxRows),
+        admittedProgress: z.number().int().nonnegative(),
+        coalescedProgress: z.number().int().nonnegative(),
+        admittedWaiting: z.number().int().nonnegative(),
+        coalescedWaiting: z.number().int().nonnegative(),
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const identities = [
+      "voiceSessionId",
+      "delegationId",
+      "taskId",
+      "threadGeneration",
+      "contextEpoch",
+      "connectionEpoch",
+    ] as const;
+    for (const [index, update] of value.updates.entries()) {
+      for (const identity of identities)
+        if (update[identity] !== value[identity])
+          context.addIssue({
+            code: "custom",
+            message: `Voice update ${identity} does not match its batch`,
+            path: ["updates", index, identity],
+          });
+      if (update.sourceSequence <= value.afterSourceSequence)
+        context.addIssue({
+          code: "custom",
+          message: "Voice update is not after the requested source sequence",
+          path: ["updates", index, "sourceSequence"],
+        });
+      if (index > 0 && update.sourceSequence <= value.updates[index - 1]!.sourceSequence)
+        context.addIssue({
+          code: "custom",
+          message: "Voice updates must be strictly source ordered",
+          path: ["updates", index, "sourceSequence"],
+        });
+    }
+    const counts = (kind: z.infer<typeof voiceUpdateKindSchema>) =>
+      value.updates.filter((update) => update.kind === kind).length;
+    if (counts("accepted") > 1 || counts("waiting_for_question") > 1)
+      context.addIssue({ code: "custom", message: "Voice update singleton kind repeated" });
+    if (counts("progress") > VOICE_UPDATE_LIMITS.maxProgressUpdates)
+      context.addIssue({ code: "custom", message: "Voice update progress budget exceeded" });
+    if (value.updates.filter((update) => update.terminal).length > 1)
+      context.addIssue({ code: "custom", message: "Voice update terminal repeated" });
+    if (value.metrics.returnedUpdates !== value.updates.length)
+      context.addIssue({
+        code: "custom",
+        message: "Voice update returned count does not match content",
+        path: ["metrics", "returnedUpdates"],
+      });
+    const newest = value.updates.at(-1)?.sourceSequence ?? value.afterSourceSequence;
+    if (value.throughSourceSequence !== Math.max(value.afterSourceSequence, newest))
+      context.addIssue({
+        code: "custom",
+        message: "Voice update through sequence does not match returned content",
+        path: ["throughSourceSequence"],
+      });
+  });
+
+export type VoiceUpdateProjectionRequest = z.infer<typeof voiceUpdateProjectionRequestSchema>;
+export type VoiceUpdate = z.infer<typeof voiceUpdateSchema>;
+export type VoiceUpdateBatch = z.infer<typeof voiceUpdateBatchSchema>;
+
 export const SETTINGS_SCHEMA_VERSION = 1 as const;
 export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;
 export const LEGACY_OPENAI_REALTIME_MODELS = ["gpt-realtime"] as const;

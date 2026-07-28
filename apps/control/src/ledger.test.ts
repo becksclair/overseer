@@ -477,7 +477,12 @@ describe("SQLite ledger", () => {
   test("durably records terminal delegation callbacks with exact tuple CAS", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "android",
+      operatorBinding("session-1", "opencode-delegation"),
+    );
     const delegation: DelegationInput = {
       delegationId: "delegation-1",
       sessionId: "session-1",
@@ -519,8 +524,48 @@ describe("SQLite ledger", () => {
   });
 
   test("rejects mismatched and duplicate delegation mappings atomically", () => {
+    const unbound = new Ledger(":memory:");
+    const unboundEpoch = unbound.beginConnection("session-unbound", "openai", "desktop");
+    expect(() =>
+      unbound.commitCommand(
+        command(unboundEpoch, {
+          sessionId: "session-unbound",
+          source: "desktop",
+          eventId: "unbound-request",
+          commandId: "unbound-command",
+        }),
+        () => [accepted("unbound-accepted")],
+        undefined,
+        {
+          delegationId: "delegation-unbound",
+          sessionId: "session-unbound",
+          taskId: "task-1",
+          commandId: "unbound-command",
+          providerSessionId: "rtc-unbound",
+          providerCallId: "call-unbound",
+        },
+      ),
+    ).toThrow("requires an active operator binding");
+    expect(unbound.replay("session-unbound", 0).events).toEqual([]);
+    expect(
+      unbound.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM command_receipts")
+        .get()?.count,
+    ).toBe(0);
+    expect(
+      unbound.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM delegations")
+        .get()?.count,
+    ).toBe(0);
+    unbound.close();
+
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "android",
+      operatorBinding("session-1", "opencode-unique"),
+    );
     const delegation: DelegationInput = {
       delegationId: "delegation-unique",
       sessionId: "session-1",
@@ -536,6 +581,11 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow();
     expect(ledger.replay("session-1", 0).events).toEqual([]);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM voice_projection_tasks")
+        .get()?.count,
+    ).toBe(0);
     ledger.commitCommand(
       command(epoch),
       () => [accepted("accepted-unique")],
@@ -562,6 +612,171 @@ describe("SQLite ledger", () => {
       .get("command-1")?.envelope_json;
     expect(raw).not.toContain("delegation-unique");
     expect(ledger.delegationForTask("session-1", "task-1")?.callbackOutputJson).toBeUndefined();
+    ledger.close();
+  });
+
+  test("durably coalesces a payload-free bounded voice update projection", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-projection"),
+    );
+    ledger.commitCommand(command(epoch), () => [accepted("projection-accepted")], undefined, {
+      delegationId: "delegation-1",
+      sessionId: "session-1",
+      taskId: "task-1",
+      commandId: "command-1",
+      providerSessionId: "rtc-1",
+      providerCallId: "call-1",
+    });
+    for (let index = 0; index < 10_000; index += 1)
+      ledger.appendTaskEvent("command-1", {
+        eventId: `progress-${index}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        payload: { message: `SECRET_PROGRESS_${index}` },
+      });
+    for (let index = 0; index < 2; index += 1)
+      ledger.appendTaskEvent("command-1", {
+        eventId: `question-${index}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskQuestion",
+        payload: {
+          questionId: `SECRET_QUESTION_ID_${index}`,
+          prompt: `SECRET_PROMPT_${index}`,
+          questions: [
+            {
+              header: "Secret",
+              question: "SECRET_QUESTION",
+              options: [{ label: "Secret", description: "SECRET_OPTION" }],
+            },
+          ],
+        },
+      });
+    ledger.appendTaskEvent("command-1", {
+      eventId: "projection-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "SECRET_TERMINAL_SUMMARY" },
+    });
+
+    const request = {
+      voiceSessionId: "session-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      connectionEpoch: epoch,
+      expectedThreadGeneration: 1,
+      expectedContextEpoch: 1,
+      afterSourceSequence: 0,
+    } as const;
+    const first = ledger.voiceUpdateProjection(request);
+    expect(first.updates).toHaveLength(11);
+    expect(first.updates.map((update) => update.kind)).toEqual([
+      "accepted",
+      ...Array(8).fill("progress"),
+      "waiting_for_question",
+      "completed",
+    ]);
+    expect(first.updates.filter((update) => update.terminal)).toHaveLength(1);
+    expect(first.metrics).toEqual({
+      retainedUpdates: 11,
+      returnedUpdates: 11,
+      admittedProgress: 10_000,
+      coalescedProgress: 9_992,
+      admittedWaiting: 2,
+      coalescedWaiting: 1,
+    });
+    expect(JSON.stringify(first)).not.toContain("SECRET_");
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("eligible");
+    expect(() =>
+      ledger.appendTaskEvent("command-1", {
+        eventId: "post-terminal-progress",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        payload: { message: "late" },
+      }),
+    ).toThrow("already completed");
+    expect(ledger.voiceUpdateProjection(request)).toEqual(first);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.voiceUpdateProjection(request)).toEqual(first);
+    const nextEpoch = ledger.resumeSessionConnection("session-1", "openai", "desktop");
+    expect(() => ledger.voiceUpdateProjection(request)).toThrow("Stale connection epoch");
+    const resumed = ledger.voiceUpdateProjection({ ...request, connectionEpoch: nextEpoch });
+    expect(resumed.updates.map(({ connectionEpoch: _, ...update }) => update)).toEqual(
+      first.updates.map(({ connectionEpoch: _, ...update }) => update),
+    );
+    expect(resumed.updates.every((update) => update.connectionEpoch === nextEpoch)).toBeTrue();
+    const cursor = resumed.updates[8]!.sourceSequence;
+    const tail = ledger.voiceUpdateProjection({
+      ...request,
+      connectionEpoch: nextEpoch,
+      afterSourceSequence: cursor,
+    });
+    expect(tail.updates.map((update) => update.kind)).toEqual([
+      "waiting_for_question",
+      "completed",
+    ]);
+    expect(tail.throughSourceSequence).toBe(resumed.throughSourceSequence);
+    expect(() =>
+      ledger.voiceUpdateProjection({
+        ...request,
+        connectionEpoch: nextEpoch,
+        delegationId: "wrong",
+      }),
+    ).toThrow("Unknown or mismatched");
+    ledger.close();
+  });
+
+  test("does not infer voice projections for pre-cutover delegations", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-precutover"),
+    );
+    ledger.commitCommand(command(epoch), () => [accepted("precutover-accepted")], undefined, {
+      delegationId: "delegation-1",
+      sessionId: "session-1",
+      taskId: "task-1",
+      commandId: "command-1",
+      providerSessionId: "rtc-1",
+      providerCallId: "call-1",
+    });
+    ledger.database.exec(`
+      DROP TABLE voice_projection_updates;
+      DROP TABLE voice_projection_tasks;
+      PRAGMA user_version = 9;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(() =>
+      ledger.voiceUpdateProjection({
+        voiceSessionId: "session-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+        afterSourceSequence: 0,
+      }),
+    ).toThrow("Unknown or mismatched");
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM voice_projection_tasks")
+        .get()?.count,
+    ).toBe(0);
     ledger.close();
   });
 
@@ -794,6 +1009,17 @@ describe("SQLite ledger", () => {
       ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
         ?.threadGeneration,
     ).toBe(2);
+    expect(() =>
+      ledger.voiceUpdateProjection({
+        voiceSessionId: "voice-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+        afterSourceSequence: 0,
+      }),
+    ).toThrow("Stale voice projection generation 1/1");
     ledger.close();
   });
 
@@ -1223,7 +1449,12 @@ describe("SQLite ledger", () => {
 
   test("persists one idempotent same-delegation steer without creating a task lifecycle", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-steer-1"),
+    );
     ledger.commitCommand(
       command(epoch, { source: "desktop", eventId: "steer-task", commandId: "task-command" }),
       () => [accepted("accepted-steer-task")],
@@ -1282,7 +1513,12 @@ describe("SQLite ledger", () => {
 
   test("fails closed for stale, mismatched, duplicate-provider, and terminal steering", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-steer-2"),
+    );
     ledger.commitCommand(
       command(epoch, { source: "desktop", eventId: "steer-task-2", commandId: "task-command-2" }),
       () => [accepted("accepted-steer-task-2")],
@@ -1338,7 +1574,12 @@ describe("SQLite ledger", () => {
 
   test("marks an in-flight steer indeterminate on recovery and refuses a second claim", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("session-1", "openai", "desktop");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-steer-3"),
+    );
     ledger.commitCommand(
       command(epoch, { source: "desktop", eventId: "steer-task-3", commandId: "task-command-3" }),
       () => [accepted("accepted-steer-task-3")],

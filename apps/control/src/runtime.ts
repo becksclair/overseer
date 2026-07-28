@@ -1117,6 +1117,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     restoreContextSnapshot(input: unknown) {
       return ledger.restoreContextSnapshot(input);
     },
+    voiceUpdateProjection(input: unknown) {
+      return ledger.voiceUpdateProjection(input);
+    },
     handleOpenAiFunctionCall,
     async close() {
       await stopEventLoop();

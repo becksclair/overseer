@@ -7,8 +7,132 @@ import {
   parseCommandEnvelope,
   parseEventEnvelope,
   selectableVoiceSettingsSchema,
+  voiceUpdateBatchSchema,
+  voiceUpdateProjectionRequestSchema,
   voiceSettingsSchema,
 } from "./index.ts";
+
+describe("voice update projection contract", () => {
+  const request = {
+    voiceSessionId: "voice-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    connectionEpoch: 2,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    afterSourceSequence: 0,
+  } as const;
+  const accepted = {
+    policyVersion: 1,
+    voiceSessionId: "voice-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    threadGeneration: 1,
+    contextEpoch: 1,
+    connectionEpoch: 2,
+    sourceSequence: 1,
+    kind: "accepted",
+    terminal: false,
+  } as const;
+
+  test("accepts only strict payload-free identity-fenced batches", () => {
+    expect(voiceUpdateProjectionRequestSchema.parse(request)).toEqual(request);
+    expect(
+      voiceUpdateBatchSchema.parse({
+        policyVersion: 1,
+        voiceSessionId: "voice-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        connectionEpoch: 2,
+        afterSourceSequence: 0,
+        throughSourceSequence: 1,
+        updates: [accepted],
+        metrics: {
+          retainedUpdates: 1,
+          returnedUpdates: 1,
+          admittedProgress: 0,
+          coalescedProgress: 0,
+          admittedWaiting: 0,
+          coalescedWaiting: 0,
+        },
+      }).updates,
+    ).toEqual([accepted]);
+    expect(() => voiceUpdateProjectionRequestSchema.parse({ ...request, extra: true })).toThrow();
+    expect(() =>
+      voiceUpdateBatchSchema.parse({
+        policyVersion: 1,
+        ...request,
+        threadGeneration: 1,
+        contextEpoch: 1,
+        throughSourceSequence: 1,
+        updates: [{ ...accepted, message: "raw progress" }],
+        metrics: {
+          retainedUpdates: 1,
+          returnedUpdates: 1,
+          admittedProgress: 0,
+          coalescedProgress: 0,
+          admittedWaiting: 0,
+          coalescedWaiting: 0,
+        },
+      }),
+    ).toThrow();
+  });
+
+  test("rejects duplicate terminals, over-budget progress, and dishonest cursors", () => {
+    const metrics = {
+      retainedUpdates: 1,
+      returnedUpdates: 1,
+      admittedProgress: 0,
+      coalescedProgress: 0,
+      admittedWaiting: 0,
+      coalescedWaiting: 0,
+    };
+    const batch = {
+      policyVersion: 1,
+      voiceSessionId: "voice-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      connectionEpoch: 2,
+      afterSourceSequence: 0,
+      throughSourceSequence: 1,
+      updates: [accepted],
+      metrics,
+    };
+    const terminal = (sequence: number) => ({
+      ...accepted,
+      sourceSequence: sequence,
+      kind: "completed" as const,
+      terminal: true,
+    });
+    expect(() =>
+      voiceUpdateBatchSchema.parse({
+        ...batch,
+        throughSourceSequence: 3,
+        updates: [terminal(2), terminal(3)],
+        metrics: { ...metrics, retainedUpdates: 2, returnedUpdates: 2 },
+      }),
+    ).toThrow("terminal repeated");
+    expect(() =>
+      voiceUpdateBatchSchema.parse({
+        ...batch,
+        throughSourceSequence: 9,
+        updates: Array.from({ length: 9 }, (_, index) => ({
+          ...accepted,
+          sourceSequence: index + 1,
+          kind: "progress",
+        })),
+        metrics: { ...metrics, retainedUpdates: 9, returnedUpdates: 9 },
+      }),
+    ).toThrow();
+    expect(() => voiceUpdateBatchSchema.parse({ ...batch, throughSourceSequence: 2 })).toThrow(
+      "through sequence",
+    );
+  });
+});
 
 describe("context snapshot contract", () => {
   test("requires exact generation fencing and content-free metrics", () => {

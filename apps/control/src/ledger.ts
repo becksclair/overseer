@@ -5,8 +5,12 @@ import {
   DEFAULT_VOICE_SETTINGS,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
+  VOICE_UPDATE_LIMITS,
+  VOICE_UPDATE_POLICY_VERSION,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
+  voiceUpdateBatchSchema,
+  voiceUpdateProjectionRequestSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
   selectableVoiceSettingsSchema,
@@ -18,13 +22,15 @@ import {
   type CommandEnvelope,
   type ContextSnapshot,
   type ContextSnapshotRequest,
+  type VoiceUpdate,
+  type VoiceUpdateBatch,
   type Event,
   type EventEnvelope,
   type Provider,
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -267,6 +273,30 @@ type DelegationRow = {
   created_at: string;
   updated_at: string;
 };
+type VoiceProjectionTaskRow = {
+  delegation_id: string;
+  session_id: string;
+  task_id: string;
+  policy_version: number;
+  thread_generation: number;
+  context_epoch: number;
+  terminal_source_sequence: number | null;
+  admitted_progress: number;
+  coalesced_progress: number;
+  admitted_waiting: number;
+  coalesced_waiting: number;
+};
+type VoiceProjectionUpdateRow = {
+  delegation_id: string;
+  session_id: string;
+  task_id: string;
+  policy_version: number;
+  thread_generation: number;
+  context_epoch: number;
+  source_sequence: number;
+  kind: VoiceUpdate["kind"];
+  terminal: number;
+};
 
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
@@ -411,6 +441,60 @@ export class Ledger {
     if (version < 7) this.migrateDelegationSteers();
     if (version < 8) this.migrateVoiceSettings();
     if (version < 9) this.migrateContextSnapshots();
+    if (version < 10) this.migrateVoiceProjection();
+  }
+
+  private migrateVoiceProjection(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS voice_projection_tasks (
+          delegation_id TEXT PRIMARY KEY REFERENCES delegations(delegation_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          policy_version INTEGER NOT NULL CHECK (policy_version = 1),
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          terminal_source_sequence INTEGER,
+          admitted_progress INTEGER NOT NULL DEFAULT 0 CHECK (admitted_progress >= 0),
+          coalesced_progress INTEGER NOT NULL DEFAULT 0 CHECK (coalesced_progress >= 0),
+          admitted_waiting INTEGER NOT NULL DEFAULT 0 CHECK (admitted_waiting >= 0),
+          coalesced_waiting INTEGER NOT NULL DEFAULT 0 CHECK (coalesced_waiting >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (session_id, task_id)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS voice_projection_updates (
+          delegation_id TEXT NOT NULL REFERENCES voice_projection_tasks(delegation_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          policy_version INTEGER NOT NULL CHECK (policy_version = 1),
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          source_sequence INTEGER NOT NULL CHECK (source_sequence > 0),
+          kind TEXT NOT NULL CHECK (kind IN (
+            'accepted','progress','waiting_for_question','completed','failed','cancelled'
+          )),
+          terminal INTEGER NOT NULL CHECK (terminal IN (0, 1)),
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (delegation_id, source_sequence),
+          FOREIGN KEY (session_id, source_sequence)
+            REFERENCES session_events(session_id, sequence) ON DELETE CASCADE,
+          CHECK (
+            (terminal = 1 AND kind IN ('completed','failed','cancelled')) OR
+            (terminal = 0 AND kind IN ('accepted','progress','waiting_for_question'))
+          )
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS voice_projection_one_accepted
+          ON voice_projection_updates (delegation_id) WHERE kind = 'accepted';
+        CREATE UNIQUE INDEX IF NOT EXISTS voice_projection_one_waiting
+          ON voice_projection_updates (delegation_id) WHERE kind = 'waiting_for_question';
+        CREATE UNIQUE INDEX IF NOT EXISTS voice_projection_one_terminal
+          ON voice_projection_updates (delegation_id) WHERE terminal = 1;
+        CREATE INDEX IF NOT EXISTS voice_projection_updates_order
+          ON voice_projection_updates (delegation_id, source_sequence);
+        PRAGMA user_version = 10;
+      `);
+    });
   }
 
   private migrateContextSnapshots(): void {
@@ -1339,6 +1423,11 @@ export class Ledger {
               completedAt,
               completedAt,
             );
+          const acceptedEvent = events.find(
+            (event) => event.taskId === finalDelegation.taskId && event.type === "TaskAccepted",
+          );
+          if (!acceptedEvent) throw new Error("Delegation acceptance did not produce TaskAccepted");
+          this.createVoiceProjectionInside(finalDelegation, acceptedEvent);
         }
       } else if (
         command.type === "TaskCancel" ||
@@ -1389,7 +1478,7 @@ export class Ledger {
       for (const row of interrupted) {
         const dispatch = this.mapDispatch(row);
         const session = this.session(dispatch.sessionId);
-        this.appendEventInside(
+        const recoveryEvent = this.appendEventInside(
           dispatch.sessionId,
           session.connection_epoch,
           {
@@ -1404,6 +1493,7 @@ export class Ledger {
           },
           dispatch.commandId,
         );
+        this.projectVoiceEventInside(recoveryEvent);
       }
       this.database
         .query(
@@ -1540,6 +1630,7 @@ export class Ledger {
         },
         commandId,
       );
+      this.projectVoiceEventInside(event);
       const state =
         terminalState ??
         (event.type === "TaskCompleted"
@@ -1587,6 +1678,275 @@ export class Ledger {
     });
     publish?.(committed);
     return committed;
+  }
+
+  private createVoiceProjectionInside(delegation: DelegationInput, accepted: EventEnvelope): void {
+    if (
+      accepted.type !== "TaskAccepted" ||
+      accepted.sessionId !== delegation.sessionId ||
+      accepted.taskId !== delegation.taskId ||
+      accepted.commandId !== delegation.commandId
+    )
+      throw new Error("Voice projection acceptance does not match its delegation");
+    const binding = this.operatorBinding(delegation.sessionId);
+    if (!binding) throw new Error("Voice projection requires an active operator binding");
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        INSERT INTO voice_projection_tasks (
+          delegation_id, session_id, task_id, policy_version, thread_generation,
+          context_epoch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        delegation.delegationId,
+        delegation.sessionId,
+        delegation.taskId,
+        VOICE_UPDATE_POLICY_VERSION,
+        binding.threadGeneration,
+        binding.contextEpoch,
+        now,
+        now,
+      );
+    this.insertVoiceProjectionUpdateInside(
+      delegation.delegationId,
+      delegation.sessionId,
+      delegation.taskId,
+      binding.threadGeneration,
+      binding.contextEpoch,
+      accepted.sequence,
+      "accepted",
+      false,
+      accepted.createdAt,
+    );
+  }
+
+  private projectVoiceEventInside(event: EventEnvelope): void {
+    if (!event.taskId) return;
+    const kind =
+      event.type === "TaskProgress"
+        ? "progress"
+        : event.type === "TaskQuestion"
+          ? "waiting_for_question"
+          : event.type === "TaskCompleted"
+            ? "completed"
+            : event.type === "TaskFailed"
+              ? "failed"
+              : event.type === "TaskCancelled"
+                ? "cancelled"
+                : undefined;
+    if (!kind) return;
+    const state = this.voiceProjectionTask(event.sessionId, event.taskId);
+    if (!state || state.policy_version !== VOICE_UPDATE_POLICY_VERSION) return;
+    const binding = this.operatorBinding(event.sessionId);
+    if (
+      !binding ||
+      binding.threadGeneration !== state.thread_generation ||
+      binding.contextEpoch !== state.context_epoch ||
+      state.terminal_source_sequence !== null
+    )
+      return;
+    const latest = this.database
+      .query<{ source_sequence: number }, [string]>(`
+        SELECT source_sequence FROM voice_projection_updates
+        WHERE delegation_id = ? ORDER BY source_sequence DESC LIMIT 1
+      `)
+      .get(state.delegation_id)?.source_sequence;
+    if (latest !== undefined && event.sequence <= latest) return;
+
+    const terminal = kind === "completed" || kind === "failed" || kind === "cancelled";
+    if (kind === "waiting_for_question") {
+      const removed = this.database
+        .query(`
+          DELETE FROM voice_projection_updates
+          WHERE delegation_id = ? AND kind = 'waiting_for_question'
+        `)
+        .run(state.delegation_id).changes;
+      this.insertVoiceProjectionUpdateInside(
+        state.delegation_id,
+        state.session_id,
+        state.task_id,
+        state.thread_generation,
+        state.context_epoch,
+        event.sequence,
+        kind,
+        false,
+        event.createdAt,
+      );
+      this.database
+        .query(`
+          UPDATE voice_projection_tasks
+          SET admitted_waiting = admitted_waiting + 1,
+              coalesced_waiting = coalesced_waiting + ?, updated_at = ?
+          WHERE delegation_id = ?
+        `)
+        .run(removed, new Date().toISOString(), state.delegation_id);
+      return;
+    }
+
+    this.insertVoiceProjectionUpdateInside(
+      state.delegation_id,
+      state.session_id,
+      state.task_id,
+      state.thread_generation,
+      state.context_epoch,
+      event.sequence,
+      kind,
+      terminal,
+      event.createdAt,
+    );
+    const now = new Date().toISOString();
+    if (kind === "progress") {
+      const coalesced = this.database
+        .query(`
+          DELETE FROM voice_projection_updates
+          WHERE delegation_id = ? AND kind = 'progress' AND source_sequence NOT IN (
+            SELECT source_sequence FROM voice_projection_updates
+            WHERE delegation_id = ? AND kind = 'progress'
+            ORDER BY source_sequence DESC LIMIT ?
+          )
+        `)
+        .run(
+          state.delegation_id,
+          state.delegation_id,
+          VOICE_UPDATE_LIMITS.maxProgressUpdates,
+        ).changes;
+      this.database
+        .query(`
+          UPDATE voice_projection_tasks
+          SET admitted_progress = admitted_progress + 1,
+              coalesced_progress = coalesced_progress + ?, updated_at = ?
+          WHERE delegation_id = ?
+        `)
+        .run(coalesced, now, state.delegation_id);
+    } else {
+      this.database
+        .query(`
+          UPDATE voice_projection_tasks
+          SET terminal_source_sequence = ?, updated_at = ?
+          WHERE delegation_id = ? AND terminal_source_sequence IS NULL
+        `)
+        .run(event.sequence, now, state.delegation_id);
+    }
+  }
+
+  private insertVoiceProjectionUpdateInside(
+    delegationId: string,
+    sessionId: string,
+    taskId: string,
+    threadGeneration: number,
+    contextEpoch: number,
+    sourceSequence: number,
+    kind: VoiceUpdate["kind"],
+    terminal: boolean,
+    createdAt: string,
+  ): void {
+    this.database
+      .query(`
+        INSERT INTO voice_projection_updates (
+          delegation_id, session_id, task_id, policy_version, thread_generation,
+          context_epoch, source_sequence, kind, terminal, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        delegationId,
+        sessionId,
+        taskId,
+        VOICE_UPDATE_POLICY_VERSION,
+        threadGeneration,
+        contextEpoch,
+        sourceSequence,
+        kind,
+        terminal ? 1 : 0,
+        createdAt,
+      );
+  }
+
+  voiceUpdateProjection(input: unknown): VoiceUpdateBatch {
+    const request = voiceUpdateProjectionRequestSchema.parse(input);
+    return this.transaction(() => {
+      const session = this.session(request.voiceSessionId);
+      if (session.connection_epoch !== request.connectionEpoch)
+        throw new Error(
+          `Stale connection epoch ${request.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+        );
+      if (request.afterSourceSequence > session.last_event_sequence)
+        throw new Error(
+          `Voice update cursor ${request.afterSourceSequence} is beyond ${session.last_event_sequence}`,
+        );
+      const state = this.database
+        .query<VoiceProjectionTaskRow, [string, string, string]>(`
+          SELECT * FROM voice_projection_tasks
+          WHERE delegation_id = ? AND session_id = ? AND task_id = ?
+        `)
+        .get(request.delegationId, request.voiceSessionId, request.taskId);
+      if (!state) throw new Error("Unknown or mismatched voice projection");
+      const binding = this.operatorBinding(request.voiceSessionId);
+      if (!binding) throw new Error("Voice projection session has no active operator binding");
+      if (
+        binding.threadGeneration !== request.expectedThreadGeneration ||
+        binding.contextEpoch !== request.expectedContextEpoch ||
+        state.thread_generation !== request.expectedThreadGeneration ||
+        state.context_epoch !== request.expectedContextEpoch
+      )
+        throw new Error(
+          `Stale voice projection generation ${request.expectedThreadGeneration}/${request.expectedContextEpoch}`,
+        );
+      const retained = this.database
+        .query<{ count: number }, [string]>(`
+          SELECT COUNT(*) AS count FROM voice_projection_updates WHERE delegation_id = ?
+        `)
+        .get(request.delegationId)?.count;
+      if (retained === undefined) throw new Error("Unable to count voice projection updates");
+      const rows = this.database
+        .query<VoiceProjectionUpdateRow, [string, number]>(`
+          SELECT * FROM voice_projection_updates
+          WHERE delegation_id = ? AND source_sequence > ?
+          ORDER BY source_sequence
+        `)
+        .all(request.delegationId, request.afterSourceSequence);
+      const updates: VoiceUpdate[] = rows.map((row) => ({
+        policyVersion: VOICE_UPDATE_POLICY_VERSION,
+        voiceSessionId: row.session_id,
+        delegationId: row.delegation_id,
+        taskId: row.task_id,
+        threadGeneration: row.thread_generation,
+        contextEpoch: row.context_epoch,
+        connectionEpoch: request.connectionEpoch,
+        sourceSequence: row.source_sequence,
+        kind: row.kind,
+        terminal: row.terminal === 1,
+      }));
+      const throughSourceSequence = updates.at(-1)?.sourceSequence ?? request.afterSourceSequence;
+      return voiceUpdateBatchSchema.parse({
+        policyVersion: VOICE_UPDATE_POLICY_VERSION,
+        voiceSessionId: request.voiceSessionId,
+        delegationId: request.delegationId,
+        taskId: request.taskId,
+        threadGeneration: request.expectedThreadGeneration,
+        contextEpoch: request.expectedContextEpoch,
+        connectionEpoch: request.connectionEpoch,
+        afterSourceSequence: request.afterSourceSequence,
+        throughSourceSequence,
+        updates,
+        metrics: {
+          retainedUpdates: retained,
+          returnedUpdates: updates.length,
+          admittedProgress: state.admitted_progress,
+          coalescedProgress: state.coalesced_progress,
+          admittedWaiting: state.admitted_waiting,
+          coalescedWaiting: state.coalesced_waiting,
+        },
+      });
+    });
+  }
+
+  private voiceProjectionTask(sessionId: string, taskId: string): VoiceProjectionTaskRow | null {
+    return this.database
+      .query<VoiceProjectionTaskRow, [string, string]>(`
+        SELECT * FROM voice_projection_tasks WHERE session_id = ? AND task_id = ?
+      `)
+      .get(sessionId, taskId);
   }
 
   delegationForTask(sessionId: string, taskId: string): DurableDelegation | null {
