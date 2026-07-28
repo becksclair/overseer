@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Overseer
+Comment=Voice-first operator control
+Exec=overseer
+Icon=com.heliasar.overseer
+Terminal=false
+Categories=Utility;
+StartupNotify=true

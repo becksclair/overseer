@@ -71,6 +71,10 @@ run = "bun run typecheck"
 description = "Build all unpackaged production bundles"
 run = "bun run build"
 
+[tasks."release:build"]
+description = "Stage an unsigned Linux package-root payload; pass --version <SemVer>"
+run = "bun run release:build"
+
 [tasks."daemon:dev"]
 description = "Run overseerd in this worktree on an explicitly selected port"
 run = '''

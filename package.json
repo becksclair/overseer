@@ -7,6 +7,7 @@
   ],
   "scripts": {
     "build": "bun run --filter '*' build",
+    "release:build": "bun run scripts/stage-linux-release.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun test",
     "format": "oxfmt -c .oxfmtrc.json .",
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
