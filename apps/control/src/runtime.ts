@@ -86,11 +86,13 @@ function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperator
 function bindingFromOperator(
   voiceSessionId: string,
   operator: OpenCodeOperatorInterface,
+  threadGeneration = 1,
+  contextEpoch = 1,
 ): OperatorBinding {
   return {
     voiceSessionId,
-    threadGeneration: 1,
-    contextEpoch: 1,
+    threadGeneration,
+    contextEpoch,
     opencodeSessionId: operator.target.sessionID,
     directory: operator.target.directory,
     agent: operator.target.agent,
@@ -152,6 +154,8 @@ function decision(
           payload: { owner: "none" },
         },
       ];
+    case "SessionReset":
+      throw new Error("SessionReset must use the prepared Reset path");
     case "PairDevice":
     case "RevokeDevice":
     case "SessionStart":
@@ -455,6 +459,52 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
   };
 
+  const prepareReset = async (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => {
+    const current = ledger.assertSessionResetAllowed(command);
+    const settings = ledger.sessionSettings(command.sessionId).desired;
+    const threadGeneration = current.threadGeneration + 1;
+    const contextEpoch = current.contextEpoch + 1;
+    const operator = await options.operators.create(
+      command.sessionId,
+      threadGeneration,
+      settings.operator.thinking_effort,
+    );
+    const expected = stableOperatorTarget(
+      options.operators.directory,
+      operator.target.sessionID,
+      options.operators.profile,
+      settings.operator.thinking_effort,
+    );
+    if (
+      operator.target.directory !== expected.directory ||
+      operator.target.agent !== expected.agent ||
+      operator.target.model.providerID !== expected.model.providerID ||
+      operator.target.model.modelID !== expected.model.modelID ||
+      operator.target.model.variant !== expected.model.variant
+    ) {
+      await options.operators.discard(operator);
+      throw new Error("Created Reset operator does not match the selected settings");
+    }
+    const binding = bindingFromOperator(
+      command.sessionId,
+      operator,
+      threadGeneration,
+      contextEpoch,
+    );
+    let committed = false;
+    return {
+      binding,
+      commit() {
+        sessionOperators.set(command.sessionId, operator);
+        committed = true;
+      },
+      async rollback() {
+        if (!committed && ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
+          await options.operators.discard(operator);
+      },
+    };
+  };
+
   function startEventLoop(
     operator: OpenCodeOperatorInterface,
     events: AsyncIterable<OperatorEvent>,
@@ -489,8 +539,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return subscribedOperator;
     const cached = sessionOperators.get(sessionId);
     const operator =
-      cached ?? (await options.operators.bind(targetFromBinding(binding, options.operators)));
-    if (!cached) sessionOperators.set(sessionId, operator);
+      cached?.target.sessionID === binding.opencodeSessionId
+        ? cached
+        : await options.operators.bind(targetFromBinding(binding, options.operators));
+    if (cached !== operator) sessionOperators.set(sessionId, operator);
     await stopEventLoop();
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
@@ -734,6 +786,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       prepareSession,
+      prepareReset,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);

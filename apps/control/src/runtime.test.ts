@@ -6,6 +6,7 @@ import type {
   OperatorEvent,
   OperatorResult,
   OperatorTarget,
+  OperatorThinkingEffort,
 } from "@overseer/opencode-operator";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -71,17 +72,31 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
   readonly profile = "development" as const;
   readonly operators = new Map<string, FakeOperator>();
   readonly discarded: string[] = [];
+  readonly created: Array<{
+    voiceSessionId: string;
+    threadGeneration: number;
+    thinkingEffort: string | undefined;
+  }> = [];
   readonly #primary: FakeOperator;
 
   constructor(primary: FakeOperator) {
     this.#primary = primary;
   }
 
-  async create(voiceSessionId: string): Promise<OpenCodeOperatorInterface> {
+  async create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    thinkingEffort?: OperatorThinkingEffort,
+  ): Promise<OpenCodeOperatorInterface> {
+    this.created.push({ voiceSessionId, threadGeneration, thinkingEffort });
     const operator =
       this.operators.size === 0
         ? this.#primary
-        : new FakeOperator(`operator-session-${voiceSessionId}`);
+        : new FakeOperator(
+            threadGeneration === 1
+              ? `operator-session-${voiceSessionId}`
+              : `operator-session-${voiceSessionId}-g${threadGeneration}`,
+          );
     this.operators.set(operator.target.sessionID, operator);
     return operator;
   }
@@ -374,6 +389,31 @@ function taskCommand(sessionId: string, connectionEpoch: number, commandId: stri
     createdAt: "2026-07-27T12:00:00.000Z",
     type: "TaskSteer",
     payload: { instruction: "Report readiness" },
+  } as const;
+}
+
+function resetCommand(
+  sessionId: string,
+  connectionEpoch: number,
+  commandId = "reset-command",
+  threadGeneration = 1,
+  contextEpoch = 1,
+) {
+  return {
+    protocolVersion: 1,
+    sessionId,
+    provider: "openai",
+    connectionEpoch,
+    eventId: `event-${commandId}`,
+    commandId,
+    source: "desktop",
+    ingestionPolicy: "eligible",
+    createdAt: "2026-07-28T08:00:00.000Z",
+    type: "SessionReset",
+    payload: {
+      expectedThreadGeneration: threadGeneration,
+      expectedContextEpoch: contextEpoch,
+    },
   } as const;
 }
 
@@ -1154,6 +1194,130 @@ describe("operator runtime", () => {
     } finally {
       await secondRuntime.close();
       ledger.close();
+    }
+  });
+
+  test("rotates one session to an empty generation and resumes only that thread after restart", async () => {
+    const ledger = new Ledger(":memory:");
+    const manager = managerFor(new FakeOperator("opencode-original"));
+    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    let resetBindingId: string;
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await inbox.type("event");
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+      const reset = await inbox.type("command");
+      expect(reset).toMatchObject({
+        duplicate: false,
+        outcome: {
+          reset: {
+            previousThreadGeneration: 1,
+            threadGeneration: 2,
+            previousContextEpoch: 1,
+            contextEpoch: 2,
+            previousOpenCodeSessionId: "opencode-original",
+          },
+        },
+      });
+      resetBindingId = reset.outcome.reset.openCodeSessionId;
+      expect(resetBindingId).toBe("operator-session-voice-1-g2");
+      expect(manager.created).toEqual([
+        { voiceSessionId: "voice-1", threadGeneration: 1, thinkingEffort: "low" },
+        { voiceSessionId: "voice-1", threadGeneration: 2, thinkingEffort: "low" },
+      ]);
+      expect(ledger.operatorBindingHistory("voice-1").map(({ status }) => status)).toEqual([
+        "superseded",
+        "active",
+      ]);
+
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+      expect(await inbox.type("command")).toMatchObject({ duplicate: true });
+      expect(manager.created).toHaveLength(2);
+      inbox.socket.send(
+        JSON.stringify(resetCommand("voice-1", session.connectionEpoch, "stale-reset")),
+      );
+      expect(await inbox.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("Stale Reset generation") },
+      });
+      expect(manager.created).toHaveLength(2);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+
+    const resumedOperator = new FakeOperator(resetBindingId!);
+    const resumedManager = managerFor(resumedOperator);
+    const resumedRuntime = await createOperatorRuntime({ operators: resumedManager, ledger });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${resumedRuntime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const resumed = await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", resumed.connectionEpoch, "after-reset"),
+          taskId: "task-after-reset",
+        }),
+      );
+      await until(() => resumedOperator.actions.length === 1);
+      expect(ledger.operatorBinding("voice-1")).toMatchObject({
+        threadGeneration: 2,
+        contextEpoch: 2,
+        opencodeSessionId: resetBindingId!,
+      });
+      expect(resumedManager.created).toHaveLength(0);
+      inbox.socket.close();
+    } finally {
+      await resumedRuntime.close();
+      ledger.close();
+    }
+  });
+
+  test("refuses Reset before creating a thread when operator work is outstanding", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "work")));
+      await until(() => operator.actions.length === 1);
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+      expect(await inbox.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("outstanding operator work") },
+      });
+      expect(manager.created).toHaveLength(1);
+      expect(runtime.ledger.operatorBinding("voice-1")).toMatchObject({
+        threadGeneration: 1,
+        contextEpoch: 1,
+      });
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
     }
   });
 

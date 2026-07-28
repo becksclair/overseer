@@ -85,6 +85,40 @@ describe("protocol envelopes", () => {
     }
   });
 
+  test("requires exact positive Reset generation and context preconditions", () => {
+    expect(
+      parseCommandEnvelope({
+        ...base,
+        commandId: "reset-1",
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+      }),
+    ).toMatchObject({
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(() =>
+      parseCommandEnvelope({
+        ...base,
+        commandId: "reset-invalid",
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: 0, expectedContextEpoch: 1 },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseCommandEnvelope({
+        ...base,
+        commandId: "reset-with-thread",
+        type: "SessionReset",
+        payload: {
+          expectedThreadGeneration: 1,
+          expectedContextEpoch: 1,
+          replacementThreadId: "caller-controlled",
+        },
+      }),
+    ).toThrow();
+  });
+
   test("preserves ordered structured operator questions and answers", () => {
     const command = parseCommandEnvelope({
       ...base,

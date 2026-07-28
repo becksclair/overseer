@@ -61,6 +61,20 @@ const command = (epoch: number, id = "cmd-1") => ({
   payload: { instruction: "go" },
 });
 
+const resetCommand = (epoch: number) => ({
+  protocolVersion: 1,
+  sessionId: "session-1",
+  provider: "openai",
+  connectionEpoch: epoch,
+  eventId: "event-reset-1",
+  commandId: "reset-1",
+  source: "desktop",
+  ingestionPolicy: "eligible",
+  createdAt: new Date().toISOString(),
+  type: "SessionReset",
+  payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+});
+
 describe("control service", () => {
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
@@ -308,6 +322,147 @@ describe("control service", () => {
       resumed.socket.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("rolls back a prepared Reset when its atomic connection fence goes stale", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "opencode-1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    let rolledBack = 0;
+    const service = createControlService({
+      ledger,
+      prepareReset: async () => {
+        ledger.resumeSessionConnection("session-1", "openai", "desktop");
+        return {
+          binding: {
+            voiceSessionId: "session-1",
+            threadGeneration: 2,
+            contextEpoch: 2,
+            opencodeSessionId: "opencode-2",
+            directory: "/project",
+            agent: "overseer",
+            providerId: "openai",
+            modelId: "gpt-5.6-terra",
+            variant: "low",
+          },
+          commit() {
+            throw new Error("Reset must not commit after the fence changes");
+          },
+          rollback() {
+            rolledBack += 1;
+          },
+        };
+      },
+    });
+    try {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      inbox.socket.send(JSON.stringify(resetCommand(session.connectionEpoch)));
+      expect(await inbox.next("error")).toMatchObject({
+        error: { message: expect.stringContaining("Stale connection epoch") },
+      });
+      expect(rolledBack).toBe(1);
+      expect(ledger.operatorBinding("session-1")?.opencodeSessionId).toBe("opencode-1");
+      expect(ledger.operatorBindingHistory("session-1")).toHaveLength(1);
+      inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("keeps the durable Reset result authoritative if cache publication fails", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "opencode-1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    const errors: unknown[] = [];
+    const service = createControlService({
+      ledger,
+      onError: (error) => {
+        errors.push(error);
+        throw new Error("diagnostic reporter failed");
+      },
+      prepareReset: async () => ({
+        binding: {
+          voiceSessionId: "session-1",
+          threadGeneration: 2,
+          contextEpoch: 2,
+          opencodeSessionId: "opencode-2",
+          directory: "/project",
+          agent: "overseer",
+          providerId: "openai",
+          modelId: "gpt-5.6-terra",
+          variant: "low",
+        },
+        commit() {
+          throw new Error("cache publication failed");
+        },
+        rollback() {
+          throw new Error("a committed Reset must not roll back its active thread");
+        },
+      }),
+    });
+    try {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      const reset = resetCommand(session.connectionEpoch);
+      inbox.socket.send(JSON.stringify(reset));
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: "reset-1",
+        duplicate: false,
+        outcome: { status: "succeeded", reset: { openCodeSessionId: "opencode-2" } },
+      });
+      expect(errors).toEqual([new Error("cache publication failed")]);
+      expect(ledger.operatorBinding("session-1")?.opencodeSessionId).toBe("opencode-2");
+      inbox.socket.send(JSON.stringify(reset));
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: "reset-1",
+        duplicate: true,
+        outcome: { status: "succeeded", reset: { openCodeSessionId: "opencode-2" } },
+      });
+      inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
     }
   });
 });

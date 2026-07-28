@@ -47,11 +47,16 @@ function accepted(eventId: string): EventDraft {
   };
 }
 
-function operatorBinding(voiceSessionId: string, opencodeSessionId: string) {
+function operatorBinding(
+  voiceSessionId: string,
+  opencodeSessionId: string,
+  threadGeneration = 1,
+  contextEpoch = 1,
+) {
   return {
     voiceSessionId,
-    threadGeneration: 1,
-    contextEpoch: 1,
+    threadGeneration,
+    contextEpoch,
     opencodeSessionId,
     directory: "/project",
     agent: "overseer",
@@ -59,6 +64,20 @@ function operatorBinding(voiceSessionId: string, opencodeSessionId: string) {
     modelId: "gpt-5.6-terra",
     variant: "low",
   } as const;
+}
+
+function resetCommand(
+  connectionEpoch: number,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return command(connectionEpoch, {
+    eventId: "reset-event-1",
+    commandId: "reset-command-1",
+    taskId: undefined,
+    type: "SessionReset",
+    payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    ...overrides,
+  });
 }
 
 describe("SQLite ledger", () => {
@@ -283,6 +302,195 @@ describe("SQLite ledger", () => {
         operatorBinding("voice-1", "opencode-3"),
       ),
     ).toThrow("already exists; resume it");
+    ledger.close();
+  });
+
+  test("atomically rotates one active binding and preserves exact history across restart", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.operatorBinding("voice-1")).toEqual(operatorBinding("voice-1", "opencode-1"));
+    const reset = resetCommand(epoch, {
+      sessionId: "voice-1",
+      source: "desktop",
+    });
+    const result = ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2));
+    expect(result.outcome.reset).toEqual({
+      previousThreadGeneration: 1,
+      threadGeneration: 2,
+      previousContextEpoch: 1,
+      contextEpoch: 2,
+      previousOpenCodeSessionId: "opencode-1",
+      openCodeSessionId: "opencode-2",
+    });
+    expect(ledger.operatorBindingHistory("voice-1")).toEqual([
+      { ...operatorBinding("voice-1", "opencode-1"), status: "superseded" },
+      { ...operatorBinding("voice-1", "opencode-2", 2, 2), status: "active" },
+    ]);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.operatorBinding("voice-1")).toEqual(
+      operatorBinding("voice-1", "opencode-2", 2, 2),
+    );
+    expect(ledger.commitSessionReset(reset, operatorBinding("voice-1", "unused", 2, 2))).toEqual({
+      duplicate: true,
+      outcome: result.outcome,
+      events: [],
+    });
+    expect(ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toBe(epoch + 1);
+    expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("opencode-2");
+    ledger.close();
+  });
+
+  test("fails Reset closed for stale identity and every durable outstanding action", () => {
+    const createLedger = () => {
+      const ledger = new Ledger(":memory:");
+      const epoch = ledger.startSessionConnection(
+        "voice-1",
+        "openai",
+        "desktop",
+        operatorBinding("voice-1", "opencode-1"),
+      );
+      return { ledger, epoch };
+    };
+    {
+      const { ledger, epoch } = createLedger();
+      expect(() =>
+        ledger.commitSessionReset(
+          resetCommand(epoch, {
+            sessionId: "voice-1",
+            source: "desktop",
+            payload: { expectedThreadGeneration: 2, expectedContextEpoch: 1 },
+          }),
+          operatorBinding("voice-1", "opencode-2", 2, 2),
+        ),
+      ).toThrow("Stale Reset generation");
+      ledger.resumeSessionConnection("voice-1", "openai", "desktop");
+      expect(() =>
+        ledger.commitSessionReset(
+          resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+          operatorBinding("voice-1", "opencode-2", 2, 2),
+        ),
+      ).toThrow("Stale connection epoch");
+      expect(ledger.operatorBindingHistory("voice-1")).toHaveLength(1);
+      ledger.close();
+    }
+    {
+      const { ledger, epoch } = createLedger();
+      ledger.commitCommand(
+        command(epoch, {
+          sessionId: "voice-1",
+          source: "desktop",
+          eventId: "work-event",
+          commandId: "work-command",
+        }),
+        () => [accepted("work-accepted")],
+      );
+      expect(() =>
+        ledger.commitSessionReset(
+          resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+          operatorBinding("voice-1", "opencode-2", 2, 2),
+        ),
+      ).toThrow("outstanding operator work");
+      ledger.claimTaskDispatch("work-command");
+      ledger.recoverTaskDispatches();
+      expect(() =>
+        ledger.commitSessionReset(
+          resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+          operatorBinding("voice-1", "opencode-2", 2, 2),
+        ),
+      ).toThrow("outstanding operator work");
+      ledger.close();
+    }
+    {
+      const { ledger, epoch } = createLedger();
+      ledger.stageSessionAudioSettings(
+        "voice-1",
+        epoch,
+        1,
+        DEFAULT_VOICE_SETTINGS.realtime.audio.input,
+      );
+      expect(() =>
+        ledger.commitSessionReset(
+          resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+          operatorBinding("voice-1", "opencode-2", 2, 2),
+        ),
+      ).toThrow("pending settings update");
+      ledger.close();
+    }
+  });
+
+  test("blocks Reset through terminal callback delivery and operator settling", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    ledger.commitCommand(
+      command(epoch, {
+        sessionId: "voice-1",
+        source: "desktop",
+        eventId: "delegated-work",
+        commandId: "delegated-command",
+      }),
+      () => [accepted("delegated-accepted")],
+      undefined,
+      {
+        delegationId: "delegation-1",
+        sessionId: "voice-1",
+        taskId: "task-1",
+        commandId: "delegated-command",
+        providerSessionId: "provider-session",
+        providerCallId: "provider-call",
+      },
+    );
+    ledger.claimTaskDispatch("delegated-command");
+    ledger.transitionTaskDispatch("delegated-command", "dispatching", "active");
+    ledger.appendTaskEvent("delegated-command", {
+      eventId: "delegated-complete",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "done" },
+    });
+    const reset = resetCommand(epoch, { sessionId: "voice-1", source: "desktop" });
+    expect(() =>
+      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
+    ).toThrow("outstanding delegation callback");
+    expect(
+      ledger.claimDelegationCallback(
+        "delegation-1",
+        "voice-1",
+        "provider-session",
+        "provider-call",
+      ),
+    ).not.toBeNull();
+    ledger.completeDelegationCallback(
+      "delegation-1",
+      "voice-1",
+      "provider-session",
+      "provider-call",
+    );
+    ledger.setOperatorSettling(true);
+    expect(() =>
+      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
+    ).toThrow("operator is settling");
+    ledger.setOperatorSettling(false);
+    expect(
+      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
+        ?.threadGeneration,
+    ).toBe(2);
     ledger.close();
   });
 

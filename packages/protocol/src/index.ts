@@ -234,6 +234,10 @@ const commandPayloadSchemas = {
   SessionStart: z.object({}),
   SessionResume: z.object({ afterSequence: z.number().int().nonnegative() }),
   SessionRelease: z.object({}),
+  SessionReset: z.strictObject({
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+  }),
   ClientAck: z.object({ throughSequence: z.number().int().nonnegative() }),
   OperatorHandoff: z.object({ owner: sessionOwnerSchema }),
   TaskSteer: z.object({ instruction: z.string().min(1) }),
@@ -312,6 +316,7 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("SessionStart"), payload: commandPayloadSchemas.SessionStart }),
   z.object({ type: z.literal("SessionResume"), payload: commandPayloadSchemas.SessionResume }),
   z.object({ type: z.literal("SessionRelease"), payload: commandPayloadSchemas.SessionRelease }),
+  z.object({ type: z.literal("SessionReset"), payload: commandPayloadSchemas.SessionReset }),
   z.object({ type: z.literal("ClientAck"), payload: commandPayloadSchemas.ClientAck }),
   z.object({ type: z.literal("OperatorHandoff"), payload: commandPayloadSchemas.OperatorHandoff }),
   z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
@@ -370,7 +375,7 @@ const envelopeBaseSchema = z.object({
 const consultIsExcluded = <T extends { source: string; ingestionPolicy: string }>(value: T) =>
   value.source !== "consult" || value.ingestionPolicy === "exclude";
 
-export const commandEnvelopeSchema = envelopeBaseSchema
+const commandEnvelopeCoreSchema = envelopeBaseSchema
   .extend({
     commandId: z.string().min(1),
     sequence: z.never().optional(),
@@ -392,6 +397,14 @@ export const commandEnvelopeSchema = envelopeBaseSchema
       });
     }
   });
+
+export const commandEnvelopeSchema = z.preprocess((input) => {
+  if (input && typeof input === "object" && (input as { type?: unknown }).type === "SessionReset")
+    z.object({ type: z.literal("SessionReset"), payload: commandPayloadSchemas.SessionReset })
+      .passthrough()
+      .parse(input);
+  return input;
+}, commandEnvelopeCoreSchema);
 
 export const eventEnvelopeSchema = envelopeBaseSchema
   .extend({

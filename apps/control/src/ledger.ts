@@ -49,6 +49,14 @@ export type CommandOutcome = {
   taskState?: "pending";
   eventRefs: Array<{ sessionId: string; sequence: number; eventId: string }>;
   deletionEvents?: EventEnvelope[];
+  reset?: {
+    previousThreadGeneration: number;
+    threadGeneration: number;
+    previousContextEpoch: number;
+    contextEpoch: number;
+    previousOpenCodeSessionId: string;
+    openCodeSessionId: string;
+  };
 };
 
 export type CommitResult = {
@@ -82,6 +90,8 @@ export type OperatorBinding = {
   variant: string;
 };
 
+export type OperatorBindingRecord = OperatorBinding & { status: "active" | "superseded" };
+
 type OperatorBindingRow = {
   voice_session_id: string;
   thread_generation: number;
@@ -92,6 +102,7 @@ type OperatorBindingRow = {
   provider_id: string;
   model_id: string;
   variant: string;
+  status: "active" | "superseded";
 };
 
 type ReceiptRow = {
@@ -808,23 +819,26 @@ export class Ledger {
     const row = this.database
       .query<OperatorBindingRow, [string]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
-               directory, agent, provider_id, model_id, variant
+               directory, agent, provider_id, model_id, variant, status
         FROM operator_thread_bindings
         WHERE voice_session_id = ? AND status = 'active'
-      `)
+    `)
       .get(voiceSessionId);
     if (row === null) return undefined;
-    return {
-      voiceSessionId: row.voice_session_id,
-      threadGeneration: row.thread_generation,
-      contextEpoch: row.context_epoch,
-      opencodeSessionId: row.opencode_session_id,
-      directory: row.directory,
-      agent: row.agent,
-      providerId: row.provider_id,
-      modelId: row.model_id,
-      variant: row.variant,
-    };
+    return this.mapOperatorBinding(row);
+  }
+
+  operatorBindingHistory(voiceSessionId: string): OperatorBindingRecord[] {
+    return this.database
+      .query<OperatorBindingRow, [string]>(`
+        SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
+               directory, agent, provider_id, model_id, variant, status
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ?
+        ORDER BY thread_generation
+      `)
+      .all(voiceSessionId)
+      .map((row) => Object.assign(this.mapOperatorBinding(row), { status: row.status }));
   }
 
   operatorBindingOwner(opencodeSessionId: string): string | undefined {
@@ -836,6 +850,135 @@ export class Ledger {
         LIMIT 1
       `)
       .get(opencodeSessionId)?.voice_session_id;
+  }
+
+  commandResult(input: unknown): CommitResult | null {
+    const command = parseCommandEnvelope(input);
+    const existing = this.database
+      .query<ReceiptRow, [string]>(`
+        SELECT request_hash, state, outcome_json FROM command_receipts WHERE command_id = ?
+      `)
+      .get(command.commandId);
+    if (existing === null) return null;
+    if (existing.request_hash !== commandHash(command))
+      throw new Error(`command_id_reuse: ${command.commandId}`);
+    return {
+      duplicate: true,
+      outcome: JSON.parse(existing.outcome_json) as CommandOutcome,
+      events: [],
+    };
+  }
+
+  assertSessionResetAllowed(input: unknown): OperatorBinding {
+    const command = parseCommandEnvelope(input);
+    if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
+    return this.transaction(() => this.assertSessionResetAllowedInside(command));
+  }
+
+  commitSessionReset(input: unknown, binding: OperatorBinding): CommitResult {
+    const command = parseCommandEnvelope(input);
+    if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
+    if (command.source === "consult") throw new Error("Consult commands are not persisted");
+    const hash = commandHash(command);
+    return this.transaction(() => {
+      const existing = this.database
+        .query<ReceiptRow, [string]>(`
+          SELECT request_hash, state, outcome_json FROM command_receipts WHERE command_id = ?
+        `)
+        .get(command.commandId);
+      if (existing !== null) {
+        if (existing.request_hash !== hash)
+          throw new Error(`command_id_reuse: ${command.commandId}`);
+        return {
+          duplicate: true,
+          outcome: JSON.parse(existing.outcome_json) as CommandOutcome,
+          events: [],
+        };
+      }
+
+      const current = this.assertSessionResetAllowedInside(command);
+      if (
+        binding.voiceSessionId !== command.sessionId ||
+        binding.threadGeneration !== current.threadGeneration + 1 ||
+        binding.contextEpoch !== current.contextEpoch + 1 ||
+        binding.opencodeSessionId === current.opencodeSessionId ||
+        binding.directory !== current.directory ||
+        binding.agent !== current.agent ||
+        binding.providerId !== current.providerId ||
+        binding.modelId !== current.modelId ||
+        binding.variant !== current.variant
+      )
+        throw new Error("Prepared Reset binding does not exactly advance the active generation");
+
+      const now = new Date().toISOString();
+      const superseded = this.database
+        .query(`
+          UPDATE operator_thread_bindings
+          SET status = 'superseded', updated_at = ?
+          WHERE voice_session_id = ? AND thread_generation = ?
+            AND context_epoch = ? AND status = 'active'
+        `)
+        .run(now, command.sessionId, current.threadGeneration, current.contextEpoch);
+      if (superseded.changes !== 1) throw new Error("Active Reset binding changed concurrently");
+      this.database
+        .query(`
+          INSERT INTO operator_thread_bindings (
+            voice_session_id, thread_generation, context_epoch, opencode_session_id,
+            directory, agent, provider_id, model_id, variant, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        `)
+        .run(
+          binding.voiceSessionId,
+          binding.threadGeneration,
+          binding.contextEpoch,
+          binding.opencodeSessionId,
+          binding.directory,
+          binding.agent,
+          binding.providerId,
+          binding.modelId,
+          binding.variant,
+          now,
+          now,
+        );
+      const outcome: CommandOutcome = {
+        status: "succeeded",
+        eventRefs: [],
+        reset: {
+          previousThreadGeneration: current.threadGeneration,
+          threadGeneration: binding.threadGeneration,
+          previousContextEpoch: current.contextEpoch,
+          contextEpoch: binding.contextEpoch,
+          previousOpenCodeSessionId: current.opencodeSessionId,
+          openCodeSessionId: binding.opencodeSessionId,
+        },
+      };
+      const historyGeneration = this.database
+        .query<{ history_generation: number }, []>(
+          "SELECT history_generation FROM authority_state WHERE singleton = 1",
+        )
+        .get()?.history_generation;
+      if (historyGeneration === undefined) throw new Error("Missing authority state");
+      this.database
+        .query(`
+          INSERT INTO command_receipts (
+            command_id, history_generation, session_id, protocol_version, command_type,
+            request_hash, envelope_json, state, outcome_json, received_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?)
+        `)
+        .run(
+          command.commandId,
+          historyGeneration,
+          command.sessionId,
+          command.protocolVersion,
+          command.type,
+          hash,
+          JSON.stringify(command),
+          JSON.stringify(outcome),
+          command.createdAt,
+          now,
+        );
+      return { duplicate: false, outcome, events: [] };
+    });
   }
 
   startSessionConnection(
@@ -1678,6 +1821,84 @@ export class Ledger {
       `)
       .all()
       .map((row) => this.mapDispatch(row));
+  }
+
+  private mapOperatorBinding(row: OperatorBindingRow): OperatorBinding {
+    return {
+      voiceSessionId: row.voice_session_id,
+      threadGeneration: row.thread_generation,
+      contextEpoch: row.context_epoch,
+      opencodeSessionId: row.opencode_session_id,
+      directory: row.directory,
+      agent: row.agent,
+      providerId: row.provider_id,
+      modelId: row.model_id,
+      variant: row.variant,
+    };
+  }
+
+  private assertSessionResetAllowedInside(
+    command: Extract<CommandEnvelope, { type: "SessionReset" }>,
+  ): OperatorBinding {
+    const session = this.session(command.sessionId);
+    if (session.provider !== command.provider)
+      throw new Error(`Provider mismatch for ${command.sessionId}`);
+    if (session.connection_epoch !== command.connectionEpoch)
+      throw new Error(
+        `Stale connection epoch ${command.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+      );
+    const binding = this.operatorBinding(command.sessionId);
+    if (!binding) throw new Error(`Session ${command.sessionId} has no active OpenCode binding`);
+    if (
+      binding.threadGeneration !== command.payload.expectedThreadGeneration ||
+      binding.contextEpoch !== command.payload.expectedContextEpoch
+    )
+      throw new Error(
+        `Stale Reset generation ${command.payload.expectedThreadGeneration}/${command.payload.expectedContextEpoch}; current generation is ${binding.threadGeneration}/${binding.contextEpoch}`,
+      );
+
+    const outstanding = (
+      table: "task_dispatches" | "operator_actions" | "delegation_steers" | "delegations",
+      states: readonly string[],
+      column = "state",
+    ) => {
+      const placeholders = states.map(() => "?").join(",");
+      return (
+        this.database
+          .query<{ found: number }, Array<string>>(
+            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND ${column} IN (${placeholders}) LIMIT 1`,
+          )
+          .get(command.sessionId, ...states) !== null
+      );
+    };
+    if (outstanding("task_dispatches", ["pending", "dispatching", "active", "indeterminate"]))
+      throw new Error("Session Reset is blocked by outstanding operator work");
+    if (outstanding("operator_actions", ["pending", "dispatching", "indeterminate"]))
+      throw new Error("Session Reset is blocked by an outstanding operator action");
+    if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
+      throw new Error("Session Reset is blocked by an outstanding delegation steer");
+    if (
+      outstanding(
+        "delegations",
+        ["waiting_terminal", "eligible", "sending", "indeterminate"],
+        "callback_state",
+      )
+    )
+      throw new Error("Session Reset is blocked by an outstanding delegation callback");
+    const pendingSettings = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM voice_session_settings
+        WHERE session_id = ? AND apply_state = 'pending' LIMIT 1
+      `)
+      .get(command.sessionId);
+    if (pendingSettings !== null)
+      throw new Error("Session Reset is blocked by a pending settings update");
+    if (this.operatorSettling()) {
+      const settlingSessionId = this.operatorSettlingSessionId();
+      if (!settlingSessionId || settlingSessionId === command.sessionId)
+        throw new Error("Session Reset is blocked while the operator is settling");
+    }
+    return binding;
   }
 
   private operatorActionRows(): DurableOperatorAction[] {

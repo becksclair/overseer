@@ -38,18 +38,7 @@ function fakeClient(events: unknown[] = []) {
           },
         },
       }),
-      messages: async () => ({
-        data: [
-          {
-            info: {
-              role: "user",
-              agent: OPERATOR_AGENT,
-              model: { providerID: OPERATOR_MODEL.providerID, modelID: OPERATOR_MODEL.modelID },
-            },
-            parts: [],
-          },
-        ],
-      }),
+      messages: async () => ({ data: [] }),
       promptAsync: async () => ({ data: undefined }),
       abort: async () => ({ data: undefined }),
     },
@@ -153,6 +142,21 @@ describe("OpenCode operator", () => {
       expect(String(aggregate.errors[0])).toContain("session.switchModel");
       expect(String(aggregate.errors[1])).toContain("session.delete after preparation failure");
     }
+  });
+
+  test("rejects and removes a newly created operator thread that is not empty", async () => {
+    const client = fakeClient();
+    client.session.messages = async () => ({
+      data: [{ info: { role: "assistant" }, parts: [{ type: "text", text: "stale" }] }],
+    });
+    let deleted = false;
+    client.session.delete = async () => {
+      deleted = true;
+      return { data: true };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.create("voice-1", 2)).rejects.toThrow("is not empty");
+    expect(deleted).toBeTrue();
   });
   test("binds an existing session and reconciles accepted commands", async () => {
     const operator = await OpenCodeOperator.bind(fakeClient(), target);

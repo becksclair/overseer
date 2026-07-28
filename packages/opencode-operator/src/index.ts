@@ -142,7 +142,11 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
     return result;
   }
 
-  static async bind(client: OpencodeClient, target: OperatorTarget): Promise<OpenCodeOperator> {
+  static async bind(
+    client: OpencodeClient,
+    target: OperatorTarget,
+    options: { requireEmpty?: boolean } = {},
+  ): Promise<OpenCodeOperator> {
     const session = dataOrThrow(
       await client.session.get({ sessionID: target.sessionID, directory: target.directory }),
       "session.get",
@@ -166,6 +170,8 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
       }),
       "session.messages",
     );
+    if (options.requireEmpty && messages.length !== 0)
+      throw new Error("new OpenCode operator session is not empty");
     const user = messages.toReversed().find((entry) => entry.info.role === "user");
     if (
       !identityMatches &&
@@ -424,7 +430,7 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
         }),
         "session.switchModel",
       );
-      return await OpenCodeOperator.bind(this.client, target);
+      return await OpenCodeOperator.bind(this.client, target, { requireEmpty: true });
     } catch (error) {
       try {
         dataOrThrow(

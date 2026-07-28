@@ -36,6 +36,12 @@ export type PreparedSession = {
   commit(): void;
   rollback(): void | Promise<void>;
 };
+export type PreparedReset = {
+  binding: OperatorBinding;
+  /** Publishes only recoverable in-process state after the ledger commit. */
+  commit(): void;
+  rollback(): void | Promise<void>;
+};
 export type OpenAiCallRequest = {
   sessionId: string;
   connectionEpoch: number;
@@ -55,6 +61,9 @@ export type ControlServiceOptions = {
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
+  prepareReset?: (
+    command: Extract<CommandEnvelope, { type: "SessionReset" }>,
+  ) => Promise<PreparedReset>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
   applySessionAudioSettings?: (request: {
@@ -380,6 +389,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
               command.payload.throughSequence,
             );
             socket.send(JSON.stringify({ type: "ack", throughSequence }));
+            return;
+          }
+          if (command.type === "SessionReset") {
+            const existing = ledger.commandResult(command);
+            if (existing) {
+              socket.send(
+                JSON.stringify({
+                  type: "command",
+                  commandId: command.commandId,
+                  duplicate: true,
+                  outcome: existing.outcome,
+                }),
+              );
+              return;
+            }
+            if (!options.prepareReset) throw new Error("Session Reset is unavailable");
+            const prepared = await options.prepareReset(command);
+            let result: ReturnType<Ledger["commitSessionReset"]>;
+            try {
+              result = ledger.commitSessionReset(command, prepared.binding);
+            } catch (error) {
+              await prepared.rollback();
+              throw error;
+            }
+            if (result.duplicate) await prepared.rollback();
+            else {
+              try {
+                prepared.commit();
+              } catch (error) {
+                // The durable binding is authoritative; runtime lookup reconciles stale cache state.
+                try {
+                  options.onError?.(error);
+                } catch {
+                  // Diagnostics cannot overturn a durable successful Reset receipt.
+                }
+              }
+            }
+            socket.send(
+              JSON.stringify({
+                type: "command",
+                commandId: command.commandId,
+                duplicate: result.duplicate,
+                outcome: result.outcome,
+              }),
+            );
             return;
           }
           const result = ledger.commitCommand(command, decide, publish);
