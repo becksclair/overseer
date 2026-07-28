@@ -64,6 +64,7 @@ function render() {
   const s = defaults.settings;
   settingsRoot.replaceChildren();
   const form = document.createElement("form");
+  form.className = "settings-form";
   const model = select(
     capabilities.realtime.models.filter((m) => m.selectable).map((m) => m.id),
     s.realtime.model,
@@ -114,6 +115,7 @@ function render() {
   form.append(turnValue);
   const save = document.createElement("button");
   save.type = "submit";
+  save.className = "button--primary";
   save.textContent = "Save defaults";
   form.append(save);
   form.addEventListener("submit", async (event) => {

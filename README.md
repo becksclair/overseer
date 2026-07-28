@@ -241,3 +241,4 @@ The implemented protocol and persistence contract is recorded in [`docs/architec
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
 The implemented settings ownership, persistence, application, and client contract is recorded in [`docs/architecture/settings-control.md`](docs/architecture/settings-control.md).
 The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).
+The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).

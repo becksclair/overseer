@@ -3,17 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#071411" />
+    <meta name="theme-color" content="#f5f2f8" />
     <title>Overseer settings</title>
   </head>
   <body>
     <main id="app">
-      <p class="eyebrow">OVERSEER / SETTINGS</p>
-      <h1>Defaults</h1>
-      <p id="platform">Loading…</p>
+      <header class="page-header">
+        <p class="eyebrow">OVERSEER / SETTINGS</p>
+        <h1>Voice defaults</h1>
+        <p class="page-summary">Configure the model and listening behavior used by new sessions.</p>
+        <p id="platform">Loading…</p>
+      </header>
       <div id="settings"></div>
-      <section class="secondary">
+      <section class="panel secondary">
         <h2>Device gates</h2>
+        <p class="section-copy">Check this device’s audio path and protected credential store.</p>
         <div class="actions">
           <button id="microphone" type="button">Run audio gate</button
           ><button id="secure" type="button">Run Keystore gate</button

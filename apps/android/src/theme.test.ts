@@ -1,0 +1,47 @@
+import { describe, expect, test } from "bun:test";
+import desktopCss from "../../desktop/src/desktop-app.css" with { type: "text" };
+import css from "./style.css" with { type: "text" };
+
+const sharedBaseTokens = [
+  "--color-canvas",
+  "--color-surface",
+  "--color-surface-solid",
+  "--color-surface-muted",
+  "--color-text",
+  "--color-text-muted",
+  "--color-border",
+  "--color-accent",
+  "--color-accent-strong",
+  "--shadow-panel",
+  "--shadow-control",
+  "--radius-panel",
+  "--radius-control",
+] as const;
+
+function themeTokens(source: string) {
+  const tokens: Record<string, string> = {};
+  for (const match of source.matchAll(/^\s*(--(?:color|shadow|radius)-[\w-]+):\s*([^;]+);/gm)) {
+    const name = match[1];
+    const value = match[2];
+    if (name && value) tokens[name] = value.trim();
+  }
+  return tokens;
+}
+
+describe("Android light theme", () => {
+  test("matches the shared renderer token vocabulary", () => {
+    const androidTokens = themeTokens(css);
+    const desktopTokens = themeTokens(desktopCss);
+    for (const token of sharedBaseTokens) {
+      expect(androidTokens[token]).toBeDefined();
+      expect(desktopTokens[token]).toBeDefined();
+    }
+    expect(androidTokens).toMatchSnapshot();
+  });
+
+  test("keeps touch controls and compact layout fallbacks", () => {
+    expect(css).toContain("min-height: 2.7rem");
+    expect(css).toContain("@media (max-width: 24rem)");
+    expect(css).toContain("env(safe-area-inset-top)");
+  });
+});

@@ -1,0 +1,19 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`Android light theme matches the shared renderer token vocabulary 1`] = `
+{
+  "--color-accent": "#6658d8",
+  "--color-accent-strong": "#5147bb",
+  "--color-border": "#ddd7e5",
+  "--color-canvas": "#f5f2f8",
+  "--color-surface": "rgba(255, 255, 255, 0.84)",
+  "--color-surface-muted": "#f3f0f7",
+  "--color-surface-solid": "#fdfcfe",
+  "--color-text": "#2f2838",
+  "--color-text-muted": "#776f81",
+  "--radius-control": "0.8rem",
+  "--radius-panel": "1.35rem",
+  "--shadow-control": "0 9px 24px rgba(82, 70, 163, 0.17)",
+  "--shadow-panel": "0 18px 52px rgba(73, 57, 101, 0.1)",
+}
+`;
