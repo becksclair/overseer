@@ -8,6 +8,7 @@ import type {
   OperatorTarget,
   OperatorThinkingEffort,
 } from "@overseer/opencode-operator";
+import type { ContextSnapshot, VoiceSettings } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
@@ -298,7 +299,12 @@ class Inbox {
 }
 
 class FakeOpenAiRealtime {
-  readonly created: Array<{ voiceSessionId: string; sdp: string }> = [];
+  readonly created: Array<{
+    voiceSessionId: string;
+    sdp: string;
+    settings?: VoiceSettings;
+    contextSnapshot: ContextSnapshot;
+  }> = [];
   readonly outputs: Array<{
     voiceSessionId: string;
     providerSessionId: string;
@@ -317,7 +323,12 @@ class FakeOpenAiRealtime {
   }> = [];
   #wake: (() => void) | undefined;
 
-  async createCall(input: { voiceSessionId: string; sdp: string }) {
+  async createCall(input: {
+    voiceSessionId: string;
+    sdp: string;
+    settings?: VoiceSettings;
+    contextSnapshot: ContextSnapshot;
+  }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
     this.activeSessions.add(input.voiceSessionId);
     this.created.push(input);
@@ -381,7 +392,12 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     this.#release = resolve;
   });
 
-  override async createCall(input: { voiceSessionId: string; sdp: string }) {
+  override async createCall(input: {
+    voiceSessionId: string;
+    sdp: string;
+    settings?: VoiceSettings;
+    contextSnapshot: ContextSnapshot;
+  }) {
     this.enteredCreate = true;
     await this.#gate;
     return await super.createCall(input);
@@ -511,6 +527,14 @@ describe("operator runtime", () => {
           },
         },
       ]);
+      expect(openAiRealtime.created).toHaveLength(1);
+      expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
+        voiceSessionId: "voice-1",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        dialogue: [],
+        tasks: [],
+      });
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -572,7 +596,77 @@ describe("operator runtime", () => {
         }),
       });
       expect(currentResponse.status).toBe(200);
+      expect(openAiRealtime.created).toHaveLength(2);
+      expect(openAiRealtime.created[0]!.contextSnapshot.snapshotId).not.toBe(
+        openAiRealtime.created[1]!.contextSnapshot.snapshotId,
+      );
+      expect(openAiRealtime.created[1]!.contextSnapshot.voiceSessionId).toBe("voice-1");
       resumed.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("closes a provider call if Reset fences its captured startup context during creation", async () => {
+    const openAiRealtime = new DeferredCreateOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      const staleRequest = fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await until(() => openAiRealtime.enteredCreate);
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+      expect(await inbox.type("command")).toMatchObject({
+        outcome: { reset: { threadGeneration: 2, contextEpoch: 2 } },
+      });
+      openAiRealtime.releaseCreate();
+      expect((await staleRequest).status).toBe(400);
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+      expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
+        threadGeneration: 1,
+        contextEpoch: 1,
+      });
+      expect(runtime.ledger.operatorBinding("voice-1")).toMatchObject({
+        threadGeneration: 2,
+        contextEpoch: 2,
+      });
+
+      const current = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(current.status).toBe(200);
+      expect(openAiRealtime.created[1]!.contextSnapshot).toMatchObject({
+        threadGeneration: 2,
+        contextEpoch: 2,
+        dialogue: [],
+        tasks: [],
+      });
+      inbox.socket.close();
     } finally {
       await runtime.close();
     }
@@ -643,6 +737,75 @@ describe("operator runtime", () => {
       expect(await duplicate.json()).toEqual({ closed: false });
       expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
       resumed.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("recaptures current context when a call is recreated on the same control epoch", async () => {
+    const operator = new FakeOperator();
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime,
+    });
+    const call = (connectionEpoch: number) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
+      });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      expect((await call(session.connectionEpoch)).status).toBe(200);
+      expect(openAiRealtime.created[0]!.contextSnapshot.dialogue).toEqual([]);
+
+      const ended = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
+      });
+      expect(ended.status).toBe(200);
+      inbox.socket.send(
+        JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "between-calls")),
+      );
+      await until(() => operator.actions.length === 1);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "between-calls-text",
+        sessionID: operator.target.sessionID,
+        messageID: "between-calls-message",
+        text: "New context",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "between-calls-idle",
+        sessionID: operator.target.sessionID,
+      });
+      await until(
+        () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCompleted",
+      );
+
+      expect((await call(session.connectionEpoch)).status).toBe(200);
+      expect(openAiRealtime.created).toHaveLength(2);
+      expect(openAiRealtime.created[1]!.contextSnapshot.snapshotId).not.toBe(
+        openAiRealtime.created[0]!.contextSnapshot.snapshotId,
+      );
+      expect(openAiRealtime.created[1]!.contextSnapshot).toMatchObject({
+        dialogue: [{ role: "assistant", text: "New context" }],
+        tasks: [{ status: "completed", title: "Report readiness", summary: "New context" }],
+      });
+      inbox.socket.close();
     } finally {
       await runtime.close();
     }
@@ -1244,9 +1407,11 @@ describe("operator runtime", () => {
     }
 
     const resumedOperator = new FakeOperator("opencode-a");
+    const resumedOpenAi = new FakeOpenAiRealtime();
     const secondRuntime = await createOperatorRuntime({
       operators: managerFor(resumedOperator),
       ledger,
+      openAiRealtime: resumedOpenAi,
     });
     try {
       const resumed = await Inbox.open(`ws://127.0.0.1:${secondRuntime.port}/v1/control`);
@@ -1269,6 +1434,30 @@ describe("operator runtime", () => {
       await until(() => resumedOperator.actions.length === 1);
       expect(ledger.operatorBinding("voice-a")?.opencodeSessionId).toBe("opencode-a");
       await complete(resumedOperator, "voice-a", "message-a2", "A resumed");
+      const call = await fetch(`http://127.0.0.1:${secondRuntime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-a",
+          connectionEpoch: resumedSession.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(call.status).toBe(200);
+      expect(resumedOpenAi.created).toHaveLength(1);
+      expect(resumedOpenAi.created[0]!.contextSnapshot).toMatchObject({
+        voiceSessionId: "voice-a",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        dialogue: [
+          { role: "assistant", text: "A resumed" },
+          { role: "assistant", text: "A ready" },
+        ],
+        tasks: [
+          { status: "completed", title: "Report readiness", summary: "A resumed" },
+          { status: "completed", title: "Report readiness", summary: "A ready" },
+        ],
+      });
       resumed.socket.close();
     } finally {
       await secondRuntime.close();

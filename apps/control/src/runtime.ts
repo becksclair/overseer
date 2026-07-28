@@ -3,6 +3,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   operatorThinkingEffortSchema,
   type CommandEnvelope,
+  type ContextSnapshot,
   type EventEnvelope,
   type VoiceAudioSettings,
   type VoiceSettings,
@@ -44,6 +45,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       sdp: string;
       settings?: VoiceSettings;
+      contextSnapshot: ContextSnapshot;
     }): Promise<{ answerSdp: string; providerSessionId: string }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -860,14 +862,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const binding = ledger.operatorBinding(sessionId);
+            if (!binding)
+              throw new Error(`Voice session ${sessionId} has no active OpenCode binding`);
+            const snapshotRequest = {
+              snapshotId: `openai-startup:${crypto.randomUUID()}`,
+              voiceSessionId: sessionId,
+              connectionEpoch,
+              expectedThreadGeneration: binding.threadGeneration,
+              expectedContextEpoch: binding.contextEpoch,
+            };
+            const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
             const settings = ledger.sessionSettings(sessionId);
             const call = await options.openAiRealtime!.createCall({
               voiceSessionId: sessionId,
               sdp,
               settings: settings.desired,
+              contextSnapshot: initialContext,
             });
             try {
-              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              ledger.restoreContextSnapshot(snapshotRequest);
             } catch (error) {
               options.openAiRealtime!.closeCall(sessionId);
               throw error;

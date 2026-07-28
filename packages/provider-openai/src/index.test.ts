@@ -1,13 +1,49 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { DEFAULT_VOICE_SETTINGS, type ContextSnapshot } from "@overseer/protocol";
 import {
   createBargeInController,
   MAX_STEER_INSTRUCTION_CHARS,
   OpenAiRealtimeGateway,
   parseRealtimeEvent,
+  REALTIME_INSTRUCTIONS,
   REALTIME_TOOLS,
   sidebandUrl,
 } from "./index.ts";
+
+function contextSnapshot(
+  voiceSessionId: string,
+  overrides: Partial<ContextSnapshot> = {},
+): ContextSnapshot {
+  return {
+    schemaVersion: 1,
+    snapshotId: `snapshot-${voiceSessionId}`,
+    voiceSessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    capturedThroughSequence: 0,
+    tag: "overseer_context_snapshot",
+    possiblyStale: true,
+    dialogue: [],
+    tasks: [],
+    metrics: {
+      dialogue: {
+        maxItems: 12,
+        maxUtf8Bytes: 12_000,
+        includedItems: 0,
+        includedUtf8Bytes: 0,
+        truncatedItems: 0,
+      },
+      tasks: {
+        maxItems: 8,
+        maxUtf8Bytes: 4_000,
+        includedItems: 0,
+        includedUtf8Bytes: 0,
+        truncatedItems: 0,
+      },
+    },
+    ...overrides,
+  };
+}
 
 describe("OpenAI realtime transport", () => {
   test("uses protocol events for barge-in", () => {
@@ -461,7 +497,7 @@ describe("OpenAI realtime transport", () => {
       providerSessionId: "settings_call",
       audio,
     });
-    await Bun.sleep(1);
+    await Bun.sleep(5);
     expect(sockets[0].sent[0]).toMatchObject({
       type: "session.update",
       session: { audio },
@@ -489,7 +525,7 @@ describe("OpenAI realtime transport", () => {
       providerSessionId: "settings_call",
       audio: secondAudio,
     });
-    await Bun.sleep(1);
+    await Bun.sleep(5);
     expect(sockets[1].sent[1]).toMatchObject({
       type: "session.update",
       session: { audio: secondAudio },
@@ -501,6 +537,298 @@ describe("OpenAI realtime transport", () => {
       }),
     });
     await expect(secondApply).resolves.toBeUndefined();
+    gateway.closeAll();
+  });
+
+  test("injects validated stale context in chronological order and waits for acknowledgements", async () => {
+    const sockets: any[] = [];
+    const snapshot = {
+      schemaVersion: 1 as const,
+      snapshotId: "snap-1",
+      voiceSessionId: "ctx-voice",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      capturedThroughSequence: 3,
+      tag: "overseer_context_snapshot" as const,
+      possiblyStale: true as const,
+      dialogue: [
+        { sequence: 3, role: "assistant" as const, text: "new" },
+        { sequence: 2, role: "user" as const, text: "old" },
+      ],
+      tasks: [{ sequence: 4, status: "active" as const, title: "Build", summary: "Run tests" }],
+      metrics: {
+        dialogue: {
+          maxItems: 12 as const,
+          maxUtf8Bytes: 12_000 as const,
+          includedItems: 2,
+          includedUtf8Bytes: 6,
+          truncatedItems: 0,
+        },
+        tasks: {
+          maxItems: 8 as const,
+          maxUtf8Bytes: 4_000 as const,
+          includedItems: 1,
+          includedUtf8Bytes: 14,
+          truncatedItems: 0,
+        },
+      },
+    };
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      reconnectMinMs: 0,
+      reconnectMaxMs: 0,
+      fetch: async (_url, init) => {
+        const session = JSON.parse(String((init!.body as FormData).get("session")));
+        expect(session.instructions).toContain("overseer_context_snapshot");
+        expect(session.instructions).toContain('"status":"active"');
+        expect(session.instructions).toContain('"title":"Build"');
+        expect(session.instructions).not.toContain("snap-1");
+        expect(session.instructions).not.toContain('"sequence"');
+        expect(session.instructions).not.toContain("includedItems");
+        return new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/calls/context" },
+        });
+      },
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            socket.sent.push(JSON.parse(value));
+          },
+          close() {
+            socket.onclose?.();
+          },
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    const creating = gateway.createCall({
+      voiceSessionId: "ctx-voice",
+      sdp: "v=0",
+      contextSnapshot: snapshot,
+    });
+    await Bun.sleep(5);
+    expect(sockets[0]?.sent[0]?.item?.content[0].text).toBe("old");
+    expect(sockets[0].sent[0].item).toMatchObject({
+      role: "user",
+      content: [{ type: "input_text", text: "old" }],
+    });
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "error",
+        error: { event_id: "unrelated", message: "unrelated" },
+      }),
+    });
+    sockets[0].onmessage?.({
+      data: JSON.stringify({ type: "conversation.item.created", item: { id: "wrong" } }),
+    });
+    await Bun.sleep(1);
+    expect(sockets[0].sent).toHaveLength(1);
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "conversation.item.created",
+        item: { id: sockets[0].sent[0].item.id },
+      }),
+    });
+    await Bun.sleep(5);
+    expect(sockets[0].sent[1].item).toMatchObject({
+      role: "assistant",
+      content: [{ type: "output_text", text: "new" }],
+    });
+    expect(sockets[0].sent.some((event: any) => event.type === "response.create")).toBeFalse();
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "conversation.item.added",
+        item: { id: sockets[0].sent[1].item.id },
+      }),
+    });
+    await expect(creating).resolves.toMatchObject({ providerSessionId: "context" });
+    expect(gateway.forceTransportDropForTest("ctx-voice")).toBeTrue();
+    await Bun.sleep(5);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].sent).toEqual([]);
+    gateway.closeAll();
+  });
+
+  test("keeps empty context silent and rejects a cross-session snapshot before creating a call", async () => {
+    let posts = 0;
+    const sockets: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async (_url, init) => {
+        posts += 1;
+        const session = JSON.parse(String((init!.body as FormData).get("session")));
+        expect(session.instructions).toBe(REALTIME_INSTRUCTIONS);
+        return new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/calls/empty_context" },
+        });
+      },
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            socket.sent.push(JSON.parse(value));
+          },
+          close() {
+            socket.onclose?.();
+          },
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "empty-voice",
+        sdp: "v=0",
+        contextSnapshot: contextSnapshot("empty-voice"),
+      }),
+    ).resolves.toMatchObject({ providerSessionId: "empty_context" });
+    expect(sockets[0].sent).toEqual([]);
+    gateway.closeCall("empty-voice");
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "other-voice",
+        sdp: "v=0",
+        contextSnapshot: contextSnapshot("wrong-voice"),
+      }),
+    ).rejects.toThrow("voice session mismatch");
+    expect(posts).toBe(1);
+    gateway.closeAll();
+  });
+
+  test("fences concurrent creation and does not resurrect a call cancelled during its POST", async () => {
+    let posts = 0;
+    let release: (() => void) | undefined;
+    const fetchGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () => {
+        posts += 1;
+        await fetchGate;
+        return new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/calls/concurrent_context" },
+        });
+      },
+      socketFactory: () => {
+        const socket: any = { send() {}, close() {} };
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    const first = gateway.createCall({
+      voiceSessionId: "concurrent-voice",
+      sdp: "v=0",
+      contextSnapshot: contextSnapshot("concurrent-voice"),
+    });
+    await Bun.sleep(1);
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "concurrent-voice",
+        sdp: "v=0",
+        contextSnapshot: contextSnapshot("concurrent-voice"),
+      }),
+    ).rejects.toThrow("already has an active call");
+    expect(posts).toBe(1);
+    gateway.closeAll();
+    release?.();
+    await expect(first).rejects.toThrow("creation was cancelled");
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "concurrent-voice",
+        sdp: "v=0",
+        contextSnapshot: contextSnapshot("concurrent-voice"),
+      }),
+    ).resolves.toMatchObject({ providerSessionId: "concurrent_context" });
+    expect(posts).toBe(2);
+    gateway.closeAll();
+  });
+
+  test("poisons an unpublished call when startup delivery becomes ambiguous", async () => {
+    let posts = 0;
+    const sockets: any[] = [];
+    const snapshot = contextSnapshot("drop-voice", {
+      capturedThroughSequence: 1,
+      dialogue: [{ sequence: 1, role: "user", text: "hello" }],
+      metrics: {
+        dialogue: {
+          maxItems: 12,
+          maxUtf8Bytes: 12_000,
+          includedItems: 1,
+          includedUtf8Bytes: 5,
+          truncatedItems: 0,
+        },
+        tasks: {
+          maxItems: 8,
+          maxUtf8Bytes: 4_000,
+          includedItems: 0,
+          includedUtf8Bytes: 0,
+          truncatedItems: 0,
+        },
+      },
+    });
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      reconnectMinMs: 0,
+      reconnectMaxMs: 0,
+      fetch: async () => {
+        posts += 1;
+        return new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: `/calls/drop_${posts}` },
+        });
+      },
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            socket.sent.push(JSON.parse(value));
+          },
+          close() {
+            socket.onclose?.();
+          },
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    const creating = gateway.createCall({
+      voiceSessionId: "drop-voice",
+      sdp: "v=0",
+      contextSnapshot: snapshot,
+    });
+    await Bun.sleep(5);
+    expect(sockets[0].sent).toHaveLength(1);
+    sockets[0].close();
+    await expect(creating).rejects.toThrow("closed during context injection");
+    await Bun.sleep(5);
+    expect(sockets).toHaveLength(1);
+
+    const retry = gateway.createCall({
+      voiceSessionId: "drop-voice",
+      sdp: "v=0",
+      contextSnapshot: snapshot,
+    });
+    await Bun.sleep(5);
+    const retryItem = sockets[1].sent[0].item.id;
+    sockets[1].onmessage?.({
+      data: JSON.stringify({ type: "conversation.item.created", item: { id: retryItem } }),
+    });
+    await expect(retry).resolves.toMatchObject({ providerSessionId: "drop_2" });
+    expect(posts).toBe(2);
     gateway.closeAll();
   });
 });
