@@ -7,10 +7,23 @@ import {
   parseCommandEnvelope,
   parseEventEnvelope,
   selectableVoiceSettingsSchema,
+  TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
+  taskSteerTranscriptTailSchema,
   voiceUpdateBatchSchema,
   voiceUpdateProjectionRequestSchema,
   voiceSettingsSchema,
 } from "./index.ts";
+
+function transcriptTailMetrics(includedItems: number, includedUtf8Bytes: number) {
+  return {
+    maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+    maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+    maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
+    includedItems,
+    includedUtf8Bytes,
+    truncatedItems: 0,
+  };
+}
 
 describe("voice update projection contract", () => {
   const request = {
@@ -260,6 +273,115 @@ describe("context snapshot contract", () => {
   });
 });
 
+describe("task steer transcript tail contract", () => {
+  const baseTail = {
+    schemaVersion: 1,
+    tag: "task_steer_transcript_tail",
+    untrusted: true,
+    possiblyStale: true,
+    ingestionPolicy: "exclude",
+    order: "chronological",
+  } as const;
+
+  test("accepts empty and chronological content tails", () => {
+    expect(
+      taskSteerTranscriptTailSchema.parse({
+        ...baseTail,
+        items: [],
+        metrics: transcriptTailMetrics(0, 0),
+      }).items,
+    ).toEqual([]);
+    expect(
+      taskSteerTranscriptTailSchema.parse({
+        ...baseTail,
+        items: [
+          { role: "user", text: "hello" },
+          { role: "assistant", text: "world" },
+        ],
+        metrics: transcriptTailMetrics(2, 10),
+      }).items,
+    ).toEqual([
+      { role: "user", text: "hello" },
+      { role: "assistant", text: "world" },
+    ]);
+  });
+
+  test("rejects dishonest metrics, byte caps, and extra fields", () => {
+    const valid = {
+      ...baseTail,
+      items: [{ role: "user", text: "hello" }],
+      metrics: transcriptTailMetrics(1, 5),
+    };
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        metrics: transcriptTailMetrics(2, 5),
+      }),
+    ).toThrow("includedItems does not match");
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        metrics: transcriptTailMetrics(1, 4),
+      }),
+    ).toThrow("includedUtf8Bytes does not match");
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        items: [{ role: "user", text: "é".repeat(1_001) }],
+        metrics: transcriptTailMetrics(1, 2_002),
+      }),
+    ).toThrow("maxItemUtf8Bytes");
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        items: Array.from({ length: 7 }, () => ({ role: "user", text: "" })),
+        metrics: transcriptTailMetrics(7, 0),
+      }),
+    ).toThrow();
+    expect(() => taskSteerTranscriptTailSchema.parse({ ...valid, extra: true })).toThrow();
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        items: Array.from({ length: 6 }, () => ({
+          role: "user",
+          text: "a".repeat(1_000),
+        })),
+        metrics: transcriptTailMetrics(6, 6_000),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      taskSteerTranscriptTailSchema.parse({
+        ...valid,
+        items: Array.from({ length: 6 }, () => ({
+          role: "user",
+          text: "a".repeat(1_001),
+        })),
+        metrics: transcriptTailMetrics(6, 6_006),
+      }),
+    ).toThrow("maxUtf8Bytes");
+  });
+
+  test("accepts only the TaskSteer transcript-tail request flag", () => {
+    const command = parseCommandEnvelope({
+      ...base,
+      commandId: "steer-command",
+      taskId: "task-1",
+      type: "TaskSteer",
+      payload: { instruction: "continue", includeTranscriptTail: true },
+    });
+    expect(command).toMatchObject({ payload: { includeTranscriptTail: true } });
+    expect(() =>
+      parseCommandEnvelope({
+        ...base,
+        commandId: "steer-with-tail",
+        taskId: "task-1",
+        type: "TaskSteer",
+        payload: { instruction: "continue", transcriptTail: {} },
+      }),
+    ).toThrow();
+  });
+});
+
 const base = {
   protocolVersion: 1,
   sessionId: "session-1",
@@ -332,7 +454,11 @@ describe("protocol envelopes", () => {
       },
     ]) {
       expect(() =>
-        parseCommandEnvelope({ ...base, ...command, commandId: `command-${command.type}` }),
+        parseCommandEnvelope({
+          ...base,
+          ...command,
+          commandId: `command-${command.type}`,
+        }),
       ).toThrow("requires taskId");
     }
   });
@@ -377,7 +503,10 @@ describe("protocol envelopes", () => {
       commandId: "question-command",
       taskId: "task-1",
       type: "QuestionRespond",
-      payload: { questionId: "question-1", answers: [["A", "B"], ["custom answer"]] },
+      payload: {
+        questionId: "question-1",
+        answers: [["A", "B"], ["custom answer"]],
+      },
     });
     expect(command.payload).toEqual({
       questionId: "question-1",
@@ -414,7 +543,10 @@ describe("voice settings contract", () => {
     for (const settings of [
       {
         ...DEFAULT_VOICE_SETTINGS,
-        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "invented-realtime" },
+        realtime: {
+          ...DEFAULT_VOICE_SETTINGS.realtime,
+          model: "invented-realtime",
+        },
       },
       {
         ...DEFAULT_VOICE_SETTINGS,
@@ -439,7 +571,11 @@ describe("voice settings contract", () => {
           audio: {
             input: {
               noise_reduction: null,
-              turn_detection: { type: "semantic_vad", eagerness: "low", threshold: 0.5 },
+              turn_detection: {
+                type: "semantic_vad",
+                eagerness: "low",
+                threshold: 0.5,
+              },
             },
           },
         },
@@ -461,7 +597,10 @@ describe("voice settings contract", () => {
 
   test("validates the shared daemon response shape", () => {
     expect(
-      defaultSettingsRecordSchema.parse({ revision: 1, settings: DEFAULT_VOICE_SETTINGS }),
+      defaultSettingsRecordSchema.parse({
+        revision: 1,
+        settings: DEFAULT_VOICE_SETTINGS,
+      }),
     ).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
   });
 });

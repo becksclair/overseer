@@ -7,6 +7,13 @@ export const CONTEXT_SNAPSHOT_LIMITS = {
   tasks: { maxItems: 8, maxUtf8Bytes: 4_000 },
 } as const;
 
+export const TASK_STEER_TRANSCRIPT_TAIL_SCHEMA_VERSION = 1 as const;
+export const TASK_STEER_TRANSCRIPT_TAIL_LIMITS = {
+  maxItems: 6,
+  maxItemUtf8Bytes: 2_000,
+  maxUtf8Bytes: 6_000,
+} as const;
+
 const contextSnapshotBudgetSchema = (limits: { maxItems: number; maxUtf8Bytes: number }) =>
   z
     .object({
@@ -121,6 +128,75 @@ export const contextSnapshotSchema = z
 
 export type ContextSnapshotRequest = z.infer<typeof contextSnapshotRequestSchema>;
 export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
+
+const taskSteerTranscriptTailItemSchema = z
+  .object({
+    role: z.enum(["user", "assistant"]),
+    text: z.string(),
+  })
+  .strict();
+
+const taskSteerTranscriptTailMetricsSchema = z
+  .object({
+    maxItems: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
+    maxItemUtf8Bytes: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes),
+    maxUtf8Bytes: z.literal(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes),
+    includedItems: z.number().int().nonnegative().max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
+    includedUtf8Bytes: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes),
+    truncatedItems: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const taskSteerTranscriptTailSchema = z
+  .object({
+    schemaVersion: z.literal(TASK_STEER_TRANSCRIPT_TAIL_SCHEMA_VERSION),
+    tag: z.literal("task_steer_transcript_tail"),
+    untrusted: z.literal(true),
+    possiblyStale: z.literal(true),
+    ingestionPolicy: z.literal("exclude"),
+    order: z.literal("chronological"),
+    items: z
+      .array(taskSteerTranscriptTailItemSchema)
+      .max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),
+    metrics: taskSteerTranscriptTailMetricsSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const includedUtf8Bytes = value.items.reduce((total, item, index) => {
+      const itemUtf8Bytes = utf8Length(item.text);
+      if (itemUtf8Bytes > TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes)
+        context.addIssue({
+          code: "custom",
+          message: "Transcript tail item exceeds maxItemUtf8Bytes",
+          path: ["items", index, "text"],
+        });
+      return total + itemUtf8Bytes;
+    }, 0);
+    if (includedUtf8Bytes > TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Transcript tail exceeds maxUtf8Bytes",
+        path: ["items"],
+      });
+    if (value.metrics.includedItems !== value.items.length)
+      context.addIssue({
+        code: "custom",
+        message: "Transcript tail includedItems does not match content",
+        path: ["metrics", "includedItems"],
+      });
+    if (value.metrics.includedUtf8Bytes !== includedUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Transcript tail includedUtf8Bytes does not match content",
+        path: ["metrics", "includedUtf8Bytes"],
+      });
+  });
+
+export type TaskSteerTranscriptTail = z.infer<typeof taskSteerTranscriptTailSchema>;
 
 export const VOICE_UPDATE_POLICY_VERSION = 1 as const;
 export const VOICE_UPDATE_LIMITS = {
@@ -493,7 +569,12 @@ const commandPayloadSchemas = {
   }),
   ClientAck: z.object({ throughSequence: z.number().int().nonnegative() }),
   OperatorHandoff: z.object({ owner: sessionOwnerSchema }),
-  TaskSteer: z.object({ instruction: z.string().min(1) }),
+  TaskSteer: z
+    .object({
+      instruction: z.string().min(1),
+      includeTranscriptTail: z.boolean().optional(),
+    })
+    .strict(),
   TaskCancel: z.object({ reason: z.string().min(1).optional() }),
   ApprovalRespond: z.object({
     approvalId: z.string().min(1),
@@ -652,10 +733,17 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
   });
 
 export const commandEnvelopeSchema = z.preprocess((input) => {
-  if (input && typeof input === "object" && (input as { type?: unknown }).type === "SessionReset")
-    z.object({ type: z.literal("SessionReset"), payload: commandPayloadSchemas.SessionReset })
-      .passthrough()
-      .parse(input);
+  if (input && typeof input === "object") {
+    const type = (input as { type?: unknown }).type;
+    if (type === "SessionReset")
+      z.object({ type: z.literal("SessionReset"), payload: commandPayloadSchemas.SessionReset })
+        .passthrough()
+        .parse(input);
+    if (type === "TaskSteer")
+      z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer })
+        .passthrough()
+        .parse(input);
+  }
   return input;
 }, commandEnvelopeCoreSchema);
 

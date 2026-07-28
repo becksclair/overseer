@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
-import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { DEFAULT_VOICE_SETTINGS, TASK_STEER_TRANSCRIPT_TAIL_LIMITS } from "@overseer/protocol";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 
 const temporaryDirectories: string[] = [];
@@ -382,6 +382,181 @@ describe("SQLite ledger", () => {
     ledger = new Ledger(path);
     expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
     ledger.close();
+  });
+
+  test("materializes a bounded immutable TaskSteer transcript tail at commit", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-tail"),
+    );
+    for (let index = 0; index < 8; index += 1)
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `dialogue-${index}`,
+        source: index % 2 === 0 ? "desktop" : "openai",
+        ingestionPolicy: "eligible",
+        type: index % 2 === 0 ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: {
+          turnId: `turn-${index}`,
+          text: index === 7 ? "🧪".repeat(1_000) : `dialogue ${index}`,
+        },
+      });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "excluded-question",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "excluded-task",
+      type: "TaskQuestion",
+      payload: {
+        questionId: "SECRET_QUESTION_ID",
+        prompt: "SECRET_QUESTION_PROMPT",
+        questions: [
+          {
+            header: "Secret",
+            question: "SECRET_QUESTION",
+            options: [],
+          },
+        ],
+      },
+    });
+
+    ledger.commitCommand(
+      command(epoch, { payload: { instruction: "Build it", includeTranscriptTail: true } }),
+    );
+    const first = ledger.recoverTaskDispatches()[0]!;
+    expect(first.transcriptTail?.items.map((item) => item.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    expect(first.transcriptTail?.items.slice(0, -1).map((item) => item.text)).toEqual([
+      "dialogue 2",
+      "dialogue 3",
+      "dialogue 4",
+      "dialogue 5",
+      "dialogue 6",
+    ]);
+    expect(new TextEncoder().encode(first.transcriptTail!.items.at(-1)!.text).byteLength).toBe(
+      TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+    );
+    expect(first.transcriptTail?.metrics).toEqual({
+      ...TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
+      includedItems: 6,
+      includedUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes + 50,
+      truncatedItems: 3,
+    });
+    expect(JSON.stringify(first.transcriptTail)).not.toContain("SECRET_");
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "dialogue-after-commit",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "later", text: "must not alter the materialized tail" },
+    });
+    expect(ledger.recoverTaskDispatches()[0]?.transcriptTail).toEqual(first.transcriptTail);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.recoverTaskDispatches()[0]?.transcriptTail).toEqual(first.transcriptTail);
+    ledger.close();
+  });
+
+  test("fences requested TaskSteer tails to the active Reset context", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-before-reset"),
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "before-reset-tail",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "before", text: "SECRET_PRE_RESET" },
+    });
+    ledger.commitSessionReset(
+      resetCommand(epoch),
+      operatorBinding("session-1", "opencode-after-reset", 2, 2),
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "after-reset-tail",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "after", text: "current context" },
+    });
+    ledger.commitCommand(
+      command(epoch, { payload: { instruction: "Continue", includeTranscriptTail: true } }),
+    );
+    const dispatch = ledger.recoverTaskDispatches()[0]!;
+    expect(dispatch.transcriptTail?.items).toEqual([{ role: "user", text: "current context" }]);
+    expect(JSON.stringify(dispatch.transcriptTail)).not.toContain("SECRET_PRE_RESET");
+    ledger.close();
+  });
+
+  test("distinguishes omitted, empty, and unavailable TaskSteer tails atomically", () => {
+    const omittedPath = databasePath();
+    let omitted = new Ledger(omittedPath);
+    const omittedEpoch = omitted.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-omitted"),
+    );
+    omitted.commitCommand(command(omittedEpoch));
+    expect(omitted.recoverTaskDispatches()[0]?.transcriptTail).toBeUndefined();
+    omitted.database.exec("PRAGMA user_version = 10");
+    omitted.close();
+    omitted = new Ledger(omittedPath);
+    expect(omitted.recoverTaskDispatches()[0]?.transcriptTail).toBeUndefined();
+    expect(
+      omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(11);
+    omitted.close();
+
+    const empty = new Ledger(":memory:");
+    const emptyEpoch = empty.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-empty"),
+    );
+    empty.commitCommand(
+      command(emptyEpoch, { payload: { instruction: "Continue", includeTranscriptTail: true } }),
+    );
+    expect(empty.recoverTaskDispatches()[0]?.transcriptTail?.items).toEqual([]);
+    empty.close();
+
+    const unavailable = new Ledger(":memory:");
+    const unavailableEpoch = unavailable.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-unavailable"),
+    );
+    unavailable.database.exec(`
+      UPDATE operator_thread_bindings SET context_start_sequence = NULL
+      WHERE voice_session_id = 'session-1' AND status = 'active';
+    `);
+    expect(() =>
+      unavailable.commitCommand(
+        command(unavailableEpoch, {
+          payload: { instruction: "Continue", includeTranscriptTail: true },
+        }),
+      ),
+    ).toThrow("transcript boundary is unavailable");
+    expect(unavailable.replay("session-1", 0).events).toEqual([]);
+    expect(unavailable.recoverTaskDispatches()).toEqual([]);
+    unavailable.close();
   });
 
   test("persists validated defaults and per-session settings with revision fencing", () => {

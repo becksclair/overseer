@@ -1084,6 +1084,67 @@ describe("operator runtime", () => {
     }
   });
 
+  test("dispatches the atomically materialized TaskSteer transcript tail", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      await new Promise<void>((resolve) =>
+        socket.addEventListener("open", () => resolve(), { once: true }),
+      );
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-tail",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await nextMessage(socket);
+      await until(() => runtime.ledger.replay("voice-tail", 0).events.length === 1);
+      runtime.ledger.appendEvent("voice-tail", session.connectionEpoch, {
+        eventId: "tail-user",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: "tail-turn", text: "Keep the package manager constraint" },
+      });
+      socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "voice-tail",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
+          eventId: "tail-steer-event",
+          commandId: "tail-steer-command",
+          taskId: "tail-task",
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "TaskSteer",
+          payload: { instruction: "Continue the plan", includeTranscriptTail: true },
+        }),
+      );
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: "Continue the plan",
+        commandId: "tail-steer-command",
+        transcriptTail: {
+          schemaVersion: 1,
+          untrusted: true,
+          possiblyStale: true,
+          ingestionPolicy: "exclude",
+          order: "chronological",
+          items: [{ role: "user", text: "Keep the package manager constraint" }],
+        },
+      });
+      socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("routes two sessions to exclusive threads and resumes the recorded thread after restart", async () => {
     const ledger = new Ledger(":memory:");
     const firstManager = managerFor(new FakeOperator("opencode-a"));

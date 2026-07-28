@@ -5,10 +5,12 @@ import {
   DEFAULT_VOICE_SETTINGS,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
+  TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
+  taskSteerTranscriptTailSchema,
   voiceUpdateBatchSchema,
   voiceUpdateProjectionRequestSchema,
   parseCommandEnvelope,
@@ -22,6 +24,7 @@ import {
   type CommandEnvelope,
   type ContextSnapshot,
   type ContextSnapshotRequest,
+  type TaskSteerTranscriptTail,
   type VoiceUpdate,
   type VoiceUpdateBatch,
   type Event,
@@ -30,7 +33,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -143,6 +146,7 @@ type TaskDispatchRow = {
   task_id: string;
   connection_epoch: number;
   instruction: string;
+  transcript_tail_json: string | null;
   state: TaskDispatchState;
   last_error: string | null;
   created_at: string;
@@ -192,6 +196,7 @@ export type TaskDispatch = {
   taskId: string;
   connectionEpoch: number;
   instruction: string;
+  transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
   createdAt: string;
@@ -442,6 +447,22 @@ export class Ledger {
     if (version < 8) this.migrateVoiceSettings();
     if (version < 9) this.migrateContextSnapshots();
     if (version < 10) this.migrateVoiceProjection();
+    if (version < 11) this.migrateTaskSteerTranscriptTail();
+  }
+
+  private migrateTaskSteerTranscriptTail(): void {
+    this.transaction(() => {
+      const columns = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(task_dispatches)")
+        .all();
+      if (!columns.some((column) => column.name === "transcript_tail_json"))
+        this.database.exec(`
+          ALTER TABLE task_dispatches
+          ADD COLUMN transcript_tail_json TEXT
+            CHECK (transcript_tail_json IS NULL OR json_valid(transcript_tail_json));
+        `);
+      this.database.exec("PRAGMA user_version = 11");
+    });
   }
 
   private migrateVoiceProjection(): void {
@@ -1323,6 +1344,13 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
+      const transcriptTail =
+        command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+          ? this.buildTaskSteerTranscriptTailInside(
+              command.sessionId,
+              commandSession.last_event_sequence,
+            )
+          : undefined;
 
       const events =
         command.type === "HistoryDeleteSession"
@@ -1387,8 +1415,9 @@ export class Ledger {
         this.database
           .query(`
           INSERT INTO task_dispatches
-            (command_id, session_id, task_id, connection_epoch, instruction, state, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            (command_id, session_id, task_id, connection_epoch, instruction,
+             transcript_tail_json, state, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
         `)
           .run(
             command.commandId,
@@ -1396,6 +1425,7 @@ export class Ledger {
             taskId,
             command.connectionEpoch,
             command.payload.instruction,
+            transcriptTail ? JSON.stringify(transcriptTail) : null,
             completedAt,
             completedAt,
           );
@@ -2384,12 +2414,17 @@ export class Ledger {
   }
 
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
+    const transcriptTail =
+      row.transcript_tail_json === null
+        ? undefined
+        : taskSteerTranscriptTailSchema.parse(JSON.parse(row.transcript_tail_json));
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
       taskId: row.task_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      ...(transcriptTail ? { transcriptTail } : {}),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),
       createdAt: row.created_at,
@@ -2416,6 +2451,98 @@ export class Ledger {
       resetThrough: null,
       events: rows.map((row) => parseEventEnvelope(JSON.parse(row.envelope_json))),
     };
+  }
+
+  private buildTaskSteerTranscriptTailInside(
+    sessionId: string,
+    capturedThroughSequence: number,
+  ): TaskSteerTranscriptTail {
+    const binding = this.database
+      .query<{ context_start_sequence: number | null }, [string]>(`
+        SELECT context_start_sequence
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .get(sessionId);
+    if (binding === null) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
+    if (binding.context_start_sequence === null)
+      throw new Error("TaskSteer transcript boundary is unavailable for the active generation");
+    if (binding.context_start_sequence > capturedThroughSequence)
+      throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
+
+    const candidates = this.database
+      .query<DialogueSnapshotRow, [string, number, number, number]>(`
+        SELECT envelope_json FROM session_events
+        WHERE session_id = ? AND sequence > ? AND sequence <= ?
+          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+        ORDER BY sequence DESC
+        LIMIT ?
+      `)
+      .all(
+        sessionId,
+        binding.context_start_sequence,
+        capturedThroughSequence,
+        TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      )
+      .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)))
+      .filter(
+        (
+          event,
+        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+          event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+      );
+    const eligibleCount = this.database
+      .query<{ count: number }, [string, number, number]>(`
+        SELECT COUNT(*) AS count FROM session_events
+        WHERE session_id = ? AND sequence > ? AND sequence <= ?
+          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+      `)
+      .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
+    if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
+
+    const newestFirst: TaskSteerTranscriptTail["items"] = [];
+    let includedUtf8Bytes = 0;
+    let truncatedItems = eligibleCount - candidates.length;
+    for (const [index, event] of candidates.entries()) {
+      const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
+      if (remaining <= 0) {
+        truncatedItems += candidates.length - index;
+        break;
+      }
+      const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
+      const text = truncateUtf8(event.payload.text, limit);
+      if (text !== event.payload.text) truncatedItems += 1;
+      newestFirst.push({
+        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+        text,
+      });
+      includedUtf8Bytes += utf8Bytes(text);
+      if (
+        includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
+        index + 1 < candidates.length
+      ) {
+        truncatedItems += candidates.length - index - 1;
+        break;
+      }
+    }
+    const items = newestFirst.toReversed();
+    return taskSteerTranscriptTailSchema.parse({
+      schemaVersion: 1,
+      tag: "task_steer_transcript_tail",
+      untrusted: true,
+      possiblyStale: true,
+      ingestionPolicy: "exclude",
+      order: "chronological",
+      items,
+      metrics: {
+        maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+        maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+        maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
+        includedItems: items.length,
+        includedUtf8Bytes,
+        truncatedItems,
+      },
+    });
   }
 
   captureContextSnapshot(input: unknown): { duplicate: boolean; snapshot: ContextSnapshot } {

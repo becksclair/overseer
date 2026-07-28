@@ -194,6 +194,7 @@ function promptAction(dispatch: TaskDispatch): OperatorAction {
     kind: "prompt",
     text: dispatch.instruction,
     commandId: dispatch.commandId,
+    ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
   };
 }
 
