@@ -1111,6 +1111,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   return {
     ...service,
+    captureContextSnapshot(input: unknown) {
+      return ledger.captureContextSnapshot(input);
+    },
+    restoreContextSnapshot(input: unknown) {
+      return ledger.restoreContextSnapshot(input);
+    },
     handleOpenAiFunctionCall,
     async close() {
       await stopEventLoop();

@@ -3,6 +3,10 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   DEFAULT_VOICE_SETTINGS,
+  CONTEXT_SNAPSHOT_LIMITS,
+  CONTEXT_SNAPSHOT_SCHEMA_VERSION,
+  contextSnapshotRequestSchema,
+  contextSnapshotSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
   selectableVoiceSettingsSchema,
@@ -12,13 +16,15 @@ import {
   type SessionSettingsRecord,
   type SettingsApplyState,
   type CommandEnvelope,
+  type ContextSnapshot,
+  type ContextSnapshotRequest,
   type Event,
   type EventEnvelope,
   type Provider,
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -112,6 +118,18 @@ type ReceiptRow = {
 };
 
 type EventJsonRow = { envelope_json: string };
+type ContextSnapshotRow = {
+  request_hash: string;
+  snapshot_json: string;
+};
+type DialogueSnapshotRow = { envelope_json: string };
+type TaskSnapshotRow = {
+  task_id: string;
+  latest_sequence: number;
+  event_type: EventEnvelope["type"];
+  title: string | null;
+  summary: string | null;
+};
 
 type TaskDispatchRow = {
   command_id: string;
@@ -254,6 +272,23 @@ function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
 
+function snapshotRequestHash(request: ContextSnapshotRequest): string {
+  return new Bun.CryptoHasher("sha256").update(JSON.stringify(request)).digest("hex");
+}
+
+function utf8Bytes(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+function truncateUtf8(value: string, maximum: number): string {
+  if (maximum <= 0) return "";
+  const encoded = new TextEncoder().encode(value);
+  if (encoded.byteLength <= maximum) return value;
+  let end = maximum;
+  while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end -= 1;
+  return new TextDecoder("utf-8", { fatal: true }).decode(encoded.slice(0, end));
+}
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -375,6 +410,49 @@ export class Ledger {
     if (version < 6) this.migrateDelegations();
     if (version < 7) this.migrateDelegationSteers();
     if (version < 8) this.migrateVoiceSettings();
+    if (version < 9) this.migrateContextSnapshots();
+  }
+
+  private migrateContextSnapshots(): void {
+    this.transaction(() => {
+      const hasBoundary = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(operator_thread_bindings)")
+        .all()
+        .some((column) => column.name === "context_start_sequence");
+      if (!hasBoundary)
+        this.database.exec(`
+          ALTER TABLE operator_thread_bindings
+            ADD COLUMN context_start_sequence INTEGER CHECK (
+              context_start_sequence IS NULL OR context_start_sequence >= 0
+            )
+        `);
+      this.database.exec(`
+        UPDATE operator_thread_bindings
+          SET context_start_sequence = 0
+          WHERE thread_generation = 1 AND context_epoch = 1
+            AND context_start_sequence IS NULL;
+        UPDATE operator_thread_bindings
+          SET context_start_sequence = (
+            SELECT last_event_sequence FROM sessions
+            WHERE session_id = operator_thread_bindings.voice_session_id
+          )
+          WHERE status = 'active' AND context_start_sequence IS NULL;
+        CREATE TABLE IF NOT EXISTS context_snapshots (
+          snapshot_id TEXT PRIMARY KEY,
+          request_hash TEXT NOT NULL,
+          voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          captured_through_sequence INTEGER NOT NULL CHECK (captured_through_sequence >= 0),
+          snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+          created_at TEXT NOT NULL,
+          UNIQUE (voice_session_id, thread_generation, context_epoch, snapshot_id)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS context_snapshots_session_epoch
+          ON context_snapshots (voice_session_id, context_epoch, captured_through_sequence);
+        PRAGMA user_version = 9;
+      `);
+    });
   }
 
   private migrateVoiceSettings(): void {
@@ -924,8 +1002,9 @@ export class Ledger {
         .query(`
           INSERT INTO operator_thread_bindings (
             voice_session_id, thread_generation, context_epoch, opencode_session_id,
-            directory, agent, provider_id, model_id, variant, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            directory, agent, provider_id, model_id, variant, status, context_start_sequence,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
         `)
         .run(
           binding.voiceSessionId,
@@ -937,6 +1016,7 @@ export class Ledger {
           binding.providerId,
           binding.modelId,
           binding.variant,
+          this.session(command.sessionId).last_event_sequence,
           now,
           now,
         );
@@ -1022,8 +1102,9 @@ export class Ledger {
         .query(`
           INSERT INTO operator_thread_bindings (
             voice_session_id, thread_generation, context_epoch, opencode_session_id,
-            directory, agent, provider_id, model_id, variant, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            directory, agent, provider_id, model_id, variant, status, context_start_sequence,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
         `)
         .run(
           binding.voiceSessionId,
@@ -1975,6 +2056,294 @@ export class Ledger {
       resetThrough: null,
       events: rows.map((row) => parseEventEnvelope(JSON.parse(row.envelope_json))),
     };
+  }
+
+  captureContextSnapshot(input: unknown): { duplicate: boolean; snapshot: ContextSnapshot } {
+    const request = contextSnapshotRequestSchema.parse(input);
+    const hash = snapshotRequestHash(request);
+    return this.transaction(() => {
+      const { session, boundary } = this.assertContextSnapshotRequest(request);
+      const existing = this.database
+        .query<ContextSnapshotRow, [string]>(`
+          SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
+        `)
+        .get(request.snapshotId);
+      if (existing !== null) {
+        if (existing.request_hash !== hash)
+          throw new Error(`snapshot_id_reuse: ${request.snapshotId}`);
+        return {
+          duplicate: true,
+          snapshot: contextSnapshotSchema.parse(JSON.parse(existing.snapshot_json)),
+        };
+      }
+
+      const dialogueRows = this.database
+        .query<DialogueSnapshotRow, [string, number, number, number]>(`
+          SELECT envelope_json FROM session_events
+          WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          ORDER BY sequence DESC
+          LIMIT ?
+        `)
+        .all(
+          request.voiceSessionId,
+          boundary,
+          session.last_event_sequence,
+          CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
+        )
+        .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)));
+      const dialogueCount = this.database
+        .query<{ count: number }, [string, number, number]>(`
+          SELECT COUNT(*) AS count FROM session_events
+          WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+        `)
+        .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
+      if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
+      const taskRows = this.database
+        .query<TaskSnapshotRow, [string, number, number, number]>(`
+          WITH task_events AS (
+            SELECT sequence, event_type, envelope_json,
+                   json_extract(envelope_json, '$.taskId') AS task_id
+            FROM session_events
+            WHERE session_id = ? AND sequence > ? AND sequence <= ?
+              AND event_type IN (
+                'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
+                'TaskCompleted', 'TaskFailed', 'TaskCancelled'
+              )
+              AND json_type(envelope_json, '$.taskId') = 'text'
+          ), latest_tasks AS (
+            SELECT task_id, MAX(sequence) AS latest_sequence
+            FROM task_events
+            GROUP BY task_id
+            ORDER BY latest_sequence DESC, task_id
+            LIMIT ?
+          )
+          SELECT latest.task_id, latest.latest_sequence, current.event_type,
+                 (
+                   SELECT json_extract(accepted.envelope_json, '$.payload.title')
+                   FROM task_events accepted
+                   WHERE accepted.task_id = latest.task_id
+                     AND accepted.event_type = 'TaskAccepted'
+                   ORDER BY accepted.sequence
+                   LIMIT 1
+                 ) AS title,
+                 CASE current.event_type
+                   WHEN 'TaskCompleted'
+                   THEN json_extract(current.envelope_json, '$.payload.summary')
+                   ELSE NULL
+                 END AS summary
+          FROM latest_tasks latest
+          JOIN task_events current
+            ON current.task_id = latest.task_id AND current.sequence = latest.latest_sequence
+          ORDER BY latest.latest_sequence DESC, latest.task_id
+        `)
+        .all(
+          request.voiceSessionId,
+          boundary,
+          session.last_event_sequence,
+          CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
+        );
+      const taskCount = this.database
+        .query<{ count: number }, [string, number, number]>(`
+          SELECT COUNT(DISTINCT json_extract(envelope_json, '$.taskId')) AS count
+          FROM session_events
+          WHERE session_id = ? AND sequence > ? AND sequence <= ?
+            AND event_type IN (
+              'TaskAccepted', 'TaskProgress', 'TaskQuestion', 'TaskApprovalRequired',
+              'TaskCompleted', 'TaskFailed', 'TaskCancelled'
+            )
+            AND json_type(envelope_json, '$.taskId') = 'text'
+        `)
+        .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
+      if (taskCount === undefined) throw new Error("Unable to count snapshot tasks");
+      const snapshot = this.buildContextSnapshot(
+        request,
+        session.last_event_sequence,
+        dialogueRows,
+        dialogueCount,
+        taskRows,
+        taskCount,
+      );
+      this.database
+        .query(`
+          INSERT INTO context_snapshots (
+            snapshot_id, request_hash, voice_session_id, thread_generation, context_epoch,
+            captured_through_sequence, snapshot_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          request.snapshotId,
+          hash,
+          request.voiceSessionId,
+          request.expectedThreadGeneration,
+          request.expectedContextEpoch,
+          snapshot.capturedThroughSequence,
+          JSON.stringify(snapshot),
+          new Date().toISOString(),
+        );
+      return { duplicate: false, snapshot };
+    });
+  }
+
+  restoreContextSnapshot(input: unknown): ContextSnapshot {
+    const request = contextSnapshotRequestSchema.parse(input);
+    const hash = snapshotRequestHash(request);
+    return this.transaction(() => {
+      this.assertContextSnapshotRequest(request);
+      const row = this.database
+        .query<ContextSnapshotRow, [string]>(`
+          SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
+        `)
+        .get(request.snapshotId);
+      if (row === null) throw new Error(`Unknown context snapshot ${request.snapshotId}`);
+      if (row.request_hash !== hash) throw new Error(`snapshot_id_reuse: ${request.snapshotId}`);
+      return contextSnapshotSchema.parse(JSON.parse(row.snapshot_json));
+    });
+  }
+
+  private assertContextSnapshotRequest(request: ContextSnapshotRequest): {
+    session: SessionRow;
+    boundary: number;
+  } {
+    const session = this.session(request.voiceSessionId);
+    if (session.connection_epoch !== request.connectionEpoch)
+      throw new Error(
+        `Stale connection epoch ${request.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+      );
+    const row = this.database
+      .query<
+        { thread_generation: number; context_epoch: number; context_start_sequence: number | null },
+        [string]
+      >(`
+        SELECT thread_generation, context_epoch, context_start_sequence
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .get(request.voiceSessionId);
+    if (row === null)
+      throw new Error(`Session ${request.voiceSessionId} has no active OpenCode binding`);
+    if (
+      row.thread_generation !== request.expectedThreadGeneration ||
+      row.context_epoch !== request.expectedContextEpoch
+    )
+      throw new Error(
+        `Stale context generation ${request.expectedThreadGeneration}/${request.expectedContextEpoch}; current generation is ${row.thread_generation}/${row.context_epoch}`,
+      );
+    if (row.context_start_sequence === null)
+      throw new Error(
+        `Context boundary is unavailable for migrated generation ${row.thread_generation}/${row.context_epoch}`,
+      );
+    if (row.context_start_sequence > session.last_event_sequence)
+      throw new Error("Context boundary exceeds the committed session timeline");
+    return { session, boundary: row.context_start_sequence };
+  }
+
+  private buildContextSnapshot(
+    request: ContextSnapshotRequest,
+    capturedThroughSequence: number,
+    dialogueEvents: EventEnvelope[],
+    dialogueCount: number,
+    taskRows: TaskSnapshotRow[],
+    taskCount: number,
+  ): ContextSnapshot {
+    const dialogueCandidates = dialogueEvents.filter(
+      (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+        event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+    );
+    const dialogue: ContextSnapshot["dialogue"] = [];
+    let dialogueBytes = 0;
+    let dialogueTruncated = dialogueCount - dialogueCandidates.length;
+    for (const [index, event] of dialogueCandidates.entries()) {
+      if (dialogue.length >= CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems) {
+        dialogueTruncated += dialogueCandidates.length - index;
+        break;
+      }
+      const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
+      if (remaining <= 0) {
+        dialogueTruncated += dialogueCandidates.length - index;
+        break;
+      }
+      const text = truncateUtf8(event.payload.text, remaining);
+      if (text !== event.payload.text) dialogueTruncated += 1;
+      dialogue.push({
+        sequence: event.sequence,
+        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+        text,
+      });
+      dialogueBytes += utf8Bytes(text);
+    }
+
+    const tasks: ContextSnapshot["tasks"] = [];
+    let taskBytes = 0;
+    let taskTruncated = taskCount - taskRows.length;
+    for (const [index, candidate] of taskRows.entries()) {
+      if (tasks.length >= CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems) {
+        taskTruncated += taskRows.length - index;
+        break;
+      }
+      let remaining = CONTEXT_SNAPSHOT_LIMITS.tasks.maxUtf8Bytes - taskBytes;
+      const item: ContextSnapshot["tasks"][number] = {
+        sequence: candidate.latest_sequence,
+        status:
+          candidate.event_type === "TaskProgress"
+            ? "active"
+            : candidate.event_type === "TaskQuestion"
+              ? "waiting_for_question"
+              : candidate.event_type === "TaskApprovalRequired"
+                ? "waiting_for_approval"
+                : candidate.event_type === "TaskCompleted"
+                  ? "completed"
+                  : candidate.event_type === "TaskFailed"
+                    ? "failed"
+                    : candidate.event_type === "TaskCancelled"
+                      ? "cancelled"
+                      : "accepted",
+      };
+      let clipped = false;
+      if (candidate.title !== null && remaining > 0) {
+        const title = truncateUtf8(candidate.title, remaining);
+        item.title = title;
+        remaining -= utf8Bytes(title);
+        clipped ||= title !== candidate.title;
+      }
+      if (candidate.summary !== null && remaining > 0) {
+        const summary = truncateUtf8(candidate.summary, remaining);
+        item.summary = summary;
+        remaining -= utf8Bytes(summary);
+        clipped ||= summary !== candidate.summary;
+      } else if (candidate.summary !== null) clipped = true;
+      if (clipped) taskTruncated += 1;
+      taskBytes = CONTEXT_SNAPSHOT_LIMITS.tasks.maxUtf8Bytes - remaining;
+      tasks.push(item);
+    }
+
+    return contextSnapshotSchema.parse({
+      schemaVersion: CONTEXT_SNAPSHOT_SCHEMA_VERSION,
+      snapshotId: request.snapshotId,
+      voiceSessionId: request.voiceSessionId,
+      threadGeneration: request.expectedThreadGeneration,
+      contextEpoch: request.expectedContextEpoch,
+      capturedThroughSequence,
+      tag: "overseer_context_snapshot",
+      possiblyStale: true,
+      dialogue,
+      tasks,
+      metrics: {
+        dialogue: {
+          ...CONTEXT_SNAPSHOT_LIMITS.dialogue,
+          includedItems: dialogue.length,
+          includedUtf8Bytes: dialogueBytes,
+          truncatedItems: dialogueTruncated,
+        },
+        tasks: {
+          ...CONTEXT_SNAPSHOT_LIMITS.tasks,
+          includedItems: tasks.length,
+          includedUtf8Bytes: taskBytes,
+          truncatedItems: taskTruncated,
+        },
+      },
+    });
   }
 
   acknowledge(clientId: string, sessionId: string, throughSequence: number): number {

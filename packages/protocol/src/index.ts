@@ -1,6 +1,126 @@
 import { z } from "zod";
 
 export const PROTOCOL_VERSION = 1 as const;
+export const CONTEXT_SNAPSHOT_SCHEMA_VERSION = 1 as const;
+export const CONTEXT_SNAPSHOT_LIMITS = {
+  dialogue: { maxItems: 12, maxUtf8Bytes: 12_000 },
+  tasks: { maxItems: 8, maxUtf8Bytes: 4_000 },
+} as const;
+
+const contextSnapshotBudgetSchema = (limits: { maxItems: number; maxUtf8Bytes: number }) =>
+  z
+    .object({
+      maxItems: z.literal(limits.maxItems),
+      maxUtf8Bytes: z.literal(limits.maxUtf8Bytes),
+      includedItems: z.number().int().nonnegative().max(limits.maxItems),
+      includedUtf8Bytes: z.number().int().nonnegative().max(limits.maxUtf8Bytes),
+      truncatedItems: z.number().int().nonnegative(),
+    })
+    .strict();
+
+const utf8Length = (value: string) => new TextEncoder().encode(value).byteLength;
+
+const dialogueSnapshotItemSchema = z
+  .object({
+    sequence: z.number().int().positive(),
+    role: z.enum(["user", "assistant"]),
+    text: z.string(),
+  })
+  .strict();
+
+const taskSnapshotItemSchema = z
+  .object({
+    sequence: z.number().int().positive(),
+    status: z.enum([
+      "accepted",
+      "active",
+      "waiting_for_question",
+      "waiting_for_approval",
+      "completed",
+      "failed",
+      "cancelled",
+    ]),
+    title: z.string().optional(),
+    summary: z.string().optional(),
+  })
+  .strict();
+
+const contextSnapshotMetricsSchema = z
+  .object({
+    dialogue: contextSnapshotBudgetSchema(CONTEXT_SNAPSHOT_LIMITS.dialogue),
+    tasks: contextSnapshotBudgetSchema(CONTEXT_SNAPSHOT_LIMITS.tasks),
+  })
+  .strict();
+
+function validateSnapshotMetrics(
+  value: {
+    dialogue: Array<z.infer<typeof dialogueSnapshotItemSchema>>;
+    tasks: Array<z.infer<typeof taskSnapshotItemSchema>>;
+    metrics: z.infer<typeof contextSnapshotMetricsSchema>;
+  },
+  context: z.RefinementCtx,
+): void {
+  const dialogueBytes = value.dialogue.reduce((total, item) => total + utf8Length(item.text), 0);
+  const taskBytes = value.tasks.reduce(
+    (total, item) => total + utf8Length(item.title ?? "") + utf8Length(item.summary ?? ""),
+    0,
+  );
+  for (const [source, items, bytes] of [
+    ["dialogue", value.dialogue, dialogueBytes],
+    ["tasks", value.tasks, taskBytes],
+  ] as const) {
+    const metrics = value.metrics[source];
+    if (metrics.includedItems !== items.length)
+      context.addIssue({
+        code: "custom",
+        message: `${source} includedItems does not match content`,
+        path: ["metrics", source, "includedItems"],
+      });
+    if (metrics.includedUtf8Bytes !== bytes)
+      context.addIssue({
+        code: "custom",
+        message: `${source} includedUtf8Bytes does not match content`,
+        path: ["metrics", source, "includedUtf8Bytes"],
+      });
+    for (let index = 1; index < items.length; index += 1)
+      if (items[index]!.sequence >= items[index - 1]!.sequence)
+        context.addIssue({
+          code: "custom",
+          message: `${source} items must be newest first`,
+          path: [source, index, "sequence"],
+        });
+  }
+}
+
+export const contextSnapshotRequestSchema = z
+  .object({
+    snapshotId: z.string().min(1),
+    voiceSessionId: z.string().min(1),
+    connectionEpoch: z.number().int().positive(),
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+  })
+  .strict();
+
+export const contextSnapshotSchema = z
+  .object({
+    schemaVersion: z.literal(CONTEXT_SNAPSHOT_SCHEMA_VERSION),
+    snapshotId: z.string().min(1),
+    voiceSessionId: z.string().min(1),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    capturedThroughSequence: z.number().int().nonnegative(),
+    tag: z.literal("overseer_context_snapshot"),
+    possiblyStale: z.literal(true),
+    dialogue: z.array(dialogueSnapshotItemSchema).max(CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems),
+    tasks: z.array(taskSnapshotItemSchema).max(CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems),
+    metrics: contextSnapshotMetricsSchema,
+  })
+  .strict()
+  .superRefine(validateSnapshotMetrics);
+
+export type ContextSnapshotRequest = z.infer<typeof contextSnapshotRequestSchema>;
+export type ContextSnapshot = z.infer<typeof contextSnapshotSchema>;
 
 export const SETTINGS_SCHEMA_VERSION = 1 as const;
 export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;

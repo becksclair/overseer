@@ -1,12 +1,140 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_VOICE_SETTINGS,
+  contextSnapshotRequestSchema,
+  contextSnapshotSchema,
   defaultSettingsRecordSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
   selectableVoiceSettingsSchema,
   voiceSettingsSchema,
 } from "./index.ts";
+
+describe("context snapshot contract", () => {
+  test("requires exact generation fencing and content-free metrics", () => {
+    const request = contextSnapshotRequestSchema.parse({
+      snapshotId: "snapshot-1",
+      voiceSessionId: "session-1",
+      connectionEpoch: 2,
+      expectedThreadGeneration: 3,
+      expectedContextEpoch: 3,
+    });
+    expect(request.expectedContextEpoch).toBe(3);
+    expect(() => contextSnapshotRequestSchema.parse({ ...request, extra: true })).toThrow();
+    expect(
+      contextSnapshotSchema.parse({
+        schemaVersion: 1,
+        snapshotId: "snapshot-1",
+        voiceSessionId: "session-1",
+        threadGeneration: 3,
+        contextEpoch: 3,
+        capturedThroughSequence: 9,
+        tag: "overseer_context_snapshot",
+        possiblyStale: true,
+        dialogue: [{ sequence: 9, role: "user", text: "hello" }],
+        tasks: [{ sequence: 8, status: "completed", summary: "done" }],
+        metrics: {
+          dialogue: {
+            maxItems: 12,
+            maxUtf8Bytes: 12_000,
+            includedItems: 1,
+            includedUtf8Bytes: 5,
+            truncatedItems: 0,
+          },
+          tasks: {
+            maxItems: 8,
+            maxUtf8Bytes: 4_000,
+            includedItems: 1,
+            includedUtf8Bytes: 4,
+            truncatedItems: 0,
+          },
+        },
+      }).tasks[0]?.status,
+    ).toBe("completed");
+  });
+
+  test("rejects oversized, unordered, and dishonest persisted snapshots", () => {
+    const valid = {
+      schemaVersion: 1,
+      snapshotId: "snapshot-1",
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      capturedThroughSequence: 2,
+      tag: "overseer_context_snapshot",
+      possiblyStale: true,
+      dialogue: [{ sequence: 2, role: "user", text: "hello" }],
+      tasks: [{ sequence: 1, status: "completed", summary: "done" }],
+      metrics: {
+        dialogue: {
+          maxItems: 12,
+          maxUtf8Bytes: 12_000,
+          includedItems: 1,
+          includedUtf8Bytes: 5,
+          truncatedItems: 0,
+        },
+        tasks: {
+          maxItems: 8,
+          maxUtf8Bytes: 4_000,
+          includedItems: 1,
+          includedUtf8Bytes: 4,
+          truncatedItems: 0,
+        },
+      },
+    } as const;
+    expect(contextSnapshotSchema.parse(valid).snapshotId).toBe("snapshot-1");
+    expect(() =>
+      contextSnapshotSchema.parse({
+        ...valid,
+        dialogue: Array.from({ length: 13 }, (_, index) => ({
+          sequence: 20 - index,
+          role: "user",
+          text: "",
+        })),
+        metrics: {
+          ...valid.metrics,
+          dialogue: { ...valid.metrics.dialogue, includedItems: 12 },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      contextSnapshotSchema.parse({
+        ...valid,
+        dialogue: [{ sequence: 2, role: "user", text: "é".repeat(6_001) }],
+        metrics: {
+          ...valid.metrics,
+          dialogue: { ...valid.metrics.dialogue, includedUtf8Bytes: 12_000 },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      contextSnapshotSchema.parse({
+        ...valid,
+        dialogue: [
+          { sequence: 1, role: "user", text: "a" },
+          { sequence: 2, role: "assistant", text: "b" },
+        ],
+        metrics: {
+          ...valid.metrics,
+          dialogue: {
+            ...valid.metrics.dialogue,
+            includedItems: 2,
+            includedUtf8Bytes: 2,
+          },
+        },
+      }),
+    ).toThrow("newest first");
+    expect(() =>
+      contextSnapshotSchema.parse({
+        ...valid,
+        metrics: {
+          ...valid.metrics,
+          dialogue: { ...valid.metrics.dialogue, includedUtf8Bytes: 4 },
+        },
+      }),
+    ).toThrow("does not match content");
+  });
+});
 
 const base = {
   protocolVersion: 1,

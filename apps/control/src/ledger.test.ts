@@ -80,7 +80,310 @@ function resetCommand(
   });
 }
 
+function snapshotRequest(
+  connectionEpoch: number,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    snapshotId: "snapshot-1",
+    voiceSessionId: "session-1",
+    connectionEpoch,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    ...overrides,
+  };
+}
+
 describe("SQLite ledger", () => {
+  test("captures an idempotent bounded same-epoch context snapshot", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "user-1",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-1", text: "Please compile it" },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "assistant-1",
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "turn-2", text: "I will check" },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "task-accepted-1",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskAccepted",
+      payload: { title: "Compile" },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "task-completed-1",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskCompleted",
+      payload: { summary: "Build passed" },
+    });
+
+    const first = ledger.captureContextSnapshot(snapshotRequest(epoch));
+    expect(first.duplicate).toBe(false);
+    expect(first.snapshot).toMatchObject({
+      snapshotId: "snapshot-1",
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      capturedThroughSequence: 4,
+      tag: "overseer_context_snapshot",
+      possiblyStale: true,
+      dialogue: [
+        { sequence: 2, role: "assistant", text: "I will check" },
+        { sequence: 1, role: "user", text: "Please compile it" },
+      ],
+      tasks: [
+        {
+          sequence: 4,
+          status: "completed",
+          title: "Compile",
+          summary: "Build passed",
+        },
+      ],
+    });
+    expect(ledger.captureContextSnapshot(snapshotRequest(epoch))).toEqual({
+      duplicate: true,
+      snapshot: first.snapshot,
+    });
+    expect(ledger.restoreContextSnapshot(snapshotRequest(epoch))).toEqual(first.snapshot);
+    expect(() =>
+      ledger.captureContextSnapshot(snapshotRequest(epoch, { expectedThreadGeneration: 2 })),
+    ).toThrow("Stale context generation");
+    ledger.close();
+  });
+
+  test("restores byte-identical snapshots after restart and fences stale connections", () => {
+    const path = databasePath();
+    const ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "restart-user",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "restart-turn", text: "Keep this exact" },
+    });
+    const captured = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    const serialized = JSON.stringify(captured);
+    ledger.close();
+
+    const reopened = new Ledger(path);
+    expect(JSON.stringify(reopened.restoreContextSnapshot(snapshotRequest(epoch)))).toBe(
+      serialized,
+    );
+    const nextEpoch = reopened.resumeSessionConnection("session-1", "openai", "desktop");
+    expect(() => reopened.restoreContextSnapshot(snapshotRequest(epoch))).toThrow(
+      `Stale connection epoch ${epoch}; current epoch is ${nextEpoch}`,
+    );
+    reopened.close();
+  });
+
+  test("Reset creates a hard snapshot boundary and fences the prior epoch", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "before-reset",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "before", text: "old context" },
+    });
+    const oldRequest = snapshotRequest(epoch, { snapshotId: "old-snapshot" });
+    ledger.captureContextSnapshot(oldRequest);
+    ledger.commitSessionReset(
+      resetCommand(epoch),
+      operatorBinding("session-1", "opencode-2", 2, 2),
+    );
+    expect(() => ledger.restoreContextSnapshot(oldRequest)).toThrow("Stale context generation");
+
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "after-reset",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "after", text: "new context" },
+    });
+    const fresh = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, {
+        snapshotId: "new-snapshot",
+        expectedThreadGeneration: 2,
+        expectedContextEpoch: 2,
+      }),
+    ).snapshot;
+    expect(fresh.dialogue).toEqual([{ sequence: 2, role: "user", text: "new context" }]);
+    expect(JSON.stringify(fresh)).not.toContain("old context");
+    ledger.close();
+  });
+
+  test("applies deterministic item and UTF-8 limits without leaking excluded events", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    for (let index = 0; index < 14; index += 1)
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `dialogue-${index}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: `turn-${index}`, text: `${index}: ${"é".repeat(1_000)}` },
+      });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "excluded-question",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-secret",
+      type: "TaskQuestion",
+      payload: {
+        questionId: "private-id",
+        prompt: "private prompt",
+        questions: [{ header: "Private", question: "secret question", options: [], custom: true }],
+      },
+    });
+    const snapshot = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    expect(snapshot.dialogue).toHaveLength(6);
+    expect(snapshot.metrics.dialogue).toMatchObject({
+      includedItems: 6,
+      includedUtf8Bytes: 12_000,
+      truncatedItems: 9,
+    });
+    expect(snapshot.tasks).toEqual([{ sequence: 15, status: "waiting_for_question" }]);
+    expect(JSON.stringify(snapshot)).not.toContain("private");
+    expect(JSON.stringify(snapshot)).not.toContain("secret");
+    ledger.close();
+  });
+
+  test("projects failed and cancelled tasks without their unsafe payload text", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    for (const [taskId, terminal] of [
+      ["task-failed", "TaskFailed"],
+      ["task-cancelled", "TaskCancelled"],
+    ] as const) {
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${taskId}-accepted`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId,
+        type: "TaskAccepted",
+        payload: { title: taskId },
+      });
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${taskId}-terminal`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        taskId,
+        ...(terminal === "TaskFailed"
+          ? {
+              type: terminal,
+              payload: {
+                code: "unsafe",
+                message: "SECRET_FAILURE_PAYLOAD",
+                retryable: false,
+              },
+            }
+          : { type: terminal, payload: { reason: "SECRET_CANCEL_PAYLOAD" } }),
+      });
+    }
+    const snapshot = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    expect(snapshot.tasks).toEqual([
+      { sequence: 4, status: "cancelled", title: "task-cancelled" },
+      { sequence: 2, status: "failed", title: "task-failed" },
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain("SECRET_");
+    ledger.close();
+  });
+
+  test("migrates an active Reset generation at a conservative snapshot cutover", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "before-migrated-reset",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "before", text: "must not cross migration" },
+    });
+    ledger.commitSessionReset(
+      resetCommand(epoch),
+      operatorBinding("session-1", "opencode-2", 2, 2),
+    );
+    ledger.database.exec(`
+      UPDATE operator_thread_bindings SET context_start_sequence = NULL;
+      DROP TABLE context_snapshots;
+      PRAGMA user_version = 8;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "after-v9-cutover",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "after", text: "eligible after cutover" },
+    });
+    const request = snapshotRequest(epoch, {
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 2,
+    });
+    const snapshot = ledger.captureContextSnapshot(request).snapshot;
+    expect(snapshot.dialogue).toEqual([
+      { sequence: 2, role: "user", text: "eligible after cutover" },
+    ]);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
+    ledger.close();
+  });
+
   test("persists validated defaults and per-session settings with revision fencing", () => {
     const ledger = new Ledger(":memory:");
     expect(ledger.defaultSettings()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
