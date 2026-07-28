@@ -789,3 +789,145 @@ export function parseCommandEnvelope(input: unknown): CommandEnvelope {
 export function parseEventEnvelope(input: unknown): EventEnvelope {
   return eventEnvelopeSchema.parse(input);
 }
+
+/** Versioned, identity-fenced coordinator/worker report contract. */
+export const COORDINATOR_REPORT_POLICY_VERSION = 1 as const;
+export const COORDINATOR_REPORT_LIMITS = {
+  maxSummaryUtf8Bytes: 2_048,
+  maxArtifactRefs: 8,
+  maxArtifactRefUtf8Bytes: 256,
+} as const;
+
+const coordinatorReportIdentitySchema = z
+  .object({
+    voiceSessionId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    coordinatorOpenCodeSessionId: z.string().min(1),
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+    workerTaskId: z.string().min(1),
+    workerPrincipalId: z.string().min(1),
+  })
+  .strict();
+
+export const coordinatorWorkerTaskIssueSchema = coordinatorReportIdentitySchema;
+export type CoordinatorWorkerTaskIssue = z.infer<typeof coordinatorWorkerTaskIssueSchema>;
+
+const coordinatorReportProvenanceSchema = z
+  .object({
+    verificationState: z.enum(["not_run", "passed", "failed", "partial"]),
+    artifactRefs: z.array(z.string().trim().min(1)).max(COORDINATOR_REPORT_LIMITS.maxArtifactRefs),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    for (const [index, ref] of value.artifactRefs.entries()) {
+      if (utf8Length(ref) > COORDINATOR_REPORT_LIMITS.maxArtifactRefUtf8Bytes)
+        context.addIssue({
+          code: "custom",
+          message: "Artifact reference exceeds max UTF-8 byte length",
+          path: ["artifactRefs", index],
+        });
+    }
+  });
+
+const coordinatorReportKindSchema = z.enum(["status", "completed", "blocked", "decision_needed"]);
+
+export const workerReportSubmissionSchema = coordinatorReportIdentitySchema
+  .extend({
+    reportCapability: z.string().min(32).max(128),
+    reportId: z.string().min(1),
+    sequence: z.number().int().positive(),
+    kind: coordinatorReportKindSchema,
+    summary: z.string().trim().min(1),
+    provenance: coordinatorReportProvenanceSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (utf8Length(value.summary) > COORDINATOR_REPORT_LIMITS.maxSummaryUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Summary exceeds max UTF-8 byte length",
+        path: ["summary"],
+      });
+  });
+export type WorkerReportSubmission = z.infer<typeof workerReportSubmissionSchema>;
+
+export const coordinatorWorkerReportSchema = coordinatorReportIdentitySchema
+  .extend({
+    policyVersion: z.literal(COORDINATOR_REPORT_POLICY_VERSION),
+    reportId: z.string().min(1),
+    sequence: z.number().int().positive(),
+    kind: coordinatorReportKindSchema,
+    summary: z.string().min(1),
+    provenance: coordinatorReportProvenanceSchema,
+    metrics: z
+      .object({
+        summaryUtf8Bytes: z
+          .number()
+          .int()
+          .nonnegative()
+          .max(COORDINATOR_REPORT_LIMITS.maxSummaryUtf8Bytes),
+        artifactCount: z
+          .number()
+          .int()
+          .nonnegative()
+          .max(COORDINATOR_REPORT_LIMITS.maxArtifactRefs),
+        artifactUtf8Bytes: z
+          .number()
+          .int()
+          .nonnegative()
+          .max(
+            COORDINATOR_REPORT_LIMITS.maxArtifactRefs *
+              COORDINATOR_REPORT_LIMITS.maxArtifactRefUtf8Bytes,
+          ),
+      })
+      .strict(),
+    deliveryState: z.enum(["pending", "consumed"]),
+    acceptedAt: z.iso.datetime({ offset: true }),
+    consumedAt: z.iso.datetime({ offset: true }).optional(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const summaryUtf8Bytes = utf8Length(value.summary);
+    const artifactUtf8Bytes = value.provenance.artifactRefs.reduce(
+      (total, ref) => total + utf8Length(ref),
+      0,
+    );
+    if (summaryUtf8Bytes > COORDINATOR_REPORT_LIMITS.maxSummaryUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Summary exceeds max UTF-8 byte length",
+        path: ["summary"],
+      });
+    if (value.metrics.summaryUtf8Bytes !== summaryUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "summaryUtf8Bytes does not match summary",
+        path: ["metrics", "summaryUtf8Bytes"],
+      });
+    if (value.metrics.artifactCount !== value.provenance.artifactRefs.length)
+      context.addIssue({
+        code: "custom",
+        message: "artifactCount does not match provenance",
+        path: ["metrics", "artifactCount"],
+      });
+    if (value.metrics.artifactUtf8Bytes !== artifactUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "artifactUtf8Bytes does not match provenance",
+        path: ["metrics", "artifactUtf8Bytes"],
+      });
+    if ((value.deliveryState === "consumed") !== (value.consumedAt !== undefined))
+      context.addIssue({
+        code: "custom",
+        message: "consumedAt must match consumed delivery state",
+        path: ["consumedAt"],
+      });
+  });
+export type CoordinatorWorkerReport = z.infer<typeof coordinatorWorkerReportSchema>;
+
+export const coordinatorWorkerReportConsumeSchema = coordinatorReportIdentitySchema
+  .extend({ reportId: z.string().min(1) })
+  .strict();
+export type CoordinatorWorkerReportConsume = z.infer<typeof coordinatorWorkerReportConsumeSchema>;

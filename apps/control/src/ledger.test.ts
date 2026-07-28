@@ -94,6 +94,53 @@ function snapshotRequest(
   };
 }
 
+function coordinatorWorkerIssue(overrides: Record<string, unknown> = {}) {
+  return {
+    voiceSessionId: "session-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    coordinatorOpenCodeSessionId: "opencode-coordinator",
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    workerTaskId: "worker-task-1",
+    workerPrincipalId: "worker-principal-1",
+    ...overrides,
+  };
+}
+
+function workerReport(reportCapability: string, overrides: Record<string, unknown> = {}) {
+  return {
+    ...coordinatorWorkerIssue(),
+    reportCapability,
+    reportId: "worker-report-1",
+    sequence: 1,
+    kind: "status",
+    summary: "Checking the focused build",
+    provenance: { verificationState: "not_run", artifactRefs: [] },
+    ...overrides,
+  };
+}
+
+function startCoordinatorParent(ledger: Ledger): number {
+  const epoch = ledger.startSessionConnection(
+    "session-1",
+    "openai",
+    "desktop",
+    operatorBinding("session-1", "opencode-coordinator"),
+    DEFAULT_VOICE_SETTINGS,
+  );
+  ledger.commitCommand(command(epoch), () => [accepted("coordinator-parent-accepted")], undefined, {
+    delegationId: "delegation-1",
+    sessionId: "session-1",
+    taskId: "task-1",
+    commandId: "command-1",
+    providerSessionId: "rtc-coordinator",
+    providerCallId: "call-coordinator",
+  });
+  ledger.transitionTaskDispatch("command-1", "pending", "active");
+  return epoch;
+}
+
 describe("SQLite ledger", () => {
   test("captures an idempotent bounded same-epoch context snapshot", () => {
     const ledger = new Ledger(":memory:");
@@ -520,7 +567,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(11);
+    ).toBe(12);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -646,6 +693,300 @@ describe("SQLite ledger", () => {
         operator: { thinking_effort: "low" },
       },
     });
+    ledger.close();
+  });
+
+  test("persists identity-fenced coordinator reports without directly changing parent or voice state", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    startCoordinatorParent(ledger);
+    const epoch = ledger.resumeSessionConnection("session-1", "openai", "desktop");
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    expect(issued.task).toMatchObject({
+      workerTaskId: "worker-task-1",
+      state: "active",
+      highestReportSequence: 0,
+    });
+    expect(issued.reportCapability.length).toBeGreaterThanOrEqual(32);
+    expect(
+      ledger.database
+        .query<{ capability_verifier: string }, [string]>(`
+          SELECT capability_verifier FROM coordinator_worker_tasks WHERE worker_task_id = ?
+        `)
+        .get("worker-task-1")?.capability_verifier,
+    ).not.toBe(issued.reportCapability);
+
+    const beforeReports = ledger.replay("session-1", 0).events;
+    const status = workerReport(issued.reportCapability);
+    expect(ledger.commitCoordinatorWorkerReport(status)).toMatchObject({
+      duplicate: false,
+      report: { kind: "status", sequence: 1, deliveryState: "pending" },
+    });
+    expect(ledger.commitCoordinatorWorkerReport(status).duplicate).toBeTrue();
+    for (const mismatch of [
+      { delegationId: "wrong-delegation" },
+      { taskId: "wrong-task" },
+      { coordinatorOpenCodeSessionId: "wrong-coordinator" },
+      { expectedThreadGeneration: 2 },
+      { expectedContextEpoch: 2 },
+    ])
+      expect(() =>
+        ledger.commitCoordinatorWorkerReport(
+          workerReport(issued.reportCapability, {
+            ...mismatch,
+            reportId: `worker-report-mismatch-${Object.keys(mismatch)[0]}`,
+            sequence: 2,
+          }),
+        ),
+      ).toThrow("identity mismatch");
+    expect(() =>
+      ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability, {
+          reportId: "worker-report-principal",
+          sequence: 2,
+          workerPrincipalId: "wrong-principal",
+        }),
+      ),
+    ).toThrow("identity mismatch");
+    expect(() =>
+      ledger.commitCoordinatorWorkerReport(
+        workerReport("x".repeat(43), { reportId: "worker-report-capability", sequence: 2 }),
+      ),
+    ).toThrow("authorization failed");
+    expect(() =>
+      ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability, { reportId: "worker-report-sequence" }),
+      ),
+    ).toThrow("is not after 1");
+
+    const secondIssue = coordinatorWorkerIssue({
+      workerTaskId: "worker-task-2",
+      workerPrincipalId: "worker-principal-2",
+    });
+    const second = ledger.issueCoordinatorWorkerTask(secondIssue);
+    expect(() =>
+      ledger.commitCoordinatorWorkerReport(
+        workerReport(second.reportCapability, {
+          workerTaskId: "worker-task-2",
+          workerPrincipalId: "worker-principal-2",
+          reportId: "worker-report-1",
+          kind: "completed",
+          summary: "Second worker finished",
+        }),
+      ),
+    ).toThrow("report_id_reuse");
+    const secondCompleted = ledger.commitCoordinatorWorkerReport(
+      workerReport(second.reportCapability, {
+        workerTaskId: "worker-task-2",
+        workerPrincipalId: "worker-principal-2",
+        reportId: "worker-report-second-completed",
+        kind: "completed",
+        summary: "Second worker finished",
+      }),
+    ).report;
+    ledger.consumeCoordinatorWorkerReport({
+      ...secondIssue,
+      reportId: secondCompleted.reportId,
+    });
+
+    const decision = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        reportId: "worker-report-decision",
+        sequence: 2,
+        kind: "decision_needed",
+        summary: "Need the target configuration",
+      }),
+    ).report;
+    expect(ledger.replay("session-1", 0).events).toEqual(beforeReports);
+    expect(
+      ledger
+        .voiceUpdateProjection({
+          voiceSessionId: "session-1",
+          delegationId: "delegation-1",
+          taskId: "task-1",
+          connectionEpoch: epoch,
+          expectedThreadGeneration: 1,
+          expectedContextEpoch: 1,
+          afterSourceSequence: 0,
+        })
+        .updates.map((update) => update.kind),
+    ).toEqual(["accepted"]);
+
+    ledger.appendTaskEvent("command-1", {
+      eventId: "coordinator-question",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskQuestion",
+      payload: {
+        questionId: "question-1",
+        prompt: "Choose the target",
+        questions: [
+          {
+            header: "Target",
+            question: "Which target should the coordinator use?",
+            options: [{ label: "Debug", description: "Use the debug target" }],
+          },
+        ],
+      },
+    });
+    expect(
+      ledger.consumeCoordinatorWorkerReport({
+        ...coordinatorWorkerIssue(),
+        reportId: decision.reportId,
+      }).report.deliveryState,
+    ).toBe("consumed");
+    expect(
+      ledger
+        .voiceUpdateProjection({
+          voiceSessionId: "session-1",
+          delegationId: "delegation-1",
+          taskId: "task-1",
+          connectionEpoch: epoch,
+          expectedThreadGeneration: 1,
+          expectedContextEpoch: 1,
+          afterSourceSequence: 0,
+        })
+        .updates.map((update) => update.kind),
+    ).toEqual(["accepted", "waiting_for_question"]);
+
+    const completed = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        reportId: "worker-report-completed",
+        sequence: 3,
+        kind: "completed",
+        summary: "Focused build passed",
+        provenance: { verificationState: "passed", artifactRefs: ["build:focused"] },
+      }),
+    ).report;
+    expect(ledger.coordinatorWorkerTask("worker-task-1")).toMatchObject({
+      state: "completed",
+      highestReportSequence: 3,
+    });
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("waiting_terminal");
+    expect(
+      ledger
+        .voiceUpdateProjection({
+          voiceSessionId: "session-1",
+          delegationId: "delegation-1",
+          taskId: "task-1",
+          connectionEpoch: epoch,
+          expectedThreadGeneration: 1,
+          expectedContextEpoch: 1,
+          afterSourceSequence: 0,
+        })
+        .updates.some((update) => update.terminal),
+    ).toBeFalse();
+    expect(() =>
+      ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability, { reportId: "worker-report-late", sequence: 4 }),
+      ),
+    ).toThrow("is completed");
+    const persistedReports = JSON.stringify(ledger.coordinatorWorkerReports("worker-task-1"));
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.coordinatorWorkerTask("worker-task-1")).toMatchObject({
+      state: "completed",
+      highestReportSequence: 3,
+    });
+    expect(
+      ledger.coordinatorWorkerReports("worker-task-1").map((report) => report.reportId),
+    ).toEqual(["worker-report-1", "worker-report-decision", "worker-report-completed"]);
+    expect(JSON.stringify(ledger.coordinatorWorkerReports("worker-task-1"))).toBe(persistedReports);
+    expect(JSON.stringify(ledger.coordinatorWorkerReports("worker-task-1"))).not.toContain(
+      issued.reportCapability,
+    );
+    expect(
+      ledger.consumeCoordinatorWorkerReport({
+        ...coordinatorWorkerIssue(),
+        reportId: completed.reportId,
+      }).report.deliveryState,
+    ).toBe("consumed");
+    ledger.close();
+  });
+
+  test("blocks Reset separately for active coordinator child work and pending report delivery", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    ledger.appendTaskEvent("command-1", {
+      eventId: "coordinator-parent-completed",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Coordinator synthesis complete" },
+    });
+    expect(
+      ledger.claimDelegationCallback(
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ),
+    ).not.toBeNull();
+    expect(
+      ledger.completeDelegationCallback(
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ),
+    ).not.toBeNull();
+    expect(() =>
+      ledger.commitSessionReset(
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      ),
+    ).toThrow("outstanding coordinator child work");
+
+    const report = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        reportId: "worker-report-terminal",
+        kind: "completed",
+        summary: "Worker finished",
+      }),
+    ).report;
+    expect(() =>
+      ledger.commitSessionReset(
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      ),
+    ).toThrow("coordinator report delivery");
+    ledger.consumeCoordinatorWorkerReport({
+      ...coordinatorWorkerIssue(),
+      reportId: report.reportId,
+    });
+    expect(
+      ledger.commitSessionReset(
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      ).outcome.reset,
+    ).toMatchObject({ threadGeneration: 2, contextEpoch: 2 });
+    ledger.close();
+  });
+
+  test("migrates pre-report ledgers without inferring coordinator child state", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    startCoordinatorParent(ledger);
+    ledger.database.exec(`
+      DROP TABLE coordinator_worker_reports;
+      DROP TABLE coordinator_worker_tasks;
+      PRAGMA user_version = 11;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(
+      ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(12);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
+        .get()?.count,
+    ).toBe(0);
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("waiting_terminal");
     ledger.close();
   });
 

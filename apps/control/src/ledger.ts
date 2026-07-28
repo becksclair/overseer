@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   DEFAULT_VOICE_SETTINGS,
+  COORDINATOR_REPORT_POLICY_VERSION,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
@@ -10,7 +12,11 @@ import {
   VOICE_UPDATE_POLICY_VERSION,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
+  coordinatorWorkerReportConsumeSchema,
+  coordinatorWorkerReportSchema,
+  coordinatorWorkerTaskIssueSchema,
   taskSteerTranscriptTailSchema,
+  workerReportSubmissionSchema,
   voiceUpdateBatchSchema,
   voiceUpdateProjectionRequestSchema,
   parseCommandEnvelope,
@@ -22,6 +28,9 @@ import {
   type SessionSettingsRecord,
   type SettingsApplyState,
   type CommandEnvelope,
+  type CoordinatorWorkerReport,
+  type CoordinatorWorkerReportConsume,
+  type CoordinatorWorkerTaskIssue,
   type ContextSnapshot,
   type ContextSnapshotRequest,
   type TaskSteerTranscriptTail,
@@ -31,9 +40,10 @@ import {
   type EventEnvelope,
   type Provider,
   type SessionOwner,
+  type WorkerReportSubmission,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -278,6 +288,56 @@ type DelegationRow = {
   created_at: string;
   updated_at: string;
 };
+
+export type CoordinatorWorkerTaskState = "active" | "completed";
+export type DurableCoordinatorWorkerTask = CoordinatorWorkerTaskIssue & {
+  state: CoordinatorWorkerTaskState;
+  highestReportSequence: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+};
+export type CoordinatorWorkerTaskIssueResult = {
+  task: DurableCoordinatorWorkerTask;
+  reportCapability: string;
+};
+export type CoordinatorWorkerReportCommit = {
+  duplicate: boolean;
+  report: CoordinatorWorkerReport;
+};
+export type CoordinatorWorkerReportConsumeResult = {
+  duplicate: boolean;
+  report: CoordinatorWorkerReport;
+};
+type CoordinatorWorkerTaskRow = {
+  worker_task_id: string;
+  session_id: string;
+  delegation_id: string;
+  task_id: string;
+  coordinator_opencode_session_id: string;
+  thread_generation: number;
+  context_epoch: number;
+  worker_principal_id: string;
+  capability_verifier: string;
+  state: CoordinatorWorkerTaskState;
+  highest_report_sequence: number;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+};
+type CoordinatorWorkerReportRow = {
+  report_id: string;
+  worker_task_id: string;
+  policy_version: number;
+  sequence: number;
+  kind: CoordinatorWorkerReport["kind"];
+  summary: string;
+  provenance_json: string;
+  metrics_json: string;
+  delivery_state: CoordinatorWorkerReport["deliveryState"];
+  accepted_at: string;
+  consumed_at: string | null;
+};
 type VoiceProjectionTaskRow = {
   delegation_id: string;
   session_id: string;
@@ -309,6 +369,37 @@ function commandHash(command: CommandEnvelope): string {
 
 function snapshotRequestHash(request: ContextSnapshotRequest): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(request)).digest("hex");
+}
+
+function coordinatorReportCapabilityVerifier(
+  identity: CoordinatorWorkerTaskIssue,
+  reportCapability: string,
+): string {
+  return new Bun.CryptoHasher("sha256")
+    .update(
+      JSON.stringify({
+        policyVersion: COORDINATOR_REPORT_POLICY_VERSION,
+        voiceSessionId: identity.voiceSessionId,
+        delegationId: identity.delegationId,
+        taskId: identity.taskId,
+        coordinatorOpenCodeSessionId: identity.coordinatorOpenCodeSessionId,
+        expectedThreadGeneration: identity.expectedThreadGeneration,
+        expectedContextEpoch: identity.expectedContextEpoch,
+        workerTaskId: identity.workerTaskId,
+        workerPrincipalId: identity.workerPrincipalId,
+        reportCapability,
+      }),
+    )
+    .digest("hex");
+}
+
+function verifierMatches(expected: string, actual: string): boolean {
+  const expectedBytes = Buffer.from(expected, "hex");
+  const actualBytes = Buffer.from(actual, "hex");
+  return (
+    expectedBytes.byteLength === actualBytes.byteLength &&
+    timingSafeEqual(expectedBytes, actualBytes)
+  );
 }
 
 function utf8Bytes(value: string): number {
@@ -448,6 +539,62 @@ export class Ledger {
     if (version < 9) this.migrateContextSnapshots();
     if (version < 10) this.migrateVoiceProjection();
     if (version < 11) this.migrateTaskSteerTranscriptTail();
+    if (version < 12) this.migrateCoordinatorReports();
+  }
+
+  private migrateCoordinatorReports(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS coordinator_worker_tasks (
+          worker_task_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          coordinator_opencode_session_id TEXT NOT NULL,
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          worker_principal_id TEXT NOT NULL,
+          capability_verifier TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('active','completed')),
+          highest_report_sequence INTEGER NOT NULL DEFAULT 0
+            CHECK (highest_report_sequence >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          CHECK (
+            (state = 'active' AND completed_at IS NULL)
+            OR (state = 'completed' AND completed_at IS NOT NULL)
+          ),
+          UNIQUE (session_id, worker_task_id)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS coordinator_worker_tasks_parent
+          ON coordinator_worker_tasks(session_id, delegation_id, task_id, state);
+
+        CREATE TABLE IF NOT EXISTS coordinator_worker_reports (
+          report_id TEXT PRIMARY KEY,
+          worker_task_id TEXT NOT NULL
+            REFERENCES coordinator_worker_tasks(worker_task_id) ON DELETE CASCADE,
+          policy_version INTEGER NOT NULL CHECK (policy_version > 0),
+          sequence INTEGER NOT NULL CHECK (sequence > 0),
+          kind TEXT NOT NULL
+            CHECK (kind IN ('status','completed','blocked','decision_needed')),
+          summary TEXT NOT NULL,
+          provenance_json TEXT NOT NULL CHECK (json_valid(provenance_json)),
+          metrics_json TEXT NOT NULL CHECK (json_valid(metrics_json)),
+          delivery_state TEXT NOT NULL CHECK (delivery_state IN ('pending','consumed')),
+          accepted_at TEXT NOT NULL,
+          consumed_at TEXT,
+          CHECK (
+            (delivery_state = 'pending' AND consumed_at IS NULL)
+            OR (delivery_state = 'consumed' AND consumed_at IS NOT NULL)
+          ),
+          UNIQUE (worker_task_id, sequence)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS coordinator_worker_reports_delivery
+          ON coordinator_worker_reports(worker_task_id, delivery_state, sequence);
+        PRAGMA user_version = 12;
+      `);
+    });
   }
 
   private migrateTaskSteerTranscriptTail(): void {
@@ -2046,6 +2193,209 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
+  issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
+    const issue = coordinatorWorkerTaskIssueSchema.parse(input);
+    return this.transaction(() => {
+      if (this.coordinatorWorkerTask(issue.workerTaskId))
+        throw new Error(`worker_task_id_reuse: ${issue.workerTaskId}`);
+      const binding = this.assertCoordinatorWorkerIdentity(issue);
+      const parent = this.database
+        .query<
+          { callback_state: DelegationCallbackState; command_id: string },
+          [string, string, string]
+        >(`
+          SELECT callback_state, command_id FROM delegations
+          WHERE delegation_id = ? AND session_id = ? AND task_id = ?
+        `)
+        .get(issue.delegationId, issue.voiceSessionId, issue.taskId);
+      if (!parent) throw new Error("Coordinator worker parent identity mismatch");
+      if (parent.callback_state !== "waiting_terminal")
+        throw new Error(`Delegation ${issue.delegationId} is terminal`);
+      const dispatch = this.database
+        .query<{ state: TaskDispatchState }, [string, string, string]>(`
+          SELECT state FROM task_dispatches
+          WHERE command_id = ? AND session_id = ? AND task_id = ?
+        `)
+        .get(parent.command_id, issue.voiceSessionId, issue.taskId);
+      if (!dispatch) throw new Error("Coordinator worker parent task identity mismatch");
+      if (dispatch.state !== "active") throw new Error(`Task ${issue.taskId} is not active`);
+
+      const reportCapability = randomBytes(32).toString("base64url");
+      const verifier = coordinatorReportCapabilityVerifier(issue, reportCapability);
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          INSERT INTO coordinator_worker_tasks (
+            worker_task_id, session_id, delegation_id, task_id,
+            coordinator_opencode_session_id, thread_generation, context_epoch,
+            worker_principal_id, capability_verifier, state,
+            highest_report_sequence, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
+        `)
+        .run(
+          issue.workerTaskId,
+          issue.voiceSessionId,
+          issue.delegationId,
+          issue.taskId,
+          binding.opencodeSessionId,
+          binding.threadGeneration,
+          binding.contextEpoch,
+          issue.workerPrincipalId,
+          verifier,
+          now,
+          now,
+        );
+      return { task: this.coordinatorWorkerTask(issue.workerTaskId)!, reportCapability };
+    });
+  }
+
+  /**
+   * Internal persistence seam for an already authenticated, sanitized report.
+   * The strict schema rejects extra raw-payload fields and bounds retained text,
+   * but semantic sanitization belongs to the future worker transport/encoder.
+   */
+  commitCoordinatorWorkerReport(input: unknown): CoordinatorWorkerReportCommit {
+    const submission = workerReportSubmissionSchema.parse(input);
+    const identity = this.coordinatorWorkerIdentity(submission);
+    return this.transaction(() => {
+      const taskRow = this.coordinatorWorkerTaskRow(submission.workerTaskId);
+      if (!taskRow || !this.coordinatorWorkerTaskMatches(taskRow, identity))
+        throw new Error("Coordinator worker report identity mismatch");
+      this.assertCoordinatorWorkerIdentity(identity);
+      const verifier = coordinatorReportCapabilityVerifier(identity, submission.reportCapability);
+      if (!verifierMatches(taskRow.capability_verifier, verifier))
+        throw new Error("Coordinator worker report authorization failed");
+
+      const existingRow = this.database
+        .query<CoordinatorWorkerReportRow, [string]>(`
+          SELECT * FROM coordinator_worker_reports WHERE report_id = ?
+        `)
+        .get(submission.reportId);
+      if (existingRow) {
+        if (existingRow.worker_task_id !== submission.workerTaskId)
+          throw new Error(`report_id_reuse: ${submission.reportId}`);
+        const existing = this.mapCoordinatorWorkerReport(existingRow, taskRow);
+        const same =
+          existing.workerTaskId === submission.workerTaskId &&
+          existing.sequence === submission.sequence &&
+          existing.kind === submission.kind &&
+          existing.summary === submission.summary &&
+          JSON.stringify(existing.provenance) === JSON.stringify(submission.provenance);
+        if (!same) throw new Error(`report_id_reuse: ${submission.reportId}`);
+        return { duplicate: true, report: existing };
+      }
+      if (taskRow.state !== "active")
+        throw new Error(`Coordinator worker task ${submission.workerTaskId} is completed`);
+      if (submission.sequence <= taskRow.highest_report_sequence)
+        throw new Error(
+          `Coordinator worker report sequence ${submission.sequence} is not after ${taskRow.highest_report_sequence}`,
+        );
+
+      const now = new Date().toISOString();
+      const report = coordinatorWorkerReportSchema.parse({
+        policyVersion: COORDINATOR_REPORT_POLICY_VERSION,
+        ...identity,
+        reportId: submission.reportId,
+        sequence: submission.sequence,
+        kind: submission.kind,
+        summary: submission.summary,
+        provenance: submission.provenance,
+        metrics: {
+          summaryUtf8Bytes: utf8Bytes(submission.summary),
+          artifactCount: submission.provenance.artifactRefs.length,
+          artifactUtf8Bytes: submission.provenance.artifactRefs.reduce(
+            (total, ref) => total + utf8Bytes(ref),
+            0,
+          ),
+        },
+        deliveryState: "pending",
+        acceptedAt: now,
+      });
+      this.database
+        .query(`
+          INSERT INTO coordinator_worker_reports (
+            report_id, worker_task_id, policy_version, sequence, kind, summary,
+            provenance_json, metrics_json, delivery_state, accepted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        `)
+        .run(
+          report.reportId,
+          report.workerTaskId,
+          report.policyVersion,
+          report.sequence,
+          report.kind,
+          report.summary,
+          JSON.stringify(report.provenance),
+          JSON.stringify(report.metrics),
+          report.acceptedAt,
+        );
+      this.database
+        .query(`
+          UPDATE coordinator_worker_tasks
+          SET highest_report_sequence = ?, state = ?, updated_at = ?, completed_at = ?
+          WHERE worker_task_id = ?
+        `)
+        .run(
+          report.sequence,
+          report.kind === "completed" ? "completed" : "active",
+          now,
+          report.kind === "completed" ? now : null,
+          report.workerTaskId,
+        );
+      return { duplicate: false, report };
+    });
+  }
+
+  consumeCoordinatorWorkerReport(input: unknown): CoordinatorWorkerReportConsumeResult {
+    const request = coordinatorWorkerReportConsumeSchema.parse(input);
+    return this.transaction(() => {
+      const taskRow = this.coordinatorWorkerTaskRow(request.workerTaskId);
+      if (!taskRow || !this.coordinatorWorkerTaskMatches(taskRow, request))
+        throw new Error("Coordinator worker report identity mismatch");
+      this.assertCoordinatorWorkerIdentity(request);
+      const reportRow = this.database
+        .query<CoordinatorWorkerReportRow, [string, string]>(`
+          SELECT * FROM coordinator_worker_reports
+          WHERE report_id = ? AND worker_task_id = ?
+        `)
+        .get(request.reportId, request.workerTaskId);
+      if (!reportRow) throw new Error(`Unknown coordinator worker report ${request.reportId}`);
+      if (reportRow.delivery_state === "consumed")
+        return { duplicate: true, report: this.mapCoordinatorWorkerReport(reportRow, taskRow) };
+      const consumedAt = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE coordinator_worker_reports
+          SET delivery_state = 'consumed', consumed_at = ?
+          WHERE report_id = ? AND delivery_state = 'pending'
+        `)
+        .run(consumedAt, request.reportId);
+      const consumed = this.coordinatorWorkerReportRow(request.reportId);
+      if (!consumed) throw new Error(`Unknown coordinator worker report ${request.reportId}`);
+      return {
+        duplicate: false,
+        report: this.mapCoordinatorWorkerReport(consumed, taskRow),
+      };
+    });
+  }
+
+  coordinatorWorkerTask(workerTaskId: string): DurableCoordinatorWorkerTask | null {
+    const row = this.coordinatorWorkerTaskRow(workerTaskId);
+    return row ? this.mapCoordinatorWorkerTask(row) : null;
+  }
+
+  coordinatorWorkerReports(workerTaskId: string): CoordinatorWorkerReport[] {
+    const task = this.coordinatorWorkerTaskRow(workerTaskId);
+    if (!task) throw new Error(`Unknown coordinator worker task ${workerTaskId}`);
+    return this.database
+      .query<CoordinatorWorkerReportRow, [string]>(`
+        SELECT * FROM coordinator_worker_reports
+        WHERE worker_task_id = ? ORDER BY sequence
+      `)
+      .all(workerTaskId)
+      .map((row) => this.mapCoordinatorWorkerReport(row, task));
+  }
+
   /**
    * Atomically accepts one additional prompt for an already-running delegation.
    * This deliberately does not create a command receipt, task dispatch, event,
@@ -2230,6 +2580,108 @@ export class Ledger {
     });
   }
 
+  private coordinatorWorkerIdentity(input: WorkerReportSubmission): CoordinatorWorkerTaskIssue {
+    return coordinatorWorkerTaskIssueSchema.parse({
+      voiceSessionId: input.voiceSessionId,
+      delegationId: input.delegationId,
+      taskId: input.taskId,
+      coordinatorOpenCodeSessionId: input.coordinatorOpenCodeSessionId,
+      expectedThreadGeneration: input.expectedThreadGeneration,
+      expectedContextEpoch: input.expectedContextEpoch,
+      workerTaskId: input.workerTaskId,
+      workerPrincipalId: input.workerPrincipalId,
+    });
+  }
+
+  private assertCoordinatorWorkerIdentity(input: CoordinatorWorkerTaskIssue): OperatorBinding {
+    this.session(input.voiceSessionId);
+    const binding = this.operatorBinding(input.voiceSessionId);
+    if (!binding) throw new Error(`Session ${input.voiceSessionId} has no active OpenCode binding`);
+    if (
+      binding.opencodeSessionId !== input.coordinatorOpenCodeSessionId ||
+      binding.threadGeneration !== input.expectedThreadGeneration ||
+      binding.contextEpoch !== input.expectedContextEpoch
+    )
+      throw new Error("Coordinator worker binding identity mismatch");
+    return binding;
+  }
+
+  private coordinatorWorkerTaskMatches(
+    row: CoordinatorWorkerTaskRow,
+    input: CoordinatorWorkerTaskIssue | CoordinatorWorkerReportConsume,
+  ): boolean {
+    return (
+      row.worker_task_id === input.workerTaskId &&
+      row.session_id === input.voiceSessionId &&
+      row.delegation_id === input.delegationId &&
+      row.task_id === input.taskId &&
+      row.coordinator_opencode_session_id === input.coordinatorOpenCodeSessionId &&
+      row.thread_generation === input.expectedThreadGeneration &&
+      row.context_epoch === input.expectedContextEpoch &&
+      row.worker_principal_id === input.workerPrincipalId
+    );
+  }
+
+  private coordinatorWorkerTaskRow(workerTaskId: string): CoordinatorWorkerTaskRow | null {
+    return this.database
+      .query<CoordinatorWorkerTaskRow, [string]>(`
+        SELECT * FROM coordinator_worker_tasks WHERE worker_task_id = ?
+      `)
+      .get(workerTaskId);
+  }
+
+  private coordinatorWorkerReportRow(reportId: string): CoordinatorWorkerReportRow | null {
+    return this.database
+      .query<CoordinatorWorkerReportRow, [string]>(`
+        SELECT * FROM coordinator_worker_reports WHERE report_id = ?
+      `)
+      .get(reportId);
+  }
+
+  private mapCoordinatorWorkerTask(row: CoordinatorWorkerTaskRow): DurableCoordinatorWorkerTask {
+    return {
+      voiceSessionId: row.session_id,
+      delegationId: row.delegation_id,
+      taskId: row.task_id,
+      coordinatorOpenCodeSessionId: row.coordinator_opencode_session_id,
+      expectedThreadGeneration: row.thread_generation,
+      expectedContextEpoch: row.context_epoch,
+      workerTaskId: row.worker_task_id,
+      workerPrincipalId: row.worker_principal_id,
+      state: row.state,
+      highestReportSequence: row.highest_report_sequence,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+    };
+  }
+
+  private mapCoordinatorWorkerReport(
+    row: CoordinatorWorkerReportRow,
+    task: CoordinatorWorkerTaskRow,
+  ): CoordinatorWorkerReport {
+    return coordinatorWorkerReportSchema.parse({
+      policyVersion: row.policy_version,
+      voiceSessionId: task.session_id,
+      delegationId: task.delegation_id,
+      taskId: task.task_id,
+      coordinatorOpenCodeSessionId: task.coordinator_opencode_session_id,
+      expectedThreadGeneration: task.thread_generation,
+      expectedContextEpoch: task.context_epoch,
+      workerTaskId: task.worker_task_id,
+      workerPrincipalId: task.worker_principal_id,
+      reportId: row.report_id,
+      sequence: row.sequence,
+      kind: row.kind,
+      summary: row.summary,
+      provenance: JSON.parse(row.provenance_json),
+      metrics: JSON.parse(row.metrics_json),
+      deliveryState: row.delivery_state,
+      acceptedAt: row.accepted_at,
+      ...(row.consumed_at ? { consumedAt: row.consumed_at } : {}),
+    });
+  }
+
   private mapDelegation(row: DelegationRow): DurableDelegation {
     return {
       delegationId: row.delegation_id,
@@ -2356,6 +2808,24 @@ export class Ledger {
       )
     )
       throw new Error("Session Reset is blocked by an outstanding delegation callback");
+    const activeChildWork = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM coordinator_worker_tasks
+        WHERE session_id = ? AND state = 'active' LIMIT 1
+      `)
+      .get(command.sessionId);
+    if (activeChildWork !== null)
+      throw new Error("Session Reset is blocked by outstanding coordinator child work");
+    const pendingChildReport = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        WHERE t.session_id = ? AND r.delivery_state = 'pending' LIMIT 1
+      `)
+      .get(command.sessionId);
+    if (pendingChildReport !== null)
+      throw new Error("Session Reset is blocked by coordinator report delivery");
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM voice_session_settings

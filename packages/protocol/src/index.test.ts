@@ -12,6 +12,11 @@ import {
   voiceUpdateBatchSchema,
   voiceUpdateProjectionRequestSchema,
   voiceSettingsSchema,
+  COORDINATOR_REPORT_LIMITS,
+  coordinatorWorkerReportConsumeSchema,
+  coordinatorWorkerReportSchema,
+  coordinatorWorkerTaskIssueSchema,
+  workerReportSubmissionSchema,
 } from "./index.ts";
 
 function transcriptTailMetrics(includedItems: number, includedUtf8Bytes: number) {
@@ -144,6 +149,112 @@ describe("voice update projection contract", () => {
     expect(() => voiceUpdateBatchSchema.parse({ ...batch, throughSourceSequence: 2 })).toThrow(
       "through sequence",
     );
+  });
+});
+
+describe("coordinator worker report contract", () => {
+  const identity = {
+    voiceSessionId: "voice-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    coordinatorOpenCodeSessionId: "session-1",
+    expectedThreadGeneration: 2,
+    expectedContextEpoch: 3,
+    workerTaskId: "worker-task-1",
+    workerPrincipalId: "worker-1",
+  } as const;
+  const provenance = { verificationState: "passed" as const, artifactRefs: ["artifact://1"] };
+
+  test("accepts strict issue/submission and normalized report without raw capability", () => {
+    expect(coordinatorWorkerTaskIssueSchema.parse(identity)).toEqual(identity);
+    const submission = {
+      ...identity,
+      reportCapability: "c".repeat(43),
+      reportId: "report-1",
+      sequence: 1,
+      kind: "completed" as const,
+      summary: "done",
+      provenance,
+    };
+    expect(() => workerReportSubmissionSchema.parse({ ...submission, extra: true })).toThrow();
+    expect(() =>
+      workerReportSubmissionSchema.parse({ ...submission, rawCapability: "leak" }),
+    ).toThrow();
+    for (const forbiddenField of [
+      "rawTranscript",
+      "toolOutput",
+      "reasoning",
+      "credential",
+      "approval",
+    ])
+      expect(() =>
+        workerReportSubmissionSchema.parse({
+          ...submission,
+          [forbiddenField]: "must not persist",
+        }),
+      ).toThrow();
+    const report = coordinatorWorkerReportSchema.parse({
+      ...identity,
+      policyVersion: 1,
+      reportId: "report-1",
+      sequence: 1,
+      kind: "completed",
+      summary: "done",
+      provenance,
+      metrics: { summaryUtf8Bytes: 4, artifactCount: 1, artifactUtf8Bytes: 12 },
+      deliveryState: "pending",
+      acceptedAt: "2026-07-28T14:00:00Z",
+    });
+    expect(report).not.toHaveProperty("reportCapability");
+    expect(() =>
+      coordinatorWorkerReportSchema.parse({ ...report, reportCapability: "raw" }),
+    ).toThrow();
+    expect(() =>
+      coordinatorWorkerReportSchema.parse({
+        ...report,
+        deliveryState: "consumed",
+      }),
+    ).toThrow("consumedAt");
+    expect(() =>
+      coordinatorWorkerReportSchema.parse({
+        ...report,
+        consumedAt: "2026-07-28T14:01:00Z",
+      }),
+    ).toThrow("consumedAt");
+    expect(
+      coordinatorWorkerReportConsumeSchema.parse({ ...identity, reportId: "report-1" }),
+    ).toEqual({ ...identity, reportId: "report-1" });
+  });
+
+  test("enforces UTF-8, artifact, kind, and sequence bounds", () => {
+    const base = {
+      ...identity,
+      reportCapability: "c".repeat(43),
+      reportId: "report-1",
+      sequence: 1,
+      kind: "status" as const,
+      summary: "x".repeat(COORDINATOR_REPORT_LIMITS.maxSummaryUtf8Bytes),
+      provenance: { verificationState: "not_run" as const, artifactRefs: [] },
+    };
+    expect(workerReportSubmissionSchema.parse(base).summary).toHaveLength(2048);
+    expect(() => workerReportSubmissionSchema.parse({ ...base, summary: "   " })).toThrow();
+    expect(() =>
+      workerReportSubmissionSchema.parse({ ...base, summary: `${"x".repeat(2047)}😀` }),
+    ).toThrow();
+    expect(() => workerReportSubmissionSchema.parse({ ...base, kind: "unknown" })).toThrow();
+    expect(() => workerReportSubmissionSchema.parse({ ...base, sequence: 0 })).toThrow();
+    expect(() =>
+      workerReportSubmissionSchema.parse({
+        ...base,
+        provenance: { verificationState: "passed", artifactRefs: Array(9).fill("x") },
+      }),
+    ).toThrow();
+    expect(() =>
+      workerReportSubmissionSchema.parse({
+        ...base,
+        provenance: { verificationState: "passed", artifactRefs: ["😀".repeat(129)] },
+      }),
+    ).toThrow();
   });
 });
 
