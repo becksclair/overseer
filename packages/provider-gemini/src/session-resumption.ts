@@ -34,7 +34,11 @@ export class GeminiSessionResumption {
   #state: ResumptionState = { kind: "unknown" };
 
   accept(update: GeminiSessionResumptionUpdate): void {
-    if (update.resumable === true && update.newHandle && update.newHandle.length > 0) {
+    if (
+      update.resumable === true &&
+      typeof update.newHandle === "string" &&
+      update.newHandle.length > 0
+    ) {
       this.#state = { kind: "resumable", handle: update.newHandle };
       return;
     }

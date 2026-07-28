@@ -236,11 +236,11 @@ Canonical project notes live in the HeliasMind Obsidian vault:
 
 The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Native packaging, installation, and publication commands will be added only in the dedicated packaging slice.
 
-Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
 The implemented settings ownership, persistence, application, and client contract is recorded in [`docs/architecture/settings-control.md`](docs/architecture/settings-control.md).
 The unsigned Linux package-root contract is recorded in [`docs/architecture/desktop-packaging-foundation.md`](docs/architecture/desktop-packaging-foundation.md).
+Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The evidence-only OpenCode dispatch probe and its no-auto-replay limit are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
 The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).
 The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).

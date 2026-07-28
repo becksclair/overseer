@@ -24,6 +24,7 @@ describe("desktop light theme", () => {
 
   test("keeps keyboard focus indicators visible", () => {
     expect(css).toContain(":focus-visible");
+    expect(css).toContain("outline: 3px solid var(--color-accent)");
     expect(css).not.toContain("outline: none");
   });
 });

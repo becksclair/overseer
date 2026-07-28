@@ -43,7 +43,8 @@ describe("Android light theme", () => {
   });
 
   test("keeps touch controls and compact layout fallbacks", () => {
-    expect(androidCss).toContain("min-height: 2.7rem");
+    expect(androidCss).toContain("min-height: 2.75rem");
+    expect(androidCss).toContain("outline: 3px solid var(--color-accent)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
   });

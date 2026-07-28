@@ -52,6 +52,16 @@ describe("GeminiSessionResumption", () => {
       trigger: "transport-closed",
       reason: "invalid-resumption-update",
     });
+
+    resumption.accept({ resumable: true, newHandle: ["not-a-string"] } as unknown as {
+      resumable: boolean;
+      newHandle: string;
+    });
+    expect(resumption.plan("transport-closed")).toEqual({
+      kind: "fail-closed",
+      trigger: "transport-closed",
+      reason: "invalid-resumption-update",
+    });
   });
 
   test("accepts a later fresh resumable checkpoint after a non-resumable boundary", () => {
