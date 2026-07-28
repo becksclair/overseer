@@ -1,18 +1,26 @@
 import type { CommandEnvelope } from "@overseer/protocol";
 import type {
+  OpenCodeOperatorManagerContract,
   OpenCodeOperatorInterface,
   OperatorAction,
   OperatorEvent,
   OperatorResult,
 } from "@overseer/opencode-operator";
+import { stableOperatorTarget } from "@overseer/opencode-operator";
 import {
   Ledger,
   type DurableOperatorAction,
   type EventDraft,
+  type OperatorBinding,
   type TaskDispatch,
   type TaskDispatchState,
 } from "./ledger.ts";
-import { createControlService, type ControlServiceOptions } from "./service.ts";
+import {
+  createControlService,
+  type ControlServiceOptions,
+  type PreparedSession,
+  type SessionBootstrap,
+} from "./service.ts";
 
 type ActiveTask = TaskDispatch & { lastAssistantText?: string };
 
@@ -21,8 +29,41 @@ export type OperatorRuntimeOptions = Omit<
   "afterCommit" | "decide" | "ledger" | "onSession"
 > & {
   ledger?: Ledger;
-  operator: OpenCodeOperatorInterface;
+  operators: OpenCodeOperatorManagerContract;
 };
+
+function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperatorManagerContract) {
+  const target = stableOperatorTarget(
+    binding.directory,
+    binding.opencodeSessionId,
+    operators.profile,
+  );
+  if (
+    binding.agent !== target.agent ||
+    binding.providerId !== target.model.providerID ||
+    binding.modelId !== target.model.modelID ||
+    binding.variant !== target.model.variant
+  )
+    throw new Error(`Recorded OpenCode binding for ${binding.voiceSessionId} is incompatible`);
+  return target;
+}
+
+function bindingFromOperator(
+  voiceSessionId: string,
+  operator: OpenCodeOperatorInterface,
+): OperatorBinding {
+  return {
+    voiceSessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId: operator.target.sessionID,
+    directory: operator.target.directory,
+    agent: operator.target.agent,
+    providerId: operator.target.model.providerID,
+    modelId: operator.target.model.modelID,
+    variant: operator.target.model.variant,
+  };
+}
 
 function taskId(command: CommandEnvelope): string {
   return command.taskId ?? command.commandId;
@@ -180,14 +221,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     : undefined;
   let operatorSettling = ledger.operatorSettling();
   const abortsInFlight = new Set<string>();
-  const failuresDuringAbort = new Map<string, OperatorEvent>();
-  const eventAbort = new AbortController();
-  let operatorEvents: AsyncIterable<OperatorEvent>;
-  try {
-    operatorEvents = await options.operator.events(eventAbort.signal);
-  } catch (error) {
-    if (ownsLedger) ledger.close();
-    throw error;
+  const failuresDuringAbort = new Map<
+    string,
+    { event: OperatorEvent; operatorSessionId: string }
+  >();
+  const sessionOperators = new Map<string, OpenCodeOperatorInterface>();
+  let subscribedOperator: OpenCodeOperatorInterface | undefined;
+  let eventAbort: AbortController | undefined;
+  let eventTask: Promise<void> | undefined;
+  let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
+  const subscriptionSessionId =
+    recoveredTask?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+  if (subscriptionSessionId) {
+    try {
+      const binding = ledger.operatorBinding(subscriptionSessionId);
+      if (!binding)
+        throw new Error(`Recovered session ${subscriptionSessionId} has no OpenCode binding`);
+      const operator = await options.operators.bind(targetFromBinding(binding, options.operators));
+      sessionOperators.set(subscriptionSessionId, operator);
+      subscribedOperator = operator;
+      eventAbort = new AbortController();
+      recoveredOperatorEvents = await operator.events(eventAbort.signal);
+    } catch (error) {
+      if (ownsLedger) ledger.close();
+      throw error;
+    }
   }
   let service: ReturnType<typeof createControlService>;
 
@@ -197,13 +255,87 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
   ) => ledger.appendTaskEvent(task.commandId, event, terminalState, service.publish);
 
+  const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
+    if (session.mode === "start") {
+      const operator = await options.operators.create(session.sessionId, 1);
+      const binding = bindingFromOperator(session.sessionId, operator);
+      let committed = false;
+      return {
+        binding,
+        commit() {
+          sessionOperators.set(session.sessionId, operator);
+          committed = true;
+        },
+        async rollback() {
+          if (!committed && ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
+            await options.operators.discard(operator);
+        },
+      };
+    }
+    const binding = ledger.operatorBinding(session.sessionId);
+    if (!binding) throw new Error(`Unknown session ${session.sessionId}`);
+    const operator = await options.operators.bind(targetFromBinding(binding, options.operators));
+    return {
+      commit() {
+        sessionOperators.set(session.sessionId, operator);
+      },
+      rollback() {
+        /* Binding verification has no external side effect to roll back. */
+      },
+    };
+  };
+
+  function startEventLoop(
+    operator: OpenCodeOperatorInterface,
+    events: AsyncIterable<OperatorEvent>,
+    abort: AbortController,
+  ): void {
+    subscribedOperator = operator;
+    eventAbort = abort;
+    eventTask = (async () => {
+      try {
+        for await (const event of events) {
+          if (event.sessionID === operator.target.sessionID)
+            handleOperatorEvent(event, operator.target.sessionID);
+        }
+      } catch (error) {
+        if (!abort.signal.aborted) options.onError?.(error);
+      }
+    })();
+  }
+
+  const stopEventLoop = async () => {
+    eventAbort?.abort();
+    await eventTask;
+    eventAbort = undefined;
+    eventTask = undefined;
+    subscribedOperator = undefined;
+  };
+
+  const operatorForSession = async (sessionId: string): Promise<OpenCodeOperatorInterface> => {
+    const binding = ledger.operatorBinding(sessionId);
+    if (!binding) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
+    if (subscribedOperator?.target.sessionID === binding.opencodeSessionId)
+      return subscribedOperator;
+    const cached = sessionOperators.get(sessionId);
+    const operator =
+      cached ?? (await options.operators.bind(targetFromBinding(binding, options.operators)));
+    if (!cached) sessionOperators.set(sessionId, operator);
+    await stopEventLoop();
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    startEventLoop(operator, events, abort);
+    return operator;
+  };
+
   const dispatchPending = async (pending: TaskDispatch) => {
     const claimed = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     active = claimed;
     let result: OperatorResult;
     try {
-      result = await options.operator.dispatch(promptAction(claimed));
+      const operator = await operatorForSession(claimed.sessionId);
+      result = await operator.dispatch(promptAction(claimed));
     } catch {
       result = {
         kind: "indeterminate",
@@ -262,7 +394,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
     try {
-      result = await options.operator.dispatch(actionFromDurable(claimed));
+      const operator = await operatorForSession(claimed.sessionId);
+      result = await operator.dispatch(actionFromDurable(claimed));
     } catch {
       result = {
         kind: "indeterminate",
@@ -304,7 +437,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
       const deferredFailure = failuresDuringAbort.get(task.taskId);
       failuresDuringAbort.delete(task.taskId);
-      if (deferredFailure) handleOperatorEvent(deferredFailure);
+      if (deferredFailure)
+        handleOperatorEvent(deferredFailure.event, deferredFailure.operatorSessionId);
       return;
     }
     if (claimed.kind === "abort") {
@@ -332,6 +466,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      prepareSession,
       decide: (command) => decision(command, active, operatorSettling),
       afterCommit: async (command, commit) => {
         if (commit.duplicate) return;
@@ -352,12 +487,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     });
   } catch (error) {
-    eventAbort.abort();
+    eventAbort?.abort();
     if (ownsLedger) ledger.close();
     throw error;
   }
 
-  function handleOperatorEvent(event: OperatorEvent) {
+  function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
     const task = active;
     if (!task) {
       if (event.kind === "completed" || event.kind === "cancelled") {
@@ -366,6 +501,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return;
     }
+    if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
     if (task.state === "indeterminate") return;
     const base = {
       eventId: `opencode:${event.eventId}:${event.kind}`,
@@ -424,7 +560,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         break;
       case "failed":
         if (abortsInFlight.has(task.taskId)) {
-          failuresDuringAbort.set(task.taskId, event);
+          failuresDuringAbort.set(task.taskId, { event, operatorSessionId });
           return;
         }
         ledger.setOperatorSettling(true);
@@ -453,15 +589,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
 
-  const eventTask = (async () => {
-    try {
-      for await (const event of operatorEvents) {
-        handleOperatorEvent(event);
-      }
-    } catch (error) {
-      if (!eventAbort.signal.aborted) options.onError?.(error);
-    }
-  })();
+  if (recoveredOperatorEvents && subscribedOperator && eventAbort)
+    startEventLoop(subscribedOperator, recoveredOperatorEvents, eventAbort);
 
   if (active?.state === "pending") void dispatchPending(active);
   for (const action of recoveredActions) {
@@ -471,8 +600,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   return {
     ...service,
     async close() {
-      eventAbort.abort();
-      await eventTask;
+      await stopEventLoop();
       await service.close();
       if (ownsLedger) ledger.close();
     },

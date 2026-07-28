@@ -333,6 +333,113 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
   }
 }
 
+export interface OpenCodeOperatorManagerContract {
+  readonly directory: string;
+  readonly profile: OperatorProfile;
+  create(voiceSessionId: string, threadGeneration: number): Promise<OpenCodeOperatorContract>;
+  bind(target: OperatorTarget): Promise<OpenCodeOperatorContract>;
+  discard(operator: OpenCodeOperatorContract): Promise<void>;
+}
+
+export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract {
+  readonly client: OpencodeClient;
+  readonly directory: string;
+  readonly profile: OperatorProfile;
+
+  constructor(client: OpencodeClient, directory: string, profile: OperatorProfile) {
+    this.client = client;
+    this.directory = directory;
+    this.profile = profile;
+  }
+
+  async create(
+    voiceSessionId: string,
+    threadGeneration: number,
+  ): Promise<OpenCodeOperatorContract> {
+    if (!voiceSessionId || !Number.isInteger(threadGeneration) || threadGeneration < 1)
+      throw new Error("voiceSessionId and a positive threadGeneration are required");
+    const model = OPERATOR_PROFILES[this.profile];
+    const created = dataOrThrow(
+      await this.client.session.create({
+        directory: this.directory,
+        title: "Overseer Voice Session",
+        agent: OPERATOR_AGENT,
+        model: { providerID: model.providerID, id: model.modelID, variant: model.variant },
+        metadata: {
+          purpose: "overseer-voice-operator",
+          voiceSessionId,
+          threadGeneration,
+          schemaVersion: 1,
+        },
+      }),
+      "session.create",
+    );
+    const target = stableOperatorTarget(this.directory, created.id, this.profile);
+    try {
+      dataOrThrow(
+        await this.client.v2.session.switchAgent({
+          sessionID: target.sessionID,
+          agent: target.agent,
+        }),
+        "session.switchAgent",
+      );
+      dataOrThrow(
+        await this.client.v2.session.switchModel({
+          sessionID: target.sessionID,
+          model: {
+            providerID: target.model.providerID,
+            id: target.model.modelID,
+            variant: target.model.variant,
+          },
+        }),
+        "session.switchModel",
+      );
+      return await OpenCodeOperator.bind(this.client, target);
+    } catch (error) {
+      try {
+        dataOrThrow(
+          await this.client.session.delete({
+            sessionID: target.sessionID,
+            directory: target.directory,
+          }),
+          "session.delete after preparation failure",
+        );
+      } catch (cleanupError) {
+        const combined = new AggregateError(
+          [error, cleanupError],
+          "OpenCode operator preparation and cleanup both failed",
+        );
+        combined.cause = error;
+        throw combined;
+      }
+      throw error;
+    }
+  }
+
+  async bind(target: OperatorTarget): Promise<OpenCodeOperatorContract> {
+    const expected = stableOperatorTarget(this.directory, target.sessionID, this.profile);
+    if (
+      target.directory !== expected.directory ||
+      target.agent !== expected.agent ||
+      target.model.providerID !== expected.model.providerID ||
+      target.model.modelID !== expected.model.modelID ||
+      target.model.variant !== expected.model.variant
+    )
+      throw new Error("recorded OpenCode binding does not match the configured operator profile");
+    return await OpenCodeOperator.bind(this.client, target);
+  }
+
+  async discard(operator: OpenCodeOperatorContract): Promise<void> {
+    dataOrThrow(
+      await this.client.session.delete({
+        sessionID: operator.target.sessionID,
+        directory: operator.target.directory,
+      }),
+      "session.delete",
+    );
+  }
+}
+
 export async function connectOpenCodeOperator(
   baseUrl: string,
   target: OperatorTarget,
@@ -340,6 +447,20 @@ export async function connectOpenCodeOperator(
   if (!baseUrl) throw new Error("OpenCode base URL is required");
   const client = createOpencodeClient({ baseUrl, directory: target.directory });
   return await OpenCodeOperator.bind(client, target);
+}
+
+export function createOpenCodeOperatorManager(
+  baseUrl: string,
+  directory: string,
+  profile: OperatorProfile = "development",
+): OpenCodeOperatorManager {
+  if (!baseUrl) throw new Error("OpenCode base URL is required");
+  if (!directory) throw new Error("OpenCode directory is required");
+  return new OpenCodeOperatorManager(
+    createOpencodeClient({ baseUrl, directory }),
+    directory,
+    profile,
+  );
 }
 
 export interface OpenCodeOperatorContract {

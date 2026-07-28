@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while each voice session owns an exclusive durable OpenCode thread for consequential reasoning, consultation, tools, permissions, and task outcomes. OpenCode threads are never shared across voice sessions.
 
-> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated delegation to the single OpenCode thread, and codex-voice caller/listener acceptance. Read-only work, synthetic-utterance barge-in, explicit correlated backend cancellation, one-time approval for a harmless mutation, and structured operator questions are proven end to end. No separate consult runtime remains in this vertical.
+> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated delegation to each voice session's exclusive OpenCode thread, and codex-voice caller/listener acceptance. Read-only work, synthetic-utterance barge-in, explicit correlated backend cancellation, one-time approval for a harmless mutation, structured operator questions, exclusive thread creation, and exact recorded-thread resume after restart are proven end to end. No separate consult runtime remains in this vertical.
 
 ## First workable slice
 
@@ -161,7 +161,9 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 Acceptance is staged: KDE/OpenAI first, foreground Android/OpenAI second, then Gemini on the established clients. Each vertical gets one bounded end-to-end task loop; platform-specific routing and interruption checks run when the corresponding live feature and hardware exist.
 
-The current checkpoint passes the full workspace check, every package build, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, approval, and operator-question scenarios. The approval gate uses a disposable OpenCode session and ignored marker: it requires one verbatim provider approval, no mutation before the explicit desktop response, one correlated `ApprovalRespond`, mutation afterward, one durable completion, and transcribed spoken delivery. Voice has no approval tool or approval authority. The question gate uses a disposable Terra/low OpenCode session and requires one structured provider question, no answer before explicit form submission, one task- and question-correlated `QuestionRespond`, exact ordered `string[][]` answers, resumed completion, and transcribed spoken delivery. Voice has no question-response tool.
+Every coherent implementation slice closes before the next slice begins or the current slice is committed: run its targeted verification, pass a scope-frozen `ultra-review` review-and-fix gate, rerun checks affected by safe scoped fixes, and record residual findings without pulling deferred features into scope. Then reconcile the delivered behavior, acceptance evidence, lifecycle/contracts, progress, and deferred scope against the relevant architecture, implementation plan, README, and testing notes. If those documents already agree, record a clean reconciliation and continue without churn; fix clear in-scope drift, but surface a genuine product/design conflict for explicit decision instead of improvising architecture.
+
+The current checkpoint passes the full workspace check, every package build, the live per-session binding harness, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, approval, and operator-question scenarios. The binding gate creates two voice sessions with distinct disposable Terra/low threads, proves ordered task loops on each, restarts the runtime, resumes the exact recorded thread, rejects duplicate/unknown/missing bindings, and verifies zero disposable leftovers. The approval gate uses a disposable OpenCode session and ignored marker: it requires one verbatim provider approval, no mutation before the explicit desktop response, one correlated `ApprovalRespond`, mutation afterward, one durable completion, and transcribed spoken delivery. Voice has no approval tool or approval authority. The question gate uses a disposable Terra/low OpenCode session and requires one structured provider question, no answer before explicit form submission, one task- and question-correlated `QuestionRespond`, exact ordered `string[][]` answers, resumed completion, and transcribed spoken delivery. Voice has no question-response tool.
 
 ## Spike commands
 
@@ -173,6 +175,7 @@ bun run check
 bun run spike:environment
 bun run spike:opencode
 bun run spike:opencode-control
+bun run spike:opencode-binding
 bun run spike:opencode-question
 bun run spike:realtime
 bun run spike:openai-webrtc

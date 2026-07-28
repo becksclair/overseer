@@ -1,4 +1,4 @@
-import { Ledger, type EventDraft } from "./ledger.ts";
+import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
 import type { CommandEnvelope, EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
 import { parseCommandEnvelope } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
@@ -11,6 +11,18 @@ type SocketData = {
 };
 export type CommandHandler = (command: CommandEnvelope) => readonly EventDraft[];
 export type AuthPredicate = (request: Request) => boolean | Promise<boolean>;
+export type SessionBootstrap = {
+  mode: "start" | "resume";
+  sessionId: string;
+  provider: Provider;
+  owner: SessionOwner;
+  afterSequence: number;
+};
+export type PreparedSession = {
+  binding?: OperatorBinding;
+  commit(): void;
+  rollback(): void | Promise<void>;
+};
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -23,6 +35,7 @@ export type ControlServiceOptions = {
     result: ReturnType<Ledger["commitCommand"]>,
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
+  prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   onSession?: (session: {
     sessionId: string;
     provider: Provider;
@@ -39,13 +52,7 @@ const safeMessage = (error: unknown) => {
   return message.length > 200 ? message.slice(0, 200) : message;
 };
 
-function bootstrap(input: unknown): {
-  mode: "start" | "resume";
-  sessionId: string;
-  provider: Provider;
-  owner: SessionOwner;
-  afterSequence: number;
-} {
+function bootstrap(input: unknown): SessionBootstrap {
   if (!input || typeof input !== "object")
     throw new Error("First message must start or resume a session");
   const value = input as Record<string, unknown>;
@@ -135,7 +142,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
-            const epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+            const prepared = options.prepareSession
+              ? await options.prepareSession(init)
+              : undefined;
+            let epoch: number;
+            try {
+              if (prepared) {
+                epoch =
+                  init.mode === "start"
+                    ? ledger.startSessionConnection(
+                        init.sessionId,
+                        init.provider,
+                        init.owner,
+                        prepared.binding ??
+                          (() => {
+                            throw new Error("New session preparation did not provide a binding");
+                          })(),
+                      )
+                    : ledger.resumeSessionConnection(init.sessionId, init.provider, init.owner);
+                prepared.commit();
+              } else {
+                epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+              }
+            } catch (error) {
+              await prepared?.rollback();
+              throw error;
+            }
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;

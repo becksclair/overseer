@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   OpenCodeOperator,
+  OpenCodeOperatorManager,
   OPERATOR_AGENT,
   OPERATOR_MODEL,
   OPERATOR_PROFILES,
@@ -11,6 +12,19 @@ import {
 function fakeClient(events: unknown[] = []) {
   return {
     session: {
+      create: async () => ({
+        data: {
+          id: "s1",
+          directory: "/project",
+          agent: OPERATOR_AGENT,
+          model: {
+            providerID: OPERATOR_MODEL.providerID,
+            id: OPERATOR_MODEL.modelID,
+            variant: OPERATOR_MODEL.variant,
+          },
+        },
+      }),
+      delete: async () => ({ data: true }),
       get: async () => ({
         data: {
           id: "s1",
@@ -47,6 +61,12 @@ function fakeClient(events: unknown[] = []) {
         })(),
       }),
     },
+    v2: {
+      session: {
+        switchAgent: async () => ({ data: true }),
+        switchModel: async () => ({ data: true }),
+      },
+    },
   } as any;
 }
 
@@ -56,6 +76,72 @@ describe("OpenCode operator", () => {
   test("selects development and release profiles explicitly", () => {
     expect(stableOperatorTarget("/project", "s1").model).toBe(OPERATOR_PROFILES.development);
     expect(stableOperatorTarget("/project", "s1", "release").model).toBe(OPERATOR_PROFILES.release);
+  });
+
+  test("creates, verifies, and discards a dedicated voice-session operator", async () => {
+    const client = fakeClient();
+    let createInput: unknown;
+    let deletedSession: string | undefined;
+    client.session.create = async (input: unknown) => {
+      createInput = input;
+      return {
+        data: {
+          id: "voice-opencode-1",
+          directory: "/project",
+          agent: OPERATOR_AGENT,
+          model: {
+            providerID: OPERATOR_MODEL.providerID,
+            id: OPERATOR_MODEL.modelID,
+            variant: OPERATOR_MODEL.variant,
+          },
+        },
+      };
+    };
+    client.session.get = async ({ sessionID }: { sessionID: string }) => ({
+      data: {
+        id: sessionID,
+        directory: "/project",
+        agent: OPERATOR_AGENT,
+        model: {
+          providerID: OPERATOR_MODEL.providerID,
+          id: OPERATOR_MODEL.modelID,
+          variant: OPERATOR_MODEL.variant,
+        },
+      },
+    });
+    client.session.delete = async ({ sessionID }: { sessionID: string }) => {
+      deletedSession = sessionID;
+      return { data: true };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    const operator = await manager.create("voice-1", 1);
+    expect(operator.target.sessionID).toBe("voice-opencode-1");
+    expect(createInput).toMatchObject({
+      directory: "/project",
+      metadata: { purpose: "overseer-voice-operator", voiceSessionId: "voice-1" },
+    });
+    await manager.discard(operator);
+    expect(deletedSession).toBe("voice-opencode-1");
+    await expect(
+      manager.bind(stableOperatorTarget("/other-project", "voice-opencode-1")),
+    ).rejects.toThrow("does not match the configured operator profile");
+  });
+
+  test("preserves preparation and cleanup failures when a new thread cannot be verified", async () => {
+    const client = fakeClient();
+    client.v2.session.switchModel = async () => ({ error: "model rejected" });
+    client.session.delete = async () => ({ error: "delete rejected" });
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    try {
+      await manager.create("voice-1", 1);
+      throw new Error("Expected manager.create to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError);
+      const aggregate = error as AggregateError;
+      expect(aggregate.cause).toBe(aggregate.errors[0]);
+      expect(String(aggregate.errors[0])).toContain("session.switchModel");
+      expect(String(aggregate.errors[1])).toContain("session.delete after preparation failure");
+    }
   });
   test("binds an existing session and reconciles accepted commands", async () => {
     const operator = await OpenCodeOperator.bind(fakeClient(), target);

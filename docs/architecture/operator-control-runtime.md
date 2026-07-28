@@ -10,9 +10,9 @@
 - source/owner, session, and connection-epoch fencing;
 - commit-before-publication command handling and session-scoped event fanout;
 - durable client acknowledgement cursors and explicit history deletion;
-- one integrated OpenCode operator task at a time.
+- one daemon-wide OpenCode operator task at a time, routed through the active voice session's recorded exclusive thread.
 
-The implemented entrypoint still reads one configured identity from `.overseer/operator.json`; its live tests prove the handoff/task loop, not per-session thread ownership. The lifecycle below is the target production contract and remains implementation work.
+The implemented entrypoint creates and verifies a brand-new OpenCode thread when a voice session is created, stores its exclusive binding in SQLite, and resumes only the exact recorded binding. Restart recovery rebinds the thread recorded for the active or settling task. Deterministic tests and the disposable live binding harness prove two sessions/two threads, ordered task loops, exact resume after runtime and ledger reopen, fail-closed duplicate/unknown/missing bindings, and cleanup. Reset generations, startup context, coupled deletion, and the newer delegation/call identity remain later slices.
 
 The production entrypoint requires `OVERSEER_CONTROL_TOKEN` and verifies that every bound OpenCode thread is rooted in this project and configured for the active `overseer` profile. Every newly created voice session receives a brand-new thread which no other voice session may bind. Explicit resume restores only the selected listed session's active recorded thread generation and allowed history; title, recency, UI focus, and global configuration never select a thread. That thread owns both operator execution and deeper consultation; Overseer does not create a second consult session. Development currently uses `openai/gpt-5.6-terra` with the `low` variant on the normal tier. `OVERSEER_OPERATOR_PROFILE=release` explicitly selects `openai/gpt-5.6-terra-fast`, `medium`, on priority and requires each bound thread identity to match.
 

@@ -1,14 +1,8 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import {
-  connectOpenCodeOperator,
-  stableOperatorTarget,
-  type OperatorProfile,
-} from "@overseer/opencode-operator";
+import { createOpenCodeOperatorManager, type OperatorProfile } from "@overseer/opencode-operator";
 import { createOperatorRuntime } from "./runtime.ts";
-
-type OperatorState = { sessionID: string };
 
 function required(name: string): string {
   const value = process.env[name];
@@ -32,19 +26,16 @@ function bearerMatches(request: Request, expected: string): boolean {
 
 export async function main(): Promise<void> {
   const directory = process.env.OVERSEER_PROJECT_DIR ?? "/home/bex/projects/overseer";
-  const statePath = process.env.OVERSEER_OPERATOR_STATE ?? `${directory}/.overseer/operator.json`;
-  const operatorState = (await Bun.file(statePath).json()) as OperatorState;
-  if (!operatorState.sessionID) throw new Error("Persisted operator session ID is missing");
-
-  const operator = await connectOpenCodeOperator(
+  const operators = createOpenCodeOperatorManager(
     process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
-    stableOperatorTarget(directory, operatorState.sessionID, operatorProfile()),
+    directory,
+    operatorProfile(),
   );
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const token = required("OVERSEER_CONTROL_TOKEN");
   const runtime = await createOperatorRuntime({
-    operator,
+    operators,
     ledgerPath,
     hostname: process.env.OVERSEER_HOST ?? "127.0.0.1",
     port: Number(process.env.OVERSEER_PORT ?? "8787"),

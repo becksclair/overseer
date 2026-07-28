@@ -1,28 +1,34 @@
 import { describe, expect, test } from "bun:test";
 import type {
+  OpenCodeOperatorManagerContract,
   OpenCodeOperatorInterface,
   OperatorAction,
   OperatorEvent,
   OperatorResult,
+  OperatorTarget,
 } from "@overseer/opencode-operator";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 class FakeOperator {
-  readonly target = {
-    directory: "/project",
-    sessionID: "operator-session",
-    agent: "overseer",
-    model: {
-      providerID: "openai",
-      modelID: "gpt-5.6-terra",
-      variant: "low",
-    },
-  } as const;
+  readonly target: OperatorTarget;
   readonly client = {} as OpenCodeOperatorInterface["client"];
   readonly actions: OperatorAction[] = [];
   readonly #events: OperatorEvent[] = [];
   #wake: (() => void) | undefined;
+
+  constructor(sessionID = "operator-session") {
+    this.target = {
+      directory: "/project",
+      sessionID,
+      agent: "overseer",
+      model: {
+        providerID: "openai",
+        modelID: "gpt-5.6-terra",
+        variant: "low",
+      },
+    };
+  }
 
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
     this.actions.push(action);
@@ -59,6 +65,52 @@ class FakeOperator {
     })();
   }
 }
+
+class FakeOperatorManager implements OpenCodeOperatorManagerContract {
+  readonly directory = "/project";
+  readonly profile = "development" as const;
+  readonly operators = new Map<string, FakeOperator>();
+  readonly discarded: string[] = [];
+  readonly #primary: FakeOperator;
+
+  constructor(primary: FakeOperator) {
+    this.#primary = primary;
+  }
+
+  async create(voiceSessionId: string): Promise<OpenCodeOperatorInterface> {
+    const operator =
+      this.operators.size === 0
+        ? this.#primary
+        : new FakeOperator(`operator-session-${voiceSessionId}`);
+    this.operators.set(operator.target.sessionID, operator);
+    return operator;
+  }
+
+  async bind(target: OperatorTarget): Promise<OpenCodeOperatorInterface> {
+    if (
+      target.directory !== this.directory ||
+      target.agent !== "overseer" ||
+      target.model.providerID !== "openai" ||
+      target.model.modelID !== "gpt-5.6-terra" ||
+      target.model.variant !== "low"
+    )
+      throw new Error("binding mismatch");
+    const operator =
+      this.operators.get(target.sessionID) ??
+      (this.operators.size === 0 && this.#primary.target.sessionID === target.sessionID
+        ? this.#primary
+        : new FakeOperator(target.sessionID));
+    this.operators.set(target.sessionID, operator);
+    return operator;
+  }
+
+  async discard(operator: OpenCodeOperatorInterface): Promise<void> {
+    this.discarded.push(operator.target.sessionID);
+    this.operators.delete(operator.target.sessionID);
+  }
+}
+
+const managerFor = (operator: FakeOperator) => new FakeOperatorManager(operator);
 
 class DeferredAbortOperator extends FakeOperator {
   #resolveAbort: ((result: OperatorResult) => void) | undefined;
@@ -125,6 +177,29 @@ class AbortAwareOperator extends FakeOperator {
       { once: true },
     );
     return await super.events(signal);
+  }
+}
+
+class StaleOnAbortOperator extends FakeOperator {
+  override async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const events = await super.events();
+    const target = this.target;
+    signal?.addEventListener(
+      "abort",
+      () =>
+        this.emit({
+          kind: "cancelled",
+          eventId: "stale-cancelled-during-switch",
+          sessionID: target.sessionID,
+        }),
+      { once: true },
+    );
+    return (async function* () {
+      for await (const event of events) {
+        yield event;
+        if (signal?.aborted) return;
+      }
+    })();
   }
 }
 
@@ -206,45 +281,73 @@ function taskCommand(sessionId: string, connectionEpoch: number, commandId: stri
   } as const;
 }
 
+function binding(sessionId: string, opencodeSessionId = "operator-session") {
+  return {
+    voiceSessionId: sessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId,
+    directory: "/project",
+    agent: "overseer",
+    providerId: "openai",
+    modelId: "gpt-5.6-terra",
+    variant: "low",
+  } as const;
+}
+
 describe("operator runtime", () => {
-  test("does not expose the control service before the operator subscription is ready", async () => {
+  test("does not dispatch a task before its operator subscription is ready", async () => {
     const operator = new BlockedSubscriptionOperator();
-    let settled = false;
-    const starting = createOperatorRuntime({ operator }).then((runtime) => {
-      settled = true;
-      return runtime;
-    });
-    await Bun.sleep(10);
-    expect(settled).toBeFalse();
-    operator.releaseSubscription();
-    const runtime = await starting;
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
-      expect(runtime.port).toBeGreaterThan(0);
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskAccepted");
+      await Bun.sleep(10);
+      expect(operator.actions).toEqual([]);
+      operator.releaseSubscription();
+      await until(() => operator.actions.length === 1);
+      inbox.socket.close();
     } finally {
       await runtime.close();
     }
   });
 
-  test("aborts the operator subscription when control service startup fails", async () => {
-    const occupied = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () => new Response("occupied"),
-    });
+  test("aborts the active operator subscription when the runtime closes", async () => {
     const operator = new AbortAwareOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
-      await expect(
-        createOperatorRuntime({ operator, hostname: "127.0.0.1", port: occupied.port }),
-      ).rejects.toThrow();
-      await until(() => operator.subscriptionAborted);
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => operator.actions.length === 1);
+      inbox.socket.close();
     } finally {
-      occupied.stop(true);
+      await runtime.close();
     }
+    expect(operator.subscriptionAborted).toBeTrue();
   });
 
   test("commits acceptance before dispatch and persists normalized completion", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operator });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
       const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
       await new Promise<void>((resolve) =>
@@ -321,9 +424,242 @@ describe("operator runtime", () => {
     }
   });
 
+  test("routes two sessions to exclusive threads and resumes the recorded thread after restart", async () => {
+    const ledger = new Ledger(":memory:");
+    const firstManager = managerFor(new FakeOperator("opencode-a"));
+    const firstRuntime = await createOperatorRuntime({ operators: firstManager, ledger });
+    const complete = async (
+      operator: FakeOperator,
+      voiceSessionId: string,
+      messageId: string,
+      text: string,
+    ) => {
+      operator.emit({
+        kind: "assistant-text",
+        eventId: `${messageId}-text`,
+        sessionID: operator.target.sessionID,
+        messageID: messageId,
+        text,
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: `${messageId}-idle`,
+        sessionID: operator.target.sessionID,
+      });
+      await until(() => ledger.replay(voiceSessionId, 0).events.at(-1)?.type === "TaskCompleted");
+    };
+    try {
+      const first = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-a",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const firstSession = await first.type("session");
+      first.socket.send(
+        JSON.stringify(taskCommand("voice-a", firstSession.connectionEpoch, "task-a")),
+      );
+      const operatorA = firstManager.operators.get("opencode-a")!;
+      await until(() => operatorA.actions.length === 1);
+      await complete(operatorA, "voice-a", "message-a", "A ready");
+
+      const second = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+      second.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-b",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const secondSession = await second.type("session");
+      second.socket.send(
+        JSON.stringify(taskCommand("voice-b", secondSession.connectionEpoch, "task-b")),
+      );
+      const bindingA = ledger.operatorBinding("voice-a")!;
+      const bindingB = ledger.operatorBinding("voice-b")!;
+      expect(bindingA.opencodeSessionId).not.toBe(bindingB.opencodeSessionId);
+      const operatorB = firstManager.operators.get(bindingB.opencodeSessionId)!;
+      await until(() => operatorB.actions.length === 1);
+      await complete(operatorB, "voice-b", "message-b", "B ready");
+      expect(
+        ledger
+          .replay("voice-a", 0)
+          .events.slice(-3)
+          .map(({ type }) => type),
+      ).toEqual(["TaskAccepted", "AssistantTurnFinal", "TaskCompleted"]);
+      expect(
+        ledger
+          .replay("voice-b", 0)
+          .events.slice(-3)
+          .map(({ type }) => type),
+      ).toEqual(["TaskAccepted", "AssistantTurnFinal", "TaskCompleted"]);
+      first.socket.close();
+      second.socket.close();
+    } finally {
+      await firstRuntime.close();
+    }
+
+    const resumedOperator = new FakeOperator("opencode-a");
+    const secondRuntime = await createOperatorRuntime({
+      operators: managerFor(resumedOperator),
+      ledger,
+    });
+    try {
+      const resumed = await Inbox.open(`ws://127.0.0.1:${secondRuntime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-a",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const resumedSession = await resumed.type("session");
+      resumed.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-a", resumedSession.connectionEpoch, "task-a-resumed"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => resumedOperator.actions.length === 1);
+      expect(ledger.operatorBinding("voice-a")?.opencodeSessionId).toBe("opencode-a");
+      await complete(resumedOperator, "voice-a", "message-a2", "A resumed");
+      resumed.socket.close();
+    } finally {
+      await secondRuntime.close();
+      ledger.close();
+    }
+  });
+
+  test("drops an old operator event emitted while switching session subscriptions", async () => {
+    const operatorA = new StaleOnAbortOperator("opencode-a");
+    const manager = managerFor(operatorA);
+    const runtime = await createOperatorRuntime({ operators: manager });
+    const complete = async (operator: FakeOperator, voiceSessionId: string, marker: string) => {
+      operator.emit({
+        kind: "assistant-text",
+        eventId: `${marker}-text`,
+        sessionID: operator.target.sessionID,
+        messageID: `${marker}-message`,
+        text: marker,
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: `${marker}-idle`,
+        sessionID: operator.target.sessionID,
+      });
+      await until(
+        () => runtime.ledger.replay(voiceSessionId, 0).events.at(-1)?.type === "TaskCompleted",
+      );
+    };
+    try {
+      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-a",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const firstSession = await first.type("session");
+      first.socket.send(JSON.stringify(taskCommand("voice-a", firstSession.connectionEpoch, "a")));
+      await until(() => operatorA.actions.length === 1);
+      await complete(operatorA, "voice-a", "A ready");
+
+      const second = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      second.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-b",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const secondSession = await second.type("session");
+      second.socket.send(
+        JSON.stringify(taskCommand("voice-b", secondSession.connectionEpoch, "b")),
+      );
+      const operatorB = manager.operators.get("operator-session-voice-b")!;
+      await until(() => operatorB.actions.length === 1);
+      expect(runtime.ledger.replay("voice-b", 0).events.map(({ type }) => type)).toEqual([
+        "SessionReady",
+        "TaskAccepted",
+      ]);
+      await complete(operatorB, "voice-b", "B ready");
+      first.socket.close();
+      second.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("fails closed on unknown resume and preserves an existing binding on duplicate start", async () => {
+    const operator = new FakeOperator("opencode-original");
+    const manager = managerFor(operator);
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await first.type("session");
+      expect(runtime.ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe(
+        "opencode-original",
+      );
+
+      const duplicate = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      duplicate.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      expect(await duplicate.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("already exists; resume it") },
+      });
+      expect(runtime.ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe(
+        "opencode-original",
+      );
+      expect(manager.discarded).toEqual(["operator-session-voice-1"]);
+
+      const unknown = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      unknown.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "unknown",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      expect(await unknown.type("error")).toMatchObject({
+        error: { message: "Unknown session unknown" },
+      });
+      first.socket.close();
+      duplicate.socket.close();
+      unknown.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("rejects cross-session cancellation of the active operator task", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operator });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
       const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       first.socket.send(
@@ -390,7 +726,7 @@ describe("operator runtime", () => {
 
   test("restores the durable active-task guard across runtime restart", async () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("voice-1", "openai", "desktop");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", binding("voice-1"));
     const command = taskCommand("voice-1", epoch, "persisted-command");
     ledger.commitCommand(command, () => [
       {
@@ -406,7 +742,7 @@ describe("operator runtime", () => {
     ledger.transitionTaskDispatch("persisted-command", "dispatching", "active");
 
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operator, ledger });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -434,7 +770,7 @@ describe("operator runtime", () => {
 
   test("dispatches a durably pending cancellation after runtime restart", async () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.beginConnection("voice-1", "openai", "desktop");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", binding("voice-1"));
     ledger.commitCommand(taskCommand("voice-1", epoch, "persisted-command"), () => [
       {
         eventId: "persisted-accepted",
@@ -454,7 +790,7 @@ describe("operator runtime", () => {
     });
 
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operator, ledger });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       await until(() => operator.actions.length === 1);
       expect(operator.actions[0]).toEqual({ kind: "abort", commandId: "persisted-cancel" });
@@ -469,7 +805,7 @@ describe("operator runtime", () => {
 
   test("fences a new task until the cancelled OpenCode turn becomes idle", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operator });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -540,7 +876,10 @@ describe("operator runtime", () => {
   test("restores the cancellation settling fence across runtime restart", async () => {
     const ledger = new Ledger(":memory:");
     const firstOperator = new FakeOperator();
-    const firstRuntime = await createOperatorRuntime({ operator: firstOperator, ledger });
+    const firstRuntime = await createOperatorRuntime({
+      operators: managerFor(firstOperator),
+      ledger,
+    });
     const firstInbox = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
     firstInbox.socket.send(
       JSON.stringify({
@@ -568,12 +907,15 @@ describe("operator runtime", () => {
     await firstRuntime.close();
 
     const secondOperator = new FakeOperator();
-    const secondRuntime = await createOperatorRuntime({ operator: secondOperator, ledger });
+    const secondRuntime = await createOperatorRuntime({
+      operators: managerFor(secondOperator),
+      ledger,
+    });
     try {
       const secondInbox = await Inbox.open(`ws://127.0.0.1:${secondRuntime.port}/v1/control`);
       secondInbox.socket.send(
         JSON.stringify({
-          type: "start",
+          type: "resume",
           sessionId: "voice-1",
           provider: "openai",
           owner: "desktop",
@@ -635,7 +977,7 @@ describe("operator runtime", () => {
     const operator = new DeferredAbortOperator();
     const errors: unknown[] = [];
     const runtime = await createOperatorRuntime({
-      operator,
+      operators: managerFor(operator),
       onError: (error) => errors.push(error),
     });
     try {
@@ -695,7 +1037,7 @@ describe("operator runtime", () => {
 
   test("attributes an OpenCode failure emitted during an accepted abort to cancellation", async () => {
     const operator = new DeferredAbortOperator();
-    const runtime = await createOperatorRuntime({ operator });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -747,7 +1089,7 @@ describe("operator runtime", () => {
 
   test("does not complete a task from an idle event before its finalized assistant turn", async () => {
     const operator = new DeferredPromptOperator();
-    const runtime = await createOperatorRuntime({ operator });
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(

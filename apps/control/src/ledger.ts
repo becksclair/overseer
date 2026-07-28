@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -46,6 +46,30 @@ type SessionRow = {
   history_generation: number;
   last_event_sequence: number;
   connection_epoch: number;
+};
+
+export type OperatorBinding = {
+  voiceSessionId: string;
+  threadGeneration: number;
+  contextEpoch: number;
+  opencodeSessionId: string;
+  directory: string;
+  agent: string;
+  providerId: string;
+  modelId: string;
+  variant: string;
+};
+
+type OperatorBindingRow = {
+  voice_session_id: string;
+  thread_generation: number;
+  context_epoch: number;
+  opencode_session_id: string;
+  directory: string;
+  agent: string;
+  provider_id: string;
+  model_id: string;
+  variant: string;
 };
 
 type ReceiptRow = {
@@ -237,6 +261,7 @@ export class Ledger {
     if (version < 2) this.migrateDispatches();
     if (version < 3) this.migrateOperatorRuntimeState();
     if (version < 4) this.migrateQuestionActions();
+    if (version < 5) this.migrateOperatorBindings();
   }
 
   private migrateDispatches(): void {
@@ -318,6 +343,33 @@ export class Ledger {
     });
   }
 
+  private migrateOperatorBindings(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE operator_thread_bindings (
+          voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          opencode_session_id TEXT NOT NULL UNIQUE,
+          directory TEXT NOT NULL,
+          agent TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          variant TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('active','superseded')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (voice_session_id, thread_generation),
+          UNIQUE (voice_session_id, context_epoch)
+        ) STRICT;
+        CREATE UNIQUE INDEX operator_thread_bindings_one_active
+          ON operator_thread_bindings (voice_session_id)
+          WHERE status = 'active';
+        PRAGMA user_version = 5;
+      `);
+    });
+  }
+
   operatorSettling(): boolean {
     return (
       this.database
@@ -334,6 +386,19 @@ export class Ledger {
       .run(settling ? 1 : 0);
   }
 
+  operatorSettlingSessionId(): string | undefined {
+    if (!this.operatorSettling()) return undefined;
+    return this.database
+      .query<{ session_id: string }, []>(`
+        SELECT session_id
+        FROM task_dispatches
+        WHERE state = 'cancelled'
+        ORDER BY updated_at DESC, command_id DESC
+        LIMIT 1
+      `)
+      .get()?.session_id;
+  }
+
   private transaction<T>(operation: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try {
@@ -344,6 +409,124 @@ export class Ledger {
       this.database.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
+    const row = this.database
+      .query<OperatorBindingRow, [string]>(`
+        SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
+               directory, agent, provider_id, model_id, variant
+        FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .get(voiceSessionId);
+    if (row === null) return undefined;
+    return {
+      voiceSessionId: row.voice_session_id,
+      threadGeneration: row.thread_generation,
+      contextEpoch: row.context_epoch,
+      opencodeSessionId: row.opencode_session_id,
+      directory: row.directory,
+      agent: row.agent,
+      providerId: row.provider_id,
+      modelId: row.model_id,
+      variant: row.variant,
+    };
+  }
+
+  operatorBindingOwner(opencodeSessionId: string): string | undefined {
+    return this.database
+      .query<{ voice_session_id: string }, [string]>(`
+        SELECT voice_session_id
+        FROM operator_thread_bindings
+        WHERE opencode_session_id = ?
+        LIMIT 1
+      `)
+      .get(opencodeSessionId)?.voice_session_id;
+  }
+
+  startSessionConnection(
+    sessionId: string,
+    provider: Provider,
+    owner: SessionOwner,
+    binding: OperatorBinding,
+  ): number {
+    if (binding.voiceSessionId !== sessionId)
+      throw new Error(`Operator binding belongs to ${binding.voiceSessionId}, not ${sessionId}`);
+    return this.transaction(() => {
+      const tombstone = this.database
+        .query<{ tombstone_id: string }, [string]>(`
+          SELECT tombstone_id FROM deletion_tombstones
+          WHERE scope = 'session' AND target_session_id = ? LIMIT 1
+        `)
+        .get(sessionId);
+      if (tombstone !== null) throw new Error(`Deleted session ${sessionId} cannot be reused`);
+      const existing = this.database
+        .query<{ session_id: string }, [string]>(
+          "SELECT session_id FROM sessions WHERE session_id = ?",
+        )
+        .get(sessionId);
+      if (existing !== null) throw new Error(`Session ${sessionId} already exists; resume it`);
+      const historyGeneration = this.database
+        .query<{ history_generation: number }, []>(
+          "SELECT history_generation FROM authority_state WHERE singleton = 1",
+        )
+        .get()?.history_generation;
+      if (historyGeneration === undefined) throw new Error("Missing authority state");
+      const now = new Date().toISOString();
+      this.database
+        .query(`
+          INSERT INTO sessions (
+            session_id, provider, history_generation, owner, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        .run(sessionId, provider, historyGeneration, owner, now, now);
+      this.database
+        .query(`
+          INSERT INTO operator_thread_bindings (
+            voice_session_id, thread_generation, context_epoch, opencode_session_id,
+            directory, agent, provider_id, model_id, variant, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        `)
+        .run(
+          binding.voiceSessionId,
+          binding.threadGeneration,
+          binding.contextEpoch,
+          binding.opencodeSessionId,
+          binding.directory,
+          binding.agent,
+          binding.providerId,
+          binding.modelId,
+          binding.variant,
+          now,
+          now,
+        );
+      return this.advanceConnectionInside(sessionId, owner, now);
+    });
+  }
+
+  resumeSessionConnection(sessionId: string, provider: Provider, owner: SessionOwner): number {
+    return this.transaction(() => {
+      const session = this.session(sessionId);
+      if (session.provider !== provider)
+        throw new Error(`Session ${sessionId} is bound to ${session.provider}`);
+      if (!this.operatorBinding(sessionId))
+        throw new Error(`Session ${sessionId} has no active OpenCode binding`);
+      return this.advanceConnectionInside(sessionId, owner, new Date().toISOString());
+    });
+  }
+
+  private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {
+    const row = this.database
+      .query<{ connection_epoch: number }, [SessionOwner, string, string]>(`
+        UPDATE sessions
+        SET connection_epoch = connection_epoch + 1, owner = ?, status = 'active', updated_at = ?
+        WHERE session_id = ?
+        RETURNING connection_epoch
+      `)
+      .get(owner, now, sessionId);
+    if (row === null) throw new Error(`Unable to start connection for ${sessionId}`);
+    return row.connection_epoch;
   }
 
   beginConnection(sessionId: string, provider: Provider, owner: SessionOwner): number {
@@ -374,16 +557,7 @@ export class Ledger {
       const session = this.session(sessionId);
       if (session.provider !== provider)
         throw new Error(`Session ${sessionId} is bound to ${session.provider}`);
-      const row = this.database
-        .query<{ connection_epoch: number }, [SessionOwner, string, string]>(`
-        UPDATE sessions
-        SET connection_epoch = connection_epoch + 1, owner = ?, status = 'active', updated_at = ?
-        WHERE session_id = ?
-        RETURNING connection_epoch
-      `)
-        .get(owner, now, sessionId);
-      if (row === null) throw new Error(`Unable to start connection for ${sessionId}`);
-      return row.connection_epoch;
+      return this.advanceConnectionInside(sessionId, owner, now);
     });
   }
 

@@ -46,7 +46,64 @@ function accepted(eventId: string): EventDraft {
   };
 }
 
+function operatorBinding(voiceSessionId: string, opencodeSessionId: string) {
+  return {
+    voiceSessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId,
+    directory: "/project",
+    agent: "overseer",
+    providerId: "openai",
+    modelId: "gpt-5.6-terra",
+    variant: "low",
+  } as const;
+}
+
 describe("SQLite ledger", () => {
+  test("creates exclusive operator bindings and resumes only recorded sessions", () => {
+    const ledger = new Ledger(":memory:");
+    const firstEpoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    expect(firstEpoch).toBe(1);
+    expect(ledger.operatorBinding("voice-1")).toEqual(operatorBinding("voice-1", "opencode-1"));
+    ledger.startSessionConnection(
+      "voice-2",
+      "openai",
+      "desktop",
+      operatorBinding("voice-2", "opencode-2"),
+    );
+    expect(ledger.operatorBindingOwner("opencode-1")).toBe("voice-1");
+    expect(ledger.operatorBindingOwner("opencode-2")).toBe("voice-2");
+    expect(ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toBe(2);
+    expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("opencode-1");
+    expect(() =>
+      ledger.startSessionConnection(
+        "voice-3",
+        "openai",
+        "desktop",
+        operatorBinding("voice-3", "opencode-1"),
+      ),
+    ).toThrow();
+    expect(ledger.operatorBinding("voice-3")).toBeUndefined();
+    expect(() => ledger.resumeSessionConnection("unknown", "openai", "desktop")).toThrow(
+      "Unknown session unknown",
+    );
+    expect(() =>
+      ledger.startSessionConnection(
+        "voice-1",
+        "openai",
+        "desktop",
+        operatorBinding("voice-1", "opencode-3"),
+      ),
+    ).toThrow("already exists; resume it");
+    ledger.close();
+  });
+
   test("commits before publication and survives reopen with deterministic replay", () => {
     const path = databasePath();
     const ledger = new Ledger(path);
