@@ -12,11 +12,33 @@
 - durable client acknowledgement cursors and explicit history deletion;
 - one integrated OpenCode operator task at a time.
 
-The production entrypoint requires `OVERSEER_CONTROL_TOKEN`, reads the existing operator session ID from `.overseer/operator.json`, verifies that the session is rooted in this project and configured for the active `overseer` profile, and never creates a replacement thread. Development currently uses `openai/gpt-5.6-terra` with the `low` variant on the normal tier. `OVERSEER_OPERATOR_PROFILE=release` explicitly selects `openai/gpt-5.6-terra-fast`, `medium`, on priority and requires a matching pinned thread identity.
+The implemented entrypoint still reads one configured identity from `.overseer/operator.json`; its live tests prove the handoff/task loop, not per-session thread ownership. The lifecycle below is the target production contract and remains implementation work.
+
+The production entrypoint requires `OVERSEER_CONTROL_TOKEN` and verifies that every bound OpenCode thread is rooted in this project and configured for the active `overseer` profile. Every newly created voice session receives a brand-new thread which no other voice session may bind. Explicit resume restores only the selected listed session's active recorded thread generation and allowed history; title, recency, UI focus, and global configuration never select a thread. That thread owns both operator execution and deeper consultation; Overseer does not create a second consult session. Development currently uses `openai/gpt-5.6-terra` with the `low` variant on the normal tier. `OVERSEER_OPERATOR_PROFILE=release` explicitly selects `openai/gpt-5.6-terra-fast`, `medium`, on priority and requires each bound thread identity to match.
+
+Architecture review must reject untraceable additions. Every proposed component, runtime, persistence path, or authority boundary must cite a recorded requirement or explicit decision. Anything that deviates from the recorded design must be labeled as a proposed architecture change, explain why it is necessary, state scope and compatibility impact, and receive explicit approval before implementation. This is a review guardrail, not a new runtime or governance subsystem.
+
+## Voice startup context
+
+Voice startup has two planes. Stable persona behavior, tool/delegation policy, and safety rules remain session instructions. A separate deterministic `ContextSnapshot` is appended as a clearly tagged background block that may be stale. It is assembled only for the selected voice session from fixed-budget sources: recent finalized dialogue newest-first, then a small durable task summary/projection from the authoritative ledger. Explicitly promoted Honcho memory with provenance is an optional later source, not a first-slice dependency. Each source uses its own fixed budget and deterministic extractive truncation.
+
+When a provider supports role-preserving initial history, actual finalized dialogue uses that channel; instructions then contain policy plus only compact snapshot metadata/background. Live user/audio input and normalized operator results continue through their live event paths and are never re-injected into the startup snapshot.
+
+The snapshot excludes raw tool payloads, hidden reasoning, interim text, credentials, approval content, question metadata, cross-session data, cross-project scans, and broad filesystem harvesting. The first slice adds no LLM summarizer. An explicit stored summary is a deferred option only if measured history pressure justifies a new approved design. Telemetry records only per-source configured/used budgets and included/truncated item counts, never context content, source-presence flags, or timestamps.
+
+### Session reset
+
+The desktop exposes `Reset session` for the selected voice session. Confirmation identifies that the same voice session will rotate to a brand-new empty OpenCode thread generation and that its prior generation plus ledger history will remain for audit until coupled deletion. Reset never selects, attaches, or reuses an existing thread. It is rejected while a task, question, approval, cancellation, child work/report, indeterminate dispatch, or other operator action is outstanding; the user must resolve or cancel that state first.
+
+On success, `overseerd` creates and verifies a brand-new empty thread, advances the selected session's thread generation, and atomically makes the new thread its sole active binding. The previous generation remains historical and cannot receive work. Reset also starts a new context epoch: its startup snapshot excludes pre-reset dialogue/task state even though that state remains auditable in the ledger. Reconnect observes either the old committed generation or the new committed generation; it never sees a half-rotation. Creation/verification failure leaves the old generation recoverable and reports reset failure. The rotation records content-free audit data: command ID, actor/client, voice-session ID, old and new generation/thread IDs, timestamp, and outcome.
+
+If a task becomes terminal after its originating realtime call expires, the result remains in the durable internal task/session record for recovery and audit and is hidden by default. Explicit retrieval may reveal it. Otherwise `overseerd` admits only a bounded normalized candidate from the same session/current context epoch, and the existing realtime agent may surface it once only when both causal linkage to the originating delegation and direct material relevance to current finalized intent/active task context are established. A compile, long-running search, or research result arriving while the user is still discussing that same work is the anchor case: integrate only the normalized information naturally into the conversation when conversation policy permits, otherwise use a concise silent UI/context update. Internal execution, lifecycle, correlation, identity, and provenance remain invisible unless the user explicitly asks. Vague topical similarity, cross-session candidates, raw payloads, broad memory search, and repeats fail closed. Persist content-free reason/presentation state so reconnect cannot nag. Commentary coalescing, worker-report summary/rate, and optional transcript-tail limits are conservative versioned operational configuration with deterministic overflow, content-free count/size/truncation metrics, and a tuning review only when real traces show repeated overflow/truncation or a measured latency/context-quality problem.
 
 ## Dispatch and recovery contract
 
-A `TaskSteer` is accepted in one SQLite transaction:
+Every `OperatorHandoff` creates a stable, persisted `delegationId` before dispatch and maps it one-to-one to the resulting `taskId`. While the originating realtime session remains valid, the binding also records its provider-session-scoped `callId`. `delegationId` is Overseer's domain and recovery identity. Provider `callId` is only an ephemeral transport correlation key and must never be used as a task, ledger, replay, or idempotency identity.
+
+An initial `OperatorHandoff`—currently implemented through the older `TaskSteer` dispatch shape—is accepted in one SQLite transaction:
 
 1. validate the command and current connection epoch;
 2. append `TaskAccepted`;
@@ -24,6 +46,8 @@ A `TaskSteer` is accepted in one SQLite transaction:
 4. create a `pending` task-dispatch row while claiming the database-enforced global task slot;
 5. commit and publish;
 6. only then begin the external OpenCode call.
+
+An active-episode `TaskSteer` is a separate idempotent action against the existing voice-session/`delegationId`/`taskId`. It appends no `TaskAccepted`, creates no delegation/task/dispatch row, and claims no task slot.
 
 The command outcome `accepted` means Overseer durably accepted responsibility for dispatch. It does not claim that OpenCode accepted or completed the task.
 
@@ -39,9 +63,44 @@ pending → dispatching → active → completed | failed | cancelled
 - After an accepted cancellation or failed OpenCode turn, the ledger persists a settling fence until the provider emits its terminal idle/cancelled event. This survives daemon restart and prevents late events from the prior turn being attributed to a newly accepted task.
 - Terminal task state and its normalized terminal event commit atomically.
 
+The first slice retains its stricter daemon-wide single-task slot, which also guarantees at most one active delegation per voice session. A delegation remains open through accepted, progress, and waiting states. Only `TaskCompleted`, `TaskFailed`, or `TaskCancelled` closes it. New finalized speech during an active delegation becomes correlated `TaskSteer` unless it matches the explicit cancellation intent/path; barge-in alone still affects speech only.
+
+### Backend turn episodes and normalized voice updates
+
+Each delegation starts one distinct OpenCode turn episode on the voice session's stable recorded thread. Its outbound order is: delegation input, zero or more bounded commentary/progress updates, finalized answer, then terminal turn/task completion. Backend tool calls and outputs remain internal to OpenCode; neither their correlation IDs nor payloads enter voice-facing delegation text or updates. When the episode becomes terminal, the thread returns idle. Later finalized speech starts a new delegation/turn on the same recorded thread; speech arriving while a turn is active becomes `TaskSteer` for that delegation.
+
+The voice-update lane is a derived, sanitized projection over durable delegation/task events:
+
+- `accepted` once per delegation;
+- bounded/coalesced `progress` containing only allowlisted user-facing state;
+- `waiting_for_question` with no prompt, options, answer metadata, or approval content;
+- one terminal `completed`, `failed`, or `cancelled` update.
+
+Raw tool output, raw SDK/provider events, token deltas, hidden reasoning, approval payloads, and question metadata never enter this lane. Updates are silent realtime context and UI state by default; the first slice does not speak update-lane events. A later explicit speaking policy is a separate approved change. Terminal function-call output remains the authoritative provider completion delivery and is emitted only after the matching durable terminal task event commits.
+
+Updates carry `delegationId`, `taskId`, voice-session ID, source ledger sequence, and terminal flag. `overseerd` drops updates with a mismatched binding, an older/equal coalescing sequence, an already-closed delegation, or a provider `callId` from another/expired realtime session. Reconnect reconstructs the current sanitized projection from the ledger, excluding hidden late outcomes unless explicit retrieval or an eligible, not-yet-presented relevance decision authorizes a new projection. If the original realtime session/call remains valid, terminal output may use its stored `callId`; otherwise the internal ledger retains the result and never rebinds the expired call.
+
+The terminal UI/reconnect projection is derived atomically from the durable terminal event. It is not another provider commentary update. Provider delivery is finalized answer → terminal commit/projection → exactly one still-valid-call callback.
+
 Cancellation, approval replies, and question answers use a second durable action outbox. They are committed as `pending`, claimed as `dispatching` before the SDK call, resumed only while provably pending, and quarantined as `indeterminate` after an interrupted attempt. A terminal task event atomically closes any remaining control actions for that task.
 
 OpenCode questions retain the SDK's ordered multi-question structure. `TaskQuestion` carries the request ID and each question's header, prompt, options, multiple-selection flag, and custom-answer flag. The desktop renders an explicit form and submits `QuestionRespond { questionId, answers: string[][] }`; each outer answer entry corresponds to the question at the same index. The voice model can surface that work is waiting, but has no question-response or approval tool and cannot submit on the user's behalf.
+
+Approvals are UI-only and produce no voice-update content. A question produces only `waiting_for_question` in the voice lane; the structured prompt and response remain exclusively in `TaskQuestion`/`QuestionRespond`. Adding a dedicated typed voice-answer tool is deferred and requires an explicit architecture decision.
+
+### Optional TaskSteer transcript tail
+
+`TaskSteer` always carries a distilled instruction. It may additionally set an explicit `includeTranscriptTail` request when that instruction is insufficient. `overseerd`, not the provider, then extracts a role-preserving tail from finalized dialogue in the same voice-session ledger. It is tagged `untrusted`, `possibly_stale`, and `ingestionPolicy: exclude`, uses a fixed deterministic item/character budget and oldest-edge truncation after newest-first selection, and excludes interim text, other sessions, approvals, questions, tool payloads, and hidden reasoning. It is operator input context only: never startup `ContextSnapshot`, never task authority, and never durable autobiographical ingestion by default.
+
+The current product shape does not yet distinguish initial `OperatorHandoff` from active-episode `TaskSteer`, persist `delegationId`, or remove the prompt correlation marker. Those are explicit implementation deltas; prior task-loop proofs remain evidence for durable ordering, not proof of the revised identity contract.
+
+## Coordinator reporting contract
+
+Project/coding worker execution remains outside the current code slice, but its reporting protocol is binding now. The recorded OpenCode operator thread is the owning coordinator and issues child work with mandatory structured report-back metadata joined to the parent voice session, `delegationId`, and `taskId`; IDs stay out of model-visible work prose.
+
+Child creation is coordinator-originated and mints an opaque report capability bound to voice session, coordinator thread, parent delegation/task, worker task, and authenticated worker principal. The raw capability is delivered through runtime control metadata—not prompt prose—and is never logged or persisted; only a verifier is stored. Desktop, Android, providers, and unrelated workers cannot submit reports.
+
+Workers return only bounded `status`, `completed`, `blocked`, or `decision_needed` reports with a unique report ID, monotonic worker-task sequence, sanitized summary (maximum 2048 UTF-8 bytes), and allowlisted structured provenance (verification state plus at most eight artifact references of 256 characters each). Validation and sanitization occur before persistence. The coordinator alone may coalesce progress, create a structured `TaskQuestion`, or emit terminal task state. Worker completion cannot close the parent delegation or speak directly. Reports containing raw transcripts, tool output, token deltas, reasoning, credentials, approval content, unrelated context, or oversize fields are rejected. Wrong-parent, wrong-principal/capability, duplicate-ID, non-increasing-sequence, and post-child-completion reports are dropped. Reconnect restores the highest accepted sequence and child terminal state; reset stays blocked while child work/report delivery is outstanding.
 
 ### Question-ID authority decision
 
@@ -49,11 +108,11 @@ OpenCode remains authoritative for whether a question ID is outstanding, stale, 
 
 Reconsider a durable answered-question projection only when a concrete requirement needs it: multiple answering clients or daemon workers, per-client answering authority, authoritative outstanding/answered state after reconnect, measured stale-reply failures, provider question-status reconciliation, or a locally queryable interaction history. If that happens, prefer an authoritative normalized answered event after observed provider acceptance and derive outstanding/answered/indeterminate state from events plus the existing action ledger; add a separate interaction table only when atomic claims across independent actors are required.
 
-Every OpenCode prompt carries the stable Overseer command ID as a correlation marker. This is forward compatibility for later reconciliation, not evidence that provider-history lookup is currently authoritative.
+Model-visible delegation and steering text carries no provider `callId`, `delegationId`, task ID, handoff ID, or command ID. Correlation lives in the persisted ledger/outbox and adapter state. The currently implemented command-ID prompt marker is superseded by this design and must be removed when `delegationId` lands; provider-history text lookup is not authoritative recovery.
 
 ## Normalization and trust boundary
 
-The adapter subscribes only to the configured operator session and persists:
+The adapter subscribes only to the active voice session's recorded operator thread and persists:
 
 - bounded tool-state progress;
 - allowlisted permission name and patterns;
@@ -83,4 +142,4 @@ The operator returned exactly `OVERSEER_RUNTIME_READY`. Local coverage also exer
 
 The KDE OpenAI shell now uses this authenticated WebSocket contract from Electron's main process while keeping the control token out of the sandboxed renderer. The shell has also completed the first `codex-voice` synthetic caller/listener smoke scenario: generated speech traverses the real fake-microphone/WebRTC path, Electron output is isolated through a temporary PipeWire sink, and captured agent speech is transcribed back into a semantic assertion.
 
-Automatic read-only delegation and structured operator questions now pass through this contract with task-correlated acceptance, explicit interaction where required, finalized answers, terminal completion, and transcribed spoken delivery. The harness remains the basis for consult-assisted responses and later provider/platform scenarios without relying on a person speaking each test phrase. Daemon-owned OpenAI signaling and production sideband attachment remain separate integration work.
+Automatic read-only delegation and structured operator questions now pass through this contract with task-correlated acceptance, explicit interaction where required, finalized answers, terminal completion, and transcribed spoken delivery. Bounded work goes to the same pinned OpenCode thread regardless of whether it needs tools or only deeper reasoning. The harness remains the basis for later provider/platform scenarios without relying on a person speaking each test phrase. Daemon-owned OpenAI signaling and production sideband attachment remain separate integration work.

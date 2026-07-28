@@ -1,8 +1,8 @@
 # overseer
 
-`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while a dedicated OpenCode operator thread remains authoritative for consequential reasoning, tools, permissions, and task outcomes.
+`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while each voice session owns an exclusive durable OpenCode thread for consequential reasoning, consultation, tools, permissions, and task outcomes. OpenCode threads are never shared across voice sessions.
 
-> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, and codex-voice caller/listener acceptance. Read-only delegation, synthetic-utterance barge-in, explicit correlated backend cancellation, one-time approval for a harmless mutation, and structured operator questions are proven end to end; consult-assisted behavior remains before the KDE/OpenAI vertical is complete.
+> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated delegation to the single OpenCode thread, and codex-voice caller/listener acceptance. Read-only work, synthetic-utterance barge-in, explicit correlated backend cancellation, one-time approval for a harmless mutation, and structured operator questions are proven end to end. No separate consult runtime remains in this vertical.
 
 ## First workable slice
 
@@ -11,12 +11,16 @@ The first release checkpoint is deliberately narrow:
 - KDE desktop and foreground Android clients; iOS and background voice are deferred.
 - OpenAI Realtime and Gemini Live, selected when a session starts with no mid-call failover.
 - Provider-native direct media: OpenAI uses client WebRTC plus a daemon sideband; Gemini uses a client WebSocket and forwards normalized tool events through `overseerd`.
-- One stable OpenCode operator thread rooted in this project.
+- Every newly created voice session receives a brand-new durable OpenCode thread rooted in this project; that thread provides both authoritative task execution and any deeper consultation needed for delegated work. Selecting a listed prior session resumes only that session and its recorded thread/history.
 - A deterministic `overseerd` control service for authentication, ordering, replay, persistence, approvals, and task correlation.
 - Durable finalized dialogue and normalized task history until explicit per-session or delete-all removal.
 - Tailnet access and one-time QR enrollment for Android, with revocable credentials stored in Android Keystore.
 
-The first slice does not include coding-thread coordination, consult workers, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, offline action queues, or automatic provider failover.
+The first slice does not include additional consult or worker sessions, coding-thread coordination, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, offline action queues, or automatic provider failover. Possible future delegation to OpenClaw Hermes is explicitly deferred and does not shape this vertical.
+
+A future transparent/background voice bubble may consume the reusable Electron Wayland input-regions package being prepared from Codex Desktop. It is deferred and does not shape current session/media/control seams. Adoption requires the package's published runtime-compatibility, packaging, protocol, and stress-test gates; Overseer remains responsible for app-specific DOM hit-region discovery, while KWin hardening stays a separate concern.
+
+The architecture already defines the callback contract for later voice-driven coding workers even though worker execution is not implemented now: every child task is joined to its parent delegation and must report bounded status, completion, blockers, and decision/clarification needs to the owning coordinator thread. The coordinator alone synthesizes user-facing output. This introduces neither a consult runtime nor worker spawning into the first slice.
 
 ## Architecture
 
@@ -57,8 +61,8 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 | ------------------------------------------------------------- | ---------------------------------------- |
 | Audio, playback, mute, and platform lifecycle                 | Active client                            |
 | Turn-taking, barge-in, acknowledgement, and spoken delivery   | Selected realtime provider               |
-| Consequential task interpretation and planning                | OpenCode operator                        |
-| Tools, mutations, artifacts, approvals, and completion status | OpenCode operator                        |
+| Consequential task interpretation, planning, and consultation | Single OpenCode thread                   |
+| Tools, mutations, artifacts, approvals, and completion status | Single OpenCode thread                   |
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                              |
 | Durable autobiographical memory                               | Honcho through explicit promotion policy |
 
@@ -80,7 +84,7 @@ The release profile remains `openai/gpt-5.6-terra-fast`, variant `medium`, on th
 
 `overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
 
-The thread is verified by configured identity at startup, never inferred from title, recency, or current UI focus. `overseerd` reuses the existing OpenCode `1.18.7` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
+The active thread for a voice session is created or verified from that session's durable exclusive binding; it is never inferred from title, recency, current UI focus, or global configuration. `overseerd` reuses the existing OpenCode `1.18.7` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
 
 ## Technology stack
 
@@ -124,18 +128,32 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 - Exactly one client owns the active voice session; other enrolled clients may inspect history and task state.
 - Sessions are manual and full-duplex, ending explicitly or by defined timeout.
+- Each newly created voice session owns one brand-new OpenCode thread, exclusively. “Persistent” means that thread remains bound to that session and can be resumed only by explicitly selecting the same listed session; it never means global or cross-session reuse. Thread selection is never heuristic.
+- **Reset session** rotates the selected session to a brand-new empty OpenCode thread generation after explicit confirmation and only when no task, question, approval, cancellation, indeterminate dispatch, child work/report, or other control action is outstanding. Reset never accepts, selects, or reuses an existing thread. The prior generation remains attached to that session for audit until coupled deletion, but cannot receive new work or seed the reset context.
+- Voice startup uses two context planes: stable behavior/policy in session instructions, plus a deterministic bounded `ContextSnapshot` tagged as background that may be stale. The snapshot contains only this voice session's recent finalized dialogue (newest first), a small authoritative task projection, and—only if explicitly enabled later—promoted Honcho memory with provenance.
+- A task that becomes terminal after its realtime call expires is hidden by default. Explicit retrieval may reveal it; otherwise a one-time same-session/current-epoch re-entry requires causal linkage to the originating delegation and direct relevance to the ongoing conversation. Late compile/search/research information may be integrated naturally when the user is still discussing that same work and conversation policy permits; internal execution/correlation stays invisible, while vague topical similarity, cross-session candidates, raw payloads, and repeated presentation fail closed.
+- Commentary coalescing, worker-report, and optional transcript-tail bounds are conservative versioned operational configuration. Overflow is deterministic, terminal outcomes are never dropped, metrics contain counts/sizes/truncation only, and tuning requires measured trace evidence.
 - OpenCode remains the sole execution and approval-policy authority.
+- Every accepted handoff receives a persisted `delegationId` mapped to its `taskId` and, while the realtime session remains valid, its session-scoped provider `callId`. `delegationId` is the recovery/domain identity; `callId` is transport correlation only.
+- Voice updates are sanitized projections of durable task state: accepted, bounded/coalesced progress, waiting for question, and terminal. They are silent context/UI by default, never contain raw tool output or token deltas, and never replace the terminal function-call output that follows a durable completed/failed/cancelled event.
+- Approvals remain UI-only. Questions remain structured `TaskQuestion`/`QuestionRespond`; voice receives only a sanitized waiting notification and has no answer tool.
 - Normalized events are persisted before publication; state-changing commands are idempotent and retry-safe.
 - Barge-in stops speech, not backend execution. Cancellation is a separate acknowledged command.
-- Finalized user/assistant dialogue and task events persist until explicit deletion; raw audio, interim deltas, hidden reasoning, and consult transcripts do not.
-- Future consult agents receive read-only memory tools, and their transcripts are structurally excluded from Honcho ingestion.
+- Finalized user/assistant dialogue and task events persist until explicit deletion; raw audio, interim deltas, and hidden reasoning do not.
+- Deleting history is coupled to backend lifecycle: after explicit confirmation and only with no outstanding work/interactions, Overseer deletes and verifies every current/prior Reset OpenCode thread generation owned by the session before finalizing local ledger removal. Failure or uncertainty remains visible/recoverable and never reports deletion success.
+- The first vertical creates no consult session or consult transcript. Any deeper reasoning occurs inside the same pinned OpenCode thread.
+- Context sources have fixed budgets and deterministic extractive truncation. Raw tool payloads, hidden reasoning, interim text, credentials, approvals, question metadata, other sessions/projects, and filesystem scans are excluded; logs record only per-source budgets and included/truncated counts.
+- `TaskSteer` may request a bounded role-preserving tail of finalized dialogue from the same voice session only when its distilled instruction is insufficient. The tail is tagged untrusted/stale, deterministically capped, and excluded from autobiographical ingestion by default; it is not part of startup `ContextSnapshot`.
+- Each voice session has at most one active delegation. Progress never closes it; only completed, failed, or cancelled does. Stale/mismatched updates are dropped. New speech steers the active delegation unless it invokes the explicit cancellation path.
+- Architecture review is traceable: every proposed component, runtime, persistence path, or authority boundary must cite a recorded requirement or explicit decision. A deviation must be labeled as a proposed change, explain why it is necessary, state its scope and compatibility impact, and receive explicit approval before implementation.
+- Verified research is evidence, not a template to copy wholesale. Record observed facts separately from inference, reconcile them against Overseer's decision ledger and anti-drift rule, adapt only compatible patterns, and surface conflicts for explicit decision before changing architecture.
 - Enrollment credentials, provider tokens, OpenCode credentials, and pairing secrets never enter logs or conversation history.
 
 ## Delivery order
 
 1. ~~Freeze the observed environment and prove the OpenCode server/thread/approval contract.~~
-2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and deletion semantics.~~
-3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, automatic read-only and approval-gated mutating delegation, deterministic barge-in, explicit backend cancellation, and structured operator questions are implemented and proven; the consult-assisted voice scenario remains.
+2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and local deletion foundation.~~ Coupled confirmed OpenCode-thread plus local deletion remains required.
+3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, single-thread delegation, automatic read-only and approval-gated mutating work, deterministic barge-in, explicit backend cancellation, and structured operator questions are implemented and proven. Production sideband/reconnect remains an explicitly tracked transport proof, not a second-thread dependency.
 4. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
 5. Add history, QR enrollment, revocation, and verbatim approval UX.
 6. Complete both providers on a physical foreground Android device.
