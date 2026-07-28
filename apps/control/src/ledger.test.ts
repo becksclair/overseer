@@ -141,6 +141,52 @@ function startCoordinatorParent(ledger: Ledger): number {
   return epoch;
 }
 
+function lateOutcomeIdentity(
+  terminalEventSequence: number,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    candidateId: "candidate-1",
+    voiceSessionId: "session-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    terminalEventSequence,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    ...overrides,
+  };
+}
+
+function lateOutcomeRequest(
+  terminalEventSequence: number,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    ...lateOutcomeIdentity(terminalEventSequence),
+    outcomeKind: "compile",
+    originCallExpired: true,
+    ...overrides,
+  };
+}
+
+function lateOutcomePresentation(
+  connectionEpoch: number,
+  terminalEventSequence: number,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    ...lateOutcomeIdentity(terminalEventSequence),
+    currentVoiceSessionId: "session-1",
+    connectionEpoch,
+    expectedCurrentThreadGeneration: 1,
+    expectedCurrentContextEpoch: 1,
+    causalDelegationIds: ["delegation-1"],
+    causalTaskIds: ["task-1"],
+    relevance: "direct",
+    ...overrides,
+  };
+}
+
 describe("SQLite ledger", () => {
   test("captures an idempotent bounded same-epoch context snapshot", () => {
     const ledger = new Ledger(":memory:");
@@ -567,7 +613,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(12);
+    ).toBe(13);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -980,10 +1026,292 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(12);
+    ).toBe(13);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
+        .get()?.count,
+    ).toBe(0);
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("waiting_terminal");
+    ledger.close();
+  });
+
+  test("materializes only a bounded normalized parent completion after the call expires", () => {
+    const ledger = new Ledger(":memory:");
+    startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    const child = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        kind: "completed",
+        summary: "SECRET_CHILD_REPORT",
+      }),
+    ).report;
+    expect(() => ledger.createLateOutcomeCandidate(lateOutcomeRequest(child.sequence))).toThrow(
+      "eligible expired-call terminal callback",
+    );
+    ledger.consumeCoordinatorWorkerReport({
+      ...coordinatorWorkerIssue(),
+      reportId: child.reportId,
+    });
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "parent-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The project builds successfully." },
+    });
+    const first = ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence));
+    expect(first).toMatchObject({
+      duplicate: false,
+      candidate: {
+        state: "hidden",
+        information: "The project builds successfully.",
+        informationUtf8Bytes: 32,
+      },
+    });
+    expect(ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence))).toEqual({
+      duplicate: true,
+      candidate: first.candidate,
+    });
+    expect(
+      ledger.claimDelegationCallback(
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ),
+    ).toBeNull();
+    expect(ledger.eligibleDelegation("session-1", "rtc-coordinator")).toBeNull();
+    expect(JSON.stringify(first.candidate)).not.toContain("SECRET_CHILD_REPORT");
+    ledger.close();
+  });
+
+  test("uses content-free materialization for failed and cancelled parent outcomes", () => {
+    for (const [name, event, information] of [
+      [
+        "failed",
+        {
+          eventId: "failed-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskFailed",
+          payload: { code: "failed", message: "SECRET_FAILURE", retryable: false },
+        },
+        "The requested work could not be completed.",
+      ],
+      [
+        "cancelled",
+        {
+          eventId: "cancelled-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: { reason: "SECRET_CANCELLATION" },
+        },
+        "The requested work was cancelled.",
+      ],
+    ] as const) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const terminal = ledger.appendTaskEvent("command-1", event as EventDraft);
+      const candidate = ledger.createLateOutcomeCandidate(
+        lateOutcomeRequest(terminal.sequence, { candidateId: `candidate-${name}` }),
+      ).candidate;
+      expect(candidate).toMatchObject({ terminalKind: event.type, information });
+      expect(JSON.stringify(candidate)).not.toContain("SECRET_");
+      ledger.close();
+    }
+  });
+
+  test("rejects non-parent, empty, and over-budget late outcome sources", () => {
+    for (const [name, event, expected] of [
+      [
+        "non-parent",
+        {
+          eventId: "non-parent-terminal",
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "TaskCompleted",
+          payload: { summary: "This did not come from the coordinator." },
+        },
+        "normalized parent terminal event",
+      ],
+      [
+        "empty",
+        {
+          eventId: "empty-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCompleted",
+          payload: {},
+        },
+        "no user-safe summary",
+      ],
+      [
+        "oversize",
+        {
+          eventId: "oversize-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCompleted",
+          payload: { summary: "🧪".repeat(513) },
+        },
+        "UTF-8 budget",
+      ],
+    ] as const) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const terminal = ledger.appendTaskEvent("command-1", event as EventDraft);
+      expect(() =>
+        ledger.createLateOutcomeCandidate(
+          lateOutcomeRequest(terminal.sequence, { candidateId: `candidate-${name}` }),
+        ),
+      ).toThrow(expected);
+      expect(
+        ledger.database
+          .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
+          .get()?.count,
+      ).toBe(0);
+      ledger.close();
+    }
+  });
+
+  test("claims directly relevant current-context presentation exactly once", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "present-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The search found three matching records." },
+    });
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { outcomeKind: "search" }),
+    );
+    expect(
+      ledger.claimLateOutcomePresentation(
+        lateOutcomePresentation(epoch, terminal.sequence, { relevance: "vague" }),
+      ),
+    ).toEqual({ action: "hide", reason: "relevance_not_direct" });
+    expect(
+      ledger.claimLateOutcomePresentation(
+        lateOutcomePresentation(epoch, terminal.sequence, { causalTaskIds: ["other-task"] }),
+      ),
+    ).toEqual({ action: "hide", reason: "unlinked" });
+    expect(
+      ledger.claimLateOutcomePresentation(
+        lateOutcomePresentation(epoch, terminal.sequence, {
+          currentVoiceSessionId: "session-2",
+        }),
+      ),
+    ).toEqual({ action: "hide", reason: "session_mismatch" });
+    const claimed = ledger.claimLateOutcomePresentation(
+      lateOutcomePresentation(epoch, terminal.sequence),
+    );
+    expect(claimed).toEqual({
+      action: "present",
+      reason: "eligible",
+      materialization: {
+        policyVersion: 1,
+        information: "The search found three matching records.",
+      },
+    });
+    expect(JSON.stringify(claimed)).not.toMatch(/candidate-|delegation-|task-|session-|provider/i);
+    expect(
+      ledger.claimLateOutcomePresentation(lateOutcomePresentation(epoch, terminal.sequence)),
+    ).toEqual({ action: "hide", reason: "already_presented" });
+    expect(ledger.lateOutcomeCandidate("candidate-1")?.state).toBe("presented");
+    expect(ledger.lateOutcomeDecisionTelemetry()).toMatchObject({
+      policyVersion: 1,
+      total: 5,
+      reasons: {
+        eligible: 1,
+        already_presented: 1,
+        relevance_not_direct: 1,
+        session_mismatch: 1,
+        unlinked: 1,
+      },
+    });
+    ledger.close();
+  });
+
+  test("recovers byte-equivalently, fences automatic re-entry after Reset, and permits exact retrieval", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "restart-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The research confirms the documented limit is 128 items." },
+    });
+    const created = ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { outcomeKind: "research" }),
+    ).candidate;
+    const serialized = JSON.stringify(created);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(JSON.stringify(ledger.lateOutcomeCandidate("candidate-1"))).toBe(serialized);
+    expect(
+      ledger.commitSessionReset(
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      ).outcome.reset,
+    ).toMatchObject({ threadGeneration: 2, contextEpoch: 2 });
+    expect(
+      ledger.claimLateOutcomePresentation(
+        lateOutcomePresentation(epoch, terminal.sequence, {
+          expectedCurrentThreadGeneration: 2,
+          expectedCurrentContextEpoch: 2,
+        }),
+      ),
+    ).toEqual({ action: "hide", reason: "context_epoch_mismatch" });
+    expect(
+      ledger.claimLateOutcomeExplicitRetrieval(lateOutcomeIdentity(terminal.sequence)),
+    ).toEqual({
+      action: "retrieve",
+      reason: "explicitly_retrieved",
+      materialization: {
+        policyVersion: 1,
+        information: "The research confirms the documented limit is 128 items.",
+      },
+    });
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.lateOutcomeCandidate("candidate-1")).toMatchObject({
+      state: "explicitly_retrieved",
+      claimedAt: expect.any(String),
+    });
+    expect(ledger.lateOutcomeDecisionTelemetry()).toMatchObject({
+      total: 2,
+      reasons: { context_epoch_mismatch: 1, explicitly_retrieved: 1 },
+    });
+    ledger.close();
+  });
+
+  test("migrates pre-late-outcome ledgers without inferring candidates", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    startCoordinatorParent(ledger);
+    ledger.database.exec(`
+      DROP TABLE late_outcome_decision_counts;
+      DROP TABLE late_outcome_candidates;
+      PRAGMA user_version = 12;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(
+      ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(13);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
         .get()?.count,
     ).toBe(0);
     expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("waiting_terminal");

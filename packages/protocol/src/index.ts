@@ -931,3 +931,122 @@ export const coordinatorWorkerReportConsumeSchema = coordinatorReportIdentitySch
   .extend({ reportId: z.string().min(1) })
   .strict();
 export type CoordinatorWorkerReportConsume = z.infer<typeof coordinatorWorkerReportConsumeSchema>;
+
+/** Durable, content-bounded projection for a parent outcome whose provider call has expired. */
+export const LATE_OUTCOME_POLICY_VERSION = 1 as const;
+export const LATE_OUTCOME_LIMITS = {
+  maxInformationUtf8Bytes: 2_048,
+  maxCausalLinks: 8,
+} as const;
+
+export const lateOutcomeKindSchema = z.enum(["compile", "search", "research"]);
+export const lateOutcomeTerminalKindSchema = z.enum([
+  "TaskCompleted",
+  "TaskFailed",
+  "TaskCancelled",
+]);
+export const lateOutcomeStateSchema = z.enum(["hidden", "presented", "explicitly_retrieved"]);
+export const lateOutcomeDecisionReasonSchema = z.enum([
+  "eligible",
+  "explicitly_retrieved",
+  "already_presented",
+  "context_epoch_mismatch",
+  "session_mismatch",
+  "unlinked",
+  "relevance_not_direct",
+]);
+
+const lateOutcomeIdentitySchema = z
+  .object({
+    candidateId: z.string().min(1),
+    voiceSessionId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    terminalEventSequence: z.number().int().positive(),
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+  })
+  .strict();
+
+export const lateOutcomeCandidateCreateSchema = lateOutcomeIdentitySchema
+  .extend({
+    outcomeKind: lateOutcomeKindSchema,
+    originCallExpired: z.literal(true),
+  })
+  .strict();
+export type LateOutcomeCandidateCreate = z.infer<typeof lateOutcomeCandidateCreateSchema>;
+
+export const lateOutcomeCandidateSchema = lateOutcomeIdentitySchema
+  .extend({
+    policyVersion: z.literal(LATE_OUTCOME_POLICY_VERSION),
+    outcomeKind: lateOutcomeKindSchema,
+    terminalKind: lateOutcomeTerminalKindSchema,
+    information: z.string().trim().min(1),
+    informationUtf8Bytes: z
+      .number()
+      .int()
+      .positive()
+      .max(LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes),
+    state: lateOutcomeStateSchema,
+    createdAt: z.iso.datetime({ offset: true }),
+    updatedAt: z.iso.datetime({ offset: true }),
+    claimedAt: z.iso.datetime({ offset: true }).optional(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const informationUtf8Bytes = utf8Length(value.information);
+    if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Late outcome information exceeds max UTF-8 byte length",
+        path: ["information"],
+      });
+    if (value.informationUtf8Bytes !== informationUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "informationUtf8Bytes does not match information",
+        path: ["informationUtf8Bytes"],
+      });
+    if ((value.state === "hidden") === (value.claimedAt !== undefined))
+      context.addIssue({
+        code: "custom",
+        message: "claimedAt must be absent only while the late outcome is hidden",
+        path: ["claimedAt"],
+      });
+  });
+export type LateOutcomeCandidate = z.infer<typeof lateOutcomeCandidateSchema>;
+
+export const lateOutcomePresentationRequestSchema = lateOutcomeIdentitySchema
+  .extend({
+    currentVoiceSessionId: z.string().min(1),
+    connectionEpoch: z.number().int().positive(),
+    expectedCurrentThreadGeneration: z.number().int().positive(),
+    expectedCurrentContextEpoch: z.number().int().positive(),
+    causalDelegationIds: z.array(z.string().min(1)).max(LATE_OUTCOME_LIMITS.maxCausalLinks),
+    causalTaskIds: z.array(z.string().min(1)).max(LATE_OUTCOME_LIMITS.maxCausalLinks),
+    relevance: z.enum(["direct", "vague", "none"]),
+  })
+  .strict();
+export type LateOutcomePresentationRequest = z.infer<typeof lateOutcomePresentationRequestSchema>;
+
+export const lateOutcomeExplicitRetrievalRequestSchema = lateOutcomeIdentitySchema;
+export type LateOutcomeExplicitRetrievalRequest = z.infer<
+  typeof lateOutcomeExplicitRetrievalRequestSchema
+>;
+
+export const lateOutcomeMaterializationSchema = z
+  .object({
+    policyVersion: z.literal(LATE_OUTCOME_POLICY_VERSION),
+    information: z.string().trim().min(1),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (utf8Length(value.information) > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
+      context.addIssue({
+        code: "custom",
+        message: "Late outcome materialization exceeds max UTF-8 byte length",
+        path: ["information"],
+      });
+  });
+export type LateOutcomeMaterialization = z.infer<typeof lateOutcomeMaterializationSchema>;
+export type LateOutcomeDecisionReason = z.infer<typeof lateOutcomeDecisionReasonSchema>;

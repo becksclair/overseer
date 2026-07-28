@@ -13,9 +13,15 @@ import {
   voiceUpdateProjectionRequestSchema,
   voiceSettingsSchema,
   COORDINATOR_REPORT_LIMITS,
+  LATE_OUTCOME_LIMITS,
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  lateOutcomeCandidateCreateSchema,
+  lateOutcomeCandidateSchema,
+  lateOutcomeExplicitRetrievalRequestSchema,
+  lateOutcomeMaterializationSchema,
+  lateOutcomePresentationRequestSchema,
   workerReportSubmissionSchema,
 } from "./index.ts";
 
@@ -255,6 +261,90 @@ describe("coordinator worker report contract", () => {
         provenance: { verificationState: "passed", artifactRefs: ["😀".repeat(129)] },
       }),
     ).toThrow();
+  });
+});
+
+describe("late outcome relevance projection contract", () => {
+  const identity = {
+    candidateId: "candidate-1",
+    voiceSessionId: "voice-1",
+    delegationId: "delegation-1",
+    taskId: "task-1",
+    terminalEventSequence: 12,
+    expectedThreadGeneration: 2,
+    expectedContextEpoch: 3,
+  } as const;
+
+  test("accepts strict creation, presentation, retrieval, and materialization shapes", () => {
+    expect(
+      lateOutcomeCandidateCreateSchema.parse({
+        ...identity,
+        outcomeKind: "compile",
+        originCallExpired: true,
+      }),
+    ).toEqual({ ...identity, outcomeKind: "compile", originCallExpired: true });
+    expect(
+      lateOutcomePresentationRequestSchema.parse({
+        ...identity,
+        currentVoiceSessionId: "voice-1",
+        connectionEpoch: 4,
+        expectedCurrentThreadGeneration: 2,
+        expectedCurrentContextEpoch: 3,
+        causalDelegationIds: ["delegation-1"],
+        causalTaskIds: ["task-1"],
+        relevance: "direct",
+      }),
+    ).toMatchObject({ relevance: "direct" });
+    expect(lateOutcomeExplicitRetrievalRequestSchema.parse(identity)).toEqual(identity);
+    expect(
+      lateOutcomeMaterializationSchema.parse({
+        policyVersion: 1,
+        information: "The project builds successfully.",
+      }),
+    ).toEqual({ policyVersion: 1, information: "The project builds successfully." });
+    expect(() =>
+      lateOutcomeCandidateCreateSchema.parse({
+        ...identity,
+        outcomeKind: "compile",
+        originCallExpired: false,
+      }),
+    ).toThrow();
+    expect(() =>
+      lateOutcomeCandidateCreateSchema.parse({
+        ...identity,
+        outcomeKind: "compile",
+        originCallExpired: true,
+        rawToolOutput: "must not cross",
+      }),
+    ).toThrow();
+  });
+
+  test("enforces the materialization UTF-8 budget and claimed-state invariants", () => {
+    const base = {
+      policyVersion: 1,
+      ...identity,
+      outcomeKind: "research",
+      terminalKind: "TaskCompleted",
+      information: "x".repeat(LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes),
+      informationUtf8Bytes: LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes,
+      state: "hidden",
+      createdAt: "2026-07-28T14:00:00Z",
+      updatedAt: "2026-07-28T14:00:00Z",
+    } as const;
+    expect(lateOutcomeCandidateSchema.parse(base).state).toBe("hidden");
+    expect(() =>
+      lateOutcomeCandidateSchema.parse({ ...base, information: `${"x".repeat(2047)}😀` }),
+    ).toThrow();
+    expect(() =>
+      lateOutcomeCandidateSchema.parse({ ...base, claimedAt: base.createdAt }),
+    ).toThrow();
+    expect(
+      lateOutcomeCandidateSchema.parse({
+        ...base,
+        state: "presented",
+        claimedAt: base.createdAt,
+      }).state,
+    ).toBe("presented");
   });
 });
 

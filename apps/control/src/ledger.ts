@@ -7,6 +7,8 @@ import {
   COORDINATOR_REPORT_POLICY_VERSION,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
+  LATE_OUTCOME_LIMITS,
+  LATE_OUTCOME_POLICY_VERSION,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
@@ -15,6 +17,11 @@ import {
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  lateOutcomeCandidateCreateSchema,
+  lateOutcomeCandidateSchema,
+  lateOutcomeExplicitRetrievalRequestSchema,
+  lateOutcomeMaterializationSchema,
+  lateOutcomePresentationRequestSchema,
   taskSteerTranscriptTailSchema,
   workerReportSubmissionSchema,
   voiceUpdateBatchSchema,
@@ -33,6 +40,11 @@ import {
   type CoordinatorWorkerTaskIssue,
   type ContextSnapshot,
   type ContextSnapshotRequest,
+  type LateOutcomeCandidate,
+  type LateOutcomeDecisionReason,
+  type LateOutcomeExplicitRetrievalRequest,
+  type LateOutcomeMaterialization,
+  type LateOutcomePresentationRequest,
   type TaskSteerTranscriptTail,
   type VoiceUpdate,
   type VoiceUpdateBatch,
@@ -43,7 +55,16 @@ import {
   type WorkerReportSubmission,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
+const LATE_OUTCOME_DECISION_REASONS = [
+  "eligible",
+  "explicitly_retrieved",
+  "already_presented",
+  "context_epoch_mismatch",
+  "session_mismatch",
+  "unlinked",
+  "relevance_not_direct",
+] as const satisfies readonly LateOutcomeDecisionReason[];
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -338,6 +359,48 @@ type CoordinatorWorkerReportRow = {
   accepted_at: string;
   consumed_at: string | null;
 };
+type LateOutcomeCandidateRow = {
+  candidate_id: string;
+  session_id: string;
+  delegation_id: string;
+  task_id: string;
+  terminal_event_sequence: number;
+  policy_version: number;
+  thread_generation: number;
+  context_epoch: number;
+  outcome_kind: LateOutcomeCandidate["outcomeKind"];
+  terminal_kind: LateOutcomeCandidate["terminalKind"];
+  information: string;
+  information_utf8_bytes: number;
+  state: LateOutcomeCandidate["state"];
+  created_at: string;
+  updated_at: string;
+  claimed_at: string | null;
+};
+export type LateOutcomeCandidateCreateResult = {
+  duplicate: boolean;
+  candidate: LateOutcomeCandidate;
+};
+export type LateOutcomeDecision =
+  | {
+      action: "present";
+      reason: "eligible";
+      materialization: LateOutcomeMaterialization;
+    }
+  | {
+      action: "retrieve";
+      reason: "explicitly_retrieved";
+      materialization: LateOutcomeMaterialization;
+    }
+  | {
+      action: "hide";
+      reason: Exclude<LateOutcomeDecisionReason, "eligible" | "explicitly_retrieved">;
+    };
+export type LateOutcomeDecisionTelemetry = {
+  policyVersion: typeof LATE_OUTCOME_POLICY_VERSION;
+  total: number;
+  reasons: Record<LateOutcomeDecisionReason, number>;
+};
 type VoiceProjectionTaskRow = {
   delegation_id: string;
   session_id: string;
@@ -540,6 +603,53 @@ export class Ledger {
     if (version < 10) this.migrateVoiceProjection();
     if (version < 11) this.migrateTaskSteerTranscriptTail();
     if (version < 12) this.migrateCoordinatorReports();
+    if (version < 13) this.migrateLateOutcomes();
+  }
+
+  private migrateLateOutcomes(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS late_outcome_candidates (
+          candidate_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          terminal_event_sequence INTEGER NOT NULL CHECK (terminal_event_sequence > 0),
+          policy_version INTEGER NOT NULL CHECK (policy_version > 0),
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          outcome_kind TEXT NOT NULL CHECK (outcome_kind IN ('compile','search','research')),
+          terminal_kind TEXT NOT NULL
+            CHECK (terminal_kind IN ('TaskCompleted','TaskFailed','TaskCancelled')),
+          information TEXT NOT NULL,
+          information_utf8_bytes INTEGER NOT NULL
+            CHECK (
+              information_utf8_bytes > 0
+              AND information_utf8_bytes <= ${LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes}
+            ),
+          state TEXT NOT NULL CHECK (state IN ('hidden','presented','explicitly_retrieved')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          claimed_at TEXT,
+          CHECK (
+            (state = 'hidden' AND claimed_at IS NULL)
+            OR (state IN ('presented','explicitly_retrieved') AND claimed_at IS NOT NULL)
+          ),
+          UNIQUE (session_id, delegation_id, task_id, terminal_event_sequence)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS late_outcome_candidates_context
+          ON late_outcome_candidates(session_id, context_epoch, state, terminal_event_sequence);
+
+        CREATE TABLE IF NOT EXISTS late_outcome_decision_counts (
+          reason TEXT PRIMARY KEY CHECK (reason IN (
+            'eligible','explicitly_retrieved','already_presented','context_epoch_mismatch',
+            'session_mismatch','unlinked','relevance_not_direct'
+          )),
+          decision_count INTEGER NOT NULL CHECK (decision_count >= 0)
+        ) STRICT;
+        PRAGMA user_version = 13;
+      `);
+    });
   }
 
   private migrateCoordinatorReports(): void {
@@ -2146,7 +2256,13 @@ export class Ledger {
         .query<DelegationRow, [string, string, string, string, string]>(`
         UPDATE delegations SET callback_state = 'sending', updated_at = ?
         WHERE delegation_id = ? AND session_id = ? AND provider_session_id = ? AND provider_call_id = ?
-          AND callback_state = 'eligible' RETURNING *
+          AND callback_state = 'eligible'
+          AND NOT EXISTS (
+            SELECT 1 FROM late_outcome_candidates c
+            WHERE c.session_id = delegations.session_id
+              AND c.delegation_id = delegations.delegation_id
+              AND c.task_id = delegations.task_id
+          ) RETURNING *
       `)
         .get(new Date().toISOString(), delegationId, sessionId, providerSessionId, providerCallId);
       return row ? this.mapDelegation(row) : null;
@@ -2186,7 +2302,14 @@ export class Ledger {
   eligibleDelegation(sessionId: string, providerSessionId: string): DurableDelegation | null {
     const row = this.database
       .query<DelegationRow, [string, string]>(`
-      SELECT * FROM delegations WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
+      SELECT * FROM delegations
+      WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
+        AND NOT EXISTS (
+          SELECT 1 FROM late_outcome_candidates c
+          WHERE c.session_id = delegations.session_id
+            AND c.delegation_id = delegations.delegation_id
+            AND c.task_id = delegations.task_id
+        )
       ORDER BY updated_at LIMIT 1
     `)
       .get(sessionId, providerSessionId);
@@ -2397,6 +2520,220 @@ export class Ledger {
   }
 
   /**
+   * Materializes one bounded candidate from the authoritative parent TaskCompleted event after
+   * the originating provider call has expired. Coordinator child reports are not session events
+   * and cannot enter this seam directly.
+   */
+  createLateOutcomeCandidate(input: unknown): LateOutcomeCandidateCreateResult {
+    const request = lateOutcomeCandidateCreateSchema.parse(input);
+    return this.transaction(() => {
+      const existingById = this.lateOutcomeCandidateRow(request.candidateId);
+      if (existingById) {
+        const existing = this.mapLateOutcomeCandidate(existingById);
+        const same =
+          existing.voiceSessionId === request.voiceSessionId &&
+          existing.delegationId === request.delegationId &&
+          existing.taskId === request.taskId &&
+          existing.terminalEventSequence === request.terminalEventSequence &&
+          existing.expectedThreadGeneration === request.expectedThreadGeneration &&
+          existing.expectedContextEpoch === request.expectedContextEpoch &&
+          existing.outcomeKind === request.outcomeKind;
+        if (!same) throw new Error(`candidate_id_reuse: ${request.candidateId}`);
+        return { duplicate: true, candidate: existing };
+      }
+      const existingTuple = this.database
+        .query<{ candidate_id: string }, [string, string, string, number]>(`
+          SELECT candidate_id FROM late_outcome_candidates
+          WHERE session_id = ? AND delegation_id = ? AND task_id = ?
+            AND terminal_event_sequence = ?
+        `)
+        .get(
+          request.voiceSessionId,
+          request.delegationId,
+          request.taskId,
+          request.terminalEventSequence,
+        );
+      if (existingTuple)
+        throw new Error(`Late outcome already materialized as ${existingTuple.candidate_id}`);
+
+      this.session(request.voiceSessionId);
+      const binding = this.operatorBinding(request.voiceSessionId);
+      if (!binding) throw new Error("Late outcome session has no active operator binding");
+      if (
+        binding.threadGeneration !== request.expectedThreadGeneration ||
+        binding.contextEpoch !== request.expectedContextEpoch
+      )
+        throw new Error(
+          `Stale late outcome generation ${request.expectedThreadGeneration}/${request.expectedContextEpoch}`,
+        );
+      const delegation = this.database
+        .query<DelegationRow, [string, string, string]>(`
+          SELECT * FROM delegations
+          WHERE delegation_id = ? AND session_id = ? AND task_id = ?
+        `)
+        .get(request.delegationId, request.voiceSessionId, request.taskId);
+      if (!delegation) throw new Error("Late outcome delegation identity mismatch");
+      if (
+        delegation.callback_state !== "eligible" ||
+        delegation.terminal_event_sequence !== request.terminalEventSequence
+      )
+        throw new Error("Late outcome requires an eligible expired-call terminal callback");
+      const eventRow = this.database
+        .query<EventJsonRow, [string, number]>(`
+          SELECT envelope_json FROM session_events WHERE session_id = ? AND sequence = ?
+        `)
+        .get(request.voiceSessionId, request.terminalEventSequence);
+      if (!eventRow) throw new Error("Unknown late outcome terminal event");
+      const event = parseEventEnvelope(JSON.parse(eventRow.envelope_json));
+      if (
+        !["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type) ||
+        event.source !== "operator" ||
+        event.ingestionPolicy !== "eligible" ||
+        event.taskId !== request.taskId ||
+        event.commandId !== delegation.command_id
+      )
+        throw new Error("Late outcome source is not the normalized parent terminal event");
+      const information =
+        event.type === "TaskCompleted"
+          ? event.payload.summary?.trim()
+          : event.type === "TaskFailed"
+            ? "The requested work could not be completed."
+            : event.type === "TaskCancelled"
+              ? "The requested work was cancelled."
+              : undefined;
+      if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
+      const informationUtf8Bytes = utf8Bytes(information);
+      if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
+        throw new Error("Late outcome information exceeds its UTF-8 budget");
+
+      const now = new Date().toISOString();
+      const candidate = lateOutcomeCandidateSchema.parse({
+        policyVersion: LATE_OUTCOME_POLICY_VERSION,
+        candidateId: request.candidateId,
+        voiceSessionId: request.voiceSessionId,
+        delegationId: request.delegationId,
+        taskId: request.taskId,
+        terminalEventSequence: request.terminalEventSequence,
+        expectedThreadGeneration: request.expectedThreadGeneration,
+        expectedContextEpoch: request.expectedContextEpoch,
+        outcomeKind: request.outcomeKind,
+        terminalKind: event.type,
+        information,
+        informationUtf8Bytes,
+        state: "hidden",
+        createdAt: now,
+        updatedAt: now,
+      });
+      this.database
+        .query(`
+          INSERT INTO late_outcome_candidates (
+            candidate_id, session_id, delegation_id, task_id, terminal_event_sequence,
+            policy_version, thread_generation, context_epoch, outcome_kind, terminal_kind, information,
+            information_utf8_bytes, state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hidden', ?, ?)
+        `)
+        .run(
+          candidate.candidateId,
+          candidate.voiceSessionId,
+          candidate.delegationId,
+          candidate.taskId,
+          candidate.terminalEventSequence,
+          candidate.policyVersion,
+          candidate.expectedThreadGeneration,
+          candidate.expectedContextEpoch,
+          candidate.outcomeKind,
+          candidate.terminalKind,
+          candidate.information,
+          candidate.informationUtf8Bytes,
+          candidate.createdAt,
+          candidate.updatedAt,
+        );
+      return { duplicate: false, candidate };
+    });
+  }
+
+  lateOutcomeCandidate(candidateId: string): LateOutcomeCandidate | null {
+    const row = this.lateOutcomeCandidateRow(candidateId);
+    return row ? this.mapLateOutcomeCandidate(row) : null;
+  }
+
+  claimLateOutcomePresentation(input: unknown): LateOutcomeDecision {
+    const request = lateOutcomePresentationRequestSchema.parse(input);
+    return this.transaction(() => {
+      const candidate = this.assertLateOutcomeIdentity(request);
+      if (candidate.state !== "hidden") return this.hideLateOutcomeInside("already_presented");
+      if (request.currentVoiceSessionId !== candidate.voiceSessionId)
+        return this.hideLateOutcomeInside("session_mismatch");
+      const session = this.session(request.currentVoiceSessionId);
+      if (session.connection_epoch !== request.connectionEpoch)
+        throw new Error(
+          `Stale connection epoch ${request.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+        );
+      const binding = this.operatorBinding(request.currentVoiceSessionId);
+      if (!binding) throw new Error("Late outcome current session has no active operator binding");
+      if (
+        binding.threadGeneration !== request.expectedCurrentThreadGeneration ||
+        binding.contextEpoch !== request.expectedCurrentContextEpoch
+      )
+        throw new Error(
+          `Stale current context ${request.expectedCurrentThreadGeneration}/${request.expectedCurrentContextEpoch}`,
+        );
+      if (
+        candidate.expectedThreadGeneration !== binding.threadGeneration ||
+        candidate.expectedContextEpoch !== binding.contextEpoch
+      )
+        return this.hideLateOutcomeInside("context_epoch_mismatch");
+      if (
+        !request.causalDelegationIds.includes(candidate.delegationId) ||
+        !request.causalTaskIds.includes(candidate.taskId)
+      )
+        return this.hideLateOutcomeInside("unlinked");
+      if (request.relevance !== "direct") return this.hideLateOutcomeInside("relevance_not_direct");
+      const claimed = this.claimLateOutcomeInside(candidate.candidateId, "presented");
+      if (!claimed) return this.hideLateOutcomeInside("already_presented");
+      this.recordLateOutcomeDecisionInside("eligible");
+      return {
+        action: "present",
+        reason: "eligible",
+        materialization: this.lateOutcomeMaterialization(claimed),
+      };
+    });
+  }
+
+  claimLateOutcomeExplicitRetrieval(input: unknown): LateOutcomeDecision {
+    const request = lateOutcomeExplicitRetrievalRequestSchema.parse(input);
+    return this.transaction(() => {
+      const candidate = this.assertLateOutcomeIdentity(request);
+      if (candidate.state !== "hidden") return this.hideLateOutcomeInside("already_presented");
+      const claimed = this.claimLateOutcomeInside(candidate.candidateId, "explicitly_retrieved");
+      if (!claimed) return this.hideLateOutcomeInside("already_presented");
+      this.recordLateOutcomeDecisionInside("explicitly_retrieved");
+      return {
+        action: "retrieve",
+        reason: "explicitly_retrieved",
+        materialization: this.lateOutcomeMaterialization(claimed),
+      };
+    });
+  }
+
+  lateOutcomeDecisionTelemetry(): LateOutcomeDecisionTelemetry {
+    const reasons = Object.fromEntries(
+      LATE_OUTCOME_DECISION_REASONS.map((reason) => [reason, 0]),
+    ) as Record<LateOutcomeDecisionReason, number>;
+    const rows = this.database
+      .query<{ reason: LateOutcomeDecisionReason; decision_count: number }, []>(`
+        SELECT reason, decision_count FROM late_outcome_decision_counts
+      `)
+      .all();
+    for (const row of rows) reasons[row.reason] = row.decision_count;
+    return {
+      policyVersion: LATE_OUTCOME_POLICY_VERSION,
+      total: Object.values(reasons).reduce((total, count) => total + count, 0),
+      reasons,
+    };
+  }
+
+  /**
    * Atomically accepts one additional prompt for an already-running delegation.
    * This deliberately does not create a command receipt, task dispatch, event,
    * or delegation: the existing task remains the sole lifecycle owner.
@@ -2577,6 +2914,91 @@ export class Ledger {
           providerCallId,
         );
       return row ? this.mapDelegation(row) : null;
+    });
+  }
+
+  private lateOutcomeCandidateRow(candidateId: string): LateOutcomeCandidateRow | null {
+    return this.database
+      .query<LateOutcomeCandidateRow, [string]>(`
+        SELECT * FROM late_outcome_candidates WHERE candidate_id = ?
+      `)
+      .get(candidateId);
+  }
+
+  private assertLateOutcomeIdentity(
+    input: LateOutcomeExplicitRetrievalRequest | LateOutcomePresentationRequest,
+  ): LateOutcomeCandidate {
+    const row = this.lateOutcomeCandidateRow(input.candidateId);
+    if (!row) throw new Error(`Unknown late outcome candidate ${input.candidateId}`);
+    const candidate = this.mapLateOutcomeCandidate(row);
+    if (
+      candidate.voiceSessionId !== input.voiceSessionId ||
+      candidate.delegationId !== input.delegationId ||
+      candidate.taskId !== input.taskId ||
+      candidate.terminalEventSequence !== input.terminalEventSequence ||
+      candidate.expectedThreadGeneration !== input.expectedThreadGeneration ||
+      candidate.expectedContextEpoch !== input.expectedContextEpoch
+    )
+      throw new Error("Late outcome candidate identity mismatch");
+    return candidate;
+  }
+
+  private claimLateOutcomeInside(
+    candidateId: string,
+    state: "presented" | "explicitly_retrieved",
+  ): LateOutcomeCandidate | null {
+    const now = new Date().toISOString();
+    const row = this.database
+      .query<LateOutcomeCandidateRow, [string, string, string, string]>(`
+        UPDATE late_outcome_candidates
+        SET state = ?, updated_at = ?, claimed_at = ?
+        WHERE candidate_id = ? AND state = 'hidden' RETURNING *
+      `)
+      .get(state, now, now, candidateId);
+    return row ? this.mapLateOutcomeCandidate(row) : null;
+  }
+
+  private lateOutcomeMaterialization(candidate: LateOutcomeCandidate): LateOutcomeMaterialization {
+    return lateOutcomeMaterializationSchema.parse({
+      policyVersion: LATE_OUTCOME_POLICY_VERSION,
+      information: candidate.information,
+    });
+  }
+
+  private hideLateOutcomeInside(
+    reason: Exclude<LateOutcomeDecisionReason, "eligible" | "explicitly_retrieved">,
+  ): LateOutcomeDecision {
+    this.recordLateOutcomeDecisionInside(reason);
+    return { action: "hide", reason };
+  }
+
+  private recordLateOutcomeDecisionInside(reason: LateOutcomeDecisionReason): void {
+    this.database
+      .query(`
+        INSERT INTO late_outcome_decision_counts (reason, decision_count) VALUES (?, 1)
+        ON CONFLICT(reason) DO UPDATE SET decision_count = decision_count + 1
+      `)
+      .run(reason);
+  }
+
+  private mapLateOutcomeCandidate(row: LateOutcomeCandidateRow): LateOutcomeCandidate {
+    return lateOutcomeCandidateSchema.parse({
+      policyVersion: row.policy_version,
+      candidateId: row.candidate_id,
+      voiceSessionId: row.session_id,
+      delegationId: row.delegation_id,
+      taskId: row.task_id,
+      terminalEventSequence: row.terminal_event_sequence,
+      expectedThreadGeneration: row.thread_generation,
+      expectedContextEpoch: row.context_epoch,
+      outcomeKind: row.outcome_kind,
+      terminalKind: row.terminal_kind,
+      information: row.information,
+      informationUtf8Bytes: row.information_utf8_bytes,
+      state: row.state,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(row.claimed_at ? { claimedAt: row.claimed_at } : {}),
     });
   }
 
@@ -2781,15 +3203,14 @@ export class Ledger {
       );
 
     const outstanding = (
-      table: "task_dispatches" | "operator_actions" | "delegation_steers" | "delegations",
+      table: "task_dispatches" | "operator_actions" | "delegation_steers",
       states: readonly string[],
-      column = "state",
     ) => {
       const placeholders = states.map(() => "?").join(",");
       return (
         this.database
           .query<{ found: number }, Array<string>>(
-            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND ${column} IN (${placeholders}) LIMIT 1`,
+            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND state IN (${placeholders}) LIMIT 1`,
           )
           .get(command.sessionId, ...states) !== null
       );
@@ -2800,13 +3221,24 @@ export class Ledger {
       throw new Error("Session Reset is blocked by an outstanding operator action");
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       throw new Error("Session Reset is blocked by an outstanding delegation steer");
-    if (
-      outstanding(
-        "delegations",
-        ["waiting_terminal", "eligible", "sending", "indeterminate"],
-        "callback_state",
-      )
-    )
+    const outstandingCallback = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM delegations d
+        WHERE d.session_id = ? AND (
+          d.callback_state IN ('waiting_terminal','sending','indeterminate')
+          OR (
+            d.callback_state = 'eligible'
+            AND NOT EXISTS (
+              SELECT 1 FROM late_outcome_candidates c
+              WHERE c.session_id = d.session_id
+                AND c.delegation_id = d.delegation_id
+                AND c.task_id = d.task_id
+            )
+          )
+        ) LIMIT 1
+      `)
+      .get(command.sessionId);
+    if (outstandingCallback !== null)
       throw new Error("Session Reset is blocked by an outstanding delegation callback");
     const activeChildWork = this.database
       .query<{ found: number }, [string]>(`
