@@ -264,6 +264,85 @@ class Inbox {
   }
 }
 
+class FakeOpenAiRealtime {
+  readonly created: Array<{ voiceSessionId: string; sdp: string }> = [];
+  readonly outputs: Array<{
+    voiceSessionId: string;
+    providerSessionId: string;
+    providerCallId: string;
+    output: unknown;
+  }> = [];
+  connected = true;
+  closed = false;
+  readonly closedCalls: string[] = [];
+  readonly activeSessions = new Set<string>();
+  #wake: (() => void) | undefined;
+
+  async createCall(input: { voiceSessionId: string; sdp: string }) {
+    if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
+    this.activeSessions.add(input.voiceSessionId);
+    this.created.push(input);
+    return { answerSdp: "v=0\r\nanswer", providerSessionId: "rtc_voice_1" };
+  }
+
+  async waitUntilConnected(
+    input: { voiceSessionId: string; providerSessionId: string },
+    _timeoutMs?: number,
+  ): Promise<void> {
+    if (input.voiceSessionId !== "voice-1" || input.providerSessionId !== "rtc_voice_1")
+      throw new Error("fencing failure");
+    if (this.connected) return;
+    await new Promise<void>((resolve) => {
+      this.#wake = resolve;
+    });
+  }
+
+  reconnect(): void {
+    this.connected = true;
+    this.#wake?.();
+    this.#wake = undefined;
+  }
+
+  async sendFunctionOutput(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    providerCallId: string;
+    output: unknown;
+  }): Promise<void> {
+    if (!this.connected) throw new Error("unavailable before send");
+    this.outputs.push(input);
+  }
+
+  closeAll(): void {
+    this.closed = true;
+    this.activeSessions.clear();
+  }
+
+  closeCall(voiceSessionId: string): void {
+    this.closedCalls.push(voiceSessionId);
+    this.activeSessions.delete(voiceSessionId);
+  }
+}
+
+class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
+  enteredCreate = false;
+  #release: (() => void) | undefined;
+  readonly #gate = new Promise<void>((resolve) => {
+    this.#release = resolve;
+  });
+
+  override async createCall(input: { voiceSessionId: string; sdp: string }) {
+    this.enteredCreate = true;
+    await this.#gate;
+    return await super.createCall(input);
+  }
+
+  releaseCreate(): void {
+    this.#release?.();
+    this.#release = undefined;
+  }
+}
+
 function taskCommand(sessionId: string, connectionEpoch: number, commandId: string) {
   return {
     protocolVersion: 1,
@@ -296,6 +375,161 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
 }
 
 describe("operator runtime", () => {
+  test("closes a provider call if its control epoch becomes stale during creation", async () => {
+    const openAiRealtime = new DeferredCreateOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    try {
+      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const firstSession = await first.type("session");
+      const staleRequest = fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: firstSession.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await until(() => openAiRealtime.enteredCreate);
+      first.socket.close();
+
+      const resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const currentSession = await resumed.type("session");
+      expect(currentSession.connectionEpoch).toBeGreaterThan(firstSession.connectionEpoch);
+      openAiRealtime.releaseCreate();
+      expect((await staleRequest).status).toBe(400);
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+
+      const currentResponse = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: currentSession.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(currentResponse.status).toBe(200);
+      resumed.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("persists a sideband delegation and emits one terminal callback after same-call reconnect", async () => {
+    const operator = new FakeOperator();
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ answerSdp: "v=0\r\nanswer" });
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "call_voice_1",
+        name: "delegate_to_operator",
+        instruction: "Inspect readiness",
+      });
+      expect(operator.actions).toEqual([
+        { kind: "prompt", text: "Inspect readiness", commandId: expect.any(String) },
+      ]);
+      const dispatch = runtime.ledger.recoverTaskDispatches()[0]!;
+      const delegation = runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!;
+      expect(delegation).toMatchObject({
+        sessionId: "voice-1",
+        taskId: dispatch.taskId,
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "call_voice_1",
+        callbackState: "waiting_terminal",
+      });
+      expect(operator.actions[0]).not.toHaveProperty("delegationId");
+      expect((operator.actions[0] as { text: string }).text).not.toContain(delegation.delegationId);
+
+      openAiRealtime.connected = false;
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "answer",
+        sessionID: "operator-session",
+        messageID: "message-1",
+        text: "Everything is ready",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "idle",
+        sessionID: "operator-session",
+      });
+      await until(
+        () =>
+          runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState ===
+          "eligible",
+      );
+      expect(openAiRealtime.outputs).toEqual([]);
+
+      openAiRealtime.reconnect();
+      await until(() => openAiRealtime.outputs.length === 1);
+      expect(openAiRealtime.outputs).toEqual([
+        {
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "call_voice_1",
+          output: { status: "completed", summary: "Everything is ready" },
+        },
+      ]);
+      expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(
+        "sent",
+      );
+      expect(operator.actions).toHaveLength(1);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+    expect(openAiRealtime.closed).toBeTrue();
+  });
+
   test("does not dispatch a task before its operator subscription is ready", async () => {
     const operator = new BlockedSubscriptionOperator();
     const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
@@ -384,7 +618,7 @@ describe("operator runtime", () => {
       expect(accepted.map(({ type }) => type)).toEqual(["SessionReady", "TaskAccepted"]);
       expect(operator.actions[0]).toEqual({
         kind: "prompt",
-        text: "Report readiness\n\nOverseer correlation ID: steer-command",
+        text: "Report readiness",
         commandId: "steer-command",
       });
 

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createBargeInController, parseRealtimeEvent, sidebandUrl } from "./index.ts";
+import {
+  createBargeInController,
+  OpenAiRealtimeGateway,
+  parseRealtimeEvent,
+  sidebandUrl,
+} from "./index.ts";
 
 describe("OpenAI realtime transport", () => {
   test("uses protocol events for barge-in", () => {
@@ -17,5 +22,150 @@ describe("OpenAI realtime transport", () => {
   test("joins an existing call without a model query", () => {
     expect(sidebandUrl("rtc_test")).toBe("wss://api.openai.com/v1/realtime?call_id=rtc_test");
     expect(() => sidebandUrl("rtc_test&model=gpt-realtime")).toThrow("Invalid Realtime call ID");
+  });
+
+  test("owns call creation and normalizes deduplicated function calls", async () => {
+    const sockets: any[] = [];
+    const received: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: (call) => {
+        received.push(call);
+      },
+      fetch: async (_url, init) => {
+        expect(init?.headers).toEqual({ Authorization: "Bearer sk-test" });
+        expect((init!.body as FormData).get("sdp")).toBe("v=0\r\n");
+        return new Response("v=0\r\nanswer", {
+          status: 201,
+          headers: { location: "/v1/realtime/calls/call_1" },
+        });
+      },
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            this.sent.push(JSON.parse(value));
+          },
+          close() {},
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await expect(
+      gateway.createCall({ voiceSessionId: "voice-1", sdp: "v=0\r\n" }),
+    ).resolves.toEqual({ answerSdp: "v=0\r\nanswer", providerSessionId: "call_1" });
+    const event = JSON.stringify({
+      type: "response.function_call_arguments.done",
+      call_id: "fc1",
+      name: "delegate_to_operator",
+      arguments: JSON.stringify({ instruction: "inspect" }),
+    });
+    sockets[0].onmessage?.({ data: event });
+    sockets[0].onmessage?.({ data: event });
+    await Promise.resolve();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      voiceSessionId: "voice-1",
+      providerSessionId: "call_1",
+      providerCallId: "fc1",
+      instruction: "inspect",
+    });
+    await gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "call_1",
+      providerCallId: "fc1",
+      output: "ok",
+    });
+    expect(sockets[0].sent).toEqual([
+      {
+        type: "conversation.item.create",
+        item: { type: "function_call_output", call_id: "fc1", output: "ok" },
+      },
+      { type: "response.create" },
+    ]);
+    gateway.closeAll();
+  });
+
+  test("fences outputs, reconnects the same call, and never retries output", async () => {
+    let posts = 0;
+    const sockets: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      reconnectMinMs: 0,
+      reconnectMaxMs: 0,
+      fetch: async () => {
+        posts++;
+        return new Response("v=0\r\na", { status: 201, headers: { location: "/calls/same_call" } });
+      },
+      socketFactory: () => {
+        const s: any = {
+          sent: [],
+          send(v: string) {
+            if (s.fail) throw new Error("boom");
+            s.sent.push(v);
+          },
+          close() {
+            s.onclose?.();
+          },
+        };
+        sockets.push(s);
+        setTimeout(() => s.onopen?.(), 0);
+        return s;
+      },
+    });
+    await gateway.createCall({ voiceSessionId: "v", sdp: "v=0" });
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "other",
+        providerSessionId: "same_call",
+        providerCallId: "x",
+        output: "x",
+      }),
+    ).rejects.toThrow("fencing");
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "v",
+        providerSessionId: "wrong",
+        providerCallId: "x",
+        output: "x",
+      }),
+    ).rejects.toThrow("fencing");
+    expect(gateway.forceTransportDropForTest("missing")).toBeFalse();
+    expect(gateway.forceTransportDropForTest("v")).toBeTrue();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(posts).toBe(1);
+    expect(sockets.length).toBe(2);
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "v",
+        providerSessionId: "same_call",
+        providerCallId: "x",
+        output: "x",
+      }),
+    ).resolves.toBeUndefined();
+    sockets[1].fail = true;
+    const sentBeforeAmbiguous = sockets[1].sent.length;
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "v",
+        providerSessionId: "same_call",
+        providerCallId: "x",
+        output: "x",
+      }),
+    ).rejects.toMatchObject({ code: "ambiguous-send" });
+    expect(sockets[1].sent.length).toBeLessThanOrEqual(sentBeforeAmbiguous + 1);
+    sockets[1].close();
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "v",
+        providerSessionId: "same_call",
+        providerCallId: "x",
+        output: "x",
+      }),
+    ).rejects.toMatchObject({ code: "unavailable-before-send" });
+    gateway.closeAll();
   });
 });

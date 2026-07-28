@@ -60,6 +60,46 @@ const command = (epoch: number, id = "cmd-1") => ({
 });
 
 describe("control service", () => {
+  test("authenticates and validates daemon-owned OpenAI call creation", async () => {
+    const requests: unknown[] = [];
+    const service = createControlService({
+      authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+      createOpenAiCall: async (request) => {
+        requests.push(request);
+        return { answerSdp: "v=0\r\nanswer" };
+      },
+    });
+    try {
+      const url = `http://127.0.0.1:${service.port}/v1/openai/calls`;
+      expect(
+        (
+          await fetch(url, {
+            method: "POST",
+            body: JSON.stringify({ sessionId: "session-1", connectionEpoch: 1, sdp: "v=0" }),
+          })
+        ).status,
+      ).toBe(401);
+      const invalid = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "session-1", connectionEpoch: 0, sdp: "invalid" }),
+      });
+      expect(invalid.status).toBe(400);
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "session-1", connectionEpoch: 2, sdp: "v=0\r\noffer" }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ answerSdp: "v=0\r\nanswer" });
+      expect(requests).toEqual([
+        { sessionId: "session-1", connectionEpoch: 2, sdp: "v=0\r\noffer" },
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
+
   test("serves health and commits authenticated websocket commands idempotently", async () => {
     const service = createControlService({
       authenticate: (request) => new URL(request.url).searchParams.get("token") === "test",

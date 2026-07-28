@@ -32,9 +32,7 @@ window.runSpike = async () => {
   await peer.setLocalDescription(await peer.createOffer());
   const call = await window.overseer.createCall(peer.localDescription?.sdp ?? "");
   if (call.available) {
-    const callId = call.callId;
     await peer.setRemoteDescription({ type: "answer", sdp: call.answerSdp });
-    const sidebandPromise = window.overseer.sideband(callId);
     const started = performance.now();
     while (channel.readyState !== "open" && performance.now() - started < 15_000)
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -83,7 +81,6 @@ window.runSpike = async () => {
           await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
-    const sideband = await sidebandPromise;
     openai = {
       available: true,
       pass:
@@ -91,11 +88,9 @@ window.runSpike = async () => {
         channel.readyState === "open" &&
         Boolean(eventTimes["output_audio_buffer.started"]) &&
         Boolean(eventTimes["output_audio_buffer.cleared"]) &&
-        eventTimes.responseDoneStatus === "cancelled" &&
-        sideband.pass === true,
+        eventTimes.responseDoneStatus === "cancelled",
       connectionState: peer.connectionState,
       dataChannelState: channel.readyState,
-      callIdPresent: Boolean(callId),
       events,
       error: eventTimes.error,
       audioStarted: Boolean(eventTimes["output_audio_buffer.started"]),
@@ -105,7 +100,6 @@ window.runSpike = async () => {
           ? Math.round(eventTimes["output_audio_buffer.cleared"] - cancelSentAt)
           : undefined,
       responseDoneStatus: eventTimes.responseDoneStatus,
-      sideband,
     };
   } else openai = call;
   const result = {

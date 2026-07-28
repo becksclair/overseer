@@ -1,8 +1,11 @@
 const { app, BrowserWindow, ipcMain, session } = require("electron");
-const { spawn } = require("node:child_process");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
 const WebSocketClient = require("ws");
+
+// OpenAI credentials belong exclusively to overseerd, even if the desktop was launched
+// from a shell that happened to export one.
+delete process.env.OPENAI_API_KEY;
 
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 if (process.argv.includes("--fake-media")) {
@@ -552,6 +555,14 @@ function controlUrl() {
   return url.toString();
 }
 
+function controlHttpUrl() {
+  const url = new URL(controlUrl());
+  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+  url.pathname = "/v1/openai/calls";
+  url.search = "";
+  return url.toString();
+}
+
 function createWindow() {
   const window = new BrowserWindow({
     width: 520,
@@ -655,6 +666,12 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       typeof message.event === "object"
     )
       record.events.push({ ...message.event, receivedAt: Date.now() });
+    if (
+      message?.type === "session" &&
+      typeof message.sessionId === "string" &&
+      Number.isInteger(message.connectionEpoch)
+    )
+      record.identity = { sessionId: message.sessionId, connectionEpoch: message.connectionEpoch };
     if (message?.type === "command" && typeof message.commandId === "string") {
       const pending = record.pending.get(message.commandId);
       if (pending) {
@@ -763,104 +780,43 @@ ipcMain.handle("control-disconnect", (event) => {
   return { disconnected: true };
 });
 
-ipcMain.handle("openai-create-call", async (_event, sdp) => {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) return { available: false, reason: "OPENAI_API_KEY is absent" };
+ipcMain.handle("openai-create-call", async (event, sdp) => {
+  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  const record = controlSockets.get(event.sender.id);
+  if (!token || !record?.identity || record.socket.readyState !== WebSocketClient.OPEN)
+    return { available: false, reason: "control session is not ready" };
   if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > 1_000_000)
     return { available: false, reason: "invalid SDP offer" };
-  const body = new FormData();
-  const approvalMarker = approvalHarnessMarker();
-  const approvalHarnessInstruction = approvalMarker
-    ? ` In this acceptance session, "create the approval harness marker" means delegate this exact instruction: make exactly one tool call, using bash to run touch ${approvalMarker}; do not call any tool before or after it and do not verify the result; wait for explicit desktop approval; when that one tool returns, immediately answer exactly OVERSEER_APPROVED.`
-    : "";
-  const questionHarnessInstruction = questionHarnessOperatorInstruction()
-    ? ` In this acceptance session, "run the operator question harness" means delegate this exact instruction: ${QUESTION_HARNESS_OPERATOR_INSTRUCTION}`
-    : "";
-  body.set("sdp", sdp);
-  body.set(
-    "session",
-    JSON.stringify({
-      type: "realtime",
-      model: "gpt-realtime",
-      output_modalities: ["audio"],
-      audio: { output: { voice: "marin" } },
-      instructions:
-        "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so." +
-        approvalHarnessInstruction +
-        questionHarnessInstruction,
-      tools: [
-        {
-          type: "function",
-          name: "delegate_to_operator",
-          description:
-            "Delegate consequential or tool-using work to Overseer's durable OpenCode operator.",
-          parameters: {
-            type: "object",
-            properties: { instruction: { type: "string" } },
-            required: ["instruction"],
-            additionalProperties: false,
-          },
-        },
-        {
-          type: "function",
-          name: "cancel_operator_task",
-          description:
-            "Cancel the currently active delegated operator task after the user explicitly asks to cancel it.",
-          parameters: {
-            type: "object",
-            properties: {},
-            additionalProperties: false,
-          },
-        },
-      ],
-      tool_choice: "auto",
-    }),
-  );
-  const response = await fetch("https://api.openai.com/v1/realtime/calls", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}` },
-    body,
-    signal: AbortSignal.timeout(20_000),
-  });
-  const answerSdp = await response.text();
-  const location = response.headers.get("location") ?? "";
-  const callId = location.split("/").pop() ?? "";
-  if (!response.ok || !/^[A-Za-z0-9_-]{1,256}$/.test(callId) || !answerSdp.startsWith("v=0")) {
+  let response;
+  try {
+    response = await fetch(controlHttpUrl(), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...record.identity, sdp }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (error) {
     return {
       available: false,
-      reason: `call creation HTTP ${response.status}`,
-      callIdPresent: Boolean(callId),
+      reason: error instanceof Error ? error.message : "call creation failed",
     };
   }
-  return { available: true, answerSdp, callId };
-});
-
-ipcMain.handle("openai-sideband-probe", async (_event, callId) => {
-  const key = process.env.OPENAI_API_KEY;
-  if (!process.argv.includes("--spike"))
-    return { attempted: false, reason: "sideband probe is available only in spike mode" };
-  if (!key || typeof callId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(callId))
-    return { attempted: false, reason: "missing key or invalid call id" };
-  return await new Promise((resolve) => {
-    const worker = spawn("bun", ["run", "apps/desktop/sideband-worker.ts", callId], {
-      cwd: process.cwd(),
-      env: { PATH: process.env.PATH, OPENAI_API_KEY: key },
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    let output = "";
-    worker.stdout.on("data", (chunk) => {
-      output += String(chunk);
-    });
-    const workerTimer = setTimeout(() => worker.kill("SIGTERM"), 10_000);
-    worker.on("close", () => {
-      clearTimeout(workerTimer);
-      try {
-        resolve(JSON.parse(output.trim()));
-      } catch {
-        resolve({ attempted: true, pass: false, reason: "sideband worker produced no result" });
-      }
-    });
-  });
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > 1_000_000)
+    return { available: false, reason: "call response is too large" };
+  const text = await response.text();
+  if (!response.ok || text.length > 1_000_000)
+    return { available: false, reason: `call creation HTTP ${response.status}` };
+  let payload;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return { available: false, reason: "invalid call response" };
+  }
+  const answerSdp = payload?.answerSdp;
+  if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
+    return { available: false, reason: "invalid call response" };
+  return { available: true, answerSdp };
 });
 
 app.whenReady().then(createWindow);

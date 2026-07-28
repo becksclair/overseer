@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
+import { Database } from "bun:sqlite";
 
 type Discovery = {
   openai_base_url: string;
@@ -113,8 +114,19 @@ const operatorState = join(temporary, "operator.json");
 const openCodeUrl = process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595";
 const openCodeClient = createOpencodeClient({ baseUrl: openCodeUrl, directory: process.cwd() });
 let harnessSessionId: string | undefined;
+let boundOperatorSessionId: string | undefined;
+let sidebandResult:
+  | {
+      delegations: number;
+      sent: number;
+      providerSessionIdsPresent: boolean;
+      providerCallIdsPresent: boolean;
+      controlledDropPerformed: boolean;
+    }
+  | undefined;
 let sinkModule: string | undefined;
 let control: ChildProcess | undefined;
+let controlOutput = "";
 let capture: ChildProcess | undefined;
 let captureStartedAt: number | undefined;
 let desktop: ChildProcess | undefined;
@@ -525,6 +537,12 @@ try {
       ...(harnessSessionId ? { OVERSEER_OPERATOR_STATE: operatorState } : {}),
     },
   });
+  control.stdout?.on("data", (chunk) => {
+    controlOutput += String(chunk);
+  });
+  control.stderr?.on("data", (chunk) => {
+    controlOutput += String(chunk);
+  });
   await waitForOutput(control, /overseerd listening/, 15_000);
 
   enterStage("launch-desktop");
@@ -567,6 +585,33 @@ try {
   );
   if (!desktopResult.pass)
     throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
+  const acceptanceDatabase = new Database(join(temporary, "overseer.sqlite"), {
+    readonly: true,
+  });
+  try {
+    const binding = acceptanceDatabase
+      .query<{ opencode_session_id: string }, []>(
+        "SELECT opencode_session_id FROM operator_thread_bindings LIMIT 1",
+      )
+      .get();
+    boundOperatorSessionId = binding?.opencode_session_id;
+    const delegationRows = acceptanceDatabase
+      .query<{ callback_state: string; provider_session_id: string; provider_call_id: string }, []>(
+        "SELECT callback_state, provider_session_id, provider_call_id FROM delegations",
+      )
+      .all();
+    sidebandResult = {
+      delegations: delegationRows.length,
+      sent: delegationRows.filter((row) => row.callback_state === "sent").length,
+      providerSessionIdsPresent: delegationRows.every((row) => row.provider_session_id.length > 0),
+      providerCallIdsPresent: delegationRows.every((row) => row.provider_call_id.length > 0),
+      controlledDropPerformed: controlOutput.includes(
+        "overseerd acceptance sideband transport drop performed",
+      ),
+    };
+  } finally {
+    acceptanceDatabase.close();
+  }
   await Bun.sleep(500);
   enterStage("finalize-capture");
   await stopChild(capture, "SIGINT");
@@ -577,10 +622,20 @@ try {
       ? measureAudibleStop(desktopResult.bargeIn?.speechStartedAt)
       : undefined;
   const transcriptRequired = scenario !== "barge-in-delegation";
+  const sidebandRequired = scenario !== "casual-answer";
+  const sidebandPass =
+    !sidebandRequired ||
+    (sidebandResult?.delegations === 1 &&
+      sidebandResult.sent === 1 &&
+      sidebandResult.providerSessionIdsPresent &&
+      sidebandResult.providerCallIdsPresent &&
+      (process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH !== "1" ||
+        sidebandResult.controlledDropPerformed));
   const pass =
     desktopResult.pass &&
     (!transcriptRequired || transcript.matches) &&
-    (scenario !== "barge-in-delegation" || audibleStop?.pass === true);
+    (scenario !== "barge-in-delegation" || audibleStop?.pass === true) &&
+    sidebandPass;
   console.log(
     JSON.stringify(
       {
@@ -597,6 +652,7 @@ try {
         cancellation: desktopResult.cancellation,
         approval: desktopResult.approval,
         question: desktopResult.question,
+        sideband: sidebandResult,
         audibleStop,
         sinkRouteAttempts,
         sinkInputsRouted: movedSinkInputs.size,
@@ -624,11 +680,33 @@ try {
   await stopChild(desktop, "SIGTERM").catch(() => {});
   await stopChild(capture, "SIGINT").catch(() => {});
   await stopChild(control, "SIGTERM").catch(() => {});
-  if (harnessSessionId) {
+  if (!boundOperatorSessionId) {
+    try {
+      const cleanupDatabase = new Database(join(temporary, "overseer.sqlite"), {
+        readonly: true,
+      });
+      try {
+        boundOperatorSessionId = cleanupDatabase
+          .query<{ opencode_session_id: string }, []>(
+            "SELECT opencode_session_id FROM operator_thread_bindings LIMIT 1",
+          )
+          .get()?.opencode_session_id;
+      } finally {
+        cleanupDatabase.close();
+      }
+    } catch {
+      /* No committed binding exists to clean up. */
+    }
+  }
+  for (const operatorSessionId of new Set(
+    [harnessSessionId, boundOperatorSessionId].filter(
+      (value): value is string => typeof value === "string",
+    ),
+  )) {
     try {
       const aborted = await openCodeClient.session.abort({
         directory: process.cwd(),
-        sessionID: harnessSessionId,
+        sessionID: operatorSessionId,
       });
       if (aborted.error) recordCleanupError("session.abort", aborted.error);
     } catch (error) {
@@ -637,7 +715,7 @@ try {
     try {
       const deleted = await openCodeClient.session.delete({
         directory: process.cwd(),
-        sessionID: harnessSessionId,
+        sessionID: operatorSessionId,
       });
       if (deleted.error) recordCleanupError("session.delete", deleted.error);
     } catch (error) {

@@ -23,6 +23,11 @@ export type PreparedSession = {
   commit(): void;
   rollback(): void | Promise<void>;
 };
+export type OpenAiCallRequest = {
+  sessionId: string;
+  connectionEpoch: number;
+  sdp: string;
+};
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -36,6 +41,7 @@ export type ControlServiceOptions = {
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
+  createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   onSession?: (session: {
     sessionId: string;
     provider: Provider;
@@ -121,8 +127,38 @@ export function createControlService(options: ControlServiceOptions = {}) {
     fetch: async (request, bunServer) => {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
-      if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
       if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/openai/calls" && request.method === "POST") {
+        if (!options.createOpenAiCall)
+          return errorResponse("unavailable", "OpenAI signaling is unavailable", 503);
+        const declaredLength = Number(request.headers.get("content-length") ?? "0");
+        if (declaredLength > 1_100_000)
+          return errorResponse("invalid_request", "OpenAI call request is too large", 413);
+        try {
+          const body = (await request.json()) as Record<string, unknown>;
+          if (
+            typeof body.sessionId !== "string" ||
+            !body.sessionId ||
+            typeof body.connectionEpoch !== "number" ||
+            !Number.isInteger(body.connectionEpoch) ||
+            body.connectionEpoch < 1 ||
+            typeof body.sdp !== "string" ||
+            !body.sdp.startsWith("v=0") ||
+            body.sdp.length > 1_000_000
+          )
+            throw new Error("Invalid OpenAI call request");
+          return json(
+            await options.createOpenAiCall({
+              sessionId: body.sessionId,
+              connectionEpoch: body.connectionEpoch,
+              sdp: body.sdp,
+            }),
+          );
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
+      if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
       const clientId = request.headers.get("x-client-id") || crypto.randomUUID();
       if (!bunServer.upgrade(request, { data: { clientId } }))
         return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);

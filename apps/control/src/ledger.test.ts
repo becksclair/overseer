@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
-import { Ledger, type EventDraft } from "./ledger.ts";
+import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -61,6 +61,97 @@ function operatorBinding(voiceSessionId: string, opencodeSessionId: string) {
 }
 
 describe("SQLite ledger", () => {
+  test("durably records terminal delegation callbacks with exact tuple CAS", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    const delegation: DelegationInput = {
+      delegationId: "delegation-1",
+      sessionId: "session-1",
+      taskId: "task-1",
+      commandId: "command-1",
+      providerSessionId: "rtc-1",
+      providerCallId: "call-1",
+    };
+    ledger.commitCommand(
+      command(epoch),
+      () => [accepted("accepted-delegation")],
+      undefined,
+      delegation,
+    );
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("waiting_terminal");
+    ledger.appendTaskEvent("command-1", {
+      eventId: "completed-delegation",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskCompleted",
+      payload: { summary: "done" },
+    });
+    expect(ledger.eligibleDelegation("session-1", "rtc-1")?.terminalEventSequence).toBe(2);
+    expect(
+      ledger.claimDelegationCallback("delegation-1", "session-1", "rtc-1", "wrong"),
+    ).toBeNull();
+    expect(
+      ledger.claimDelegationCallback("delegation-1", "session-1", "rtc-1", "call-1")?.callbackState,
+    ).toBe("sending");
+    expect(
+      ledger.completeDelegationCallback("delegation-1", "session-1", "rtc-1", "call-1")
+        ?.callbackState,
+    ).toBe("sent");
+    ledger.close();
+    ledger = new Ledger(path);
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("sent");
+    ledger.close();
+  });
+
+  test("rejects mismatched and duplicate delegation mappings atomically", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    const delegation: DelegationInput = {
+      delegationId: "delegation-unique",
+      sessionId: "session-1",
+      taskId: "task-1",
+      commandId: "command-1",
+      providerSessionId: "rtc-unique",
+      providerCallId: "call-unique",
+    };
+    expect(() =>
+      ledger.commitCommand(command(epoch), undefined, undefined, {
+        ...delegation,
+        taskId: "other",
+      }),
+    ).toThrow();
+    expect(ledger.replay("session-1", 0).events).toEqual([]);
+    ledger.commitCommand(
+      command(epoch),
+      () => [accepted("accepted-unique")],
+      undefined,
+      delegation,
+    );
+    const second = command(epoch, {
+      commandId: "command-2",
+      eventId: "request-2",
+      taskId: "task-2",
+    });
+    expect(() =>
+      ledger.commitCommand(second, () => [accepted("accepted-second")], undefined, {
+        ...delegation,
+        delegationId: "delegation-2",
+        taskId: "task-2",
+        commandId: "command-2",
+      }),
+    ).toThrow();
+    const raw = ledger.database
+      .query<{ envelope_json: string }, [string]>(
+        "SELECT envelope_json FROM command_receipts WHERE command_id = ?",
+      )
+      .get("command-1")?.envelope_json;
+    expect(raw).not.toContain("delegation-unique");
+    expect(ledger.delegationForTask("session-1", "task-1")?.callbackOutputJson).toBeUndefined();
+    ledger.close();
+  });
+
   test("creates exclusive operator bindings and resumes only recorded sessions", () => {
     const ledger = new Ledger(":memory:");
     const firstEpoch = ledger.startSessionConnection(

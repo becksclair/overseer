@@ -22,11 +22,13 @@ It uses the active `codex-voice` discovery file for both ends of the test:
 2. feed the resulting WAV through Chromium's explicit test audio device into the real Electron/WebRTC microphone path;
 3. route only the spawned Electron process's speaker output into a temporary PipeWire/PulseAudio null sink;
 4. record that sink's monitor and transcribe it through `/v1/audio/transcriptions`;
-5. correlate connection, speaking-state, transcript-match, renderer-error, and timing evidence.
+5. correlate connection, speaking-state, transcript-match, renderer-error, durable delegation/callback state, and timing evidence.
 
 The default scenario asks which number comes immediately after seven. Its oracle requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
 
-The casual smoke, first read-only delegation, barge-in, backend-cancellation, approval-gated mutation, and structured operator-question scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path and the captured spoken response transcribes the `BUN` semantic marker. The renderer defers tool-result `response.create` until any active acknowledgement response reaches `response.done`, preventing the authoritative answer from being dropped.
+The casual smoke, first read-only delegation, barge-in, backend-cancellation, approval-gated mutation, and structured operator-question scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path, the ledger contains exactly one delegation in `sent` callback state with both provider identities present, and the captured spoken response transcribes the `BUN` semantic marker. `overseerd` sends the terminal `function_call_output` and subsequent `response.create`; the renderer neither parses tool calls nor owns provider correlation.
+
+The production reconnect variant runs `OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH=1 bun run spike:desktop-delegation`. It passes only when `overseerd` confirms that it actually closed a connected sideband after dispatch, reconnects that same still-valid provider call without another call POST, and the durable delegation still reaches exactly one `sent` callback. The harness removes the bound disposable OpenCode session on both success and failure.
 
 The barge-in fixture waits for both `TaskAccepted` and active agent playback, then dynamically replaces the outgoing WebRTC track with a second codex-voice utterance. It requires provider speech detection, `output_audio_buffer.cleared`, a cancelled response, captured playback entering sustained silence within 1.5 seconds, and `TaskCompleted` after the provider-confirmed interruption. This proves that audible speech stops while interruption does not implicitly cancel accepted backend work. Provider clear latency and captured stop latency are both recorded.
 
@@ -81,7 +83,7 @@ Store bounded timing evidence for comparisons, but do not turn one baseline into
 
 - `codex-voice-server.service` is healthy and advertises both speech and transcription;
 - `ffmpeg`, `pactl`, and Electron are available;
-- the established OpenAI voice credential is present for Overseer's Realtime call.
+- `OPENAI_API_KEY` is present only in the `overseerd` process environment for the Realtime call; Electron scrubs it if inherited accidentally.
 
 This is a deterministic acceptance scenario, not an endurance test. Direct text injection does not replace it because the generated caller audio still traverses media acquisition, provider VAD, WebRTC, output playback, loopback capture, and transcription.
 

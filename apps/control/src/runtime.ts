@@ -1,4 +1,5 @@
-import type { CommandEnvelope } from "@overseer/protocol";
+import type { FunctionCall } from "@overseer/provider-openai";
+import type { CommandEnvelope, EventEnvelope } from "@overseer/protocol";
 import type {
   OpenCodeOperatorManagerContract,
   OpenCodeOperatorInterface,
@@ -30,6 +31,24 @@ export type OperatorRuntimeOptions = Omit<
 > & {
   ledger?: Ledger;
   operators: OpenCodeOperatorManagerContract;
+  openAiRealtime?: {
+    createCall(input: {
+      voiceSessionId: string;
+      sdp: string;
+    }): Promise<{ answerSdp: string; providerSessionId: string }>;
+    waitUntilConnected(
+      input: { voiceSessionId: string; providerSessionId: string },
+      timeoutMs?: number,
+    ): Promise<void>;
+    sendFunctionOutput(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      providerCallId: string;
+      output: unknown;
+    }): Promise<void>;
+    closeCall(voiceSessionId: string): void;
+    closeAll(): void;
+  };
 };
 
 function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperatorManagerContract) {
@@ -153,7 +172,7 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
 function promptAction(dispatch: TaskDispatch): OperatorAction {
   return {
     kind: "prompt",
-    text: `${dispatch.instruction}\n\nOverseer correlation ID: ${dispatch.commandId}`,
+    text: dispatch.instruction,
     commandId: dispatch.commandId,
   };
 }
@@ -162,6 +181,30 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
   return result.kind === "indeterminate"
     ? "OpenCode dispatch is indeterminate and requires reconciliation"
     : "OpenCode rejected the operator dispatch";
+}
+
+function normalizedTerminalOutput(event: EventEnvelope): Record<string, unknown> {
+  switch (event.type) {
+    case "TaskCompleted":
+      return {
+        status: "completed",
+        ...(event.payload.summary ? { summary: event.payload.summary } : {}),
+      };
+    case "TaskFailed":
+      return {
+        status: "failed",
+        code: event.payload.code,
+        message: event.payload.message,
+        retryable: event.payload.retryable,
+      };
+    case "TaskCancelled":
+      return {
+        status: "cancelled",
+        ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+      };
+    default:
+      throw new Error(`${event.type} is not a terminal task event`);
+  }
 }
 
 function actionFromDurable(action: DurableOperatorAction): OperatorAction {
@@ -248,12 +291,78 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
   let service: ReturnType<typeof createControlService>;
+  const openAiConnections = new Map<
+    string,
+    { connectionEpoch: number; providerSessionId: string }
+  >();
+
+  const assertOpenAiCall = (call: FunctionCall) => {
+    const connection = openAiConnections.get(call.voiceSessionId);
+    if (!connection || connection.providerSessionId !== call.providerSessionId)
+      throw new Error("OpenAI function call does not match the active voice session");
+    ledger.assertCurrentConnection(call.voiceSessionId, "openai", connection.connectionEpoch);
+    return connection;
+  };
+
+  const deliverTerminalCallback = async (event: EventEnvelope): Promise<void> => {
+    if (!options.openAiRealtime || !event.taskId) return;
+    if (
+      event.type !== "TaskCompleted" &&
+      event.type !== "TaskFailed" &&
+      event.type !== "TaskCancelled"
+    )
+      return;
+    const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
+    if (!delegation || delegation.callbackState !== "eligible") return;
+    try {
+      await options.openAiRealtime.waitUntilConnected({
+        voiceSessionId: delegation.sessionId,
+        providerSessionId: delegation.providerSessionId,
+      });
+    } catch (error) {
+      options.onError?.(error);
+      return;
+    }
+    const claimed = ledger.claimDelegationCallback(
+      delegation.delegationId,
+      delegation.sessionId,
+      delegation.providerSessionId,
+      delegation.providerCallId,
+    );
+    if (!claimed) return;
+    try {
+      await options.openAiRealtime.sendFunctionOutput({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+        providerCallId: claimed.providerCallId,
+        output: normalizedTerminalOutput(event),
+      });
+      ledger.completeDelegationCallback(
+        claimed.delegationId,
+        claimed.sessionId,
+        claimed.providerSessionId,
+        claimed.providerCallId,
+      );
+    } catch (error) {
+      ledger.markDelegationCallbackIndeterminate(
+        claimed.delegationId,
+        claimed.sessionId,
+        claimed.providerSessionId,
+        claimed.providerCallId,
+      );
+      options.onError?.(error);
+    }
+  };
 
   const append = (
     task: ActiveTask,
     event: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
-  ) => ledger.appendTaskEvent(task.commandId, event, terminalState, service.publish);
+  ) => {
+    const committed = ledger.appendTaskEvent(task.commandId, event, terminalState, service.publish);
+    if (terminalState) void deliverTerminalCallback(committed);
+    return committed;
+  };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     if (session.mode === "start") {
@@ -467,6 +576,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       prepareSession,
+      createOpenAiCall: options.openAiRealtime
+        ? async ({ sessionId, connectionEpoch, sdp }) => {
+            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const call = await options.openAiRealtime!.createCall({
+              voiceSessionId: sessionId,
+              sdp,
+            });
+            try {
+              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            } catch (error) {
+              options.openAiRealtime!.closeCall(sessionId);
+              throw error;
+            }
+            openAiConnections.set(sessionId, {
+              connectionEpoch,
+              providerSessionId: call.providerSessionId,
+            });
+            return { answerSdp: call.answerSdp };
+          }
+        : undefined,
       decide: (command) => decision(command, active, operatorSettling),
       afterCommit: async (command, commit) => {
         if (commit.duplicate) return;
@@ -597,10 +726,87 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (action.state === "pending") void dispatchControl(action);
   }
 
+  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    const connection = assertOpenAiCall(call);
+    if (call.name === "cancel_operator_task") {
+      const task = active;
+      if (!task || task.sessionId !== call.voiceSessionId)
+        throw new Error("No matching active task to cancel");
+      const commandId = crypto.randomUUID();
+      const command: CommandEnvelope = {
+        protocolVersion: 1,
+        sessionId: call.voiceSessionId,
+        provider: "openai",
+        connectionEpoch: connection.connectionEpoch,
+        eventId: crypto.randomUUID(),
+        commandId,
+        taskId: task.taskId,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskCancel",
+        payload: { reason: "User explicitly requested cancellation by voice" },
+      };
+      ledger.commitCommand(
+        command,
+        (value) => decision(value, active, operatorSettling),
+        service.publish,
+      );
+      const pending = ledger.pendingOperatorAction(commandId);
+      if (!pending) throw new Error(`Missing operator action ${commandId}`);
+      await dispatchControl(pending);
+      await options.openAiRealtime!.sendFunctionOutput({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+        output: { status: "cancellation_requested" },
+      });
+      return;
+    }
+    if (!call.instruction) throw new Error("Delegation instruction is missing");
+    const delegationId = crypto.randomUUID();
+    const delegatedTaskId = crypto.randomUUID();
+    const commandId = crypto.randomUUID();
+    const command: CommandEnvelope = {
+      protocolVersion: 1,
+      sessionId: call.voiceSessionId,
+      provider: "openai",
+      connectionEpoch: connection.connectionEpoch,
+      eventId: crypto.randomUUID(),
+      commandId,
+      taskId: delegatedTaskId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: call.instruction },
+    };
+    ledger.commitCommand(
+      command,
+      (value) => decision(value, active, operatorSettling),
+      service.publish,
+      {
+        delegationId,
+        sessionId: call.voiceSessionId,
+        taskId: delegatedTaskId,
+        commandId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+      },
+    );
+    const pending = ledger
+      .recoverTaskDispatches()
+      .find((dispatch) => dispatch.commandId === commandId);
+    if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
+    await dispatchPending(pending);
+  };
+
   return {
     ...service,
+    handleOpenAiFunctionCall,
     async close() {
       await stopEventLoop();
+      options.openAiRealtime?.closeAll();
       await service.close();
       if (ownsLedger) ledger.close();
     },

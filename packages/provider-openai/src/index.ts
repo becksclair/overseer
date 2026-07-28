@@ -59,3 +59,317 @@ export async function mintClientSecret(
     throw new Error(`OpenAI client secret request failed with HTTP ${response.status}`);
   return { value: body.value, expiresAt: body.expires_at };
 }
+
+export const REALTIME_INSTRUCTIONS =
+  "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so.";
+
+export const REALTIME_TOOLS = [
+  {
+    type: "function",
+    name: "delegate_to_operator",
+    description:
+      "Delegate consequential or tool-using work to Overseer's durable OpenCode operator.",
+    parameters: {
+      type: "object",
+      properties: { instruction: { type: "string" } },
+      required: ["instruction"],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: "function",
+    name: "cancel_operator_task",
+    description:
+      "Cancel the currently active delegated operator task after the user explicitly asks to cancel it.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+] as const;
+
+type Socket = {
+  readyState?: number;
+  send(data: string): void;
+  close(): void;
+  onopen?: () => void;
+  onmessage?: (event: { data: unknown }) => void;
+  onerror?: (error: unknown) => void;
+  onclose?: () => void;
+  on?: (event: string, listener: (...args: any[]) => void) => void;
+};
+type SocketFactory = (
+  url: string,
+  options?: { headers?: Record<string, string> },
+) => Socket | Promise<Socket>;
+type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export type FunctionCall = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  providerCallId: string;
+  name: "delegate_to_operator" | "cancel_operator_task";
+  instruction?: string;
+};
+export type GatewayOptions = {
+  apiKey: string;
+  onFunctionCall: (call: FunctionCall) => void | Promise<void>;
+  onError?: (error: unknown) => void;
+  fetch?: Fetcher;
+  socketFactory?: SocketFactory;
+  reconnectMinMs?: number;
+  reconnectMaxMs?: number;
+};
+
+const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
+const defaultSocketFactory: SocketFactory = async (url, options) => {
+  // Prefer the explicit ws production dependency; Bun's native implementation is a fallback.
+  try {
+    const load = new Function("specifier", "return import(specifier)") as (
+      specifier: string,
+    ) => Promise<any>;
+    const module = await load("ws");
+    const Ws = (module as any).default ?? (module as any).WebSocket;
+    return new Ws(url, options?.headers ? { headers: options.headers } : undefined);
+  } catch {
+    const Ws = (globalThis as any).WebSocket;
+    if (Ws) return new Ws(url, options?.headers ? { headers: options.headers } : undefined);
+    throw new Error("WebSocket runtime unavailable");
+  }
+};
+
+type ActiveCall = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  socket?: Socket;
+  connected: boolean;
+  closed: boolean;
+  seen: Set<string>;
+  reconnectTimer?: ReturnType<typeof setTimeout>;
+  reconnectAttempt: number;
+};
+
+export class OpenAiRealtimeGateway {
+  private readonly opts: GatewayOptions;
+  private readonly calls = new Map<string, ActiveCall>();
+  constructor(options: GatewayOptions) {
+    if (!options.apiKey) throw new Error("OpenAI API key is required");
+    this.opts = options;
+  }
+
+  async createCall(input: {
+    voiceSessionId: string;
+    sdp: string;
+  }): Promise<{ answerSdp: string; providerSessionId: string }> {
+    if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
+      throw new Error("Invalid voice session ID");
+    if (typeof input.sdp !== "string" || !input.sdp.startsWith("v=0"))
+      throw new Error("Invalid SDP offer");
+    if (this.calls.has(input.voiceSessionId))
+      throw new Error("voice session already has an active call");
+    const body = new FormData();
+    body.set("sdp", input.sdp);
+    body.set(
+      "session",
+      JSON.stringify({
+        type: "realtime",
+        model: "gpt-realtime",
+        output_modalities: ["audio"],
+        audio: { output: { voice: "marin" } },
+        instructions: REALTIME_INSTRUCTIONS,
+        tools: REALTIME_TOOLS,
+        tool_choice: "auto",
+      }),
+    );
+    const response = await (this.opts.fetch ?? fetch)("https://api.openai.com/v1/realtime/calls", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.opts.apiKey}` },
+      body,
+    });
+    const answerSdp = await response.text();
+    const location = response.headers.get("location") ?? "";
+    const providerSessionId = location.split("/").pop() ?? "";
+    if (!response.ok || !idPattern.test(providerSessionId) || !answerSdp.startsWith("v=0"))
+      throw new Error(`call creation HTTP ${response.status}`);
+    const active: ActiveCall = {
+      voiceSessionId: input.voiceSessionId,
+      providerSessionId,
+      connected: false,
+      closed: false,
+      seen: new Set(),
+      reconnectAttempt: 0,
+    };
+    this.calls.set(input.voiceSessionId, active);
+    await this.openSocket(active);
+    return { answerSdp, providerSessionId };
+  }
+
+  private async openSocket(active: ActiveCall): Promise<void> {
+    const socket = await (this.opts.socketFactory ?? defaultSocketFactory)(
+      sidebandUrl(active.providerSessionId),
+      { headers: { Authorization: `Bearer ${this.opts.apiKey}` } },
+    );
+    active.socket = socket;
+    active.connected = false;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const opened = () => {
+        if (active.closed || this.calls.get(active.voiceSessionId) !== active) {
+          socket.close();
+          return;
+        }
+        active.connected = true;
+        if (!settled) {
+          settled = true;
+          active.reconnectAttempt = 0;
+          resolve();
+        }
+      };
+      const failed = (e: unknown) => {
+        if (!settled) {
+          settled = true;
+          reject(e instanceof Error ? e : new Error("sideband unavailable"));
+        }
+        this.opts.onError?.(e);
+      };
+      const message = (event: any) =>
+        this.handleMessage(
+          active,
+          typeof event?.data === "string" ? event.data : String(event?.data ?? event),
+        );
+      const closed = () => {
+        active.connected = false;
+        active.socket = undefined;
+        if (!settled) failed(new Error("sideband unavailable"));
+        if (!active.closed) this.scheduleReconnect(active);
+      };
+      if (socket.on) {
+        socket.on("open", opened);
+        socket.on("message", message);
+        socket.on("error", failed);
+        socket.on("close", closed);
+      }
+      // oxlint-disable-next-line unicorn/prefer-add-event-listener -- minimal injected socket contract
+      socket.onopen = opened;
+      // oxlint-disable-next-line unicorn/prefer-add-event-listener -- minimal injected socket contract
+      socket.onmessage = message;
+      // oxlint-disable-next-line unicorn/prefer-add-event-listener -- minimal injected socket contract
+      socket.onerror = failed;
+      // oxlint-disable-next-line unicorn/prefer-add-event-listener -- minimal injected socket contract
+      socket.onclose = closed;
+    });
+  }
+
+  private handleMessage(active: ActiveCall, raw: string): void {
+    if (active.closed || this.calls.get(active.voiceSessionId) !== active) return;
+    const event = parseRealtimeEvent(raw);
+    if (
+      !event ||
+      event.type !== "response.function_call_arguments.done" ||
+      typeof event.call_id !== "string" ||
+      typeof event.name !== "string" ||
+      !idPattern.test(event.call_id)
+    )
+      return;
+    if (event.name !== "delegate_to_operator" && event.name !== "cancel_operator_task") return;
+    if (active.seen.has(event.call_id)) return;
+    let args: any = {};
+    if (typeof event.arguments === "string") {
+      try {
+        args = JSON.parse(event.arguments);
+      } catch {
+        return;
+      }
+    }
+    if (
+      event.name === "delegate_to_operator" &&
+      (typeof args.instruction !== "string" || !args.instruction.trim())
+    )
+      return;
+    active.seen.add(event.call_id);
+    const call: FunctionCall = {
+      voiceSessionId: active.voiceSessionId,
+      providerSessionId: active.providerSessionId,
+      providerCallId: event.call_id,
+      name: event.name as FunctionCall["name"],
+      ...(event.name === "delegate_to_operator" ? { instruction: args.instruction.trim() } : {}),
+    };
+    Promise.resolve(this.opts.onFunctionCall(call)).catch((e) => this.opts.onError?.(e));
+  }
+
+  private scheduleReconnect(active: ActiveCall): void {
+    if (active.reconnectTimer || active.closed || this.calls.get(active.voiceSessionId) !== active)
+      return;
+    const min = Math.max(0, this.opts.reconnectMinMs ?? 100);
+    const max = Math.max(min, this.opts.reconnectMaxMs ?? 2_000);
+    const delay = Math.min(max, min * 2 ** active.reconnectAttempt++);
+    active.reconnectTimer = setTimeout(() => {
+      active.reconnectTimer = undefined;
+      this.openSocket(active).catch(() => this.scheduleReconnect(active));
+    }, delay);
+  }
+
+  async sendFunctionOutput(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    providerCallId: string;
+    output: unknown;
+  }): Promise<void> {
+    const active = this.calls.get(input.voiceSessionId);
+    if (!active || active.closed || active.providerSessionId !== input.providerSessionId)
+      throw new Error("voice session fencing failure");
+    if (!active.connected || !active.socket)
+      throw Object.assign(new Error("sideband unavailable before send"), {
+        code: "unavailable-before-send",
+      });
+    const frame = JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "function_call_output",
+        call_id: input.providerCallId,
+        output: typeof input.output === "string" ? input.output : JSON.stringify(input.output),
+      },
+    });
+    try {
+      active.socket.send(frame);
+      active.socket.send(JSON.stringify({ type: "response.create" }));
+    } catch (error) {
+      throw Object.assign(new Error("function output send ambiguous"), {
+        code: "ambiguous-send",
+        cause: error,
+      });
+    }
+  }
+
+  forceTransportDropForTest(voiceSessionId: string): boolean {
+    const active = this.calls.get(voiceSessionId);
+    if (!active?.connected || !active.socket) return false;
+    active.socket.close();
+    return true;
+  }
+  async waitUntilConnected(
+    input: { voiceSessionId: string; providerSessionId: string },
+    timeoutMs = 5_000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const active = this.calls.get(input.voiceSessionId);
+      if (
+        active?.providerSessionId === input.providerSessionId &&
+        active.connected &&
+        active.socket
+      )
+        return;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw Object.assign(new Error("sideband unavailable"), { code: "unavailable-before-send" });
+  }
+  closeCall(voiceSessionId: string): void {
+    const active = this.calls.get(voiceSessionId);
+    if (!active) return;
+    active.closed = true;
+    if (active.reconnectTimer) clearTimeout(active.reconnectTimer);
+    active.socket?.close();
+    this.calls.delete(voiceSessionId);
+  }
+  closeAll(): void {
+    for (const id of this.calls.keys()) this.closeCall(id);
+  }
+}

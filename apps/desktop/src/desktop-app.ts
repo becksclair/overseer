@@ -3,12 +3,8 @@ import "./voice-orb.css";
 import type { EventEnvelope } from "@overseer/protocol";
 import {
   activityForRealtimeEvent,
-  advanceRealtimeResponse,
   createDesktopCommand,
-  delegatedInstruction,
-  operatorCancellation,
   type ControlIdentity,
-  type RealtimeResponseState,
 } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "./voice-orb.ts";
 
@@ -62,10 +58,7 @@ let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask = Promise.resolve();
-let realtimeResponse: RealtimeResponseState = { active: false, pending: false };
-let toolResultResponsePending = false;
-let toolResultResponseActive = false;
-const toolCalls = new Map<string, Set<string>>();
+let operatorResultSpeechPending = false;
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
 
@@ -204,10 +197,9 @@ function sendCommand(
   return operation;
 }
 
-async function delegate(instruction: string, callId?: string) {
+async function delegate(instruction: string) {
   if (activeTaskId) throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
-  if (callId) toolCalls.set(taskId, new Set([callId]));
   activeTaskId = taskId;
   cancelButton.disabled = false;
   taskInput.disabled = true;
@@ -215,67 +207,11 @@ async function delegate(instruction: string, callId?: string) {
   try {
     await sendCommand("TaskSteer", { instruction }, taskId);
   } catch (error) {
-    toolCalls.delete(taskId);
     if (activeTaskId === taskId) activeTaskId = undefined;
     cancelButton.disabled = true;
     taskInput.disabled = !identity;
     throw error;
   }
-}
-
-async function cancelOperator(callId: string) {
-  if (!activeTaskId) throw new Error("There is no active operator task to cancel");
-  const taskId = activeTaskId;
-  const calls = toolCalls.get(taskId) ?? new Set<string>();
-  calls.add(callId);
-  toolCalls.set(taskId, calls);
-  try {
-    await sendCommand("TaskCancel", { reason: "Cancelled by voice request" }, taskId);
-  } catch (error) {
-    calls.delete(callId);
-    if (calls.size === 0) toolCalls.delete(taskId);
-    throw error;
-  }
-}
-
-function sendRealtimeToolOutputs(callIds: Iterable<string>, output: Record<string, unknown>) {
-  if (!channel || channel.readyState !== "open") return;
-  let sent = false;
-  for (const callId of callIds) {
-    sent = true;
-    channel.send(
-      JSON.stringify({
-        type: "conversation.item.create",
-        item: { type: "function_call_output", call_id: callId, output: JSON.stringify(output) },
-      }),
-    );
-  }
-  if (!sent) return;
-  const next = advanceRealtimeResponse(realtimeResponse, "tool-output");
-  realtimeResponse = next.state;
-  toolResultResponsePending = true;
-  if (next.requestResponse) {
-    toolResultResponsePending = false;
-    toolResultResponseActive = true;
-    channel.send(JSON.stringify({ type: "response.create" }));
-  }
-}
-
-function sendToolResult(event: EventEnvelope) {
-  if (!event.taskId) return;
-  const callIds = toolCalls.get(event.taskId);
-  if (!callIds) return;
-  toolCalls.delete(event.taskId);
-  const output: Record<string, unknown> | undefined =
-    event.type === "TaskCompleted"
-      ? { status: "completed", summary: event.payload.summary }
-      : event.type === "TaskCancelled"
-        ? { status: "cancelled", reason: event.payload.reason }
-        : event.type === "TaskFailed"
-          ? { status: "failed", message: event.payload.message }
-          : undefined;
-  if (!output) return;
-  sendRealtimeToolOutputs(callIds, output);
 }
 
 function clearTaskState(taskId: string | undefined) {
@@ -334,17 +270,17 @@ function handleControlEvent(event: EventEnvelope) {
       if (!event.taskId || event.payload.summary !== latestTaskText.get(event.taskId))
         entry("Completed", event.payload.summary ?? "Task completed", "operator");
       else entry("Completed", "Task completed", "operator");
-      sendToolResult(event);
+      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       break;
     case "TaskFailed":
       entry("Task failed", event.payload.message, "error");
-      sendToolResult(event);
+      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       break;
     case "TaskCancelled":
       entry("Cancelled", event.payload.reason ?? "Task cancelled", "operator");
-      sendToolResult(event);
+      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       break;
     case "SessionError":
@@ -413,42 +349,11 @@ function handleRealtime(raw: string) {
     if (typeof response?.status === "string")
       document.documentElement.dataset.harnessResponseStatus = response.status;
   }
-  if (type === "response.created")
-    realtimeResponse = advanceRealtimeResponse(realtimeResponse, "created").state;
-  if (type === "response.done") {
-    const next = advanceRealtimeResponse(realtimeResponse, "done");
-    realtimeResponse = next.state;
-    if (next.requestResponse && channel?.readyState === "open") {
-      if (toolResultResponsePending) {
-        toolResultResponsePending = false;
-        toolResultResponseActive = true;
-      }
-      channel.send(JSON.stringify({ type: "response.create" }));
-    }
-  }
   const next = activityForRealtimeEvent(type, activity);
   if (next !== activity) {
     if (activity === "speaking" && type === "input_audio_buffer.speech_started") interruptSpeech();
     setActivity(next);
   }
-  const tool = delegatedInstruction(event);
-  if (tool)
-    void delegate(tool.instruction, tool.callId).catch((error) => {
-      showError(error);
-      sendRealtimeToolOutputs([tool.callId], {
-        status: "rejected",
-        message: error instanceof Error ? error.message : "Operator delegation failed",
-      });
-    });
-  const cancellation = operatorCancellation(event);
-  if (cancellation)
-    void cancelOperator(cancellation.callId).catch((error) => {
-      showError(error);
-      sendRealtimeToolOutputs([cancellation.callId], {
-        status: "rejected",
-        message: error instanceof Error ? error.message : "Operator cancellation failed",
-      });
-    });
   if (
     type === "conversation.item.input_audio_transcription.completed" &&
     typeof event.transcript === "string"
@@ -456,10 +361,10 @@ function handleRealtime(raw: string) {
     entry("You", event.transcript);
   if (type === "response.output_audio_transcript.done" && typeof event.transcript === "string")
     entry("Voice", event.transcript);
-  if (type === "response.output_audio_transcript.done" && toolResultResponseActive) {
+  if (type === "response.output_audio_transcript.done" && operatorResultSpeechPending) {
     document.documentElement.dataset.operatorResultSpoken = "true";
     document.documentElement.dataset.operatorResultSpokenAt = String(Date.now());
-    toolResultResponseActive = false;
+    operatorResultSpeechPending = false;
   }
 }
 
@@ -583,11 +488,9 @@ async function stopSession() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
-  realtimeResponse = { active: false, pending: false };
-  toolResultResponsePending = false;
-  toolResultResponseActive = false;
   delete document.documentElement.dataset.operatorResultSpoken;
   delete document.documentElement.dataset.operatorResultSpokenAt;
+  operatorResultSpeechPending = false;
   identity = undefined;
   taskInput.disabled = true;
   startButton.textContent = "Start voice";

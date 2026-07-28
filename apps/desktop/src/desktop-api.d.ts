@@ -11,10 +11,7 @@ interface Window {
   overseer: {
     createCall(
       sdp: string,
-    ): Promise<
-      { available: true; answerSdp: string; callId: string } | { available: false; reason: string }
-    >;
-    sideband(callId: string): Promise<Record<string, unknown>>;
+    ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{

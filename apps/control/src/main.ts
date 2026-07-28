@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { createOpenCodeOperatorManager, type OperatorProfile } from "@overseer/opencode-operator";
+import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 
 function required(name: string): string {
@@ -34,14 +35,33 @@ export async function main(): Promise<void> {
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const token = required("OVERSEER_CONTROL_TOKEN");
+  let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
+  let dropSidebandAfterDispatch =
+    process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH === "1";
+  const openAiRealtime = new OpenAiRealtimeGateway({
+    apiKey: required("OPENAI_API_KEY"),
+    async onFunctionCall(call) {
+      if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
+      await handleOpenAiFunctionCall(call);
+      if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {
+        dropSidebandAfterDispatch = false;
+        if (!openAiRealtime.forceTransportDropForTest(call.voiceSessionId))
+          throw new Error("Acceptance sideband transport was not connected for the forced drop");
+        console.log("overseerd acceptance sideband transport drop performed");
+      }
+    },
+    onError: () => console.error("OpenAI realtime sideband operation failed"),
+  });
   const runtime = await createOperatorRuntime({
     operators,
+    openAiRealtime,
     ledgerPath,
     hostname: process.env.OVERSEER_HOST ?? "127.0.0.1",
     port: Number(process.env.OVERSEER_PORT ?? "8787"),
     authenticate: (request) => bearerMatches(request, token),
     onError: () => console.error("overseerd background operation failed"),
   });
+  handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;
 
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   const stop = async () => {

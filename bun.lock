@@ -30,6 +30,7 @@
       "dependencies": {
         "@overseer/opencode-operator": "workspace:*",
         "@overseer/protocol": "workspace:*",
+        "@overseer/provider-openai": "workspace:*",
         "@overseer/session-core": "workspace:*",
       },
     },
@@ -60,6 +61,9 @@
     },
     "packages/provider-openai": {
       "name": "@overseer/provider-openai",
+      "dependencies": {
+        "ws": "8.21.1",
+      },
     },
     "packages/session-core": {
       "name": "@overseer/session-core",

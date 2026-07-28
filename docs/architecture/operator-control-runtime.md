@@ -36,7 +36,7 @@ If a task becomes terminal after its originating realtime call expires, the resu
 
 ## Dispatch and recovery contract
 
-Every `OperatorHandoff` creates a stable, persisted `delegationId` before dispatch and maps it one-to-one to the resulting `taskId`. While the originating realtime session remains valid, the binding also records its provider-session-scoped `callId`. `delegationId` is Overseer's domain and recovery identity. Provider `callId` is only an ephemeral transport correlation key and must never be used as a task, ledger, replay, or idempotency identity.
+Every accepted initial voice delegation creates a stable, persisted `delegationId` before dispatch and maps it one-to-one to the resulting `taskId`. The current OpenAI adapter normalizes that handoff into the existing `TaskSteer` command shape. While the originating realtime session remains valid, the binding also records its provider-session-scoped `callId`. `delegationId` is Overseer's domain and recovery identity. Provider `callId` is only an ephemeral transport correlation key and must never be used as a task, ledger, replay, or idempotency identity.
 
 An initial `OperatorHandoff`—currently implemented through the older `TaskSteer` dispatch shape—is accepted in one SQLite transaction:
 
@@ -92,7 +92,7 @@ Approvals are UI-only and produce no voice-update content. A question produces o
 
 `TaskSteer` always carries a distilled instruction. It may additionally set an explicit `includeTranscriptTail` request when that instruction is insufficient. `overseerd`, not the provider, then extracts a role-preserving tail from finalized dialogue in the same voice-session ledger. It is tagged `untrusted`, `possibly_stale`, and `ingestionPolicy: exclude`, uses a fixed deterministic item/character budget and oldest-edge truncation after newest-first selection, and excludes interim text, other sessions, approvals, questions, tool payloads, and hidden reasoning. It is operator input context only: never startup `ContextSnapshot`, never task authority, and never durable autobiographical ingestion by default.
 
-The current product shape does not yet distinguish initial `OperatorHandoff` from active-episode `TaskSteer`, persist `delegationId`, or remove the prompt correlation marker. Those are explicit implementation deltas; prior task-loop proofs remain evidence for durable ordering, not proof of the revised identity contract.
+The current product shape persists the initial OpenAI delegation mapping and keeps all correlation IDs out of model-visible prompt text. It still normalizes the initial handoff through `TaskSteer`; distinguishing a later active-episode steer remains deferred and is not claimed by this slice.
 
 ## Coordinator reporting contract
 
@@ -108,7 +108,7 @@ OpenCode remains authoritative for whether a question ID is outstanding, stale, 
 
 Reconsider a durable answered-question projection only when a concrete requirement needs it: multiple answering clients or daemon workers, per-client answering authority, authoritative outstanding/answered state after reconnect, measured stale-reply failures, provider question-status reconciliation, or a locally queryable interaction history. If that happens, prefer an authoritative normalized answered event after observed provider acceptance and derive outstanding/answered/indeterminate state from events plus the existing action ledger; add a separate interaction table only when atomic claims across independent actors are required.
 
-Model-visible delegation and steering text carries no provider `callId`, `delegationId`, task ID, handoff ID, or command ID. Correlation lives in the persisted ledger/outbox and adapter state. The currently implemented command-ID prompt marker is superseded by this design and must be removed when `delegationId` lands; provider-history text lookup is not authoritative recovery.
+Model-visible delegation and steering text carries no provider `callId`, `delegationId`, task ID, handoff ID, or command ID. Correlation lives in the persisted ledger/outbox and adapter state; provider-history text lookup is not authoritative recovery.
 
 ## Normalization and trust boundary
 
@@ -125,7 +125,7 @@ Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden rea
 ## Running and validating
 
 ```bash
-OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start
+OPENAI_API_KEY=... OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start
 OVERSEER_CONTROL_TOKEN=... bun run spike:control-opencode
 bun run spike:opencode-question
 ```
@@ -142,4 +142,4 @@ The operator returned exactly `OVERSEER_RUNTIME_READY`. Local coverage also exer
 
 The KDE OpenAI shell now uses this authenticated WebSocket contract from Electron's main process while keeping the control token out of the sandboxed renderer. The shell has also completed the first `codex-voice` synthetic caller/listener smoke scenario: generated speech traverses the real fake-microphone/WebRTC path, Electron output is isolated through a temporary PipeWire sink, and captured agent speech is transcribed back into a semantic assertion.
 
-Automatic read-only delegation and structured operator questions now pass through this contract with task-correlated acceptance, explicit interaction where required, finalized answers, terminal completion, and transcribed spoken delivery. Bounded work goes to the same pinned OpenCode thread regardless of whether it needs tools or only deeper reasoning. The harness remains the basis for later provider/platform scenarios without relying on a person speaking each test phrase. Daemon-owned OpenAI signaling and production sideband attachment remain separate integration work.
+Automatic read-only delegation and structured operator questions now pass through this contract with task-correlated acceptance, explicit interaction where required, finalized answers, terminal completion, and transcribed spoken delivery. For OpenAI, Electron relays the SDP offer with its authenticated control identity and receives only the SDP answer; it never receives the provider call ID, API key, sideband frames, or terminal tool output. `overseerd` owns call creation, exact connection-epoch fencing, sideband normalization, the persisted `delegationId`/`taskId`/provider-call mapping, and at-most-one terminal callback. A controlled live gate closes a connected sideband after dispatch, observes same-call reconnection without another call POST, and requires one persisted `sent` callback before passing. Bounded work goes to the same pinned OpenCode thread regardless of whether it needs tools or only deeper reasoning.

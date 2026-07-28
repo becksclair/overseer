@@ -11,7 +11,7 @@ import {
   type SessionOwner,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 export type EventDraft = Event & {
   eventId: string;
@@ -142,6 +142,41 @@ export type TaskDispatch = {
   completedAt?: string;
 };
 
+export type DelegationInput = {
+  delegationId: string;
+  sessionId: string;
+  taskId: string;
+  commandId: string;
+  providerSessionId: string;
+  providerCallId: string;
+};
+export type DelegationCallbackState =
+  | "waiting_terminal"
+  | "eligible"
+  | "sending"
+  | "sent"
+  | "indeterminate";
+export type DurableDelegation = DelegationInput & {
+  callbackState: DelegationCallbackState;
+  terminalEventSequence?: number;
+  callbackOutputJson?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+type DelegationRow = {
+  delegation_id: string;
+  session_id: string;
+  task_id: string;
+  command_id: string;
+  provider_session_id: string;
+  provider_call_id: string;
+  callback_state: DelegationCallbackState;
+  terminal_event_sequence: number | null;
+  callback_output_json: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
@@ -262,6 +297,7 @@ export class Ledger {
     if (version < 3) this.migrateOperatorRuntimeState();
     if (version < 4) this.migrateQuestionActions();
     if (version < 5) this.migrateOperatorBindings();
+    if (version < 6) this.migrateDelegations();
   }
 
   private migrateDispatches(): void {
@@ -370,6 +406,30 @@ export class Ledger {
     });
   }
 
+  private migrateDelegations(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE delegations (
+          delegation_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          command_id TEXT NOT NULL REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+          provider_session_id TEXT NOT NULL,
+          provider_call_id TEXT NOT NULL,
+          callback_state TEXT NOT NULL CHECK (callback_state IN ('waiting_terminal','eligible','sending','sent','indeterminate')),
+          terminal_event_sequence INTEGER,
+          callback_output_json TEXT CHECK (callback_output_json IS NULL OR json_valid(callback_output_json)),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (session_id, task_id),
+          UNIQUE (session_id, provider_session_id, provider_call_id)
+        ) STRICT;
+        CREATE INDEX delegations_task ON delegations(session_id, task_id);
+        PRAGMA user_version = 6;
+      `);
+    });
+  }
+
   operatorSettling(): boolean {
     return (
       this.database
@@ -397,6 +457,16 @@ export class Ledger {
         LIMIT 1
       `)
       .get()?.session_id;
+  }
+
+  assertCurrentConnection(sessionId: string, provider: Provider, connectionEpoch: number): void {
+    const session = this.session(sessionId);
+    if (session.provider !== provider) throw new Error(`Provider mismatch for ${sessionId}`);
+    if (session.connection_epoch !== connectionEpoch) {
+      throw new Error(
+        `Stale connection epoch ${connectionEpoch}; current epoch is ${session.connection_epoch}`,
+      );
+    }
   }
 
   private transaction<T>(operation: () => T): T {
@@ -576,6 +646,7 @@ export class Ledger {
     input: unknown,
     decide: (command: CommandEnvelope) => readonly EventDraft[] = () => [],
     publish?: (event: EventEnvelope) => void,
+    finalDelegation?: DelegationInput,
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
@@ -680,6 +751,31 @@ export class Ledger {
             completedAt,
             completedAt,
           );
+        if (finalDelegation) {
+          if (
+            finalDelegation.sessionId !== command.sessionId ||
+            finalDelegation.taskId !== command.taskId ||
+            finalDelegation.commandId !== command.commandId ||
+            !command.taskId
+          )
+            throw new Error("Delegation does not exactly match TaskSteer command");
+          this.database
+            .query(`
+            INSERT INTO delegations
+              (delegation_id, session_id, task_id, command_id, provider_session_id, provider_call_id, callback_state, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'waiting_terminal', ?, ?)
+          `)
+            .run(
+              finalDelegation.delegationId,
+              finalDelegation.sessionId,
+              finalDelegation.taskId,
+              finalDelegation.commandId,
+              finalDelegation.providerSessionId,
+              finalDelegation.providerCallId,
+              completedAt,
+              completedAt,
+            );
+        }
       } else if (
         command.type === "TaskCancel" ||
         command.type === "ApprovalRespond" ||
@@ -904,11 +1000,142 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        if (["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type)) {
+          this.database
+            .query(`
+            UPDATE delegations
+            SET callback_state = CASE WHEN callback_state = 'waiting_terminal' THEN 'eligible' ELSE callback_state END,
+                terminal_event_sequence = CASE WHEN callback_state = 'waiting_terminal' THEN ? ELSE terminal_event_sequence END,
+                callback_output_json = CASE WHEN callback_state = 'waiting_terminal' THEN ? ELSE callback_output_json END,
+                updated_at = ?
+            WHERE session_id = ? AND task_id = ? AND callback_state = 'waiting_terminal'
+          `)
+            .run(
+              event.sequence,
+              JSON.stringify(event.payload),
+              now,
+              dispatch.sessionId,
+              dispatch.taskId,
+            );
+        }
       }
       return event;
     });
     publish?.(committed);
     return committed;
+  }
+
+  delegationForTask(sessionId: string, taskId: string): DurableDelegation | null {
+    const row = this.database
+      .query<DelegationRow, [string, string]>(
+        "SELECT * FROM delegations WHERE session_id = ? AND task_id = ?",
+      )
+      .get(sessionId, taskId);
+    return row ? this.mapDelegation(row) : null;
+  }
+
+  claimDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transaction(() => {
+      const row = this.database
+        .query<DelegationRow, [string, string, string, string, string]>(`
+        UPDATE delegations SET callback_state = 'sending', updated_at = ?
+        WHERE delegation_id = ? AND session_id = ? AND provider_session_id = ? AND provider_call_id = ?
+          AND callback_state = 'eligible' RETURNING *
+      `)
+        .get(new Date().toISOString(), delegationId, sessionId, providerSessionId, providerCallId);
+      return row ? this.mapDelegation(row) : null;
+    });
+  }
+
+  completeDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transitionDelegationCallback(
+      delegationId,
+      sessionId,
+      providerSessionId,
+      providerCallId,
+      "sent",
+    );
+  }
+
+  markDelegationCallbackIndeterminate(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    return this.transitionDelegationCallback(
+      delegationId,
+      sessionId,
+      providerSessionId,
+      providerCallId,
+      "indeterminate",
+    );
+  }
+
+  eligibleDelegation(sessionId: string, providerSessionId: string): DurableDelegation | null {
+    const row = this.database
+      .query<DelegationRow, [string, string]>(`
+      SELECT * FROM delegations WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
+      ORDER BY updated_at LIMIT 1
+    `)
+      .get(sessionId, providerSessionId);
+    return row ? this.mapDelegation(row) : null;
+  }
+
+  private transitionDelegationCallback(
+    delegationId: string,
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+    state: "sent" | "indeterminate",
+  ): DurableDelegation | null {
+    return this.transaction(() => {
+      const row = this.database
+        .query<DelegationRow, [string, string, string, string, string, string]>(`
+        UPDATE delegations SET callback_state = ?, updated_at = ?
+        WHERE delegation_id = ? AND session_id = ? AND provider_session_id = ? AND provider_call_id = ?
+          AND callback_state = 'sending' RETURNING *
+      `)
+        .get(
+          state,
+          new Date().toISOString(),
+          delegationId,
+          sessionId,
+          providerSessionId,
+          providerCallId,
+        );
+      return row ? this.mapDelegation(row) : null;
+    });
+  }
+
+  private mapDelegation(row: DelegationRow): DurableDelegation {
+    return {
+      delegationId: row.delegation_id,
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      commandId: row.command_id,
+      providerSessionId: row.provider_session_id,
+      providerCallId: row.provider_call_id,
+      callbackState: row.callback_state,
+      ...(row.terminal_event_sequence === null
+        ? {}
+        : { terminalEventSequence: row.terminal_event_sequence }),
+      ...(row.callback_output_json === null
+        ? {}
+        : { callbackOutputJson: row.callback_output_json }),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
 
   private taskDispatchRows(): TaskDispatch[] {
