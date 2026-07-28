@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import desktopCss from "../../desktop/src/desktop-app.css" with { type: "text" };
 import css from "./style.css" with { type: "text" };
 
+const androidCss = String(css);
+const desktopThemeCss = String(desktopCss);
+
 const sharedBaseTokens = [
   "--color-canvas",
   "--color-surface",
@@ -30,8 +33,8 @@ function themeTokens(source: string) {
 
 describe("Android light theme", () => {
   test("matches the shared renderer token vocabulary", () => {
-    const androidTokens = themeTokens(css);
-    const desktopTokens = themeTokens(desktopCss);
+    const androidTokens = themeTokens(androidCss);
+    const desktopTokens = themeTokens(desktopThemeCss);
     for (const token of sharedBaseTokens) {
       expect(androidTokens[token]).toBeDefined();
       expect(desktopTokens[token]).toBeDefined();
@@ -40,8 +43,8 @@ describe("Android light theme", () => {
   });
 
   test("keeps touch controls and compact layout fallbacks", () => {
-    expect(css).toContain("min-height: 2.7rem");
-    expect(css).toContain("@media (max-width: 24rem)");
-    expect(css).toContain("env(safe-area-inset-top)");
+    expect(androidCss).toContain("min-height: 2.7rem");
+    expect(androidCss).toContain("@media (max-width: 24rem)");
+    expect(androidCss).toContain("env(safe-area-inset-top)");
   });
 });
