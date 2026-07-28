@@ -72,6 +72,8 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
   readonly profile = "development" as const;
   readonly operators = new Map<string, FakeOperator>();
   readonly discarded: string[] = [];
+  readonly deleted: string[] = [];
+  readonly deletionKinds = new Map<string, Array<"verified-absent" | "failed" | "indeterminate">>();
   readonly created: Array<{
     voiceSessionId: string;
     threadGeneration: number;
@@ -117,6 +119,18 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
         : new FakeOperator(target.sessionID));
     this.operators.set(target.sessionID, operator);
     return operator;
+  }
+
+  async deleteTarget(target: OperatorTarget) {
+    this.deleted.push(target.sessionID);
+    const kind = this.deletionKinds.get(target.sessionID)?.shift() ?? "verified-absent";
+    if (kind === "verified-absent") {
+      this.operators.delete(target.sessionID);
+      return { kind, target };
+    }
+    if (kind === "failed")
+      return { kind, target, phase: "pre-delete" as const, reason: "backend rejected deletion" };
+    return { kind, target, phase: "verify" as const, reason: "absence verification timed out" };
   }
 
   async discard(operator: OpenCodeOperatorInterface): Promise<void> {
@@ -246,8 +260,12 @@ class Inbox {
   readonly #messages: Array<Record<string, any>> = [];
   #wake: (() => void) | undefined;
 
-  private constructor(url: string) {
-    this.socket = new WebSocket(url);
+  private constructor(url: string, headers?: Record<string, string>) {
+    this.socket = headers
+      ? new (WebSocket as unknown as {
+          new (url: string, options: { headers: Record<string, string> }): WebSocket;
+        })(url, { headers })
+      : new WebSocket(url);
     this.socket.addEventListener("message", (event) => {
       this.#messages.push(JSON.parse(String(event.data)) as Record<string, any>);
       this.#wake?.();
@@ -255,8 +273,8 @@ class Inbox {
     });
   }
 
-  static async open(url: string): Promise<Inbox> {
-    const inbox = new Inbox(url);
+  static async open(url: string, headers?: Record<string, string>): Promise<Inbox> {
+    const inbox = new Inbox(url, headers);
     await new Promise<void>((resolve) =>
       inbox.socket.addEventListener("open", () => resolve(), { once: true }),
     );
@@ -1986,6 +2004,223 @@ describe("operator runtime", () => {
       inbox.socket.close();
     } finally {
       await runtime.close();
+    }
+  });
+
+  test("serially retries frozen current and superseded bindings before local deletion", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "operator-g1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    ledger.commitSessionReset(
+      {
+        protocolVersion: 1,
+        sessionId: "session-1",
+        provider: "openai",
+        connectionEpoch: epoch,
+        eventId: "reset-event",
+        commandId: "reset-command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+      },
+      {
+        voiceSessionId: "session-1",
+        threadGeneration: 2,
+        contextEpoch: 2,
+        opencodeSessionId: "operator-g2",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      },
+    );
+    const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
+    manager.deletionKinds.set("operator-g2", ["indeterminate", "verified-absent"]);
+    const runtime = await createOperatorRuntime({ ledger, operators: manager });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      "x-client-id": "desktop-client",
+    });
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.type("session");
+      await inbox.type("event");
+      const previewResponse = await fetch(
+        `http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-client-id": "desktop-client" },
+          body: JSON.stringify({ scope: { kind: "session", sessionId: "session-1" } }),
+        },
+      );
+      const preview = (await previewResponse.json()) as { confirmationToken: string };
+      const deletion = {
+        protocolVersion: 1,
+        sessionId: "session-1",
+        provider: "openai",
+        connectionEpoch: session.connectionEpoch,
+        eventId: "delete-event",
+        commandId: "delete-command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "HistoryDeleteSession",
+        payload: {
+          targetSessionId: "session-1",
+          confirmationToken: preview.confirmationToken,
+        },
+      };
+      inbox.socket.send(JSON.stringify(deletion));
+      expect(await inbox.type("command")).toMatchObject({
+        duplicate: false,
+        outcome: {
+          status: "indeterminate",
+          deletion: {
+            state: "indeterminate",
+            counts: { pending: 0, "verified-absent": 1, failed: 0, indeterminate: 1 },
+          },
+        },
+      });
+      expect(ledger.operatorBinding("session-1")).toBeDefined();
+      inbox.socket.send(JSON.stringify(deletion));
+      expect(await inbox.type("command")).toMatchObject({
+        duplicate: true,
+        outcome: { status: "succeeded", deletion: { state: "finalized", targetCount: 2 } },
+      });
+      expect(manager.deleted).toEqual(["operator-g1", "operator-g2", "operator-g2"]);
+      expect(() => ledger.replay("session-1", 0)).toThrow("Deleted session");
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("durably fails an incompatible frozen generation without retry-loop exceptions", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "operator-g1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    ledger.commitSessionReset(
+      {
+        protocolVersion: 1,
+        sessionId: "session-1",
+        provider: "openai",
+        connectionEpoch: epoch,
+        eventId: "reset-event",
+        commandId: "reset-command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+      },
+      {
+        voiceSessionId: "session-1",
+        threadGeneration: 2,
+        contextEpoch: 2,
+        opencodeSessionId: "operator-g2",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      },
+    );
+    ledger.database
+      .query(`
+        UPDATE operator_thread_bindings SET agent = 'incompatible-agent'
+        WHERE voice_session_id = 'session-1' AND thread_generation = 1
+      `)
+      .run();
+    const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
+    const runtime = await createOperatorRuntime({ ledger, operators: manager });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      "x-client-id": "desktop-client",
+    });
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.type("session");
+      await inbox.type("event");
+      const preview = (await (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-client-id": "desktop-client" },
+          body: JSON.stringify({ scope: { kind: "session", sessionId: "session-1" } }),
+        })
+      ).json()) as { confirmationToken: string };
+      const deletion = {
+        protocolVersion: 1,
+        sessionId: "session-1",
+        provider: "openai",
+        connectionEpoch: session.connectionEpoch,
+        eventId: "delete-event",
+        commandId: "delete-command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "HistoryDeleteSession",
+        payload: {
+          targetSessionId: "session-1",
+          confirmationToken: preview.confirmationToken,
+        },
+      };
+      inbox.socket.send(JSON.stringify(deletion));
+      expect(await inbox.type("command")).toMatchObject({
+        outcome: {
+          status: "failed",
+          deletion: {
+            state: "failed",
+            counts: { pending: 0, "verified-absent": 1, failed: 1, indeterminate: 0 },
+          },
+        },
+      });
+      expect(manager.deleted).toEqual(["operator-g2"]);
+      expect(ledger.operatorBinding("session-1")).toBeDefined();
+      inbox.socket.send(JSON.stringify(deletion));
+      expect(await inbox.type("command")).toMatchObject({
+        duplicate: true,
+        outcome: { status: "failed", deletion: { state: "failed" } },
+      });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
     }
   });
 });

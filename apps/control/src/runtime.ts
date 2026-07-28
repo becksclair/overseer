@@ -35,7 +35,7 @@ type ActiveTask = TaskDispatch & { lastAssistantText?: string };
 
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
-  "afterCommit" | "decide" | "ledger" | "onSession"
+  "afterCommit" | "decide" | "executeDeletion" | "ledger" | "onSession"
 > & {
   ledger?: Ledger;
   operators: OpenCodeOperatorManagerContract;
@@ -533,6 +533,74 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     subscribedOperator = undefined;
   };
 
+  const executeDeletion = async (
+    command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
+    actorId: string,
+  ) => {
+    const prepared = ledger.prepareDeletion(command, actorId);
+    let operation = prepared.operation;
+    if (operation.state === "finalized")
+      return ledger.finalizeDeletion(operation.deletionOperationId);
+    const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
+    if (
+      subscribedOperator &&
+      operation.targets.some(
+        ({ opencodeSessionId }) => opencodeSessionId === subscribedOperator?.target.sessionID,
+      )
+    )
+      await stopEventLoop();
+    for (const binding of operation.targets) {
+      if (binding.state === "verified-absent") continue;
+      let target: ReturnType<typeof targetFromBinding>;
+      try {
+        target = targetFromBinding(binding, options.operators);
+      } catch (error) {
+        operation = ledger.recordDeletionTargetResult(
+          operation.deletionOperationId,
+          binding.opencodeSessionId,
+          {
+            state: "failed",
+            error:
+              error instanceof Error
+                ? error.message
+                : "Recorded OpenCode deletion target is incompatible",
+          },
+        );
+        continue;
+      }
+      let result: Awaited<ReturnType<OpenCodeOperatorManagerContract["deleteTarget"]>>;
+      try {
+        result = await options.operators.deleteTarget(target);
+      } catch (error) {
+        result = {
+          kind: "indeterminate",
+          target,
+          phase: "delete",
+          reason: error instanceof Error ? error.message : "OpenCode deletion threw",
+        };
+      }
+      operation = ledger.recordDeletionTargetResult(
+        operation.deletionOperationId,
+        binding.opencodeSessionId,
+        result.kind === "verified-absent"
+          ? { state: "verified-absent" }
+          : { state: result.kind, error: result.reason },
+      );
+    }
+    if (operation.state !== "backend-verified")
+      return ledger.deletionResult(operation.deletionOperationId, prepared.duplicate);
+
+    const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
+    const committed = prepared.duplicate ? { ...finalized, duplicate: true } : finalized;
+    for (const event of committed.events) service.publish(event);
+    for (const sessionId of sessionIds) {
+      sessionOperators.delete(sessionId);
+      openAiConnections.delete(sessionId);
+      options.openAiRealtime?.closeCall(sessionId);
+    }
+    return committed;
+  };
+
   const operatorForSession = async (sessionId: string): Promise<OpenCodeOperatorInterface> => {
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
@@ -788,6 +856,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger,
       prepareSession,
       prepareReset,
+      executeDeletion,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);

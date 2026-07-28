@@ -407,7 +407,33 @@ export interface OpenCodeOperatorManagerContract {
     thinkingEffort?: OperatorThinkingEffort,
   ): Promise<OpenCodeOperatorContract>;
   bind(target: OperatorTarget): Promise<OpenCodeOperatorContract>;
+  deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
   discard(operator: OpenCodeOperatorContract): Promise<void>;
+}
+
+export type OperatorDeletionResult =
+  | { kind: "verified-absent"; target: OperatorTarget }
+  | {
+      kind: "failed";
+      target: OperatorTarget;
+      phase: "pre-delete" | "delete" | "verify";
+      reason: string;
+    }
+  | {
+      kind: "indeterminate";
+      target: OperatorTarget;
+      phase: "delete" | "verify";
+      reason: string;
+    };
+
+function isNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const value = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    response?: { status?: unknown };
+  };
+  return [value.status, value.statusCode, value.response?.status].some((status) => status === 404);
 }
 
 export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract {
@@ -504,14 +530,91 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
     return await OpenCodeOperator.bind(this.client, target);
   }
 
+  async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
+    try {
+      const expected = stableOperatorTarget(
+        this.directory,
+        target.sessionID,
+        this.profile,
+        operatorThinkingEffortSchema.parse(target.model.variant),
+      );
+      if (
+        target.directory !== expected.directory ||
+        target.agent !== expected.agent ||
+        target.model.providerID !== expected.model.providerID ||
+        target.model.modelID !== expected.model.modelID ||
+        target.model.variant !== expected.model.variant
+      )
+        throw new RejectedError(
+          "recorded OpenCode deletion target does not match the configured operator profile",
+        );
+    } catch (error) {
+      return { kind: "failed", target, phase: "pre-delete", reason: reason(error) };
+    }
+
+    let deleteFailure: { kind: "failed" | "indeterminate"; reason: string } | undefined;
+    try {
+      const deleted = await this.client.session.delete({
+        sessionID: target.sessionID,
+        directory: target.directory,
+      });
+      if (deleted.error && !isNotFound(deleted.error))
+        deleteFailure = {
+          kind: "failed",
+          reason: `session.delete: ${reason(deleted.error)}`,
+        };
+    } catch (error) {
+      deleteFailure = { kind: "indeterminate", reason: `session.delete: ${reason(error)}` };
+    }
+
+    try {
+      const current = await this.client.session.get({
+        sessionID: target.sessionID,
+        directory: target.directory,
+      });
+      if (current.error) {
+        if (isNotFound(current.error)) return { kind: "verified-absent", target };
+        return {
+          kind: "indeterminate",
+          target,
+          phase: "verify",
+          reason: `session.get after delete: ${reason(current.error)}`,
+        };
+      }
+      if (current.data && deleteFailure)
+        return {
+          kind: deleteFailure.kind,
+          target,
+          phase: "delete",
+          reason: deleteFailure.reason,
+        } as OperatorDeletionResult;
+      if (current.data)
+        return {
+          kind: "failed",
+          target,
+          phase: "verify",
+          reason: "session.get after delete still returned the target",
+        };
+      return {
+        kind: "indeterminate",
+        target,
+        phase: "verify",
+        reason: "session.get after delete returned no data",
+      };
+    } catch (error) {
+      if (isNotFound(error)) return { kind: "verified-absent", target };
+      return {
+        kind: "indeterminate",
+        target,
+        phase: "verify",
+        reason: `session.get after delete: ${reason(error)}`,
+      };
+    }
+  }
+
   async discard(operator: OpenCodeOperatorContract): Promise<void> {
-    dataOrThrow(
-      await this.client.session.delete({
-        sessionID: operator.target.sessionID,
-        directory: operator.target.directory,
-      }),
-      "session.delete",
-    );
+    const result = await this.deleteTarget(operator.target);
+    if (result.kind !== "verified-absent") throw new Error(result.reason);
   }
 }
 

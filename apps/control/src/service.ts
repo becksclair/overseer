@@ -64,6 +64,10 @@ export type ControlServiceOptions = {
   prepareReset?: (
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
   ) => Promise<PreparedReset>;
+  executeDeletion?: (
+    command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
+    actorId: string,
+  ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
   applySessionAudioSettings?: (request: {
@@ -164,6 +168,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
       if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
+        const actorId = request.headers.get("x-client-id");
+        if (!actorId)
+          return errorResponse("invalid_request", "Deletion previews require x-client-id");
+        try {
+          return json(ledger.createDeletionPreview(actorId, await request.json()));
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
       if (url.pathname === "/v1/settings/capabilities" && request.method === "GET")
         return json(SETTINGS_CAPABILITIES);
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
@@ -426,6 +440,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
               }
             }
+            socket.send(
+              JSON.stringify({
+                type: "command",
+                commandId: command.commandId,
+                duplicate: result.duplicate,
+                outcome: result.outcome,
+              }),
+            );
+            return;
+          }
+          if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
+            if (!options.executeDeletion) throw new Error("History deletion is unavailable");
+            const result = await options.executeDeletion(command, data.clientId);
             socket.send(
               JSON.stringify({
                 type: "command",

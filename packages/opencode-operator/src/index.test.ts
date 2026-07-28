@@ -104,6 +104,7 @@ describe("OpenCode operator", () => {
     const client = fakeClient();
     let createInput: unknown;
     let deletedSession: string | undefined;
+    let deleted = false;
     client.session.create = async (input: unknown) => {
       createInput = input;
       return {
@@ -120,6 +121,7 @@ describe("OpenCode operator", () => {
       };
     };
     client.session.get = async ({ sessionID }: { sessionID: string }) => ({
+      ...(deleted ? { error: { status: 404 } } : {}),
       data: {
         id: sessionID,
         directory: "/project",
@@ -133,6 +135,7 @@ describe("OpenCode operator", () => {
     });
     client.session.delete = async ({ sessionID }: { sessionID: string }) => {
       deletedSession = sessionID;
+      deleted = true;
       return { data: true };
     };
     const manager = new OpenCodeOperatorManager(client, "/project", "development");
@@ -147,6 +150,113 @@ describe("OpenCode operator", () => {
     await expect(
       manager.bind(stableOperatorTarget("/other-project", "voice-opencode-1")),
     ).rejects.toThrow("does not match the configured operator profile");
+  });
+
+  test("deletes one exact target and independently verifies a 404", async () => {
+    const client = fakeClient();
+    const calls: string[] = [];
+    client.session.delete = async (input: unknown) => {
+      calls.push(`delete:${(input as any).sessionID}`);
+      return { data: true };
+    };
+    client.session.get = async (input: unknown) => {
+      calls.push(`get:${(input as any).sessionID}`);
+      return { error: { status: 404 } };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.deleteTarget(target)).resolves.toEqual({
+      kind: "verified-absent",
+      target,
+    });
+    expect(calls).toEqual(["delete:s1", "get:s1"]);
+  });
+
+  test("continues verification after delete 404 and accepts only get 404", async () => {
+    const client = fakeClient();
+    const calls: string[] = [];
+    client.session.delete = async () => {
+      calls.push("delete");
+      return { error: { status: 404 } };
+    };
+    client.session.get = async () => {
+      calls.push("get");
+      return { error: { status: 404 } };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.deleteTarget(target)).resolves.toEqual({
+      kind: "verified-absent",
+      target,
+    });
+    expect(calls).toEqual(["delete", "get"]);
+
+    client.session.get = async () => ({ data: { id: "s1" } });
+    await expect(manager.deleteTarget(target)).resolves.toMatchObject({
+      kind: "failed",
+      phase: "verify",
+    });
+  });
+
+  test("verifies absence even when the delete response reports an error", async () => {
+    const client = fakeClient();
+    const calls: string[] = [];
+    client.session.delete = async () => {
+      calls.push("delete");
+      return { error: "permission denied" };
+    };
+    client.session.get = async () => {
+      calls.push("get");
+      return { error: { status: 404 } };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.deleteTarget(target)).resolves.toEqual({
+      kind: "verified-absent",
+      target,
+    });
+    expect(calls).toEqual(["delete", "get"]);
+  });
+
+  test("reports definite pre-delete rejection without probing another target", async () => {
+    const client = fakeClient();
+    let deletes = 0;
+    let gets = 0;
+    client.session.delete = async () => {
+      deletes += 1;
+      return { error: "permission denied" };
+    };
+    client.session.get = async () => {
+      gets += 1;
+      return { error: { status: 404 } };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(
+      manager.deleteTarget({ ...target, directory: "/other-project" }),
+    ).resolves.toMatchObject({
+      kind: "failed",
+      phase: "pre-delete",
+    });
+    expect(deletes).toBe(0);
+    expect(gets).toBe(0);
+  });
+
+  test("keeps transport and post-delete verification failures indeterminate", async () => {
+    const client = fakeClient();
+    client.session.delete = async () => {
+      throw new Error("connection reset");
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.deleteTarget(target)).resolves.toMatchObject({
+      kind: "indeterminate",
+      phase: "delete",
+    });
+
+    client.session.delete = async () => ({ data: true });
+    client.session.get = async () => {
+      throw new Error("connection reset");
+    };
+    await expect(manager.deleteTarget(target)).resolves.toMatchObject({
+      kind: "indeterminate",
+      phase: "verify",
+    });
   });
 
   test("preserves preparation and cleanup failures when a new thread cannot be verified", async () => {

@@ -17,6 +17,10 @@ import {
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  deletionOperationSchema,
+  deletionPreviewRequestSchema,
+  deletionPreviewResponseSchema,
+  historyDeletionScopeSchema,
   lateOutcomeCandidateCreateSchema,
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
@@ -713,6 +717,98 @@ describe("protocol envelopes", () => {
       questionId: "question-1",
       answers: [["A", "B"], ["custom answer"]],
     });
+  });
+});
+
+describe("confirmed deletion protocol", () => {
+  const scope = { kind: "session" as const, sessionId: "session-1" };
+  const preview = {
+    confirmationToken: "preview-1",
+    scope,
+    expiresAt: 1_060,
+    sessionCount: 1,
+    targetCount: 2,
+  };
+
+  test("accepts strict preview and operation shapes and requires confirmation tokens", () => {
+    expect(deletionPreviewRequestSchema.parse({ scope })).toEqual({ scope });
+    expect(deletionPreviewResponseSchema.parse(preview)).toEqual(preview);
+    expect(
+      parseCommandEnvelope({
+        ...base,
+        commandId: "delete-session",
+        type: "HistoryDeleteSession",
+        payload: { targetSessionId: "session-1", confirmationToken: "preview-1" },
+      }).payload,
+    ).toEqual({ targetSessionId: "session-1", confirmationToken: "preview-1" });
+    expect(
+      parseCommandEnvelope({
+        ...base,
+        commandId: "delete-all",
+        type: "HistoryDeleteAll",
+        payload: { confirmationToken: "preview-1" },
+      }).payload,
+    ).toEqual({ confirmationToken: "preview-1" });
+    expect(
+      parseEventEnvelope({
+        ...base,
+        sequence: 1,
+        source: "system",
+        type: "HistoryDeleted",
+        payload: { scope: "session", targetSessionId: "session-1" },
+      }).payload,
+    ).toEqual({ scope: "session", targetSessionId: "session-1" });
+  });
+
+  test("rejects extra fields, missing tokens, and dishonest operation counts", () => {
+    expect(() =>
+      deletionPreviewRequestSchema.parse({ scope, actorId: "server-derived" }),
+    ).toThrow();
+    expect(() => deletionPreviewResponseSchema.parse({ ...preview, extra: true })).toThrow();
+    expect(() =>
+      historyDeletionScopeSchema.parse({ kind: "all", sessionId: "unexpected" }),
+    ).toThrow();
+    for (const [type, payload] of [
+      ["HistoryDeleteSession", { targetSessionId: "session-1" }],
+      ["HistoryDeleteAll", {}],
+    ] as const)
+      expect(() =>
+        parseCommandEnvelope({ ...base, commandId: `missing-${type}`, type, payload }),
+      ).toThrow();
+
+    const operation = {
+      deletionOperationId: "deletion-1",
+      commandId: "delete-session",
+      scope,
+      state: "failed" as const,
+      sessionCount: 1,
+      targetCount: 2,
+      counts: { pending: 0, "verified-absent": 1, failed: 1, indeterminate: 0 },
+    };
+    expect(deletionOperationSchema.parse(operation)).toEqual(operation);
+    expect(() =>
+      deletionOperationSchema.parse({
+        ...operation,
+        counts: { ...operation.counts, failed: 0 },
+      }),
+    ).toThrow("targetCount");
+    expect(() =>
+      deletionOperationSchema.parse({
+        ...operation,
+        state: "backend-verified",
+      }),
+    ).toThrow("every target");
+    expect(() => deletionOperationSchema.parse({ ...operation, extra: true })).toThrow();
+    for (const payload of [{ scope: "session" }, { scope: "all", targetSessionId: "session-1" }])
+      expect(() =>
+        parseEventEnvelope({
+          ...base,
+          sequence: 1,
+          source: "system",
+          type: "HistoryDeleted",
+          payload,
+        }),
+      ).toThrow();
   });
 });
 

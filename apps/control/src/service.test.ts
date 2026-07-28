@@ -20,8 +20,13 @@ class SocketInbox {
     });
   }
 
-  static async open(url: string): Promise<SocketInbox> {
-    const inbox = new SocketInbox(new WebSocket(url));
+  static async open(url: string, headers?: Record<string, string>): Promise<SocketInbox> {
+    const socket = headers
+      ? new (WebSocket as unknown as {
+          new (url: string, options: { headers: Record<string, string> }): WebSocket;
+        })(url, { headers })
+      : new WebSocket(url);
+    const inbox = new SocketInbox(socket);
     await new Promise<void>((resolve, reject) => {
       inbox.socket.addEventListener("open", () => resolve(), { once: true });
       inbox.socket.addEventListener("error", () => reject(new Error("websocket open failed")), {
@@ -268,6 +273,97 @@ describe("control service", () => {
       resumed.socket.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("binds deletion preview and execution to the authenticated websocket client", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "opencode-1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    const actors: string[] = [];
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+      executeDeletion: async (input, actorId) => {
+        actors.push(actorId);
+        const prepared = ledger.prepareDeletion(input, actorId);
+        for (const target of prepared.operation.targets)
+          ledger.recordDeletionTargetResult(
+            prepared.operation.deletionOperationId,
+            target.opencodeSessionId,
+            { state: "verified-absent" },
+          );
+        return ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+      },
+    });
+    const headers = { Authorization: "Bearer test", "x-client-id": "desktop-client" };
+    try {
+      const missingActor = await fetch(
+        `http://127.0.0.1:${service.port}/v1/history/deletion-previews`,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: { kind: "session", sessionId: "session-1" } }),
+        },
+      );
+      expect(missingActor.status).toBe(400);
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, headers);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      const response = await fetch(
+        `http://127.0.0.1:${service.port}/v1/history/deletion-previews`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: { kind: "session", sessionId: "session-1" } }),
+        },
+      );
+      const preview = (await response.json()) as { confirmationToken: string };
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "session-1",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
+          eventId: "delete-event",
+          commandId: "delete-command",
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "HistoryDeleteSession",
+          payload: {
+            targetSessionId: "session-1",
+            confirmationToken: preview.confirmationToken,
+          },
+        }),
+      );
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: "delete-command",
+        outcome: { status: "succeeded", deletion: { state: "finalized", targetCount: 1 } },
+      });
+      expect(actors).toEqual(["desktop-client"]);
+      inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
     }
   });
 

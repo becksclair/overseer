@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
@@ -17,6 +17,9 @@ import {
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  deletionPreviewRequestSchema,
+  deletionPreviewResponseSchema,
+  deletionOperationSchema,
   lateOutcomeCandidateCreateSchema,
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
@@ -55,7 +58,8 @@ import {
   type WorkerReportSubmission,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
+const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
   "explicitly_retrieved",
@@ -91,10 +95,19 @@ export type EventDraft = Event & {
 };
 
 export type CommandOutcome = {
-  status: "accepted" | "succeeded";
+  status: "accepted" | "succeeded" | "failed" | "indeterminate";
   taskState?: "pending";
   eventRefs: Array<{ sessionId: string; sequence: number; eventId: string }>;
   deletionEvents?: EventEnvelope[];
+  deletion?: {
+    deletionOperationId: string;
+    commandId: string;
+    scope: DeletionScope;
+    state: DeletionOperationState;
+    sessionCount: number;
+    targetCount: number;
+    counts: Record<DeletionTargetState, number>;
+  };
   reset?: {
     previousThreadGeneration: number;
     threadGeneration: number;
@@ -109,6 +122,42 @@ export type CommitResult = {
   duplicate: boolean;
   outcome: CommandOutcome;
   events: EventEnvelope[];
+};
+
+export type DeletionTargetState = "pending" | "verified-absent" | "failed" | "indeterminate";
+export type DeletionOperationState =
+  | "pending"
+  | "failed"
+  | "indeterminate"
+  | "backend-verified"
+  | "finalized";
+export type DeletionScope = { kind: "session"; sessionId: string } | { kind: "all" };
+export type DeletionPreview = {
+  confirmationToken: string;
+  scope: DeletionScope;
+  expiresAt: number;
+  sessionCount: number;
+  targetCount: number;
+};
+export type DeletionTarget = OperatorBinding & {
+  deletionOperationId: string;
+  state: DeletionTargetState;
+  lastError?: string;
+};
+export type DeletionOperation = {
+  deletionOperationId: string;
+  commandId: string;
+  scope: DeletionScope;
+  state: DeletionOperationState;
+  sessionCount: number;
+  targetCount: number;
+  targets: DeletionTarget[];
+  counts: Record<DeletionTargetState, number>;
+};
+export type DeletionPreparation = { duplicate: boolean; operation: DeletionOperation };
+export type DeletionTargetResult = {
+  state: Exclude<DeletionTargetState, "pending">;
+  error?: string;
 };
 
 export type ReplayBatch = {
@@ -149,6 +198,53 @@ type OperatorBindingRow = {
   model_id: string;
   variant: string;
   status: "active" | "superseded";
+};
+
+type DeletionPreviewRow = {
+  token_hash: string;
+  actor_id: string;
+  scope: "session" | "all";
+  target_session_id: string | null;
+  session_generations_json: string;
+  target_fingerprint: string;
+  expires_at: number;
+  consumed_at: string | null;
+};
+
+type DeletionOperationRow = {
+  deletion_operation_id: string;
+  command_id: string;
+  request_hash: string;
+  actor_id: string;
+  anchor_session_id: string;
+  provider: Provider;
+  connection_epoch: number;
+  event_id: string;
+  command_created_at: string;
+  scope: "session" | "all";
+  target_session_id: string | null;
+  state: DeletionOperationState;
+  session_count: number;
+  target_count: number;
+  verified_count: number;
+  failed_count: number;
+  indeterminate_count: number;
+  created_at: string;
+  updated_at: string;
+  finalized_at: string | null;
+};
+
+type DeletionOperationSessionRow = {
+  deletion_operation_id: string;
+  session_id: string;
+  history_generation: number;
+  deleted_through_sequence: number;
+};
+
+type DeletionOperationTargetRow = OperatorBindingRow & {
+  deletion_operation_id: string;
+  state: DeletionTargetState;
+  last_error: string | null;
 };
 
 type ReceiptRow = {
@@ -430,6 +526,10 @@ function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
 
+function deletionTokenHash(token: string): string {
+  return new Bun.CryptoHasher("sha256").update(token).digest("hex");
+}
+
 function snapshotRequestHash(request: ContextSnapshotRequest): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(request)).digest("hex");
 }
@@ -604,6 +704,96 @@ export class Ledger {
     if (version < 11) this.migrateTaskSteerTranscriptTail();
     if (version < 12) this.migrateCoordinatorReports();
     if (version < 13) this.migrateLateOutcomes();
+    if (version < 14) this.migrateConfirmedDeletion();
+  }
+
+  private migrateConfirmedDeletion(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS deletion_previews (
+          token_hash TEXT PRIMARY KEY,
+          actor_id TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('session','all')),
+          target_session_id TEXT,
+          session_generations_json TEXT NOT NULL CHECK (json_valid(session_generations_json)),
+          target_fingerprint TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed_at TEXT,
+          created_at TEXT NOT NULL,
+          CHECK (
+            (scope = 'session' AND target_session_id IS NOT NULL)
+            OR (scope = 'all' AND target_session_id IS NULL)
+          )
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS deletion_operations (
+          deletion_operation_id TEXT PRIMARY KEY,
+          command_id TEXT NOT NULL UNIQUE,
+          request_hash TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          anchor_session_id TEXT NOT NULL,
+          provider TEXT NOT NULL CHECK (provider IN ('openai','gemini')),
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          event_id TEXT NOT NULL,
+          command_created_at TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('session','all')),
+          target_session_id TEXT,
+          state TEXT NOT NULL
+            CHECK (state IN ('pending','failed','indeterminate','backend-verified','finalized')),
+          session_count INTEGER NOT NULL CHECK (session_count > 0),
+          target_count INTEGER NOT NULL CHECK (target_count >= 0),
+          verified_count INTEGER NOT NULL DEFAULT 0 CHECK (verified_count >= 0),
+          failed_count INTEGER NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+          indeterminate_count INTEGER NOT NULL DEFAULT 0 CHECK (indeterminate_count >= 0),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          finalized_at TEXT,
+          CHECK (
+            (scope = 'session' AND target_session_id IS NOT NULL)
+            OR (scope = 'all' AND target_session_id IS NULL)
+          ),
+          CHECK (
+            (state = 'finalized' AND finalized_at IS NOT NULL)
+            OR (state <> 'finalized' AND finalized_at IS NULL)
+          ),
+          CHECK (verified_count + failed_count + indeterminate_count <= target_count)
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS deletion_operation_sessions (
+          deletion_operation_id TEXT NOT NULL
+            REFERENCES deletion_operations(deletion_operation_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL,
+          history_generation INTEGER NOT NULL CHECK (history_generation > 0),
+          deleted_through_sequence INTEGER NOT NULL CHECK (deleted_through_sequence >= 0),
+          PRIMARY KEY (deletion_operation_id, session_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS deletion_operation_sessions_frozen
+          ON deletion_operation_sessions(session_id, deletion_operation_id);
+
+        CREATE TABLE IF NOT EXISTS deletion_operation_targets (
+          deletion_operation_id TEXT NOT NULL
+            REFERENCES deletion_operations(deletion_operation_id) ON DELETE CASCADE,
+          voice_session_id TEXT NOT NULL,
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          opencode_session_id TEXT NOT NULL,
+          directory TEXT NOT NULL,
+          agent TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          variant TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('active','superseded')),
+          state TEXT NOT NULL CHECK (state IN ('pending','verified-absent','failed','indeterminate')),
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (deletion_operation_id, opencode_session_id),
+          UNIQUE (deletion_operation_id, voice_session_id, thread_generation)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS deletion_operation_targets_state
+          ON deletion_operation_targets(deletion_operation_id, state);
+        PRAGMA user_version = 14;
+      `);
+    });
   }
 
   private migrateLateOutcomes(): void {
@@ -1109,6 +1299,7 @@ export class Ledger {
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
     return this.transaction(() => {
+      this.assertNoGlobalDeletionFreezeInside();
       const current = this.defaultSettings();
       if (current.revision !== expectedRevision)
         throw Object.assign(
@@ -1175,6 +1366,7 @@ export class Ledger {
   ): SessionSettingsRecord {
     const audio = voiceSettingsSchema.shape.realtime.shape.audio.shape.input.parse(audioInput);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(sessionId);
       this.assertCurrentConnection(sessionId, "openai", connectionEpoch);
       const current = this.sessionSettings(sessionId);
       if (current.desiredRevision !== expectedRevision)
@@ -1214,6 +1406,7 @@ export class Ledger {
 
   completeSessionSettingsApply(sessionId: string, revision: number): SessionSettingsRecord {
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(sessionId);
       const current = this.sessionSettings(sessionId);
       if (current.desiredRevision !== revision || current.state === "applied")
         throw new Error(
@@ -1237,6 +1430,7 @@ export class Ledger {
     revision: number,
     error: { code: string; message: string; retryable: boolean },
   ): SessionSettingsRecord {
+    this.assertSessionNotFrozenInside(sessionId);
     this.database
       .query(`
         UPDATE voice_session_settings
@@ -1290,6 +1484,246 @@ export class Ledger {
         LIMIT 1
       `)
       .get(opencodeSessionId)?.voice_session_id;
+  }
+
+  createDeletionPreview(actorId: string, input: unknown): DeletionPreview {
+    if (!actorId) throw new Error("Deletion preview actor is required");
+    const request = deletionPreviewRequestSchema.parse(input);
+    return this.transaction(() => {
+      const snapshot = this.deletionSnapshotInside(request.scope);
+      for (const session of snapshot.sessions)
+        this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
+      const now = Date.now();
+      const token = randomBytes(32).toString("base64url");
+      const expiresAt = now + DELETION_PREVIEW_TTL_MS;
+      this.database
+        .query(`
+          INSERT INTO deletion_previews (
+            token_hash, actor_id, scope, target_session_id, session_generations_json,
+            target_fingerprint, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          deletionTokenHash(token),
+          actorId,
+          request.scope.kind,
+          request.scope.kind === "session" ? request.scope.sessionId : null,
+          snapshot.sessionGenerationsJson,
+          snapshot.targetFingerprint,
+          expiresAt,
+          new Date(now).toISOString(),
+        );
+      return deletionPreviewResponseSchema.parse({
+        confirmationToken: token,
+        scope: request.scope,
+        expiresAt,
+        sessionCount: snapshot.sessions.length,
+        targetCount: snapshot.bindings.length,
+      });
+    });
+  }
+
+  prepareDeletion(input: unknown, actorId: string): DeletionPreparation {
+    const command = parseCommandEnvelope(input);
+    if (command.type !== "HistoryDeleteSession" && command.type !== "HistoryDeleteAll")
+      throw new Error("History deletion command is required");
+    if (!actorId) throw new Error("Deletion actor is required");
+    const requestHash = commandHash(command);
+    return this.transaction(() => {
+      const existing = this.deletionOperationByCommandInside(command.commandId);
+      if (existing) {
+        const row = this.deletionOperationRowByCommandInside(command.commandId)!;
+        if (row.request_hash !== requestHash)
+          throw new Error(`command_id_reuse: ${command.commandId}`);
+        if (row.actor_id !== actorId) throw new Error("Deletion confirmation actor changed");
+        return { duplicate: true, operation: existing };
+      }
+
+      const anchor = this.session(command.sessionId);
+      if (anchor.provider !== command.provider)
+        throw new Error(`Provider mismatch for ${command.sessionId}`);
+      if (anchor.connection_epoch !== command.connectionEpoch)
+        throw new Error(
+          `Stale connection epoch ${command.connectionEpoch}; current epoch is ${anchor.connection_epoch}`,
+        );
+      const scope: DeletionScope =
+        command.type === "HistoryDeleteSession"
+          ? { kind: "session", sessionId: command.payload.targetSessionId }
+          : { kind: "all" };
+      const preview = this.database
+        .query<DeletionPreviewRow, [string]>("SELECT * FROM deletion_previews WHERE token_hash = ?")
+        .get(deletionTokenHash(command.payload.confirmationToken));
+      if (!preview) throw new Error("Unknown deletion confirmation token");
+      if (preview.consumed_at !== null)
+        throw new Error("Deletion confirmation token was already used");
+      if (preview.actor_id !== actorId) throw new Error("Deletion confirmation actor changed");
+      if (preview.expires_at < Date.now()) throw new Error("Deletion confirmation token expired");
+      if (
+        preview.scope !== scope.kind ||
+        preview.target_session_id !== (scope.kind === "session" ? scope.sessionId : null)
+      )
+        throw new Error("Deletion confirmation scope changed");
+
+      const snapshot = this.deletionSnapshotInside(scope);
+      if (snapshot.sessionGenerationsJson !== preview.session_generations_json)
+        throw new Error("Deletion session generation changed");
+      if (snapshot.targetFingerprint !== preview.target_fingerprint)
+        throw new Error("Deletion thread target set changed");
+      for (const session of snapshot.sessions)
+        this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
+
+      const deletionOperationId = randomUUID();
+      const now = new Date().toISOString();
+      const initialState: DeletionOperationState =
+        snapshot.bindings.length === 0 ? "backend-verified" : "pending";
+      this.database
+        .query(`
+          INSERT INTO deletion_operations (
+            deletion_operation_id, command_id, request_hash, actor_id, anchor_session_id,
+            provider, connection_epoch, event_id, command_created_at, scope,
+            target_session_id, state, session_count, target_count, verified_count,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          deletionOperationId,
+          command.commandId,
+          requestHash,
+          actorId,
+          command.sessionId,
+          command.provider,
+          command.connectionEpoch,
+          command.eventId,
+          command.createdAt,
+          scope.kind,
+          scope.kind === "session" ? scope.sessionId : null,
+          initialState,
+          snapshot.sessions.length,
+          snapshot.bindings.length,
+          0,
+          now,
+          now,
+        );
+      const insertSession = this.database.query(`
+        INSERT INTO deletion_operation_sessions (
+          deletion_operation_id, session_id, history_generation, deleted_through_sequence
+        ) VALUES (?, ?, ?, ?)
+      `);
+      for (const session of snapshot.sessions)
+        insertSession.run(
+          deletionOperationId,
+          session.session_id,
+          session.history_generation,
+          session.last_event_sequence,
+        );
+      const insertTarget = this.database.query(`
+        INSERT INTO deletion_operation_targets (
+          deletion_operation_id, voice_session_id, thread_generation, context_epoch,
+          opencode_session_id, directory, agent, provider_id, model_id, variant,
+          status, state, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `);
+      for (const binding of snapshot.bindings)
+        insertTarget.run(
+          deletionOperationId,
+          binding.voice_session_id,
+          binding.thread_generation,
+          binding.context_epoch,
+          binding.opencode_session_id,
+          binding.directory,
+          binding.agent,
+          binding.provider_id,
+          binding.model_id,
+          binding.variant,
+          binding.status,
+          now,
+        );
+      const consumed = this.database
+        .query(`
+          UPDATE deletion_previews SET consumed_at = ?
+          WHERE token_hash = ? AND consumed_at IS NULL
+        `)
+        .run(now, preview.token_hash);
+      if (consumed.changes !== 1)
+        throw new Error("Deletion confirmation token changed concurrently");
+      return {
+        duplicate: false,
+        operation: this.deletionOperationInside(deletionOperationId)!,
+      };
+    });
+  }
+
+  deletionOperation(deletionOperationId: string): DeletionOperation | null {
+    return this.deletionOperationInside(deletionOperationId);
+  }
+
+  recordDeletionTargetResult(
+    deletionOperationId: string,
+    opencodeSessionId: string,
+    result: DeletionTargetResult,
+  ): DeletionOperation {
+    return this.transaction(() => {
+      const operation = this.deletionOperationInside(deletionOperationId);
+      if (!operation) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
+      if (operation.state === "finalized") return operation;
+      const target = operation.targets.find(
+        ({ opencodeSessionId: candidate }) => candidate === opencodeSessionId,
+      );
+      if (!target) throw new Error(`Unknown deletion target ${opencodeSessionId}`);
+      if (target.state !== "verified-absent")
+        this.database
+          .query(`
+            UPDATE deletion_operation_targets
+            SET state = ?, last_error = ?, updated_at = ?
+            WHERE deletion_operation_id = ? AND opencode_session_id = ?
+          `)
+          .run(
+            result.state,
+            result.state === "verified-absent"
+              ? null
+              : (result.error ?? result.state).slice(0, 200),
+            new Date().toISOString(),
+            deletionOperationId,
+            opencodeSessionId,
+          );
+      this.refreshDeletionOperationStateInside(deletionOperationId);
+      return this.deletionOperationInside(deletionOperationId)!;
+    });
+  }
+
+  finalizeDeletion(deletionOperationId: string): CommitResult {
+    return this.transaction(() => this.finalizeDeletionInside(deletionOperationId));
+  }
+
+  deletionResult(deletionOperationId: string, duplicate = false): CommitResult {
+    const operation = this.deletionOperationInside(deletionOperationId);
+    if (!operation) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
+    if (operation.state === "finalized") return this.finalizeDeletion(deletionOperationId);
+    const status: CommandOutcome["status"] =
+      operation.state === "failed"
+        ? "failed"
+        : operation.state === "indeterminate"
+          ? "indeterminate"
+          : "accepted";
+    return {
+      duplicate,
+      outcome: {
+        status,
+        eventRefs: [],
+        deletion: this.deletionOutcome(operation),
+      },
+      events: [],
+    };
+  }
+
+  deletionSessionIds(deletionOperationId: string): string[] {
+    return this.database
+      .query<{ session_id: string }, [string]>(`
+        SELECT session_id FROM deletion_operation_sessions
+        WHERE deletion_operation_id = ? ORDER BY session_id
+      `)
+      .all(deletionOperationId)
+      .map(({ session_id }) => session_id);
   }
 
   commandResult(input: unknown): CommitResult | null {
@@ -1513,6 +1947,8 @@ export class Ledger {
   }
 
   private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {
+    this.assertNoGlobalDeletionFreezeInside();
+    this.assertSessionNotFrozenInside(sessionId);
     const row = this.database
       .query<{ connection_epoch: number }, [SessionOwner, string, string]>(`
         UPDATE sessions
@@ -1593,6 +2029,11 @@ export class Ledger {
         };
       }
 
+      if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll")
+        throw new Error("History deletion requires a prepared confirmation token");
+      this.assertNoGlobalDeletionFreezeInside();
+      this.assertSessionNotFrozenInside(command.sessionId);
+
       const commandSession = this.session(command.sessionId);
       if (commandSession.provider !== command.provider)
         throw new Error(`Provider mismatch for ${command.sessionId}`);
@@ -1609,22 +2050,17 @@ export class Ledger {
             )
           : undefined;
 
-      const events =
-        command.type === "HistoryDeleteSession"
-          ? this.deleteSessionInside(command, command.payload.targetSessionId)
-          : command.type === "HistoryDeleteAll"
-            ? this.deleteAllInside(command)
-            : decide(command).map((draft) =>
-                this.appendEventInside(
-                  command.sessionId,
-                  command.connectionEpoch,
-                  {
-                    ...draft,
-                    causationId: draft.causationId ?? command.eventId,
-                  },
-                  command.commandId,
-                ),
-              );
+      const events = decide(command).map((draft) =>
+        this.appendEventInside(
+          command.sessionId,
+          command.connectionEpoch,
+          {
+            ...draft,
+            causationId: draft.causationId ?? command.eventId,
+          },
+          command.commandId,
+        ),
+      );
 
       const outcome: CommandOutcome = {
         status: command.type === "TaskSteer" ? "accepted" : "succeeded",
@@ -1634,9 +2070,6 @@ export class Ledger {
           sequence: event.sequence,
           eventId: event.eventId,
         })),
-        ...(command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll"
-          ? { deletionEvents: events }
-          : {}),
       };
       const generation = this.database
         .query<{ history_generation: number }, []>(
@@ -1645,8 +2078,6 @@ export class Ledger {
         .get()?.history_generation;
       if (generation === undefined) throw new Error("Missing authority state");
       const completedAt = new Date().toISOString();
-      const historyCommand =
-        command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll";
       this.database
         .query(`
         INSERT INTO command_receipts (
@@ -1661,11 +2092,11 @@ export class Ledger {
           command.protocolVersion,
           command.type,
           hash,
-          historyCommand ? null : JSON.stringify(command),
+          JSON.stringify(command),
           JSON.stringify(outcome),
           command.createdAt,
           completedAt,
-          historyCommand ? completedAt : null,
+          null,
         );
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
@@ -2319,6 +2750,7 @@ export class Ledger {
   issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
     const issue = coordinatorWorkerTaskIssueSchema.parse(input);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(issue.voiceSessionId);
       if (this.coordinatorWorkerTask(issue.workerTaskId))
         throw new Error(`worker_task_id_reuse: ${issue.workerTaskId}`);
       const binding = this.assertCoordinatorWorkerIdentity(issue);
@@ -2381,6 +2813,7 @@ export class Ledger {
     const submission = workerReportSubmissionSchema.parse(input);
     const identity = this.coordinatorWorkerIdentity(submission);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(identity.voiceSessionId);
       const taskRow = this.coordinatorWorkerTaskRow(submission.workerTaskId);
       if (!taskRow || !this.coordinatorWorkerTaskMatches(taskRow, identity))
         throw new Error("Coordinator worker report identity mismatch");
@@ -2472,6 +2905,7 @@ export class Ledger {
   consumeCoordinatorWorkerReport(input: unknown): CoordinatorWorkerReportConsumeResult {
     const request = coordinatorWorkerReportConsumeSchema.parse(input);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(request.voiceSessionId);
       const taskRow = this.coordinatorWorkerTaskRow(request.workerTaskId);
       if (!taskRow || !this.coordinatorWorkerTaskMatches(taskRow, request))
         throw new Error("Coordinator worker report identity mismatch");
@@ -2527,6 +2961,7 @@ export class Ledger {
   createLateOutcomeCandidate(input: unknown): LateOutcomeCandidateCreateResult {
     const request = lateOutcomeCandidateCreateSchema.parse(input);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(request.voiceSessionId);
       const existingById = this.lateOutcomeCandidateRow(request.candidateId);
       if (existingById) {
         const existing = this.mapLateOutcomeCandidate(existingById);
@@ -2660,6 +3095,7 @@ export class Ledger {
   claimLateOutcomePresentation(input: unknown): LateOutcomeDecision {
     const request = lateOutcomePresentationRequestSchema.parse(input);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(request.currentVoiceSessionId);
       const candidate = this.assertLateOutcomeIdentity(request);
       if (candidate.state !== "hidden") return this.hideLateOutcomeInside("already_presented");
       if (request.currentVoiceSessionId !== candidate.voiceSessionId)
@@ -2704,6 +3140,7 @@ export class Ledger {
     const request = lateOutcomeExplicitRetrievalRequestSchema.parse(input);
     return this.transaction(() => {
       const candidate = this.assertLateOutcomeIdentity(request);
+      this.assertSessionNotFrozenInside(candidate.voiceSessionId);
       if (candidate.state !== "hidden") return this.hideLateOutcomeInside("already_presented");
       const claimed = this.claimLateOutcomeInside(candidate.candidateId, "explicitly_retrieved");
       if (!claimed) return this.hideLateOutcomeInside("already_presented");
@@ -3182,6 +3619,269 @@ export class Ledger {
     };
   }
 
+  private deletionSnapshotInside(scope: DeletionScope): {
+    sessions: SessionRow[];
+    bindings: OperatorBindingRow[];
+    sessionGenerationsJson: string;
+    targetFingerprint: string;
+  } {
+    const sessions =
+      scope.kind === "session"
+        ? [this.session(scope.sessionId)]
+        : this.database
+            .query<SessionRow, []>(`
+              SELECT session_id, provider, history_generation,
+                     last_event_sequence, connection_epoch
+              FROM sessions ORDER BY session_id
+            `)
+            .all();
+    if (sessions.length === 0) throw new Error("There is no history to delete");
+    const placeholders = sessions.map(() => "?").join(",");
+    const bindings = this.database
+      .query<OperatorBindingRow, string[]>(`
+        SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
+               directory, agent, provider_id, model_id, variant, status
+        FROM operator_thread_bindings
+        WHERE voice_session_id IN (${placeholders})
+        ORDER BY voice_session_id, thread_generation
+      `)
+      .all(...sessions.map(({ session_id }) => session_id));
+    const owners = new Map<string, string>();
+    for (const binding of bindings) {
+      const owner = owners.get(binding.opencode_session_id);
+      if (owner && owner !== binding.voice_session_id)
+        throw new Error(`OpenCode thread ${binding.opencode_session_id} has multiple owners`);
+      owners.set(binding.opencode_session_id, binding.voice_session_id);
+    }
+    const sessionGenerationsJson = JSON.stringify(
+      sessions.map(({ session_id, history_generation }) => ({
+        sessionId: session_id,
+        historyGeneration: history_generation,
+      })),
+    );
+    const targetFingerprint = new Bun.CryptoHasher("sha256")
+      .update(
+        JSON.stringify(
+          bindings.map((binding) => ({
+            voiceSessionId: binding.voice_session_id,
+            threadGeneration: binding.thread_generation,
+            contextEpoch: binding.context_epoch,
+            opencodeSessionId: binding.opencode_session_id,
+            directory: binding.directory,
+            agent: binding.agent,
+            providerId: binding.provider_id,
+            modelId: binding.model_id,
+            variant: binding.variant,
+            status: binding.status,
+          })),
+        ),
+      )
+      .digest("hex");
+    return { sessions, bindings, sessionGenerationsJson, targetFingerprint };
+  }
+
+  private deletionOperationRowByCommandInside(commandId: string): DeletionOperationRow | null {
+    return this.database
+      .query<DeletionOperationRow, [string]>(
+        "SELECT * FROM deletion_operations WHERE command_id = ?",
+      )
+      .get(commandId);
+  }
+
+  private deletionOperationByCommandInside(commandId: string): DeletionOperation | null {
+    const row = this.deletionOperationRowByCommandInside(commandId);
+    return row ? this.deletionOperationInside(row.deletion_operation_id) : null;
+  }
+
+  private deletionOperationInside(deletionOperationId: string): DeletionOperation | null {
+    const row = this.database
+      .query<DeletionOperationRow, [string]>(
+        "SELECT * FROM deletion_operations WHERE deletion_operation_id = ?",
+      )
+      .get(deletionOperationId);
+    if (!row) return null;
+    const targetRows = this.database
+      .query<DeletionOperationTargetRow, [string]>(`
+        SELECT * FROM deletion_operation_targets
+        WHERE deletion_operation_id = ?
+        ORDER BY voice_session_id, thread_generation
+      `)
+      .all(deletionOperationId);
+    const targets = targetRows.map((target) =>
+      Object.assign(
+        this.mapOperatorBinding(target),
+        { deletionOperationId, state: target.state },
+        target.last_error === null ? {} : { lastError: target.last_error },
+      ),
+    );
+    const counts: Record<DeletionTargetState, number> = {
+      pending: row.target_count - row.verified_count - row.failed_count - row.indeterminate_count,
+      "verified-absent": row.verified_count,
+      failed: row.failed_count,
+      indeterminate: row.indeterminate_count,
+    };
+    return {
+      deletionOperationId,
+      commandId: row.command_id,
+      scope:
+        row.scope === "session"
+          ? { kind: "session", sessionId: row.target_session_id! }
+          : { kind: "all" },
+      state: row.state,
+      sessionCount: row.session_count,
+      targetCount: row.target_count,
+      targets,
+      counts,
+    };
+  }
+
+  private deletionOutcome(operation: DeletionOperation): CommandOutcome["deletion"] {
+    return deletionOperationSchema.parse({
+      deletionOperationId: operation.deletionOperationId,
+      commandId: operation.commandId,
+      scope: operation.scope,
+      state: operation.state,
+      sessionCount: operation.sessionCount,
+      targetCount: operation.targetCount,
+      counts: operation.counts,
+    });
+  }
+
+  private refreshDeletionOperationStateInside(deletionOperationId: string): void {
+    const counts = this.database
+      .query<{ total: number; verified: number; failed: number; indeterminate: number }, [string]>(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN state = 'verified-absent' THEN 1 ELSE 0 END) AS verified,
+               SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed,
+               SUM(CASE WHEN state = 'indeterminate' THEN 1 ELSE 0 END) AS indeterminate
+        FROM deletion_operation_targets WHERE deletion_operation_id = ?
+      `)
+      .get(deletionOperationId);
+    if (!counts) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
+    const state: DeletionOperationState =
+      counts.verified === counts.total
+        ? "backend-verified"
+        : counts.indeterminate > 0
+          ? "indeterminate"
+          : counts.failed > 0
+            ? "failed"
+            : "pending";
+    this.database
+      .query(`
+        UPDATE deletion_operations
+        SET state = ?, verified_count = ?, failed_count = ?, indeterminate_count = ?,
+            updated_at = ?
+        WHERE deletion_operation_id = ? AND state <> 'finalized'
+      `)
+      .run(
+        state,
+        counts.verified ?? 0,
+        counts.failed ?? 0,
+        counts.indeterminate ?? 0,
+        new Date().toISOString(),
+        deletionOperationId,
+      );
+  }
+
+  private assertSessionNotFrozenInside(sessionId: string): void {
+    const frozen = this.database
+      .query<{ deletion_operation_id: string }, [string]>(`
+        SELECT s.deletion_operation_id
+        FROM deletion_operation_sessions s
+        JOIN deletion_operations o
+          ON o.deletion_operation_id = s.deletion_operation_id
+        WHERE s.session_id = ? AND o.state <> 'finalized' LIMIT 1
+      `)
+      .get(sessionId);
+    if (frozen)
+      throw new Error(
+        `Session ${sessionId} is frozen for deletion ${frozen.deletion_operation_id}`,
+      );
+  }
+
+  private assertNoGlobalDeletionFreezeInside(): void {
+    const frozen = this.database
+      .query<{ deletion_operation_id: string }, []>(`
+        SELECT deletion_operation_id FROM deletion_operations
+        WHERE scope = 'all' AND state <> 'finalized' LIMIT 1
+      `)
+      .get();
+    if (frozen) throw new Error(`History is frozen for delete-all ${frozen.deletion_operation_id}`);
+  }
+
+  private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
+    this.assertSessionNotFrozenInside(sessionId);
+    const outstanding = (
+      table: "task_dispatches" | "operator_actions" | "delegation_steers",
+      states: readonly string[],
+    ) => {
+      const placeholders = states.map(() => "?").join(",");
+      return (
+        this.database
+          .query<{ found: number }, Array<string>>(
+            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND state IN (${placeholders}) LIMIT 1`,
+          )
+          .get(sessionId, ...states) !== null
+      );
+    };
+    if (outstanding("task_dispatches", ["pending", "dispatching", "active", "indeterminate"]))
+      throw new Error(`${action} is blocked by outstanding operator work`);
+    if (outstanding("operator_actions", ["pending", "dispatching", "indeterminate"]))
+      throw new Error(`${action} is blocked by an outstanding operator action`);
+    if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
+      throw new Error(`${action} is blocked by an outstanding delegation steer`);
+    const outstandingCallback = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM delegations d
+        WHERE d.session_id = ? AND (
+          d.callback_state IN ('waiting_terminal','sending','indeterminate')
+          OR (
+            d.callback_state = 'eligible'
+            AND NOT EXISTS (
+              SELECT 1 FROM late_outcome_candidates c
+              WHERE c.session_id = d.session_id
+                AND c.delegation_id = d.delegation_id
+                AND c.task_id = d.task_id
+            )
+          )
+        ) LIMIT 1
+      `)
+      .get(sessionId);
+    if (outstandingCallback !== null)
+      throw new Error(`${action} is blocked by an outstanding delegation callback`);
+    const activeChildWork = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM coordinator_worker_tasks
+        WHERE session_id = ? AND state = 'active' LIMIT 1
+      `)
+      .get(sessionId);
+    if (activeChildWork !== null)
+      throw new Error(`${action} is blocked by outstanding coordinator child work`);
+    const pendingChildReport = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        WHERE t.session_id = ? AND r.delivery_state = 'pending' LIMIT 1
+      `)
+      .get(sessionId);
+    if (pendingChildReport !== null)
+      throw new Error(`${action} is blocked by coordinator report delivery`);
+    const pendingSettings = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM voice_session_settings
+        WHERE session_id = ? AND apply_state = 'pending' LIMIT 1
+      `)
+      .get(sessionId);
+    if (pendingSettings !== null)
+      throw new Error(`${action} is blocked by a pending settings update`);
+    if (this.operatorSettling()) {
+      const settlingSessionId = this.operatorSettlingSessionId();
+      if (!settlingSessionId || settlingSessionId === sessionId)
+        throw new Error(`${action} is blocked while the operator is settling`);
+    }
+  }
+
   private assertSessionResetAllowedInside(
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
   ): OperatorBinding {
@@ -3202,75 +3902,7 @@ export class Ledger {
         `Stale Reset generation ${command.payload.expectedThreadGeneration}/${command.payload.expectedContextEpoch}; current generation is ${binding.threadGeneration}/${binding.contextEpoch}`,
       );
 
-    const outstanding = (
-      table: "task_dispatches" | "operator_actions" | "delegation_steers",
-      states: readonly string[],
-    ) => {
-      const placeholders = states.map(() => "?").join(",");
-      return (
-        this.database
-          .query<{ found: number }, Array<string>>(
-            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND state IN (${placeholders}) LIMIT 1`,
-          )
-          .get(command.sessionId, ...states) !== null
-      );
-    };
-    if (outstanding("task_dispatches", ["pending", "dispatching", "active", "indeterminate"]))
-      throw new Error("Session Reset is blocked by outstanding operator work");
-    if (outstanding("operator_actions", ["pending", "dispatching", "indeterminate"]))
-      throw new Error("Session Reset is blocked by an outstanding operator action");
-    if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
-      throw new Error("Session Reset is blocked by an outstanding delegation steer");
-    const outstandingCallback = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found FROM delegations d
-        WHERE d.session_id = ? AND (
-          d.callback_state IN ('waiting_terminal','sending','indeterminate')
-          OR (
-            d.callback_state = 'eligible'
-            AND NOT EXISTS (
-              SELECT 1 FROM late_outcome_candidates c
-              WHERE c.session_id = d.session_id
-                AND c.delegation_id = d.delegation_id
-                AND c.task_id = d.task_id
-            )
-          )
-        ) LIMIT 1
-      `)
-      .get(command.sessionId);
-    if (outstandingCallback !== null)
-      throw new Error("Session Reset is blocked by an outstanding delegation callback");
-    const activeChildWork = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found FROM coordinator_worker_tasks
-        WHERE session_id = ? AND state = 'active' LIMIT 1
-      `)
-      .get(command.sessionId);
-    if (activeChildWork !== null)
-      throw new Error("Session Reset is blocked by outstanding coordinator child work");
-    const pendingChildReport = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found
-        FROM coordinator_worker_reports r
-        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
-        WHERE t.session_id = ? AND r.delivery_state = 'pending' LIMIT 1
-      `)
-      .get(command.sessionId);
-    if (pendingChildReport !== null)
-      throw new Error("Session Reset is blocked by coordinator report delivery");
-    const pendingSettings = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found FROM voice_session_settings
-        WHERE session_id = ? AND apply_state = 'pending' LIMIT 1
-      `)
-      .get(command.sessionId);
-    if (pendingSettings !== null)
-      throw new Error("Session Reset is blocked by a pending settings update");
-    if (this.operatorSettling()) {
-      const settlingSessionId = this.operatorSettlingSessionId();
-      if (!settlingSessionId || settlingSessionId === command.sessionId)
-        throw new Error("Session Reset is blocked while the operator is settling");
-    }
+    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset");
     return binding;
   }
 
@@ -3451,6 +4083,7 @@ export class Ledger {
     const request = contextSnapshotRequestSchema.parse(input);
     const hash = snapshotRequestHash(request);
     return this.transaction(() => {
+      this.assertSessionNotFrozenInside(request.voiceSessionId);
       const { session, boundary } = this.assertContextSnapshotRequest(request);
       const existing = this.database
         .query<ContextSnapshotRow, [string]>(`
@@ -3795,8 +4428,10 @@ export class Ledger {
     connectionEpoch: number,
     draft: EventDraft,
     commandId?: string,
+    allowFrozen = false,
   ): EventEnvelope {
     if (draft.source === "consult") throw new Error("Consult events are not persisted");
+    if (!allowFrozen) this.assertSessionNotFrozenInside(sessionId);
     const session = this.session(sessionId);
     if (session.connection_epoch !== connectionEpoch) {
       throw new Error(
@@ -3858,115 +4493,166 @@ export class Ledger {
     return event;
   }
 
-  private deleteSessionInside(command: CommandEnvelope, targetSessionId: string): EventEnvelope[] {
-    const target = this.session(targetSessionId);
-    const now = new Date().toISOString();
-    const deletionEvent = this.appendEventInside(
-      targetSessionId,
-      target.connection_epoch,
-      {
-        eventId: `${command.eventId}:deleted:${targetSessionId}`,
-        source: "system",
-        ingestionPolicy: "eligible",
-        causationId: command.eventId,
-        createdAt: now,
-        type: "HistoryDeleted",
-        payload: { scope: "session", targetSessionId },
-      },
-      command.commandId,
-    );
-    this.database
-      .query(`
-      UPDATE command_receipts
-      SET envelope_json = NULL, content_erased_at = ?
-      WHERE session_id = ?
-    `)
-      .run(now, targetSessionId);
-    this.database.query("DELETE FROM task_dispatches WHERE session_id = ?").run(targetSessionId);
-    this.database.query("DELETE FROM operator_actions WHERE session_id = ?").run(targetSessionId);
-    this.database
-      .query(`
-      INSERT INTO deletion_tombstones (
-        tombstone_id, scope, target_session_id, history_generation,
-        deleted_through_sequence, command_id, deleted_at
-      ) VALUES (?, 'session', ?, ?, ?, ?, ?)
-    `)
-      .run(
-        JSON.stringify(["session", command.commandId, targetSessionId]),
-        targetSessionId,
-        target.history_generation,
-        target.last_event_sequence,
-        command.commandId,
-        now,
-      );
-    this.database.query("DELETE FROM sessions WHERE session_id = ?").run(targetSessionId);
-    return [deletionEvent];
-  }
+  private finalizeDeletionInside(deletionOperationId: string): CommitResult {
+    const row = this.database
+      .query<DeletionOperationRow, [string]>(
+        "SELECT * FROM deletion_operations WHERE deletion_operation_id = ?",
+      )
+      .get(deletionOperationId);
+    if (!row) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
+    if (row.state === "finalized") {
+      const receipt = this.database
+        .query<ReceiptRow, [string]>(`
+          SELECT request_hash, state, outcome_json FROM command_receipts WHERE command_id = ?
+        `)
+        .get(row.command_id);
+      if (!receipt || receipt.request_hash !== row.request_hash)
+        throw new Error(`Missing finalized deletion receipt ${row.command_id}`);
+      return {
+        duplicate: true,
+        outcome: JSON.parse(receipt.outcome_json) as CommandOutcome,
+        events: [],
+      };
+    }
+    if (row.state !== "backend-verified")
+      throw new Error(`Deletion ${deletionOperationId} backend absence is not verified`);
+    const frozen = this.database
+      .query<DeletionOperationSessionRow, [string]>(`
+        SELECT * FROM deletion_operation_sessions
+        WHERE deletion_operation_id = ? ORDER BY session_id
+      `)
+      .all(deletionOperationId);
+    if (frozen.length !== row.session_count)
+      throw new Error("Frozen deletion session set is incomplete");
+    for (const expected of frozen) {
+      const current = this.session(expected.session_id);
+      if (
+        current.history_generation !== expected.history_generation ||
+        current.last_event_sequence !== expected.deleted_through_sequence
+      )
+        throw new Error(
+          `Frozen deletion session ${expected.session_id} changed before finalization`,
+        );
+    }
 
-  private deleteAllInside(command: CommandEnvelope): EventEnvelope[] {
-    const sessions = this.database
-      .query<SessionRow, []>(`
-      SELECT session_id, provider, history_generation,
-             last_event_sequence, connection_epoch FROM sessions ORDER BY session_id
-    `)
-      .all();
     const now = new Date().toISOString();
-    const generation = this.database
-      .query<{ history_generation: number }, []>(`
-      UPDATE authority_state SET history_generation = history_generation + 1
-      WHERE singleton = 1 RETURNING history_generation
-    `)
-      .get()?.history_generation;
-    if (generation === undefined) throw new Error("Unable to advance history generation");
-    this.database
-      .query(`
-      UPDATE command_receipts SET envelope_json = NULL, content_erased_at = ?
-    `)
-      .run(now);
-    this.database.exec("DELETE FROM task_dispatches");
-    this.database.exec("DELETE FROM operator_actions");
-    this.database
-      .query(`
-      INSERT INTO deletion_tombstones (
-        tombstone_id, scope, target_session_id, history_generation,
-        deleted_through_sequence, command_id, deleted_at
-      ) VALUES (?, 'all', NULL, ?, NULL, ?, ?)
-    `)
-      .run(JSON.stringify(["all", command.commandId]), generation - 1, command.commandId, now);
+    if (row.scope === "all") {
+      const generation = this.database
+        .query<{ history_generation: number }, []>(`
+          UPDATE authority_state SET history_generation = history_generation + 1
+          WHERE singleton = 1 RETURNING history_generation
+        `)
+        .get()?.history_generation;
+      if (generation === undefined) throw new Error("Unable to advance history generation");
+      this.database
+        .query(`
+          INSERT INTO deletion_tombstones (
+            tombstone_id, scope, target_session_id, history_generation,
+            deleted_through_sequence, command_id, deleted_at
+          ) VALUES (?, 'all', NULL, ?, NULL, ?, ?)
+        `)
+        .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
+    }
 
-    const events = sessions.map((session) => {
-      const deletionEvent = this.appendEventInside(
-        session.session_id,
-        session.connection_epoch,
-        {
-          eventId: `${command.eventId}:deleted:${session.session_id}`,
-          source: "system",
-          ingestionPolicy: "eligible",
-          causationId: command.eventId,
-          createdAt: now,
-          type: "HistoryDeleted",
-          payload: { scope: "all" },
-        },
-        command.commandId,
+    const events: EventEnvelope[] = [];
+    for (const expected of frozen) {
+      const current = this.session(expected.session_id);
+      events.push(
+        this.appendEventInside(
+          expected.session_id,
+          current.connection_epoch,
+          {
+            eventId: `${row.event_id}:deleted:${expected.session_id}`,
+            source: "system",
+            ingestionPolicy: "eligible",
+            causationId: row.event_id,
+            createdAt: now,
+            type: "HistoryDeleted",
+            payload:
+              row.scope === "session"
+                ? { scope: "session", targetSessionId: expected.session_id }
+                : { scope: "all" },
+          },
+          row.command_id,
+          true,
+        ),
       );
       this.database
         .query(`
-        INSERT INTO deletion_tombstones (
-          tombstone_id, scope, target_session_id, history_generation,
-          deleted_through_sequence, command_id, deleted_at
-        ) VALUES (?, 'session', ?, ?, ?, ?, ?)
-      `)
+          UPDATE command_receipts
+          SET envelope_json = NULL, content_erased_at = ?
+          WHERE session_id = ?
+        `)
+        .run(now, expected.session_id);
+      this.database
+        .query(`
+          INSERT INTO deletion_tombstones (
+            tombstone_id, scope, target_session_id, history_generation,
+            deleted_through_sequence, command_id, deleted_at
+          ) VALUES (?, 'session', ?, ?, ?, ?, ?)
+        `)
         .run(
-          JSON.stringify(["session", command.commandId, session.session_id]),
-          session.session_id,
-          session.history_generation,
-          session.last_event_sequence,
-          command.commandId,
+          JSON.stringify(["session", row.command_id, expected.session_id]),
+          expected.session_id,
+          expected.history_generation,
+          expected.deleted_through_sequence,
+          row.command_id,
           now,
         );
-      return deletionEvent;
-    });
-    this.database.exec("DELETE FROM sessions");
-    return events;
+      this.database.query("DELETE FROM sessions WHERE session_id = ?").run(expected.session_id);
+    }
+
+    this.database
+      .query(`
+        UPDATE deletion_operations
+        SET state = 'finalized', verified_count = target_count,
+            failed_count = 0, indeterminate_count = 0,
+            updated_at = ?, finalized_at = ?
+        WHERE deletion_operation_id = ? AND state = 'backend-verified'
+      `)
+      .run(now, now, deletionOperationId);
+    this.database
+      .query("DELETE FROM deletion_operation_targets WHERE deletion_operation_id = ?")
+      .run(deletionOperationId);
+    this.database
+      .query("DELETE FROM deletion_operation_sessions WHERE deletion_operation_id = ?")
+      .run(deletionOperationId);
+    const finalized = this.deletionOperationInside(deletionOperationId)!;
+    const outcome: CommandOutcome = {
+      status: "succeeded",
+      eventRefs: events.map((event) => ({
+        sessionId: event.sessionId,
+        sequence: event.sequence,
+        eventId: event.eventId,
+      })),
+      deletionEvents: events,
+      deletion: this.deletionOutcome(finalized),
+    };
+    const historyGeneration = this.database
+      .query<{ history_generation: number }, []>(
+        "SELECT history_generation FROM authority_state WHERE singleton = 1",
+      )
+      .get()?.history_generation;
+    if (historyGeneration === undefined) throw new Error("Missing authority state");
+    this.database
+      .query(`
+        INSERT INTO command_receipts (
+          command_id, history_generation, session_id, protocol_version, command_type,
+          request_hash, envelope_json, state, outcome_json, received_at, completed_at,
+          content_erased_at
+        ) VALUES (?, ?, ?, 1, ?, ?, NULL, 'succeeded', ?, ?, ?, ?)
+      `)
+      .run(
+        row.command_id,
+        historyGeneration,
+        row.anchor_session_id,
+        row.scope === "session" ? "HistoryDeleteSession" : "HistoryDeleteAll",
+        row.request_hash,
+        JSON.stringify(outcome),
+        row.command_created_at,
+        now,
+        now,
+      );
+    return { duplicate: false, outcome, events };
   }
 }

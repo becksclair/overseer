@@ -80,6 +80,21 @@ function resetCommand(
   });
 }
 
+function deletionCommand(
+  connectionEpoch: number,
+  confirmationToken: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return command(connectionEpoch, {
+    eventId: "delete-event-1",
+    commandId: "delete-command-1",
+    taskId: undefined,
+    type: "HistoryDeleteSession",
+    payload: { targetSessionId: "voice-1", confirmationToken },
+    ...overrides,
+  });
+}
+
 function snapshotRequest(
   connectionEpoch: number,
   overrides: Record<string, unknown> = {},
@@ -613,7 +628,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(13);
+    ).toBe(14);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -984,6 +999,11 @@ describe("SQLite ledger", () => {
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ),
     ).toThrow("outstanding coordinator child work");
+    expect(() =>
+      ledger.createDeletionPreview("actor-1", {
+        scope: { kind: "session", sessionId: "session-1" },
+      }),
+    ).toThrow("outstanding coordinator child work");
 
     const report = ledger.commitCoordinatorWorkerReport(
       workerReport(issued.reportCapability, {
@@ -997,6 +1017,11 @@ describe("SQLite ledger", () => {
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ),
+    ).toThrow("coordinator report delivery");
+    expect(() =>
+      ledger.createDeletionPreview("actor-1", {
+        scope: { kind: "session", sessionId: "session-1" },
+      }),
     ).toThrow("coordinator report delivery");
     ledger.consumeCoordinatorWorkerReport({
       ...coordinatorWorkerIssue(),
@@ -1026,7 +1051,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(13);
+    ).toBe(14);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1308,7 +1333,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(13);
+    ).toBe(14);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -1988,19 +2013,29 @@ describe("SQLite ledger", () => {
     reopened.close();
   });
 
-  test("physically deletes a session while retaining an exact content-free receipt", () => {
+  test("finalizes verified session deletion with an exact content-free receipt", () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.beginConnection("session-1", "openai", "android");
-    ledger.commitCommand(command(epoch), () => [accepted("accepted-1")]);
+    ledger.commitCommand(
+      command(epoch, {
+        type: "PairDevice",
+        taskId: undefined,
+        payload: { deviceId: "phone-1", displayName: "Phone", publicKey: "public-key" },
+      }),
+    );
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "session-1" },
+    });
     const deletion = command(epoch, {
       eventId: "delete-request-1",
       commandId: "delete-command-1",
       type: "HistoryDeleteSession",
       taskId: undefined,
-      payload: { targetSessionId: "session-1" },
+      payload: { targetSessionId: "session-1", confirmationToken: preview.confirmationToken },
     });
-    const first = ledger.commitCommand(deletion);
-    const duplicate = ledger.commitCommand(deletion);
+    const prepared = ledger.prepareDeletion(deletion, "actor-1");
+    const first = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+    const duplicate = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
     expect(first.outcome.deletionEvents?.[0]?.type).toBe("HistoryDeleted");
     expect(duplicate.outcome).toEqual(first.outcome);
     expect(() => ledger.replay("session-1", 0)).toThrow("Deleted session");
@@ -2026,20 +2061,24 @@ describe("SQLite ledger", () => {
     const ledger = new Ledger(":memory:");
     const epoch1 = ledger.beginConnection("session-1", "openai", "android");
     ledger.beginConnection("session-2", "gemini", "desktop");
+    const preview = ledger.createDeletionPreview("actor-1", { scope: { kind: "all" } });
     const deletion = command(epoch1, {
       eventId: "delete-all-request",
       commandId: "delete-all-command",
       type: "HistoryDeleteAll",
       taskId: undefined,
-      payload: {},
+      payload: { confirmationToken: preview.confirmationToken },
     });
-    const result = ledger.commitCommand(deletion);
+    const prepared = ledger.prepareDeletion(deletion, "actor-1");
+    const result = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
     expect(result.outcome.deletionEvents).toHaveLength(2);
     expect(() => ledger.beginConnection("session-2", "gemini", "desktop")).toThrow(
       "cannot be reused",
     );
     expect(ledger.beginConnection("session-3", "openai", "android")).toBe(1);
-    expect(ledger.commitCommand(deletion).outcome).toEqual(result.outcome);
+    expect(ledger.finalizeDeletion(prepared.operation.deletionOperationId).outcome).toEqual(
+      result.outcome,
+    );
     ledger.close();
   });
 
@@ -2047,25 +2086,24 @@ describe("SQLite ledger", () => {
     const ledger = new Ledger(":memory:");
     const epoch1 = ledger.beginConnection("session-1", "openai", "android");
     const epoch2 = ledger.beginConnection("session-2", "openai", "android");
-    ledger.commitCommand(
-      command(epoch1, {
+    for (const [sessionId, epoch, commandId] of [
+      ["session-1", epoch1, "delete-command-1"],
+      ["session-2", epoch2, "delete-command-2"],
+    ] as const) {
+      const preview = ledger.createDeletionPreview("actor-1", {
+        scope: { kind: "session", sessionId },
+      });
+      const deletion = command(epoch, {
+        sessionId,
         eventId: "shared-delete-event",
-        commandId: "delete-command-1",
+        commandId,
         type: "HistoryDeleteSession",
         taskId: undefined,
-        payload: { targetSessionId: "session-1" },
-      }),
-    );
-    ledger.commitCommand(
-      command(epoch2, {
-        sessionId: "session-2",
-        eventId: "shared-delete-event",
-        commandId: "delete-command-2",
-        type: "HistoryDeleteSession",
-        taskId: undefined,
-        payload: { targetSessionId: "session-2" },
-      }),
-    );
+        payload: { targetSessionId: sessionId, confirmationToken: preview.confirmationToken },
+      });
+      const prepared = ledger.prepareDeletion(deletion, "actor-1");
+      ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+    }
     const tombstones = ledger.database
       .query<{ tombstone_id: string; command_id: string }, []>(`
         SELECT tombstone_id, command_id FROM deletion_tombstones ORDER BY command_id
@@ -2076,6 +2114,266 @@ describe("SQLite ledger", () => {
       "delete-command-2",
     ]);
     expect(new Set(tombstones.map(({ tombstone_id }) => tombstone_id)).size).toBe(2);
+    ledger.close();
+  });
+
+  test("freezes every superseded binding and resumes verified finalization after restart", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-g1"),
+    );
+    ledger.commitSessionReset(
+      resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+      operatorBinding("voice-1", "opencode-g2", 2, 2),
+    );
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const deletion = deletionCommand(epoch, preview.confirmationToken, {
+      sessionId: "voice-1",
+      source: "desktop",
+    });
+    const prepared = ledger.prepareDeletion(deletion, "actor-1");
+    expect(prepared.operation.targets.map(({ opencodeSessionId }) => opencodeSessionId)).toEqual([
+      "opencode-g1",
+      "opencode-g2",
+    ]);
+    expect(() => ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toThrow(
+      "frozen for deletion",
+    );
+    expect(() => ledger.finalizeDeletion(prepared.operation.deletionOperationId)).toThrow(
+      "not verified",
+    );
+    for (const target of prepared.operation.targets)
+      ledger.recordDeletionTargetResult(
+        prepared.operation.deletionOperationId,
+        target.opencodeSessionId,
+        {
+          state: "verified-absent",
+        },
+      );
+    expect(ledger.deletionOperation(prepared.operation.deletionOperationId)?.state).toBe(
+      "backend-verified",
+    );
+    ledger.close();
+
+    ledger = new Ledger(path);
+    const finalized = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+    expect(finalized.outcome.deletion).toMatchObject({
+      state: "finalized",
+      targetCount: 2,
+      counts: { pending: 0, "verified-absent": 2, failed: 0, indeterminate: 0 },
+    });
+    expect(() => ledger.replay("voice-1", 0)).toThrow("Deleted session");
+    expect(ledger.deletionOperation(prepared.operation.deletionOperationId)?.targets).toEqual([]);
+    ledger.close();
+  });
+
+  test("migrates a v13 ledger to empty durable deletion state without inference", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.database.exec(`
+      DROP TABLE deletion_operation_targets;
+      DROP TABLE deletion_operation_sessions;
+      DROP TABLE deletion_operations;
+      DROP TABLE deletion_previews;
+      PRAGMA user_version = 13;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(
+      ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(14);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
+        .get()?.count,
+    ).toBe(0);
+    ledger.beginConnection("session-1", "openai", "desktop");
+    expect(
+      ledger.createDeletionPreview("actor-1", {
+        scope: { kind: "session", sessionId: "session-1" },
+      }),
+    ).toMatchObject({ sessionCount: 1, targetCount: 0 });
+    ledger.close();
+  });
+
+  test("binds confirmation to actor, scope, snapshot, expiry, single use, and exact retries", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const deletion = deletionCommand(epoch, preview.confirmationToken, {
+      sessionId: "voice-1",
+      source: "desktop",
+    });
+    expect(() => ledger.prepareDeletion(deletion, "actor-2")).toThrow("actor changed");
+    expect(() =>
+      ledger.prepareDeletion(
+        deletionCommand(epoch, preview.confirmationToken, {
+          sessionId: "voice-1",
+          source: "desktop",
+          commandId: "delete-all-command",
+          type: "HistoryDeleteAll",
+          payload: { confirmationToken: preview.confirmationToken },
+        }),
+        "actor-1",
+      ),
+    ).toThrow("scope changed");
+    ledger.database
+      .query("UPDATE deletion_previews SET expires_at = 0 WHERE token_hash IS NOT NULL")
+      .run();
+    expect(() => ledger.prepareDeletion(deletion, "actor-1")).toThrow("expired");
+
+    const current = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const confirmed = deletionCommand(epoch, current.confirmationToken, {
+      sessionId: "voice-1",
+      source: "desktop",
+    });
+    const first = ledger.prepareDeletion(confirmed, "actor-1");
+    expect(ledger.prepareDeletion(confirmed, "actor-1")).toMatchObject({
+      duplicate: true,
+      operation: { deletionOperationId: first.operation.deletionOperationId },
+    });
+    expect(() => ledger.prepareDeletion(confirmed, "actor-2")).toThrow("actor changed");
+    expect(() =>
+      ledger.prepareDeletion(
+        deletionCommand(epoch, current.confirmationToken, {
+          sessionId: "voice-1",
+          source: "desktop",
+          commandId: "delete-command-2",
+        }),
+        "actor-1",
+      ),
+    ).toThrow("already used");
+    ledger.close();
+  });
+
+  test("preserves failed and indeterminate operations until every target verifies absent", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const prepared = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, {
+        sessionId: "voice-1",
+        source: "desktop",
+      }),
+      "actor-1",
+    );
+    const id = prepared.operation.deletionOperationId;
+    expect(
+      ledger.recordDeletionTargetResult(id, "opencode-1", {
+        state: "failed",
+        error: "backend rejected deletion",
+      }).state,
+    ).toBe("failed");
+    expect(ledger.deletionResult(id).outcome.status).toBe("failed");
+    expect(() => ledger.finalizeDeletion(id)).toThrow("not verified");
+    expect(
+      ledger.recordDeletionTargetResult(id, "opencode-1", {
+        state: "indeterminate",
+        error: "verification timed out",
+      }).state,
+    ).toBe("indeterminate");
+    expect(ledger.deletionResult(id).outcome.status).toBe("indeterminate");
+    expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("opencode-1");
+    ledger.close();
+  });
+
+  test("delete-all freezes new sessions and reports content-free partial progress", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "voice-a",
+      "openai",
+      "desktop",
+      operatorBinding("voice-a", "opencode-a"),
+    );
+    ledger.startSessionConnection(
+      "voice-b",
+      "openai",
+      "android",
+      operatorBinding("voice-b", "opencode-b"),
+    );
+    const preview = ledger.createDeletionPreview("actor-1", { scope: { kind: "all" } });
+    const prepared = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, {
+        sessionId: "voice-a",
+        source: "desktop",
+        type: "HistoryDeleteAll",
+        payload: { confirmationToken: preview.confirmationToken },
+      }),
+      "actor-1",
+    );
+    const id = prepared.operation.deletionOperationId;
+    ledger.recordDeletionTargetResult(id, "opencode-a", { state: "verified-absent" });
+    const partial = ledger.recordDeletionTargetResult(id, "opencode-b", {
+      state: "indeterminate",
+      error: "transport closed",
+    });
+    expect(partial).toMatchObject({
+      state: "indeterminate",
+      sessionCount: 2,
+      targetCount: 2,
+      counts: { pending: 0, "verified-absent": 1, failed: 0, indeterminate: 1 },
+    });
+    expect(JSON.stringify(ledger.deletionResult(id).outcome.deletion)).not.toContain("opencode-");
+    expect(() => ledger.beginConnection("voice-c", "openai", "desktop")).toThrow(
+      "frozen for delete-all",
+    );
+    expect(ledger.operatorBinding("voice-a")).toBeDefined();
+    expect(ledger.operatorBinding("voice-b")).toBeDefined();
+    ledger.close();
+  });
+
+  test("freezes hidden late outcomes before either automatic or explicit delivery", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "deletion-late-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The result arrived after the provider call expired." },
+    });
+    ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence));
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "session-1" },
+    });
+    ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, {
+        sessionId: "session-1",
+        payload: { targetSessionId: "session-1", confirmationToken: preview.confirmationToken },
+      }),
+      "actor-1",
+    );
+    expect(() =>
+      ledger.claimLateOutcomePresentation(lateOutcomePresentation(epoch, terminal.sequence)),
+    ).toThrow("frozen for deletion");
+    expect(() =>
+      ledger.claimLateOutcomeExplicitRetrieval(lateOutcomeIdentity(terminal.sequence)),
+    ).toThrow("frozen for deletion");
+    expect(ledger.lateOutcomeCandidate("candidate-1")?.state).toBe("hidden");
     ledger.close();
   });
 

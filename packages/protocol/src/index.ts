@@ -553,6 +553,89 @@ export const sourceSchema = z.enum([
 export const ingestionPolicySchema = z.enum(["eligible", "exclude"]);
 export const sessionOwnerSchema = z.enum(["desktop", "android", "operator", "none"]);
 
+export const historyDeletionScopeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("session"), sessionId: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("all") }).strict(),
+]);
+export type HistoryDeletionScope = z.infer<typeof historyDeletionScopeSchema>;
+
+export const deletionPreviewRequestSchema = z
+  .object({
+    scope: historyDeletionScopeSchema,
+  })
+  .strict();
+
+export const deletionPreviewResponseSchema = z
+  .object({
+    confirmationToken: z.string().min(1),
+    scope: historyDeletionScopeSchema,
+    expiresAt: z.number().int().nonnegative(),
+    sessionCount: z.number().int().nonnegative(),
+    targetCount: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const deletionTargetStateSchema = z.enum([
+  "pending",
+  "verified-absent",
+  "failed",
+  "indeterminate",
+]);
+export const deletionOperationStateSchema = z.enum([
+  "pending",
+  "failed",
+  "indeterminate",
+  "backend-verified",
+  "finalized",
+]);
+export const deletionTargetCountsSchema = z
+  .object({
+    pending: z.number().int().nonnegative(),
+    "verified-absent": z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+    indeterminate: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const deletionOperationSchema = z
+  .object({
+    deletionOperationId: z.string().min(1),
+    commandId: z.string().min(1),
+    scope: historyDeletionScopeSchema,
+    state: deletionOperationStateSchema,
+    sessionCount: z.number().int().nonnegative(),
+    targetCount: z.number().int().nonnegative(),
+    counts: deletionTargetCountsSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const countedTargets = Object.values(value.counts).reduce((total, count) => total + count, 0);
+    if (countedTargets !== value.targetCount)
+      context.addIssue({
+        code: "custom",
+        message: "deletion target counts do not match targetCount",
+        path: ["targetCount"],
+      });
+    if (value.state === "backend-verified" && value.counts["verified-absent"] !== value.targetCount)
+      context.addIssue({
+        code: "custom",
+        message: "backend-verified deletion requires every target to be absent",
+        path: ["state"],
+      });
+    if (value.state === "finalized" && value.counts["verified-absent"] !== value.targetCount)
+      context.addIssue({
+        code: "custom",
+        message: "finalized deletion requires every target to be absent",
+        path: ["state"],
+      });
+  });
+export type DeletionPreviewRequest = z.infer<typeof deletionPreviewRequestSchema>;
+export type DeletionPreviewResponse = z.infer<typeof deletionPreviewResponseSchema>;
+export type DeletionTargetState = z.infer<typeof deletionTargetStateSchema>;
+export type DeletionOperationState = z.infer<typeof deletionOperationStateSchema>;
+export type DeletionTargetCounts = z.infer<typeof deletionTargetCountsSchema>;
+export type DeletionOperation = z.infer<typeof deletionOperationSchema>;
+
 const commandPayloadSchemas = {
   PairDevice: z.object({
     deviceId: z.string().min(1),
@@ -585,8 +668,10 @@ const commandPayloadSchemas = {
     questionId: z.string().min(1),
     answers: z.array(z.array(z.string().min(1)).min(1)).min(1),
   }),
-  HistoryDeleteSession: z.object({ targetSessionId: z.string().min(1) }),
-  HistoryDeleteAll: z.object({}),
+  HistoryDeleteSession: z
+    .object({ targetSessionId: z.string().min(1), confirmationToken: z.string().min(1) })
+    .strict(),
+  HistoryDeleteAll: z.object({ confirmationToken: z.string().min(1) }).strict(),
 } as const;
 
 const eventPayloadSchemas = {
@@ -633,10 +718,10 @@ const eventPayloadSchemas = {
     retryable: z.boolean(),
   }),
   TaskCancelled: z.object({ reason: z.string().optional() }),
-  HistoryDeleted: z.object({
-    scope: z.enum(["session", "all"]),
-    targetSessionId: z.string().min(1).optional(),
-  }),
+  HistoryDeleted: z.discriminatedUnion("scope", [
+    z.object({ scope: z.literal("session"), targetSessionId: z.string().min(1) }).strict(),
+    z.object({ scope: z.literal("all"), targetSessionId: z.never().optional() }).strict(),
+  ]),
   SessionError: z.object({
     code: z.string().min(1),
     message: z.string().min(1),
