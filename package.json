@@ -30,6 +30,7 @@
     "spike:desktop-approval": "OVERSEER_VOICE_SCENARIO=approval-delegation bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-question": "OVERSEER_VOICE_SCENARIO=question-delegation bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-steering": "OVERSEER_VOICE_SCENARIO=active-steering bun run spikes/desktop-voice-loopback.ts",
+    "spike:desktop-settings": "OVERSEER_VOICE_SCENARIO=settings-acceptance bun run spikes/desktop-voice-loopback.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android"

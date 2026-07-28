@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("overseer", {
   createCall: (sdp) => ipcRenderer.invoke("openai-create-call", sdp),
+  endCall: (identity) => ipcRenderer.invoke("openai-end-call", identity),
   settings: {
     capabilities: () => ipcRenderer.invoke("settings-capabilities"),
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),

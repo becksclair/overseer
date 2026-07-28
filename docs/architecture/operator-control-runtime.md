@@ -8,6 +8,7 @@
 - an authenticated WebSocket at `/v1/control`;
 - desktop/Android session start and ordered resume replay;
 - source/owner, session, and connection-epoch fencing;
+- daemon-owned OpenAI call creation and explicit epoch-fenced call teardown;
 - commit-before-publication command handling and session-scoped event fanout;
 - durable client acknowledgement cursors and explicit history deletion;
 - one daemon-wide OpenCode operator task at a time, routed through the active voice session's recorded exclusive thread.
@@ -15,6 +16,8 @@
 The implemented entrypoint creates and verifies a brand-new OpenCode thread when a voice session is created, stores its exclusive binding in SQLite, and resumes only the exact recorded binding. Restart recovery rebinds the thread recorded for the active or settling task. Deterministic tests and the disposable live binding harness prove two sessions/two threads, ordered task loops, exact resume after runtime and ledger reopen, fail-closed duplicate/unknown/missing bindings, and cleanup. Initial delegation/call identity and active same-delegation steering are implemented; Reset generations, startup context, and coupled deletion remain later slices.
 
 The API-backed settings plane is also implemented. New sessions atomically snapshot daemon-owned defaults with their exclusive thread binding; realtime model and operator effort are pinned to that snapshot, while provider-native noise reduction and turn detection can update a connected OpenAI call only through revision- and epoch-fenced acknowledgement. The complete contract and acceptance evidence live in [settings-control.md](settings-control.md).
+
+An explicit desktop `End voice` closes local media and then asks `overseerd` to close the matching provider call before dropping control. The authenticated teardown is fenced by voice-session ID and the current connection epoch, is idempotent after the call is gone, cancels sideband reconnect, and does not cancel already accepted OpenCode work. A transient control WebSocket or provider-sideband transport loss does not invoke teardown: the still-valid call remains available for resume/reconnect and is rebound only to that voice session's newer control epoch.
 
 The production entrypoint requires `OVERSEER_CONTROL_TOKEN` and verifies that every bound OpenCode thread is rooted in this project and configured for the active `overseer` profile. Every newly created voice session receives a brand-new thread which no other voice session may bind. Explicit resume restores only the selected listed session's active recorded thread generation and allowed history; title, recency, UI focus, and global configuration never select a thread. That thread owns both operator execution and deeper consultation; Overseer does not create a second consult session. Development currently uses `openai/gpt-5.6-terra` with the `low` variant on the normal tier. `OVERSEER_OPERATOR_PROFILE=release` explicitly selects `openai/gpt-5.6-terra-fast`, `medium`, on priority and requires each bound thread identity to match.
 

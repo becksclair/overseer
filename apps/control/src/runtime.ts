@@ -758,6 +758,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return { answerSdp: call.answerSdp };
           }
         : undefined,
+      endOpenAiCall: options.openAiRealtime
+        ? ({ sessionId, connectionEpoch }) => {
+            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const connection = openAiConnections.get(sessionId);
+            if (!connection) return { closed: false };
+            if (connection.connectionEpoch !== connectionEpoch)
+              throw new Error("OpenAI call does not match the current control connection");
+            openAiConnections.delete(sessionId);
+            options.openAiRealtime!.closeCall(sessionId);
+            return { closed: true };
+          }
+        : undefined,
       applySessionAudioSettings: options.openAiRealtime?.updateSession
         ? async ({ sessionId, connectionEpoch, expectedRevision, audio }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
@@ -799,6 +811,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       decide: (command) => decision(command, active, operatorSettling),
+      onSession: (session) => {
+        if (session.provider === "openai") {
+          const connection = openAiConnections.get(session.sessionId);
+          if (connection) connection.connectionEpoch = session.connectionEpoch;
+        }
+      },
       afterCommit: async (command, commit) => {
         if (commit.duplicate) return;
         if (command.type === "TaskSteer") {
@@ -1044,6 +1062,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     async close() {
       await stopEventLoop();
       options.openAiRealtime?.closeAll();
+      openAiConnections.clear();
       await service.close();
       if (ownsLedger) ledger.close();
     },

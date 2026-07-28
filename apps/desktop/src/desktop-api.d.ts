@@ -15,6 +15,7 @@ interface Window {
     createCall(
       sdp: string,
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
+    endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     settings: {
       capabilities(): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;

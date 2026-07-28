@@ -132,13 +132,18 @@ describe("control service", () => {
     }
   });
 
-  test("authenticates and validates daemon-owned OpenAI call creation", async () => {
+  test("authenticates and validates daemon-owned OpenAI call lifecycle", async () => {
     const requests: unknown[] = [];
+    const ended: unknown[] = [];
     const service = createControlService({
       authenticate: (request) => request.headers.get("authorization") === "Bearer test",
       createOpenAiCall: async (request) => {
         requests.push(request);
         return { answerSdp: "v=0\r\nanswer" };
+      },
+      endOpenAiCall: (request) => {
+        ended.push(request);
+        return { closed: ended.length === 1 };
       },
     });
     try {
@@ -167,6 +172,21 @@ describe("control service", () => {
       expect(requests).toEqual([
         { sessionId: "session-1", connectionEpoch: 2, sdp: "v=0\r\noffer" },
       ]);
+      expect((await fetch(url, { method: "DELETE", body: "{}" })).status).toBe(401);
+      const invalidEnd = await fetch(url, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "session-1", connectionEpoch: 0 }),
+      });
+      expect(invalidEnd.status).toBe(400);
+      const end = await fetch(url, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "session-1", connectionEpoch: 2 }),
+      });
+      expect(end.status).toBe(200);
+      expect(await end.json()).toEqual({ closed: true });
+      expect(ended).toEqual([{ sessionId: "session-1", connectionEpoch: 2 }]);
     } finally {
       await service.close();
     }

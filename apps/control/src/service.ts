@@ -41,6 +41,7 @@ export type OpenAiCallRequest = {
   connectionEpoch: number;
   sdp: string;
 };
+export type OpenAiCallEndRequest = Omit<OpenAiCallRequest, "sdp">;
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -55,6 +56,7 @@ export type ControlServiceOptions = {
   onError?: (error: unknown) => void;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
+  endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
   applySessionAudioSettings?: (request: {
     sessionId: string;
     connectionEpoch: number;
@@ -256,6 +258,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
+            }),
+          );
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
+      if (url.pathname === "/v1/openai/calls" && request.method === "DELETE") {
+        if (!options.endOpenAiCall)
+          return errorResponse("unavailable", "OpenAI call teardown is unavailable", 503);
+        try {
+          const body = (await request.json()) as Record<string, unknown>;
+          if (
+            typeof body.sessionId !== "string" ||
+            !body.sessionId ||
+            typeof body.connectionEpoch !== "number" ||
+            !Number.isInteger(body.connectionEpoch) ||
+            body.connectionEpoch < 1
+          )
+            throw new Error("Invalid OpenAI call teardown request");
+          return json(
+            options.endOpenAiCall({
+              sessionId: body.sessionId,
+              connectionEpoch: body.connectionEpoch,
             }),
           );
         } catch (error) {

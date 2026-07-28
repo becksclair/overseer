@@ -2,6 +2,10 @@ const { app, BrowserWindow, ipcMain, session } = require("electron");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path");
 const WebSocketClient = require("ws");
+const {
+  MAX_VOICE_STATE_TRANSITIONS,
+  analyzeVoiceStateLedger,
+} = require("./voice-state-ledger.cjs");
 
 // OpenAI credentials belong exclusively to overseerd, even if the desktop was launched
 // from a shell that happened to export one.
@@ -64,6 +68,16 @@ async function waitForRenderer(window, expression, timeoutMs) {
   throw new Error(`renderer condition timed out: ${expression}`);
 }
 
+async function endVoiceAndCountErrors(window) {
+  await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
+  await waitForRenderer(
+    window,
+    'document.querySelector("#connection-status")?.textContent === "Offline"',
+    15_000,
+  );
+  return await window.webContents.executeJavaScript("window.__overseerHarnessErrors.length");
+}
+
 async function runVoiceHarness(window) {
   const startedAt = Date.now();
   const scenario =
@@ -75,6 +89,32 @@ async function runVoiceHarness(window) {
       window.__overseerHarnessErrors = [];
       window.addEventListener("error", (event) => window.__overseerHarnessErrors.push(String(event.error ?? event.message)));
       window.addEventListener("unhandledrejection", (event) => window.__overseerHarnessErrors.push(String(event.reason)));
+      (() => {
+        const orb = document.querySelector(".voice-orb");
+        if (!orb) throw new Error("voice orb is unavailable to the harness");
+        window.__overseerVoiceStateLedger = {
+          startedAt: Date.now(),
+          overflow: false,
+          transitions: [],
+        };
+        window.__overseerRecordVoiceState = () => {
+          const ledger = window.__overseerVoiceStateLedger;
+          const state = orb.getAttribute("data-activity") ?? "missing";
+          if (ledger.transitions.at(-1)?.state === state) return;
+          if (ledger.transitions.length >= ${MAX_VOICE_STATE_TRANSITIONS}) {
+            ledger.overflow = true;
+            window.__overseerVoiceStateObserver.disconnect();
+            return;
+          }
+          ledger.transitions.push({ state, at: Date.now() });
+        };
+        window.__overseerVoiceStateObserver = new MutationObserver(window.__overseerRecordVoiceState);
+        window.__overseerVoiceStateObserver.observe(orb, {
+          attributes: true,
+          attributeFilter: ["data-activity"],
+        });
+        window.__overseerRecordVoiceState();
+      })();
       document.querySelector("#start-session").click();
     `);
     await waitForRenderer(
@@ -102,11 +142,9 @@ async function runVoiceHarness(window) {
         },
         errors: window.__overseerHarnessErrors.length,
       })`);
-      await window.webContents.executeJavaScript(
-        'document.querySelector("#start-session").click()',
-      );
+      const endErrors = await endVoiceAndCountErrors(window);
       console.log(
-        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0, scenario, connectedMs, observed })}`,
+        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0 && endErrors === 0, scenario, connectedMs, observed, endErrors })}`,
       );
       return;
     }
@@ -142,7 +180,7 @@ async function runVoiceHarness(window) {
       })()`);
       await waitForRenderer(
         window,
-        'document.querySelector("#settings-apply-state")?.textContent?.startsWith("Applied")',
+        'document.querySelector("#settings-apply-state")?.textContent === "Applied · revision 2"',
         15_000,
       );
       const semanticState = await window.webContents.executeJavaScript(
@@ -178,11 +216,9 @@ async function runVoiceHarness(window) {
         },
         errors: window.__overseerHarnessErrors.length,
       })`);
-      await window.webContents.executeJavaScript(
-        'document.querySelector("#start-session").click()',
-      );
+      const endErrors = await endVoiceAndCountErrors(window);
       console.log(
-        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0, scenario, connectedMs, semanticState, observed })}`,
+        `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: observed.errors === 0 && endErrors === 0, scenario, connectedMs, semanticState, observed, endErrors })}`,
       );
       return;
     }
@@ -400,20 +436,32 @@ async function runVoiceHarness(window) {
       stage = "wait-for-agent-speech";
       await waitForRenderer(
         window,
-        'document.querySelector(".voice-orb")?.getAttribute("data-activity") === "speaking"',
+        'window.__overseerVoiceStateLedger.transitions.some((transition) => transition.state === "speaking")',
         30_000,
       );
-      responseStartedMs = Date.now() - startedAt;
     }
     if (scenario !== "barge-in-delegation") {
       stage = "wait-for-agent-speech-end";
       await waitForRenderer(
         window,
-        'document.querySelector(".voice-orb")?.getAttribute("data-activity") !== "speaking"',
+        'window.__overseerVoiceStateLedger.transitions.some((transition) => transition.state === "speaking") && document.querySelector(".voice-orb")?.getAttribute("data-activity") !== "speaking"',
         30_000,
       );
     }
     await new Promise((resolve) => setTimeout(resolve, 5_000));
+    const rawVoiceStateLedger = await window.webContents.executeJavaScript(`(() => {
+      window.__overseerRecordVoiceState();
+      window.__overseerVoiceStateObserver.disconnect();
+      return {
+        ...window.__overseerVoiceStateLedger,
+        endedAt: Date.now(),
+      };
+    })()`);
+    const voiceState = analyzeVoiceStateLedger(rawVoiceStateLedger);
+    responseStartedMs =
+      typeof voiceState.firstSpeakingAt === "number"
+        ? Math.max(0, voiceState.firstSpeakingAt - startedAt)
+        : undefined;
     const rendererErrors = await window.webContents.executeJavaScript(
       "window.__overseerHarnessErrors.length",
     );
@@ -643,9 +691,9 @@ async function runVoiceHarness(window) {
         bargeInResult.audioCleared === true &&
         bargeInResult.responseCancelled === true &&
         bargeInResult.operatorContinued === true);
-    await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
+    const endErrors = await endVoiceAndCountErrors(window);
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && steeringPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: voiceState.pass && rendererErrors === 0 && endErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && steeringPass, scenario, connectedMs, responseStartedMs, voiceState, rendererErrors, endErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult })}`,
     );
   } catch (error) {
     const diagnostics = await window.webContents
@@ -1013,6 +1061,26 @@ ipcMain.handle("settings-session-patch", (_event, sessionId, body) => {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  });
+});
+
+ipcMain.handle("openai-end-call", (_event, identity) => {
+  if (
+    !identity ||
+    typeof identity !== "object" ||
+    typeof identity.sessionId !== "string" ||
+    !identity.sessionId ||
+    !Number.isInteger(identity.connectionEpoch) ||
+    identity.connectionEpoch < 1
+  )
+    return { available: false, reason: "invalid call identity" };
+  return controlHttpRequest("/v1/openai/calls", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: identity.sessionId,
+      connectionEpoch: identity.connectionEpoch,
+    }),
   });
 });
 

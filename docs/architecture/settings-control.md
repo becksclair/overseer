@@ -50,6 +50,8 @@ The retained 2026-07-28 live run additionally proved:
 4. the plugged Android debug client loaded the identical capabilities and round-tripped `gpt-realtime-2.1`, `medium`, near-field, and server VAD `0.6` through its UI;
 5. the Keystore credential, ADB forwards, temporary daemon/database/media/profile state, and both disposable OpenCode sessions were removed.
 
+The desktop portion is reproducible as `bun run spike:desktop-settings`. It builds the current desktop bundle before launching Electron, runs the embedded control and observation drivers against one temporary daemon/ledger, requires exact provider acknowledgement and persisted two-session/two-thread evidence, and removes both disposable OpenCode threads. The physical Android debug acceptance remains a separate hardware lane.
+
 ## Deferred scope
 
 This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, production Android transport/pairing, Gemini settings, reset, context snapshots, late outcomes, deletion, worker orchestration, or UI polish. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.

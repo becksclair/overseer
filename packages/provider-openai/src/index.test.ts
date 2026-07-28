@@ -375,6 +375,53 @@ describe("OpenAI realtime transport", () => {
     gateway.closeAll();
   });
 
+  test("cancels reconnect and rejects output after an explicit call close", async () => {
+    const sockets: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      reconnectMinMs: 0,
+      reconnectMaxMs: 0,
+      fetch: async () =>
+        new Response("v=0\r\na", {
+          status: 201,
+          headers: { location: "/calls/closed_call" },
+        }),
+      socketFactory: () => {
+        const socket: any = {
+          send() {},
+          close() {
+            socket.onclose?.();
+          },
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await gateway.createCall({ voiceSessionId: "closed-voice", sdp: "v=0" });
+    expect(sockets).toHaveLength(1);
+
+    gateway.closeCall("closed-voice");
+    await Bun.sleep(5);
+    expect(sockets).toHaveLength(1);
+    await expect(
+      gateway.waitUntilConnected(
+        { voiceSessionId: "closed-voice", providerSessionId: "closed_call" },
+        10,
+      ),
+    ).rejects.toThrow("sideband unavailable");
+    await expect(
+      gateway.sendFunctionOutput({
+        voiceSessionId: "closed-voice",
+        providerSessionId: "closed_call",
+        providerCallId: "tool-call",
+        output: "ignored",
+      }),
+    ).rejects.toThrow("voice session fencing failure");
+    gateway.closeAll();
+  });
+
   test("reapplies one absolute session update after reconnect and waits for provider acknowledgement", async () => {
     const sockets: any[] = [];
     const gateway = new OpenAiRealtimeGateway({

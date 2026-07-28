@@ -595,6 +595,7 @@ async function startMedia() {
 }
 
 async function stopSession() {
+  let endCallError: Error | undefined;
   running = false;
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
@@ -605,7 +606,6 @@ async function stopSession() {
   remoteAudio?.removeAttribute("src");
   remoteAudio?.load();
   await audioContext?.close();
-  await window.overseer.control.disconnect();
   peer = undefined;
   channel = undefined;
   microphone = undefined;
@@ -613,6 +613,11 @@ async function stopSession() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
+  if (identity) {
+    const result = await window.overseer.endCall(identity);
+    if (!result.available) endCallError = new Error(result.reason);
+  }
+  await window.overseer.control.disconnect();
   delete document.documentElement.dataset.operatorResultSpoken;
   delete document.documentElement.dataset.operatorResultSpokenAt;
   operatorResultSpeechPending = false;
@@ -623,6 +628,7 @@ async function stopSession() {
   interruptButton.disabled = true;
   setStatus("Offline");
   setActivity("idle");
+  if (endCallError) throw endCallError;
 }
 
 function showError(error: unknown) {

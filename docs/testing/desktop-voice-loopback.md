@@ -1,6 +1,6 @@
 # Kate-in-the-middle voice acceptance harness
 
-`bun run spike:desktop-voice-loopback` is the bounded synthetic caller for the KDE/OpenAI vertical.
+`bun run spike:desktop-voice-loopback` is the bounded synthetic caller for the KDE/OpenAI vertical. Every desktop live scenario first runs the canonical desktop build, so Electron cannot exercise stale ignored bundle output.
 
 ## Role in the test strategy
 
@@ -22,9 +22,10 @@ It uses the active `codex-voice` discovery file for both ends of the test:
 2. feed the resulting WAV through Chromium's explicit test audio device into the real Electron/WebRTC microphone path;
 3. route only the spawned Electron process's speaker output into a temporary PipeWire/PulseAudio null sink;
 4. record that sink's monitor and transcribe it through `/v1/audio/transcriptions`;
-5. correlate connection, speaking-state, transcript-match, renderer-error, durable delegation/callback state, and timing evidence.
+5. explicitly end the voice call and wait for daemon-confirmed provider teardown before the driver may report success;
+6. correlate connection, a bounded pre-subscribed voice-state transition ledger, transcript-match, renderer-error, durable delegation/callback state, and timing evidence.
 
-The default scenario asks which number comes immediately after seven. Its oracle requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
+The default scenario asks which number comes immediately after seven. Before starting the session, the harness subscribes to the orb's established `data-activity` state and records at most 64 deduplicated, timestamped transitions through response completion. The oracle fails on overflow, invalid ordering, a missing `speaking` transition, or a window whose final state is still `speaking`; this preserves short-lived speech evidence that a polling sample can miss. It also requires the semantic marker `EIGHT`; exact prose is intentionally not a gate for a stochastic voice model. The harness reports only state names/counts, that match, transcript length, renderer errors, route counts, and timings. It does not print or retain the transcript, caller fixture, or captured agent audio. Temporary audio is removed in `finally`, and the null sink is unloaded. Set `OVERSEER_KEEP_VOICE_FIXTURES=1` only for deliberate local debugging.
 
 The casual smoke, first read-only delegation, barge-in, backend-cancellation, active-steering, approval-gated mutation, and structured operator-question scenarios pass live. The delegation fixture asks the voice agent to have the operator inspect `package.json`; it passes only when the durable events contain exactly one ordered, task-correlated `TaskAccepted → AssistantTurnFinal → TaskCompleted` path, the ledger contains exactly one delegation in `sent` callback state with both provider identities present, and the captured spoken response transcribes the `BUN` semantic marker. `overseerd` sends the terminal `function_call_output` and subsequent `response.create`; the renderer neither parses tool calls nor owns provider correlation.
 
@@ -40,7 +41,7 @@ The approval fixture creates a disposable OpenCode session with the production d
 
 The operator-question fixture creates a disposable Terra/low OpenCode session and begins through a synthesized voice delegation. OpenCode emits one `Target` question with Desktop and Android choices. The driver proves the structured prompt and descriptions reach the explicit desktop form before any response exists, selects Desktop through that form, and requires exactly one task- and question-ID-correlated `QuestionRespond` with `[["Desktop"]]`, one resumed `TaskCompleted`, and transcribed `QUESTION ANSWERED` delivery. The disposable session is removed in `finally`. The voice model receives no question-response tool, so it cannot infer or submit the answer.
 
-Settings acceptance deliberately does not synthesize or transcribe speech: it exercises configuration rather than voice behavior. The Electron `settings-control` driver starts a real call, changes defaults through the rendered controls, applies both provider-native VAD/noise-reduction shapes through the current-session form, and waits for the daemon's acknowledged applied revisions. The `settings-observe` driver starts a fresh call from the changed defaults; ledger evidence must show the selected realtime model snapshot and matching OpenCode effort on that session's exclusive thread. The physical Android debug check uses `adb reverse tcp:8787 tcp:8787`, provisions a temporary Keystore credential, submits the same default controls, then revokes the credential and removes forwards and disposable state. Unit coverage remains authoritative for rejected values, conflict state, failure state, and reconnect resend.
+Settings acceptance deliberately does not synthesize or transcribe speech: it exercises configuration rather than voice behavior. `bun run spike:desktop-settings` builds the current desktop bundle, then runs the existing Electron `settings-control` and `settings-observe` drivers against one temporary daemon and ledger. The control driver starts a real call, changes defaults through the rendered controls, applies both provider-native VAD/noise-reduction shapes through the current-session form, and waits for the daemon's exact acknowledged revisions. The observation driver starts a fresh call from the changed defaults. The top-level oracle requires the expected rendered values, two distinct voice sessions with two distinct disposable OpenCode threads, the selected realtime model snapshot and matching OpenCode effort, zero driver/end errors, and cleanup of both threads. The physical Android debug check remains separate: it uses `adb reverse tcp:8787 tcp:8787`, provisions a temporary Keystore credential, submits the same default controls, then revokes the credential and removes forwards and disposable state. Unit coverage remains authoritative for rejected values, conflict state, failure state, and reconnect resend.
 
 Run the delegated scenario with:
 
@@ -51,6 +52,7 @@ bun run spike:desktop-cancellation
 bun run spike:desktop-approval
 bun run spike:desktop-question
 bun run spike:desktop-steering
+bun run spike:desktop-settings
 ```
 
 ## Scenario contracts
@@ -89,8 +91,7 @@ Store bounded timing evidence for comparisons, but do not turn one baseline into
 
 ## Prerequisites
 
-- `codex-voice-server.service` is healthy and advertises both speech and transcription;
-- `ffmpeg`, `pactl`, and Electron are available;
+- Bun, `ffmpeg`, and Electron are available; voice-media scenarios additionally require `pactl` and a healthy `codex-voice-server.service` advertising speech and transcription;
 - `OPENAI_API_KEY` is present only in the `overseerd` process environment for the Realtime call; Electron scrubs it if inherited accidentally.
 
 This is a deterministic acceptance scenario, not an endurance test. Direct text injection does not replace it because the generated caller audio still traverses media acquisition, provider VAD, WebRTC, output playback, loopback capture, and transcription.

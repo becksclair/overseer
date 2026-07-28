@@ -297,6 +297,7 @@ class FakeOpenAiRealtime {
   ): Promise<void> {
     if (input.voiceSessionId !== "voice-1" || input.providerSessionId !== "rtc_voice_1")
       throw new Error("fencing failure");
+    if (!this.activeSessions.has(input.voiceSessionId)) throw new Error("provider call is closed");
     if (this.connected) return;
     await new Promise<void>((resolve) => {
       this.#wake = resolve;
@@ -514,6 +515,196 @@ describe("operator runtime", () => {
       });
       expect(currentResponse.status).toBe(200);
       resumed.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("preserves a call across transient control loss and explicitly ends it once", async () => {
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    const endCall = (connectionEpoch: number) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
+      });
+    try {
+      const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const firstSession = await first.type("session");
+      const created = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: firstSession.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(created.status).toBe(200);
+
+      first.socket.close();
+      const resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const currentSession = await resumed.type("session");
+      expect(currentSession.connectionEpoch).toBeGreaterThan(firstSession.connectionEpoch);
+      expect(openAiRealtime.activeSessions.has("voice-1")).toBeTrue();
+      expect(openAiRealtime.closedCalls).toEqual([]);
+
+      expect((await endCall(firstSession.connectionEpoch)).status).toBe(400);
+      expect(openAiRealtime.activeSessions.has("voice-1")).toBeTrue();
+      expect(openAiRealtime.closedCalls).toEqual([]);
+
+      const ended = await endCall(currentSession.connectionEpoch);
+      expect(ended.status).toBe(200);
+      expect(await ended.json()).toEqual({ closed: true });
+      expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+
+      const duplicate = await endCall(currentSession.connectionEpoch);
+      expect(duplicate.status).toBe(200);
+      expect(await duplicate.json()).toEqual({ closed: false });
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+      resumed.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("explicitly ends a call while its control transport is disconnected", async () => {
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      inbox.socket.close();
+
+      const ended = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+        }),
+      });
+      expect(ended.status).toBe(200);
+      expect(await ended.json()).toEqual({ closed: true });
+      expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("keeps accepted OpenCode work durable after its provider call ends", async () => {
+    const operator = new FakeOperator();
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime,
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "call_voice_1",
+        name: "delegate_to_operator",
+        instruction: "Finish after voice ends",
+      });
+      const dispatch = runtime.ledger.recoverTaskDispatches()[0]!;
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "voice-1",
+              connectionEpoch: session.connectionEpoch,
+            }),
+          })
+        ).status,
+      ).toBe(200);
+
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "late-answer",
+        sessionID: "operator-session",
+        messageID: "message-late",
+        text: "Durable result",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "late-idle", sessionID: "operator-session" });
+      await until(
+        () =>
+          runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState ===
+          "eligible",
+      );
+      expect(runtime.ledger.replay("voice-1", 0).events.at(-1)).toMatchObject({
+        type: "TaskCompleted",
+        taskId: dispatch.taskId,
+        payload: { summary: "Durable result" },
+      });
+      expect(openAiRealtime.outputs).toEqual([]);
+      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+      inbox.socket.close();
     } finally {
       await runtime.close();
     }

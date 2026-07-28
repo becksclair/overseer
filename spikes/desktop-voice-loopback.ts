@@ -16,7 +16,23 @@ type DesktopResult = {
   scenario?: string;
   connectedMs?: number;
   responseStartedMs?: number;
+  voiceState?: {
+    pass: boolean;
+    bounded: boolean;
+    timestampsValid: boolean;
+    speakingObserved: boolean;
+    completed: boolean;
+    transitionCount: number;
+    states: string[];
+  };
   rendererErrors?: number;
+  endErrors?: number;
+  semanticState?: string;
+  observed?: {
+    defaults: Record<string, string>;
+    session: Record<string, string>;
+    errors: number;
+  };
   delegation?: {
     accepted: number;
     assistantFinal: number;
@@ -89,7 +105,8 @@ if (
   scenario !== "backend-cancellation" &&
   scenario !== "approval-delegation" &&
   scenario !== "question-delegation" &&
-  scenario !== "active-steering"
+  scenario !== "active-steering" &&
+  scenario !== "settings-acceptance"
 )
   throw new Error(`Unsupported voice scenario: ${scenario}`);
 const approvalMarker = join(
@@ -119,6 +136,7 @@ const cancellationFixture = join(temporary, "cancellation-48k.wav");
 const steeringNative = join(temporary, "steering-native.wav");
 const steeringFixture = join(temporary, "steering-48k.wav");
 const outputCapture = join(temporary, "agent-output.wav");
+const settingsFixture = join(temporary, "settings-silence.wav");
 const sinkName = `overseer_kate_${process.pid}`;
 const monitorName = `${sinkName}.monitor`;
 const port = 18_000 + (process.pid % 1_000);
@@ -127,7 +145,7 @@ const operatorState = join(temporary, "operator.json");
 const openCodeUrl = process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595";
 const openCodeClient = createOpencodeClient({ baseUrl: openCodeUrl, directory: process.cwd() });
 let harnessSessionId: string | undefined;
-let boundOperatorSessionId: string | undefined;
+const boundOperatorSessionIds = new Set<string>();
 let sidebandResult:
   | {
       delegations: number;
@@ -234,6 +252,153 @@ async function waitForDesktopResult(
     child.stderr?.on("data", receive);
     child.once("exit", exited);
   });
+}
+
+async function runSettingsDriver(driverScenario: "settings-control" | "settings-observe") {
+  desktop = spawn(
+    process.env.ELECTRON_EXECUTABLE ?? "/usr/bin/electron",
+    [
+      `--user-data-dir=${join(temporary, `electron-${driverScenario}`)}`,
+      "apps/desktop/main.cjs",
+      "--fake-media",
+      "--voice-harness",
+      `--voice-scenario=${driverScenario}`,
+      `--audio-fixture=${settingsFixture}%noloop`,
+    ],
+    {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        OVERSEER_CONTROL_TOKEN: controlToken,
+        OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
+      },
+    },
+  );
+  try {
+    const result = await waitForDesktopResult(desktop);
+    if (!result.pass) throw new Error(`${driverScenario} driver failed: ${JSON.stringify(result)}`);
+    return result;
+  } finally {
+    await stopChild(desktop, "SIGTERM");
+    desktop = undefined;
+  }
+}
+
+async function runSettingsAcceptance(): Promise<void> {
+  enterStage("settings-control");
+  const controlResult = await runSettingsDriver("settings-control");
+  enterStage("settings-observe");
+  const observeResult = await runSettingsDriver("settings-observe");
+
+  enterStage("verify-settings-ledger");
+  const database = new Database(join(temporary, "overseer.sqlite"), { readonly: true });
+  let ledgerRows: Array<{
+    voice_session_id: string;
+    opencode_session_id: string;
+    variant: string;
+    desired_json: string;
+  }>;
+  let defaults: { revision: number; settings_json: string } | null;
+  try {
+    ledgerRows = database
+      .query<
+        {
+          voice_session_id: string;
+          opencode_session_id: string;
+          variant: string;
+          desired_json: string;
+        },
+        []
+      >(`
+        SELECT b.voice_session_id, b.opencode_session_id, b.variant, v.desired_json
+        FROM operator_thread_bindings b
+        JOIN voice_session_settings v ON v.session_id = b.voice_session_id
+        JOIN sessions s ON s.session_id = b.voice_session_id
+        ORDER BY s.created_at, b.voice_session_id
+      `)
+      .all();
+    defaults = database
+      .query<{ revision: number; settings_json: string }, []>(`
+        SELECT revision, settings_json FROM voice_settings_defaults WHERE singleton = 1
+      `)
+      .get();
+  } finally {
+    database.close();
+  }
+  for (const row of ledgerRows) boundOperatorSessionIds.add(row.opencode_session_id);
+
+  const desired = ledgerRows.map((row) => ({
+    sessionId: row.voice_session_id,
+    operatorSessionId: row.opencode_session_id,
+    variant: row.variant,
+    settings: JSON.parse(row.desired_json) as {
+      realtime: { model: string };
+      operator: { thinking_effort: string };
+    },
+  }));
+  const persistedDefaults = defaults
+    ? (JSON.parse(defaults.settings_json) as {
+        realtime: { model: string };
+        operator: { thinking_effort: string };
+      })
+    : undefined;
+  const distinctVoiceSessions = new Set(desired.map((row) => row.sessionId)).size;
+  const distinctOperatorSessions = new Set(desired.map((row) => row.operatorSessionId)).size;
+  const observedFreshSnapshot = desired.some(
+    (row) =>
+      row.settings.realtime.model === "gpt-realtime-2.1-mini" &&
+      row.settings.operator.thinking_effort === "xhigh" &&
+      row.variant === "xhigh",
+  );
+  const controlPass =
+    controlResult.endErrors === 0 &&
+    controlResult.semanticState === "Applied · revision 2" &&
+    controlResult.observed?.errors === 0 &&
+    controlResult.observed.defaults.model === "gpt-realtime-2.1-mini" &&
+    controlResult.observed.defaults.effort === "xhigh" &&
+    controlResult.observed.defaults.noise === "far_field" &&
+    controlResult.observed.defaults.turn === "semantic_vad" &&
+    controlResult.observed.defaults.eagerness === "high" &&
+    controlResult.observed.session.noise === "near_field" &&
+    controlResult.observed.session.turn === "server_vad" &&
+    controlResult.observed.session.threshold === "0.65";
+  const observePass =
+    observeResult.endErrors === 0 &&
+    observeResult.observed?.errors === 0 &&
+    observeResult.observed.defaults.model === "gpt-realtime-2.1-mini" &&
+    observeResult.observed.defaults.effort === "xhigh" &&
+    observeResult.observed.session.noise === "far_field" &&
+    observeResult.observed.session.turn === "semantic_vad";
+  const pass =
+    controlPass &&
+    observePass &&
+    defaults?.revision === 2 &&
+    persistedDefaults?.realtime.model === "gpt-realtime-2.1-mini" &&
+    persistedDefaults.operator.thinking_effort === "xhigh" &&
+    desired.length === 2 &&
+    distinctVoiceSessions === 2 &&
+    distinctOperatorSessions === 2 &&
+    observedFreshSnapshot;
+  console.log(
+    JSON.stringify(
+      {
+        pass,
+        scenario,
+        drivers: { control: controlResult, observe: observeResult },
+        ledger: {
+          defaultRevision: defaults?.revision,
+          sessions: desired.length,
+          distinctVoiceSessions,
+          distinctOperatorSessions,
+          freshMiniXhighSnapshot: observedFreshSnapshot,
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  if (!pass) process.exitCode = 1;
 }
 
 async function stopChild(child: ChildProcess | undefined, signal: NodeJS.Signals): Promise<void> {
@@ -492,51 +657,74 @@ function measureAudibleStop(speechStartedAt: number | undefined) {
 }
 
 try {
-  enterStage("discover-codex-voice");
-  const discovery = JSON.parse(await readFile(discoveryPath(), "utf8")) as Discovery;
-  if (!discovery.openai_base_url || !discovery.token)
-    throw new Error("codex-voice discovery is incomplete");
-  if (!discovery.capabilities?.speech || !discovery.capabilities?.transcriptions)
-    throw new Error("codex-voice speech and transcription capabilities are required");
-  enterStage("synthesize-caller");
-  await synthesize(discovery);
+  enterStage("build-desktop");
+  requireCommand("bun", ["run", "--cwd", "apps/desktop", "build"]);
 
-  enterStage("create-loopback-sink");
-  sinkModule = requireCommand("pactl", [
-    "load-module",
-    "module-null-sink",
-    `sink_name=${sinkName}`,
-    "rate=48000",
-    "channels=2",
-  ]);
-  loopbackSinkId = requireCommand("pactl", ["list", "short", "sinks"])
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/))
-    .find(([, name]) => name === sinkName)?.[0];
-  if (!loopbackSinkId) throw new Error("temporary loopback sink was not published");
-  captureStartedAt = Date.now();
-  capture = spawn(
-    "ffmpeg",
-    [
+  let discovery: Discovery | undefined;
+  if (scenario === "settings-acceptance") {
+    enterStage("create-settings-fixture");
+    requireCommand("ffmpeg", [
       "-hide_banner",
       "-loglevel",
       "error",
       "-y",
       "-f",
-      "pulse",
+      "lavfi",
       "-i",
-      monitorName,
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
+      "anullsrc=r=48000:cl=stereo",
+      "-t",
+      "15",
       "-c:a",
       "pcm_s16le",
-      outputCapture,
-    ],
-    { stdio: ["pipe", "ignore", "pipe"] },
-  );
-  await Bun.sleep(250);
+      settingsFixture,
+    ]);
+  } else {
+    enterStage("discover-codex-voice");
+    discovery = JSON.parse(await readFile(discoveryPath(), "utf8")) as Discovery;
+    if (!discovery.openai_base_url || !discovery.token)
+      throw new Error("codex-voice discovery is incomplete");
+    if (!discovery.capabilities?.speech || !discovery.capabilities?.transcriptions)
+      throw new Error("codex-voice speech and transcription capabilities are required");
+    enterStage("synthesize-caller");
+    await synthesize(discovery);
+
+    enterStage("create-loopback-sink");
+    sinkModule = requireCommand("pactl", [
+      "load-module",
+      "module-null-sink",
+      `sink_name=${sinkName}`,
+      "rate=48000",
+      "channels=2",
+    ]);
+    loopbackSinkId = requireCommand("pactl", ["list", "short", "sinks"])
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .find(([, name]) => name === sinkName)?.[0];
+    if (!loopbackSinkId) throw new Error("temporary loopback sink was not published");
+    captureStartedAt = Date.now();
+    capture = spawn(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "pulse",
+        "-i",
+        monitorName,
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        outputCapture,
+      ],
+      { stdio: ["pipe", "ignore", "pipe"] },
+    );
+    await Bun.sleep(250);
+  }
 
   enterStage("start-control-service");
   if (scenario === "approval-delegation" || scenario === "question-delegation") {
@@ -585,135 +773,144 @@ try {
   });
   await waitForOutput(control, /overseerd listening/, 15_000);
 
-  enterStage("launch-desktop");
-  const baselineSinkInputs = new Set(listSinkInputs().keys());
-  routeSinkInputs = true;
-  sinkRouter = routeNewSinkInputs(baselineSinkInputs);
-  desktop = spawn(
-    process.env.ELECTRON_EXECUTABLE ?? "/usr/bin/electron",
-    [
-      `--user-data-dir=${join(temporary, "electron-profile")}`,
-      "apps/desktop/main.cjs",
-      "--fake-media",
-      "--voice-harness",
-      `--voice-scenario=${scenario}`,
-      ...(scenario === "barge-in-delegation" ? [`--barge-fixture=${bargeFixture}`] : []),
-      ...(scenario === "backend-cancellation"
-        ? [`--secondary-fixture=${cancellationFixture}`]
-        : []),
-      ...(scenario === "active-steering" ? [`--steering-fixture=${steeringFixture}`] : []),
-      ...(scenario === "approval-delegation" ? [`--approval-marker=${approvalMarker}`] : []),
-      `--audio-fixture=${inputFixture}%noloop`,
-    ],
-    {
-      cwd: process.cwd(),
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PULSE_SINK: sinkName,
-        OVERSEER_CONTROL_TOKEN: controlToken,
-        OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
-      },
-    },
-  );
-  const desktopResult = await waitForDesktopResult(
-    desktop,
-    scenario === "backend-cancellation" ||
-      scenario === "approval-delegation" ||
-      scenario === "question-delegation" ||
-      scenario === "active-steering"
-      ? scenario === "active-steering"
-        ? 240_000
-        : 180_000
-      : 90_000,
-  );
-  if (!desktopResult.pass)
-    throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
-  const acceptanceDatabase = new Database(join(temporary, "overseer.sqlite"), {
-    readonly: true,
-  });
-  try {
-    const binding = acceptanceDatabase
-      .query<{ opencode_session_id: string }, []>(
-        "SELECT opencode_session_id FROM operator_thread_bindings LIMIT 1",
-      )
-      .get();
-    boundOperatorSessionId = binding?.opencode_session_id;
-    const delegationRows = acceptanceDatabase
-      .query<{ callback_state: string; provider_session_id: string; provider_call_id: string }, []>(
-        "SELECT callback_state, provider_session_id, provider_call_id FROM delegations",
-      )
-      .all();
-    const steerRows = acceptanceDatabase
-      .query<{ state: string }, []>("SELECT state FROM delegation_steers")
-      .all();
-    sidebandResult = {
-      delegations: delegationRows.length,
-      sent: delegationRows.filter((row) => row.callback_state === "sent").length,
-      providerSessionIdsPresent: delegationRows.every((row) => row.provider_session_id.length > 0),
-      providerCallIdsPresent: delegationRows.every((row) => row.provider_call_id.length > 0),
-      steers: steerRows.length,
-      completedSteers: steerRows.filter((row) => row.state === "completed").length,
-      controlledDropPerformed: controlOutput.includes(
-        "overseerd acceptance sideband transport drop performed",
-      ),
-    };
-  } finally {
-    acceptanceDatabase.close();
-  }
-  await Bun.sleep(500);
-  enterStage("finalize-capture");
-  await stopChild(capture, "SIGINT");
-  enterStage("transcribe-agent");
-  const transcript = await transcribe(discovery);
-  const audibleStop =
-    scenario === "barge-in-delegation"
-      ? measureAudibleStop(desktopResult.bargeIn?.speechStartedAt)
-      : undefined;
-  const transcriptRequired = scenario !== "barge-in-delegation";
-  const sidebandRequired = scenario !== "casual-answer";
-  const sidebandPass =
-    !sidebandRequired ||
-    (sidebandResult?.delegations === 1 &&
-      sidebandResult.sent === 1 &&
-      sidebandResult.providerSessionIdsPresent &&
-      sidebandResult.providerCallIdsPresent &&
-      (scenario !== "active-steering" ||
-        (sidebandResult.steers === 1 && sidebandResult.completedSteers === 1)) &&
-      (process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH !== "1" ||
-        sidebandResult.controlledDropPerformed));
-  const pass =
-    desktopResult.pass &&
-    (!transcriptRequired || transcript.matches) &&
-    (scenario !== "barge-in-delegation" || audibleStop?.pass === true) &&
-    sidebandPass;
-  console.log(
-    JSON.stringify(
+  if (scenario === "settings-acceptance") {
+    await runSettingsAcceptance();
+  } else {
+    const voiceDiscovery = discovery!;
+    enterStage("launch-desktop");
+    const baselineSinkInputs = new Set(listSinkInputs().keys());
+    routeSinkInputs = true;
+    sinkRouter = routeNewSinkInputs(baselineSinkInputs);
+    desktop = spawn(
+      process.env.ELECTRON_EXECUTABLE ?? "/usr/bin/electron",
+      [
+        `--user-data-dir=${join(temporary, "electron-profile")}`,
+        "apps/desktop/main.cjs",
+        "--fake-media",
+        "--voice-harness",
+        `--voice-scenario=${scenario}`,
+        ...(scenario === "barge-in-delegation" ? [`--barge-fixture=${bargeFixture}`] : []),
+        ...(scenario === "backend-cancellation"
+          ? [`--secondary-fixture=${cancellationFixture}`]
+          : []),
+        ...(scenario === "active-steering" ? [`--steering-fixture=${steeringFixture}`] : []),
+        ...(scenario === "approval-delegation" ? [`--approval-marker=${approvalMarker}`] : []),
+        `--audio-fixture=${inputFixture}%noloop`,
+      ],
       {
-        pass,
-        scenario,
-        connectedMs: desktopResult.connectedMs,
-        responseStartedMs: desktopResult.responseStartedMs,
-        transcriptLength: transcript.length,
-        transcriptMatched: transcript.matches,
-        transcriptRequired,
-        rendererErrors: desktopResult.rendererErrors,
-        delegation: desktopResult.delegation,
-        bargeIn: desktopResult.bargeIn,
-        cancellation: desktopResult.cancellation,
-        steering: desktopResult.steering,
-        approval: desktopResult.approval,
-        question: desktopResult.question,
-        sideband: sidebandResult,
-        audibleStop,
-        sinkRouteAttempts,
-        sinkInputsRouted: movedSinkInputs.size,
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          PULSE_SINK: sinkName,
+          OVERSEER_CONTROL_TOKEN: controlToken,
+          OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
+        },
       },
-      null,
-      2,
-    ),
-  );
-  if (!pass) process.exitCode = 1;
+    );
+    const desktopResult = await waitForDesktopResult(
+      desktop,
+      scenario === "backend-cancellation" ||
+        scenario === "approval-delegation" ||
+        scenario === "question-delegation" ||
+        scenario === "active-steering"
+        ? scenario === "active-steering"
+          ? 240_000
+          : 180_000
+        : 90_000,
+    );
+    if (!desktopResult.pass)
+      throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
+    const acceptanceDatabase = new Database(join(temporary, "overseer.sqlite"), {
+      readonly: true,
+    });
+    try {
+      const binding = acceptanceDatabase
+        .query<{ opencode_session_id: string }, []>(
+          "SELECT opencode_session_id FROM operator_thread_bindings LIMIT 1",
+        )
+        .get();
+      if (binding?.opencode_session_id) boundOperatorSessionIds.add(binding.opencode_session_id);
+      const delegationRows = acceptanceDatabase
+        .query<
+          { callback_state: string; provider_session_id: string; provider_call_id: string },
+          []
+        >("SELECT callback_state, provider_session_id, provider_call_id FROM delegations")
+        .all();
+      const steerRows = acceptanceDatabase
+        .query<{ state: string }, []>("SELECT state FROM delegation_steers")
+        .all();
+      sidebandResult = {
+        delegations: delegationRows.length,
+        sent: delegationRows.filter((row) => row.callback_state === "sent").length,
+        providerSessionIdsPresent: delegationRows.every(
+          (row) => row.provider_session_id.length > 0,
+        ),
+        providerCallIdsPresent: delegationRows.every((row) => row.provider_call_id.length > 0),
+        steers: steerRows.length,
+        completedSteers: steerRows.filter((row) => row.state === "completed").length,
+        controlledDropPerformed: controlOutput.includes(
+          "overseerd acceptance sideband transport drop performed",
+        ),
+      };
+    } finally {
+      acceptanceDatabase.close();
+    }
+    await Bun.sleep(500);
+    enterStage("finalize-capture");
+    await stopChild(capture, "SIGINT");
+    enterStage("transcribe-agent");
+    const transcript = await transcribe(voiceDiscovery);
+    const audibleStop =
+      scenario === "barge-in-delegation"
+        ? measureAudibleStop(desktopResult.bargeIn?.speechStartedAt)
+        : undefined;
+    const transcriptRequired = scenario !== "barge-in-delegation";
+    const sidebandRequired = scenario !== "casual-answer";
+    const sidebandPass =
+      !sidebandRequired ||
+      (sidebandResult?.delegations === 1 &&
+        sidebandResult.sent === 1 &&
+        sidebandResult.providerSessionIdsPresent &&
+        sidebandResult.providerCallIdsPresent &&
+        (scenario !== "active-steering" ||
+          (sidebandResult.steers === 1 && sidebandResult.completedSteers === 1)) &&
+        (process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH !== "1" ||
+          sidebandResult.controlledDropPerformed));
+    const pass =
+      desktopResult.pass &&
+      (!transcriptRequired || transcript.matches) &&
+      (scenario !== "barge-in-delegation" || audibleStop?.pass === true) &&
+      sidebandPass;
+    console.log(
+      JSON.stringify(
+        {
+          pass,
+          scenario,
+          connectedMs: desktopResult.connectedMs,
+          responseStartedMs: desktopResult.responseStartedMs,
+          voiceState: desktopResult.voiceState,
+          transcriptLength: transcript.length,
+          transcriptMatched: transcript.matches,
+          transcriptRequired,
+          rendererErrors: desktopResult.rendererErrors,
+          delegation: desktopResult.delegation,
+          bargeIn: desktopResult.bargeIn,
+          cancellation: desktopResult.cancellation,
+          steering: desktopResult.steering,
+          approval: desktopResult.approval,
+          question: desktopResult.question,
+          sideband: sidebandResult,
+          audibleStop,
+          sinkRouteAttempts,
+          sinkInputsRouted: movedSinkInputs.size,
+        },
+        null,
+        2,
+      ),
+    );
+    if (!pass) process.exitCode = 1;
+  }
 } catch (error) {
   console.error(
     JSON.stringify({
@@ -730,20 +927,21 @@ try {
   await sinkRouter?.catch(() => {});
   for (const [id, originalSink] of movedSinkInputs)
     spawnSync("pactl", ["move-sink-input", id, originalSink]);
-  await stopChild(desktop, "SIGTERM").catch(() => {});
-  await stopChild(capture, "SIGINT").catch(() => {});
-  await stopChild(control, "SIGTERM").catch(() => {});
-  if (!boundOperatorSessionId) {
+  await stopChild(desktop, "SIGTERM").catch((error) => recordCleanupError("desktop.stop", error));
+  await stopChild(capture, "SIGINT").catch((error) => recordCleanupError("capture.stop", error));
+  await stopChild(control, "SIGTERM").catch((error) => recordCleanupError("control.stop", error));
+  if (boundOperatorSessionIds.size === 0) {
     try {
       const cleanupDatabase = new Database(join(temporary, "overseer.sqlite"), {
         readonly: true,
       });
       try {
-        boundOperatorSessionId = cleanupDatabase
+        const bindings = cleanupDatabase
           .query<{ opencode_session_id: string }, []>(
-            "SELECT opencode_session_id FROM operator_thread_bindings LIMIT 1",
+            "SELECT opencode_session_id FROM operator_thread_bindings",
           )
-          .get()?.opencode_session_id;
+          .all();
+        for (const binding of bindings) boundOperatorSessionIds.add(binding.opencode_session_id);
       } finally {
         cleanupDatabase.close();
       }
@@ -752,7 +950,7 @@ try {
     }
   }
   for (const operatorSessionId of new Set(
-    [harnessSessionId, boundOperatorSessionId].filter(
+    [harnessSessionId, ...boundOperatorSessionIds].filter(
       (value): value is string => typeof value === "string",
     ),
   )) {
