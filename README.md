@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while each voice session owns an exclusive durable OpenCode thread for consequential reasoning, consultation, tools, permissions, and task outcomes. OpenCode threads are never shared across voice sessions.
 
-> **Status:** the durable operator/control spine, first KDE desktop OpenAI vertical, and API-backed settings vertical are green. The desktop owns WebRTC media and the Codex-inspired voice orb while `overseerd` owns authenticated signaling, the OpenAI sideband, durable delegation correlation, active same-delegation steering, terminal tool output, validated settings, and per-session configuration snapshots. Read-only work, forced sideband reconnect, synthetic-utterance barge-in, explicit correlated backend cancellation, active steering, one-time approval for a harmless mutation, structured operator questions, exclusive thread creation, exact recorded-thread resume after restart, live provider audio reconfiguration, and desktop/Android settings round trips are proven. No separate consult runtime remains in this vertical.
+> **Status:** the durable operator/control spine, first KDE desktop OpenAI vertical, and API-backed settings vertical are green. Daemon/core Reset generation rotation, Gemini resumable-checkpoint handling, the unsigned Linux package-root foundation, and the shared desktop/Android light-theme contract are also implemented and verified. The desktop owns WebRTC media and the Codex-inspired voice orb while `overseerd` owns authenticated signaling, the OpenAI sideband, durable delegation correlation, active same-delegation steering, terminal tool output, validated settings, and per-session configuration snapshots. Read-only work, forced sideband reconnect, synthetic-utterance barge-in, explicit correlated backend cancellation, active steering, one-time approval for a harmless mutation, structured operator questions, exclusive thread creation, exact recorded-thread resume after restart, live provider audio reconfiguration, and desktop/Android settings round trips are proven. No separate consult runtime remains in this vertical.
 
 ## First workable slice
 
@@ -155,7 +155,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and local deletion foundation.~~ Coupled confirmed OpenCode-thread plus local deletion remains required.
 3. ~~Complete the KDE desktop OpenAI vertical.~~ The product UI, media path, daemon-owned signaling/sideband, durable single-thread delegation, active same-delegation steering, automatic read-only and approval-gated mutating work, deterministic barge-in, explicit backend cancellation, structured operator questions, same-call sideband reconnect, and explicit provider-call teardown on `End voice` are implemented and proven.
 4. ~~Add validated provider-native voice/operator settings.~~ Daemon-owned defaults, immutable session snapshots, model/effort selection for new sessions, acknowledged live audio updates, desktop controls, and the Android debug settings client are implemented and proven.
-5. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
+5. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events. Provider checkpoint/resumption state handling is proven; live client transport integration remains.
 6. Add history, QR enrollment, revocation, and verbatim approval UX.
 7. Complete both providers on a physical foreground Android device.
 8. Run failure, security, reconnect, cancellation, deletion, and full acceptance scenarios.
@@ -240,5 +240,7 @@ Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/READM
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
 The implemented settings ownership, persistence, application, and client contract is recorded in [`docs/architecture/settings-control.md`](docs/architecture/settings-control.md).
+The unsigned Linux package-root contract is recorded in [`docs/architecture/desktop-packaging-foundation.md`](docs/architecture/desktop-packaging-foundation.md).
+The evidence-only OpenCode dispatch probe and its no-auto-replay limit are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
 The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).
 The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).
