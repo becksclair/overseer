@@ -200,6 +200,29 @@ Live spike commands are strict gates: missing required provider access or a fail
 
 `spike:control-opencode` expects a running `overseerd` plus `OVERSEER_CONTROL_TOKEN`. It sends one bounded no-tool task through the authenticated WebSocket and requires ordered `TaskAccepted`, finalized assistant text, and `TaskCompleted` events.
 
+## Worktree development environment
+
+Codex worktree setup is a one-way contract: [`.codex/environments/environment.toml`](.codex/environments/environment.toml) contains only the setup/cleanup adapters and visible actions, and every operation delegates to the canonical task in [`mise.toml`](mise.toml). Setup requests a filesystem reflink of the main checkout's existing `node_modules` into an empty worktree and falls back to an independent copy when reflinks are unavailable; it never shares that writable directory. It always finishes with `bun install --frozen-lockfile` plus `mise run env:verify`. It copies no credentials, `.overseer` runtime state, media, build output, or Android state. The locked install may use the network when the local dependency seed/cache is incomplete.
+
+All tasks run from the `mise.toml` project root:
+
+| Task                     | Prerequisites and effect                                                                                                                                                                |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bootstrap`     | Git and GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.     |
+| `mise run env:verify`    | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                        |
+| `mise run check`         | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                           |
+| `mise run test`          | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                              |
+| `mise run format:check`  | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                     |
+| `mise run build`         | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                            |
+| `mise run daemon:dev`    | Requires `OVERSEER_PORT`, `OVERSEER_CONTROL_TOKEN`, and `OPENAI_API_KEY`; binds the explicit worktree-specific port and writes only the configured/worktree `.overseer` database.       |
+| `mise run desktop:dev`   | Requires the matching explicit `OVERSEER_CONTROL_URL` and token; builds and runs source Electron with a worktree-local `.overseer/electron-dev` profile.                                |
+| `mise run android:build` | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                   |
+| `mise run android:test`  | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.      |
+| `mise run android:run`   | Requires exactly one unlocked ADB device; builds, installs, and launches `com.heliasar.overseer`, so this is an explicit external-device mutation.                                      |
+| `mise run cleanup`       | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history. |
+
+Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. A separate production-mode desktop launcher is not yet supported by the source tree. Native packages, Flatpak, signed artifacts, publishing, installation acceptance, and packaged-desktop run tasks remain absent until the dedicated packaging slice.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:
@@ -210,7 +233,7 @@ Canonical project notes live in the HeliasMind Obsidian vault:
 30 Areas/Projects/BexOS/overseer/overseer.md
 ```
 
-The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Product development and packaging commands will be added as those applications are implemented.
+The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Native packaging, installation, and publication commands will be added only in the dedicated packaging slice.
 
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).

@@ -17,7 +17,6 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import javax.crypto.Cipher;
@@ -78,25 +77,16 @@ public class SecureCredentialPlugin extends Plugin {
         if (encoded == null) {
             throw new IllegalStateException("Enrollment credential is absent");
         }
-        ByteBuffer packed = ByteBuffer.wrap(Base64.decode(encoded, Base64.NO_WRAP));
-        if (packed.remaining() < Integer.BYTES) {
-            throw new IllegalArgumentException("Invalid encrypted credential");
-        }
-        int ivLength = packed.getInt();
-        if (ivLength < 12 || ivLength > 16 || packed.remaining() <= ivLength) {
-            throw new IllegalArgumentException("Invalid encrypted credential");
-        }
-        byte[] iv = new byte[ivLength];
-        packed.get(iv);
-        byte[] ciphertext = new byte[packed.remaining()];
-        packed.get(ciphertext);
+        CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(
+            Base64.decode(encoded, Base64.NO_WRAP)
+        );
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         SecretKey existing = existingKey();
         if (existing == null) {
             throw new IllegalStateException("Credential key is absent");
         }
-        cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, iv));
-        return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, payload.iv()));
+        return new String(cipher.doFinal(payload.ciphertext()), StandardCharsets.UTF_8);
     }
 
     private JSONObject request(String path, String method, String body) throws Exception {
@@ -196,10 +186,14 @@ public class SecureCredentialPlugin extends Plugin {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key());
             byte[] ciphertext = cipher.doFinal(credential.getBytes(StandardCharsets.UTF_8));
-            ByteBuffer packed = ByteBuffer.allocate(4 + cipher.getIV().length + ciphertext.length);
-            packed.putInt(cipher.getIV().length).put(cipher.getIV()).put(ciphertext);
             boolean stored = preferences().edit()
-                .putString(VALUE, Base64.encodeToString(packed.array(), Base64.NO_WRAP))
+                .putString(
+                    VALUE,
+                    Base64.encodeToString(
+                        CredentialEnvelope.pack(cipher.getIV(), ciphertext),
+                        Base64.NO_WRAP
+                    )
+                )
                 .commit();
             JSObject result = new JSObject();
             result.put("stored", stored);
@@ -220,25 +214,16 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         try {
-            ByteBuffer packed = ByteBuffer.wrap(Base64.decode(encoded, Base64.NO_WRAP));
-            if (packed.remaining() < Integer.BYTES) {
-                throw new IllegalArgumentException("Invalid encrypted credential");
-            }
-            int ivLength = packed.getInt();
-            if (ivLength < 12 || ivLength > 16 || packed.remaining() <= ivLength) {
-                throw new IllegalArgumentException("Invalid encrypted credential");
-            }
-            byte[] iv = new byte[ivLength];
-            packed.get(iv);
-            byte[] ciphertext = new byte[packed.remaining()];
-            packed.get(ciphertext);
+            CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(
+                Base64.decode(encoded, Base64.NO_WRAP)
+            );
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             SecretKey existing = existingKey();
             if (existing == null) {
                 throw new IllegalStateException("Credential key is absent");
             }
-            cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, iv));
-            result.put("decryptable", cipher.doFinal(ciphertext).length > 0);
+            cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, payload.iv()));
+            result.put("decryptable", cipher.doFinal(payload.ciphertext()).length > 0);
             call.resolve(result);
         } catch (Exception error) {
             result.put("decryptable", false);

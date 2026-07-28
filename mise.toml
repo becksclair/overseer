@@ -1,3 +1,158 @@
 [tools]
 bun = "1.3.14"
 java = "21.0.2"
+
+[tasks.bootstrap]
+description = "Seed worktree dependencies when available, then verify the locked Bun install"
+run = '''
+set -eu
+root="$MISE_PROJECT_ROOT"
+source_root="${CODEX_SOURCE_TREE_PATH:-}"
+
+command -v git >/dev/null 2>&1 || { echo "missing prerequisite: git" >&2; exit 1; }
+command -v cp >/dev/null 2>&1 || { echo "missing prerequisite: cp" >&2; exit 1; }
+
+if [ -n "$source_root" ] && [ "$source_root" != "$root" ] && [ -d "$source_root/node_modules" ] && [ ! -e "$root/node_modules" ]; then
+  source_git_root="$(git -C "$source_root" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ "$source_git_root" != "$source_root" ]; then
+    echo "refusing dependency seed: CODEX_SOURCE_TREE_PATH is not a Git checkout root" >&2
+    exit 1
+  fi
+  cp -a --reflink=auto -- "$source_root/node_modules" "$root/node_modules"
+fi
+
+bun install --frozen-lockfile
+mise run env:verify
+'''
+
+[tasks."env:verify"]
+description = "Validate pinned tools and required project-local dependencies"
+run = '''
+set -eu
+test "$(bun --version)" = "1.3.14" || { echo "Bun 1.3.14 is required" >&2; exit 1; }
+java -version 2>&1 | grep -q 'version "21\.' || { echo "Java 21 is required" >&2; exit 1; }
+test -d node_modules || { echo "missing project dependencies: run mise run bootstrap" >&2; exit 1; }
+test -x apps/desktop/node_modules/.bin/electron || { echo "missing Electron dependency: run mise run bootstrap" >&2; exit 1; }
+test -x apps/android/android/gradlew || { echo "missing Android Gradle wrapper" >&2; exit 1; }
+for command in ffmpeg pactl adb; do
+  command -v "$command" >/dev/null 2>&1 || { echo "missing system prerequisite: $command" >&2; exit 1; }
+done
+electron_path="${ELECTRON_EXECUTABLE:-/usr/bin/electron}"
+test -x "$electron_path" || { echo "missing live-harness Electron runtime: $electron_path" >&2; exit 1; }
+: "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK containing platform 36}"
+test -d "$ANDROID_HOME/platforms/android-36" || { echo "missing Android SDK platform 36" >&2; exit 1; }
+'''
+
+[tasks.check]
+description = "Run format, lint, typecheck, and the full deterministic test suite"
+run = "bun run check"
+
+[tasks.test]
+description = "Run the full deterministic test suite"
+run = "bun test"
+
+[tasks."test:focused"]
+description = "Run selected Bun tests; append paths or filters after --"
+run = "bun test"
+
+[tasks.lint]
+description = "Run oxlint with the repository configuration"
+run = "bun run lint"
+
+[tasks."format:check"]
+description = "Check formatting with oxfmt"
+run = "bun run format:check"
+
+[tasks.typecheck]
+description = "Run the native TypeScript workspace build"
+run = "bun run typecheck"
+
+[tasks.build]
+description = "Build all unpackaged production bundles"
+run = "bun run build"
+
+[tasks."daemon:dev"]
+description = "Run overseerd in this worktree on an explicitly selected port"
+run = '''
+set -eu
+: "${OVERSEER_PORT:?Set OVERSEER_PORT to a worktree-specific free port}"
+: "${OVERSEER_CONTROL_TOKEN:?Set OVERSEER_CONTROL_TOKEN}"
+: "${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
+export OVERSEER_PROJECT_DIR="$MISE_PROJECT_ROOT"
+export OVERSEER_DATABASE="${OVERSEER_DATABASE:-$MISE_PROJECT_ROOT/.overseer/overseer.sqlite}"
+bun run --cwd apps/control start
+'''
+
+[tasks."desktop:dev"]
+description = "Build and run the unpackaged Electron desktop against an explicit daemon URL"
+run = '''
+set -eu
+: "${OVERSEER_CONTROL_URL:?Set OVERSEER_CONTROL_URL to this worktree's daemon websocket URL}"
+: "${OVERSEER_CONTROL_TOKEN:?Set OVERSEER_CONTROL_TOKEN}"
+bun run --cwd apps/desktop start -- --user-data-dir="$MISE_PROJECT_ROOT/.overseer/electron-dev"
+'''
+
+[tasks."android:build"]
+description = "Sync and assemble the Android debug APK with Java 21"
+run = "bun run android:build"
+
+[tasks."android:test"]
+description = "Sync Android assets and run debug JVM unit tests"
+run = '''
+set -eu
+: "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK containing platform 36}"
+bun run android:sync
+./apps/android/android/gradlew -p apps/android/android testDebugUnitTest --console=plain
+'''
+
+[tasks."android:test:device"]
+description = "Run debug instrumentation tests on exactly one connected Android device"
+run = '''
+set -eu
+: "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK containing platform 36}"
+command -v adb >/dev/null 2>&1 || { echo "missing prerequisite: adb" >&2; exit 1; }
+device_count="$(adb devices | awk '$2 == "device" { count += 1 } END { print count + 0 }')"
+test "$device_count" -eq 1 || { echo "exactly one unlocked Android device is required" >&2; exit 1; }
+bun run android:sync
+./apps/android/android/gradlew -p apps/android/android connectedDebugAndroidTest --console=plain
+'''
+
+[tasks."android:run"]
+description = "Build, install, and launch the debug app on exactly one connected Android device"
+run = '''
+set -eu
+: "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK containing platform 36}"
+command -v adb >/dev/null 2>&1 || { echo "missing prerequisite: adb" >&2; exit 1; }
+device_count="$(adb devices | awk '$2 == "device" { count += 1 } END { print count + 0 }')"
+test "$device_count" -eq 1 || { echo "exactly one unlocked Android device is required" >&2; exit 1; }
+bun run android:install
+adb shell am start -n com.heliasar.overseer/.MainActivity
+'''
+
+[tasks.cleanup]
+description = "Remove only generated dependency and build output from a Codex worktree"
+run = '''
+set -eu
+test -n "${CODEX_WORKTREE_PATH:-}" || { echo "cleanup is restricted to a Codex worktree" >&2; exit 1; }
+test "$MISE_PROJECT_ROOT" = "$CODEX_WORKTREE_PATH" || { echo "refusing cleanup outside CODEX_WORKTREE_PATH" >&2; exit 1; }
+test "$MISE_PROJECT_ROOT" != "/" || { echo "refusing cleanup at filesystem root" >&2; exit 1; }
+rm -rf -- \
+  "$MISE_PROJECT_ROOT/node_modules" \
+  "$MISE_PROJECT_ROOT/apps/android/node_modules" \
+  "$MISE_PROJECT_ROOT/apps/control/node_modules" \
+  "$MISE_PROJECT_ROOT/apps/desktop/node_modules" \
+  "$MISE_PROJECT_ROOT/packages/opencode-operator/node_modules" \
+  "$MISE_PROJECT_ROOT/packages/protocol/node_modules" \
+  "$MISE_PROJECT_ROOT/packages/provider-openai/node_modules" \
+  "$MISE_PROJECT_ROOT/packages/session-core/node_modules" \
+  "$MISE_PROJECT_ROOT/apps/desktop/dist" \
+  "$MISE_PROJECT_ROOT/apps/android/dist" \
+  "$MISE_PROJECT_ROOT/apps/android/android/.gradle" \
+  "$MISE_PROJECT_ROOT/apps/android/android/app/build" \
+  "$MISE_PROJECT_ROOT/apps/android/android/build" \
+  "$MISE_PROJECT_ROOT/packages/protocol/dist" \
+  "$MISE_PROJECT_ROOT/packages/provider-gemini/dist" \
+  "$MISE_PROJECT_ROOT/packages/provider-openai/dist" \
+  "$MISE_PROJECT_ROOT/packages/opencode-operator/dist" \
+  "$MISE_PROJECT_ROOT/packages/session-core/dist"
+'''
