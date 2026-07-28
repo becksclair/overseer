@@ -50,6 +50,17 @@ type DesktopResult = {
     markerAbsentBeforeApproval: boolean;
     markerExistsAfterApproval: boolean;
   };
+  question?: {
+    accepted: number;
+    required: number;
+    responsesBeforeAnswer: number;
+    responses: number;
+    completed: number;
+    correlated: boolean;
+    answersPreserved: boolean;
+    structurePreserved: boolean;
+    ordered: boolean;
+  };
   stage?: string;
   error?: string;
 };
@@ -67,7 +78,8 @@ if (
   scenario !== "read-only-delegation" &&
   scenario !== "barge-in-delegation" &&
   scenario !== "backend-cancellation" &&
-  scenario !== "approval-delegation"
+  scenario !== "approval-delegation" &&
+  scenario !== "question-delegation"
 )
   throw new Error(`Unsupported voice scenario: ${scenario}`);
 const approvalMarker = join(
@@ -76,13 +88,15 @@ const approvalMarker = join(
   `approval-${process.pid}-${crypto.randomUUID()}`,
 );
 const prompt =
-  scenario === "approval-delegation"
-    ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
-    : scenario === "backend-cancellation"
-      ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
-      : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-        ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
-        : "What number comes immediately after seven? Answer briefly.";
+  scenario === "question-delegation"
+    ? "Ask the operator to run the operator question harness. Do not answer the question yourself."
+    : scenario === "approval-delegation"
+      ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
+      : scenario === "backend-cancellation"
+        ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
+        : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+          ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+          : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
@@ -376,13 +390,15 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
     .replaceAll(/[^A-Z0-9]+/g, " ")
     .trim();
   const matches =
-    scenario === "approval-delegation"
-      ? /(^| )APPROVED( |$)/.test(normalized)
-      : scenario === "backend-cancellation"
-        ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
-        : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-          ? /(^| )BUN( |$)/.test(normalized)
-          : /(^| )(EIGHT|8)( |$)/.test(normalized);
+    scenario === "question-delegation"
+      ? /(^| )QUESTION ANSWERED( |$)/.test(normalized)
+      : scenario === "approval-delegation"
+        ? /(^| )APPROVED( |$)/.test(normalized)
+        : scenario === "backend-cancellation"
+          ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
+          : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+            ? /(^| )BUN( |$)/.test(normalized)
+            : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
 }
 
@@ -472,17 +488,25 @@ try {
   await Bun.sleep(250);
 
   enterStage("start-control-service");
-  if (scenario === "approval-delegation") {
+  if (scenario === "approval-delegation" || scenario === "question-delegation") {
     const created = await openCodeClient.session.create({
       directory: process.cwd(),
-      title: "Overseer approval voice acceptance",
+      title:
+        scenario === "question-delegation"
+          ? "Overseer question voice acceptance"
+          : "Overseer approval voice acceptance",
       agent: "overseer",
       model: { providerID: "openai", id: "gpt-5.6-terra", variant: "low" },
-      metadata: { purpose: "overseer-disposable-approval-acceptance" },
+      metadata: {
+        purpose:
+          scenario === "question-delegation"
+            ? "overseer-disposable-question-acceptance"
+            : "overseer-disposable-approval-acceptance",
+      },
     });
     if (created.error || !created.data?.id)
       throw new Error(
-        `unable to create approval harness session: ${JSON.stringify(created.error)}`,
+        `unable to create interaction harness session: ${JSON.stringify(created.error)}`,
       );
     harnessSessionId = created.data.id;
     await writeFile(operatorState, `${JSON.stringify({ sessionID: harnessSessionId })}\n`, {
@@ -535,7 +559,11 @@ try {
   );
   const desktopResult = await waitForDesktopResult(
     desktop,
-    scenario === "backend-cancellation" || scenario === "approval-delegation" ? 180_000 : 90_000,
+    scenario === "backend-cancellation" ||
+      scenario === "approval-delegation" ||
+      scenario === "question-delegation"
+      ? 180_000
+      : 90_000,
   );
   if (!desktopResult.pass)
     throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
@@ -568,6 +596,7 @@ try {
         bargeIn: desktopResult.bargeIn,
         cancellation: desktopResult.cancellation,
         approval: desktopResult.approval,
+        question: desktopResult.question,
         audibleStop,
         sinkRouteAttempts,
         sinkInputsRouted: movedSinkInputs.size,

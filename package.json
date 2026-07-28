@@ -27,6 +27,7 @@
     "spike:desktop-barge-in": "OVERSEER_VOICE_SCENARIO=barge-in-delegation bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-cancellation": "OVERSEER_VOICE_SCENARIO=backend-cancellation bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-approval": "OVERSEER_VOICE_SCENARIO=approval-delegation bun run spikes/desktop-voice-loopback.ts",
+    "spike:desktop-question": "OVERSEER_VOICE_SCENARIO=question-delegation bun run spikes/desktop-voice-loopback.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android"

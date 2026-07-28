@@ -14,6 +14,8 @@ if (process.argv.includes("--fake-media")) {
 
 const controlSockets = new Map();
 const voiceHarnessEnabled = process.argv.includes("--voice-harness");
+const QUESTION_HARNESS_OPERATOR_INSTRUCTION =
+  "Use the question tool exactly once. Ask `Which target should the harness select?` with header `Target` and exactly two options: `Desktop` described as `KDE desktop app`, and `Android` described as `Mobile app`. Do not answer the question yourself. After the explicit answer arrives, immediately answer exactly OVERSEER_QUESTION_ANSWERED.";
 
 function approvalHarnessMarker() {
   return process.argv.find((argument) => argument.startsWith("--approval-marker="))?.slice(18);
@@ -24,6 +26,17 @@ function approvalHarnessOperatorInstruction() {
   return markerPath
     ? `Make exactly one tool call: use bash to run touch ${markerPath}. Do not call any tool before or after it and do not verify the result. Wait for explicit desktop approval; when that one tool returns, immediately answer exactly OVERSEER_APPROVED.`
     : undefined;
+}
+
+function questionHarnessOperatorInstruction() {
+  const scenario = process.argv
+    .find((argument) => argument.startsWith("--voice-scenario="))
+    ?.slice(17);
+  return scenario === "question-delegation" ? QUESTION_HARNESS_OPERATOR_INSTRUCTION : undefined;
+}
+
+function voiceHarnessOperatorInstruction() {
+  return approvalHarnessOperatorInstruction() ?? questionHarnessOperatorInstruction();
 }
 
 function settlePending(record, result) {
@@ -66,6 +79,7 @@ async function runVoiceHarness(window) {
     let bargeIn;
     let cancellation;
     let approvalResult;
+    let questionResult;
     if (scenario === "barge-in-delegation") {
       stage = "wait-for-active-delegated-speech";
       await waitForRenderer(
@@ -175,6 +189,49 @@ async function runVoiceHarness(window) {
         displayedPrompt,
       };
     }
+    if (scenario === "question-delegation") {
+      stage = "wait-for-operator-question";
+      await waitForRenderer(
+        window,
+        'document.querySelector("#question")?.dataset.visible === "true"',
+        30_000,
+      );
+      const responsesBeforeAnswer =
+        controlSockets
+          .get(window.webContents.id)
+          ?.commands?.filter((command) => command.type === "QuestionRespond").length ?? 0;
+      const rendered = await window.webContents.executeJavaScript(`({
+        fieldsets: document.querySelectorAll("#question-fields fieldset").length,
+        legend: document.querySelector("#question-fields legend")?.textContent ?? "",
+        prompt: document.querySelector("#question-fields p")?.textContent ?? "",
+        options: Array.from(document.querySelectorAll('#question-fields input[name="question-0"]')).map((input) => ({
+          value: input.value,
+          type: input.type,
+          text: input.parentElement?.textContent ?? "",
+        })),
+      })`);
+      await window.webContents.executeJavaScript(`(() => {
+        const choice = Array.from(document.querySelectorAll('#question-fields input[name="question-0"]'))
+          .find((input) => input.value === "Desktop");
+        if (!choice) throw new Error("Desktop question option was not rendered");
+        choice.checked = true;
+        document.querySelector("#question").requestSubmit();
+      })()`);
+      stage = "wait-for-question-completion";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Completed")',
+        60_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+      stage = "wait-for-spoken-question-result";
+      await waitForRenderer(
+        window,
+        'document.documentElement.dataset.operatorResultSpoken === "true"',
+        30_000,
+      );
+      questionResult = { responsesBeforeAnswer, rendered };
+    }
     if (scenario === "read-only-delegation" || scenario === "barge-in-delegation") {
       stage = "wait-for-operator-completion";
       await waitForRenderer(
@@ -191,7 +248,11 @@ async function runVoiceHarness(window) {
           30_000,
         );
       }
-    } else if (scenario !== "backend-cancellation" && scenario !== "approval-delegation") {
+    } else if (
+      scenario !== "backend-cancellation" &&
+      scenario !== "approval-delegation" &&
+      scenario !== "question-delegation"
+    ) {
       stage = "wait-for-agent-speech";
       await waitForRenderer(
         window,
@@ -218,6 +279,7 @@ async function runVoiceHarness(window) {
     const taskCompleted = events.filter((event) => event.type === "TaskCompleted");
     const taskCancelled = events.filter((event) => event.type === "TaskCancelled");
     const approvalsRequired = events.filter((event) => event.type === "TaskApprovalRequired");
+    const questionsRequired = events.filter((event) => event.type === "TaskQuestion");
     const commands = controlSockets.get(window.webContents.id)?.commands ?? [];
     const cancelCommands = [
       ...new Map(
@@ -230,6 +292,13 @@ async function runVoiceHarness(window) {
       ...new Map(
         commands
           .filter((command) => command.type === "ApprovalRespond")
+          .map((command) => [command.commandId, command]),
+      ).values(),
+    ];
+    const questionCommands = [
+      ...new Map(
+        commands
+          .filter((command) => command.type === "QuestionRespond")
           .map((command) => [command.commandId, command]),
       ).values(),
     ];
@@ -253,9 +322,10 @@ async function runVoiceHarness(window) {
     const delegationPass =
       (scenario !== "read-only-delegation" &&
         scenario !== "barge-in-delegation" &&
-        scenario !== "approval-delegation") ||
+        scenario !== "approval-delegation" &&
+        scenario !== "question-delegation") ||
       (delegation.accepted === 1 &&
-        (scenario === "approval-delegation"
+        (scenario === "approval-delegation" || scenario === "question-delegation"
           ? delegation.assistantFinal >= 1
           : delegation.assistantFinal === 1) &&
         delegation.completed === 1 &&
@@ -297,6 +367,65 @@ async function runVoiceHarness(window) {
         approvalResult.ordered &&
         approvalResult.markerAbsentBeforeApproval &&
         approvalResult.markerExistsAfterApproval);
+    if (scenario === "question-delegation") {
+      const questionEvent = questionsRequired[0];
+      const questionCommand = questionCommands[0];
+      const structured = questionEvent?.payload?.questions?.[0];
+      questionResult = {
+        ...questionResult,
+        accepted: taskAccepted.length,
+        required: questionsRequired.length,
+        responses: questionCommands.length,
+        completed: taskCompleted.length,
+        correlated:
+          typeof delegatedTaskId === "string" &&
+          questionEvent?.taskId === delegatedTaskId &&
+          questionCommand?.taskId === delegatedTaskId &&
+          questionCommand?.payload?.questionId === questionEvent?.payload?.questionId &&
+          taskCompleted[0]?.taskId === delegatedTaskId,
+        answersPreserved:
+          JSON.stringify(questionCommand?.payload?.answers) === JSON.stringify([["Desktop"]]),
+        structurePreserved:
+          structured?.header === "Target" &&
+          structured?.question === "Which target should the harness select?" &&
+          structured?.options?.length === 2 &&
+          structured.options[0]?.label === "Desktop" &&
+          structured.options[0]?.description === "KDE desktop app" &&
+          structured.options[1]?.label === "Android" &&
+          structured.options[1]?.description === "Mobile app" &&
+          questionResult.rendered?.fieldsets === 1 &&
+          questionResult.rendered?.legend === "Target" &&
+          questionResult.rendered?.prompt === "Which target should the harness select?" &&
+          JSON.stringify(questionResult.rendered?.options) ===
+            JSON.stringify([
+              {
+                value: "Desktop",
+                type: "radio",
+                text: "Desktop — KDE desktop app",
+              },
+              {
+                value: "Android",
+                type: "radio",
+                text: "Android — Mobile app",
+              },
+            ]),
+        ordered:
+          events.indexOf(taskAccepted[0]) < events.indexOf(questionEvent) &&
+          questionEvent?.receivedAt <= questionCommand?.sentAt &&
+          questionCommand?.sentAt <= taskCompleted[0]?.receivedAt,
+      };
+    }
+    const questionPass =
+      scenario !== "question-delegation" ||
+      (questionResult.accepted === 1 &&
+        questionResult.required === 1 &&
+        questionResult.responsesBeforeAnswer === 0 &&
+        questionResult.responses === 1 &&
+        questionResult.completed === 1 &&
+        questionResult.correlated &&
+        questionResult.answersPreserved &&
+        questionResult.structurePreserved &&
+        questionResult.ordered);
     if (scenario === "backend-cancellation") {
       const spokenAt = await window.webContents.executeJavaScript(
         "Number(document.documentElement.dataset.operatorResultSpokenAt)",
@@ -344,7 +473,7 @@ async function runVoiceHarness(window) {
         bargeInResult.operatorContinued === true);
     await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation, approval: approvalResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: rendererErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass, scenario, connectedMs, responseStartedMs, rendererErrors, delegation, bargeIn: bargeInResult, cancellation, approval: approvalResult, question: questionResult })}`,
     );
   } catch (error) {
     const diagnostics = await window.webContents
@@ -371,8 +500,22 @@ async function runVoiceHarness(window) {
         decision: command.payload?.decision,
         taskId: command.taskId,
       }));
+    const questionEvents = record?.events
+      ?.filter((event) => event.type === "TaskQuestion")
+      .map((event) => ({
+        questionId: event.payload?.questionId,
+        questions: event.payload?.questions,
+        taskId: event.taskId,
+      }));
+    const questionCommands = record?.commands
+      ?.filter((command) => command.type === "QuestionRespond")
+      .map((command) => ({
+        questionId: command.payload?.questionId,
+        answers: command.payload?.answers,
+        taskId: command.taskId,
+      }));
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: false, stage, error: String(error), diagnostics, eventTypes: record?.events?.map((event) => event.type), commandTypes: record?.commands?.map((command) => command.type), approvalEvents, approvalCommands })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: false, stage, error: String(error), diagnostics, eventTypes: record?.events?.map((event) => event.type), commandTypes: record?.commands?.map((command) => command.type), approvalEvents, approvalCommands, questionEvents, questionCommands })}`,
     );
   } finally {
     if (scenario === "approval-delegation") {
@@ -581,7 +724,7 @@ ipcMain.handle("control-send", (event, message) => {
   const record = controlSockets.get(event.sender.id);
   if (!record || record.socket.readyState !== WebSocketClient.OPEN)
     return { sent: false, reason: "control is disconnected" };
-  const harnessInstruction = approvalHarnessOperatorInstruction();
+  const harnessInstruction = voiceHarnessOperatorInstruction();
   const outgoing =
     voiceHarnessEnabled && message?.type === "TaskSteer" && harnessInstruction
       ? {
@@ -630,6 +773,9 @@ ipcMain.handle("openai-create-call", async (_event, sdp) => {
   const approvalHarnessInstruction = approvalMarker
     ? ` In this acceptance session, "create the approval harness marker" means delegate this exact instruction: make exactly one tool call, using bash to run touch ${approvalMarker}; do not call any tool before or after it and do not verify the result; wait for explicit desktop approval; when that one tool returns, immediately answer exactly OVERSEER_APPROVED.`
     : "";
+  const questionHarnessInstruction = questionHarnessOperatorInstruction()
+    ? ` In this acceptance session, "run the operator question harness" means delegate this exact instruction: ${QUESTION_HARNESS_OPERATOR_INSTRUCTION}`
+    : "";
   body.set("sdp", sdp);
   body.set(
     "session",
@@ -640,7 +786,8 @@ ipcMain.handle("openai-create-call", async (_event, sdp) => {
       audio: { output: { voice: "marin" } },
       instructions:
         "You are Overseer's low-latency voice presence. Converse naturally. For work requiring tools, project inspection, mutation, approval, or durable execution, call delegate_to_operator with a concise self-contained instruction. When the user explicitly asks to cancel the active delegated operator task, call cancel_operator_task. Do not interpret a speech interruption as task cancellation. Never claim delegated work completed or cancelled until its tool output says so." +
-        approvalHarnessInstruction,
+        approvalHarnessInstruction +
+        questionHarnessInstruction,
       tools: [
         {
           type: "function",

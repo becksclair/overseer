@@ -2,7 +2,7 @@
 
 `overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence while a dedicated OpenCode operator thread remains authoritative for consequential reasoning, tools, permissions, and task outcomes.
 
-> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, and codex-voice caller/listener acceptance. Read-only delegation, synthetic-utterance barge-in, explicit correlated backend cancellation, and one-time approval for a harmless mutation are proven end to end. Structured operator questions now have a durable reply contract, explicit desktop form, and live OpenCode proof; its assembled voice scenario and consult-assisted behavior remain before the KDE/OpenAI vertical is complete.
+> **Status:** the durable operator/control spine and first KDE desktop product shell are green. The desktop now combines the Codex-inspired voice orb, real OpenAI WebRTC media, authenticated task control, client-mediated operator delegation, and codex-voice caller/listener acceptance. Read-only delegation, synthetic-utterance barge-in, explicit correlated backend cancellation, one-time approval for a harmless mutation, and structured operator questions are proven end to end; consult-assisted behavior remains before the KDE/OpenAI vertical is complete.
 
 ## First workable slice
 
@@ -135,7 +135,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 1. ~~Freeze the observed environment and prove the OpenCode server/thread/approval contract.~~
 2. ~~Implement the versioned protocol, deterministic reducer, SQLite event ledger, replay, and deletion semantics.~~
-3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, automatic read-only and approval-gated mutating delegation, deterministic barge-in, explicit backend cancellation, and structured operator-question UI/contract are implemented; the assembled question and consult-assisted voice scenarios remain.
+3. Complete the KDE desktop OpenAI vertical. The product UI, media path, control integration, manual operator task, automatic read-only and approval-gated mutating delegation, deterministic barge-in, explicit backend cancellation, and structured operator questions are implemented and proven; the consult-assisted voice scenario remains.
 4. Prove and integrate the KDE desktop Gemini adapter, including deliberately reordered transcript events.
 5. Add history, QR enrollment, revocation, and verbatim approval UX.
 6. Complete both providers on a physical foreground Android device.
@@ -143,7 +143,7 @@ The protocol, session reducer, Gemini turn assembler, Android shell, and control
 
 Acceptance is staged: KDE/OpenAI first, foreground Android/OpenAI second, then Gemini on the established clients. Each vertical gets one bounded end-to-end task loop; platform-specific routing and interruption checks run when the corresponding live feature and hardware exist.
 
-The current checkpoint passes the full workspace check, every package build, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, and approval scenarios. The approval gate uses a disposable OpenCode session and ignored marker: it requires one verbatim provider approval, no mutation before the explicit desktop response, one correlated `ApprovalRespond`, mutation afterward, one durable completion, and transcribed spoken delivery. Voice has no approval tool or approval authority. A separate disposable OpenCode question proof confirms the pinned 1.18.7 `string[][]` reply shape, provider acknowledgement, and resumed operator completion using Terra/low on the normal tier.
+The current checkpoint passes the full workspace check, every package build, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, approval, and operator-question scenarios. The approval gate uses a disposable OpenCode session and ignored marker: it requires one verbatim provider approval, no mutation before the explicit desktop response, one correlated `ApprovalRespond`, mutation afterward, one durable completion, and transcribed spoken delivery. Voice has no approval tool or approval authority. The question gate uses a disposable Terra/low OpenCode session and requires one structured provider question, no answer before explicit form submission, one task- and question-correlated `QuestionRespond`, exact ordered `string[][]` answers, resumed completion, and transcribed spoken delivery. Voice has no question-response tool.
 
 ## Spike commands
 
@@ -155,6 +155,7 @@ bun run check
 bun run spike:environment
 bun run spike:opencode
 bun run spike:opencode-control
+bun run spike:opencode-question
 bun run spike:realtime
 bun run spike:openai-webrtc
 bun run spike:control-opencode
@@ -164,6 +165,7 @@ bun run spike:desktop-delegation
 bun run spike:desktop-barge-in
 bun run spike:desktop-cancellation
 bun run spike:desktop-approval
+bun run spike:desktop-question
 bun run android:build
 bun run android:install
 ```
