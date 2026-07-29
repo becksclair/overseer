@@ -13,6 +13,7 @@ export const GEMINI_LIVE_ENDPOINT =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 export const DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-3.1-flash-live-preview";
 export const MAX_GEMINI_SOCKET_BUFFER_BYTES = 512 * 1024;
+export const GEMINI_TURN_SETTLE_MS = 500;
 const MAX_BUFFERED_CONTROL_MESSAGES = 256;
 const textEncoder = new TextEncoder();
 
@@ -21,6 +22,7 @@ export type DesktopGeminiEvent =
   | { type: "reconnecting"; generation: number }
   | { type: "audio"; mimeType: string; data: string }
   | { type: "input-transcript" | "output-transcript"; text: string }
+  | { type: "turn-complete"; turnNumber: number }
   | { type: "interrupted" }
   | { type: "closed"; reconnectable: boolean; reason: string };
 
@@ -33,6 +35,7 @@ export interface DesktopGeminiHostOptions {
   socketFactory: GeminiLiveSocketFactory;
   sendControl(message: GeminiControlClientMessage): boolean;
   emit(event: DesktopGeminiEvent): void;
+  turnSettleMs?: number;
 }
 
 export function createBoundedGeminiSocket(
@@ -95,12 +98,18 @@ export class DesktopGeminiHost {
   readonly #runtime: GeminiLiveRuntime;
   readonly #sendControl: (message: GeminiControlClientMessage) => boolean;
   readonly #emit: (event: DesktopGeminiEvent) => void;
-  readonly #turnId: string;
+  readonly #logicalCallId: string;
+  readonly #turnSettleMs: number;
   readonly #queuedControl: GeminiControlClientMessage[] = [];
   #controlConnected = true;
   #controlEpoch: number;
   #closed = false;
   #reconnecting = false;
+  #turnNumber = 1;
+  #generationComplete = false;
+  #turnComplete = false;
+  #interrupted = false;
+  #releaseTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: DesktopGeminiHostOptions) {
     if (!options.sessionId.trim()) throw new Error("Gemini voice session ID is required");
@@ -110,7 +119,14 @@ export class DesktopGeminiHost {
     this.#controlEpoch = options.controlEpoch;
     this.#sendControl = options.sendControl;
     this.#emit = options.emit;
-    this.#turnId = `voice-${options.logicalCallId}`;
+    this.#logicalCallId = options.logicalCallId;
+    this.#turnSettleMs = options.turnSettleMs ?? GEMINI_TURN_SETTLE_MS;
+    if (
+      !Number.isInteger(this.#turnSettleMs) ||
+      this.#turnSettleMs < 0 ||
+      this.#turnSettleMs > 5_000
+    )
+      throw new Error("Gemini turn settle interval is invalid");
     this.#runtime = new GeminiLiveRuntime({
       logicalCallId: options.logicalCallId,
       url: buildGeminiLiveUrl(options.apiKey),
@@ -148,7 +164,7 @@ export class DesktopGeminiHost {
 
   sendAudio(audio: GeminiAudioChunk): void {
     if (this.#closed) throw new Error("Gemini host is closed");
-    this.#runtime.transport.sendAudio(this.#turnId, audio);
+    this.#runtime.transport.sendAudio(this.#currentTurnId(), audio);
   }
 
   acceptControlMessage(message: unknown): void {
@@ -159,6 +175,7 @@ export class DesktopGeminiHost {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#clearReleaseTimer();
     this.#runtime.close();
     this.#queuedControl.length = 0;
   }
@@ -177,15 +194,30 @@ export class DesktopGeminiHost {
     if (this.#closed && event.kind !== "closed") return;
     if (event.kind === "setup-complete") {
       this.#emit({ type: "ready", generation: this.#runtime.generation, resumed: event.resumed });
+      this.#scheduleTurnRelease();
       return;
     }
     if (event.kind === "input-transcript" || event.kind === "output-transcript") {
       this.#emit({ type: event.kind, text: event.text });
+      this.#scheduleTurnRelease(event.turn.turn);
+      return;
+    }
+    if (event.kind === "turn-released") {
+      this.#clearReleaseTimer();
+      this.#emit({ type: "turn-complete", turnNumber: this.#turnNumber });
+      this.#turnNumber += 1;
+      this.#generationComplete = false;
+      this.#turnComplete = false;
+      this.#interrupted = false;
       return;
     }
     if (event.kind === "server-content") {
       for (const audio of event.audio)
         this.#emit({ type: "audio", mimeType: audio.mimeType, data: audio.data });
+      this.#generationComplete ||= event.generationComplete;
+      this.#turnComplete ||= event.turnComplete;
+      this.#interrupted ||= event.interrupted;
+      this.#scheduleTurnRelease(event.turn.turn);
       if (event.interrupted) this.#emit({ type: "interrupted" });
       return;
     }
@@ -207,12 +239,14 @@ export class DesktopGeminiHost {
   async #resume(trigger: "go-away" | "transport-closed"): Promise<void> {
     if (this.#closed || this.#reconnecting) return;
     this.#reconnecting = true;
+    this.#clearReleaseTimer();
     this.#emit({ type: "reconnecting", generation: this.#runtime.generation });
     try {
       await this.#runtime.reconnect(trigger);
     } catch (error) {
       if (this.#closed) return;
       this.#closed = true;
+      this.#clearReleaseTimer();
       this.#emit({
         type: "closed",
         reconnectable: false,
@@ -220,6 +254,43 @@ export class DesktopGeminiHost {
       });
     } finally {
       this.#reconnecting = false;
+      this.#scheduleTurnRelease();
     }
+  }
+
+  #currentTurnId(): string {
+    return `voice-${this.#logicalCallId}-${this.#turnNumber}`;
+  }
+
+  #scheduleTurnRelease(turn = this.#currentTurnId()): void {
+    if (
+      this.#closed ||
+      this.#reconnecting ||
+      !this.#turnComplete ||
+      (!this.#generationComplete && !this.#interrupted) ||
+      turn !== this.#currentTurnId()
+    )
+      return;
+    this.#clearReleaseTimer();
+    this.#releaseTimer = setTimeout(() => {
+      this.#releaseTimer = undefined;
+      if (this.#closed || this.#reconnecting || turn !== this.#currentTurnId()) return;
+      try {
+        this.#runtime.transport.releaseTurn(turn);
+      } catch (error) {
+        this.#closed = true;
+        this.#runtime.close();
+        this.#emit({
+          type: "closed",
+          reconnectable: false,
+          reason: error instanceof Error ? error.message : "Gemini turn release failed",
+        });
+      }
+    }, this.#turnSettleMs);
+  }
+
+  #clearReleaseTimer(): void {
+    if (this.#releaseTimer !== undefined) clearTimeout(this.#releaseTimer);
+    this.#releaseTimer = undefined;
   }
 }

@@ -47,7 +47,7 @@ class FakeSocket implements GeminiLiveSocket {
   }
 }
 
-function fixture() {
+function fixture(turnSettleMs?: number) {
   const sockets: FakeSocket[] = [];
   const control: GeminiControlClientMessage[] = [];
   const events: DesktopGeminiEvent[] = [];
@@ -66,6 +66,7 @@ function fixture() {
       return true;
     },
     emit: (event) => events.push(event),
+    turnSettleMs,
   });
   return { host, sockets, control, events };
 }
@@ -119,6 +120,38 @@ describe("DesktopGeminiHost", () => {
     expect(value.control[0]?.type).toBe("gemini.transport.started");
   });
 
+  test("releases a completed turn after late transcript settling and advances once", async () => {
+    const value = fixture(5);
+    const socket = await ready(value);
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    socket.message({ serverContent: { generationComplete: true } });
+    socket.message({ serverContent: { turnComplete: true } });
+    await Bun.sleep(2);
+    socket.message({ serverContent: { outputTranscription: { text: "late" } } });
+    await Bun.sleep(10);
+    expect(value.events.filter((event) => event.type === "turn-complete")).toEqual([
+      { type: "turn-complete", turnNumber: 1 },
+    ]);
+
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AwQ=" });
+    socket.message({ serverContent: { generationComplete: true, turnComplete: true } });
+    await Bun.sleep(10);
+    expect(value.events.filter((event) => event.type === "turn-complete")).toEqual([
+      { type: "turn-complete", turnNumber: 1 },
+      { type: "turn-complete", turnNumber: 2 },
+    ]);
+  });
+
+  test("releases an explicitly interrupted terminal turn without generation completion", async () => {
+    const value = fixture(0);
+    const socket = await ready(value);
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    socket.message({ serverContent: { interrupted: true } });
+    socket.message({ serverContent: { turnComplete: true } });
+    await Bun.sleep(2);
+    expect(value.events).toContainEqual({ type: "turn-complete", turnNumber: 1 });
+  });
+
   test("validates renderer audio and bounds provider socket buffering", () => {
     expect(parseDesktopGeminiAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" })).toEqual({
       mimeType: "audio/pcm;rate=16000",
@@ -139,8 +172,10 @@ describe("DesktopGeminiHost", () => {
   });
 
   test("resumes only from a provider checkpoint and fences explicit close", async () => {
-    const value = fixture();
+    const value = fixture(5);
     const first = await ready(value);
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    first.message({ serverContent: { generationComplete: true, turnComplete: true } });
     first.message({ sessionResumptionUpdate: { resumable: true, newHandle: "checkpoint-1" } });
     first.emit("close", { code: 1006, reason: "drop", wasClean: false });
     await Bun.sleep(0);
@@ -156,6 +191,11 @@ describe("DesktopGeminiHost", () => {
       type: "gemini.transport.started",
       generation: 2,
     });
+    await Bun.sleep(10);
+    expect(value.events).toContainEqual({ type: "turn-complete", turnNumber: 1 });
+    const eventCount = value.events.length;
+    first.message({ serverContent: { outputTranscription: { text: "stale" } } });
+    expect(value.events).toHaveLength(eventCount);
     value.host.close();
     second?.emit("close", { code: 1006, reason: "late", wasClean: false });
     await Bun.sleep(0);

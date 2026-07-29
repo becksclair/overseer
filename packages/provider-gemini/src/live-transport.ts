@@ -106,6 +106,7 @@ export type GeminiLiveEvent =
   | { kind: "tool-call-cancellation"; ids: string[] }
   | { kind: "input-transcript"; turn: GeminiTurn; text: string }
   | { kind: "output-transcript"; turn: GeminiTurn; text: string }
+  | { kind: "turn-released"; turn: GeminiTurn }
   | {
       kind: "server-content";
       turn: GeminiTurn;
@@ -160,6 +161,36 @@ export interface GeminiLiveTransportOptions {
 }
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function decodeIncomingFrame(data: unknown): string {
+  if (typeof data === "string") {
+    if (textEncoder.encode(data).byteLength > GEMINI_LIVE_LIMITS.incomingFrameBytes) {
+      throw new GeminiLiveTransportError("frame-too-large", "Gemini frame exceeds the input limit");
+    }
+    return data;
+  }
+  const bytes =
+    data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : undefined;
+  if (!bytes) {
+    throw new GeminiLiveTransportError(
+      "protocol-error",
+      "Gemini frame must be text JSON or UTF-8 bytes",
+    );
+  }
+  if (bytes.byteLength > GEMINI_LIVE_LIMITS.incomingFrameBytes) {
+    throw new GeminiLiveTransportError("frame-too-large", "Gemini frame exceeds the input limit");
+  }
+  try {
+    return textDecoder.decode(bytes);
+  } catch {
+    throw new GeminiLiveTransportError("protocol-error", "Gemini binary frame is not valid UTF-8");
+  }
+}
 
 function isSetupComplete(value: unknown): boolean {
   return value === null || (isRecord(value) && Object.keys(value).length === 0);
@@ -318,7 +349,9 @@ export class GeminiLiveTransport {
     }
     this.#turnSnapshots.delete(turn);
     this.#activeTurn = undefined;
-    return { ...snapshot };
+    const released = { ...snapshot };
+    this.#onEvent({ kind: "turn-released", turn: released });
+    return released;
   }
 
   close(code = 1000, reason = "client closed"): void {
@@ -374,16 +407,7 @@ export class GeminiLiveTransport {
   #acceptMessage(data: unknown, epoch: number, resumed: boolean): void {
     if (epoch !== this.#socketEpoch || this.#state === "closed" || this.#state === "failed") return;
     try {
-      if (typeof data !== "string") {
-        throw new GeminiLiveTransportError("protocol-error", "Gemini frame must be text JSON");
-      }
-      if (textEncoder.encode(data).byteLength > GEMINI_LIVE_LIMITS.incomingFrameBytes) {
-        throw new GeminiLiveTransportError(
-          "frame-too-large",
-          "Gemini frame exceeds the input limit",
-        );
-      }
-      const value = JSON.parse(data) as unknown;
+      const value = JSON.parse(decodeIncomingFrame(data)) as unknown;
       if (!isRecord(value)) {
         throw new GeminiLiveTransportError("protocol-error", "Gemini frame must be an object");
       }

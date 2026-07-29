@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  assertGeminiConversationEvidence,
+  geminiEvidencePassed,
   parseGeminiEvidence,
   patchDesktopForGeminiEvidence,
   waitForGeminiEvidenceCompletion,
@@ -27,7 +29,50 @@ describe("Gemini KDE evidence supervision", () => {
     expect(patched).toContain('"render-process-gone"');
     expect(patched).toContain('kind: "watchdog"');
     expect(patched).toContain('kind: "operation-complete"');
+    expect(patched).toContain("row.errorCode");
+    expect(patched).toContain('"turn-released"');
     expect(patched).toContain("appendFileSync");
+  });
+
+  test("requires two sanitized completed audio turns", () => {
+    let elapsedMs = 0;
+    const rows = [
+      { kind: "setup-complete" },
+      { kind: "input-transcript" },
+      { kind: "output-transcript" },
+      { kind: "server-content", generationComplete: true, audioChunks: 1 },
+      { kind: "server-content", turnComplete: true },
+      { kind: "turn-released" },
+      { kind: "input-transcript" },
+      { kind: "output-transcript" },
+      { kind: "server-content", generationComplete: true, audioChunks: 1 },
+      { kind: "server-content", turnComplete: true },
+      { kind: "turn-released" },
+    ].map((row, index) => {
+      elapsedMs += row.kind === "turn-released" ? 500 : 1;
+      return Object.assign({ sequence: index + 1, recordedAtMs: 1, elapsedMs, kindCount: 1 }, row);
+    });
+    expect(() => assertGeminiConversationEvidence(rows)).not.toThrow();
+    expect(() => assertGeminiConversationEvidence(rows.slice(0, -1))).toThrow("two completed");
+
+    const borrowedEvidence = rows.filter(
+      (row, index) =>
+        index < 6 ||
+        !["input-transcript", "output-transcript"].includes(row.kind) ||
+        (row.kind === "server-content" && (row.audioChunks ?? 0) === 0),
+    );
+    expect(() => assertGeminiConversationEvidence(borrowedEvidence)).toThrow(
+      "incomplete audio turn",
+    );
+  });
+
+  test("fails the result when sanitized cleanup evidence is not clean", () => {
+    const sentinel = "secret-provider-error";
+    const cleanupErrors = ["operator-session-cleanup-failed"];
+    expect(cleanupErrors.join(" ")).not.toContain(sentinel);
+    expect(geminiEvidencePassed(undefined, cleanupErrors)).toBeFalse();
+    expect(geminiEvidencePassed("evidence-driver-failed", [])).toBeFalse();
+    expect(geminiEvidencePassed(undefined, [])).toBeTrue();
   });
 
   test("completes from the durable marker while a descendant retains process pipes", async () => {
@@ -64,6 +109,11 @@ describe("Gemini KDE evidence supervision", () => {
     expect(() => parseGeminiEvidence('{"kind":"operation-complete","content":"no"}\n')).toThrow(
       "malformed",
     );
+    expect(() =>
+      parseGeminiEvidence(
+        `${JSON.stringify({ sequence: 1, recordedAtMs: Date.now(), elapsedMs: 1, kind: "error", kindCount: 1, errorCode: "raw-provider-text" })}\n`,
+      ),
+    ).toThrow("malformed");
     const root = await mkdtemp(join(tmpdir(), "gemini-evidence-failure-"));
     temporaryPaths.push(root);
     const failedPath = join(root, "failed.jsonl");

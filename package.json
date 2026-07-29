@@ -32,6 +32,7 @@
     "spike:desktop-question": "OVERSEER_VOICE_SCENARIO=question-delegation bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-steering": "OVERSEER_VOICE_SCENARIO=active-steering bun run spikes/desktop-voice-loopback.ts",
     "spike:desktop-settings": "OVERSEER_VOICE_SCENARIO=settings-acceptance bun run spikes/desktop-voice-loopback.ts",
+    "spike:desktop-gemini": "bun run spikes/gemini-kde-evidence.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android"

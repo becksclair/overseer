@@ -505,6 +505,8 @@ window.overseer.gemini.onEvent((raw) => {
       entry("You", event.text);
     } else if (event.type === "output-transcript" && event.text) {
       entry("Voice", event.text);
+    } else if (event.type === "turn-complete") {
+      if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
       stopGeminiPlayback();
       setActivity("listening");

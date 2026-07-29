@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import { buildDesktopArtifacts } from "../scripts/build-desktop.ts";
+import { GEMINI_TURN_SETTLE_MS } from "../apps/desktop/src/gemini-main-host.ts";
 import { resolveCurrentKdeSessionEnvironment } from "./kde-session-environment.ts";
 
 export type GeminiEvidenceRecord = {
@@ -24,6 +25,14 @@ export type GeminiEvidenceRecord = {
   hasHandle?: boolean;
   explicit?: boolean;
   closeCode?: number;
+  errorCode?: "socket-error" | "protocol-error" | "ambiguous-send" | "unknown";
+  protocolCategory?:
+    | "frame-not-text"
+    | "unsupported-message-shape"
+    | "setup-malformed"
+    | "setup-duplicate"
+    | "message-before-setup"
+    | "other";
 };
 
 const allowedEvidenceFields = new Set([
@@ -43,6 +52,8 @@ const allowedEvidenceFields = new Set([
   "hasHandle",
   "explicit",
   "closeCode",
+  "errorCode",
+  "protocolCategory",
 ]);
 const evidenceKinds = new Set([
   "main-start",
@@ -58,13 +69,14 @@ const evidenceKinds = new Set([
   "input-transcript",
   "output-transcript",
   "server-content",
+  "turn-released",
   "session-resumption",
   "go-away",
   "closed",
   "error",
   "unknown-event",
 ]);
-const failureKinds = new Set(["did-fail-load", "render-process-gone", "watchdog"]);
+const failureKinds = new Set(["did-fail-load", "render-process-gone", "watchdog", "error"]);
 
 export function parseGeminiEvidence(text: string): GeminiEvidenceRecord[] {
   const records = text
@@ -95,11 +107,95 @@ export function parseGeminiEvidence(text: string): GeminiEvidenceRecord[] {
       ].some((value) => value !== undefined && typeof value !== "boolean") ||
       [record.audioChunks, record.calls, record.ids, record.closeCode].some(
         (value) => value !== undefined && (!Number.isInteger(value) || value < 0),
-      )
+      ) ||
+      (record.errorCode !== undefined &&
+        !["socket-error", "protocol-error", "ambiguous-send", "unknown"].includes(
+          record.errorCode,
+        )) ||
+      (record.protocolCategory !== undefined &&
+        ![
+          "frame-not-text",
+          "unsupported-message-shape",
+          "setup-malformed",
+          "setup-duplicate",
+          "message-before-setup",
+          "other",
+        ].includes(record.protocolCategory))
     )
       throw new Error("Gemini evidence ledger is malformed");
   }
   return records;
+}
+
+export function assertGeminiConversationEvidence(records: GeminiEvidenceRecord[]): void {
+  const count = (kind: string) => records.filter((record) => record.kind === kind).length;
+  let generationComplete = false;
+  let turnComplete = false;
+  let interrupted = false;
+  let inputTranscripts = 0;
+  let outputTranscripts = 0;
+  let audioChunks = 0;
+  let qualifyingEventAt: number | undefined;
+  let qualifiedReleases = 0;
+  for (const record of records) {
+    if (record.kind === "input-transcript") inputTranscripts += 1;
+    if (record.kind === "output-transcript") outputTranscripts += 1;
+    if (record.kind === "server-content") {
+      generationComplete ||= record.generationComplete === true;
+      turnComplete ||= record.turnComplete === true;
+      interrupted ||= record.interrupted === true;
+      audioChunks += record.audioChunks ?? 0;
+    }
+    if (
+      qualifyingEventAt !== undefined &&
+      (record.kind === "server-content" ||
+        record.kind === "input-transcript" ||
+        record.kind === "output-transcript")
+    ) {
+      if (record.elapsedMs - qualifyingEventAt > GEMINI_TURN_SETTLE_MS + 500)
+        throw new Error("Gemini evidence did not release its completed turn in time");
+      qualifyingEventAt = record.elapsedMs;
+    }
+    if (turnComplete && (generationComplete || interrupted)) {
+      qualifyingEventAt ??= record.elapsedMs;
+    }
+    if (record.kind === "turn-released") {
+      const settleElapsed =
+        qualifyingEventAt === undefined ? -1 : record.elapsedMs - qualifyingEventAt;
+      if (settleElapsed < GEMINI_TURN_SETTLE_MS || settleElapsed > GEMINI_TURN_SETTLE_MS + 500)
+        throw new Error("Gemini evidence released outside its completed turn boundary");
+      if (
+        inputTranscripts < 1 ||
+        outputTranscripts < 1 ||
+        audioChunks < 1 ||
+        !turnComplete ||
+        (!generationComplete && !interrupted)
+      )
+        throw new Error("Gemini evidence released an incomplete audio turn");
+      qualifiedReleases += 1;
+      generationComplete = false;
+      turnComplete = false;
+      interrupted = false;
+      inputTranscripts = 0;
+      outputTranscripts = 0;
+      audioChunks = 0;
+      qualifyingEventAt = undefined;
+    }
+  }
+  if (
+    count("setup-complete") !== 1 ||
+    qualifiedReleases < 2 ||
+    count("error") > 0 ||
+    count("unknown-event") > 0
+  )
+    throw new Error("Gemini evidence did not prove two completed audio turns");
+}
+
+export function geminiEvidencePassed(
+  failure: string | undefined,
+  cleanupErrors: readonly string[],
+): boolean {
+  return failure === undefined && cleanupErrors.length === 0;
 }
 
 export async function waitForGeminiEvidenceCompletion(options: {
@@ -143,8 +239,14 @@ export async function waitForGeminiEvidenceCompletion(options: {
 
 /* oxlint-disable no-useless-escape -- Quotes cross the generated CommonJS source boundary. */
 export function patchDesktopForGeminiEvidence(source: string): string {
-  const recorder = `\nvar __overseerGeminiEvidenceFile = process.env.OVERSEER_GEMINI_EVIDENCE_FILE;\nvar __overseerGeminiEvidenceStartedAt = Date.now();\nvar __overseerGeminiEvidenceFast = process.env.OVERSEER_GEMINI_EVIDENCE_FAST === \"1\";\nvar __overseerGeminiWatchdogMs = __overseerGeminiEvidenceFast ? 3000 : 60000;\nvar __overseerGeminiStartMs = __overseerGeminiEvidenceFast ? 100 : 250;\nvar __overseerGeminiEndMs = __overseerGeminiEvidenceFast ? 1000 : 50000;\nvar __overseerGeminiCompleteMs = __overseerGeminiEvidenceFast ? 1200 : 52000;\nvar __overseerGeminiEvidenceSequence = 0;\nvar __overseerGeminiEvidenceCounts = Object.create(null);\nfunction __overseerRecordGeminiEvidence(event) {\n  if (!__overseerGeminiEvidenceFile) return;\n  var __allowedKinds = ["main-start", "create-window", "did-finish-load", "did-fail-load", "render-process-gone", "watchdog", "operation-complete", "setup-complete", "tool-call", "tool-call-cancellation", "input-transcript", "output-transcript", "server-content", "session-resumption", "go-away", "closed", "error"];\n  var kind = __allowedKinds.includes(event.kind) ? event.kind : "unknown-event";\n  var kindCount = (__overseerGeminiEvidenceCounts[kind] ?? 0) + 1;\n  __overseerGeminiEvidenceCounts[kind] = kindCount;\n  var recordedAtMs = Date.now();\n  var row = { sequence: ++__overseerGeminiEvidenceSequence, recordedAtMs, elapsedMs: recordedAtMs - __overseerGeminiEvidenceStartedAt, kind, kindCount };\n  if (kind === \"setup-complete\") row.resumed = event.resumed === true;\n  if (kind === \"server-content\") { row.turnComplete = event.turnComplete === true; row.generationComplete = event.generationComplete === true; row.interrupted = event.interrupted === true; row.audioChunks = Array.isArray(event.audio) ? event.audio.length : 0; }\n  if (kind === \"tool-call\") row.calls = Array.isArray(event.calls) ? event.calls.length : 0;\n  if (kind === \"tool-call-cancellation\") row.ids = Array.isArray(event.ids) ? event.ids.length : 0;\n  if (kind === \"session-resumption\") { row.resumable = event.resumable === true; row.hasHandle = typeof event.newHandle === \"string\" && event.newHandle.length > 0; }\n  if (kind === \"closed\") { row.explicit = event.explicit === true; if (Number.isInteger(event.code)) row.closeCode = event.code; }\n  require(\"node:fs\").appendFileSync(__overseerGeminiEvidenceFile, JSON.stringify(row) + \"\\n\", { mode: 384 });\n}\n__overseerRecordGeminiEvidence({ kind: \"main-start\" });\n`;
-  let patched = `${recorder}${source}`;
+  const recorder = `\nvar __overseerGeminiEvidenceFile = process.env.OVERSEER_GEMINI_EVIDENCE_FILE;\nvar __overseerGeminiEvidenceStartedAt = Date.now();\nvar __overseerGeminiEvidenceFast = process.env.OVERSEER_GEMINI_EVIDENCE_FAST === \"1\";\nvar __overseerGeminiWatchdogMs = __overseerGeminiEvidenceFast ? 3000 : 60000;\nvar __overseerGeminiStartMs = __overseerGeminiEvidenceFast ? 100 : 250;\nvar __overseerGeminiEndMs = __overseerGeminiEvidenceFast ? 1000 : 50000;\nvar __overseerGeminiCompleteMs = __overseerGeminiEvidenceFast ? 1200 : 52000;\nvar __overseerGeminiEvidenceSequence = 0;\nvar __overseerGeminiEvidenceCounts = Object.create(null);\nfunction __overseerRecordGeminiEvidence(event) {\n  if (!__overseerGeminiEvidenceFile) return;\n  var __allowedKinds = ["main-start", "create-window", "did-finish-load", "did-fail-load", "render-process-gone", "watchdog", "operation-complete", "setup-complete", "tool-call", "tool-call-cancellation", "input-transcript", "output-transcript", "server-content", "session-resumption", "go-away", "closed", "error"];\n  var kind = __allowedKinds.includes(event.kind) ? event.kind : "unknown-event";\n  var kindCount = (__overseerGeminiEvidenceCounts[kind] ?? 0) + 1;\n  __overseerGeminiEvidenceCounts[kind] = kindCount;\n  var recordedAtMs = Date.now();\n  var row = { sequence: ++__overseerGeminiEvidenceSequence, recordedAtMs, elapsedMs: recordedAtMs - __overseerGeminiEvidenceStartedAt, kind, kindCount };\n  if (kind === \"setup-complete\") row.resumed = event.resumed === true;\n  if (kind === \"server-content\") { row.turnComplete = event.turnComplete === true; row.generationComplete = event.generationComplete === true; row.interrupted = event.interrupted === true; row.audioChunks = Array.isArray(event.audio) ? event.audio.length : 0; }\n  if (kind === \"tool-call\") row.calls = Array.isArray(event.calls) ? event.calls.length : 0;\n  if (kind === \"tool-call-cancellation\") row.ids = Array.isArray(event.ids) ? event.ids.length : 0;\n  if (kind === \"session-resumption\") { row.resumable = event.resumable === true; row.hasHandle = typeof event.newHandle === \"string\" && event.newHandle.length > 0; }\n  if (kind === \"closed\") { row.explicit = event.explicit === true; if (Number.isInteger(event.code)) row.closeCode = event.code; }\n  if (kind === \"error\") {\n    row.errorCode = [\"socket-error\", \"protocol-error\", \"ambiguous-send\"].includes(event.code) ? event.code : \"unknown\";\n    if (event.code === \"protocol-error\") {\n      var __protocolCategories = new Map([[\"Gemini frame must be text JSON\", \"frame-not-text\"], [\"Gemini frame must contain exactly one supported message type\", \"unsupported-message-shape\"], [\"Gemini setup completion is malformed\", \"setup-malformed\"], [\"Duplicate Gemini setup completion\", \"setup-duplicate\"], [\"Gemini application message arrived before setup completion\", \"message-before-setup\"]]);\n      row.protocolCategory = __protocolCategories.get(event.message) ?? \"other\";\n    }\n  }\n  require(\"node:fs\").appendFileSync(__overseerGeminiEvidenceFile, JSON.stringify(row) + \"\\n\", { mode: 384 });\n}\n__overseerRecordGeminiEvidence({ kind: \"main-start\" });\n`;
+  const releaseAwareRecorder = recorder.replace(
+    '"server-content", "session-resumption"',
+    '"server-content", "turn-released", "session-resumption"',
+  );
+  if (releaseAwareRecorder === recorder)
+    throw new Error("Gemini evidence turn-release hook is absent");
+  let patched = `${releaseAwareRecorder}${source}`;
   const createNeedle = "function createWindow() {\n";
   if (!patched.includes(createNeedle)) throw new Error("Electron createWindow hook is absent");
   patched = patched.replace(
@@ -390,6 +492,7 @@ async function main(): Promise<void> {
       evidencePath,
       timeoutMs: 65_000,
     });
+    assertGeminiConversationEvidence(records);
   } catch (error) {
     failure =
       error instanceof Error && error.message.includes("timed out")
@@ -399,12 +502,8 @@ async function main(): Promise<void> {
       .then((text) => (text.endsWith("\n") ? parseGeminiEvidence(text) : []))
       .catch(() => []);
   } finally {
-    await stopChild(desktop, "SIGTERM").catch((error) =>
-      cleanupErrors.push(`desktop:${String(error)}`),
-    );
-    await stopChild(control, "SIGTERM").catch((error) =>
-      cleanupErrors.push(`control:${String(error)}`),
-    );
+    await stopChild(desktop, "SIGTERM").catch(() => cleanupErrors.push("desktop-cleanup-failed"));
+    await stopChild(control, "SIGTERM").catch(() => cleanupErrors.push("control-cleanup-failed"));
     try {
       const database = new Database(databasePath, { readonly: true });
       try {
@@ -417,7 +516,9 @@ async function main(): Promise<void> {
       } finally {
         database.close();
       }
-    } catch {}
+    } catch {
+      cleanupErrors.push("operator-session-discovery-failed");
+    }
     for (const sessionID of operatorSessions) {
       try {
         await openCodeClient.session.abort({ directory: process.cwd(), sessionID });
@@ -426,8 +527,8 @@ async function main(): Promise<void> {
         await openCodeClient.session.delete({ directory: process.cwd(), sessionID });
         const verified = await openCodeClient.session.get({ directory: process.cwd(), sessionID });
         if (!verified.error) cleanupErrors.push("operator-session-still-present");
-      } catch (error) {
-        cleanupErrors.push(`operator-session-cleanup:${String(error)}`);
+      } catch {
+        cleanupErrors.push("operator-session-cleanup-failed");
       }
     }
     if (sinkModule) {
@@ -448,11 +549,17 @@ async function main(): Promise<void> {
   console.log(
     JSON.stringify(
       {
-        pass: failure === undefined,
+        pass: geminiEvidencePassed(failure, cleanupErrors),
         failure,
         events: records,
         counts,
         utteranceCount: 2,
+        resolvedSession: {
+          display: Boolean(graphicalEnvironment.DISPLAY),
+          wayland: Boolean(graphicalEnvironment.WAYLAND_DISPLAY),
+          runtime: Boolean(graphicalEnvironment.XDG_RUNTIME_DIR),
+          authority: Boolean(graphicalEnvironment.XAUTHORITY),
+        },
         cleanupErrors,
       },
       null,

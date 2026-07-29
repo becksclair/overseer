@@ -48,6 +48,10 @@ class FakeSocket implements GeminiLiveSocket {
     for (const listener of this.#messageListeners) listener({ data });
   }
 
+  raw(data: unknown): void {
+    for (const listener of this.#messageListeners) listener({ data });
+  }
+
   closeFromProvider(event: GeminiSocketCloseEvent = {}): void {
     for (const listener of this.#closeListeners) listener(event);
   }
@@ -128,6 +132,32 @@ describe("GeminiLiveTransport", () => {
     await connecting;
     expect(testHarness.transport.state).toBe("ready");
     expect(testHarness.events).toEqual([{ kind: "setup-complete", resumed: false }]);
+  });
+
+  test("accepts bounded UTF-8 provider frames and rejects malformed binary input", async () => {
+    const binaryHarness = harness();
+    const connecting = binaryHarness.transport.connect();
+    const binarySocket = binaryHarness.sockets[0]!;
+    binarySocket.open();
+    binarySocket.raw(new TextEncoder().encode(JSON.stringify({ setupComplete: {} })));
+    await connecting;
+    expect(binaryHarness.transport.state).toBe("ready");
+
+    const invalidHarness = harness();
+    const invalidConnecting = invalidHarness.transport.connect();
+    const invalidSocket = invalidHarness.sockets[0]!;
+    invalidSocket.open();
+    invalidSocket.raw(new Uint8Array([0xff]));
+    await expect(invalidConnecting).rejects.toThrow("valid UTF-8");
+    expect(invalidHarness.transport.state).toBe("failed");
+
+    const oversizedHarness = harness();
+    const oversizedConnecting = oversizedHarness.transport.connect();
+    const oversizedSocket = oversizedHarness.sockets[0]!;
+    oversizedSocket.open();
+    oversizedSocket.raw(new Uint8Array(GEMINI_LIVE_LIMITS.incomingFrameBytes + 1));
+    await expect(oversizedConnecting).rejects.toThrow("input limit");
+    expect(oversizedHarness.transport.state).toBe("failed");
   });
 
   test("sends bounded client content and provider-native realtime audio", async () => {
@@ -286,6 +316,7 @@ describe("GeminiLiveTransport", () => {
     });
     expect(testHarness.transport.retainedTurns).toBe(0);
     expect(testHarness.transport.activeTurn).toBeUndefined();
+    expect(testHarness.events.at(-1)).toEqual({ kind: "turn-released", turn: released });
     const firstServer = testHarness.events.find((event) => event.kind === "server-content");
     expect(firstServer).toMatchObject({
       kind: "server-content",
