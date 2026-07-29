@@ -767,10 +767,6 @@ function closeControl(webContentsId) {
     record.socket.close(1000, "client closed");
 }
 
-function selectedVoiceProvider() {
-  return geminiCoordinator.provider;
-}
-
 function closeGemini(webContentsId) {
   geminiCoordinator.close(webContentsId);
 }
@@ -931,6 +927,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
     typeof bootstrap.sessionId !== "string" ||
     !bootstrap.sessionId ||
+    (bootstrap.provider !== "openai" && bootstrap.provider !== "gemini") ||
     typeof bootstrap.clientId !== "string" ||
     !bootstrap.clientId ||
     !Number.isInteger(bootstrap.afterSequence) ||
@@ -996,7 +993,11 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       if (pending) {
         clearTimeout(pending.timer);
         record.pending.delete(message.commandId);
-        pending.resolve({ sent: true, duplicate: message.duplicate === true });
+        pending.resolve({
+          sent: true,
+          duplicate: message.duplicate === true,
+          outcome: message.outcome,
+        });
       }
     } else if (message?.type === "error" && record.pending.size === 1) {
       const [commandId, pending] = record.pending.entries().next().value;
@@ -1042,7 +1043,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         JSON.stringify({
           type: bootstrap.mode,
           sessionId: bootstrap.sessionId,
-          provider: selectedVoiceProvider(),
+          provider: bootstrap.provider,
           owner: "desktop",
           afterSequence: bootstrap.afterSequence,
         }),
@@ -1143,6 +1144,30 @@ ipcMain.handle("settings-session-patch", (_event, sessionId, body) => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+});
+
+ipcMain.handle("history-catalog", () => controlHttpRequest("/v1/sessions"));
+ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
+  if (typeof clientId !== "string" || !clientId)
+    return { available: false, reason: "invalid client id" };
+  return controlHttpRequest("/v1/history/deletion-previews", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Client-Id": clientId },
+    body: JSON.stringify({ scope }),
+  });
+});
+ipcMain.handle("history-deletion-retry", (_event, clientId, deletionOperationId) => {
+  if (
+    typeof clientId !== "string" ||
+    !clientId ||
+    typeof deletionOperationId !== "string" ||
+    !deletionOperationId
+  )
+    return { available: false, reason: "invalid deletion retry identity" };
+  return controlHttpRequest(
+    `/v1/history/deletion-operations/${encodeURIComponent(deletionOperationId)}/retry`,
+    { method: "POST", headers: { "X-Client-Id": clientId } },
+  );
 });
 
 ipcMain.handle("openai-end-call", (_event, identity) => {

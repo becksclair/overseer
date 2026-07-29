@@ -1,6 +1,9 @@
 import type { GeminiControlClientMessage } from "@overseer/protocol";
 import type { GeminiLiveSocketFactory } from "@overseer/provider-gemini";
-import { resolveVoiceProviderConfiguration } from "./desktop-host-policy.ts";
+import {
+  resolveGeminiProviderConfiguration,
+  resolveVoiceProviderConfiguration,
+} from "./desktop-host-policy.ts";
 import {
   DesktopGeminiHost,
   parseDesktopGeminiAudio,
@@ -53,10 +56,6 @@ export class DesktopGeminiCoordinator {
     this.#options = options;
   }
 
-  get provider(): "openai" | "gemini" {
-    return resolveVoiceProviderConfiguration(this.#options.environment).provider;
-  }
-
   publicConfiguration():
     | { provider: "openai"; available: true }
     | { provider: "gemini"; available: true; model: string }
@@ -77,11 +76,8 @@ export class DesktopGeminiCoordinator {
     inputIdentity: unknown,
   ): Promise<{ available: true } | { available: false; reason: string }> {
     try {
-      const configuration = resolveVoiceProviderConfiguration(this.#options.environment);
-      if (configuration.provider !== "gemini" || !configuration.available)
-        return configuration.provider === "gemini"
-          ? configuration
-          : { available: false, reason: "Gemini provider is not selected" };
+      const configuration = resolveGeminiProviderConfiguration(this.#options.environment);
+      if (!configuration.available) return configuration;
       const identity = parseIdentity(inputIdentity);
       const current = this.#options.currentControlIdentity(target.id);
       if (

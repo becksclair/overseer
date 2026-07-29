@@ -5,6 +5,21 @@ export type VoiceProviderConfiguration =
   | { provider: "gemini"; available: false; reason: string }
   | { provider: "gemini"; available: true; apiKey: string; model: string };
 
+export type GeminiProviderConfiguration =
+  | { available: false; reason: string }
+  | { available: true; apiKey: string; model: string };
+
+export function resolveGeminiProviderConfiguration(
+  environment: NodeJS.ProcessEnv,
+): GeminiProviderConfiguration {
+  const apiKey = environment.GEMINI_API_KEY ?? environment.GOOGLE_GENERATIVE_AI_API_KEY;
+  if (!apiKey) return { available: false, reason: "Gemini API key is absent" };
+  const model = environment.OVERSEER_GEMINI_MODEL ?? DEFAULT_GEMINI_LIVE_MODEL;
+  if (model !== DEFAULT_GEMINI_LIVE_MODEL)
+    return { available: false, reason: "Gemini Live model is unsupported" };
+  return { available: true, apiKey, model };
+}
+
 export function resolveVoiceProviderConfiguration(
   environment: NodeJS.ProcessEnv,
 ): VoiceProviderConfiguration {
@@ -12,12 +27,8 @@ export function resolveVoiceProviderConfiguration(
   if (provider !== "openai" && provider !== "gemini")
     throw new Error("OVERSEER_VOICE_PROVIDER must be openai or gemini");
   if (provider === "openai") return { provider, available: true };
-  const apiKey = environment.GEMINI_API_KEY ?? environment.GOOGLE_GENERATIVE_AI_API_KEY;
-  if (!apiKey) return { provider, available: false, reason: "Gemini API key is absent" };
-  const model = environment.OVERSEER_GEMINI_MODEL ?? DEFAULT_GEMINI_LIVE_MODEL;
-  if (model !== DEFAULT_GEMINI_LIVE_MODEL)
-    return { provider, available: false, reason: "Gemini Live model is unsupported" };
-  return { provider, available: true, apiKey, model };
+  const configuration = resolveGeminiProviderConfiguration(environment);
+  return { provider, ...configuration };
 }
 
 export function permitsDesktopMedia(

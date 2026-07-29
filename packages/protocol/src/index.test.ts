@@ -9,6 +9,7 @@ import {
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   selectableVoiceSettingsSchema,
+  sessionCatalogSchema,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   taskSteerTranscriptTailSchema,
   voiceUpdateBatchSchema,
@@ -30,6 +31,45 @@ import {
   lateOutcomePresentationRequestSchema,
   workerReportSubmissionSchema,
 } from "./index.ts";
+
+describe("session catalog contract", () => {
+  test("accepts only bounded lifecycle metadata without provider or thread secrets", () => {
+    const value = sessionCatalogSchema.parse({
+      sessions: [
+        {
+          sessionId: "voice-1",
+          provider: "openai",
+          createdAt: "2026-07-29T00:00:00.000Z",
+          updatedAt: "2026-07-29T00:01:00.000Z",
+          lastSequence: 4,
+          threadGeneration: 2,
+          contextEpoch: 2,
+          contextStartSequence: 3,
+          hasOutstandingWork: false,
+          deletion: {
+            deletionOperationId: "delete-1",
+            scope: { kind: "session", sessionId: "voice-1" },
+            state: "indeterminate",
+            sessionCount: 1,
+            targetCount: 1,
+            counts: { pending: 0, "verified-absent": 0, failed: 0, indeterminate: 1 },
+          },
+        },
+      ],
+    });
+    expect(sessionCatalogSchema.parse(value)).toEqual(value);
+    expect(() =>
+      sessionCatalogSchema.parse({
+        sessions: [{ ...value.sessions[0], opencodeSessionId: "must-not-cross" }],
+      }),
+    ).toThrow();
+    expect(() =>
+      sessionCatalogSchema.parse({
+        sessions: [{ ...value.sessions[0], providerFrame: { raw: true } }],
+      }),
+    ).toThrow();
+  });
+});
 
 describe("Gemini normalized control contract", () => {
   test("accepts bounded lifecycle/tool messages and rejects provider payload leakage", () => {

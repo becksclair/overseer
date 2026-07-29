@@ -20,6 +20,7 @@ import {
   deletionPreviewRequestSchema,
   deletionPreviewResponseSchema,
   deletionOperationSchema,
+  sessionCatalogSchema,
   lateOutcomeCandidateCreateSchema,
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
@@ -55,6 +56,7 @@ import {
   type EventEnvelope,
   type Provider,
   type SessionOwner,
+  type SessionCatalog,
   type WorkerReportSubmission,
 } from "@overseer/protocol";
 
@@ -171,6 +173,30 @@ type SessionRow = {
   history_generation: number;
   last_event_sequence: number;
   connection_epoch: number;
+};
+
+type SessionCatalogRow = {
+  session_id: string;
+  provider: Provider;
+  created_at: string;
+  updated_at: string;
+  last_event_sequence: number;
+  thread_generation: number;
+  context_epoch: number;
+  context_start_sequence: number;
+};
+
+type SessionCatalogDeletionRow = {
+  session_id: string;
+  deletion_operation_id: string;
+  scope: "session" | "all";
+  target_session_id: string | null;
+  state: DeletionOperationState;
+  session_count: number;
+  target_count: number;
+  verified_count: number;
+  failed_count: number;
+  indeterminate_count: number;
 };
 
 export type OperatorBinding = {
@@ -1486,6 +1512,108 @@ export class Ledger {
       .get(opencodeSessionId)?.voice_session_id;
   }
 
+  sessionCatalog(): SessionCatalog {
+    const rows = this.database
+      .query<SessionCatalogRow, []>(`
+        SELECT s.session_id, s.provider, s.created_at, s.updated_at,
+               s.last_event_sequence, b.thread_generation, b.context_epoch,
+               b.context_start_sequence
+        FROM sessions s
+        JOIN operator_thread_bindings b
+          ON b.voice_session_id = s.session_id AND b.status = 'active'
+        ORDER BY s.updated_at DESC, s.session_id DESC
+      `)
+      .all();
+    const deletionRows = this.database
+      .query<SessionCatalogDeletionRow, []>(`
+          SELECT s.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
+                 d.state, d.session_count, d.target_count, d.verified_count,
+                 d.failed_count, d.indeterminate_count
+          FROM deletion_operation_sessions s
+          JOIN deletion_operations d
+            ON d.deletion_operation_id = s.deletion_operation_id
+          WHERE d.state <> 'finalized'
+          ORDER BY d.updated_at DESC, d.deletion_operation_id DESC
+      `)
+      .all();
+    const deletions = new Map<string, SessionCatalogDeletionRow>();
+    for (const row of deletionRows)
+      if (!deletions.has(row.session_id)) deletions.set(row.session_id, row);
+    const blocked = new Set(
+      this.database
+        .query<{ session_id: string }, []>(`
+          SELECT session_id FROM task_dispatches
+            WHERE state IN ('pending','dispatching','active','indeterminate')
+          UNION SELECT session_id FROM operator_actions
+            WHERE state IN ('pending','dispatching','indeterminate')
+          UNION SELECT session_id FROM delegation_steers
+            WHERE state IN ('pending','dispatching','indeterminate')
+          UNION SELECT session_id FROM delegations d
+            WHERE d.callback_state IN ('waiting_terminal','sending','indeterminate')
+               OR (d.callback_state = 'eligible' AND NOT EXISTS (
+                 SELECT 1 FROM late_outcome_candidates c
+                 WHERE c.session_id = d.session_id
+                   AND c.delegation_id = d.delegation_id
+                   AND c.task_id = d.task_id
+               ))
+          UNION SELECT session_id FROM coordinator_worker_tasks WHERE state = 'active'
+          UNION SELECT t.session_id
+            FROM coordinator_worker_reports r
+            JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+            WHERE r.delivery_state = 'pending'
+          UNION SELECT session_id FROM voice_session_settings WHERE apply_state = 'pending'
+        `)
+        .all()
+        .map((row) => row.session_id),
+    );
+    if (this.operatorSettling()) {
+      const settlingSessionId = this.operatorSettlingSessionId();
+      if (settlingSessionId) blocked.add(settlingSessionId);
+      else for (const row of rows) blocked.add(row.session_id);
+    }
+    const sessions = rows.map((row) => {
+      const deletion = deletions.get(row.session_id);
+      return Object.assign(
+        {
+          sessionId: row.session_id,
+          provider: row.provider,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          lastSequence: row.last_event_sequence,
+          threadGeneration: row.thread_generation,
+          contextEpoch: row.context_epoch,
+          contextStartSequence: row.context_start_sequence,
+          hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+        },
+        deletion
+          ? {
+              deletion: {
+                deletionOperationId: deletion.deletion_operation_id,
+                scope:
+                  deletion.scope === "all"
+                    ? { kind: "all" as const }
+                    : { kind: "session" as const, sessionId: deletion.target_session_id! },
+                state: deletion.state,
+                sessionCount: deletion.session_count,
+                targetCount: deletion.target_count,
+                counts: {
+                  pending:
+                    deletion.target_count -
+                    deletion.verified_count -
+                    deletion.failed_count -
+                    deletion.indeterminate_count,
+                  "verified-absent": deletion.verified_count,
+                  failed: deletion.failed_count,
+                  indeterminate: deletion.indeterminate_count,
+                },
+              },
+            }
+          : {},
+      );
+    });
+    return sessionCatalogSchema.parse({ sessions });
+  }
+
   createDeletionPreview(actorId: string, input: unknown): DeletionPreview {
     if (!actorId) throw new Error("Deletion preview actor is required");
     const request = deletionPreviewRequestSchema.parse(input);
@@ -1655,6 +1783,18 @@ export class Ledger {
 
   deletionOperation(deletionOperationId: string): DeletionOperation | null {
     return this.deletionOperationInside(deletionOperationId);
+  }
+
+  deletionOperationForRetry(deletionOperationId: string, actorId: string): DeletionOperation {
+    if (!deletionOperationId || !actorId) throw new Error("Deletion retry identity is required");
+    const row = this.database
+      .query<{ actor_id: string }, [string]>(`
+        SELECT actor_id FROM deletion_operations WHERE deletion_operation_id = ?
+      `)
+      .get(deletionOperationId);
+    if (row === null) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
+    if (row.actor_id !== actorId) throw new Error("Deletion retry actor changed");
+    return this.deletionOperationInside(deletionOperationId)!;
   }
 
   recordDeletionTargetResult(

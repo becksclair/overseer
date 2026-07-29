@@ -1665,6 +1665,13 @@ describe("SQLite ledger", () => {
       "desktop",
       operatorBinding("voice-2", "opencode-2"),
     );
+    ledger.appendEvent("voice-1", firstEpoch, {
+      eventId: "voice-1-user-turn",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-1", text: "Remember this before reset" },
+    });
     expect(ledger.operatorBindingOwner("opencode-1")).toBe("voice-1");
     expect(ledger.operatorBindingOwner("opencode-2")).toBe("voice-2");
     expect(ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toBe(2);
@@ -1689,6 +1696,96 @@ describe("SQLite ledger", () => {
         operatorBinding("voice-1", "opencode-3"),
       ),
     ).toThrow("already exists; resume it");
+    ledger.close();
+  });
+
+  test("catalogs active generations and recoverable deletion state without backend identities", () => {
+    const ledger = new Ledger(":memory:");
+    const firstEpoch = ledger.startSessionConnection(
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    ledger.startSessionConnection(
+      "voice-2",
+      "openai",
+      "desktop",
+      operatorBinding("voice-2", "opencode-2"),
+    );
+    ledger.appendEvent("voice-1", firstEpoch, {
+      eventId: "voice-1-before-reset",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "turn-before-reset", text: "History before reset" },
+    });
+    ledger.commitSessionReset(
+      resetCommand(firstEpoch, { sessionId: "voice-1", source: "desktop" }),
+      operatorBinding("voice-1", "opencode-reset", 2, 2),
+    );
+    const preview = ledger.createDeletionPreview("desktop-client", {
+      scope: { kind: "session", sessionId: "voice-2" },
+    });
+    const prepared = ledger.prepareDeletion(
+      deletionCommand(1, preview.confirmationToken, {
+        sessionId: "voice-2",
+        commandId: "delete-voice-2",
+        eventId: "delete-event-voice-2",
+        payload: {
+          targetSessionId: "voice-2",
+          confirmationToken: preview.confirmationToken,
+        },
+      }),
+      "desktop-client",
+    );
+    ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-2", {
+      state: "indeterminate",
+      error: "transport lost",
+    });
+    const thirdEpoch = ledger.startSessionConnection(
+      "voice-3",
+      "openai",
+      "desktop",
+      operatorBinding("voice-3", "opencode-3"),
+    );
+    ledger.commitCommand(
+      command(thirdEpoch, {
+        sessionId: "voice-3",
+        eventId: "voice-3-task-event",
+        commandId: "voice-3-task-command",
+      }),
+      () => [accepted("voice-3-task-accepted")],
+    );
+
+    const catalog = ledger.sessionCatalog();
+    expect(catalog.sessions).toHaveLength(3);
+    expect(catalog.sessions.find(({ sessionId }) => sessionId === "voice-1")).toMatchObject({
+      threadGeneration: 2,
+      contextEpoch: 2,
+      contextStartSequence: 1,
+      hasOutstandingWork: false,
+    });
+    expect(catalog.sessions.find(({ sessionId }) => sessionId === "voice-2")).toMatchObject({
+      hasOutstandingWork: false,
+      deletion: {
+        deletionOperationId: prepared.operation.deletionOperationId,
+        scope: { kind: "session", sessionId: "voice-2" },
+        state: "indeterminate",
+        counts: { indeterminate: 1 },
+      },
+    });
+    expect(catalog.sessions.find(({ sessionId }) => sessionId === "voice-3")).toMatchObject({
+      hasOutstandingWork: true,
+    });
+    expect(JSON.stringify(catalog)).not.toContain("opencode-");
+    expect(
+      ledger.deletionOperationForRetry(prepared.operation.deletionOperationId, "desktop-client")
+        .state,
+    ).toBe("indeterminate");
+    expect(() =>
+      ledger.deletionOperationForRetry(prepared.operation.deletionOperationId, "other-client"),
+    ).toThrow("actor changed");
     ledger.close();
   });
 

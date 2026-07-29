@@ -39,13 +39,17 @@ class FakeSocket implements GeminiLiveSocket {
   }
 }
 
-function fixture() {
+function fixture(environment: NodeJS.ProcessEnv = {}) {
   const sockets: FakeSocket[] = [];
   const control: GeminiControlClientMessage[] = [];
   const renderer: string[] = [];
   let identity: DesktopControlIdentity = { sessionId: "voice", connectionEpoch: 1 };
   const coordinator = new DesktopGeminiCoordinator({
-    environment: { OVERSEER_VOICE_PROVIDER: "gemini", GEMINI_API_KEY: "secret" },
+    environment: {
+      OVERSEER_VOICE_PROVIDER: "gemini",
+      GEMINI_API_KEY: "secret",
+      ...environment,
+    },
     socketFactory: () => {
       const socket = new FakeSocket();
       sockets.push(socket);
@@ -86,6 +90,11 @@ async function start(value: ReturnType<typeof fixture>) {
 }
 
 describe("DesktopGeminiCoordinator", () => {
+  test("starts a recorded Gemini session when the new-session default is OpenAI", async () => {
+    const value = fixture({ OVERSEER_VOICE_PROVIDER: "openai" });
+    expect(await start(value)).toBeDefined();
+  });
+
   test("fences a superseded control close after replacement authentication", async () => {
     const value = fixture();
     const socket = await start(value);

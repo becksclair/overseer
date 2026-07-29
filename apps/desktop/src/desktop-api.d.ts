@@ -1,6 +1,7 @@
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
+  provider: "openai" | "gemini";
   clientId: string;
   afterSequence: number;
 };
@@ -37,6 +38,11 @@ interface Window {
       session(sessionId: string): Promise<SettingsResponse>;
       updateSession(sessionId: string, body: unknown): Promise<SettingsResponse>;
     };
+    history: {
+      catalog(): Promise<SettingsResponse>;
+      preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
+      retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
+    };
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{
@@ -44,6 +50,7 @@ interface Window {
         duplicate?: boolean;
         uncertain?: boolean;
         reason?: string;
+        outcome?: unknown;
       }>;
       disconnect(): Promise<{ disconnected: boolean }>;
       onMessage(listener: (message: string) => void): () => void;

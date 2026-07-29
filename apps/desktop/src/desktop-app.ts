@@ -1,8 +1,16 @@
 import "./desktop-app.css";
 import "./voice-orb.css";
-import type { EventEnvelope, VoiceAudioSettings, VoiceSettings } from "@overseer/protocol";
+import type {
+  EventEnvelope,
+  SessionCatalogItem,
+  VoiceAudioSettings,
+  VoiceSettings,
+} from "@overseer/protocol";
 import {
   defaultSettingsRecordSchema,
+  deletionPreviewResponseSchema,
+  sessionCatalogSchema,
+  sessionDeletionStatusSchema,
   sessionSettingsRecordSchema,
   settingsCapabilitiesSchema,
 } from "@overseer/protocol";
@@ -20,6 +28,15 @@ import {
   PcmPlaybackTimeline,
   pcm16ToFloat,
 } from "./gemini-media.ts";
+import {
+  clearSessionCursor,
+  createNewSessionSelection,
+  readSessionCursor,
+  resumeSessionSelection,
+  sessionLifecycleLabel,
+  writeSessionCursor,
+  type SessionSelection,
+} from "./session-library.ts";
 
 function element<T extends Element>(selector: string): T {
   const value = document.querySelector<T>(selector);
@@ -63,6 +80,18 @@ const thresholdInput = element<HTMLInputElement>("#settings-threshold");
 const eagernessField = element<HTMLElement>("#settings-eagerness-field");
 const eagernessSelect = element<HTMLSelectElement>("#settings-eagerness");
 const settingsApplyState = element<HTMLElement>("#settings-apply-state");
+const sessionList = element<HTMLElement>("#session-list");
+const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
+const newSessionButton = element<HTMLButtonElement>("#new-session");
+const resetSessionButton = element<HTMLButtonElement>("#reset-session");
+const deleteSessionButton = element<HTMLButtonElement>("#delete-session");
+const deleteAllSessionsButton = element<HTMLButtonElement>("#delete-all-sessions");
+const lifecycleDialog = element<HTMLDialogElement>("#lifecycle-dialog");
+const lifecycleDialogEyebrow = element<HTMLElement>("#lifecycle-dialog-eyebrow");
+const lifecycleDialogTitle = element<HTMLElement>("#lifecycle-dialog-title");
+const lifecycleDialogMessage = element<HTMLElement>("#lifecycle-dialog-message");
+const lifecycleDialogError = element<HTMLElement>("#lifecycle-dialog-error");
+const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-confirm");
 
 let identity: ControlIdentity | undefined;
 let activeTaskId: string | undefined;
@@ -95,12 +124,17 @@ let analyserFrame: number | undefined;
 let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
-let controlCommandTask = Promise.resolve();
+let controlCommandTask: Promise<unknown> = Promise.resolve();
 let operatorResultSpeechPending = false;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
 let sessionRevision = 0;
 let sessionAudio: VoiceAudioSettings | undefined;
+const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
+localStorage.setItem("overseer.desktop.clientId", desktopClientId);
+let sessionSelection: SessionSelection = createNewSessionSelection();
+let sessionCatalog: SessionCatalogItem[] = [];
+let renderedContextBoundaryFor: string | undefined;
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
 
@@ -238,6 +272,149 @@ function entry(label: string, text: string, kind: "voice" | "operator" | "error"
   timeline.scrollTop = timeline.scrollHeight;
 }
 
+function clearTimeline(message = "Start or resume a voice session.") {
+  timeline.replaceChildren();
+  const empty = document.createElement("div");
+  empty.className = "empty";
+  empty.textContent = message;
+  timeline.append(empty);
+  latestTaskText.clear();
+  activeTaskId = undefined;
+  pendingApproval = undefined;
+  pendingQuestion = undefined;
+  approval.dataset.visible = "false";
+  renderQuestion();
+  cancelButton.disabled = true;
+  taskInput.disabled = true;
+  renderedContextBoundaryFor = undefined;
+}
+
+function selectedCatalogItem(): SessionCatalogItem | undefined {
+  return sessionSelection.mode === "resume"
+    ? sessionCatalog.find(({ sessionId }) => sessionId === sessionSelection.sessionId)
+    : undefined;
+}
+
+function retryableDeletion(session: SessionCatalogItem | undefined) {
+  const deletion = session?.deletion;
+  return deletion && (deletion.state === "failed" || deletion.state === "indeterminate")
+    ? deletion
+    : undefined;
+}
+
+function renderSessionCatalog() {
+  sessionList.replaceChildren();
+  const selected = selectedCatalogItem();
+  for (const item of sessionCatalog) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session-card";
+    button.dataset.sessionId = item.sessionId;
+    button.setAttribute("role", "option");
+    button.setAttribute(
+      "aria-selected",
+      String(sessionSelection.mode === "resume" && sessionSelection.sessionId === item.sessionId),
+    );
+    button.disabled = running;
+    const title = document.createElement("span");
+    title.className = "session-card__title";
+    title.textContent = new Date(item.createdAt).toLocaleString([], {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+    const meta = document.createElement("span");
+    meta.className = "session-card__meta";
+    meta.textContent = `${item.provider === "openai" ? "OpenAI" : "Gemini"} · ${item.lastSequence} events`;
+    const state = document.createElement("span");
+    state.className = "session-card__state";
+    state.dataset.state = item.deletion?.state ?? "available";
+    state.textContent = sessionLifecycleLabel(item);
+    button.append(title, meta, state);
+    button.addEventListener("click", () => {
+      sessionSelection = resumeSessionSelection(item.sessionId);
+      clearTimeline("Press Start voice to resume this session and replay its history.");
+      renderSessionCatalog();
+      for (const candidate of sessionList.querySelectorAll<HTMLButtonElement>(".session-card"))
+        if (candidate.dataset.sessionId === item.sessionId) {
+          candidate.focus();
+          break;
+        }
+      if (!item.deletion)
+        lifecycleTask = lifecycleTask
+          .then(() => replaySelectedSession(item))
+          .catch(async (error) => {
+            showError(error);
+            sessionLibraryStatus.textContent =
+              error instanceof Error ? error.message : "Session replay failed";
+            await loadSessionCatalog().catch(() => {});
+          });
+    });
+    sessionList.append(button);
+  }
+  if (sessionCatalog.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No saved voice sessions yet.";
+    sessionList.append(empty);
+  }
+  const selectedRetry = retryableDeletion(selected);
+  const allRetry = sessionCatalog
+    .map((item) => retryableDeletion(item))
+    .find((deletion) => deletion?.scope.kind === "all");
+  newSessionButton.disabled = running || activeTaskId !== undefined;
+  startButton.disabled = !running && selected?.deletion !== undefined;
+  resetSessionButton.disabled =
+    running || !selected || selected.deletion !== undefined || selected.hasOutstandingWork;
+  deleteSessionButton.disabled = running || !selected || selected.hasOutstandingWork;
+  deleteSessionButton.textContent = selectedRetry ? "Retry deletion" : "Delete";
+  deleteAllSessionsButton.disabled =
+    running ||
+    sessionCatalog.length === 0 ||
+    sessionCatalog.some((item) => item.hasOutstandingWork);
+  deleteAllSessionsButton.textContent = allRetry ? "Retry delete all" : "Delete all";
+  sessionLibraryStatus.textContent =
+    sessionSelection.mode === "new"
+      ? "A new session will receive a new operator thread."
+      : selected?.hasOutstandingWork
+        ? "Finish or cancel outstanding work before Reset or deletion."
+        : selected
+          ? sessionLifecycleLabel(selected)
+          : "Selected session is no longer available.";
+}
+
+async function loadSessionCatalog() {
+  const result = await window.overseer.history.catalog();
+  if (!result.available) throw new Error(result.reason);
+  sessionCatalog = sessionCatalogSchema.parse(result.body).sessions;
+  if (
+    sessionSelection.mode === "resume" &&
+    !sessionCatalog.some(({ sessionId }) => sessionId === sessionSelection.sessionId)
+  )
+    sessionSelection = createNewSessionSelection();
+  renderSessionCatalog();
+}
+
+function confirmLifecycle(options: {
+  eyebrow: string;
+  title: string;
+  message: string;
+  confirmLabel: string;
+}): Promise<boolean> {
+  lifecycleDialogEyebrow.textContent = options.eyebrow;
+  lifecycleDialogTitle.textContent = options.title;
+  lifecycleDialogMessage.textContent = options.message;
+  lifecycleDialogConfirm.textContent = options.confirmLabel;
+  lifecycleDialogError.textContent = "";
+  lifecycleDialog.showModal();
+  return new Promise((resolve) => {
+    lifecycleDialog.addEventListener(
+      "close",
+      () => resolve(lifecycleDialog.returnValue === "confirm"),
+      { once: true },
+    );
+  });
+}
+
 function renderQuestion() {
   questionFields.replaceChildren();
   questionSubmit.disabled = questionSubmitting;
@@ -319,29 +496,30 @@ async function sendCommandNow(
   taskId?: string,
 ) {
   if (!identity) throw new Error("Control session is not ready");
-  let command = createDesktopCommand(identity, type, payload, taskId);
+  let command = createDesktopCommand(identity, type, payload, taskId, voiceProvider);
   let result = await window.overseer.control.send(command);
-  if (result.sent || type === "ClientAck") return;
+  if (result.sent || type === "ClientAck") return result;
   if (!result.uncertain) throw new Error(result.reason ?? "Control command was not sent");
 
   await window.overseer.control.disconnect();
   identity = undefined;
   taskInput.disabled = true;
-  const reconnectedIdentity = await startControl();
+  const reconnectedIdentity = await startControl({ reconnect: true });
   result = await window.overseer.control.send(command);
-  if (result.sent) return;
+  if (result.sent) return result;
   if (!result.reason?.includes("Stale connection epoch"))
     throw new Error(result.reason ?? "Unable to reconcile control command");
   command = { ...command, connectionEpoch: reconnectedIdentity.connectionEpoch };
   result = await window.overseer.control.send(command);
   if (!result.sent) throw new Error(result.reason ?? "Control command retry failed");
+  return result;
 }
 
 function sendCommand(
   type: Parameters<typeof createDesktopCommand>[1],
   payload: Parameters<typeof createDesktopCommand>[2],
   taskId?: string,
-): Promise<void> {
+): ReturnType<typeof sendCommandNow> {
   const operation = controlCommandTask.then(() => sendCommandNow(type, payload, taskId));
   controlCommandTask = operation.catch(() => {});
   return operation;
@@ -382,9 +560,22 @@ function clearTaskState(taskId: string | undefined) {
 }
 
 function handleControlEvent(event: EventEnvelope) {
-  localStorage.setItem("overseer.desktop.afterSequence", String(event.sequence));
+  writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
+  const selected = selectedCatalogItem();
+  if (
+    selected?.sessionId === event.sessionId &&
+    selected.contextStartSequence > 0 &&
+    event.sequence > selected.contextStartSequence &&
+    renderedContextBoundaryFor !== event.sessionId
+  ) {
+    entry("Session reset", "A new empty operator thread begins here.", "operator");
+    renderedContextBoundaryFor = event.sessionId;
+  }
   switch (event.type) {
+    case "UserTurnFinal":
+      entry("You", event.payload.text);
+      break;
     case "AssistantTurnFinal":
       if (event.taskId) latestTaskText.set(event.taskId, event.payload.text);
       entry("Operator", event.payload.text, "operator");
@@ -472,7 +663,7 @@ window.overseer.control.onStatus(() => {
   setStatus("Control disconnected");
   if (voiceProvider === "gemini" && !controlReconnectTask) {
     identity = undefined;
-    controlReconnectTask = startControl(false)
+    controlReconnectTask = startControl({ reconnect: true })
       .then(() => setStatus("Voice connected"))
       .catch(async (error) => {
         showError(error);
@@ -593,39 +784,156 @@ async function waitForControl() {
   ]);
 }
 
-async function startControl(allowFreshFallback = true): Promise<ControlIdentity> {
-  let sessionId =
-    localStorage.getItem("overseer.desktop.sessionId") ?? `desktop-${crypto.randomUUID()}`;
-  const clientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
-  const afterSequence = Number(localStorage.getItem("overseer.desktop.afterSequence") ?? "0");
-  localStorage.setItem("overseer.desktop.sessionId", sessionId);
-  localStorage.setItem("overseer.desktop.clientId", clientId);
-  const connect = async (mode: "start" | "resume", cursor: number) => {
-    const result = await window.overseer.control.connect({
-      mode,
-      sessionId,
-      clientId,
-      afterSequence: cursor,
-    });
-    if (!result.available) throw new Error(result.reason);
-    await waitForControl();
-    if (!identity) throw new Error("Control session did not provide an identity");
-    return identity;
-  };
-  if (afterSequence === 0) {
-    return await connect("start", 0);
-  }
+async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
+  const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
+  const sessionId = sessionSelection.sessionId;
+  if (!sessionId) throw new Error("No session is selected for control connection");
+  const afterSequence =
+    mode === "resume" && !options.replayAll ? readSessionCursor(localStorage, sessionId) : 0;
+  const result = await window.overseer.control.connect({
+    mode,
+    sessionId,
+    provider: voiceProvider,
+    clientId: desktopClientId,
+    afterSequence,
+  });
+  if (!result.available) throw new Error(result.reason);
+  await waitForControl();
+  if (!identity) throw new Error("Control session did not provide an identity");
+  sessionSelection = resumeSessionSelection(sessionId);
+  return identity;
+}
+
+async function withLifecycleControl<T>(
+  operation: () => Promise<T>,
+  options: { replayAll?: boolean } = {},
+): Promise<T> {
+  if (running) throw new Error("End voice before changing session history");
+  const selected = selectedCatalogItem();
+  if (!selected) throw new Error("Select a saved session first");
+  voiceProvider = selected.provider;
+  await startControl({ replayAll: options.replayAll });
   try {
-    return await connect("resume", afterSequence);
-  } catch {
+    return await operation();
+  } finally {
     await window.overseer.control.disconnect();
     identity = undefined;
-    if (!allowFreshFallback) throw new Error("Control session resume failed");
-    sessionId = `desktop-${crypto.randomUUID()}`;
-    localStorage.setItem("overseer.desktop.sessionId", sessionId);
-    localStorage.setItem("overseer.desktop.afterSequence", "0");
-    return await connect("start", 0);
+    sessionSettingsForm.hidden = true;
+    taskInput.disabled = true;
+    voiceProvider = "openai";
   }
+}
+
+async function replaySelectedSession(item: SessionCatalogItem): Promise<void> {
+  if (running || selectedCatalogItem()?.sessionId !== item.sessionId) return;
+  sessionLibraryStatus.textContent = "Replaying saved session…";
+  await withLifecycleControl(async () => {}, { replayAll: true });
+  const selected = selectedCatalogItem();
+  if (selected?.sessionId === item.sessionId)
+    sessionLibraryStatus.textContent = selected.hasOutstandingWork
+      ? "Finish or cancel outstanding work before Reset or deletion."
+      : `History loaded · ${sessionLifecycleLabel(selected)}`;
+}
+
+async function resetSelectedSession() {
+  const selected = selectedCatalogItem();
+  if (!selected) throw new Error("Select a session to reset");
+  const confirmed = await confirmLifecycle({
+    eyebrow: "Reset session",
+    title: "Start with an empty operator thread?",
+    message:
+      "This keeps the session and its earlier history for audit, but all new work uses a brand-new empty OpenCode thread.",
+    confirmLabel: "Reset session",
+  });
+  if (!confirmed) return;
+  sessionLibraryStatus.textContent = "Resetting session…";
+  await withLifecycleControl(async () => {
+    await sendCommand("SessionReset", {
+      expectedThreadGeneration: selected.threadGeneration,
+      expectedContextEpoch: selected.contextEpoch,
+    });
+  });
+  clearSessionCursor(localStorage, selected.sessionId);
+  clearTimeline("Session reset. Press Start voice to continue with its new empty operator thread.");
+  await loadSessionCatalog();
+}
+
+function finishLocalDeletion(scope: { kind: "session"; sessionId: string } | { kind: "all" }) {
+  if (scope.kind === "all") {
+    for (const item of sessionCatalog) clearSessionCursor(localStorage, item.sessionId);
+    sessionSelection = createNewSessionSelection();
+  } else {
+    clearSessionCursor(localStorage, scope.sessionId);
+    if (sessionSelection.sessionId === scope.sessionId)
+      sessionSelection = createNewSessionSelection();
+  }
+  clearTimeline("History deletion completed. Start a new voice session when ready.");
+}
+
+async function retryDeletion(deletionOperationId: string) {
+  sessionLibraryStatus.textContent = "Retrying coupled deletion…";
+  const result = await window.overseer.history.retry(desktopClientId, deletionOperationId);
+  if (!result.available) throw new Error(result.reason);
+  const deletion = sessionDeletionStatusSchema.parse(result.body);
+  if (deletion.state === "finalized") finishLocalDeletion(deletion.scope);
+  await loadSessionCatalog();
+  if (deletion.state === "failed" || deletion.state === "indeterminate")
+    sessionLibraryStatus.textContent =
+      deletion.state === "failed"
+        ? "Deletion failed. Review the session and retry."
+        : "Deletion is uncertain. The session is preserved; retry verification.";
+}
+
+async function deleteHistory(scope: { kind: "session"; sessionId: string } | { kind: "all" }) {
+  const retry = sessionCatalog
+    .map((item) => retryableDeletion(item))
+    .find(
+      (deletion) =>
+        deletion?.scope.kind === scope.kind &&
+        (scope.kind === "all" ||
+          (deletion?.scope.kind === "session" && deletion.scope.sessionId === scope.sessionId)),
+    );
+  if (retry) {
+    await retryDeletion(retry.deletionOperationId);
+    return;
+  }
+  const previewResult = await window.overseer.history.preview(desktopClientId, scope);
+  if (!previewResult.available) throw new Error(previewResult.reason);
+  const preview = deletionPreviewResponseSchema.parse(previewResult.body);
+  const confirmed = await confirmLifecycle({
+    eyebrow: scope.kind === "all" ? "Delete all history" : "Delete session",
+    title: scope.kind === "all" ? "Delete every voice session?" : "Delete this voice session?",
+    message: `This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound OpenCode thread${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
+    confirmLabel: scope.kind === "all" ? "Delete all" : "Delete session",
+  });
+  if (!confirmed) return;
+  if (scope.kind === "all" && sessionSelection.mode !== "resume") {
+    const anchor = sessionCatalog[0];
+    if (!anchor) return;
+    sessionSelection = resumeSessionSelection(anchor.sessionId);
+  }
+  sessionLibraryStatus.textContent = "Deleting Overseer and OpenCode history…";
+  let deletionState: string | undefined;
+  await withLifecycleControl(async () => {
+    const result = await sendCommand(
+      scope.kind === "all" ? "HistoryDeleteAll" : "HistoryDeleteSession",
+      scope.kind === "all"
+        ? { confirmationToken: preview.confirmationToken }
+        : { targetSessionId: scope.sessionId, confirmationToken: preview.confirmationToken },
+    );
+    deletionState = (result.outcome as { deletion?: { state?: unknown } } | undefined)?.deletion
+      ?.state as string | undefined;
+  });
+  if (deletionState === "failed" || deletionState === "indeterminate") {
+    await loadSessionCatalog();
+    sessionLibraryStatus.textContent =
+      deletionState === "failed"
+        ? "Deletion failed. Review the session and retry."
+        : "Deletion is uncertain. The session is preserved; retry verification.";
+    return;
+  }
+  finishLocalDeletion(scope);
+  await loadSessionCatalog();
 }
 
 function stopGeminiPlayback() {
@@ -794,6 +1102,10 @@ async function stopSession() {
   interruptButton.disabled = true;
   setStatus("Offline");
   setActivity("idle");
+  await loadSessionCatalog().catch((error) => {
+    sessionLibraryStatus.textContent =
+      error instanceof Error ? error.message : "Unable to refresh sessions";
+  });
   if (endCallError) throw endCallError;
 }
 
@@ -809,17 +1121,26 @@ async function toggleSession() {
     return;
   }
   running = true;
+  renderSessionCatalog();
   startButton.textContent = "End voice";
   interruptButton.disabled = false;
   setStatus("Connecting…");
   orb.setState({ phase: "starting", activity: "thinking" });
   try {
-    const provider = await window.overseer.voice.provider();
-    if (!provider.available) throw new Error(provider.reason);
-    voiceProvider = provider.provider;
-    const currentIdentity = await startControl();
+    const resumeExisting = sessionSelection.mode === "resume";
+    const selected = selectedCatalogItem();
+    if (resumeExisting && !selected) throw new Error("Selected session is no longer available");
+    if (selected) voiceProvider = selected.provider;
+    else {
+      const provider = await window.overseer.voice.provider();
+      if (!provider.available) throw new Error(provider.reason);
+      voiceProvider = provider.provider;
+    }
+    if (resumeExisting) clearTimeline("Replaying session history…");
+    const currentIdentity = await startControl({ replayAll: resumeExisting });
     if (voiceProvider === "gemini") await startGeminiMedia(currentIdentity);
     else await startMedia();
+    await loadSessionCatalog();
   } catch (error) {
     showError(error);
     await stopSession();
@@ -828,6 +1149,47 @@ async function toggleSession() {
 
 startButton.addEventListener("click", () => {
   lifecycleTask = lifecycleTask.then(toggleSession).catch(showError);
+});
+
+newSessionButton.addEventListener("click", () => {
+  if (running) return;
+  sessionSelection = createNewSessionSelection();
+  clearTimeline("Press Start voice to create a new session and operator thread.");
+  renderSessionCatalog();
+  startButton.focus();
+});
+
+resetSessionButton.addEventListener("click", () => {
+  lifecycleTask = lifecycleTask.then(resetSelectedSession).catch(async (error) => {
+    showError(error);
+    sessionLibraryStatus.textContent =
+      error instanceof Error ? error.message : "Session reset failed";
+    await loadSessionCatalog().catch(() => {});
+  });
+});
+
+deleteSessionButton.addEventListener("click", () => {
+  const selected = selectedCatalogItem();
+  if (!selected) return;
+  lifecycleTask = lifecycleTask
+    .then(() => deleteHistory({ kind: "session", sessionId: selected.sessionId }))
+    .catch(async (error) => {
+      showError(error);
+      sessionLibraryStatus.textContent =
+        error instanceof Error ? error.message : "Session deletion failed";
+      await loadSessionCatalog().catch(() => {});
+    });
+});
+
+deleteAllSessionsButton.addEventListener("click", () => {
+  lifecycleTask = lifecycleTask
+    .then(() => deleteHistory({ kind: "all" }))
+    .catch(async (error) => {
+      showError(error);
+      sessionLibraryStatus.textContent =
+        error instanceof Error ? error.message : "History deletion failed";
+      await loadSessionCatalog().catch(() => {});
+    });
 });
 
 interruptButton.addEventListener("click", interruptSpeech);
@@ -994,6 +1356,9 @@ sessionSettingsForm.addEventListener("submit", (event) => {
 });
 void loadSettings().catch((error) => {
   settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;
+});
+void loadSessionCatalog().catch((error) => {
+  sessionLibraryStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "session catalog request failed"}`;
 });
 
 type VoiceHarnessWindow = Window & {

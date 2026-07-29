@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   isCurrentControlRecord,
   permitsDesktopMedia,
+  resolveGeminiProviderConfiguration,
   resolveVoiceProviderConfiguration,
 } from "./desktop-host-policy.ts";
 
@@ -16,6 +17,12 @@ describe("desktop host policy", () => {
     expect(() =>
       resolveVoiceProviderConfiguration({ OVERSEER_VOICE_PROVIDER: "arbitrary" }),
     ).toThrow("must be openai or gemini");
+    expect(
+      resolveGeminiProviderConfiguration({
+        OVERSEER_VOICE_PROVIDER: "openai",
+        GEMINI_API_KEY: "secret",
+      }),
+    ).toMatchObject({ available: true });
   });
 
   test("allows media only to the local renderer owned by the window", () => {

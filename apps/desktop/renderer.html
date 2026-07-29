@@ -25,6 +25,34 @@
         </div>
       </header>
 
+      <aside class="session-library" aria-labelledby="session-library-title">
+        <div class="session-library__heading">
+          <div>
+            <span class="eyebrow">Continuity</span>
+            <h2 id="session-library-title">Voice sessions</h2>
+          </div>
+          <button class="button" id="new-session" type="button">New</button>
+        </div>
+        <p class="session-library__status" id="session-library-status" aria-live="polite">
+          Loading sessions…
+        </p>
+        <div
+          class="session-list"
+          id="session-list"
+          role="listbox"
+          aria-label="Voice sessions"
+        ></div>
+        <div class="session-library__actions">
+          <button class="button" id="reset-session" type="button" disabled>Reset</button>
+          <button class="button button--danger" id="delete-session" type="button" disabled>
+            Delete
+          </button>
+          <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
+            Delete all
+          </button>
+        </div>
+      </aside>
+
       <section class="voice-stage" aria-label="Voice session">
         <div id="orb-host"></div>
         <div class="activity-label" id="activity-label">Ready</div>
@@ -126,6 +154,21 @@
           </button>
         </form>
       </section>
+
+      <dialog class="lifecycle-dialog" id="lifecycle-dialog">
+        <form method="dialog" class="lifecycle-dialog__content">
+          <span class="eyebrow" id="lifecycle-dialog-eyebrow">Confirm</span>
+          <h2 id="lifecycle-dialog-title">Confirm session action</h2>
+          <p id="lifecycle-dialog-message"></p>
+          <p class="lifecycle-dialog__error" id="lifecycle-dialog-error" aria-live="assertive"></p>
+          <div class="approval-actions">
+            <button class="button" value="cancel">Cancel</button>
+            <button class="button button--danger" id="lifecycle-dialog-confirm" value="confirm">
+              Confirm
+            </button>
+          </div>
+        </form>
+      </dialog>
     </main>
     <script type="module" src="./dist/desktop-app.js"></script>
     <script type="module" src="./dist/spike-runner.js"></script>

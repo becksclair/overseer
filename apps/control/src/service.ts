@@ -17,6 +17,7 @@ import type {
 import {
   parseCommandEnvelope,
   parseGeminiControlClientMessage,
+  sessionDeletionStatusSchema,
   SETTINGS_CAPABILITIES,
 } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
@@ -72,6 +73,10 @@ export type ControlServiceOptions = {
   ) => Promise<PreparedReset>;
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
+    actorId: string,
+  ) => Promise<ReturnType<Ledger["deletionResult"]>>;
+  retryDeletion?: (
+    deletionOperationId: string,
     actorId: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
@@ -180,12 +185,42 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
       if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/sessions" && request.method === "GET")
+        return json(ledger.sessionCatalog());
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
         const actorId = request.headers.get("x-client-id");
         if (!actorId)
           return errorResponse("invalid_request", "Deletion previews require x-client-id");
         try {
           return json(ledger.createDeletionPreview(actorId, await request.json()));
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
+      const deletionRetryMatch = url.pathname.match(
+        /^\/v1\/history\/deletion-operations\/([^/]+)\/retry$/,
+      );
+      if (deletionRetryMatch && request.method === "POST") {
+        const actorId = request.headers.get("x-client-id");
+        if (!actorId)
+          return errorResponse("invalid_request", "Deletion retry requires x-client-id");
+        if (!options.retryDeletion)
+          return errorResponse("unavailable", "History deletion retry is unavailable", 503);
+        try {
+          const deletionOperationId = decodeURIComponent(deletionRetryMatch[1] ?? "");
+          const result = await options.retryDeletion(deletionOperationId, actorId);
+          const deletion = result.outcome.deletion;
+          if (!deletion) throw new Error("Deletion retry returned no operation");
+          return json(
+            sessionDeletionStatusSchema.parse({
+              deletionOperationId: deletion.deletionOperationId,
+              scope: deletion.scope,
+              state: deletion.state,
+              sessionCount: deletion.sessionCount,
+              targetCount: deletion.targetCount,
+              counts: deletion.counts,
+            }),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error));
         }

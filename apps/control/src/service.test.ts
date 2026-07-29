@@ -307,6 +307,12 @@ describe("control service", () => {
     });
     const headers = { Authorization: "Bearer test", "x-client-id": "desktop-client" };
     try {
+      const catalogBefore = await fetch(`http://127.0.0.1:${service.port}/v1/sessions`, {
+        headers,
+      });
+      expect(await catalogBefore.json()).toMatchObject({
+        sessions: [{ sessionId: "session-1", threadGeneration: 1, contextEpoch: 1 }],
+      });
       const missingActor = await fetch(
         `http://127.0.0.1:${service.port}/v1/history/deletion-previews`,
         {
@@ -360,7 +366,96 @@ describe("control service", () => {
         outcome: { status: "succeeded", deletion: { state: "finalized", targetCount: 1 } },
       });
       expect(actors).toEqual(["desktop-client"]);
+      const catalogAfter = await fetch(`http://127.0.0.1:${service.port}/v1/sessions`, {
+        headers,
+      });
+      expect(await catalogAfter.json()).toEqual({ sessions: [] });
       inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("surfaces and resumes a recoverable deletion operation for the same actor", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("session-1", "openai", "desktop", {
+      voiceSessionId: "session-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "opencode-1",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    const preview = ledger.createDeletionPreview("desktop-client", {
+      scope: { kind: "session", sessionId: "session-1" },
+    });
+    const prepared = ledger.prepareDeletion(
+      {
+        protocolVersion: 1,
+        sessionId: "session-1",
+        provider: "openai",
+        connectionEpoch: epoch,
+        eventId: "delete-event",
+        commandId: "delete-command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "HistoryDeleteSession",
+        payload: {
+          targetSessionId: "session-1",
+          confirmationToken: preview.confirmationToken,
+        },
+      },
+      "desktop-client",
+    );
+    ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-1", {
+      state: "indeterminate",
+      error: "transport lost",
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+      retryDeletion: async (deletionOperationId, actorId) => {
+        const operation = ledger.deletionOperationForRetry(deletionOperationId, actorId);
+        ledger.recordDeletionTargetResult(deletionOperationId, "opencode-1", {
+          state: "verified-absent",
+        });
+        return ledger.finalizeDeletion(operation.deletionOperationId);
+      },
+    });
+    const base = `http://127.0.0.1:${service.port}/v1`;
+    try {
+      const catalog = await fetch(`${base}/sessions`, {
+        headers: { Authorization: "Bearer test" },
+      });
+      expect(await catalog.json()).toMatchObject({
+        sessions: [{ deletion: { state: "indeterminate" } }],
+      });
+      const denied = await fetch(
+        `${base}/history/deletion-operations/${prepared.operation.deletionOperationId}/retry`,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer test", "x-client-id": "other-client" },
+        },
+      );
+      expect(denied.status).toBe(400);
+      const retried = await fetch(
+        `${base}/history/deletion-operations/${prepared.operation.deletionOperationId}/retry`,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer test", "x-client-id": "desktop-client" },
+        },
+      );
+      expect(await retried.json()).toMatchObject({ state: "finalized" });
+      expect(
+        await (
+          await fetch(`${base}/sessions`, { headers: { Authorization: "Bearer test" } })
+        ).json(),
+      ).toEqual({ sessions: [] });
     } finally {
       await service.close();
       ledger.close();

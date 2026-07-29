@@ -636,6 +636,57 @@ export type DeletionOperationState = z.infer<typeof deletionOperationStateSchema
 export type DeletionTargetCounts = z.infer<typeof deletionTargetCountsSchema>;
 export type DeletionOperation = z.infer<typeof deletionOperationSchema>;
 
+export const sessionDeletionStatusSchema = z
+  .object({
+    deletionOperationId: z.string().min(1),
+    scope: historyDeletionScopeSchema,
+    state: deletionOperationStateSchema,
+    sessionCount: z.number().int().nonnegative(),
+    targetCount: z.number().int().nonnegative(),
+    counts: deletionTargetCountsSchema,
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const countedTargets = Object.values(value.counts).reduce((total, count) => total + count, 0);
+    if (countedTargets !== value.targetCount)
+      context.addIssue({
+        code: "custom",
+        message: "session deletion target counts do not match targetCount",
+        path: ["targetCount"],
+      });
+    if (
+      (value.state === "backend-verified" || value.state === "finalized") &&
+      value.counts["verified-absent"] !== value.targetCount
+    )
+      context.addIssue({
+        code: "custom",
+        message: "terminal session deletion requires every target to be absent",
+        path: ["state"],
+      });
+  });
+export const sessionCatalogItemSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    provider: providerSchema,
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+    lastSequence: z.number().int().nonnegative(),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    contextStartSequence: z.number().int().nonnegative(),
+    hasOutstandingWork: z.boolean(),
+    deletion: sessionDeletionStatusSchema.optional(),
+  })
+  .strict();
+export const sessionCatalogSchema = z
+  .object({
+    sessions: z.array(sessionCatalogItemSchema),
+  })
+  .strict();
+export type SessionCatalogItem = z.infer<typeof sessionCatalogItemSchema>;
+export type SessionCatalog = z.infer<typeof sessionCatalogSchema>;
+export type SessionDeletionStatus = z.infer<typeof sessionDeletionStatusSchema>;
+
 const commandPayloadSchemas = {
   PairDevice: z.object({
     deviceId: z.string().min(1),

@@ -5,6 +5,7 @@ type Identity = { sessionId: string; connectionEpoch: number };
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
+  provider: "openai" | "gemini";
   clientId: string;
   afterSequence: number;
 };
@@ -33,6 +34,13 @@ contextBridge.exposeInMainWorld("overseer", {
     session: (sessionId: string) => ipcRenderer.invoke("settings-session-get", sessionId),
     updateSession: (sessionId: string, body: unknown) =>
       ipcRenderer.invoke("settings-session-patch", sessionId, body),
+  },
+  history: {
+    catalog: () => ipcRenderer.invoke("history-catalog"),
+    preview: (clientId: string, scope: unknown) =>
+      ipcRenderer.invoke("history-deletion-preview", clientId, scope),
+    retry: (clientId: string, deletionOperationId: string) =>
+      ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
   },
   control: {
     connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),

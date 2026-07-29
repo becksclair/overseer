@@ -63,6 +63,7 @@ button {
   display: grid;
   grid-template-areas:
     "topbar"
+    "library"
     "voice"
     "timeline"
     "settings"
@@ -189,12 +190,128 @@ select:focus-visible {
 }
 
 .timeline,
+.session-library,
 .settings-panel {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-panel);
   background: var(--color-surface);
   box-shadow: var(--shadow-panel);
   backdrop-filter: blur(18px);
+}
+
+.session-library {
+  grid-area: library;
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 15px;
+}
+
+.session-library__heading,
+.session-library__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.session-library h2,
+.lifecycle-dialog h2 {
+  margin: 3px 0 0;
+  font-size: 17px;
+}
+
+.session-library__status,
+.lifecycle-dialog p {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.session-list {
+  display: grid;
+  gap: 8px;
+  min-height: 76px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.session-card {
+  width: 100%;
+  display: grid;
+  gap: 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  padding: 11px 12px;
+  color: var(--color-text);
+  background: var(--color-surface-muted);
+  cursor: pointer;
+  text-align: left;
+}
+
+.session-card[aria-selected="true"] {
+  border-color: #bdb4f2;
+  background: var(--color-accent-soft);
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.session-card:focus-visible {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.session-card__title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.session-card__meta,
+.session-card__state {
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+
+.session-card__state[data-state="failed"],
+.session-card__state[data-state="indeterminate"] {
+  color: var(--color-danger);
+}
+
+.session-library__actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.session-library__actions .button {
+  min-height: 34px;
+  padding: 0 12px;
+}
+
+.lifecycle-dialog {
+  width: min(92vw, 460px);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  padding: 0;
+  color: var(--color-text);
+  background: var(--color-surface-solid);
+  box-shadow: 0 28px 90px rgba(39, 27, 62, 0.24);
+}
+
+.lifecycle-dialog::backdrop {
+  background: rgba(34, 27, 45, 0.32);
+  backdrop-filter: blur(3px);
+}
+
+.lifecycle-dialog__content {
+  display: grid;
+  gap: 13px;
+  padding: 22px;
+}
+
+.lifecycle-dialog__error {
+  min-height: 18px;
+  color: var(--color-danger) !important;
 }
 
 .timeline {
@@ -413,13 +530,19 @@ select:focus-visible {
 @media (min-width: 900px) {
   .shell {
     grid-template-areas:
-      "topbar topbar"
-      "voice timeline"
-      "settings timeline"
-      "composer composer";
-    grid-template-columns: minmax(320px, 0.78fr) minmax(420px, 1.22fr);
+      "topbar topbar topbar"
+      "library voice timeline"
+      "library settings timeline"
+      "library composer composer";
+    grid-template-columns: minmax(230px, 0.62fr) minmax(300px, 0.78fr) minmax(390px, 1.2fr);
     grid-template-rows: auto auto minmax(0, 1fr) auto;
     align-items: stretch;
+  }
+
+  .session-library {
+    max-height: calc(100vh - 82px);
+    position: sticky;
+    top: 20px;
   }
 
   .voice-stage {

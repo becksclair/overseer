@@ -604,14 +604,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     subscribedOperator = undefined;
   };
 
-  const executeDeletion = async (
-    command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
-    actorId: string,
+  const continueDeletion = async (
+    initialOperation: ReturnType<Ledger["deletionOperationForRetry"]>,
+    duplicate: boolean,
   ) => {
-    const prepared = ledger.prepareDeletion(command, actorId);
-    let operation = prepared.operation;
-    if (operation.state === "finalized")
-      return ledger.finalizeDeletion(operation.deletionOperationId);
+    let operation = initialOperation;
+    if (operation.state === "finalized") {
+      const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
+      return duplicate ? { ...finalized, duplicate: true } : finalized;
+    }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
     if (
       subscribedOperator &&
@@ -659,10 +660,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
     }
     if (operation.state !== "backend-verified")
-      return ledger.deletionResult(operation.deletionOperationId, prepared.duplicate);
+      return ledger.deletionResult(operation.deletionOperationId, duplicate);
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
-    const committed = prepared.duplicate ? { ...finalized, duplicate: true } : finalized;
+    const committed = duplicate ? { ...finalized, duplicate: true } : finalized;
     for (const event of committed.events) service.publish(event);
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
@@ -671,6 +672,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     return committed;
   };
+
+  const executeDeletion = async (
+    command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
+    actorId: string,
+  ) => {
+    const prepared = ledger.prepareDeletion(command, actorId);
+    return continueDeletion(prepared.operation, prepared.duplicate);
+  };
+
+  const retryDeletion = async (deletionOperationId: string, actorId: string) =>
+    continueDeletion(ledger.deletionOperationForRetry(deletionOperationId, actorId), true);
 
   const operatorForSession = async (sessionId: string): Promise<OpenCodeOperatorInterface> => {
     const binding = ledger.operatorBinding(sessionId);
@@ -1148,6 +1160,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       prepareSession,
       prepareReset,
       executeDeletion,
+      retryDeletion,
       handleGeminiMessage: handleGeminiControl,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {

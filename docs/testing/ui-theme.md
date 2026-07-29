@@ -20,6 +20,7 @@ The theme tests snapshot the semantic tokens and assert the responsive layout ga
 - panels are visibly elevated from the canvas without heavy contrast;
 - primary actions are violet while secondary and destructive actions remain distinguishable;
 - settings labels, API terms, status copy, focus rings, and disabled controls remain legible;
+- session cards and native Reset/deletion confirmations preserve visible keyboard focus, while destructive and retry states remain distinguishable;
 - desktop collapses cleanly below 560 px, and Android remains usable at 360 px including safe-area padding.
 
 Screenshot evidence belongs in `output/playwright/` and is not a shipped asset.

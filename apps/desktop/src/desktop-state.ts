@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type CommandEnvelope } from "@overseer/protocol";
+import { PROTOCOL_VERSION, type CommandEnvelope, type Provider } from "@overseer/protocol";
 import type { VoiceOrbActivity } from "./voice-orb.ts";
 
 export type ControlIdentity = {
@@ -11,11 +11,12 @@ export function createDesktopCommand(
   type: CommandEnvelope["type"],
   payload: CommandEnvelope["payload"],
   taskId?: string,
+  provider: Provider = "openai",
 ): CommandEnvelope {
   return {
     protocolVersion: PROTOCOL_VERSION,
     sessionId: identity.sessionId,
-    provider: "openai",
+    provider,
     connectionEpoch: identity.connectionEpoch,
     eventId: crypto.randomUUID(),
     commandId: crypto.randomUUID(),
