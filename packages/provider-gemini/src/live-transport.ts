@@ -161,6 +161,10 @@ export interface GeminiLiveTransportOptions {
 
 const textEncoder = new TextEncoder();
 
+function isSetupComplete(value: unknown): boolean {
+  return value === null || (isRecord(value) && Object.keys(value).length === 0);
+}
+
 export class GeminiLiveTransport {
   readonly #url: string;
   readonly #setup: GeminiLiveSetup;
@@ -399,7 +403,7 @@ export class GeminiLiveTransport {
       }
       const kind = kinds[0];
       if (kind === "setupComplete") {
-        if (!isRecord(value.setupComplete)) {
+        if (!isSetupComplete(value.setupComplete)) {
           throw new GeminiLiveTransportError(
             "protocol-error",
             "Gemini setup completion is malformed",

@@ -492,13 +492,46 @@ describe("GeminiLiveTransport", () => {
     );
   });
 
-  test("rejects a malformed setup completion without opening the barrier", async () => {
+  test.each([{ form: null }, { form: {} }])(
+    "accepts the provider's empty setup completion form %#",
+    async ({ form }) => {
+      const testHarness = harness();
+      const connecting = testHarness.transport.connect();
+      const socket = testHarness.sockets[0]!;
+      socket.open();
+      socket.message({ setupComplete: form });
+      await connecting;
+      expect(testHarness.transport.state).toBe("ready");
+      expect(testHarness.events).toEqual([{ kind: "setup-complete", resumed: false }]);
+    },
+  );
+
+  test.each([
+    { form: true },
+    { form: false },
+    { form: 0 },
+    { form: "" },
+    { form: [] },
+    { form: { unexpected: true } },
+  ])("rejects malformed or populated setup completion form %#", async ({ form }) => {
     const testHarness = harness();
     const connecting = testHarness.transport.connect();
     const socket = testHarness.sockets[0]!;
     socket.open();
-    socket.message({ setupComplete: true });
+    socket.message({ setupComplete: form });
     await expect(connecting).rejects.toThrow("setup completion is malformed");
     expect(testHarness.transport.state).toBe("failed");
+  });
+
+  test("rejects a duplicate empty setup completion", async () => {
+    const testHarness = harness();
+    const socket = await connectReady(testHarness);
+    socket.message({ setupComplete: null });
+    expect(testHarness.transport.state).toBe("failed");
+    expect(testHarness.events.at(-1)).toMatchObject({
+      kind: "error",
+      code: "protocol-error",
+      reconnect: { kind: "fail-closed", reason: "protocol-error" },
+    });
   });
 });
