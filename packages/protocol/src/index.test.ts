@@ -6,6 +6,8 @@ import {
   defaultSettingsRecordSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
+  parseGeminiControlClientMessage,
+  parseGeminiControlServerMessage,
   selectableVoiceSettingsSchema,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   taskSteerTranscriptTailSchema,
@@ -28,6 +30,53 @@ import {
   lateOutcomePresentationRequestSchema,
   workerReportSubmissionSchema,
 } from "./index.ts";
+
+describe("Gemini normalized control contract", () => {
+  test("accepts bounded lifecycle/tool messages and rejects provider payload leakage", () => {
+    expect(
+      parseGeminiControlClientMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.call",
+        logicalCallId: "live-1",
+        generation: 2,
+        providerCallId: "call-1",
+        name: "delegate_to_operator",
+        arguments: { instruction: "Inspect the repository" },
+      }),
+    ).toMatchObject({ name: "delegate_to_operator", generation: 2 });
+    expect(() =>
+      parseGeminiControlClientMessage({
+        schemaVersion: 1,
+        type: "gemini.transport.started",
+        logicalCallId: "live-1",
+        generation: 1,
+        rawFrame: { setupComplete: {} },
+      }),
+    ).toThrow();
+    expect(
+      parseGeminiControlServerMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "call-1",
+        name: "delegate_to_operator",
+        result: { status: "completed", summary: "Done" },
+      }),
+    ).toMatchObject({ result: { status: "completed" } });
+    expect(() =>
+      parseGeminiControlServerMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "call-1",
+        name: "cancel_operator_task",
+        result: { status: "completed", summary: "wrong contract" },
+      }),
+    ).toThrow();
+  });
+});
 
 function transcriptTailMetrics(includedItems: number, includedUtf8Bytes: number) {
   return {

@@ -875,6 +875,110 @@ export function parseEventEnvelope(input: unknown): EventEnvelope {
   return eventEnvelopeSchema.parse(input);
 }
 
+export const GEMINI_CONTROL_SCHEMA_VERSION = 1 as const;
+export const GEMINI_CONTROL_LIMITS = {
+  idCharacters: 256,
+  instructionUtf8Bytes: 8_000,
+  retainedCallReceipts: 256,
+} as const;
+
+const geminiControlIdSchema = z.string().trim().min(1).max(GEMINI_CONTROL_LIMITS.idCharacters);
+const geminiInstructionSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => utf8Length(value) <= GEMINI_CONTROL_LIMITS.instructionUtf8Bytes, {
+    message: "Gemini control instruction exceeds its UTF-8 byte limit",
+  });
+
+const geminiControlIdentitySchema = z.object({
+  schemaVersion: z.literal(GEMINI_CONTROL_SCHEMA_VERSION),
+  logicalCallId: geminiControlIdSchema,
+  generation: z.number().int().positive(),
+});
+
+export const geminiControlClientMessageSchema = z.union([
+  geminiControlIdentitySchema.extend({ type: z.literal("gemini.transport.started") }).strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.transport.ended"),
+      reconnectable: z.boolean(),
+      kind: z.enum(["closed", "error"]),
+    })
+    .strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.tool.call"),
+      providerCallId: geminiControlIdSchema,
+      name: z.literal("delegate_to_operator"),
+      arguments: z.object({ instruction: geminiInstructionSchema }).strict(),
+    })
+    .strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.tool.call"),
+      providerCallId: geminiControlIdSchema,
+      name: z.literal("steer_operator"),
+      arguments: z.object({ instruction: geminiInstructionSchema }).strict(),
+    })
+    .strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.tool.call"),
+      providerCallId: geminiControlIdSchema,
+      name: z.literal("cancel_operator_task"),
+      arguments: z.object({}).strict(),
+    })
+    .strict(),
+]);
+
+const geminiTerminalToolResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("completed"), summary: z.string().optional() }).strict(),
+  z
+    .object({
+      status: z.literal("failed"),
+      code: z.string().min(1),
+      message: z.string().min(1),
+      retryable: z.boolean(),
+    })
+    .strict(),
+  z.object({ status: z.literal("cancelled"), reason: z.string().optional() }).strict(),
+]);
+
+const geminiToolResultIdentitySchema = geminiControlIdentitySchema.extend({
+  type: z.literal("gemini.tool.result"),
+  providerCallId: geminiControlIdSchema,
+});
+
+export const geminiControlServerMessageSchema = z.union([
+  geminiToolResultIdentitySchema
+    .extend({ name: z.literal("delegate_to_operator"), result: geminiTerminalToolResultSchema })
+    .strict(),
+  geminiToolResultIdentitySchema
+    .extend({
+      name: z.literal("steer_operator"),
+      result: z.object({ status: z.literal("steered") }).strict(),
+    })
+    .strict(),
+  geminiToolResultIdentitySchema
+    .extend({
+      name: z.literal("cancel_operator_task"),
+      result: z.object({ status: z.literal("cancellation_requested") }).strict(),
+    })
+    .strict(),
+]);
+
+export type GeminiControlClientMessage = z.infer<typeof geminiControlClientMessageSchema>;
+export type GeminiControlServerMessage = z.infer<typeof geminiControlServerMessageSchema>;
+
+export function parseGeminiControlClientMessage(input: unknown): GeminiControlClientMessage {
+  return geminiControlClientMessageSchema.parse(input);
+}
+
+export function parseGeminiControlServerMessage(input: unknown): GeminiControlServerMessage {
+  return geminiControlServerMessageSchema.parse(input);
+}
+
 /** Versioned, identity-fenced coordinator/worker report contract. */
 export const COORDINATOR_REPORT_POLICY_VERSION = 1 as const;
 export const COORDINATOR_REPORT_LIMITS = {

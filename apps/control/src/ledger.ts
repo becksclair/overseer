@@ -2222,6 +2222,10 @@ export class Ledger {
     });
   }
 
+  taskDispatchForCommand(commandId: string): TaskDispatch | null {
+    return this.taskDispatch(commandId);
+  }
+
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();
     return this.transaction(() => {
@@ -2673,6 +2677,20 @@ export class Ledger {
         "SELECT * FROM delegations WHERE session_id = ? AND task_id = ?",
       )
       .get(sessionId, taskId);
+    return row ? this.mapDelegation(row) : null;
+  }
+
+  delegationForProviderCall(
+    sessionId: string,
+    providerSessionId: string,
+    providerCallId: string,
+  ): DurableDelegation | null {
+    const row = this.database
+      .query<DelegationRow, [string, string, string]>(`
+        SELECT * FROM delegations
+        WHERE session_id = ? AND provider_session_id = ? AND provider_call_id = ?
+      `)
+      .get(sessionId, providerSessionId, providerCallId);
     return row ? this.mapDelegation(row) : null;
   }
 

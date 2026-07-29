@@ -7,12 +7,18 @@ import {
 import type {
   CommandEnvelope,
   EventEnvelope,
+  GeminiControlClientMessage,
+  GeminiControlServerMessage,
   Provider,
   SessionOwner,
   VoiceAudioSettings,
   VoiceSettings,
 } from "@overseer/protocol";
-import { parseCommandEnvelope, SETTINGS_CAPABILITIES } from "@overseer/protocol";
+import {
+  parseCommandEnvelope,
+  parseGeminiControlClientMessage,
+  SETTINGS_CAPABILITIES,
+} from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
 
 type SocketData = {
@@ -82,6 +88,12 @@ export type ControlServiceOptions = {
     owner: SessionOwner;
     connectionEpoch: number;
   }) => void;
+  handleGeminiMessage?: (input: {
+    sessionId: string;
+    connectionEpoch: number;
+    owner: SessionOwner;
+    message: GeminiControlClientMessage;
+  }) => void | Promise<void>;
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -392,6 +404,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
             socket.send(JSON.stringify({ type: "event", event: ready }));
             return;
           }
+          if (
+            typeof value === "object" &&
+            value !== null &&
+            typeof (value as { type?: unknown }).type === "string" &&
+            (value as { type: string }).type.startsWith("gemini.")
+          ) {
+            if (!data.epoch || !data.owner) throw new Error("Control session is incomplete");
+            if (!options.handleGeminiMessage) throw new Error("Gemini control is unavailable");
+            const message = parseGeminiControlClientMessage(value);
+            await options.handleGeminiMessage({
+              sessionId: data.sessionId,
+              connectionEpoch: data.epoch,
+              owner: data.owner,
+              message,
+            });
+            return;
+          }
           const command = parseCommandEnvelope(value);
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
@@ -498,6 +527,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    hasGeminiRecipient(sessionId: string, connectionEpoch: number): boolean {
+      for (const [socket, data] of clients)
+        if (
+          data.sessionId === sessionId &&
+          data.epoch === connectionEpoch &&
+          (socket as any).readyState === 1
+        )
+          return true;
+      return false;
+    },
+    sendGeminiToolResult(
+      sessionId: string,
+      connectionEpoch: number,
+      message: GeminiControlServerMessage,
+    ): boolean {
+      const encoded = JSON.stringify(message);
+      for (const [socket, data] of clients) {
+        if (
+          data.sessionId !== sessionId ||
+          data.epoch !== connectionEpoch ||
+          (socket as any).readyState !== 1
+        )
+          continue;
+        (socket as any).send(encoded);
+        return true;
+      }
+      return false;
+    },
     async close() {
       if (closed) return;
       closed = true;

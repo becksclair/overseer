@@ -2412,4 +2412,140 @@ describe("operator runtime", () => {
       ledger.close();
     }
   });
+  test("routes normalized Gemini tools through the selected session and fences reconnect generations", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    let resumed: Inbox | undefined;
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "gemini-voice",
+          provider: "gemini",
+          owner: "desktop",
+        }),
+      );
+      await inbox.type("session");
+      await inbox.type("event");
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.started",
+          logicalCallId: "gemini-live-1",
+          generation: 1,
+        }),
+      );
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "gemini-live-1",
+          generation: 1,
+          providerCallId: "provider-call-1",
+          name: "delegate_to_operator",
+          arguments: { instruction: "Inspect the active project" },
+        }),
+      );
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: "Inspect the active project",
+      });
+
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.ended",
+          logicalCallId: "gemini-live-1",
+          generation: 1,
+          kind: "closed",
+          reconnectable: true,
+        }),
+      );
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "gemini-live-1",
+          generation: 1,
+          providerCallId: "stale-call",
+          name: "cancel_operator_task",
+          arguments: {},
+        }),
+      );
+      expect(await inbox.type("error")).toMatchObject({
+        error: { message: expect.stringContaining("not ready") },
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.started",
+          logicalCallId: "gemini-live-1",
+          generation: 2,
+        }),
+      );
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "gemini-live-1",
+          generation: 2,
+          providerCallId: "provider-call-1",
+          name: "delegate_to_operator",
+          arguments: { instruction: "Inspect the active project" },
+        }),
+      );
+      await Bun.sleep(10);
+      expect(operator.actions).toHaveLength(1);
+      inbox.socket.close();
+      await Bun.sleep(20);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "gemini-text",
+        sessionID: "operator-session",
+        messageID: "gemini-message",
+        text: "The project is ready.",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "gemini-complete",
+        sessionID: "operator-session",
+      });
+      await until(
+        () =>
+          runtime.ledger.delegationForProviderCall(
+            "gemini-voice",
+            "gemini-live-1",
+            "provider-call-1",
+          )?.callbackState === "eligible",
+      );
+      resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "gemini-voice",
+          provider: "gemini",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      expect(await resumed.type("gemini.tool.result")).toMatchObject({
+        logicalCallId: "gemini-live-1",
+        generation: 2,
+        providerCallId: "provider-call-1",
+        name: "delegate_to_operator",
+        result: { status: "completed", summary: "The project is ready." },
+      });
+      expect(
+        runtime.ledger.delegationForProviderCall("gemini-voice", "gemini-live-1", "provider-call-1")
+          ?.callbackState,
+      ).toBe("sent");
+    } finally {
+      inbox.socket.close();
+      resumed?.socket.close();
+      await runtime.close();
+    }
+  });
 });
