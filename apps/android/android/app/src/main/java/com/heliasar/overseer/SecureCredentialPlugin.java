@@ -2,45 +2,91 @@ package com.heliasar.overseer;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.content.pm.ApplicationInfo;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import androidx.annotation.NonNull;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.io.BufferedReader;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
+import com.google.mlkit.vision.barcode.common.Barcode;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "SecureCredential")
 public class SecureCredentialPlugin extends Plugin {
-    private static final String DEBUG_BASE = "http://127.0.0.1:8787";
     private static final String ALIAS = "overseer-enrollment-credential";
-    private static final String VALUE = "encrypted-credential";
+    private static final String VALUE = "encrypted-device-config";
     private static final String STORE = "overseer-secure-credentials";
+    private static final int MAX_CONTROL_BYTES = 256 * 1024;
+    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final Set<String> COMMAND_TYPES = Set.of(
+        "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "QuestionRespond",
+        "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll"
+    );
+    private static volatile SecureCredentialPlugin current;
 
-    private static final class SettingsHttpException extends Exception {
-        private final int status;
-        private final JSObject response;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
+    private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
+    private volatile WebSocket controlSocket;
+    private volatile boolean foreground = true;
 
-        private SettingsHttpException(int status, JSObject response) {
-            super("Settings request failed with HTTP " + status);
-            this.status = status;
-            this.response = response;
+    private record DeviceConfig(
+        String origin,
+        String deviceId,
+        String displayName,
+        String credential
+    ) {}
+
+    @Override
+    public void load() {
+        current = this;
+    }
+
+    public static void foregroundChanged(boolean active) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        if (!active) {
+            plugin.endActiveCallBestEffort();
+            plugin.foreground = false;
+            plugin.closeControl();
+            plugin.notifyListeners("foregroundLost", new JSObject());
+        } else {
+            plugin.foreground = true;
+            plugin.notifyListeners("foregroundReady", new JSObject());
         }
+    }
+
+    public static void shutdownCurrent() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        plugin.foreground = false;
+        plugin.closeControl();
+        plugin.http.dispatcher().cancelAll();
     }
 
     private SharedPreferences preferences() {
@@ -50,17 +96,13 @@ public class SecureCredentialPlugin extends Plugin {
     private SecretKey existingKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (store.containsAlias(ALIAS)) {
-            return ((KeyStore.SecretKeyEntry) store.getEntry(ALIAS, null)).getSecretKey();
-        }
-        return null;
+        if (!store.containsAlias(ALIAS)) return null;
+        return ((KeyStore.SecretKeyEntry) store.getEntry(ALIAS, null)).getSecretKey();
     }
 
     private SecretKey key() throws Exception {
         SecretKey existing = existingKey();
-        if (existing != null) {
-            return existing;
-        }
+        if (existing != null) return existing;
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(
             ALIAS,
@@ -72,88 +114,241 @@ public class SecureCredentialPlugin extends Plugin {
         return generator.generateKey();
     }
 
-    private String credential() throws Exception {
+    private DeviceConfig config() throws Exception {
         String encoded = preferences().getString(VALUE, null);
-        if (encoded == null) {
-            throw new IllegalStateException("Enrollment credential is absent");
-        }
-        CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(
-            Base64.decode(encoded, Base64.NO_WRAP)
-        );
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        if (encoded == null) throw new IllegalStateException("Enrollment is required");
+        CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(Base64.decode(encoded, Base64.NO_WRAP));
         SecretKey existing = existingKey();
-        if (existing == null) {
-            throw new IllegalStateException("Credential key is absent");
-        }
+        if (existing == null) throw new IllegalStateException("Credential key is absent");
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, payload.iv()));
-        return new String(cipher.doFinal(payload.ciphertext()), StandardCharsets.UTF_8);
+        JSONObject value = new JSONObject(new String(cipher.doFinal(payload.ciphertext()), StandardCharsets.UTF_8));
+        return new DeviceConfig(
+            value.getString("origin"),
+            value.getString("deviceId"),
+            value.getString("displayName"),
+            value.getString("credential")
+        );
     }
 
-    private JSONObject request(String path, String method, String body) throws Exception {
-        if ((getContext().getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
-            throw new IllegalStateException("Settings unavailable in release builds");
+    private void store(DeviceConfig config) throws Exception {
+        JSONObject value = new JSONObject();
+        value.put("origin", config.origin());
+        value.put("deviceId", config.deviceId());
+        value.put("displayName", config.displayName());
+        value.put("credential", config.credential());
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key());
+        byte[] ciphertext = cipher.doFinal(value.toString().getBytes(StandardCharsets.UTF_8));
+        if (!preferences().edit().putString(
+            VALUE,
+            Base64.encodeToString(CredentialEnvelope.pack(cipher.getIV(), ciphertext), Base64.NO_WRAP)
+        ).commit()) throw new IllegalStateException("Credential write failed");
+    }
+
+    private void clearLocal() throws Exception {
+        closeControl();
+        preferences().edit().remove(VALUE).commit();
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+    }
+
+    private static String credential() {
+        byte[] value = new byte[32];
+        new SecureRandom().nextBytes(value);
+        return Base64.encodeToString(value, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    private static String endpoint(DeviceConfig config, String path) {
+        return config.origin().replaceAll("/$", "") + path;
+    }
+
+    private boolean claimActiveCall(String sessionId, Integer epoch) {
+        return callbackState.claimActiveCall(sessionId, epoch);
+    }
+
+    private boolean isActiveCall(String sessionId, Integer epoch) {
+        return callbackState.isActiveCall(sessionId, epoch);
+    }
+
+    private void clearActiveCall(String sessionId, Integer epoch) {
+        callbackState.releaseActiveCall(sessionId, epoch);
+    }
+
+    private void advanceActiveCallEpoch(String sessionId, Integer epoch) {
+        callbackState.advanceActiveCallEpoch(sessionId, epoch);
+    }
+
+    private void deleteCall(DeviceConfig config, String sessionId, Integer epoch) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("sessionId", sessionId);
+        body.put("connectionEpoch", epoch);
+        Request request = new Request.Builder()
+            .url(endpoint(config, "/v1/openai/calls"))
+            .header("Authorization", "Bearer " + config.credential())
+            .header("X-Client-Id", "android:" + config.deviceId())
+            .delete(RequestBody.create(body.toString(), JSON))
+            .build();
+        try (Response response = http.newCall(request).execute()) {
+            if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
         }
-        HttpURLConnection connection = (HttpURLConnection) new URL(DEBUG_BASE + path).openConnection();
-        try {
-            connection.setRequestMethod(method);
-            connection.setConnectTimeout(2500);
-            connection.setReadTimeout(5000);
-            connection.setRequestProperty("Authorization", "Bearer " + credential());
-            if (body != null) {
-                connection.setRequestProperty("Content-Type", "application/json");
-                connection.setDoOutput(true);
-                try (OutputStream out = connection.getOutputStream()) {
-                    out.write(body.getBytes(StandardCharsets.UTF_8));
-                }
+    }
+
+    private long beginControlConnection(PluginCall call) {
+        return callbackState.beginControl(call);
+    }
+
+    private PluginCall takePendingControl(long generation) {
+        return callbackState.takePendingControl(generation);
+    }
+
+    private synchronized boolean claimCurrentControl(WebSocket socket, long generation) {
+        if (!callbackState.isCurrentControl(generation)) return false;
+        if (controlSocket == null) controlSocket = socket;
+        return controlSocket == socket;
+    }
+
+    private synchronized boolean releaseCurrentControl(WebSocket socket, long generation) {
+        if (!callbackState.finishControl(generation)) return false;
+        if (controlSocket != null && controlSocket != socket) return false;
+        controlSocket = null;
+        return true;
+    }
+
+    private JSONObject execute(DeviceConfig config, String path, String method, JSONObject body) throws Exception {
+        if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
+        Request.Builder request = new Request.Builder()
+            .url(endpoint(config, path))
+            .header("Authorization", "Bearer " + config.credential())
+            .header("X-Client-Id", "android:" + config.deviceId());
+        if (body == null) request.method(method, null);
+        else request.method(method, RequestBody.create(body.toString(), JSON));
+        try (Response response = http.newCall(request.build()).execute()) {
+            String responseBody = response.body() == null ? "{}" : response.body().string();
+            if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
+            return responseBody.isEmpty() ? new JSONObject() : new JSONObject(responseBody);
+        }
+    }
+
+    private void runHttp(PluginCall call, String path, String method, JSONObject body) {
+        io.execute(() -> {
+            try {
+                call.resolve(JSObject.fromJSONObject(execute(config(), path, method, body)));
+            } catch (Exception error) {
+                call.reject("Request failed", safeCode(error), error);
             }
-            int status = connection.getResponseCode();
-            InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            StringBuilder text = new StringBuilder();
-            if (stream != null) {
-                try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(stream, StandardCharsets.UTF_8)
-                )) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        text.append(line);
+        });
+    }
+
+    private static String safeCode(Exception error) {
+        String value = error.getMessage();
+        return value != null && value.matches("HTTP_[0-9]{3}") ? value : "TRANSPORT_ERROR";
+    }
+
+    @PluginMethod
+    public void scanEnrollment(PluginCall call) {
+        GmsBarcodeScannerOptions options = new GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build();
+        GmsBarcodeScanner scanner = GmsBarcodeScanning.getClient(getActivity(), options);
+        scanner.startScan()
+            .addOnSuccessListener(barcode -> {
+                String payload = barcode.getRawValue();
+                if (payload == null) {
+                    call.reject("QR code is empty", "INVALID_QR");
+                    return;
+                }
+                enroll(call, payload);
+            })
+            .addOnCanceledListener(() -> call.reject("Enrollment cancelled", "CANCELLED"))
+            .addOnFailureListener(error -> call.reject("QR scan failed", "SCAN_FAILED", error));
+    }
+
+    private void enroll(PluginCall call, String payload) {
+        io.execute(() -> {
+            DeviceConfig pending = null;
+            try {
+                EnrollmentPayload.Value qr = EnrollmentPayload.parse(payload, System.currentTimeMillis());
+                pending = new DeviceConfig(
+                    qr.origin(),
+                    UUID.randomUUID().toString(),
+                    qr.displayName(),
+                    credential()
+                );
+                store(pending);
+                JSONObject body = new JSONObject();
+                body.put("ticket", qr.ticket());
+                body.put("deviceId", pending.deviceId());
+                body.put("displayName", pending.displayName());
+                body.put("credential", pending.credential());
+                Request request = new Request.Builder()
+                    .url(endpoint(pending, "/v1/android/enroll"))
+                    .post(RequestBody.create(body.toString(), JSON))
+                    .build();
+                try (Response response = http.newCall(request).execute()) {
+                    if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
+                }
+                resolveEnrollment(call, pending);
+            } catch (Exception error) {
+                if (pending != null) {
+                    try {
+                        execute(pending, "/v1/android/devices/self", "GET", null);
+                        resolveEnrollment(call, pending);
+                        return;
+                    } catch (Exception ignored) {
+                        try { clearLocal(); } catch (Exception ignoredAgain) { }
                     }
                 }
+                call.reject("Enrollment failed", safeCode(error), error);
             }
-            JSONObject response = text.length() == 0 ? new JSONObject() : new JSONObject(text.toString());
-            if (status >= 400) {
-                throw new SettingsHttpException(status, JSObject.fromJSONObject(response));
-            }
-            return response;
-        } finally {
-            connection.disconnect();
-        }
+        });
     }
 
-    private void rejectSettings(PluginCall call, String message, Exception error) {
-        if (error instanceof SettingsHttpException httpError) {
-            call.reject(message, "HTTP_" + httpError.status, error, httpError.response);
-            return;
-        }
-        call.reject(message, error);
+    private static void resolveEnrollment(PluginCall call, DeviceConfig config) {
+        JSObject result = new JSObject();
+        result.put("enrolled", true);
+        result.put("deviceId", config.deviceId());
+        result.put("displayName", config.displayName());
+        result.put("origin", config.origin());
+        call.resolve(result);
     }
 
     @PluginMethod
-    public void getSettingsCapabilities(PluginCall call) {
+    public void status(PluginCall call) {
+        JSObject result = new JSObject();
         try {
-            call.resolve(JSObject.fromJSONObject(request("/v1/settings/capabilities", "GET", null)));
+            DeviceConfig config = config();
+            result.put("enrolled", true);
+            result.put("deviceId", config.deviceId());
+            result.put("displayName", config.displayName());
+            result.put("origin", config.origin());
         } catch (Exception error) {
-            rejectSettings(call, "Settings unavailable", error);
+            result.put("enrolled", false);
         }
+        call.resolve(result);
     }
 
     @PluginMethod
-    public void getDefaultSettings(PluginCall call) {
-        try {
-            call.resolve(JSObject.fromJSONObject(request("/v1/settings/defaults", "GET", null)));
-        } catch (Exception error) {
-            rejectSettings(call, "Settings unavailable", error);
-        }
+    public void revoke(PluginCall call) {
+        io.execute(() -> {
+            try {
+                DeviceConfig value = config();
+                execute(value, "/v1/android/devices/" + value.deviceId(), "DELETE", null);
+                clearLocal();
+                JSObject result = new JSObject();
+                result.put("revoked", true);
+                call.resolve(result);
+            } catch (Exception error) {
+                call.reject("Revocation failed", safeCode(error), error);
+            }
+        });
     }
+
+    @PluginMethod public void getSessions(PluginCall call) { runHttp(call, "/v1/sessions", "GET", null); }
+    @PluginMethod public void getSettingsCapabilities(PluginCall call) { runHttp(call, "/v1/settings/capabilities", "GET", null); }
+    @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
 
     @PluginMethod
     public void patchDefaultSettings(PluginCall call) {
@@ -167,90 +362,234 @@ public class SecureCredentialPlugin extends Plugin {
             JSONObject body = new JSONObject();
             body.put("expectedRevision", expectedRevision);
             body.put("settings", new JSONObject(settings.toString()));
-            call.resolve(
-                JSObject.fromJSONObject(request("/v1/settings/defaults", "PATCH", body.toString()))
-            );
+            runHttp(call, "/v1/settings/defaults", "PATCH", body);
         } catch (Exception error) {
-            rejectSettings(call, "Settings update failed", error);
+            call.reject("Settings update failed", "INVALID_ARGUMENT", error);
         }
     }
 
     @PluginMethod
-    public void storeCredential(PluginCall call) {
-        String credential = call.getString("credential");
-        if (credential == null || credential.isEmpty()) {
-            call.reject("Credential is required");
+    public void createOpenAiCall(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        Integer epoch = call.getInt("connectionEpoch");
+        String sdp = call.getString("sdp");
+        if (sessionId == null || epoch == null || epoch < 1 || sdp == null || !sdp.startsWith("v=0")) {
+            call.reject("Invalid OpenAI call", "INVALID_ARGUMENT");
+            return;
+        }
+        if (!foreground || !claimActiveCall(sessionId, epoch)) {
+            call.reject("OpenAI call is unavailable", "CALL_UNAVAILABLE");
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("sessionId", sessionId);
+                body.put("connectionEpoch", epoch);
+                body.put("sdp", sdp);
+                DeviceConfig value = config();
+                JSONObject response = execute(value, "/v1/openai/calls", "POST", body);
+                if (!foreground || !isActiveCall(sessionId, epoch)) {
+                    deleteCall(value, sessionId, epoch);
+                    clearActiveCall(sessionId, epoch);
+                    throw new IllegalStateException("Foreground was lost during call creation");
+                }
+                call.resolve(JSObject.fromJSONObject(response));
+            } catch (Exception error) {
+                clearActiveCall(sessionId, epoch);
+                call.reject("OpenAI call failed", safeCode(error), error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void endOpenAiCall(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        Integer epoch = call.getInt("connectionEpoch");
+        if (sessionId == null || epoch == null || epoch < 1) {
+            call.reject("Invalid OpenAI call teardown", "INVALID_ARGUMENT");
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("sessionId", sessionId);
+                body.put("connectionEpoch", epoch);
+                JSONObject response = execute(config(), "/v1/openai/calls", "DELETE", body);
+                call.resolve(JSObject.fromJSONObject(response));
+            } catch (Exception error) {
+                call.reject("OpenAI call teardown failed", safeCode(error), error);
+            } finally {
+                clearActiveCall(sessionId, epoch);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void connectControl(PluginCall call) {
+        String mode = call.getString("mode");
+        String sessionId = call.getString("sessionId");
+        Integer afterSequence = call.getInt("afterSequence", 0);
+        if (!("start".equals(mode) || "resume".equals(mode)) || sessionId == null || afterSequence == null || afterSequence < 0) {
+            call.reject("Invalid control connection", "INVALID_ARGUMENT");
+            return;
+        }
+        if (!foreground) {
+            call.reject("Android voice is foreground-only", "CONTROL_UNAVAILABLE");
+            return;
+        }
+        closeControl();
+        final Request request;
+        try {
+            DeviceConfig value = config();
+            String socketUrl = endpoint(value, "/v1/control").replaceFirst("^https:", "wss:");
+            request = new Request.Builder()
+                .url(socketUrl)
+                .header("Authorization", "Bearer " + value.credential())
+                .header("X-Client-Id", "android:" + value.deviceId())
+                .build();
+        } catch (Exception error) {
+            call.reject("Control connection failed", safeCode(error), error);
+            return;
+        }
+        final long generation = beginControlConnection(call);
+        try {
+            WebSocket opened = http.newWebSocket(request, new WebSocketListener() {
+                @Override public void onOpen(@NonNull WebSocket socket, @NonNull Response response) {
+                    if (!claimCurrentControl(socket, generation)) {
+                        socket.close(1000, "Superseded control connection");
+                        return;
+                    }
+                    try {
+                        JSONObject start = new JSONObject();
+                        start.put("type", mode);
+                        start.put("sessionId", sessionId);
+                        start.put("provider", "openai");
+                        start.put("owner", "android");
+                        start.put("afterSequence", afterSequence);
+                        if (!socket.send(start.toString()))
+                            throw new IOException("Control bootstrap send failed");
+                        JSObject status = new JSObject();
+                        status.put("state", "connected");
+                        notifyListeners("controlStatus", status);
+                        PluginCall pending = takePendingControl(generation);
+                        if (pending != null) pending.resolve(status);
+                    } catch (Exception error) {
+                        socket.close(1002, "Invalid bootstrap");
+                        PluginCall pending = takePendingControl(generation);
+                        if (pending != null)
+                            pending.reject("Control bootstrap failed", "PROTOCOL_ERROR", error);
+                    }
+                }
+                @Override public void onMessage(@NonNull WebSocket socket, @NonNull String text) {
+                    if (!claimCurrentControl(socket, generation)) return;
+                    if (text.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+                        socket.close(1009, "Message too large");
+                        return;
+                    }
+                    try {
+                        JSONObject value = new JSONObject(text);
+                        if ("session".equals(value.optString("type")) && sessionId.equals(value.optString("sessionId"))) {
+                            int resumedEpoch = value.optInt("connectionEpoch", 0);
+                            if (resumedEpoch > 0) advanceActiveCallEpoch(sessionId, resumedEpoch);
+                        }
+                    } catch (Exception ignored) {
+                        // The WebView owns full protocol validation; native only observes fenced identity.
+                    }
+                    JSObject message = new JSObject();
+                    message.put("message", text);
+                    notifyListeners("controlMessage", message);
+                }
+                @Override public void onClosed(@NonNull WebSocket socket, int code, @NonNull String reason) {
+                    if (!releaseCurrentControl(socket, generation)) return;
+                    PluginCall pending = takePendingControl(generation);
+                    if (pending != null)
+                        pending.reject("Control connection closed before opening", "CONTROL_UNAVAILABLE");
+                    JSObject status = new JSObject();
+                    status.put("state", "closed");
+                    status.put("code", code);
+                    notifyListeners("controlStatus", status);
+                }
+                @Override public void onFailure(@NonNull WebSocket socket, @NonNull Throwable error, Response response) {
+                    if (!releaseCurrentControl(socket, generation)) return;
+                    PluginCall pending = takePendingControl(generation);
+                    if (pending != null)
+                        pending.reject(
+                            "Control connection failed",
+                            "CONTROL_UNAVAILABLE",
+                            new IOException("Control handshake failed", error)
+                        );
+                    JSObject status = new JSObject();
+                    status.put("state", "failed");
+                    status.put("code", response == null ? 0 : response.code());
+                    notifyListeners("controlStatus", status);
+                }
+            });
+            if (!claimCurrentControl(opened, generation)) opened.cancel();
+        } catch (Exception error) {
+            callbackState.finishControl(generation);
+            PluginCall pending = takePendingControl(generation);
+            if (pending != null)
+                pending.reject("Control connection failed", safeCode(error), error);
+        }
+    }
+
+    @PluginMethod
+    public void sendControl(PluginCall call) {
+        String message = call.getString("message");
+        WebSocket socket = controlSocket;
+        if (socket == null || message == null || message.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+            call.reject("Control is unavailable", "CONTROL_UNAVAILABLE");
             return;
         }
         try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, key());
-            byte[] ciphertext = cipher.doFinal(credential.getBytes(StandardCharsets.UTF_8));
-            boolean stored = preferences().edit()
-                .putString(
-                    VALUE,
-                    Base64.encodeToString(
-                        CredentialEnvelope.pack(cipher.getIV(), ciphertext),
-                        Base64.NO_WRAP
-                    )
-                )
-                .commit();
+            JSONObject value = new JSONObject(message);
+            if (!COMMAND_TYPES.contains(value.getString("type")))
+                throw new IllegalArgumentException("Unsupported Android command");
             JSObject result = new JSObject();
-            result.put("stored", stored);
+            result.put("sent", socket.send(message));
             call.resolve(result);
         } catch (Exception error) {
-            call.reject("Keystore write failed", error);
+            call.reject("Invalid control command", "INVALID_COMMAND", error);
         }
     }
 
     @PluginMethod
-    public void status(PluginCall call) {
+    public void disconnectControl(PluginCall call) {
+        closeControl();
         JSObject result = new JSObject();
-        String encoded = preferences().getString(VALUE, null);
-        result.put("present", encoded != null);
-        if (encoded == null) {
-            result.put("decryptable", false);
-            call.resolve(result);
-            return;
-        }
-        try {
-            CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(
-                Base64.decode(encoded, Base64.NO_WRAP)
-            );
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            SecretKey existing = existingKey();
-            if (existing == null) {
-                throw new IllegalStateException("Credential key is absent");
-            }
-            cipher.init(Cipher.DECRYPT_MODE, existing, new GCMParameterSpec(128, payload.iv()));
-            result.put("decryptable", cipher.doFinal(payload.ciphertext()).length > 0);
-            call.resolve(result);
-        } catch (Exception error) {
-            result.put("decryptable", false);
-            call.resolve(result);
-        }
+        result.put("closed", true);
+        call.resolve(result);
     }
 
-    @PluginMethod
-    public void revoke(PluginCall call) {
-        try {
-            boolean removed = preferences().edit().remove(VALUE).commit();
-            if (!removed && preferences().contains(VALUE)) {
-                JSObject result = new JSObject();
-                result.put("revoked", false);
-                call.resolve(result);
-                return;
-            }
-            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null);
-            if (store.containsAlias(ALIAS)) {
-                store.deleteEntry(ALIAS);
-            }
-            JSObject result = new JSObject();
-            result.put("revoked", !preferences().contains(VALUE) && !store.containsAlias(ALIAS));
-            call.resolve(result);
-        } catch (Exception error) {
-            call.reject("Keystore revocation failed", error);
+    private void closeControl() {
+        WebSocket socket;
+        PluginCall pending;
+        synchronized (this) {
+            pending = callbackState.cancelControl();
+            socket = controlSocket;
+            controlSocket = null;
         }
+        if (pending != null)
+            pending.reject("Control connection cancelled", "CONTROL_UNAVAILABLE");
+        if (socket != null) socket.close(1000, "Foreground session ended");
+    }
+
+    private void endActiveCallBestEffort() {
+        NativeCallbackState.ActiveCall activeCall = callbackState.detachActiveCall();
+        if (activeCall == null) return;
+        io.execute(() -> {
+            try {
+                DeviceConfig value = config();
+                deleteCall(value, activeCall.sessionId(), activeCall.connectionEpoch());
+            } catch (Exception ignored) { }
+        });
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        shutdownCurrent();
+        io.shutdownNow();
+        current = null;
     }
 }

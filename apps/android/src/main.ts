@@ -1,145 +1,547 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   defaultSettingsRecordSchema,
+  parseEventEnvelope,
+  sessionCatalogSchema,
   settingsCapabilitiesSchema,
   type DefaultSettingsRecord,
+  type EventEnvelope,
+  type SessionCatalog,
   type SettingsCapabilities,
   type VoiceSettings,
 } from "@overseer/protocol";
+import {
+  createAndroidCommand,
+  PendingCleanup,
+  readSessionCursor,
+  VoiceStartupFence,
+  writeSessionCursor,
+  type AndroidControlIdentity,
+} from "./control.ts";
 import "./style.css";
 
-type Defaults = DefaultSettingsRecord;
-type SettingsPlugin = {
+type EnrollmentStatus = {
+  enrolled: boolean;
+  deviceId?: string;
+  displayName?: string;
+  origin?: string;
+};
+type NativeBridge = {
+  scanEnrollment(): Promise<EnrollmentStatus>;
+  status(): Promise<EnrollmentStatus>;
+  revoke(): Promise<{ revoked: boolean }>;
+  getSessions(): Promise<SessionCatalog>;
   getSettingsCapabilities(): Promise<SettingsCapabilities>;
-  getDefaultSettings(): Promise<Defaults>;
+  getDefaultSettings(): Promise<DefaultSettingsRecord>;
   patchDefaultSettings(options: {
     expectedRevision: number;
     settings: VoiceSettings;
-  }): Promise<Defaults>;
+  }): Promise<DefaultSettingsRecord>;
+  connectControl(options: {
+    mode: "start" | "resume";
+    sessionId: string;
+    afterSequence: number;
+  }): Promise<{ state: string }>;
+  sendControl(options: { message: string }): Promise<{ sent: boolean }>;
+  disconnectControl(): Promise<{ closed: boolean }>;
+  createOpenAiCall(options: {
+    sessionId: string;
+    connectionEpoch: number;
+    sdp: string;
+  }): Promise<{ answerSdp: string }>;
+  endOpenAiCall(options: {
+    sessionId: string;
+    connectionEpoch: number;
+  }): Promise<{ closed: boolean }>;
+  addListener(
+    eventName: "controlMessage",
+    listener: (event: { message: string }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "controlStatus",
+    listener: (event: { state: string; code?: number }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "foregroundLost" | "foregroundReady",
+    listener: () => void,
+  ): Promise<PluginListenerHandle>;
 };
-type SecureCredentialPlugin = {
-  storeCredential(options: { credential: string }): Promise<{ stored: boolean }>;
-  status(): Promise<{ present: boolean; decryptable: boolean }>;
-  revoke(): Promise<{ revoked: boolean }>;
-};
-const Settings = registerPlugin<SettingsPlugin>("SecureCredential");
-const SecureCredential = Settings as SettingsPlugin & SecureCredentialPlugin;
-const platform = document.querySelector<HTMLElement>("#platform")!;
-const settingsRoot = document.querySelector<HTMLElement>("#settings")!;
-const result = document.querySelector<HTMLElement>("#result")!;
-const setResult = (value: unknown) => {
-  result.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-};
-platform.textContent = `${Capacitor.getPlatform()} / native=${Capacitor.isNativePlatform()}`;
 
-let defaults: Defaults;
-let capabilities: SettingsCapabilities;
-const labels = (value: string) =>
-  value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
-const field = (label: string, control: HTMLElement, hint?: string) => {
-  const wrap = document.createElement("label");
-  wrap.className = "field";
-  const title = document.createElement("span");
+const Native = registerPlugin<NativeBridge>("SecureCredential");
+const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+const enrollment = $("#enrollment");
+const voice = $("#voice");
+const sessionsPanel = $("#sessions-panel");
+const conversationPanel = $("#conversation-panel");
+const settingsPanel = $("#settings-panel");
+const sessionsRoot = $("#sessions");
+const conversation = $("#conversation");
+const connection = $("#connection");
+const activity = $("#activity");
+const orb = $("#orb") as HTMLButtonElement;
+const orbLabel = $("#orb-label");
+const interruptButton = $("#interrupt") as HTMLButtonElement;
+const cancelButton = $("#cancel") as HTMLButtonElement;
+const endButton = $("#end") as HTMLButtonElement;
+const taskForm = $("#task-form") as HTMLFormElement;
+const taskInput = $("#task") as HTMLInputElement;
+const approval = $("#approval");
+const approvalPrompt = $("#approval-prompt");
+const question = $("#question");
+const questionPrompt = $("#question-prompt");
+const questionForm = $("#question-form") as HTMLFormElement;
+const result = $("#result");
+
+let catalog: SessionCatalog = { sessions: [] };
+let identity: AndroidControlIdentity | undefined;
+let selectedSessionId: string | undefined;
+let running = false;
+let connecting = false;
+let peer: RTCPeerConnection | undefined;
+let realtime: RTCDataChannel | undefined;
+let microphone: MediaStream | undefined;
+let remoteAudio: HTMLAudioElement | undefined;
+let audioContext: AudioContext | undefined;
+let analyser: AnalyserNode | undefined;
+let analyserFrame: number | undefined;
+let activeTaskId: string | undefined;
+let pendingApproval: { approvalId: string; taskId: string } | undefined;
+let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
+let sessionReadyResolve: ((identity: AndroidControlIdentity) => void) | undefined;
+let sessionReadyReject: ((error: Error) => void) | undefined;
+let controlSerial = Promise.resolve();
+let heardUtterances = 0;
+const voiceStartup = new VoiceStartupFence();
+const pendingMedia = new PendingCleanup();
+
+function setResult(message: string) {
+  result.textContent = message;
+}
+function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
+  document.documentElement.dataset.activity = value;
+  activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
+  orbLabel.textContent = running ? (value === "speaking" ? "Speaking" : "Live") : "Start";
+}
+function entry(label: string, text: string, tone = "") {
+  const item = document.createElement("article");
+  item.className = `message ${tone}`;
+  const title = document.createElement("strong");
   title.textContent = label;
-  wrap.append(title, control);
-  if (hint) {
-    const small = document.createElement("small");
-    small.textContent = hint;
-    wrap.append(small);
-  }
-  return wrap;
-};
-const select = (values: readonly string[], current: string) => {
-  const el = document.createElement("select");
-  values.forEach((v) => {
-    const o = document.createElement("option");
-    o.value = v;
-    o.textContent = labels(v);
-    o.selected = v === current;
-    el.append(o);
-  });
-  return el;
-};
-function render() {
-  const s = defaults.settings;
-  settingsRoot.replaceChildren();
-  const form = document.createElement("form");
-  form.className = "settings-form";
-  const model = select(
-    capabilities.realtime.models.filter((m) => m.selectable).map((m) => m.id),
-    s.realtime.model,
-  );
-  form.append(field("OpenAI realtime model", model, "Applies to new sessions."));
-  const effort = select(capabilities.operator.thinking_effort, s.operator.thinking_effort);
-  form.append(
-    field("Operator thinking_effort", effort, "Direct API term; applies to new sessions."),
-  );
-  const noiseValues = capabilities.realtime.input_noise_reduction.map((v) => v ?? "off");
-  const noise = select(noiseValues, s.realtime.audio.input.noise_reduction?.type ?? "off");
-  form.append(field("Input noise_reduction", noise, "off, near_field, or far_field."));
-  const turnType = select(
-    ["server_vad", "semantic_vad"],
-    s.realtime.audio.input.turn_detection.type,
-  );
-  form.append(
-    field("Turn detection", turnType, "Choose server_vad threshold or semantic_vad eagerness."),
-  );
-  const turnValue = document.createElement("div");
-  turnValue.className = "inline";
-  const threshold = document.createElement("input");
-  threshold.type = "number";
-  threshold.min = "0";
-  threshold.max = "1";
-  threshold.step = "0.05";
-  threshold.value = String(
-    s.realtime.audio.input.turn_detection.type === "server_vad"
-      ? s.realtime.audio.input.turn_detection.threshold
-      : 0.5,
-  );
-  const eagerness = select(
-    capabilities.realtime.turn_detection.semantic_vad.eagerness,
-    s.realtime.audio.input.turn_detection.type === "semantic_vad"
-      ? s.realtime.audio.input.turn_detection.eagerness
-      : "auto",
-  );
-  const updateTurn = () => {
-    turnValue.replaceChildren();
-    turnValue.append(
-      turnType.value === "server_vad"
-        ? field("threshold", threshold)
-        : field("eagerness", eagerness),
+  const body = document.createElement("p");
+  body.textContent = text;
+  item.append(title, body);
+  conversation.append(item);
+  item.scrollIntoView({ block: "nearest" });
+}
+
+async function refreshCatalog() {
+  catalog = sessionCatalogSchema.parse(await Native.getSessions());
+  sessionsRoot.replaceChildren();
+  for (const item of catalog.sessions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session-row";
+    button.dataset.selected = String(item.sessionId === selectedSessionId);
+    const date = new Date(item.updatedAt);
+    button.innerHTML = `<strong>${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })} · ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</strong><span>${item.hasOutstandingWork ? "Work in progress" : `Thread ${item.threadGeneration}`}</span>`;
+    button.addEventListener(
+      "click",
+      () => void startVoice("resume", item.sessionId).catch(showError),
     );
+    sessionsRoot.append(button);
+  }
+  if (!catalog.sessions.length) sessionsRoot.textContent = "No previous voice sessions.";
+}
+
+async function sendCommandNow(
+  type: Parameters<typeof createAndroidCommand>[1],
+  payload: unknown,
+  taskId?: string,
+) {
+  if (!identity) throw new Error("Control session is not ready");
+  const command = createAndroidCommand(identity, type, payload, taskId);
+  const sent = await Native.sendControl({ message: JSON.stringify(command) });
+  if (!sent.sent) throw new Error("Control command was not sent");
+}
+function sendCommand(
+  type: Parameters<typeof createAndroidCommand>[1],
+  payload: unknown,
+  taskId?: string,
+) {
+  const operation = controlSerial.then(() => sendCommandNow(type, payload, taskId));
+  controlSerial = operation.catch(() => undefined);
+  return operation;
+}
+
+function clearTask(taskId?: string) {
+  if (taskId && activeTaskId !== taskId) return;
+  activeTaskId = undefined;
+  pendingApproval = undefined;
+  pendingQuestion = undefined;
+  cancelButton.disabled = true;
+  approval.hidden = true;
+  question.hidden = true;
+}
+
+function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
+  pendingQuestion = event;
+  question.hidden = false;
+  questionPrompt.textContent = event.payload.prompt;
+  questionForm.replaceChildren();
+  event.payload.questions.forEach((item, index) => {
+    const fieldset = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = item.question;
+    fieldset.append(legend);
+    for (const option of item.options) {
+      const label = document.createElement("label");
+      label.className = "question-option";
+      const input = document.createElement("input");
+      input.type = item.multiple ? "checkbox" : "radio";
+      input.name = `question-${index}`;
+      input.value = option.label;
+      const copy = document.createElement("span");
+      const title = document.createElement("strong");
+      title.textContent = option.label;
+      const description = document.createElement("small");
+      description.textContent = option.description;
+      copy.append(title, description);
+      label.append(input, copy);
+      fieldset.append(label);
+    }
+    if (item.custom !== false) {
+      const custom = document.createElement("input");
+      custom.name = `question-${index}-custom`;
+      custom.placeholder = "Other answer";
+      fieldset.append(custom);
+    }
+    questionForm.append(fieldset);
+  });
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "button--primary";
+  submit.textContent = "Send answer";
+  questionForm.append(submit);
+}
+
+function handleEvent(event: EventEnvelope) {
+  writeSessionCursor(localStorage, event.sessionId, event.sequence);
+  void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
+  switch (event.type) {
+    case "UserTurnFinal":
+      entry("You", event.payload.text);
+      break;
+    case "AssistantTurnFinal":
+      entry("Overseer", event.payload.text, "assistant");
+      break;
+    case "TaskAccepted":
+      activeTaskId = event.taskId;
+      cancelButton.disabled = false;
+      entry("Operator", event.payload.title ?? "Working on it", "operator");
+      break;
+    case "TaskProgress":
+      entry("Progress", event.payload.message, "operator");
+      break;
+    case "TaskQuestion":
+      renderQuestion(event);
+      break;
+    case "TaskApprovalRequired":
+      if (event.taskId)
+        pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
+      approvalPrompt.textContent = event.payload.prompt;
+      approval.hidden = false;
+      break;
+    case "TaskCompleted":
+      entry("Completed", event.payload.summary ?? "Done", "operator");
+      clearTask(event.taskId);
+      break;
+    case "TaskFailed":
+      entry("Failed", event.payload.message, "error");
+      clearTask(event.taskId);
+      break;
+    case "TaskCancelled":
+      entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
+      clearTask(event.taskId);
+      break;
+    case "SessionError":
+      entry("Session", event.payload.message, "error");
+      break;
+  }
+}
+
+async function onControlMessage(raw: string) {
+  const message = JSON.parse(raw) as Record<string, unknown>;
+  if (message.type === "session") {
+    const next = {
+      sessionId: String(message.sessionId),
+      connectionEpoch: Number(message.connectionEpoch),
+      provider: "openai" as const,
+    };
+    identity = next;
+    sessionReadyResolve?.(next);
+    sessionReadyResolve = undefined;
+    sessionReadyReject = undefined;
+    return;
+  }
+  if (message.type === "event") handleEvent(parseEventEnvelope(message.event));
+  else if (message.type === "error") {
+    const error = message.error as { message?: string } | undefined;
+    entry("Control", error?.message ?? "Request failed", "error");
+  }
+}
+
+function waitForSession(): Promise<AndroidControlIdentity> {
+  return new Promise((resolve, reject) => {
+    const fail = (error: Error) => {
+      clearTimeout(timeout);
+      if (sessionReadyReject === fail) {
+        sessionReadyResolve = undefined;
+        sessionReadyReject = undefined;
+      }
+      reject(error);
+    };
+    const timeout = window.setTimeout(() => fail(new Error("Control session timed out")), 8_000);
+    sessionReadyResolve = (value) => {
+      clearTimeout(timeout);
+      resolve(value);
+    };
+    sessionReadyReject = fail;
+  });
+}
+
+function updateMeter() {
+  if (analyser) {
+    const values = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(values);
+    const peak = Math.max(...values) / 255;
+    document.documentElement.style.setProperty("--audio-level", String(peak));
+  }
+  analyserFrame = requestAnimationFrame(updateMeter);
+}
+
+async function startMedia(current: AndroidControlIdentity, startupGeneration: number) {
+  let nextMicrophone: MediaStream | undefined;
+  let nextAudioContext: AudioContext | undefined;
+  let nextAnalyser: AnalyserNode | undefined;
+  let nextPeer: RTCPeerConnection | undefined;
+  let nextRealtime: RTCDataChannel | undefined;
+  let nextRemoteAudio: HTMLAudioElement | undefined;
+  const cleanup = async () => {
+    nextRealtime?.close();
+    nextRealtime = undefined;
+    nextPeer?.close();
+    nextPeer = undefined;
+    nextMicrophone?.getTracks().forEach((track) => track.stop());
+    nextMicrophone = undefined;
+    nextRemoteAudio?.pause();
+    if (nextRemoteAudio) nextRemoteAudio.srcObject = null;
+    nextRemoteAudio = undefined;
+    const context = nextAudioContext;
+    nextAudioContext = undefined;
+    nextAnalyser = undefined;
+    await context?.close().catch(() => undefined);
   };
-  updateTurn();
-  turnType.addEventListener("change", updateTurn);
-  form.append(turnValue);
-  const save = document.createElement("button");
-  save.type = "submit";
-  save.className = "button--primary";
-  save.textContent = "Save defaults";
-  form.append(save);
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    save.disabled = true;
-    try {
-      const noiseValue =
-        noise.value === "off" ? null : { type: noise.value as "near_field" | "far_field" };
-      const turnDetection =
-        turnType.value === "server_vad"
-          ? { type: "server_vad" as const, threshold: Number(threshold.value) }
-          : {
-              type: "semantic_vad" as const,
-              eagerness: eagerness.value as "low" | "medium" | "high" | "auto",
-            };
+  pendingMedia.install(cleanup);
+  try {
+    nextMicrophone = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    voiceStartup.assertCurrent(startupGeneration);
+    nextAudioContext = new AudioContext();
+    await nextAudioContext.resume();
+    voiceStartup.assertCurrent(startupGeneration);
+    nextAnalyser = nextAudioContext.createAnalyser();
+    nextAnalyser.fftSize = 512;
+    nextAudioContext.createMediaStreamSource(nextMicrophone).connect(nextAnalyser);
+    nextPeer = new RTCPeerConnection();
+    nextRealtime = nextPeer.createDataChannel("oai-events");
+    nextRealtime.addEventListener("open", () => {
+      connection.textContent = "Connected";
+      setActivity("listening");
+    });
+    nextRealtime.addEventListener("message", (event) => {
+      try {
+        const value = JSON.parse(String(event.data)) as { type?: string };
+        if (value.type === "input_audio_buffer.speech_started") setActivity("listening");
+        else if (value.type === "input_audio_buffer.speech_stopped") {
+          heardUtterances += 1;
+          connection.textContent = `Connected · ${heardUtterances} heard`;
+        } else if (value.type === "response.created") setActivity("thinking");
+        else if (value.type?.includes("audio.delta")) setActivity("speaking");
+        else if (value.type === "response.done") setActivity("listening");
+      } catch {
+        /* provider diagnostics stay outside the UI */
+      }
+    });
+    for (const track of nextMicrophone.getTracks()) nextPeer.addTrack(track, nextMicrophone);
+    nextPeer.addEventListener("track", (event) => {
+      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      nextRemoteAudio?.pause();
+      nextRemoteAudio = document.createElement("audio");
+      nextRemoteAudio.autoplay = true;
+      nextRemoteAudio.srcObject = stream;
+      void nextRemoteAudio.play().catch(showError);
+    });
+    await nextPeer.setLocalDescription(await nextPeer.createOffer());
+    voiceStartup.assertCurrent(startupGeneration);
+    const answer = await Native.createOpenAiCall({
+      sessionId: current.sessionId,
+      connectionEpoch: current.connectionEpoch,
+      sdp: nextPeer.localDescription?.sdp ?? "",
+    });
+    voiceStartup.assertCurrent(startupGeneration);
+    await nextPeer.setRemoteDescription({ type: "answer", sdp: answer.answerSdp });
+    voiceStartup.assertCurrent(startupGeneration);
+    pendingMedia.clear(cleanup);
+    microphone = nextMicrophone;
+    audioContext = nextAudioContext;
+    analyser = nextAnalyser;
+    peer = nextPeer;
+    realtime = nextRealtime;
+    remoteAudio = nextRemoteAudio;
+    analyserFrame = requestAnimationFrame(updateMeter);
+  } catch (error) {
+    pendingMedia.clear(cleanup);
+    await cleanup();
+    throw error;
+  }
+}
+
+async function startVoice(mode: "start" | "resume", requestedSessionId?: string) {
+  if (running || connecting) return;
+  connecting = true;
+  const startupGeneration = voiceStartup.begin();
+  setResult("");
+  setActivity("connecting");
+  connection.textContent = "Connecting";
+  conversation.replaceChildren();
+  const sessionId = mode === "start" ? crypto.randomUUID() : requestedSessionId;
+  if (!sessionId) throw new Error("Select a session to resume");
+  selectedSessionId = sessionId;
+  heardUtterances = 0;
+  try {
+    const ready = waitForSession();
+    await Native.connectControl({
+      mode,
+      sessionId,
+      // An explicit library resume rebuilds the visible timeline from durable history.
+      // Only an in-call transport reconnect uses the incremental cursor below.
+      afterSequence: 0,
+    });
+    voiceStartup.assertCurrent(startupGeneration);
+    const current = await ready;
+    voiceStartup.assertCurrent(startupGeneration);
+    await startMedia(current, startupGeneration);
+    voiceStartup.assertCurrent(startupGeneration);
+    running = true;
+    endButton.disabled = false;
+    interruptButton.disabled = false;
+    orb.disabled = true;
+    taskInput.disabled = false;
+    await refreshCatalog();
+  } catch (error) {
+    // A failed or ambiguous call POST may still have established daemon/provider state.
+    // Fence it through the current session identity before presenting the failure.
+    await stopVoice(true).catch(() => undefined);
+    throw error;
+  } finally {
+    connecting = false;
+  }
+}
+
+async function stopVoice(signal = true) {
+  voiceStartup.invalidate();
+  await pendingMedia.cancel();
+  const ending = identity;
+  let endError: unknown;
+  running = false;
+  if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
+  analyserFrame = undefined;
+  realtime?.close();
+  peer?.close();
+  microphone?.getTracks().forEach((track) => track.stop());
+  remoteAudio?.pause();
+  if (remoteAudio) remoteAudio.srcObject = null;
+  await audioContext?.close().catch(() => undefined);
+  realtime = undefined;
+  peer = undefined;
+  microphone = undefined;
+  remoteAudio = undefined;
+  audioContext = undefined;
+  analyser = undefined;
+  if (signal && ending)
+    await Native.endOpenAiCall(ending).catch((error) => {
+      endError = error;
+    });
+  await Native.disconnectControl().catch(() => undefined);
+  identity = undefined;
+  clearTask();
+  endButton.disabled = true;
+  interruptButton.disabled = true;
+  orb.disabled = false;
+  taskInput.disabled = true;
+  connection.textContent = "Offline";
+  setActivity("idle");
+  await refreshCatalog().catch(() => undefined);
+  if (endError) throw endError;
+}
+
+function showError(error: unknown) {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code: unknown }).code)
+      : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  setResult(code ? `${message} (${code})` : message);
+}
+
+async function loadSettings() {
+  const capabilities = settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities());
+  let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
+  const root = $("#settings");
+  const render = () => {
+    root.replaceChildren();
+    const form = document.createElement("form");
+    form.className = "settings-form";
+    const model = document.createElement("select");
+    capabilities.realtime.models
+      .filter((item) => item.selectable)
+      .forEach((item) =>
+        model.add(
+          new Option(
+            item.id,
+            item.id,
+            item.id === defaults.settings.realtime.model,
+            item.id === defaults.settings.realtime.model,
+          ),
+        ),
+      );
+    const effort = document.createElement("select");
+    capabilities.operator.thinking_effort.forEach((item) =>
+      effort.add(
+        new Option(
+          item,
+          item,
+          item === defaults.settings.operator.thinking_effort,
+          item === defaults.settings.operator.thinking_effort,
+        ),
+      ),
+    );
+    form.append(labelled("Realtime model", model), labelled("Operator effort", effort));
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.textContent = "Save defaults";
+    form.append(save);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
       defaults = defaultSettingsRecordSchema.parse(
-        await Settings.patchDefaultSettings({
+        await Native.patchDefaultSettings({
           expectedRevision: defaults.revision,
           settings: {
-            ...s,
+            ...defaults.settings,
             realtime: {
-              ...s.realtime,
+              ...defaults.settings.realtime,
               model: model.value as VoiceSettings["realtime"]["model"],
-              audio: { input: { noise_reduction: noiseValue, turn_detection: turnDetection } },
             },
             operator: {
               thinking_effort: effort.value as VoiceSettings["operator"]["thinking_effort"],
@@ -147,108 +549,144 @@ function render() {
           },
         }),
       );
-      render();
       setResult("Defaults saved");
-    } catch (error) {
-      setResult(error instanceof Error ? error.message : String(error));
-    } finally {
-      save.disabled = false;
-    }
-  });
-  settingsRoot.append(form);
+      render();
+    });
+    root.append(form);
+  };
+  render();
 }
-async function loadSettings() {
-  try {
-    capabilities = settingsCapabilitiesSchema.parse(
-      await Settings.getSettingsCapabilities(),
-    ) as SettingsCapabilities;
-    defaults = defaultSettingsRecordSchema.parse(await Settings.getDefaultSettings());
-    render();
-  } catch {
-    settingsRoot.textContent = Capacitor.isNativePlatform()
-      ? "Settings unavailable. Start the debug daemon and run adb reverse tcp:8787 tcp:8787."
-      : "Settings are available in the Android debug build only.";
-  }
+function labelled(text: string, control: HTMLElement) {
+  const label = document.createElement("label");
+  const span = document.createElement("span");
+  span.textContent = text;
+  label.append(span, control);
+  return label;
 }
-void loadSettings();
 
-const microphone = document.querySelector<HTMLButtonElement>("#microphone")!;
-const secure = document.querySelector<HTMLButtonElement>("#secure")!;
-const revoke = document.querySelector<HTMLButtonElement>("#revoke")!;
-microphone.addEventListener("click", async () => {
-  microphone.disabled = true;
-  setResult("Running 10 second capture…");
-  let stream: MediaStream | undefined;
-  let context: AudioContext | undefined;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const track = stream.getAudioTracks()[0];
-    if (!track) throw new Error("Microphone track is unavailable");
-    context = new AudioContext();
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
-    context.createMediaStreamSource(stream).connect(analyser);
-    const oscillator = context.createOscillator();
-    const gain = context.createGain();
-    gain.gain.value = 0.03;
-    oscillator.frequency.value = 660;
-    oscillator.connect(gain).connect(context.destination);
-    oscillator.start(context.currentTime + 2);
-    oscillator.stop(context.currentTime + 3);
-    const samples = new Uint8Array(analyser.fftSize);
-    let peak = 0;
-    const startedAt = performance.now();
-    while (performance.now() - startedAt < 10_000) {
-      analyser.getByteTimeDomainData(samples);
-      for (const value of samples) peak = Math.max(peak, Math.abs(value - 128));
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    setResult({
-      pass:
-        Boolean(track) && track.readyState === "live" && peak > 0 && context.state === "running",
-      captureMs: Math.round(performance.now() - startedAt),
-      peak,
-      sampleRate: track?.getSettings().sampleRate,
-      channelCount: track?.getSettings().channelCount,
-      speakerProbe: context.state === "running",
-      inputs: devices.filter((d) => d.kind === "audioinput").length,
-      outputs: devices.filter((d) => d.kind === "audiooutput").length,
-    });
-  } catch (error) {
-    setResult({ pass: false, error: String(error) });
-  } finally {
-    stream?.getTracks().forEach((t) => t.stop());
-    if (context) await context.close().catch(() => undefined);
-    microphone.disabled = false;
+async function showApp() {
+  const status = await Native.status();
+  enrollment.hidden = status.enrolled;
+  voice.hidden = !status.enrolled;
+  sessionsPanel.hidden = !status.enrolled;
+  conversationPanel.hidden = !status.enrolled;
+  settingsPanel.hidden = !status.enrolled;
+  if (!status.enrolled) return;
+  await Promise.all([refreshCatalog(), loadSettings()]);
+}
+
+$("#scan").addEventListener(
+  "click",
+  () => void Native.scanEnrollment().then(showApp).catch(showError),
+);
+$("#new-session").addEventListener("click", () => void startVoice("start").catch(showError));
+orb.addEventListener("click", () => void startVoice("start").catch(showError));
+endButton.addEventListener("click", () => void stopVoice().catch(showError));
+interruptButton.addEventListener("click", () => {
+  if (realtime?.readyState === "open") realtime.send(JSON.stringify({ type: "response.cancel" }));
+});
+cancelButton.addEventListener("click", () => {
+  if (activeTaskId)
+    void sendCommand("TaskCancel", { reason: "Cancelled from Android" }, activeTaskId).catch(
+      showError,
+    );
+});
+taskForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const instruction = taskInput.value.trim();
+  if (!instruction || activeTaskId) return;
+  const taskId = crypto.randomUUID();
+  activeTaskId = taskId;
+  cancelButton.disabled = false;
+  taskInput.value = "";
+  void sendCommand("TaskSteer", { instruction }, taskId).catch((error) => {
+    clearTask(taskId);
+    showError(error);
+  });
+});
+$("#approve").addEventListener("click", () => {
+  if (pendingApproval)
+    void sendCommand(
+      "ApprovalRespond",
+      { approvalId: pendingApproval.approvalId, decision: "approve" },
+      pendingApproval.taskId,
+    )
+      .then(() => {
+        approval.hidden = true;
+      })
+      .catch(showError);
+});
+$("#deny").addEventListener("click", () => {
+  if (pendingApproval)
+    void sendCommand(
+      "ApprovalRespond",
+      { approvalId: pendingApproval.approvalId, decision: "deny" },
+      pendingApproval.taskId,
+    )
+      .then(() => {
+        approval.hidden = true;
+      })
+      .catch(showError);
+});
+questionForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!pendingQuestion?.taskId) return;
+  const data = new FormData(questionForm);
+  const answers = pendingQuestion.payload.questions.map((_, index) => {
+    const values = data.getAll(`question-${index}`).map(String);
+    const custom = String(data.get(`question-${index}-custom`) ?? "").trim();
+    return custom ? [...values, custom] : values;
+  });
+  if (answers.some((answer) => !answer.length)) {
+    showError(new Error("Answer every question"));
+    return;
+  }
+  void sendCommand(
+    "QuestionRespond",
+    { questionId: pendingQuestion.payload.questionId, answers },
+    pendingQuestion.taskId,
+  )
+    .then(() => {
+      question.hidden = true;
+    })
+    .catch(showError);
+});
+$("#revoke").addEventListener("click", () => {
+  if (!confirm("Revoke this phone? A new one-time QR will be required.")) return;
+  void stopVoice()
+    .then(() => Native.revoke())
+    .then(showApp)
+    .catch(showError);
+});
+
+void Native.addListener(
+  "controlMessage",
+  (event) => void onControlMessage(event.message).catch(showError),
+);
+void Native.addListener("controlStatus", (event) => {
+  if (event.state === "connected") connection.textContent = "Control connected";
+  else if (connecting) {
+    sessionReadyReject?.(new Error("Control disconnected before the session was ready"));
+  } else if (running && document.visibilityState === "visible") {
+    connection.textContent = "Reconnecting";
+    identity = undefined;
+    window.setTimeout(() => {
+      if (!running || !selectedSessionId) return;
+      const ready = waitForSession();
+      void Native.connectControl({
+        mode: "resume",
+        sessionId: selectedSessionId,
+        afterSequence: readSessionCursor(localStorage, selectedSessionId),
+      })
+        .then(() => ready)
+        .catch(showError);
+    }, 500);
   }
 });
-secure.addEventListener("click", async () => {
-  try {
-    const before = await SecureCredential.status();
-    const stored = before.present
-      ? { stored: true }
-      : await SecureCredential.storeCredential({ credential: crypto.randomUUID() });
-    const verified = await SecureCredential.status();
-    setResult({
-      pass: stored.stored && verified.present && verified.decryptable,
-      recovered: before.present && before.decryptable,
-      ...verified,
-    });
-  } catch (error) {
-    setResult({ pass: false, error: String(error) });
-  }
+void Native.addListener("foregroundLost", () => void stopVoice().catch(() => undefined));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && (running || connecting)) void stopVoice().catch(() => undefined);
 });
-revoke.addEventListener("click", async () => {
-  try {
-    const revoked = await SecureCredential.revoke();
-    const verified = await SecureCredential.status();
-    setResult({
-      pass: revoked.revoked && !verified.present,
-      ...revoked,
-      present: verified.present,
-    });
-  } catch (error) {
-    setResult({ pass: false, error: String(error) });
-  }
-});
+
+if (!Capacitor.isNativePlatform()) enrollment.textContent = "Install the Android app to enroll.";
+else void showApp().catch(showError);

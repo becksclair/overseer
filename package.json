@@ -36,7 +36,8 @@
     "spike:desktop-session-library": "bun run build && bun run spikes/desktop-session-library.ts",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
-    "android:install": "bun run --cwd apps/android install:android"
+    "android:install": "bun run --cwd apps/android install:android",
+    "android:enroll:qr": "bun run scripts/android-enrollment.ts"
   },
   "devDependencies": {
     "@opencode-ai/sdk": "1.18.7",

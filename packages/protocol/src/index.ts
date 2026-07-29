@@ -1,6 +1,51 @@
 import { z } from "zod";
 
 export const PROTOCOL_VERSION = 1 as const;
+export const ANDROID_ENROLLMENT_VERSION = 1 as const;
+export const ANDROID_ENROLLMENT_TTL_MS = 5 * 60_000;
+
+const tailnetHttpsOriginSchema = z.url().refine((value) => {
+  const url = new URL(value);
+  return url.protocol === "https:" && url.pathname === "/" && !url.search && !url.hash;
+}, "Android enrollment requires a canonical HTTPS origin");
+
+export const androidEnrollmentQrSchema = z
+  .object({
+    version: z.literal(ANDROID_ENROLLMENT_VERSION),
+    origin: tailnetHttpsOriginSchema,
+    displayName: z.string().trim().min(1).max(80),
+    ticket: z.string().min(32).max(256),
+    expiresAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export const androidEnrollmentTicketRequestSchema = z
+  .object({ origin: tailnetHttpsOriginSchema, displayName: z.string().trim().min(1).max(80) })
+  .strict();
+
+export const androidEnrollmentExchangeSchema = z
+  .object({
+    ticket: z.string().min(32).max(256),
+    deviceId: z.uuid(),
+    displayName: z.string().trim().min(1).max(80),
+    credential: z.string().min(43).max(256),
+  })
+  .strict();
+
+export const enrolledAndroidDeviceSchema = z
+  .object({
+    deviceId: z.uuid(),
+    displayName: z.string().min(1).max(80),
+    status: z.enum(["active", "revoked"]),
+    createdAt: z.iso.datetime({ offset: true }),
+    revokedAt: z.iso.datetime({ offset: true }).optional(),
+  })
+  .strict();
+
+export type AndroidEnrollmentQr = z.infer<typeof androidEnrollmentQrSchema>;
+export type AndroidEnrollmentTicketRequest = z.infer<typeof androidEnrollmentTicketRequestSchema>;
+export type AndroidEnrollmentExchange = z.infer<typeof androidEnrollmentExchangeSchema>;
+export type EnrolledAndroidDevice = z.infer<typeof enrolledAndroidDeviceSchema>;
 export const CONTEXT_SNAPSHOT_SCHEMA_VERSION = 1 as const;
 export const CONTEXT_SNAPSHOT_LIMITS = {
   dialogue: { maxItems: 12, maxUtf8Bytes: 12_000 },

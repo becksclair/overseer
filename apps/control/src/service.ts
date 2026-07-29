@@ -15,6 +15,8 @@ import type {
   VoiceSettings,
 } from "@overseer/protocol";
 import {
+  androidEnrollmentExchangeSchema,
+  androidEnrollmentTicketRequestSchema,
   parseCommandEnvelope,
   parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
@@ -24,12 +26,16 @@ export { Ledger } from "./ledger.ts";
 
 type SocketData = {
   clientId: string;
+  principal: AuthPrincipal;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
 };
 export type CommandHandler = (command: CommandEnvelope) => readonly EventDraft[];
-export type AuthPredicate = (request: Request) => boolean | Promise<boolean>;
+export type AuthPrincipal = { kind: "admin" } | { kind: "device"; deviceId: string };
+export type AuthPredicate = (
+  request: Request,
+) => boolean | AuthPrincipal | Promise<boolean | AuthPrincipal>;
 export type SessionBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
@@ -99,6 +105,14 @@ export type ControlServiceOptions = {
     owner: SessionOwner;
     message: GeminiControlClientMessage;
   }) => void | Promise<void>;
+  exchangeAndroidEnrollment?: (
+    request: ReturnType<typeof androidEnrollmentExchangeSchema.parse>,
+  ) => unknown;
+  createAndroidEnrollmentTicket?: (
+    request: ReturnType<typeof androidEnrollmentTicketRequestSchema.parse>,
+  ) => unknown;
+  listAndroidDevices?: () => unknown;
+  revokeAndroidDevice?: (deviceId: string) => unknown;
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -114,6 +128,11 @@ const errorCode = (error: unknown) =>
   typeof error === "object" && error !== null && "code" in error
     ? String((error as { code: unknown }).code)
     : "invalid_request";
+
+function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
+  if (value === true) return { kind: "admin" };
+  return value === false ? undefined : value;
+}
 
 function bootstrap(input: unknown): SessionBootstrap {
   if (!input || typeof input !== "object")
@@ -184,10 +203,81 @@ export function createControlService(options: ControlServiceOptions = {}) {
     fetch: async (request, bunServer) => {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
-      if (!(await authenticate(request))) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
+        if (!options.exchangeAndroidEnrollment)
+          return errorResponse("unavailable", "Android enrollment is unavailable", 503);
+        try {
+          return json(
+            options.exchangeAndroidEnrollment(
+              androidEnrollmentExchangeSchema.parse(await request.json()),
+            ),
+            201,
+          );
+        } catch (error) {
+          return errorResponse("invalid_enrollment", safeMessage(error), 400);
+        }
+      }
+      const authenticated = principal(await authenticate(request));
+      if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      if (url.pathname === "/v1/android/enrollment-tickets" && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (!options.createAndroidEnrollmentTicket)
+          return errorResponse("unavailable", "Android enrollment is unavailable", 503);
+        try {
+          return json(
+            options.createAndroidEnrollmentTicket(
+              androidEnrollmentTicketRequestSchema.parse(await request.json()),
+            ),
+            201,
+          );
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
+      if (url.pathname === "/v1/android/devices" && request.method === "GET") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        return json({ devices: options.listAndroidDevices?.() ?? [] });
+      }
+      if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Android device authorization required", 403);
+        return json({ deviceId: authenticated.deviceId, status: "active" });
+      }
+      const deviceMatch = url.pathname.match(/^\/v1\/android\/devices\/([^/]+)$/);
+      if (deviceMatch && request.method === "DELETE") {
+        const deviceId = decodeURIComponent(deviceMatch[1] ?? "");
+        if (
+          authenticated.kind !== "admin" &&
+          (authenticated.kind !== "device" || authenticated.deviceId !== deviceId)
+        )
+          return errorResponse("forbidden", "Device may revoke only itself", 403);
+        if (!options.revokeAndroidDevice)
+          return errorResponse("unavailable", "Android revocation is unavailable", 503);
+        try {
+          const revoked = options.revokeAndroidDevice(deviceId);
+          for (const [socket, data] of clients)
+            if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
+              try {
+                (socket as any).close(4003, "Device revoked");
+              } catch {
+                /* closed concurrently */
+              }
+          return json(revoked);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
       if (url.pathname === "/v1/sessions" && request.method === "GET")
-        return json(ledger.sessionCatalog());
+        return json(
+          ledger.sessionCatalog(
+            authenticated.kind === "device" ? authenticated.deviceId : undefined,
+          ),
+        );
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
+        if (authenticated.kind === "device")
+          return errorResponse("forbidden", "Android history deletion is unavailable", 403);
         const actorId = request.headers.get("x-client-id");
         if (!actorId)
           return errorResponse("invalid_request", "Deletion previews require x-client-id");
@@ -201,6 +291,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         /^\/v1\/history\/deletion-operations\/([^/]+)\/retry$/,
       );
       if (deletionRetryMatch && request.method === "POST") {
+        if (authenticated.kind === "device")
+          return errorResponse("forbidden", "Android history deletion is unavailable", 403);
         const actorId = request.headers.get("x-client-id");
         if (!actorId)
           return errorResponse("invalid_request", "Deletion retry requires x-client-id");
@@ -254,6 +346,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", "Invalid session ID");
         }
         if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
+        if (authenticated.kind === "device")
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return errorResponse("forbidden", safeMessage(error), 403);
+          }
         if (request.method === "GET") {
           try {
             return json(ledger.sessionSettings(sessionId));
@@ -323,6 +421,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             body.sdp.length > 1_000_000
           )
             throw new Error("Invalid OpenAI call request");
+          if (authenticated.kind === "device")
+            ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
@@ -347,6 +447,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             body.connectionEpoch < 1
           )
             throw new Error("Invalid OpenAI call teardown request");
+          if (authenticated.kind === "device")
+            ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           return json(
             options.endOpenAiCall({
               sessionId: body.sessionId,
@@ -358,8 +460,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
-      const clientId = request.headers.get("x-client-id") || crypto.randomUUID();
-      if (!bunServer.upgrade(request, { data: { clientId } }))
+      const clientId =
+        authenticated.kind === "device"
+          ? `android:${authenticated.deviceId}`
+          : request.headers.get("x-client-id") || crypto.randomUUID();
+      if (!bunServer.upgrade(request, { data: { clientId, principal: authenticated } }))
         return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);
       return undefined;
     },
@@ -377,9 +482,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            if (data.principal.kind === "device" && init.owner !== "android")
+              throw new Error("Enrolled Android devices must use the Android owner");
             const prepared = options.prepareSession
               ? await options.prepareSession(init)
               : undefined;
+            if (data.principal.kind === "device" && !prepared)
+              throw new Error("Android session preparation is unavailable");
             let epoch: number;
             try {
               if (prepared) {
@@ -394,8 +503,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                             throw new Error("New session preparation did not provide a binding");
                           })(),
                         prepared.settings,
+                        data.principal.kind === "device" ? data.principal.deviceId : undefined,
                       )
-                    : ledger.resumeSessionConnection(init.sessionId, init.provider, init.owner);
+                    : ledger.resumeSessionConnection(
+                        init.sessionId,
+                        init.provider,
+                        init.owner,
+                        data.principal.kind === "device" ? data.principal.deviceId : undefined,
+                      );
                 prepared.commit();
               } else {
                 epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
@@ -515,6 +630,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
+            if (data.principal.kind === "device")
+              throw new Error("Android history deletion is unavailable");
             if (!options.executeDeletion) throw new Error("History deletion is unavailable");
             const result = await options.executeDeletion(command, data.clientId);
             socket.send(

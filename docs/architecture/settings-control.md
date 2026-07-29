@@ -36,7 +36,7 @@ No setting is model-visible prompt content. Credentials, configuration content, 
 
 The desktop exposes all provider-native defaults and, while a call is active, a separate current-session audio form. It shows revision, pending, applied, conflict, and error state. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings responses.
 
-The Android scaffold exposes the same four default controls from the shared capability contract. In this slice it is a physical-device debug acceptance client only: native code connects to the fixed `http://127.0.0.1:8787` endpoint reached through `adb reverse`, injects the Keystore-held credential without returning it to WebView JavaScript, preserves structured daemon failures, and rejects settings networking in non-debuggable builds. Tailnet HTTPS/WSS, QR pairing, scoped device credentials, revocation UX, and the production foreground Android voice client remain deferred and are not implied by this debug lane.
+The foreground Android client exposes the same four default controls from the shared capability contract over its authenticated Tailnet HTTPS connection. Its native bridge injects the Keystore-protected per-device credential without returning it to WebView JavaScript, parses structured daemon responses, and restricts commands to typed allowlisted operations. The same authenticated native boundary owns the control WebSocket and OpenAI signaling while the WebView owns foreground WebRTC media and the rendered controls.
 
 ## Acceptance evidence
 
@@ -50,8 +50,8 @@ The retained 2026-07-28 live run additionally proved:
 4. the plugged Android debug client loaded the identical capabilities and round-tripped `gpt-realtime-2.1`, `medium`, near-field, and server VAD `0.6` through its UI;
 5. the Keystore credential, ADB forwards, temporary daemon/database/media/profile state, and both disposable OpenCode sessions were removed.
 
-The desktop portion is reproducible as `bun run spike:desktop-settings`. It builds the current desktop bundle before launching Electron, runs the embedded control and observation drivers against one temporary daemon/ledger, requires exact provider acknowledgement and persisted two-session/two-thread evidence, and removes both disposable OpenCode threads. The physical Android debug acceptance remains a separate hardware lane.
+The desktop portion is reproducible as `bun run spike:desktop-settings`. It builds the current desktop bundle before launching Electron, runs the embedded control and observation drivers against one temporary daemon/ledger, requires exact provider acknowledgement and persisted two-session/two-thread evidence, and removes both disposable OpenCode threads. Production Android settings are covered by the foreground Android hardware lane described in `docs/testing/android-openai-voice.md`.
 
 ## Deferred scope
 
-This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, production Android transport/pairing, Gemini settings, reset, context snapshots, late outcomes, deletion, worker orchestration, or UI polish. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.
+This slice does not implement provider-generic settings, arbitrary model discovery, model changes on an existing session, active operator-effort changes, settings profiles, Gemini settings, late-outcome consumption, or worker orchestration. Any addition must pass the architecture traceability and per-slice review/reconciliation rules already recorded in the project plan.

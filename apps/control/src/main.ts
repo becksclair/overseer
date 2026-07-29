@@ -3,6 +3,8 @@ import { dirname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { createOpenCodeOperatorManager, type OperatorProfile } from "@overseer/opencode-operator";
 import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-openai";
+import { Ledger } from "./ledger.ts";
+import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 function required(name: string): string {
@@ -34,6 +36,7 @@ export async function main(): Promise<void> {
   );
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+  const ledger = new Ledger(ledgerPath);
   const token = required("OVERSEER_CONTROL_TOKEN");
   const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
   let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
@@ -62,10 +65,19 @@ export async function main(): Promise<void> {
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
-    ledgerPath,
+    ledger,
     hostname: process.env.OVERSEER_HOST ?? "127.0.0.1",
     port: Number(process.env.OVERSEER_PORT ?? "8787"),
-    authenticate: (request) => bearerMatches(request, token),
+    authenticate: (request): boolean | AuthPrincipal => {
+      if (bearerMatches(request, token)) return { kind: "admin" };
+      const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+      const device = ledger.authenticateAndroidDevice(supplied);
+      return device ? { kind: "device", deviceId: device.deviceId } : false;
+    },
+    createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
+    exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
+    listAndroidDevices: () => ledger.androidDevices(),
+    revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     onError: () => console.error("overseerd background operation failed"),
   });
   handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;
@@ -73,6 +85,7 @@ export async function main(): Promise<void> {
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   const stop = async () => {
     await runtime.close();
+    ledger.close();
     process.exit(0);
   };
   process.once("SIGINT", stop);

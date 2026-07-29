@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
-import { DEFAULT_VOICE_SETTINGS, TASK_STEER_TRANSCRIPT_TAIL_LIMITS } from "@overseer/protocol";
+import {
+  androidEnrollmentQrSchema,
+  DEFAULT_VOICE_SETTINGS,
+  TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
+} from "@overseer/protocol";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 
 const temporaryDirectories: string[] = [];
@@ -628,7 +632,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(14);
+    ).toBe(16);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1051,7 +1055,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(14);
+    ).toBe(16);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1333,7 +1337,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(14);
+    ).toBe(16);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2286,7 +2290,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(14);
+    ).toBe(16);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -2847,6 +2851,60 @@ describe("SQLite ledger", () => {
     expect(ledger.claimDelegationSteer("steer-5")?.state).toBe("dispatching");
     expect(ledger.recoverDelegationSteers()[0]?.state).toBe("indeterminate");
     expect(ledger.claimDelegationSteer("steer-5")).toBeNull();
+    ledger.close();
+  });
+
+  test("persists one-use Android enrollment, authentication, and revocation", () => {
+    const path = databasePath();
+    const ledger = new Ledger(path);
+    const issued = ledger.createAndroidEnrollmentTicket(
+      { origin: "https://overseer.example.ts/", displayName: "Bex phone" },
+      1_000,
+    );
+    const qr = androidEnrollmentQrSchema.parse(JSON.parse(issued.payload));
+    const exchange = {
+      ticket: qr.ticket,
+      deviceId: "8aacdf44-29aa-4a1f-bd7d-45f5d62c9c4e",
+      displayName: qr.displayName,
+      credential: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    expect(ledger.enrollAndroidDevice(exchange, 2_000)).toMatchObject({
+      deviceId: exchange.deviceId,
+      status: "active",
+    });
+    expect(() => ledger.enrollAndroidDevice(exchange, 2_001)).toThrow("already used");
+    expect(ledger.authenticateAndroidDevice(exchange.credential)?.deviceId).toBe(exchange.deviceId);
+    ledger.close();
+
+    const recovered = new Ledger(path);
+    expect(recovered.authenticateAndroidDevice(exchange.credential)?.deviceId).toBe(
+      exchange.deviceId,
+    );
+    expect(recovered.revokeAndroidDevice(exchange.deviceId, 3_000).status).toBe("revoked");
+    expect(recovered.authenticateAndroidDevice(exchange.credential)).toBeUndefined();
+    expect(recovered.androidDevices()).toHaveLength(1);
+    recovered.close();
+  });
+
+  test("rejects expired Android enrollment tickets without creating a device", () => {
+    const ledger = new Ledger(":memory:");
+    const issued = ledger.createAndroidEnrollmentTicket(
+      { origin: "https://overseer.example.ts/", displayName: "Phone" },
+      1_000,
+    );
+    const qr = androidEnrollmentQrSchema.parse(JSON.parse(issued.payload));
+    expect(() =>
+      ledger.enrollAndroidDevice(
+        {
+          ticket: qr.ticket,
+          deviceId: "68acd651-8d30-4667-b0ef-907180f0ca9f",
+          displayName: qr.displayName,
+          credential: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+        Date.parse(qr.expiresAt) + 1,
+      ),
+    ).toThrow("expired");
+    expect(ledger.androidDevices()).toEqual([]);
     ledger.close();
   });
 });

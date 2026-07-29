@@ -80,6 +80,18 @@ const resetCommand = (epoch: number) => ({
   payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
 });
 
+const sessionBinding = (sessionId: string) => ({
+  voiceSessionId: sessionId,
+  threadGeneration: 1,
+  contextEpoch: 1,
+  opencodeSessionId: `opencode-${sessionId}`,
+  directory: "/project",
+  agent: "overseer",
+  providerId: "openai",
+  modelId: "gpt-5.6-terra",
+  variant: "low",
+});
+
 describe("control service", () => {
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
@@ -575,6 +587,199 @@ describe("control service", () => {
       expect(rolledBack).toBe(1);
       expect(ledger.operatorBinding("session-1")?.opencodeSessionId).toBe("opencode-1");
       expect(ledger.operatorBindingHistory("session-1")).toHaveLength(1);
+      inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("enrolls one Android principal and closes its live socket on revocation", async () => {
+    const ledger = new Ledger(":memory:");
+    const issued = ledger.createAndroidEnrollmentTicket({
+      origin: "https://overseer.example.ts/",
+      displayName: "Bex phone",
+    });
+    const qr = JSON.parse(issued.payload) as { ticket: string; displayName: string };
+    const credential = "ccccccccccccccccccccccccccccccccccccccccccc";
+    const deviceId = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+        if (supplied === "admin") return { kind: "admin" };
+        const device = supplied ? ledger.authenticateAndroidDevice(supplied) : undefined;
+        return device ? { kind: "device", deviceId: device.deviceId } : false;
+      },
+      exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
+      createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
+      listAndroidDevices: () => ledger.androidDevices(),
+      revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
+    });
+    try {
+      const base = `http://127.0.0.1:${service.port}`;
+      const enrolled = await fetch(`${base}/v1/android/enroll`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ticket: qr.ticket,
+          deviceId,
+          displayName: qr.displayName,
+          credential,
+        }),
+      });
+      expect(enrolled.status).toBe(201);
+      expect((await enrolled.json()).deviceId).toBe(deviceId);
+      expect(
+        (
+          await fetch(`${base}/v1/android/devices/self`, {
+            headers: { authorization: `Bearer ${credential}` },
+          })
+        ).status,
+      ).toBe(200);
+
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        Authorization: `Bearer ${credential}`,
+      });
+      const closed = new Promise<number>((resolve) =>
+        inbox.socket.addEventListener("close", (event) => resolve(event.code), { once: true }),
+      );
+      const revoked = await fetch(`${base}/v1/android/devices/${deviceId}`, {
+        method: "DELETE",
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(revoked.status).toBe(200);
+      expect(await closed).toBe(4003);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions`, {
+            headers: { authorization: `Bearer ${credential}` },
+          })
+        ).status,
+      ).toBe(401);
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("fences Android principals to their own sessions and denies deferred deletion", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection(
+      "android-a",
+      "openai",
+      "android",
+      sessionBinding("android-a"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    ledger.startSessionConnection(
+      "android-b",
+      "openai",
+      "android",
+      sessionBinding("android-b"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-b",
+    );
+    ledger.startSessionConnection(
+      "desktop-only",
+      "openai",
+      "desktop",
+      sessionBinding("desktop-only"),
+    );
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === "Bearer device-a") return { kind: "device", deviceId: "device-a" };
+        if (token === "Bearer admin") return { kind: "admin" };
+        return false;
+      },
+      prepareSession: async () => ({ commit() {}, async rollback() {} }),
+      createOpenAiCall: async () => ({ answerSdp: "v=0\r\nanswer" }),
+      endOpenAiCall: () => ({ closed: true }),
+    });
+    try {
+      const base = `http://127.0.0.1:${service.port}`;
+      const headers = {
+        authorization: "Bearer device-a",
+        "content-type": "application/json",
+      };
+      const catalog = (await (await fetch(`${base}/v1/sessions`, { headers })).json()) as {
+        sessions: Array<{ sessionId: string }>;
+      };
+      expect(catalog.sessions.map((item) => item.sessionId)).toEqual(["android-a"]);
+
+      for (const sessionId of ["android-b", "desktop-only"]) {
+        const call = await fetch(`${base}/v1/openai/calls`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sessionId, connectionEpoch: 1, sdp: "v=0" }),
+        });
+        expect(call.status).toBe(400);
+      }
+      expect(
+        (
+          await fetch(`${base}/v1/history/deletion-previews`, {
+            method: "POST",
+            headers: { ...headers, "x-client-id": "android:device-a" },
+            body: JSON.stringify({ scope: "session", sessionId: "android-a" }),
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await fetch(`${base}/v1/history/deletion-operations/op/retry`, {
+            method: "POST",
+            headers: { ...headers, "x-client-id": "android:device-a" },
+          })
+        ).status,
+      ).toBe(403);
+
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        Authorization: "Bearer device-a",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "android-b",
+          provider: "openai",
+          owner: "android",
+          afterSequence: 0,
+        }),
+      );
+      expect(await inbox.next("error")).toMatchObject({
+        error: { message: expect.stringContaining("not authorized") },
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "android-a",
+          provider: "openai",
+          owner: "android",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "android-a",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
+          eventId: "android-delete-event",
+          commandId: "android-delete-command",
+          source: "android",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "HistoryDeleteSession",
+          payload: { targetSessionId: "android-a", confirmationToken: "not-authorized" },
+        }),
+      );
+      expect(await inbox.next("error")).toMatchObject({
+        error: { message: "Android history deletion is unavailable" },
+      });
       inbox.socket.close();
     } finally {
       await service.close();

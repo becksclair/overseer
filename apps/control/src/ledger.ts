@@ -4,6 +4,8 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   DEFAULT_VOICE_SETTINGS,
+  ANDROID_ENROLLMENT_TTL_MS,
+  ANDROID_ENROLLMENT_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
@@ -58,9 +60,12 @@ import {
   type SessionOwner,
   type SessionCatalog,
   type WorkerReportSubmission,
+  type AndroidEnrollmentExchange,
+  type AndroidEnrollmentTicketRequest,
+  type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 16;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -186,6 +191,10 @@ type SessionCatalogRow = {
   context_start_sequence: number;
 };
 
+type SessionAuthorizationRow = {
+  android_device_id: string | null;
+};
+
 type SessionCatalogDeletionRow = {
   session_id: string;
   deletion_operation_id: string;
@@ -197,6 +206,14 @@ type SessionCatalogDeletionRow = {
   verified_count: number;
   failed_count: number;
   indeterminate_count: number;
+};
+
+type AndroidDeviceRow = {
+  device_id: string;
+  display_name: string;
+  status: "active" | "revoked";
+  created_at: string;
+  revoked_at: string | null;
 };
 
 export type OperatorBinding = {
@@ -591,6 +608,20 @@ function verifierMatches(expected: string, actual: string): boolean {
   );
 }
 
+function androidCredentialVerifier(value: string): string {
+  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+}
+
+function androidDevice(row: AndroidDeviceRow): EnrolledAndroidDevice {
+  return {
+    deviceId: row.device_id,
+    displayName: row.display_name,
+    status: row.status,
+    createdAt: row.created_at,
+    ...(row.revoked_at ? { revokedAt: row.revoked_at } : {}),
+  };
+}
+
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
@@ -731,6 +762,49 @@ export class Ledger {
     if (version < 12) this.migrateCoordinatorReports();
     if (version < 13) this.migrateLateOutcomes();
     if (version < 14) this.migrateConfirmedDeletion();
+    if (version < 15) this.migrateAndroidEnrollment();
+    if (version < 16) this.migrateAndroidSessionOwnership();
+  }
+
+  private migrateAndroidSessionOwnership(): void {
+    this.transaction(() => {
+      const hasColumn = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(sessions)")
+        .all()
+        .some((column) => column.name === "android_device_id");
+      if (!hasColumn) this.database.exec("ALTER TABLE sessions ADD COLUMN android_device_id TEXT");
+      this.database.exec(`
+        CREATE INDEX IF NOT EXISTS sessions_android_device_id
+          ON sessions(android_device_id, updated_at DESC);
+        PRAGMA user_version = 16;
+      `);
+    });
+  }
+
+  private migrateAndroidEnrollment(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS android_enrollment_tickets (
+          ticket_hash TEXT PRIMARY KEY,
+          origin TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed_at TEXT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS android_devices (
+          device_id TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          credential_hash TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS android_devices_status
+          ON android_devices(status, device_id);
+        PRAGMA user_version = 15;
+      `);
+    });
   }
 
   private migrateConfirmedDeletion(): void {
@@ -1258,6 +1332,129 @@ export class Ledger {
     });
   }
 
+  createAndroidEnrollmentTicket(
+    request: AndroidEnrollmentTicketRequest,
+    now = Date.now(),
+  ): { payload: string; expiresAt: string } {
+    const ticket = randomBytes(32).toString("base64url");
+    const expiresAtMs = now + ANDROID_ENROLLMENT_TTL_MS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const createdAt = new Date(now).toISOString();
+    this.database
+      .query(`
+        INSERT INTO android_enrollment_tickets (
+          ticket_hash, origin, display_name, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(
+        androidCredentialVerifier(ticket),
+        request.origin,
+        request.displayName,
+        expiresAtMs,
+        createdAt,
+      );
+    return {
+      payload: JSON.stringify({
+        version: ANDROID_ENROLLMENT_VERSION,
+        origin: request.origin,
+        displayName: request.displayName,
+        ticket,
+        expiresAt,
+      }),
+      expiresAt,
+    };
+  }
+
+  enrollAndroidDevice(request: AndroidEnrollmentExchange, now = Date.now()): EnrolledAndroidDevice {
+    return this.transaction(() => {
+      const ticketHash = androidCredentialVerifier(request.ticket);
+      const ticket = this.database
+        .query<{ display_name: string; expires_at: number; consumed_at: string | null }, [string]>(`
+          SELECT display_name, expires_at, consumed_at
+          FROM android_enrollment_tickets
+          WHERE ticket_hash = ?
+        `)
+        .get(ticketHash);
+      if (!ticket || ticket.consumed_at !== null || ticket.expires_at < now)
+        throw new Error("Enrollment ticket is invalid, expired, or already used");
+      if (ticket.display_name !== request.displayName)
+        throw new Error("Enrollment display name does not match the ticket");
+      const createdAt = new Date(now).toISOString();
+      this.database
+        .query(`
+          INSERT INTO android_devices (
+            device_id, display_name, credential_hash, status, created_at
+          ) VALUES (?, ?, ?, 'active', ?)
+        `)
+        .run(
+          request.deviceId,
+          request.displayName,
+          androidCredentialVerifier(request.credential),
+          createdAt,
+        );
+      const consumed = this.database
+        .query(`
+          UPDATE android_enrollment_tickets
+          SET consumed_at = ?
+          WHERE ticket_hash = ? AND consumed_at IS NULL AND expires_at >= ?
+        `)
+        .run(createdAt, ticketHash, now);
+      if (consumed.changes !== 1) throw new Error("Enrollment ticket was consumed concurrently");
+      return {
+        deviceId: request.deviceId,
+        displayName: request.displayName,
+        status: "active",
+        createdAt,
+      };
+    });
+  }
+
+  authenticateAndroidDevice(credential: string): EnrolledAndroidDevice | undefined {
+    if (!credential) return undefined;
+    const row = this.database
+      .query<AndroidDeviceRow, [string]>(`
+        SELECT device_id, display_name, status, created_at, revoked_at
+        FROM android_devices
+        WHERE credential_hash = ? AND status = 'active'
+      `)
+      .get(androidCredentialVerifier(credential));
+    return row ? androidDevice(row) : undefined;
+  }
+
+  androidDevices(): EnrolledAndroidDevice[] {
+    return this.database
+      .query<AndroidDeviceRow, []>(`
+        SELECT device_id, display_name, status, created_at, revoked_at
+        FROM android_devices
+        ORDER BY created_at DESC, device_id DESC
+      `)
+      .all()
+      .map(androidDevice);
+  }
+
+  revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
+    const revokedAt = new Date(now).toISOString();
+    const changed = this.database
+      .query(`
+        UPDATE android_devices
+        SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
+        WHERE device_id = ? AND status = 'active'
+      `)
+      .run(revokedAt, deviceId);
+    const row = this.database
+      .query<AndroidDeviceRow, [string]>(`
+        SELECT device_id, display_name, status, created_at, revoked_at
+        FROM android_devices WHERE device_id = ?
+      `)
+      .get(deviceId);
+    if (!row) throw new Error(`Unknown Android device ${deviceId}`);
+    if (changed.changes === 0 && row.status !== "revoked")
+      throw new Error(`Unable to revoke Android device ${deviceId}`);
+    return androidDevice(
+      row.status === "revoked" ? row : { ...row, status: "revoked", revoked_at: revokedAt },
+    );
+  }
+
   operatorSettling(): boolean {
     return (
       this.database
@@ -1512,18 +1709,20 @@ export class Ledger {
       .get(opencodeSessionId)?.voice_session_id;
   }
 
-  sessionCatalog(): SessionCatalog {
+  sessionCatalog(androidDeviceId?: string): SessionCatalog {
     const rows = this.database
-      .query<SessionCatalogRow, []>(`
+      .query<SessionCatalogRow, [string | null, string | null]>(`
         SELECT s.session_id, s.provider, s.created_at, s.updated_at,
                s.last_event_sequence, b.thread_generation, b.context_epoch,
                b.context_start_sequence
         FROM sessions s
         JOIN operator_thread_bindings b
           ON b.voice_session_id = s.session_id AND b.status = 'active'
+        WHERE (? IS NULL AND s.android_device_id IS NULL)
+           OR s.android_device_id = ?
         ORDER BY s.updated_at DESC, s.session_id DESC
       `)
-      .all();
+      .all(androidDeviceId ?? null, androidDeviceId ?? null);
     const deletionRows = this.database
       .query<SessionCatalogDeletionRow, []>(`
           SELECT s.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
@@ -2003,6 +2202,7 @@ export class Ledger {
     owner: SessionOwner,
     binding: OperatorBinding,
     settings: VoiceSettings = this.defaultSettings().settings,
+    androidDeviceId?: string,
   ): number {
     if (binding.voiceSessionId !== sessionId)
       throw new Error(`Operator binding belongs to ${binding.voiceSessionId}, not ${sessionId}`);
@@ -2030,10 +2230,10 @@ export class Ledger {
       this.database
         .query(`
           INSERT INTO sessions (
-            session_id, provider, history_generation, owner, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)
+            session_id, provider, history_generation, owner, android_device_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(sessionId, provider, historyGeneration, owner, now, now);
+        .run(sessionId, provider, historyGeneration, owner, androidDeviceId ?? null, now, now);
       this.database
         .query(`
           INSERT INTO operator_thread_bindings (
@@ -2075,15 +2275,37 @@ export class Ledger {
     });
   }
 
-  resumeSessionConnection(sessionId: string, provider: Provider, owner: SessionOwner): number {
+  resumeSessionConnection(
+    sessionId: string,
+    provider: Provider,
+    owner: SessionOwner,
+    androidDeviceId?: string,
+  ): number {
     return this.transaction(() => {
       const session = this.session(sessionId);
       if (session.provider !== provider)
         throw new Error(`Session ${sessionId} is bound to ${session.provider}`);
       if (!this.operatorBinding(sessionId))
         throw new Error(`Session ${sessionId} has no active OpenCode binding`);
+      this.assertSessionAuthorized(sessionId, androidDeviceId);
       return this.advanceConnectionInside(sessionId, owner, new Date().toISOString());
     });
+  }
+
+  assertSessionAuthorized(sessionId: string, androidDeviceId?: string): void {
+    const row = this.database
+      .query<SessionAuthorizationRow, [string]>(
+        "SELECT android_device_id FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (!row) throw new Error(`Unknown session ${sessionId}`);
+    if (androidDeviceId === undefined) {
+      if (row.android_device_id !== null)
+        throw new Error(`Session ${sessionId} belongs to an Android device`);
+      return;
+    }
+    if (row.android_device_id !== androidDeviceId)
+      throw new Error(`Session ${sessionId} is not authorized for this Android device`);
   }
 
   private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {
