@@ -305,6 +305,11 @@ export class GeminiLiveTransport {
     this.#sendApplication({ realtimeInput: { audio } }, turn);
   }
 
+  sendAudioStreamEnd(turn: string): void {
+    this.#requireReady();
+    this.#sendApplication({ realtimeInput: { audioStreamEnd: true } }, turn);
+  }
+
   sendToolResponse(responses: GeminiFunctionResponse[]): void {
     this.#requireReady();
     if (responses.length === 0 || responses.length > GEMINI_LIVE_LIMITS.toolCalls) {
@@ -366,6 +371,20 @@ export class GeminiLiveTransport {
       reason: "explicit-close",
     };
     this.#onEvent({ kind: "closed", code, reason, explicit: true, reconnect });
+  }
+
+  forceTransportDropForTest(): boolean {
+    if (this.#state !== "ready" && this.#state !== "reconnectable") return false;
+    const resumable = this.#planReconnect("transport-closed").kind === "resume";
+    this.#acceptClose({ code: 1006, reason: "forced test transport drop" }, this.#socketEpoch);
+    return resumable;
+  }
+
+  hasSafeResumptionCheckpointForTest(): boolean {
+    return (
+      (this.#state === "ready" || this.#state === "reconnectable") &&
+      this.#planReconnect("transport-closed").kind === "resume"
+    );
   }
 
   async #open(resumed: boolean, handle?: string): Promise<void> {

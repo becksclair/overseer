@@ -166,6 +166,52 @@ describe("GeminiLiveRuntime", () => {
     ).toThrow("stale or mismatched");
   });
 
+  test("drops a matching late result after provider tool cancellation", async () => {
+    const testHarness = harness();
+    const connecting = testHarness.runtime.connect();
+    const socket = testHarness.sockets[0]!;
+    socket.open();
+    socket.message({ setupComplete: {} });
+    await connecting;
+    socket.message({
+      toolCall: {
+        functionCalls: [
+          { id: "cancelled-1", name: "delegate_to_operator", args: { instruction: "wait" } },
+        ],
+      },
+    });
+    socket.message({ toolCallCancellation: { ids: ["cancelled-1"] } });
+    socket.message({ sessionResumptionUpdate: { resumable: true, newHandle: "resume-cancelled" } });
+    socket.closeFromProvider({ code: 1006 });
+    const reconnecting = testHarness.runtime.reconnect("transport-closed");
+    const resumed = testHarness.sockets[1]!;
+    resumed.open();
+    resumed.message({ setupComplete: {} });
+    await reconnecting;
+    const sentBeforeResult = resumed.sent.length;
+    testHarness.runtime.acceptControlMessage({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "live-1",
+      generation: 2,
+      providerCallId: "cancelled-1",
+      name: "delegate_to_operator",
+      result: { status: "completed", summary: "durable but cancelled upstream" },
+    });
+    expect(resumed.sent).toHaveLength(sentBeforeResult);
+    expect(() =>
+      testHarness.runtime.acceptControlMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 2,
+        providerCallId: "cancelled-1",
+        name: "steer_operator",
+        result: { status: "completed", summary: "wrong" },
+      }),
+    ).toThrow();
+  });
+
   test("reports explicit close once and fails closed on socket error without a checkpoint", async () => {
     const closed = harness();
     const connecting = closed.runtime.connect();

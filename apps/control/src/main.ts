@@ -6,6 +6,7 @@ import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-ope
 import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 
 function required(name: string): string {
   const value = process.env[name];
@@ -62,6 +63,9 @@ export async function main(): Promise<void> {
         traceSteering && error instanceof Error ? error.message : "",
       ),
   });
+  const createGeminiEphemeralToken = process.env.GEMINI_API_KEY
+    ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
+    : undefined;
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
@@ -78,6 +82,7 @@ export async function main(): Promise<void> {
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    createGeminiEphemeralToken,
     onError: () => console.error("overseerd background operation failed"),
   });
   handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;

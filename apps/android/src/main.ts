@@ -19,6 +19,9 @@ import {
   type AndroidControlIdentity,
 } from "./control.ts";
 import "./style.css";
+import type { GeminiControlServerMessage, Provider } from "@overseer/protocol";
+import { AndroidGeminiHost } from "./gemini-host.ts";
+import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 
 type EnrollmentStatus = {
   enrolled: boolean;
@@ -41,6 +44,7 @@ type NativeBridge = {
     mode: "start" | "resume";
     sessionId: string;
     afterSequence: number;
+    provider: Provider;
   }): Promise<{ state: string }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(): Promise<{ closed: boolean }>;
@@ -53,6 +57,10 @@ type NativeBridge = {
     sessionId: string;
     connectionEpoch: number;
   }): Promise<{ closed: boolean }>;
+  createGeminiEphemeralToken(options: {
+    sessionId: string;
+    connectionEpoch: number;
+  }): Promise<{ token: string; model: string; expiresAt: string }>;
   addListener(
     eventName: "controlMessage",
     listener: (event: { message: string }) => void,
@@ -91,6 +99,8 @@ const question = $("#question");
 const questionPrompt = $("#question-prompt");
 const questionForm = $("#question-form") as HTMLFormElement;
 const result = $("#result");
+const providerChoice = $("#provider-choice");
+const newProvider = $("#new-provider") as HTMLSelectElement;
 
 let catalog: SessionCatalog = { sessions: [] };
 let identity: AndroidControlIdentity | undefined;
@@ -104,6 +114,27 @@ let remoteAudio: HTMLAudioElement | undefined;
 let audioContext: AudioContext | undefined;
 let analyser: AnalyserNode | undefined;
 let analyserFrame: number | undefined;
+let geminiHost: AndroidGeminiHost | undefined;
+let geminiProcessor: ScriptProcessorNode | undefined;
+let geminiPlaybackAt = 0;
+const geminiSources = new Set<AudioBufferSourceNode>();
+let activeProvider: Provider = "openai";
+let acceptanceInjecting = false;
+let acceptanceCaptureTimer: number | undefined;
+let acceptanceFixtureSpeaking = false;
+const acceptanceCaptureCounts = {
+  nativeCallbacks: 0,
+  continuousAttempts: 0,
+  continuousForwarded: 0,
+  continuousBlocked: 0,
+  fixtureForwarded: 0,
+  fixtureBlocked: 0,
+  forwardFailures: 0,
+};
+const geminiControlQueue: string[] = [];
+let flushingGeminiControl = false;
+const acceptanceProviderEvents: string[] = [];
+const acceptanceDurableEvents: string[] = [];
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -114,6 +145,36 @@ let heardUtterances = 0;
 const voiceStartup = new VoiceStartupFence();
 const pendingMedia = new PendingCleanup();
 
+declare global {
+  interface Window {
+    overseerAndroidAcceptance?: {
+      injectCapturePcm16(
+        chunks: string[],
+        inputRate: number,
+        intervalMs?: number,
+      ): Promise<{ chunks: number }>;
+      states: string[];
+      providerEvents: string[];
+      durableEvents: string[];
+      captureReady(): { trackLive: boolean; contextRunning: boolean; processorAttached: boolean };
+      captureCounts(): typeof acceptanceCaptureCounts;
+      startContinuousCapture(inputRate: number): void;
+      simulateTransportDrop(): void;
+      hasSafeCheckpoint(): boolean;
+      finishFixture(): void;
+    };
+    overseerAndroidAcceptanceTeardown?: {
+      hookRemoved: boolean;
+      timerStopped: boolean;
+      trackEnded: boolean;
+      contextClosed: boolean;
+      providerClosed: boolean;
+      controlQueueDrained: boolean;
+      controlDisconnected: boolean;
+    };
+  }
+}
+
 function setResult(message: string) {
   result.textContent = message;
 }
@@ -121,6 +182,8 @@ function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "
   document.documentElement.dataset.activity = value;
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
   orbLabel.textContent = running ? (value === "speaking" ? "Speaking" : "Live") : "Start";
+  const states = window.overseerAndroidAcceptance?.states;
+  if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }
 function entry(label: string, text: string, tone = "") {
   const item = document.createElement("article");
@@ -146,7 +209,7 @@ async function refreshCatalog() {
     button.innerHTML = `<strong>${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })} · ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</strong><span>${item.hasOutstandingWork ? "Work in progress" : `Thread ${item.threadGeneration}`}</span>`;
     button.addEventListener(
       "click",
-      () => void startVoice("resume", item.sessionId).catch(showError),
+      () => void startVoice("resume", item.sessionId, item.provider).catch(showError),
     );
     sessionsRoot.append(button);
   }
@@ -162,6 +225,44 @@ async function sendCommandNow(
   const command = createAndroidCommand(identity, type, payload, taskId);
   const sent = await Native.sendControl({ message: JSON.stringify(command) });
   if (!sent.sent) throw new Error("Control command was not sent");
+}
+
+function sendGeminiControl(message: unknown) {
+  if (geminiControlQueue.length >= 256) {
+    void stopVoice().catch(() => undefined);
+    throw new Error("Gemini control queue exceeded its bound");
+  }
+  geminiControlQueue.push(JSON.stringify(message));
+  void flushGeminiControl();
+}
+
+async function flushGeminiControl() {
+  if (flushingGeminiControl || !identity || identity.provider !== "gemini") return;
+  flushingGeminiControl = true;
+  try {
+    while (geminiControlQueue.length) {
+      if (identity?.provider !== "gemini") break;
+      const message = geminiControlQueue[0]!;
+      try {
+        const sent = await Native.sendControl({ message });
+        if (!sent.sent) break;
+        geminiControlQueue.shift();
+      } catch {
+        break;
+      }
+    }
+  } finally {
+    flushingGeminiControl = false;
+  }
+}
+
+async function waitForGeminiControlDrain(timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (!flushingGeminiControl && geminiControlQueue.length === 0) return;
+    if (Date.now() >= deadline) throw new Error("Gemini control teardown timed out");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 function sendCommand(
   type: Parameters<typeof createAndroidCommand>[1],
@@ -225,6 +326,11 @@ function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>)
 }
 
 function handleEvent(event: EventEnvelope) {
+  if (
+    import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+    acceptanceDurableEvents.length < 128
+  )
+    acceptanceDurableEvents.push(event.type);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   switch (event.type) {
@@ -271,13 +377,20 @@ function handleEvent(event: EventEnvelope) {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
+  if (typeof message.type === "string" && message.type === "gemini.tool.result") {
+    geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
+    return;
+  }
   if (message.type === "session") {
+    if (message.provider !== "openai" && message.provider !== "gemini")
+      throw new Error("Control session provider is invalid");
     const next = {
       sessionId: String(message.sessionId),
       connectionEpoch: Number(message.connectionEpoch),
-      provider: "openai" as const,
+      provider: message.provider as Provider,
     };
     identity = next;
+    void flushGeminiControl();
     sessionReadyResolve?.(next);
     sessionReadyResolve = undefined;
     sessionReadyReject = undefined;
@@ -320,6 +433,7 @@ function updateMeter() {
 }
 
 async function startMedia(current: AndroidControlIdentity, startupGeneration: number) {
+  if (current.provider === "gemini") return startGeminiMedia(current, startupGeneration);
   let nextMicrophone: MediaStream | undefined;
   let nextAudioContext: AudioContext | undefined;
   let nextAnalyser: AnalyserNode | undefined;
@@ -407,7 +521,226 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
   }
 }
 
-async function startVoice(mode: "start" | "resume", requestedSessionId?: string) {
+async function startGeminiMedia(current: AndroidControlIdentity, startupGeneration: number) {
+  let nextStream: MediaStream | undefined;
+  let nextContext: AudioContext | undefined;
+  let nextMeter: AnalyserNode | undefined;
+  let nextProcessor: ScriptProcessorNode | undefined;
+  let nextHost: AndroidGeminiHost | undefined;
+  const cleanup = async () => {
+    nextHost?.close();
+    nextHost = undefined;
+    nextProcessor?.disconnect();
+    nextProcessor = undefined;
+    nextStream?.getTracks().forEach((track) => track.stop());
+    nextStream = undefined;
+    const context = nextContext;
+    nextContext = undefined;
+    nextMeter = undefined;
+    await context?.close().catch(() => undefined);
+  };
+  pendingMedia.install(cleanup);
+  try {
+    nextStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    voiceStartup.assertCurrent(startupGeneration);
+    nextContext = new AudioContext();
+    await nextContext.resume();
+    voiceStartup.assertCurrent(startupGeneration);
+    const input = nextContext.createMediaStreamSource(nextStream);
+    nextMeter = nextContext.createAnalyser();
+    nextMeter.fftSize = 512;
+    input.connect(nextMeter);
+    nextProcessor = nextContext.createScriptProcessor(4096, 1, 1);
+    const silent = nextContext.createGain();
+    silent.gain.value = 0;
+    input.connect(nextProcessor);
+    nextProcessor.connect(silent).connect(nextContext.destination);
+    const authorization = await Native.createGeminiEphemeralToken(current);
+    voiceStartup.assertCurrent(startupGeneration);
+    acceptanceProviderEvents.length = 0;
+    acceptanceDurableEvents.length = 0;
+    nextHost = new AndroidGeminiHost({
+      token: authorization.token,
+      model: authorization.model,
+      logicalCallId: crypto.randomUUID(),
+      sendControl: sendGeminiControl,
+      onProviderEvent:
+        import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1"
+          ? (event) => {
+              const label =
+                event.kind === "closed"
+                  ? `closed:${event.code ?? "none"}`
+                  : event.kind === "error"
+                    ? `error:${event.code}`
+                    : event.kind === "server-content" && event.turnComplete
+                      ? "server-content:turn-complete"
+                      : event.kind === "server-content" && event.generationComplete
+                        ? "server-content:generation-complete"
+                        : event.kind === "server-content" && event.audio.length > 0
+                          ? "server-content:audio"
+                          : event.kind;
+              if (acceptanceProviderEvents.length < 256) acceptanceProviderEvents.push(label);
+            }
+          : undefined,
+      onEvent(event) {
+        if (event.type === "ready") {
+          connection.textContent = "Connected";
+          setActivity("listening");
+        } else if (event.type === "reconnecting") {
+          connection.textContent = "Reconnecting";
+          setActivity("connecting");
+        } else if (event.type === "interrupted") {
+          stopGeminiPlayback();
+          setActivity("listening");
+        } else if (event.type === "closed") {
+          void stopVoice(false)
+            .then(() => showError(new Error(event.reason)))
+            .catch(showError);
+        } else if (event.type === "audio") playGeminiAudio(event.data, nextContext!);
+      },
+    });
+    nextProcessor.onaudioprocess = (event) => {
+      if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
+        acceptanceCaptureCounts.nativeCallbacks += 1;
+      if (geminiHost !== nextHost || acceptanceInjecting) return;
+      try {
+        forwardGeminiCapture(
+          nextHost,
+          event.inputBuffer.getChannelData(0),
+          nextContext!.sampleRate,
+        );
+      } catch (error) {
+        showError(error);
+      }
+    };
+    await nextHost.start();
+    voiceStartup.assertCurrent(startupGeneration);
+    pendingMedia.clear(cleanup);
+    microphone = nextStream;
+    audioContext = nextContext;
+    analyser = nextMeter;
+    geminiProcessor = nextProcessor;
+    geminiHost = nextHost;
+    geminiPlaybackAt = nextContext.currentTime;
+    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+      const host = nextHost;
+      delete window.overseerAndroidAcceptanceTeardown;
+      for (const key of Object.keys(acceptanceCaptureCounts) as Array<
+        keyof typeof acceptanceCaptureCounts
+      >)
+        acceptanceCaptureCounts[key] = 0;
+      window.overseerAndroidAcceptance = {
+        states: ["listening"],
+        providerEvents: acceptanceProviderEvents,
+        durableEvents: acceptanceDurableEvents,
+        captureReady: () => ({
+          trackLive:
+            nextStream?.getAudioTracks().some((track) => track.readyState === "live") ?? false,
+          contextRunning: nextContext?.state === "running",
+          processorAttached: typeof nextProcessor?.onaudioprocess === "function",
+        }),
+        captureCounts: () => ({ ...acceptanceCaptureCounts }),
+        startContinuousCapture: (inputRate) => {
+          if (!Number.isInteger(inputRate) || inputRate < 16_000 || inputRate > 96_000)
+            throw new Error("Invalid fixture sample rate");
+          if (acceptanceCaptureTimer !== undefined)
+            throw new Error("Continuous fixture capture is already running");
+          acceptanceInjecting = true;
+          const silence = new Float32Array(inputRate / 10);
+          acceptanceCaptureTimer = window.setInterval(() => {
+            if (acceptanceFixtureSpeaking || geminiHost !== host) return;
+            acceptanceCaptureCounts.continuousAttempts += 1;
+            try {
+              if (forwardGeminiCapture(host, silence, inputRate))
+                acceptanceCaptureCounts.continuousForwarded += 1;
+              else acceptanceCaptureCounts.continuousBlocked += 1;
+            } catch {
+              acceptanceCaptureCounts.forwardFailures += 1;
+              // The real capture callback also survives transient transport unavailability.
+            }
+          }, 100);
+        },
+        simulateTransportDrop: () => host.simulateTransportDropForAcceptance(),
+        hasSafeCheckpoint: () => host.hasSafeCheckpointForAcceptance(),
+        finishFixture: () => {
+          if (acceptanceCaptureTimer !== undefined) clearInterval(acceptanceCaptureTimer);
+          acceptanceCaptureTimer = undefined;
+          acceptanceFixtureSpeaking = false;
+          acceptanceInjecting = false;
+        },
+        async injectCapturePcm16(chunks, inputRate, intervalMs = 100) {
+          if (chunks.length === 0 || chunks.length > 600) throw new Error("Invalid fixture chunks");
+          if (!Number.isInteger(inputRate) || inputRate < 16_000 || inputRate > 96_000)
+            throw new Error("Invalid fixture sample rate");
+          if (acceptanceCaptureTimer === undefined)
+            throw new Error("Continuous fixture capture is not running");
+          acceptanceFixtureSpeaking = true;
+          const silence = btoa("\0".repeat((inputRate / 10) * 2));
+          try {
+            for (const chunk of [...chunks, ...Array<string>(20).fill(silence)]) {
+              if (geminiHost !== host) throw new Error("Acceptance host is no longer current");
+              if (forwardGeminiCapture(host, decodePcm16(chunk), inputRate))
+                acceptanceCaptureCounts.fixtureForwarded += 1;
+              else acceptanceCaptureCounts.fixtureBlocked += 1;
+              await new Promise((resolve) => setTimeout(resolve, intervalMs));
+            }
+          } finally {
+            acceptanceFixtureSpeaking = false;
+          }
+          return { chunks: chunks.length };
+        },
+      };
+    }
+    analyserFrame = requestAnimationFrame(updateMeter);
+  } catch (error) {
+    pendingMedia.clear(cleanup);
+    await cleanup();
+    throw error;
+  }
+}
+
+function forwardGeminiCapture(
+  host: AndroidGeminiHost | undefined,
+  samples: Float32Array,
+  inputRate: number,
+) {
+  return host?.sendAudio(pcm16Base64(samples, inputRate)) ?? false;
+}
+
+function playGeminiAudio(data: string, context: AudioContext) {
+  const samples = decodePcm16(data);
+  const buffer = context.createBuffer(1, samples.length, 24_000);
+  buffer.copyToChannel(new Float32Array(samples), 0);
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  geminiPlaybackAt = Math.max(geminiPlaybackAt, context.currentTime);
+  source.start(geminiPlaybackAt);
+  geminiPlaybackAt += buffer.duration;
+  geminiSources.add(source);
+  setActivity("speaking");
+  source.addEventListener("ended", () => {
+    geminiSources.delete(source);
+    if (!geminiSources.size && geminiHost) setActivity("listening");
+  });
+}
+function stopGeminiPlayback() {
+  for (const source of geminiSources) {
+    try {
+      source.stop();
+    } catch {}
+  }
+  geminiSources.clear();
+  geminiPlaybackAt = audioContext?.currentTime ?? 0;
+}
+
+async function startVoice(
+  mode: "start" | "resume",
+  requestedSessionId?: string,
+  resumeProvider?: Provider,
+) {
   if (running || connecting) return;
   connecting = true;
   const startupGeneration = voiceStartup.begin();
@@ -418,6 +751,11 @@ async function startVoice(mode: "start" | "resume", requestedSessionId?: string)
   const sessionId = mode === "start" ? crypto.randomUUID() : requestedSessionId;
   if (!sessionId) throw new Error("Select a session to resume");
   selectedSessionId = sessionId;
+  activeProvider =
+    mode === "start" ? (newProvider.value as Provider) : (resumeProvider ?? "openai");
+  if (activeProvider !== "openai" && activeProvider !== "gemini")
+    throw new Error("Invalid provider");
+  providerChoice.hidden = true;
   heardUtterances = 0;
   try {
     const ready = waitForSession();
@@ -427,6 +765,7 @@ async function startVoice(mode: "start" | "resume", requestedSessionId?: string)
       // An explicit library resume rebuilds the visible timeline from durable history.
       // Only an in-call transport reconnect uses the incremental cursor below.
       afterSequence: 0,
+      provider: activeProvider,
     });
     voiceStartup.assertCurrent(startupGeneration);
     const current = await ready;
@@ -454,10 +793,27 @@ async function stopVoice(signal = true) {
   await pendingMedia.cancel();
   const ending = identity;
   let endError: unknown;
+  const endingMicrophone = microphone;
+  const endingAudioContext = audioContext;
+  const acceptanceEnabled = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
+  let controlQueueDrained = activeProvider !== "gemini";
   running = false;
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
   realtime?.close();
+  geminiHost?.close();
+  if (acceptanceCaptureTimer !== undefined) clearInterval(acceptanceCaptureTimer);
+  acceptanceCaptureTimer = undefined;
+  if (activeProvider === "gemini") {
+    try {
+      await waitForGeminiControlDrain();
+      controlQueueDrained = true;
+    } catch (error) {
+      endError = error;
+    }
+  }
+  geminiProcessor?.disconnect();
+  stopGeminiPlayback();
   peer?.close();
   microphone?.getTracks().forEach((track) => track.stop());
   remoteAudio?.pause();
@@ -469,16 +825,41 @@ async function stopVoice(signal = true) {
   remoteAudio = undefined;
   audioContext = undefined;
   analyser = undefined;
-  if (signal && ending)
+  geminiHost = undefined;
+  geminiProcessor = undefined;
+  acceptanceFixtureSpeaking = false;
+  acceptanceInjecting = false;
+  delete window.overseerAndroidAcceptance;
+  if (signal && ending?.provider === "openai")
     await Native.endOpenAiCall(ending).catch((error) => {
       endError = error;
     });
-  await Native.disconnectControl().catch(() => undefined);
+  let controlDisconnected = false;
+  try {
+    const disconnected = await Native.disconnectControl();
+    controlDisconnected = disconnected.closed;
+  } catch (error) {
+    endError ??= error;
+  }
+  if (acceptanceEnabled)
+    window.overseerAndroidAcceptanceTeardown = {
+      hookRemoved: window.overseerAndroidAcceptance === undefined,
+      timerStopped: acceptanceCaptureTimer === undefined,
+      trackEnded:
+        !endingMicrophone ||
+        endingMicrophone.getTracks().every((track) => track.readyState === "ended"),
+      contextClosed: !endingAudioContext || endingAudioContext.state === "closed",
+      providerClosed: acceptanceProviderEvents.some((event) => event === "closed:1000"),
+      controlQueueDrained,
+      controlDisconnected,
+    };
   identity = undefined;
+  geminiControlQueue.length = 0;
   clearTask();
   endButton.disabled = true;
   interruptButton.disabled = true;
   orb.disabled = false;
+  providerChoice.hidden = false;
   taskInput.disabled = true;
   connection.textContent = "Offline";
   setActivity("idle");
@@ -583,7 +964,9 @@ $("#new-session").addEventListener("click", () => void startVoice("start").catch
 orb.addEventListener("click", () => void startVoice("start").catch(showError));
 endButton.addEventListener("click", () => void stopVoice().catch(showError));
 interruptButton.addEventListener("click", () => {
-  if (realtime?.readyState === "open") realtime.send(JSON.stringify({ type: "response.cancel" }));
+  if (activeProvider === "gemini") geminiHost?.interrupt();
+  else if (realtime?.readyState === "open")
+    realtime.send(JSON.stringify({ type: "response.cancel" }));
 });
 cancelButton.addEventListener("click", () => {
   if (activeTaskId)
@@ -677,6 +1060,7 @@ void Native.addListener("controlStatus", (event) => {
         mode: "resume",
         sessionId: selectedSessionId,
         afterSequence: readSessionCursor(localStorage, selectedSessionId),
+        provider: activeProvider,
       })
         .then(() => ready)
         .catch(showError);

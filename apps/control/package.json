@@ -14,6 +14,7 @@
   "dependencies": {
     "@overseer/opencode-operator": "workspace:*",
     "@overseer/protocol": "workspace:*",
+    "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",
     "@overseer/session-core": "workspace:*"
   }

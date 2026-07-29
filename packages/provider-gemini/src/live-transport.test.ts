@@ -171,6 +171,7 @@ describe("GeminiLiveTransport", () => {
       mimeType: "audio/pcm;rate=16000",
       data: "AQID",
     });
+    testHarness.transport.sendAudioStreamEnd("turn-1");
 
     expect(socket.sent.slice(1).map((frame) => JSON.parse(frame))).toEqual([
       {
@@ -180,6 +181,7 @@ describe("GeminiLiveTransport", () => {
         },
       },
       { realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "AQID" } } },
+      { realtimeInput: { audioStreamEnd: true } },
     ]);
     expect(() =>
       testHarness.transport.sendAudio("turn-2", { mimeType: "audio/pcm", data: "AQID" }),
@@ -384,6 +386,24 @@ describe("GeminiLiveTransport", () => {
     await reconnecting;
     expect(testHarness.transport.state).toBe("ready");
     expect(testHarness.events.at(-1)).toEqual({ kind: "setup-complete", resumed: true });
+  });
+
+  test("forces the same checkpoint-only close path for acceptance", async () => {
+    const testHarness = harness();
+    const socket = await connectReady(testHarness);
+    expect(testHarness.transport.forceTransportDropForTest()).toBe(false);
+    // Recreate because the no-checkpoint drop correctly fails closed.
+    const resumable = harness();
+    const resumableSocket = await connectReady(resumable);
+    resumableSocket.message({
+      sessionResumptionUpdate: { resumable: true, newHandle: "acceptance-checkpoint" },
+    });
+    expect(resumable.transport.forceTransportDropForTest()).toBe(true);
+    expect(resumable.events.at(-1)).toMatchObject({
+      kind: "closed",
+      reconnect: { kind: "resume", handle: "acceptance-checkpoint" },
+    });
+    expect(socket).toBeDefined();
   });
 
   test("refreshes a GoAway plan from later checkpoint state", async () => {

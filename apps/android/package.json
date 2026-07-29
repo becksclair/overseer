@@ -12,7 +12,8 @@
   "dependencies": {
     "@capacitor/android": "8.4.2",
     "@capacitor/core": "8.4.2",
-    "@overseer/protocol": "workspace:*"
+    "@overseer/protocol": "workspace:*",
+    "@overseer/provider-gemini": "workspace:*"
   },
   "devDependencies": {
     "@capacitor/cli": "8.4.2",

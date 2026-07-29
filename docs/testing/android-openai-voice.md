@@ -39,4 +39,4 @@ Revocation returned the app to its enrollment screen and changed the original de
 
 ## Deferred scope
 
-Gemini on Android, background voice, wake/push behavior, offline queues, Android history deletion, packaged release acceptance, desktop refactoring, worker transport, and late-outcome/voice-update consumption remain out of scope.
+Gemini is covered separately in `docs/testing/android-gemini-voice.md`. Background voice, wake/push behavior, offline queues, Android history deletion, packaged release acceptance, desktop refactoring, worker transport, and late-outcome/voice-update consumption remain out of scope.

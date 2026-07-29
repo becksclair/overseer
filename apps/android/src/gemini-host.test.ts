@@ -1,0 +1,146 @@
+import { describe, expect, test } from "bun:test";
+import type { GeminiLiveSocket } from "@overseer/provider-gemini";
+import { AndroidGeminiHost } from "./gemini-host.ts";
+
+class FakeSocket implements GeminiLiveSocket {
+  sent: string[] = [];
+  listeners = new Map<string, Array<(event?: any) => void>>();
+  send(value: string) {
+    this.sent.push(value);
+  }
+  close() {}
+  addEventListener(type: string, listener: (event?: any) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+  emit(type: string, event?: unknown) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+  message(value: unknown) {
+    this.emit("message", { data: JSON.stringify(value) });
+  }
+}
+
+function fixture() {
+  const sockets: FakeSocket[] = [];
+  const control: unknown[] = [];
+  const events: unknown[] = [];
+  let target = "";
+  const host = new AndroidGeminiHost({
+    token: "ephemeral-value",
+    model: "models/gemini-3.1-flash-live-preview",
+    logicalCallId: "android-call",
+    socketFactory: (url) => {
+      target = url;
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    sendControl: (message) => control.push(message),
+    onEvent: (event) => events.push(event),
+    settleMs: 2,
+  });
+  return { host, sockets, control, events, target: () => target };
+}
+
+async function ready(value: ReturnType<typeof fixture>) {
+  const promise = value.host.start();
+  value.sockets[0]!.emit("open");
+  value.sockets[0]!.message({ setupComplete: {} });
+  await promise;
+  return value.sockets[0]!;
+}
+
+const audioFrame = (data: string) => ({
+  serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }] },
+  },
+});
+
+describe("AndroidGeminiHost", () => {
+  test("uses only the ephemeral access token and releases a settled completed turn", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    expect(new URL(value.target()).searchParams.get("access_token")).toBe("ephemeral-value");
+    value.host.sendAudio("AQI=");
+    socket.message({ serverContent: { turnComplete: true } });
+    socket.message({ serverContent: { outputTranscription: { text: "late" } } });
+    await Bun.sleep(10);
+    expect(value.events.filter((event: any) => event.type === "closed")).toEqual([]);
+    value.host.sendAudio("AQI=");
+    expect(value.control).toContainEqual(
+      expect.objectContaining({ type: "gemini.transport.started" }),
+    );
+  });
+
+  test("reconnects with the provider checkpoint on the same logical call", async () => {
+    const value = fixture();
+    const first = await ready(value);
+    first.message({ sessionResumptionUpdate: { resumable: true, newHandle: "checkpoint" } });
+    first.message({ goAway: { timeLeft: "5s" } });
+    await Bun.sleep(0);
+    const second = value.sockets[1]!;
+    second.emit("open");
+    const setup = JSON.parse(second.sent[0]!);
+    expect(setup.setup.sessionResumption.handle).toBe("checkpoint");
+    second.message({ setupComplete: {} });
+    await Bun.sleep(0);
+    expect(value.control).toContainEqual(
+      expect.objectContaining({ type: "gemini.transport.started", generation: 2 }),
+    );
+  });
+
+  test("suppresses the interrupted turn's remaining audio and admits the next turn", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio("AQI=");
+    socket.message(audioFrame("AQI="));
+    expect(value.events).toContainEqual(expect.objectContaining({ type: "audio", data: "AQI=" }));
+
+    value.host.interrupt();
+    socket.message(audioFrame("AwQ="));
+    expect(value.events).toContainEqual({ type: "interrupted" });
+    expect(value.events).not.toContainEqual(
+      expect.objectContaining({ type: "audio", data: "AwQ=" }),
+    );
+
+    socket.message({ serverContent: { generationComplete: true } });
+    socket.message({ serverContent: { turnComplete: true } });
+    await Bun.sleep(10);
+    value.host.sendAudio("BQY=");
+    socket.message(audioFrame("BQY="));
+    expect(value.events).toContainEqual(expect.objectContaining({ type: "audio", data: "BQY=" }));
+  });
+
+  test("ends and pauses live audio while a synchronous tool call is pending", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio("AQI=");
+    socket.message({
+      toolCall: {
+        functionCalls: [
+          { id: "provider-1", name: "delegate_to_operator", args: { instruction: "inspect" } },
+        ],
+      },
+    });
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      realtimeInput: { audioStreamEnd: true },
+    });
+    const pausedFrames = socket.sent.length;
+    value.host.sendAudio("AwQ=");
+    expect(socket.sent).toHaveLength(pausedFrames);
+
+    value.host.acceptControl({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "android-call",
+      generation: 1,
+      providerCallId: "provider-1",
+      name: "delegate_to_operator",
+      result: { status: "completed", summary: "done" },
+    });
+    value.host.sendAudio("BQY=");
+    expect(JSON.parse(socket.sent.at(-1)!)).toEqual({
+      realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "BQY=" } },
+    });
+  });
+});

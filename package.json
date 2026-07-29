@@ -37,7 +37,8 @@
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android",
-    "android:enroll:qr": "bun run scripts/android-enrollment.ts"
+    "android:enroll:qr": "bun run scripts/android-enrollment.ts",
+    "spike:android-gemini": "bun run scripts/android-gemini-voice-acceptance.ts"
   },
   "devDependencies": {
     "@opencode-ai/sdk": "1.18.7",

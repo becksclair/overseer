@@ -92,7 +92,105 @@ const sessionBinding = (sessionId: string) => ({
   variant: "low",
 });
 
+function enrollTestDevice(
+  ledger: Ledger,
+  deviceId: string,
+  credential: string,
+  displayName: string,
+) {
+  const issued = ledger.createAndroidEnrollmentTicket({
+    origin: "https://overseer.example.test/",
+    displayName,
+  });
+  const payload = JSON.parse(issued.payload) as { ticket: string };
+  ledger.enrollAndroidDevice({ ticket: payload.ticket, deviceId, credential, displayName });
+}
+
 describe("control service", () => {
+  test("issues Gemini tokens only to the owning device's current Gemini session", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceA = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
+    const deviceB = "2e3c936d-73b1-4f76-9570-6a807a0b983f";
+    const credentialA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const credentialB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    enrollTestDevice(ledger, deviceA, credentialA, "Device A");
+    enrollTestDevice(ledger, deviceB, credentialB, "Device B");
+    const epoch = ledger.startSessionConnection(
+      "gemini-android",
+      "gemini",
+      "android",
+      sessionBinding("gemini-android"),
+      undefined,
+      deviceA,
+    );
+    const requests: unknown[] = [];
+    let mintGate: Promise<void> | undefined;
+    let announceMint: (() => void) | undefined;
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const value = request.headers.get("authorization");
+        if (value === `Bearer ${credentialA}`) return { kind: "device", deviceId: deviceA };
+        if (value === `Bearer ${credentialB}`) return { kind: "device", deviceId: deviceB };
+        if (value === "Bearer admin") return { kind: "admin" };
+        return false;
+      },
+      createGeminiEphemeralToken: async (request) => {
+        requests.push(request);
+        announceMint?.();
+        await mintGate;
+        return { token: "ephemeral-token-value", model: "models/gemini-test", expiresAt: "later" };
+      },
+    });
+    const url = `http://127.0.0.1:${service.port}/v1/gemini/ephemeral-token`;
+    const invoke = (credential: string, connectionEpoch = epoch) =>
+      fetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "gemini-android", connectionEpoch }),
+      });
+    try {
+      expect((await invoke(credentialA)).status).toBe(200);
+      expect(requests).toEqual([{ sessionId: "gemini-android", connectionEpoch: epoch }]);
+      expect((await invoke(credentialB)).status).toBe(400);
+      expect((await invoke("admin")).status).toBe(403);
+      expect((await invoke(credentialA, epoch + 1)).status).toBe(400);
+      expect(requests).toHaveLength(1);
+
+      let resolveMint!: () => void;
+      mintGate = new Promise<void>((resolve) => {
+        resolveMint = resolve;
+      });
+      const mintStarted = new Promise<void>((resolve) => {
+        announceMint = resolve;
+      });
+      const staleEpochResponse = invoke(credentialA);
+      await mintStarted;
+      const nextEpoch = ledger.beginConnection("gemini-android", "gemini", "android");
+      resolveMint();
+      const stale = await staleEpochResponse;
+      expect(stale.status).toBe(400);
+      expect(await stale.text()).not.toContain("ephemeral-token-value");
+
+      mintGate = new Promise<void>((resolve) => {
+        resolveMint = resolve;
+      });
+      const revokedMintStarted = new Promise<void>((resolve) => {
+        announceMint = resolve;
+      });
+      const revokedResponse = invoke(credentialA, nextEpoch);
+      await revokedMintStarted;
+      ledger.revokeAndroidDevice(deviceA);
+      resolveMint();
+      const revoked = await revokedResponse;
+      expect(revoked.status).toBe(400);
+      expect(await revoked.text()).not.toContain("ephemeral-token-value");
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.startSessionConnection("settings-session", "openai", "desktop", {

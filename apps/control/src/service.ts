@@ -61,6 +61,10 @@ export type OpenAiCallRequest = {
   sdp: string;
 };
 export type OpenAiCallEndRequest = Omit<OpenAiCallRequest, "sdp">;
+export type GeminiEphemeralTokenRequest = {
+  sessionId: string;
+  connectionEpoch: number;
+};
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -87,6 +91,7 @@ export type ControlServiceOptions = {
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
+  createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   applySessionAudioSettings?: (request: {
     sessionId: string;
     connectionEpoch: number;
@@ -459,6 +464,42 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", safeMessage(error));
         }
       }
+      if (url.pathname === "/v1/gemini/ephemeral-token" && request.method === "POST") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Gemini device tokens require an enrolled device", 403);
+        if (!options.createGeminiEphemeralToken)
+          return errorResponse("unavailable", "Gemini token provisioning is unavailable", 503);
+        try {
+          const body = (await request.json()) as Record<string, unknown>;
+          if (
+            typeof body.sessionId !== "string" ||
+            !body.sessionId ||
+            !Number.isInteger(body.connectionEpoch) ||
+            Number(body.connectionEpoch) < 1
+          )
+            throw new Error("Invalid Gemini token request");
+          const tokenRequest = {
+            sessionId: body.sessionId,
+            connectionEpoch: Number(body.connectionEpoch),
+          };
+          ledger.assertCurrentAndroidSessionConnection(
+            tokenRequest.sessionId,
+            "gemini",
+            tokenRequest.connectionEpoch,
+            authenticated.deviceId,
+          );
+          const token = await options.createGeminiEphemeralToken(tokenRequest);
+          ledger.assertCurrentAndroidSessionConnection(
+            tokenRequest.sessionId,
+            "gemini",
+            tokenRequest.connectionEpoch,
+            authenticated.deviceId,
+          );
+          return json(token);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
       if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
       const clientId =
         authenticated.kind === "device"
@@ -546,6 +587,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
+                provider: init.provider,
               }),
             );
             if (replay)

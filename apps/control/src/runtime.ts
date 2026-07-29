@@ -1162,6 +1162,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       executeDeletion,
       retryDeletion,
       handleGeminiMessage: handleGeminiControl,
+      createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);

@@ -195,6 +195,15 @@ type SessionAuthorizationRow = {
   android_device_id: string | null;
 };
 
+type CurrentAndroidSessionRow = {
+  android_device_id: string | null;
+  provider: Provider;
+  connection_epoch: number;
+  owner: SessionOwner;
+  session_status: string;
+  device_status: "active" | "revoked" | null;
+};
+
 type SessionCatalogDeletionRow = {
   session_id: string;
   deletion_operation_id: string;
@@ -2306,6 +2315,38 @@ export class Ledger {
     }
     if (row.android_device_id !== androidDeviceId)
       throw new Error(`Session ${sessionId} is not authorized for this Android device`);
+  }
+
+  assertCurrentAndroidSessionConnection(
+    sessionId: string,
+    provider: Provider,
+    connectionEpoch: number,
+    androidDeviceId: string,
+  ): void {
+    const row = this.database
+      .query<CurrentAndroidSessionRow, [string]>(`
+        SELECT
+          s.android_device_id,
+          s.provider,
+          s.connection_epoch,
+          s.owner,
+          s.status AS session_status,
+          d.status AS device_status
+        FROM sessions s
+        LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+        WHERE s.session_id = ?
+      `)
+      .get(sessionId);
+    if (
+      !row ||
+      row.android_device_id !== androidDeviceId ||
+      row.device_status !== "active" ||
+      row.provider !== provider ||
+      row.connection_epoch !== connectionEpoch ||
+      row.owner !== "android" ||
+      row.session_status !== "active"
+    )
+      throw new Error("Android session connection is stale or unauthorized");
   }
 
   private advanceConnectionInside(sessionId: string, owner: SessionOwner, now: string): number {

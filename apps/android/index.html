@@ -23,6 +23,13 @@
       </section>
 
       <section id="voice" class="voice-stage" hidden aria-label="Voice controls">
+        <label id="provider-choice" class="provider-choice" for="new-provider">
+          New session provider
+          <select id="new-provider">
+            <option value="openai">OpenAI Realtime</option>
+            <option value="gemini">Gemini Live</option>
+          </select>
+        </label>
         <button id="orb" class="orb" type="button" aria-label="Start voice session">
           <span class="orb__core"></span>
           <span id="orb-label">Start</span>

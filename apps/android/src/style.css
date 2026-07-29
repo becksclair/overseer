@@ -340,3 +340,14 @@ summary {
     animation: none !important;
   }
 }
+.provider-choice {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.provider-choice select {
+  min-height: 2.5rem;
+  border-radius: 0.75rem;
+  padding: 0 0.75rem;
+}

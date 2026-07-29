@@ -426,11 +426,36 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void createGeminiEphemeralToken(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        Integer epoch = call.getInt("connectionEpoch");
+        if (sessionId == null || epoch == null || epoch < 1 || !foreground) {
+            call.reject("Invalid Gemini token request", "INVALID_ARGUMENT");
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("sessionId", sessionId);
+                body.put("connectionEpoch", epoch);
+                call.resolve(JSObject.fromJSONObject(
+                    execute(config(), "/v1/gemini/ephemeral-token", "POST", body)
+                ));
+            } catch (Exception error) {
+                call.reject("Gemini session authorization failed", safeCode(error), error);
+            }
+        });
+    }
+
+    @PluginMethod
     public void connectControl(PluginCall call) {
         String mode = call.getString("mode");
         String sessionId = call.getString("sessionId");
+        String provider = call.getString("provider", "openai");
         Integer afterSequence = call.getInt("afterSequence", 0);
-        if (!("start".equals(mode) || "resume".equals(mode)) || sessionId == null || afterSequence == null || afterSequence < 0) {
+        if (!("start".equals(mode) || "resume".equals(mode)) || sessionId == null ||
+            !("openai".equals(provider) || "gemini".equals(provider)) ||
+            afterSequence == null || afterSequence < 0) {
             call.reject("Invalid control connection", "INVALID_ARGUMENT");
             return;
         }
@@ -464,7 +489,7 @@ public class SecureCredentialPlugin extends Plugin {
                         JSONObject start = new JSONObject();
                         start.put("type", mode);
                         start.put("sessionId", sessionId);
-                        start.put("provider", "openai");
+                        start.put("provider", provider);
                         start.put("owner", "android");
                         start.put("afterSequence", afterSequence);
                         if (!socket.send(start.toString()))
@@ -544,7 +569,8 @@ public class SecureCredentialPlugin extends Plugin {
         }
         try {
             JSONObject value = new JSONObject(message);
-            if (!COMMAND_TYPES.contains(value.getString("type")))
+            String type = value.getString("type");
+            if (!COMMAND_TYPES.contains(type) && !type.startsWith("gemini."))
                 throw new IllegalArgumentException("Unsupported Android command");
             JSObject result = new JSObject();
             result.put("sent", socket.send(message));

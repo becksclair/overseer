@@ -1,7 +1,9 @@
 import {
+  GEMINI_CONTROL_LIMITS,
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   type GeminiControlClientMessage,
+  type GeminiControlServerMessage,
 } from "@overseer/protocol";
 import {
   GeminiLiveTransport,
@@ -12,7 +14,7 @@ import {
 } from "./live-transport.ts";
 import type { GeminiReconnectTrigger } from "./session-resumption.ts";
 
-const operatorTools: JsonValue[] = [
+export const GEMINI_OPERATOR_TOOLS: JsonValue[] = [
   {
     functionDeclarations: [
       {
@@ -60,6 +62,7 @@ export class GeminiLiveRuntime {
     string,
     Extract<GeminiControlClientMessage, { type: "gemini.tool.call" }>
   >();
+  readonly #cancelledCalls = new Map<string, GeminiControlServerMessage["name"]>();
   #generation = 1;
   #announcedGeneration?: number;
   #endedGeneration?: number;
@@ -71,7 +74,10 @@ export class GeminiLiveRuntime {
     this.#onEvent = options.onEvent;
     this.transport = new GeminiLiveTransport({
       url: options.url,
-      setup: { ...options.setup, tools: [...(options.setup.tools ?? []), ...operatorTools] },
+      setup: {
+        ...options.setup,
+        tools: [...(options.setup.tools ?? []), ...GEMINI_OPERATOR_TOOLS],
+      },
       socketFactory: options.socketFactory,
       onEvent: (event) => this.#handleEvent(event),
     });
@@ -79,6 +85,10 @@ export class GeminiLiveRuntime {
 
   get generation(): number {
     return this.#generation;
+  }
+
+  get hasPendingToolCalls(): boolean {
+    return this.#pendingCalls.size > 0;
   }
 
   async connect(): Promise<void> {
@@ -99,6 +109,13 @@ export class GeminiLiveRuntime {
     const message = parseGeminiControlServerMessage(input);
     if (message.logicalCallId !== this.#logicalCallId || message.generation !== this.#generation)
       throw new Error("Gemini control result is stale or mismatched");
+    const cancelledName = this.#cancelledCalls.get(message.providerCallId);
+    if (cancelledName) {
+      if (cancelledName !== message.name)
+        throw new Error("Gemini cancelled control result is mismatched");
+      this.#cancelledCalls.delete(message.providerCallId);
+      return;
+    }
     this.transport.sendToolResponse([
       {
         id: message.providerCallId,
@@ -176,6 +193,18 @@ export class GeminiLiveRuntime {
           this.close();
           throw new Error("Gemini emitted an unsupported or malformed operator tool call");
         }
+      }
+    } else if (event.kind === "tool-call-cancellation") {
+      for (const providerCallId of event.ids) {
+        const pending = this.#pendingCalls.get(providerCallId);
+        if (!pending) continue;
+        if (
+          !this.#cancelledCalls.has(providerCallId) &&
+          this.#cancelledCalls.size >= GEMINI_CONTROL_LIMITS.retainedCallReceipts
+        )
+          throw new Error("Gemini cancelled-call receipt capacity is exhausted");
+        this.#pendingCalls.delete(providerCallId);
+        this.#cancelledCalls.set(providerCallId, pending.name);
       }
     } else if (event.kind === "closed") {
       this.#sendEnded("closed", event.reconnect.kind === "resume");
