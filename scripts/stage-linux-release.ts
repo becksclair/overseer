@@ -134,11 +134,13 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       0o644,
     );
     await mkdir(join(temporary, "usr/bin"), { recursive: true });
+    const launcherPath = join(temporary, "usr/bin/overseer");
     await writeFile(
-      join(temporary, "usr/bin/overseer"),
+      launcherPath,
       '#!/bin/sh\nexec /usr/lib/overseer/electron/electron /usr/lib/overseer/app "$@"\n',
       { mode: 0o755 },
     );
+    await chmod(launcherPath, 0o755);
     await writeFile(
       join(libRoot, "release.json"),
       `${JSON.stringify({ schemaVersion: 1, appId: APP_ID, version: inputs.version, layout: "linux-package-root" }, null, 2)}\n`,
