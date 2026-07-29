@@ -2,15 +2,16 @@
   "name": "@overseer/desktop",
   "private": true,
   "type": "module",
-  "main": "main.cjs",
+  "main": "dist/main.cjs",
   "scripts": {
-    "build": "bun build src/desktop-app.ts src/spike-runner.ts --outdir dist --target browser",
+    "build": "bun run ../../scripts/build-desktop.ts dist",
     "prestart": "bun run build",
     "start": "electron .",
     "spike": "bun run ../../spikes/desktop-openai-electron.ts"
   },
   "dependencies": {
     "@overseer/protocol": "workspace:*",
+    "@overseer/provider-gemini": "workspace:*",
     "ws": "8.21.1"
   },
   "devDependencies": {

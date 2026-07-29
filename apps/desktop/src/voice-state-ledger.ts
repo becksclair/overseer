@@ -1,12 +1,19 @@
-const MAX_VOICE_STATE_TRANSITIONS = 64;
+export const MAX_VOICE_STATE_TRANSITIONS = 64;
 
-function analyzeVoiceStateLedger(ledger) {
+export function analyzeVoiceStateLedger(ledger: {
+  transitions?: Array<{ state: string; at: number }>;
+  startedAt?: number;
+  endedAt?: number;
+  overflow?: boolean;
+}) {
   const transitions = Array.isArray(ledger?.transitions) ? ledger.transitions : [];
   const startedAt = ledger?.startedAt;
   const endedAt = ledger?.endedAt;
   const bounded = ledger?.overflow === false && transitions.length <= MAX_VOICE_STATE_TRANSITIONS;
   const timestampsValid =
+    typeof startedAt === "number" &&
     Number.isFinite(startedAt) &&
+    typeof endedAt === "number" &&
     Number.isFinite(endedAt) &&
     endedAt >= startedAt &&
     transitions.every(
@@ -15,7 +22,7 @@ function analyzeVoiceStateLedger(ledger) {
         Number.isFinite(transition.at) &&
         transition.at >= startedAt &&
         transition.at <= endedAt &&
-        (index === 0 || transition.at >= transitions[index - 1].at),
+        (index === 0 || transition.at >= (transitions[index - 1]?.at ?? Number.POSITIVE_INFINITY)),
     );
   const speakingIndex = transitions.findIndex((transition) => transition.state === "speaking");
   const completed =
@@ -31,8 +38,6 @@ function analyzeVoiceStateLedger(ledger) {
     completed,
     transitionCount: transitions.length,
     states: transitions.map((transition) => transition.state),
-    firstSpeakingAt: speakingIndex >= 0 ? transitions[speakingIndex].at : undefined,
+    firstSpeakingAt: speakingIndex >= 0 ? transitions[speakingIndex]?.at : undefined,
   };
 }
-
-module.exports = { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger };

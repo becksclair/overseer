@@ -1,0 +1,63 @@
+import { mkdir } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
+
+const projectRoot = resolve(import.meta.dir, "..");
+
+export interface DesktopBuildOutputs {
+  outputRoot: string;
+  rendererOutputRoot?: string;
+}
+
+function run(command: string[]): void {
+  const result = Bun.spawnSync(command, {
+    cwd: projectRoot,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (!result.success)
+    throw new Error(`desktop build command failed (${result.exitCode}): ${command.join(" ")}`);
+}
+
+export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promise<void> {
+  const outputRoot = resolve(outputs.outputRoot);
+  const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
+  await Promise.all([
+    mkdir(outputRoot, { recursive: true }),
+    mkdir(rendererOutputRoot, { recursive: true }),
+  ]);
+  run([
+    "bun",
+    "build",
+    "apps/desktop/src/main.ts",
+    "--target=node",
+    "--format=cjs",
+    "--external=electron",
+    `--outfile=${resolve(outputRoot, "main.cjs")}`,
+  ]);
+  run([
+    "bun",
+    "build",
+    "apps/desktop/src/preload.ts",
+    "--target=node",
+    "--format=cjs",
+    "--external=electron",
+    `--outfile=${resolve(outputRoot, "preload.cjs")}`,
+  ]);
+  run([
+    "bun",
+    "build",
+    "apps/desktop/src/desktop-app.ts",
+    "apps/desktop/src/spike-runner.ts",
+    "apps/desktop/src/gemini-audio-worklet.ts",
+    "--target=browser",
+    `--outdir=${rendererOutputRoot}`,
+  ]);
+}
+
+if (import.meta.main) {
+  const output = process.argv[2];
+  if (!output) throw new Error("desktop build output root is required");
+  await buildDesktopArtifacts({
+    outputRoot: isAbsolute(output) ? output : resolve(process.cwd(), output),
+  });
+}

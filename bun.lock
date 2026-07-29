@@ -39,6 +39,7 @@
       "name": "@overseer/desktop",
       "dependencies": {
         "@overseer/protocol": "workspace:*",
+        "@overseer/provider-gemini": "workspace:*",
         "ws": "8.21.1",
       },
       "devDependencies": {
@@ -60,6 +61,9 @@
     },
     "packages/provider-gemini": {
       "name": "@overseer/provider-gemini",
+      "dependencies": {
+        "@overseer/protocol": "workspace:*",
+      },
     },
     "packages/provider-openai": {
       "name": "@overseer/provider-openai",

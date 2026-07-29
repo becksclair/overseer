@@ -1,8 +1,5 @@
-const { describe, expect, test } = require("bun:test");
-const {
-  MAX_VOICE_STATE_TRANSITIONS,
-  analyzeVoiceStateLedger,
-} = require("./voice-state-ledger.cjs");
+import { describe, expect, test } from "bun:test";
+import { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger } from "./voice-state-ledger.ts";
 
 describe("voice state transition ledger", () => {
   test("accepts a speaking transition even when polling would miss the short-lived state", () => {

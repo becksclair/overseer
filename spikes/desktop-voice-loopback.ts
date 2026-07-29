@@ -259,7 +259,7 @@ async function runSettingsDriver(driverScenario: "settings-control" | "settings-
     process.env.ELECTRON_EXECUTABLE ?? "/usr/bin/electron",
     [
       `--user-data-dir=${join(temporary, `electron-${driverScenario}`)}`,
-      "apps/desktop/main.cjs",
+      "apps/desktop/dist/main.cjs",
       "--fake-media",
       "--voice-harness",
       `--voice-scenario=${driverScenario}`,
@@ -785,7 +785,7 @@ try {
       process.env.ELECTRON_EXECUTABLE ?? "/usr/bin/electron",
       [
         `--user-data-dir=${join(temporary, "electron-profile")}`,
-        "apps/desktop/main.cjs",
+        "apps/desktop/dist/main.cjs",
         "--fake-media",
         "--voice-harness",
         `--voice-scenario=${scenario}`,

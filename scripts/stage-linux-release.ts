@@ -13,6 +13,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { buildDesktopArtifacts } from "./build-desktop.ts";
 
 const APP_ID = "com.heliasar.overseer";
 const RELEASE_VERSION =
@@ -27,6 +28,7 @@ export interface LinuxReleaseInputs {
   rendererBundle: string;
   rendererStyles: string;
   spikeRunner: string;
+  audioWorklet: string;
   daemonExecutable: string;
   electronRuntime: string;
   metadataRoot: string;
@@ -82,6 +84,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     requireFile(inputs.rendererBundle, "desktop renderer bundle"),
     requireFile(inputs.rendererStyles, "desktop renderer styles"),
     requireFile(inputs.spikeRunner, "desktop spike runner"),
+    requireFile(inputs.audioWorklet, "desktop Gemini audio worklet"),
     requireFile(inputs.daemonExecutable, "daemon executable"),
     requireDirectory(inputs.electronRuntime, "Electron runtime"),
     requireFile(join(inputs.electronRuntime, "electron"), "Electron executable"),
@@ -99,11 +102,12 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     const libRoot = join(temporary, "usr/lib/overseer");
     const appRoot = join(libRoot, "app");
     await copyFile(inputs.desktopMain, join(appRoot, "main.cjs"), 0o644);
-    await copyFile(inputs.preload, join(appRoot, "preload.cjs"), 0o644);
+    await copyFile(inputs.preload, join(appRoot, "dist/preload.cjs"), 0o644);
     await copyFile(inputs.rendererHtml, join(appRoot, "renderer.html"), 0o644);
     await copyFile(inputs.rendererBundle, join(appRoot, "dist/desktop-app.js"), 0o644);
     await copyFile(inputs.rendererStyles, join(appRoot, "dist/desktop-app.css"), 0o644);
     await copyFile(inputs.spikeRunner, join(appRoot, "dist/spike-runner.js"), 0o644);
+    await copyFile(inputs.audioWorklet, join(appRoot, "dist/gemini-audio-worklet.js"), 0o644);
     await writeFile(
       join(appRoot, "package.json"),
       `${JSON.stringify({ name: "@overseer/desktop-release", version: inputs.version, private: true, main: "main.cjs" }, null, 2)}\n`,
@@ -184,23 +188,10 @@ async function buildAndStage(args: string[]) {
   };
 
   try {
-    run([
-      "bun",
-      "build",
-      "apps/desktop/main.cjs",
-      "--target=node",
-      "--format=cjs",
-      "--external=electron",
-      `--outfile=${join(buildRoot, "main.cjs")}`,
-    ]);
-    run([
-      "bun",
-      "build",
-      "apps/desktop/src/desktop-app.ts",
-      "apps/desktop/src/spike-runner.ts",
-      "--target=browser",
-      `--outdir=${join(buildRoot, "renderer")}`,
-    ]);
+    await buildDesktopArtifacts({
+      outputRoot: buildRoot,
+      rendererOutputRoot: join(buildRoot, "renderer"),
+    });
     run([
       "bun",
       "build",
@@ -212,11 +203,12 @@ async function buildAndStage(args: string[]) {
       version,
       output,
       desktopMain: join(buildRoot, "main.cjs"),
-      preload: join(projectRoot, "apps/desktop/preload.cjs"),
+      preload: join(buildRoot, "preload.cjs"),
       rendererHtml: join(projectRoot, "apps/desktop/renderer.html"),
       rendererBundle: join(buildRoot, "renderer/desktop-app.js"),
       rendererStyles: join(buildRoot, "renderer/desktop-app.css"),
       spikeRunner: join(buildRoot, "renderer/spike-runner.js"),
+      audioWorklet: join(buildRoot, "renderer/gemini-audio-worklet.js"),
       daemonExecutable: join(buildRoot, "overseerd"),
       electronRuntime: join(projectRoot, "apps/desktop/node_modules/electron/dist"),
       metadataRoot: join(projectRoot, "packaging/linux"),

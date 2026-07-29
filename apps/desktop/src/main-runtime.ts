@@ -1,11 +1,14 @@
-const { app, BrowserWindow, ipcMain, session } = require("electron");
-const { readFile } = require("node:fs/promises");
-const path = require("node:path");
-const WebSocketClient = require("ws");
-const {
-  MAX_VOICE_STATE_TRANSITIONS,
-  analyzeVoiceStateLedger,
-} = require("./voice-state-ledger.cjs");
+// The inherited live harness is deliberately data-driven; new production seams live in checked
+// TypeScript modules and this runtime is still emitted only from TypeScript source.
+// @ts-nocheck
+import { app, BrowserWindow, ipcMain, session } from "electron";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import WebSocketClient from "ws";
+import { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger } from "./voice-state-ledger.ts";
+import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
+import { DesktopGeminiCoordinator } from "./gemini-main-coordinator.ts";
+import { isCurrentControlRecord, permitsDesktopMedia } from "./desktop-host-policy.ts";
 
 // OpenAI credentials belong exclusively to overseerd, even if the desktop was launched
 // from a shell that happened to export one.
@@ -764,6 +767,39 @@ function closeControl(webContentsId) {
     record.socket.close(1000, "client closed");
 }
 
+function selectedVoiceProvider() {
+  return geminiCoordinator.provider;
+}
+
+function closeGemini(webContentsId) {
+  geminiCoordinator.close(webContentsId);
+}
+
+function sendGeminiControl(webContentsId, message) {
+  const record = controlSockets.get(webContentsId);
+  if (!record || record.socket.readyState !== WebSocketClient.OPEN || !record.identity)
+    return false;
+  const payload = JSON.stringify(message);
+  if (payload.length > 256 * 1024) return false;
+  try {
+    record.socket.send(payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const geminiCoordinator = new DesktopGeminiCoordinator({
+  environment: process.env,
+  socketFactory: (url) =>
+    createBoundedGeminiSocket(
+      new WebSocketClient(url, { handshakeTimeout: 8_000, maxPayload: 1024 * 1024 }),
+    ),
+  currentControlIdentity: (webContentsId) => controlSockets.get(webContentsId)?.identity,
+  sendControl: sendGeminiControl,
+  createLogicalCallId: () => crypto.randomUUID(),
+});
+
 function controlUrl() {
   const value = process.env.OVERSEER_CONTROL_URL ?? "ws://127.0.0.1:8787/v1/control";
   const url = new URL(value);
@@ -824,6 +860,9 @@ async function controlHttpRequest(endpointPath, options = {}) {
 }
 
 function createWindow() {
+  const appPath = app.getAppPath();
+  const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
+  const bundleRoot = path.join(sourceRoot, "dist");
   const window = new BrowserWindow({
     width: 520,
     height: 720,
@@ -832,14 +871,19 @@ function createWindow() {
     show: !process.argv.includes("--spike") && !process.argv.includes("--voice-harness"),
     backgroundColor: "#0d0d10",
     webPreferences: {
-      preload: path.join(__dirname, "preload.cjs"),
+      preload: path.join(bundleRoot, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) =>
-    callback(permission === "media"),
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
+    permitsDesktopMedia(window.webContents.id, webContents?.id, permission, requestingOrigin),
+  );
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) =>
+    callback(
+      permitsDesktopMedia(window.webContents.id, webContents.id, permission, details.requestingUrl),
+    ),
   );
   window.webContents.once("did-finish-load", () => {
     if (process.argv.includes("--voice-harness")) {
@@ -871,8 +915,11 @@ function createWindow() {
         });
     }
   });
-  window.webContents.once("destroyed", () => closeControl(window.webContents.id));
-  void window.loadFile(path.join(__dirname, "renderer.html"));
+  window.webContents.once("destroyed", () => {
+    closeGemini(window.webContents.id);
+    closeControl(window.webContents.id);
+  });
+  void window.loadFile(path.join(sourceRoot, "renderer.html"));
 }
 
 ipcMain.handle("control-connect", async (event, bootstrap) => {
@@ -891,6 +938,8 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   )
     return { available: false, reason: "invalid control bootstrap" };
 
+  if (geminiCoordinator.hasDifferentSession(event.sender.id, bootstrap.sessionId))
+    closeGemini(event.sender.id);
   closeControl(event.sender.id);
   let socket;
   try {
@@ -930,8 +979,18 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       message?.type === "session" &&
       typeof message.sessionId === "string" &&
       Number.isInteger(message.connectionEpoch)
-    )
+    ) {
       record.identity = { sessionId: message.sessionId, connectionEpoch: message.connectionEpoch };
+      geminiCoordinator.controlConnected(
+        event.sender.id,
+        message.sessionId,
+        message.connectionEpoch,
+      );
+    }
+    if (message?.type === "gemini.tool.result") {
+      geminiCoordinator.acceptControlMessage(event.sender, message);
+      return;
+    }
     if (message?.type === "command" && typeof message.commandId === "string") {
       const pending = record.pending.get(message.commandId);
       if (pending) {
@@ -957,12 +1016,16 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       uncertain: true,
       reason: "control disconnected before command acknowledgement",
     });
-    if (controlSockets.get(event.sender.id) === record) controlSockets.delete(event.sender.id);
-    if (!event.sender.isDestroyed())
-      event.sender.send(
-        "control-status",
-        JSON.stringify({ connected: false, code, reason: String(reason) }),
-      );
+    if (isCurrentControlRecord(controlSockets.get(event.sender.id), record)) {
+      controlSockets.delete(event.sender.id);
+      if (record.identity)
+        geminiCoordinator.controlDisconnected(event.sender.id, record.identity.connectionEpoch);
+      if (!event.sender.isDestroyed())
+        event.sender.send(
+          "control-status",
+          JSON.stringify({ connected: false, code, reason: String(reason) }),
+        );
+    }
   });
   socket.on("error", () => {
     /* the connect result or close status carries the bounded failure */
@@ -979,7 +1042,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         JSON.stringify({
           type: bootstrap.mode,
           sessionId: bootstrap.sessionId,
-          provider: "openai",
+          provider: selectedVoiceProvider(),
           owner: "desktop",
           afterSequence: bootstrap.afterSequence,
         }),
@@ -1036,8 +1099,26 @@ ipcMain.handle("control-send", (event, message) => {
 });
 
 ipcMain.handle("control-disconnect", (event) => {
+  closeGemini(event.sender.id);
   closeControl(event.sender.id);
   return { disconnected: true };
+});
+
+ipcMain.handle("voice-provider", () => {
+  return geminiCoordinator.publicConfiguration();
+});
+
+ipcMain.handle("gemini-start", async (event, identity) => {
+  return geminiCoordinator.start(event.sender, identity);
+});
+
+ipcMain.handle("gemini-send-audio", (event, audio) => {
+  return geminiCoordinator.sendAudio(event.sender.id, audio);
+});
+
+ipcMain.handle("gemini-close", (event) => {
+  closeGemini(event.sender.id);
+  return { closed: true };
 });
 
 ipcMain.handle("settings-capabilities", () => controlHttpRequest("/v1/settings/capabilities"));

@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import { buildDesktopArtifacts } from "../scripts/build-desktop.ts";
 
-const child = spawn("electron", ["apps/desktop/main.cjs", "--spike", "--single"], {
+await buildDesktopArtifacts({ outputRoot: "apps/desktop/dist" });
+
+const child = spawn("electron", ["apps/desktop/dist/main.cjs", "--spike", "--single"], {
   cwd: process.cwd(),
   stdio: ["ignore", "pipe", "pipe"],
 });

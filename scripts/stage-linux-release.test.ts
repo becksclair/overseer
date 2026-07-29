@@ -27,6 +27,7 @@ async function fixture() {
     rendererBundle: join(input, "desktop-app.js"),
     rendererStyles: join(input, "desktop-app.css"),
     spikeRunner: join(input, "spike-runner.js"),
+    audioWorklet: join(input, "gemini-audio-worklet.js"),
     daemonExecutable: join(input, "overseerd"),
   };
   await Promise.all(Object.values(files).map((path) => writeFile(path, `fixture:${path}\n`)));
@@ -73,6 +74,9 @@ describe("stageLinuxRelease", () => {
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/spike-runner.js"), "utf8"),
+    ).toContain("fixture:");
+    expect(
+      await readFile(join(output, "usr/lib/overseer/app/dist/gemini-audio-worklet.js"), "utf8"),
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/share/applications/com.heliasar.overseer.desktop"), "utf8"),

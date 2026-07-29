@@ -1,0 +1,164 @@
+import { describe, expect, test } from "bun:test";
+import type {
+  GeminiLiveSocket,
+  GeminiSocketCloseEvent,
+  GeminiSocketMessageEvent,
+} from "@overseer/provider-gemini";
+import type { GeminiControlClientMessage } from "@overseer/protocol";
+import {
+  createBoundedGeminiSocket,
+  DesktopGeminiHost,
+  buildGeminiLiveUrl,
+  MAX_GEMINI_SOCKET_BUFFER_BYTES,
+  parseDesktopGeminiAudio,
+  type DesktopGeminiEvent,
+} from "./gemini-main-host.ts";
+
+class FakeSocket implements GeminiLiveSocket {
+  readonly sent: string[] = [];
+  readonly listeners = new Map<string, Array<(event?: any) => void>>();
+  closed = false;
+  bufferedAmount = 0;
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  addEventListener(type: "open", listener: () => void): void;
+  addEventListener(type: "message", listener: (event: GeminiSocketMessageEvent) => void): void;
+  addEventListener(type: "close", listener: (event: GeminiSocketCloseEvent) => void): void;
+  addEventListener(type: "error", listener: () => void): void;
+  addEventListener(type: string, listener: (event?: any) => void): void {
+    const listeners = this.listeners.get(type) ?? [];
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  emit(type: string, event?: unknown): void {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+
+  message(value: unknown): void {
+    this.emit("message", { data: JSON.stringify(value) });
+  }
+}
+
+function fixture() {
+  const sockets: FakeSocket[] = [];
+  const control: GeminiControlClientMessage[] = [];
+  const events: DesktopGeminiEvent[] = [];
+  const host = new DesktopGeminiHost({
+    sessionId: "voice-session",
+    controlEpoch: 1,
+    logicalCallId: "desktop-call",
+    apiKey: "secret-key",
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    sendControl: (message) => {
+      control.push(message);
+      return true;
+    },
+    emit: (event) => events.push(event),
+  });
+  return { host, sockets, control, events };
+}
+
+async function ready(value: ReturnType<typeof fixture>) {
+  const connecting = value.host.start();
+  const socket = value.sockets[0];
+  expect(socket).toBeDefined();
+  socket?.emit("open");
+  socket?.message({ setupComplete: {} });
+  await connecting;
+  return socket as FakeSocket;
+}
+
+describe("DesktopGeminiHost", () => {
+  test("keeps the credential only in the provider URL", () => {
+    const url = buildGeminiLiveUrl("a key/with?chars");
+    expect(new URL(url).searchParams.get("key")).toBe("a key/with?chars");
+    expect(url).not.toContain("a key/with?chars");
+  });
+
+  test("starts after setup, forwards bounded audio and emits provider audio", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    expect(value.control[0]).toMatchObject({ type: "gemini.transport.started", generation: 1 });
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    expect(JSON.parse(socket.sent.at(-1) ?? "{}")).toEqual({
+      realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "AQI=" } },
+    });
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } }] },
+      },
+    });
+    expect(value.events).toContainEqual({
+      type: "audio",
+      mimeType: "audio/pcm;rate=24000",
+      data: "AwQ=",
+    });
+  });
+
+  test("buffers only normalized control while disconnected and flushes once", async () => {
+    const value = fixture();
+    value.host.setControlConnected(false, 1);
+    await ready(value);
+    expect(value.control).toHaveLength(0);
+    value.host.setControlConnected(true, 2);
+    value.host.setControlConnected(false, 1);
+    value.host.setControlConnected(true, 2);
+    expect(value.control).toHaveLength(1);
+    expect(value.control[0]?.type).toBe("gemini.transport.started");
+  });
+
+  test("validates renderer audio and bounds provider socket buffering", () => {
+    expect(parseDesktopGeminiAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" })).toEqual({
+      mimeType: "audio/pcm;rate=16000",
+      data: "AQI=",
+    });
+    for (const input of [
+      null,
+      { mimeType: "audio/pcm;rate=24000", data: "AQI=" },
+      { mimeType: "audio/pcm;rate=16000", data: "not base64" },
+      { mimeType: "audio/pcm;rate=16000", data: "AQI=", extra: true },
+    ])
+      expect(() => parseDesktopGeminiAudio(input)).toThrow("invalid");
+
+    const socket = new FakeSocket();
+    socket.bufferedAmount = MAX_GEMINI_SOCKET_BUFFER_BYTES;
+    expect(() => createBoundedGeminiSocket(socket).send("frame")).toThrow("buffer exceeded");
+    expect(socket.sent).toHaveLength(0);
+  });
+
+  test("resumes only from a provider checkpoint and fences explicit close", async () => {
+    const value = fixture();
+    const first = await ready(value);
+    first.message({ sessionResumptionUpdate: { resumable: true, newHandle: "checkpoint-1" } });
+    first.emit("close", { code: 1006, reason: "drop", wasClean: false });
+    await Bun.sleep(0);
+    const second = value.sockets[1];
+    expect(second).toBeDefined();
+    second?.emit("open");
+    expect(JSON.parse(second?.sent[0] ?? "{}").setup.sessionResumption).toEqual({
+      handle: "checkpoint-1",
+    });
+    second?.message({ setupComplete: {} });
+    await Bun.sleep(0);
+    expect(value.control.at(-1)).toMatchObject({
+      type: "gemini.transport.started",
+      generation: 2,
+    });
+    value.host.close();
+    second?.emit("close", { code: 1006, reason: "late", wasClean: false });
+    await Bun.sleep(0);
+    expect(value.sockets).toHaveLength(2);
+  });
+});

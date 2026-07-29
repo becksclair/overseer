@@ -12,6 +12,14 @@ import {
   type ControlIdentity,
 } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "./voice-orb.ts";
+import {
+  decodedBase64ByteLength,
+  GEMINI_MAX_PLAYBACK_SOURCES,
+  GEMINI_OUTPUT_SAMPLE_RATE,
+  GenerationInFlightGate,
+  PcmPlaybackTimeline,
+  pcm16ToFloat,
+} from "./gemini-media.ts";
 
 function element<T extends Element>(selector: string): T {
   const value = document.querySelector<T>(selector);
@@ -76,6 +84,13 @@ let remoteAudio: HTMLAudioElement | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
 let outputAnalyser: AnalyserNode | undefined;
+let geminiCapture: AudioWorkletNode | undefined;
+let voiceProvider: "openai" | "gemini" = "openai";
+let controlReconnectTask: Promise<void> | undefined;
+const MAX_GEMINI_AUDIO_IPC_IN_FLIGHT = 4;
+const geminiAudioGate = new GenerationInFlightGate(MAX_GEMINI_AUDIO_IPC_IN_FLIGHT);
+const geminiPlayback = new PcmPlaybackTimeline();
+const geminiSources = new Set<AudioBufferSourceNode>();
 let analyserFrame: number | undefined;
 let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
@@ -88,6 +103,17 @@ let sessionRevision = 0;
 let sessionAudio: VoiceAudioSettings | undefined;
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
 
 const pretty = (value: string) =>
   value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -442,7 +468,54 @@ window.overseer.control.onMessage((raw) => {
 });
 
 window.overseer.control.onStatus(() => {
-  if (running) setStatus("Control disconnected");
+  if (!running) return;
+  setStatus("Control disconnected");
+  if (voiceProvider === "gemini" && !controlReconnectTask) {
+    identity = undefined;
+    controlReconnectTask = startControl(false)
+      .then(() => setStatus("Voice connected"))
+      .catch(async (error) => {
+        showError(error);
+        await stopSession();
+      })
+      .finally(() => {
+        controlReconnectTask = undefined;
+      });
+  }
+});
+
+window.overseer.gemini.onEvent((raw) => {
+  if (!running || voiceProvider !== "gemini") return;
+  try {
+    const event = JSON.parse(raw) as {
+      type?: string;
+      mimeType?: string;
+      data?: string;
+      text?: string;
+      reason?: string;
+    };
+    if (event.type === "ready") {
+      setStatus("Voice connected");
+      setActivity("listening");
+    } else if (event.type === "reconnecting") {
+      setStatus("Voice reconnecting…");
+    } else if (event.type === "audio" && event.data && event.mimeType) {
+      playGeminiAudio(event.mimeType, event.data);
+    } else if (event.type === "input-transcript" && event.text) {
+      entry("You", event.text);
+    } else if (event.type === "output-transcript" && event.text) {
+      entry("Voice", event.text);
+    } else if (event.type === "interrupted") {
+      stopGeminiPlayback();
+      setActivity("listening");
+    } else if (event.type === "closed") {
+      showError(new Error(event.reason ?? "Gemini voice disconnected"));
+      void stopSession().catch(showError);
+    }
+  } catch (error) {
+    showError(error instanceof Error ? error : new Error("Received an invalid Gemini host event"));
+    void stopSession().catch(showError);
+  }
 });
 
 function handleRealtime(raw: string) {
@@ -494,6 +567,11 @@ function handleRealtime(raw: string) {
 }
 
 function interruptSpeech() {
+  if (voiceProvider === "gemini") {
+    stopGeminiPlayback();
+    setActivity("listening");
+    return;
+  }
   if (!channel || channel.readyState !== "open") return;
   channel.send(JSON.stringify({ type: "response.cancel" }));
   channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
@@ -513,7 +591,7 @@ async function waitForControl() {
   ]);
 }
 
-async function startControl(): Promise<ControlIdentity> {
+async function startControl(allowFreshFallback = true): Promise<ControlIdentity> {
   let sessionId =
     localStorage.getItem("overseer.desktop.sessionId") ?? `desktop-${crypto.randomUUID()}`;
   const clientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
@@ -540,11 +618,90 @@ async function startControl(): Promise<ControlIdentity> {
   } catch {
     await window.overseer.control.disconnect();
     identity = undefined;
+    if (!allowFreshFallback) throw new Error("Control session resume failed");
     sessionId = `desktop-${crypto.randomUUID()}`;
     localStorage.setItem("overseer.desktop.sessionId", sessionId);
     localStorage.setItem("overseer.desktop.afterSequence", "0");
     return await connect("start", 0);
   }
+}
+
+function stopGeminiPlayback() {
+  for (const source of geminiSources) source.stop();
+  geminiSources.clear();
+  geminiPlayback.reset(audioContext?.currentTime ?? 0);
+}
+
+function playGeminiAudio(mimeType: string, data: string) {
+  if (!audioContext || !outputAnalyser) return;
+  const match = /^audio\/pcm;rate=(\d+)$/.exec(mimeType);
+  if (!match || Number(match[1]) !== GEMINI_OUTPUT_SAMPLE_RATE)
+    throw new Error("Gemini output sample rate is invalid");
+  if (geminiSources.size >= GEMINI_MAX_PLAYBACK_SOURCES)
+    throw new Error("Gemini playback source count exceeded its bound");
+  const byteLength = decodedBase64ByteLength(data);
+  if (byteLength % 2 !== 0) throw new Error("Gemini PCM output byte length is invalid");
+  const reservation = geminiPlayback.reserve(
+    audioContext.currentTime,
+    byteLength / 2,
+    GEMINI_OUTPUT_SAMPLE_RATE,
+  );
+  const samples = pcm16ToFloat(base64ToBytes(data));
+  const buffer = audioContext.createBuffer(1, samples.length, GEMINI_OUTPUT_SAMPLE_RATE);
+  buffer.getChannelData(0).set(samples);
+  const source = audioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(outputAnalyser);
+  source.addEventListener("ended", () => {
+    geminiSources.delete(source);
+    if (geminiSources.size === 0 && running) setActivity("listening");
+  });
+  geminiSources.add(source);
+  setActivity("speaking");
+  source.start(reservation.startAt);
+}
+
+async function startGeminiMedia(currentIdentity: ControlIdentity) {
+  const captureGeneration = geminiAudioGate.rotate();
+  microphone = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  audioContext = new AudioContext();
+  await audioContext.resume();
+  await audioContext.audioWorklet.addModule("./dist/gemini-audio-worklet.js");
+  micAnalyser = audioContext.createAnalyser();
+  micAnalyser.fftSize = 512;
+  outputAnalyser = audioContext.createAnalyser();
+  outputAnalyser.fftSize = 512;
+  outputAnalyser.connect(audioContext.destination);
+  const started = await window.overseer.gemini.start(currentIdentity);
+  if (!started.available) throw new Error(started.reason);
+  const source = audioContext.createMediaStreamSource(microphone);
+  source.connect(micAnalyser);
+  geminiCapture = new AudioWorkletNode(audioContext, "overseer-gemini-capture");
+  const mutedMonitor = audioContext.createGain();
+  mutedMonitor.gain.value = 0;
+  source.connect(geminiCapture);
+  geminiCapture.connect(mutedMonitor);
+  mutedMonitor.connect(audioContext.destination);
+  geminiCapture.port.addEventListener("message", (event: MessageEvent<ArrayBuffer>) => {
+    if (!running || !geminiAudioGate.isCurrent(captureGeneration)) return;
+    if (!geminiAudioGate.tryAcquire(captureGeneration)) {
+      setStatus("Voice audio backpressure");
+      return;
+    }
+    const data = bytesToBase64(new Uint8Array(event.data));
+    void window.overseer.gemini
+      .sendAudio({ mimeType: "audio/pcm;rate=16000", data })
+      .then((result) => {
+        if (!result.accepted && running) setStatus("Voice reconnecting…");
+      })
+      .finally(() => {
+        geminiAudioGate.release(captureGeneration);
+      });
+  });
+  geminiCapture.port.start();
+  analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
 async function startMedia() {
@@ -601,6 +758,10 @@ async function stopSession() {
   analyserFrame = undefined;
   channel?.close();
   peer?.close();
+  stopGeminiPlayback();
+  geminiCapture?.disconnect();
+  geminiCapture = undefined;
+  geminiAudioGate.rotate();
   microphone?.getTracks().forEach((track) => track.stop());
   remoteAudio?.pause();
   remoteAudio?.removeAttribute("src");
@@ -613,7 +774,9 @@ async function stopSession() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
-  if (identity) {
+  if (voiceProvider === "gemini") {
+    await window.overseer.gemini.close();
+  } else if (identity) {
     const result = await window.overseer.endCall(identity);
     if (!result.available) endCallError = new Error(result.reason);
   }
@@ -622,6 +785,7 @@ async function stopSession() {
   delete document.documentElement.dataset.operatorResultSpokenAt;
   operatorResultSpeechPending = false;
   identity = undefined;
+  voiceProvider = "openai";
   sessionSettingsForm.hidden = true;
   taskInput.disabled = true;
   startButton.textContent = "Start voice";
@@ -648,8 +812,12 @@ async function toggleSession() {
   setStatus("Connecting…");
   orb.setState({ phase: "starting", activity: "thinking" });
   try {
-    await startControl();
-    await startMedia();
+    const provider = await window.overseer.voice.provider();
+    if (!provider.available) throw new Error(provider.reason);
+    voiceProvider = provider.provider;
+    const currentIdentity = await startControl();
+    if (voiceProvider === "gemini") await startGeminiMedia(currentIdentity);
+    else await startMedia();
   } catch (error) {
     showError(error);
     await stopSession();

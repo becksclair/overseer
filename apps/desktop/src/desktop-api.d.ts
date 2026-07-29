@@ -6,6 +6,10 @@ type ControlBootstrap = {
 };
 
 type Availability = { available: true } | { available: false; reason: string };
+type VoiceProvider =
+  | { provider: "openai"; available: true }
+  | { provider: "gemini"; available: true; model: string }
+  | { provider: "gemini"; available: false; reason: string };
 type SettingsResponse =
   | { available: true; body: unknown }
   | { available: false; reason: string; status?: number; code?: string };
@@ -16,6 +20,16 @@ interface Window {
       sdp: string,
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
+    voice: { provider(): Promise<VoiceProvider> };
+    gemini: {
+      start(identity: { sessionId: string; connectionEpoch: number }): Promise<Availability>;
+      sendAudio(audio: {
+        mimeType: string;
+        data: string;
+      }): Promise<{ accepted: boolean; reason?: string }>;
+      close(): Promise<{ closed: boolean }>;
+      onEvent(listener: (message: string) => void): () => void;
+    };
     settings: {
       capabilities(): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
