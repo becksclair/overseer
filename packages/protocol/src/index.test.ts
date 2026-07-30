@@ -35,6 +35,8 @@ import {
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
   lateOutcomeMaterializationSchema,
+  lateOutcomeRecoveryEmptySchema,
+  lateOutcomeRecoveryRequestSchema,
   lateOutcomePresentationRequestSchema,
   owningClientSessionSchema,
   voiceWorkStatusLabel,
@@ -670,6 +672,23 @@ describe("late outcome relevance projection contract", () => {
         claimedAt: base.createdAt,
       }).state,
     ).toBe("presented");
+  });
+
+  test("fences explicit owning-client recovery without exposing candidate identity", () => {
+    const request = {
+      requestId: "6da24166-8005-4f98-bbfc-d171378902a1",
+      voiceSessionId: "voice-1",
+      recipientId: "desktop-client-1",
+      owner: "desktop",
+      connectionEpoch: 4,
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 3,
+    } as const;
+    expect(lateOutcomeRecoveryRequestSchema.parse(request)).toEqual(request);
+    expect(lateOutcomeRecoveryEmptySchema.parse(request)).toEqual(request);
+    expect(() =>
+      lateOutcomeRecoveryRequestSchema.parse({ ...request, candidateId: "hidden" }),
+    ).toThrow();
   });
 });
 

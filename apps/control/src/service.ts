@@ -154,7 +154,7 @@ function handleClientDeliveryMessage(
   if (!data.sessionId || !data.epoch || !data.owner)
     throw new Error("Control session is incomplete");
   const message = parseClientDeliveryControlClientMessage(input);
-  const fence = message.type === "client.delivery.read" ? message.request : message.ack;
+  const fence = message.type === "client.delivery.ack" ? message.ack : message.request;
   if (
     fence.voiceSessionId !== data.sessionId ||
     fence.recipientId !== data.clientId ||
@@ -168,10 +168,23 @@ function handleClientDeliveryMessage(
           type: "client.delivery.batch",
           batch: ledger.clientDeliveries(message.request),
         })
-      : parseClientDeliveryControlServerMessage({
-          type: "client.delivery.receipt",
-          receipt: ledger.acknowledgeClientDelivery(message.ack),
-        });
+      : message.type === "client.delivery.ack"
+        ? parseClientDeliveryControlServerMessage({
+            type: "client.delivery.receipt",
+            receipt: ledger.acknowledgeClientDelivery(message.ack),
+          })
+        : (() => {
+            const recovered = ledger.claimLatestLateOutcomeRecovery(message.request);
+            return recovered
+              ? parseClientDeliveryControlServerMessage({
+                  type: "client.delivery",
+                  delivery: recovered.delivery,
+                })
+              : parseClientDeliveryControlServerMessage({
+                  type: "client.late_outcome.empty",
+                  result: message.request,
+                });
+          })();
   socket.send(JSON.stringify(response));
 }
 
@@ -682,6 +695,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 contextEpoch: ledger.operatorBinding(init.sessionId)?.contextEpoch,
               }),
             );
+            const binding = ledger.operatorBinding(init.sessionId);
+            if (binding)
+              for (const delivery of ledger.recoverPendingLateOutcomeDeliveries({
+                voiceSessionId: init.sessionId,
+                recipientId: data.clientId,
+                owner: init.owner,
+                connectionEpoch: epoch,
+                expectedThreadGeneration: binding.threadGeneration,
+                expectedContextEpoch: binding.contextEpoch,
+                afterCursor: 0,
+              }))
+                socket.send(
+                  JSON.stringify(
+                    parseClientDeliveryControlServerMessage({
+                      type: "client.delivery",
+                      delivery,
+                    }),
+                  ),
+                );
             options.onSession?.({
               sessionId: init.sessionId,
               provider: init.provider,
@@ -715,7 +747,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof value === "object" &&
             value !== null &&
             ((value as { type?: unknown }).type === "client.delivery.read" ||
-              (value as { type?: unknown }).type === "client.delivery.ack")
+              (value as { type?: unknown }).type === "client.delivery.ack" ||
+              (value as { type?: unknown }).type === "client.late_outcome.retrieve")
           ) {
             handleClientDeliveryMessage(ledger, socket, data, value);
             return;

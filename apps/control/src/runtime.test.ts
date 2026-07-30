@@ -933,6 +933,14 @@ describe("operator runtime", () => {
           runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState ===
           "eligible",
       );
+      await until(
+        () =>
+          runtime.ledger.database
+            .query<{ count: number }, []>(
+              "SELECT COUNT(*) AS count FROM late_outcome_candidates WHERE session_id = 'voice-1'",
+            )
+            .get()?.count === 1,
+      );
       expect(runtime.ledger.replay("voice-1", 0).events.at(-1)).toMatchObject({
         type: "TaskCompleted",
         taskId: dispatch.taskId,

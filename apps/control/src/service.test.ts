@@ -786,6 +786,150 @@ describe("control service", () => {
     }
   });
 
+  test("atomically retrieves and reconnects one late result for the same desktop owner", async () => {
+    const ledger = new Ledger(":memory:");
+    const initialEpoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      sessionBinding("session-1"),
+    );
+    ledger.commitCommand(
+      command(initialEpoch),
+      () => [
+        {
+          eventId: "late-accepted",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: "task-1",
+          type: "TaskAccepted",
+          payload: { title: "Late work" },
+        },
+      ],
+      undefined,
+      {
+        delegationId: "late-delegation",
+        sessionId: "session-1",
+        taskId: "task-1",
+        commandId: "cmd-1",
+        providerSessionId: "expired-call",
+        providerCallId: "expired-tool",
+      },
+    );
+    ledger.transitionTaskDispatch("cmd-1", "pending", "active");
+    const terminal = ledger.appendTaskEvent(
+      "cmd-1",
+      {
+        eventId: "late-terminal",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "Recovered through the owning client." },
+      },
+      "completed",
+    );
+    ledger.createLateOutcomeCandidate({
+      candidateId: "late-candidate",
+      voiceSessionId: "session-1",
+      delegationId: "late-delegation",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+      expectedThreadGeneration: 1,
+      expectedContextEpoch: 1,
+      outcomeKind: "research",
+      originCallExpired: true,
+    });
+    const service = createControlService({ ledger, authenticate: () => true });
+    const open = async () => {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        "x-client-id": "late-desktop",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      return { inbox, epoch: session.connectionEpoch as number };
+    };
+    try {
+      const first = await open();
+      const requestId = "28fa085c-c7f3-4c75-8528-f6f382e0f223";
+      first.inbox.socket.send(
+        JSON.stringify({
+          type: "client.late_outcome.retrieve",
+          request: {
+            voiceSessionId: "session-1",
+            recipientId: "late-desktop",
+            owner: "desktop",
+            connectionEpoch: first.epoch,
+            expectedThreadGeneration: 1,
+            expectedContextEpoch: 1,
+            requestId,
+          },
+        }),
+      );
+      let claimed = await first.inbox.next("client.delivery");
+      while (claimed.delivery?.payload?.kind !== "late_outcome")
+        claimed = await first.inbox.next("client.delivery");
+      expect(claimed).toMatchObject({
+        delivery: {
+          deliveryId: `late-outcome-recovery:${requestId}`,
+          payload: {
+            kind: "late_outcome",
+            outcome: { information: "Recovered through the owning client." },
+          },
+        },
+      });
+      first.inbox.socket.close();
+
+      const resumed = await open();
+      const rebound = await resumed.inbox.next("client.delivery");
+      expect(rebound).toMatchObject({
+        delivery: {
+          deliveryId: `late-outcome-recovery:${requestId}`,
+          connectionEpoch: resumed.epoch,
+          cursor: 1,
+        },
+      });
+      resumed.inbox.socket.send(
+        JSON.stringify({
+          type: "client.delivery.ack",
+          ack: {
+            voiceSessionId: "session-1",
+            recipientId: "late-desktop",
+            owner: "desktop",
+            connectionEpoch: resumed.epoch,
+            expectedThreadGeneration: 1,
+            expectedContextEpoch: 1,
+            throughCursor: 1,
+            receipt: "local_client",
+          },
+        }),
+      );
+      expect(await resumed.inbox.next("client.delivery.receipt")).toBeTruthy();
+      resumed.inbox.socket.close();
+
+      const settled = await open();
+      expect(
+        ledger.database
+          .query<{ count: number }, []>(`
+            SELECT COUNT(*) AS count FROM client_deliveries
+            WHERE session_id = 'session-1' AND kind = 'late_outcome'
+              AND acknowledged_at IS NULL
+          `)
+          .get()?.count,
+      ).toBe(0);
+      settled.inbox.socket.close();
+    } finally {
+      await service.close();
+    }
+  });
+
   test("does not publish current raw events to a replaced connection epoch", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection(

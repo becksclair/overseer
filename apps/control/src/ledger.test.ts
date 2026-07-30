@@ -1329,6 +1329,15 @@ describe("SQLite ledger", () => {
       ),
     ).toEqual({ action: "hide", reason: "context_epoch_mismatch" });
     expect(
+      ledger.claimLatestLateOutcomeRecovery({
+        ...clientDeliveryFence(epoch, {
+          expectedThreadGeneration: 2,
+          expectedContextEpoch: 2,
+        }),
+        requestId: "8a41c4df-32e8-43fe-afc4-1b823706c943",
+      }),
+    ).toBeNull();
+    expect(
       ledger.claimLateOutcomeExplicitRetrieval(lateOutcomeIdentity(terminal.sequence)),
     ).toEqual({
       action: "retrieve",
@@ -3106,6 +3115,82 @@ describe("SQLite ledger", () => {
         )
         .get()?.count,
     ).toBe(2);
+    recovered.close();
+  });
+
+  test("atomically claims the latest current result and rebinds its unacknowledged delivery", () => {
+    const path = databasePath();
+    const ledger = new Ledger(path);
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent(
+      "command-1",
+      {
+        eventId: "late-recovery-terminal",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "The focused build passed." },
+      },
+      "completed",
+    );
+    ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence));
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "6da24166-8005-4f98-bbfc-d171378902a1",
+    };
+    const claimed = ledger.claimLatestLateOutcomeRecovery(request);
+    expect(claimed).toMatchObject({
+      duplicate: false,
+      delivery: {
+        deliveryId: `late-outcome-recovery:${request.requestId}`,
+        payload: {
+          kind: "late_outcome",
+          outcome: { information: "The focused build passed." },
+        },
+      },
+    });
+    expect(ledger.claimLatestLateOutcomeRecovery(request)).toMatchObject({ duplicate: true });
+    expect(ledger.lateOutcomeCandidate("candidate-1")?.state).toBe("explicitly_retrieved");
+    ledger.close();
+
+    const recovered = new Ledger(path);
+    const nextEpoch = recovered.resumeSessionConnection("session-1", "openai", "desktop");
+    const rebound = recovered.recoverPendingLateOutcomeDeliveries({
+      ...clientDeliveryFence(nextEpoch),
+      afterCursor: 0,
+    });
+    expect(rebound).toMatchObject([
+      {
+        deliveryId: `late-outcome-recovery:${request.requestId}`,
+        connectionEpoch: nextEpoch,
+        cursor: 1,
+      },
+    ]);
+    expect(() =>
+      recovered.claimLatestLateOutcomeRecovery({
+        ...request,
+        connectionEpoch: epoch,
+        requestId: "eaf896c0-32de-439f-a061-6ecdf464d175",
+      }),
+    ).toThrow("Stale connection epoch");
+    expect(() =>
+      recovered.assertSessionResetAllowed(resetCommand(nextEpoch, { source: "desktop" })),
+    ).toThrow("unacknowledged late result");
+    recovered.acknowledgeClientDelivery({
+      ...clientDeliveryFence(nextEpoch),
+      throughCursor: 1,
+      receipt: "local_client",
+    });
+    expect(
+      recovered.assertSessionResetAllowed(resetCommand(nextEpoch, { source: "desktop" })),
+    ).toMatchObject({ threadGeneration: 1, contextEpoch: 1 });
+    const thirdEpoch = recovered.resumeSessionConnection("session-1", "openai", "desktop");
+    expect(
+      recovered.recoverPendingLateOutcomeDeliveries({
+        ...clientDeliveryFence(thirdEpoch),
+        afterCursor: 0,
+      }),
+    ).toEqual([]);
     recovered.close();
   });
 

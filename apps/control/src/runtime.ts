@@ -369,6 +369,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
+  const materializeExpiredTerminal = (event: EventEnvelope) => {
+    if (!event.taskId) return;
+    const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
+    const binding = ledger.operatorBinding(event.sessionId);
+    if (!delegation?.terminalEventSequence || !binding) return;
+    ledger.createLateOutcomeCandidate({
+      candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+      voiceSessionId: delegation.sessionId,
+      delegationId: delegation.delegationId,
+      taskId: delegation.taskId,
+      terminalEventSequence: delegation.terminalEventSequence,
+      expectedThreadGeneration: binding.threadGeneration,
+      expectedContextEpoch: binding.contextEpoch,
+      // V1 has no provider/model classification authority. Generic delegated operator work uses
+      // the broad existing research class; compile/search producers remain explicit core callers.
+      outcomeKind: "research",
+      originCallExpired: true,
+    });
+  };
+
   const deliverTerminalCallback = async (event: EventEnvelope): Promise<void> => {
     if (!event.taskId) return;
     if (
@@ -380,11 +400,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     if (!delegation || delegation.callbackState !== "eligible") return;
     const gemini = geminiConnections.get(event.sessionId);
-    if (
-      gemini &&
-      gemini.state === "ready" &&
-      gemini.logicalCallId === delegation.providerSessionId
-    ) {
+    if (gemini && gemini.logicalCallId === delegation.providerSessionId) {
+      if (gemini.state === "reconnectable") return;
+      if (gemini.state === "closed") {
+        materializeExpiredTerminal(event);
+        return;
+      }
       if (!service.hasGeminiRecipient(event.sessionId, gemini.connectionEpoch)) return;
       const message: GeminiControlServerMessage = {
         schemaVersion: 1,
@@ -423,6 +444,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
         options.onError?.(error);
       }
+      return;
+    }
+    const openAi = openAiConnections.get(event.sessionId);
+    if (!openAi || openAi.providerSessionId !== delegation.providerSessionId) {
+      materializeExpiredTerminal(event);
       return;
     }
     if (!options.openAiRealtime) return;
@@ -1022,6 +1048,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         throw new Error("Gemini transport end is stale or mismatched");
       }
       current.state = message.reconnectable ? "reconnectable" : "closed";
+      if (!message.reconnectable) {
+        const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
+        if (eligible?.terminalEventSequence) {
+          const terminal = ledger
+            .replay(input.sessionId, eligible.terminalEventSequence - 1)
+            .events.find((event) => event.sequence === eligible.terminalEventSequence);
+          if (terminal) void deliverTerminalCallback(terminal);
+        }
+      }
       return;
     }
     if (current.state !== "ready") throw new Error("Gemini transport is not ready");
@@ -1216,6 +1251,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               throw new Error("OpenAI call does not match the current control connection");
             openAiConnections.delete(sessionId);
             options.openAiRealtime!.closeCall(sessionId);
+            const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
+            if (eligible?.terminalEventSequence) {
+              const terminal = ledger
+                .replay(sessionId, eligible.terminalEventSequence - 1)
+                .events.find((event) => event.sequence === eligible.terminalEventSequence);
+              if (terminal) void deliverTerminalCallback(terminal);
+            }
             return { closed: true };
           }
         : undefined,
@@ -1427,6 +1469,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
   for (const steer of recoveredSteers) {
     if (steer.state === "pending") void dispatchSteer(steer, false);
+  }
+  for (const delegation of ledger.recoverEligibleDelegations()) {
+    if (!delegation.terminalEventSequence) continue;
+    const terminal = ledger
+      .replay(delegation.sessionId, delegation.terminalEventSequence - 1)
+      .events.find((event) => event.sequence === delegation.terminalEventSequence);
+    if (terminal) void deliverTerminalCallback(terminal);
   }
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {

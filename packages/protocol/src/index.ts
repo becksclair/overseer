@@ -1359,6 +1359,16 @@ const clientDeliveryFenceSchema = z
   })
   .strict();
 
+export const lateOutcomeRecoveryRequestSchema = clientDeliveryFenceSchema
+  .extend({ requestId: z.string().uuid() })
+  .strict();
+export type LateOutcomeRecoveryRequest = z.infer<typeof lateOutcomeRecoveryRequestSchema>;
+
+export const lateOutcomeRecoveryEmptySchema = clientDeliveryFenceSchema
+  .extend({ requestId: z.string().uuid() })
+  .strict();
+export type LateOutcomeRecoveryEmpty = z.infer<typeof lateOutcomeRecoveryEmptySchema>;
+
 export const clientDeliveryEnqueueSchema = clientDeliveryFenceSchema
   .extend({
     deliveryId: z.string().min(1),
@@ -1459,6 +1469,12 @@ export const clientDeliveryReceiptSchema = clientDeliveryFenceSchema
 export const clientDeliveryControlClientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("client.delivery.read"), request: clientDeliveryReadSchema }).strict(),
   z.object({ type: z.literal("client.delivery.ack"), ack: clientDeliveryAckSchema }).strict(),
+  z
+    .object({
+      type: z.literal("client.late_outcome.retrieve"),
+      request: lateOutcomeRecoveryRequestSchema,
+    })
+    .strict(),
 ]);
 
 export const clientDeliveryControlServerMessageSchema = z.discriminatedUnion("type", [
@@ -1466,6 +1482,12 @@ export const clientDeliveryControlServerMessageSchema = z.discriminatedUnion("ty
   z.object({ type: z.literal("client.delivery.batch"), batch: clientDeliveryBatchSchema }).strict(),
   z
     .object({ type: z.literal("client.delivery.receipt"), receipt: clientDeliveryReceiptSchema })
+    .strict(),
+  z
+    .object({
+      type: z.literal("client.late_outcome.empty"),
+      result: lateOutcomeRecoveryEmptySchema,
+    })
     .strict(),
 ]);
 

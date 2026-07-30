@@ -36,6 +36,7 @@ import {
   lateOutcomeExplicitRetrievalRequestSchema,
   lateOutcomeMaterializationSchema,
   lateOutcomePresentationRequestSchema,
+  lateOutcomeRecoveryRequestSchema,
   taskSteerTranscriptTailSchema,
   workerReportSubmissionSchema,
   voiceUpdateBatchSchema,
@@ -65,6 +66,7 @@ import {
   type LateOutcomeExplicitRetrievalRequest,
   type LateOutcomeMaterialization,
   type LateOutcomePresentationRequest,
+  type LateOutcomeRecoveryRequest,
   type TaskSteerTranscriptTail,
   type VoiceUpdate,
   type VoiceUpdateBatch,
@@ -3351,6 +3353,23 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
+  recoverEligibleDelegations(): DurableDelegation[] {
+    return this.database
+      .query<DelegationRow, []>(`
+        SELECT * FROM delegations
+        WHERE callback_state = 'eligible' AND terminal_event_sequence IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM late_outcome_candidates c
+            WHERE c.session_id = delegations.session_id
+              AND c.delegation_id = delegations.delegation_id
+              AND c.task_id = delegations.task_id
+          )
+        ORDER BY updated_at
+      `)
+      .all()
+      .map((row) => this.mapDelegation(row));
+  }
+
   issueCoordinatorWorkerTask(input: unknown): CoordinatorWorkerTaskIssueResult {
     const issue = coordinatorWorkerTaskIssueSchema.parse(input);
     return this.transaction(() => {
@@ -3754,6 +3773,56 @@ export class Ledger {
         reason: "explicitly_retrieved",
         materialization: this.lateOutcomeMaterialization(claimed),
       };
+    });
+  }
+
+  claimLatestLateOutcomeRecovery(
+    input: unknown,
+  ): { duplicate: boolean; delivery: ClientDelivery } | null {
+    const request = lateOutcomeRecoveryRequestSchema.parse(input);
+    return this.transaction(() => {
+      const binding = this.assertClientDeliveryFence(request);
+      const deliveryId = `late-outcome-recovery:${request.requestId}`;
+      const existing = this.database
+        .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
+        .get(deliveryId);
+      if (existing) {
+        const delivery = this.mapClientDelivery(existing);
+        if (
+          delivery.voiceSessionId !== request.voiceSessionId ||
+          delivery.recipientId !== request.recipientId ||
+          delivery.owner !== request.owner ||
+          delivery.connectionEpoch !== request.connectionEpoch ||
+          delivery.threadGeneration !== binding.threadGeneration ||
+          delivery.contextEpoch !== binding.contextEpoch ||
+          delivery.payload.kind !== "late_outcome"
+        )
+          throw new Error(`Late outcome recovery request ID ${request.requestId} was reused`);
+        return { duplicate: true, delivery };
+      }
+      const row = this.database
+        .query<LateOutcomeCandidateRow, [string, number, number]>(`
+          SELECT * FROM late_outcome_candidates
+          WHERE session_id = ? AND thread_generation = ? AND context_epoch = ?
+            AND state = 'hidden'
+          ORDER BY terminal_event_sequence DESC
+          LIMIT 1
+        `)
+        .get(request.voiceSessionId, binding.threadGeneration, binding.contextEpoch);
+      if (!row) return null;
+      const claimed = this.claimLateOutcomeInside(row.candidate_id, "explicitly_retrieved");
+      if (!claimed) return null;
+      this.recordLateOutcomeDecisionInside("explicitly_retrieved");
+      return this.enqueueClientDeliveryInside({
+        deliveryId,
+        voiceSessionId: request.voiceSessionId,
+        recipientId: request.recipientId,
+        owner: request.owner,
+        connectionEpoch: request.connectionEpoch,
+        expectedThreadGeneration: request.expectedThreadGeneration,
+        expectedContextEpoch: request.expectedContextEpoch,
+        payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
+      });
     });
   }
 
@@ -4523,6 +4592,16 @@ export class Ledger {
       );
 
     this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset");
+    const pendingLateOutcome = this.database
+      .query<{ found: number }, [string, number, number]>(`
+        SELECT 1 AS found FROM client_deliveries
+        WHERE session_id = ? AND thread_generation = ? AND context_epoch = ?
+          AND kind = 'late_outcome' AND acknowledged_at IS NULL
+        LIMIT 1
+      `)
+      .get(command.sessionId, binding.threadGeneration, binding.contextEpoch);
+    if (pendingLateOutcome !== null)
+      throw new Error("Session Reset is blocked by an unacknowledged late result");
     return binding;
   }
 
@@ -4990,78 +5069,151 @@ export class Ledger {
 
   enqueueClientDelivery(input: unknown): { duplicate: boolean; delivery: ClientDelivery } {
     const request = clientDeliveryEnqueueSchema.parse(input);
-    return this.transaction(() => {
-      const binding = this.assertClientDeliveryFence(request);
-      this.assertClientDeliveryPayload(request, binding);
-      const existing = this.database
-        .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
-        .get(request.deliveryId);
-      if (existing) {
-        const delivery = this.mapClientDelivery(existing);
-        if (
-          delivery.voiceSessionId !== request.voiceSessionId ||
-          delivery.recipientId !== request.recipientId ||
-          delivery.owner !== request.owner ||
-          delivery.connectionEpoch !== request.connectionEpoch ||
-          delivery.threadGeneration !== request.expectedThreadGeneration ||
-          delivery.contextEpoch !== request.expectedContextEpoch ||
-          JSON.stringify(delivery.payload) !== JSON.stringify(request.payload)
-        )
-          throw new Error(`Client delivery ID ${request.deliveryId} was reused`);
-        return { duplicate: true, delivery };
-      }
-      const pending = this.database
-        .query<{ count: number }, [string, string, number]>(`
+    return this.transaction(() => this.enqueueClientDeliveryInside(request));
+  }
+
+  private enqueueClientDeliveryInside(request: ClientDeliveryEnqueue): {
+    duplicate: boolean;
+    delivery: ClientDelivery;
+  } {
+    const binding = this.assertClientDeliveryFence(request);
+    this.assertClientDeliveryPayload(request, binding);
+    const existing = this.database
+      .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
+      .get(request.deliveryId);
+    if (existing) {
+      const delivery = this.mapClientDelivery(existing);
+      if (
+        delivery.voiceSessionId !== request.voiceSessionId ||
+        delivery.recipientId !== request.recipientId ||
+        delivery.owner !== request.owner ||
+        delivery.connectionEpoch !== request.connectionEpoch ||
+        delivery.threadGeneration !== request.expectedThreadGeneration ||
+        delivery.contextEpoch !== request.expectedContextEpoch ||
+        JSON.stringify(delivery.payload) !== JSON.stringify(request.payload)
+      )
+        throw new Error(`Client delivery ID ${request.deliveryId} was reused`);
+      return { duplicate: true, delivery };
+    }
+    const pending = this.database
+      .query<{ count: number }, [string, string, number]>(`
           SELECT COUNT(*) AS count FROM client_deliveries
           WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
             AND acknowledged_at IS NULL
         `)
-        .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.count;
-      if ((pending ?? 0) >= CLIENT_DELIVERY_LIMITS.maxPendingPerConnection)
-        throw new Error("Client delivery pending bound reached");
-      const cursor =
-        (this.database
-          .query<{ cursor: number }, [string, string, number]>(`
+      .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.count;
+    if ((pending ?? 0) >= CLIENT_DELIVERY_LIMITS.maxPendingPerConnection)
+      throw new Error("Client delivery pending bound reached");
+    const cursor =
+      (this.database
+        .query<{ cursor: number }, [string, string, number]>(`
             SELECT COALESCE(MAX(cursor), 0) AS cursor FROM client_deliveries
             WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
           `)
-          .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.cursor ?? 0) +
-        1;
-      const createdAt = new Date().toISOString();
-      const delivery = clientDeliverySchema.parse({
-        schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
-        deliveryId: request.deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        threadGeneration: binding.threadGeneration,
-        contextEpoch: binding.contextEpoch,
-        cursor,
-        payload: request.payload,
-        createdAt,
-      });
-      this.database
-        .query(`
+        .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.cursor ?? 0) +
+      1;
+    const createdAt = new Date().toISOString();
+    const delivery = clientDeliverySchema.parse({
+      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+      deliveryId: request.deliveryId,
+      voiceSessionId: request.voiceSessionId,
+      recipientId: request.recipientId,
+      owner: request.owner,
+      connectionEpoch: request.connectionEpoch,
+      threadGeneration: binding.threadGeneration,
+      contextEpoch: binding.contextEpoch,
+      cursor,
+      payload: request.payload,
+      createdAt,
+    });
+    this.database
+      .query(`
           INSERT INTO client_deliveries (
             delivery_id, session_id, recipient_id, owner, connection_epoch,
             thread_generation, context_epoch, cursor, kind, payload_json, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(
-          delivery.deliveryId,
-          delivery.voiceSessionId,
-          delivery.recipientId,
-          delivery.owner,
-          delivery.connectionEpoch,
-          delivery.threadGeneration,
-          delivery.contextEpoch,
-          delivery.cursor,
-          delivery.payload.kind,
-          JSON.stringify(delivery.payload),
-          delivery.createdAt,
+      .run(
+        delivery.deliveryId,
+        delivery.voiceSessionId,
+        delivery.recipientId,
+        delivery.owner,
+        delivery.connectionEpoch,
+        delivery.threadGeneration,
+        delivery.contextEpoch,
+        delivery.cursor,
+        delivery.payload.kind,
+        JSON.stringify(delivery.payload),
+        delivery.createdAt,
+      );
+    return { duplicate: false, delivery };
+  }
+
+  recoverPendingLateOutcomeDeliveries(input: unknown): ClientDelivery[] {
+    const request = clientDeliveryReadSchema.parse(input);
+    return this.transaction(() => {
+      const binding = this.assertClientDeliveryFence(request);
+      const rows = this.database
+        .query<ClientDeliveryRow, [string, string, string, number, number, number]>(`
+          SELECT * FROM client_deliveries
+          WHERE session_id = ? AND recipient_id = ? AND owner = ?
+            AND thread_generation = ? AND context_epoch = ?
+            AND kind = 'late_outcome' AND acknowledged_at IS NULL
+          ORDER BY created_at, delivery_id
+          LIMIT ?
+        `)
+        .all(
+          request.voiceSessionId,
+          request.recipientId,
+          request.owner,
+          binding.threadGeneration,
+          binding.contextEpoch,
+          CLIENT_DELIVERY_LIMITS.maxPendingPerConnection,
         );
-      return { duplicate: false, delivery };
+      const currentPending =
+        this.database
+          .query<{ count: number }, [string, string, number]>(`
+          SELECT COUNT(*) AS count FROM client_deliveries
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+            AND acknowledged_at IS NULL
+        `)
+          .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.count ?? 0;
+      const moving = rows.filter((row) => row.connection_epoch !== request.connectionEpoch);
+      if (currentPending + moving.length > CLIENT_DELIVERY_LIMITS.maxPendingPerConnection)
+        throw new Error("Client delivery pending bound reached during late outcome recovery");
+      let cursor =
+        this.database
+          .query<{ cursor: number }, [string, string, number]>(`
+            SELECT COALESCE(MAX(cursor), 0) AS cursor FROM client_deliveries
+            WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+          `)
+          .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.cursor ?? 0;
+      for (const row of moving) {
+        cursor += 1;
+        const updated = this.database
+          .query(`
+            UPDATE client_deliveries SET connection_epoch = ?, cursor = ?
+            WHERE delivery_id = ? AND acknowledged_at IS NULL
+          `)
+          .run(request.connectionEpoch, cursor, row.delivery_id);
+        if (updated.changes !== 1) throw new Error("Late outcome delivery changed concurrently");
+      }
+      return this.database
+        .query<ClientDeliveryRow, [string, string, number, number, number]>(`
+          SELECT * FROM client_deliveries
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+            AND cursor > ? AND kind = 'late_outcome' AND acknowledged_at IS NULL
+          ORDER BY cursor
+          LIMIT ?
+        `)
+        .all(
+          request.voiceSessionId,
+          request.recipientId,
+          request.connectionEpoch,
+          request.afterCursor,
+          CLIENT_DELIVERY_LIMITS.maxBatch,
+        )
+        .map((row) => this.mapClientDelivery(row));
     });
   }
 
@@ -5210,7 +5362,11 @@ export class Ledger {
   }
 
   private assertClientDeliveryFence(
-    request: ClientDeliveryEnqueue | ClientDeliveryRead | ClientDeliveryAck,
+    request:
+      | ClientDeliveryEnqueue
+      | ClientDeliveryRead
+      | ClientDeliveryAck
+      | LateOutcomeRecoveryRequest,
   ): OperatorBinding {
     const session = this.database
       .query<ClientDeliverySessionRow, [string]>(`
