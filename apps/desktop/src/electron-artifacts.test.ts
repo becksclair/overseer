@@ -16,7 +16,11 @@ describe("Electron TypeScript artifact boundary", () => {
       });
       expect(build.success).toBe(true);
       expect((await readFile(join(temporary, "desktop-app.js"), "utf8")).length).toBeGreaterThan(0);
+      expect((await readFile(join(temporary, "bubble-app.js"), "utf8")).length).toBeGreaterThan(0);
       expect((await readFile(preloadArtifact, "utf8")).length).toBeGreaterThan(0);
+      expect(
+        (await readFile(join(temporary, "bubble-preload.cjs"), "utf8")).length,
+      ).toBeGreaterThan(0);
 
       const modules = join(temporary, "modules");
       const electron = join(modules, "electron");

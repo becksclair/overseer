@@ -3,7 +3,8 @@
   "private": true,
   "workspaces": [
     "apps/*",
-    "packages/*"
+    "packages/*",
+    "vendor/*"
   ],
   "scripts": {
     "build": "bun run --filter '*' build",

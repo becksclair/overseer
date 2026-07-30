@@ -46,7 +46,17 @@ export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promi
   run([
     "bun",
     "build",
+    "apps/desktop/src/bubble-preload.ts",
+    "--target=node",
+    "--format=cjs",
+    "--external=electron",
+    `--outfile=${resolve(outputRoot, "bubble-preload.cjs")}`,
+  ]);
+  run([
+    "bun",
+    "build",
     "apps/desktop/src/desktop-app.ts",
+    "apps/desktop/src/bubble-app.ts",
     "apps/desktop/src/spike-runner.ts",
     "apps/desktop/src/gemini-audio-worklet.ts",
     "--target=browser",

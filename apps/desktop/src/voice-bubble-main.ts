@@ -1,0 +1,234 @@
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  nativeImage,
+  screen,
+  Tray,
+  type IpcMainInvokeEvent,
+} from "electron";
+import path from "node:path";
+import { createInputRegionController } from "electron-wayland-clickthrough";
+import { createVoiceBubbleHost } from "./voice-bubble-host.ts";
+import {
+  parseVoiceBubblePresentation,
+  type VoiceBubblePresentation,
+} from "./voice-bubble-presentation.ts";
+
+export function installVoiceBubble(options: {
+  desktopWindow: BrowserWindow;
+  bundleRoot: string;
+  sourceRoot: string;
+  onOwnerDestroyed(): void;
+  onOwnerRendererGone(): void;
+}): void {
+  const { desktopWindow, bundleRoot, sourceRoot } = options;
+  const bubbleWindow = new BrowserWindow({
+    width: 451,
+    height: 374,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    resizable: false,
+    show: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    webPreferences: {
+      preload: path.join(bundleRoot, "bubble-preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  bubbleWindow.setAlwaysOnTop(true, "floating");
+  const host = createVoiceBubbleHost(
+    {
+      hide: () => {
+        bubbleWindow.setIgnoreMouseEvents(true);
+        bubbleWindow.setOpacity(0);
+        bubbleWindow.hide();
+      },
+      isDestroyed: () => bubbleWindow.isDestroyed(),
+      setBounds: (bounds) => bubbleWindow.setBounds(bounds),
+      setFocusable: (focusable) => bubbleWindow.setFocusable(focusable),
+      show: () => {
+        bubbleWindow.setIgnoreMouseEvents(false);
+        bubbleWindow.setOpacity(1);
+        bubbleWindow.show();
+        bubbleWindow.focus();
+      },
+      showInactive: () => {
+        bubbleWindow.setIgnoreMouseEvents(false);
+        bubbleWindow.setOpacity(1);
+        bubbleWindow.showInactive();
+      },
+    },
+    createInputRegionController(bubbleWindow),
+  );
+  let presentationEpoch = 0;
+  let presentation: Omit<VoiceBubblePresentation, "epoch"> = {
+    activity: "idle",
+    text: "Listening…",
+    audio: { low: 0, mid: 0, high: 0, overall: 0 },
+  };
+
+  const sendPresentation = () => {
+    if (!bubbleWindow.webContents.isDestroyed())
+      bubbleWindow.webContents.send("voice-bubble-presentation", {
+        ...presentation,
+        active: host.active(),
+        visible: host.visible(),
+      });
+  };
+  const ownsDesktop = (event: IpcMainInvokeEvent) =>
+    event.sender.id === desktopWindow.webContents.id;
+  const ownsBubble = (event: IpcMainInvokeEvent) => event.sender.id === bubbleWindow.webContents.id;
+
+  const trayIcon = nativeImage.createFromDataURL(
+    `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#6658d8"/><circle cx="16" cy="16" r="6" fill="#fdfcfe"/></svg>').toString("base64")}`,
+  );
+  const tray = new Tray(trayIcon.resize({ width: 22, height: 22 }));
+  tray.setToolTip("Overseer voice");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: "Show voice bubble",
+        click: () => {
+          host.show();
+          sendPresentation();
+        },
+      },
+      {
+        label: "Hide voice bubble",
+        click: () => {
+          host.hide();
+          sendPresentation();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "End voice call",
+        click: () => {
+          if (!desktopWindow.webContents.isDestroyed())
+            desktopWindow.webContents.send("voice-bubble-end-request");
+        },
+      },
+    ]),
+  );
+  tray.on("click", () => {
+    host.show();
+    sendPresentation();
+  });
+
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+  const syncFocus = (focused: boolean) => {
+    if (blurTimer) clearTimeout(blurTimer);
+    blurTimer = undefined;
+    host.setMainWindowFocused(focused);
+    sendPresentation();
+  };
+  const scheduleBlur = () => {
+    if (blurTimer) clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      blurTimer = undefined;
+      if (!desktopWindow.isFocused()) syncFocus(false);
+    }, 150);
+  };
+  desktopWindow.on("focus", () => syncFocus(true));
+  desktopWindow.on("show", () => syncFocus(desktopWindow.isFocused()));
+  desktopWindow.on("blur", scheduleBlur);
+  desktopWindow.on("hide", scheduleBlur);
+
+  ipcMain.handle("voice-bubble-enter", async (event, epoch) => {
+    if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
+    if (!Number.isSafeInteger(epoch) || epoch < 1)
+      return { available: false, reason: "invalid bubble presentation epoch" };
+    const workArea = screen.getDisplayMatching(desktopWindow.getBounds()).workArea;
+    const entered = await host.enter(workArea, desktopWindow.isFocused());
+    if (entered.available) {
+      presentationEpoch = epoch;
+      sendPresentation();
+    }
+    return entered;
+  });
+  ipcMain.handle("voice-bubble-exit", async (event) => {
+    if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
+    const exited = await host.exit();
+    sendPresentation();
+    return exited;
+  });
+  ipcMain.handle("voice-bubble-hide", (event) => {
+    if (!ownsDesktop(event) && !ownsBubble(event))
+      return { available: false, reason: "desktop window is unavailable" };
+    const hidden = host.hide();
+    sendPresentation();
+    return hidden;
+  });
+  ipcMain.handle("voice-bubble-regions", async (event, rectangles) => {
+    if (!ownsBubble(event)) return { available: false, reason: "desktop window is unavailable" };
+    if (!Array.isArray(rectangles))
+      return { available: false, reason: "rectangles must be an array" };
+    const submitted = await host.setRegions(rectangles);
+    return {
+      available: submitted.status === "submitted",
+      ...submitted,
+      reason:
+        submitted.reason ??
+        (submitted.status === "submitted" ? undefined : `input region ${submitted.status}`),
+    };
+  });
+  ipcMain.handle("voice-bubble-present", (event, input) => {
+    if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
+    const parsed = parseVoiceBubblePresentation(input, presentationEpoch, host.active());
+    if (!parsed) return { available: false, reason: "invalid bubble presentation" };
+    presentation = { activity: parsed.activity, text: parsed.text, audio: parsed.audio };
+    if (bubbleWindow.webContents.isDestroyed())
+      return { available: false, reason: "voice bubble renderer is unavailable" };
+    sendPresentation();
+    return { available: true };
+  });
+  ipcMain.handle("voice-bubble-end", (event) => {
+    if (!ownsBubble(event) || desktopWindow.webContents.isDestroyed())
+      return { available: false, reason: "voice call owner is unavailable" };
+    desktopWindow.webContents.send("voice-bubble-end-request");
+    return { available: true };
+  });
+
+  desktopWindow.webContents.once("destroyed", () => {
+    options.onOwnerDestroyed();
+    void host.dispose().finally(() => {
+      if (!bubbleWindow.isDestroyed()) bubbleWindow.destroy();
+      tray.destroy();
+    });
+  });
+  desktopWindow.webContents.on("render-process-gone", () => {
+    options.onOwnerRendererGone();
+    void host.dispose().finally(() => {
+      if (!desktopWindow.isDestroyed()) desktopWindow.destroy();
+      app.quit();
+    });
+  });
+  bubbleWindow.webContents.on("render-process-gone", () => {
+    if (!desktopWindow.isDestroyed()) {
+      desktopWindow.show();
+      desktopWindow.focus();
+    }
+    void host.dispose().finally(() => {
+      if (!bubbleWindow.isDestroyed()) bubbleWindow.destroy();
+    });
+  });
+  bubbleWindow.webContents.once("did-finish-load", () => {
+    bubbleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+    bubbleWindow.setOpacity(0);
+    bubbleWindow.setIgnoreMouseEvents(true);
+    bubbleWindow.showInactive();
+    if (!process.argv.includes("--spike") && !process.argv.includes("--voice-harness")) {
+      desktopWindow.show();
+      desktopWindow.focus();
+    }
+    sendPresentation();
+  });
+  void bubbleWindow.loadFile(path.join(sourceRoot, "bubble.html"));
+}

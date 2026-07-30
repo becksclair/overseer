@@ -368,7 +368,7 @@ async function main() {
     const cdpPort = await freePort();
     electron = Bun.spawn(
       [
-        join(root, "apps/desktop/node_modules/.bin/electron"),
+        process.env.ELECTRON_EXECUTABLE ?? join(root, "apps/desktop/node_modules/.bin/electron"),
         join(root, "apps/desktop"),
         `--remote-debugging-port=${cdpPort}`,
         "--remote-allow-origins=*",
@@ -443,7 +443,13 @@ async function main() {
           `document.querySelector(${JSON.stringify(selector)}) !== null`,
         ))
       )
-        throw new Error("requested catalog session is absent");
+        throw new Error(
+          `requested catalog session is absent: ${JSON.stringify(
+            await page!.evaluate(
+              'Array.from(document.querySelectorAll("#session-list .session-card"), (card) => card.dataset.sessionId)',
+            ),
+          )}`,
+        );
       await page!.evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
       if (
         !(await page!.evaluate<boolean>(
@@ -467,6 +473,28 @@ async function main() {
        document.querySelector("#session-library-status")?.textContent.startsWith("History loaded") === true`,
       "A history replay",
     );
+    if (
+      !(await page.evaluate<boolean>(
+        'document.querySelector("#check-results")?.textContent?.trim() === "Check for results" && !document.querySelector("#check-results").disabled',
+      ))
+    )
+      throw new Error("explicit late-result action was not visible for the selected session");
+    await page.evaluate('document.querySelector("#check-results").click()');
+    try {
+      await page.waitFor(
+        'document.querySelector("#session-library-status")?.textContent === "No new completed results for this session."',
+        "empty explicit late-result retrieval",
+      );
+    } catch (error) {
+      const retrievalState = await page.evaluate(`({
+        status: document.querySelector("#session-library-status")?.textContent?.trim() ?? "",
+        timeline: document.querySelector("#timeline")?.textContent?.trim() ?? "",
+      })`);
+      throw new Error(
+        `empty explicit late-result retrieval failed: ${JSON.stringify(retrievalState)}`,
+        { cause: error },
+      );
+    }
     await page.evaluate('document.querySelector("#reset-session").click()');
     await page.waitFor('document.querySelector("#lifecycle-dialog").open', "Reset dialog");
     if (
@@ -607,6 +635,7 @@ async function main() {
       distinctSessions: 2,
       restartResume: manager.bound.includes(aBinding.opencodeSessionId),
       historyReplay: true,
+      explicitLateResultAction: true,
       resetGeneration: resetA.threadGeneration,
       resetPreservedAudit: true,
       deleteAttempts: manager.deleted.filter((id) => id === bBinding.opencodeSessionId).length,

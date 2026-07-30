@@ -8,7 +8,7 @@ import type {
 } from "@overseer/protocol";
 import {
   assertOwningClientDeliveryFence,
-  consumeVoiceWorkStatusDeliveries,
+  applyVoiceWorkStatusDelivery,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
   owningClientSessionSchema,
@@ -26,6 +26,8 @@ import {
   type ControlIdentity,
 } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "./voice-orb.ts";
+import { createLateOutcomeClient } from "./late-outcome-client.ts";
+import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
   decodedBase64ByteLength,
   GEMINI_MAX_PLAYBACK_SOURCES,
@@ -90,6 +92,7 @@ const settingsApplyState = element<HTMLElement>("#settings-apply-state");
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
 const newSessionButton = element<HTMLButtonElement>("#new-session");
+const checkResultsButton = element<HTMLButtonElement>("#check-results");
 const resetSessionButton = element<HTMLButtonElement>("#reset-session");
 const deleteSessionButton = element<HTMLButtonElement>("#delete-session");
 const deleteAllSessionsButton = element<HTMLButtonElement>("#delete-all-sessions");
@@ -114,6 +117,7 @@ let pendingQuestion:
   | undefined;
 let questionSubmitting = false;
 let running = false;
+let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
 let channel: RTCDataChannel | undefined;
@@ -144,13 +148,54 @@ localStorage.setItem("overseer.desktop.clientId", desktopClientId);
 let sessionSelection: SessionSelection = createNewSessionSelection();
 let sessionCatalog: SessionCatalogItem[] = [];
 let renderedContextBoundaryFor: string | undefined;
+const lateOutcomeClient = createLateOutcomeClient({
+  storage: localStorage,
+  render: (information) => entry("Recovered result", information, "operator"),
+});
+let deliveryMessageTask: Promise<void> = Promise.resolve();
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+
+const bubbleClient = createVoiceBubbleClient({
+  api: window.overseer.bubble,
+  now: () => performance.now(),
+  setTimer: (callback, delay) => window.setTimeout(callback, delay),
+  clearTimer: (timer) => window.clearTimeout(timer),
+  onError: (error) => {
+    if (!bubbleClient.active()) return;
+    setStatus(error instanceof Error ? error.message : "Voice bubble presentation failed");
+    lifecycleTask = lifecycleTask.then(exitVoiceBubble).catch(showError);
+  },
+});
+
+function reportBubblePresentationError(error: unknown) {
+  if (!bubbleClient.active()) return;
+  showError(error);
+}
+
+async function enterVoiceBubble(): Promise<void> {
+  try {
+    await bubbleClient.enter();
+  } catch (error) {
+    try {
+      await exitVoiceBubble();
+    } catch (restoreError) {
+      bubbleRestoreFailure =
+        restoreError instanceof Error ? restoreError : new Error("Voice bubble restore failed");
+    }
+    throw error;
+  }
+}
+
+async function exitVoiceBubble(): Promise<void> {
+  await bubbleClient.exit();
+}
 
 function clearWorkStatus() {
   workStatus = undefined;
   workStatusReceiptCursor = 0;
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
+  void bubbleClient.resetText().catch(reportBubblePresentationError);
 }
 
 function deliveryFence(current: OwningClientSession) {
@@ -189,28 +234,76 @@ async function handleWorkStatusMessage(input: unknown) {
     workStatusReceiptCursor = Math.max(workStatusReceiptCursor, message.receipt.throughCursor);
     return;
   }
+  if (message.type === "client.late_outcome.empty") {
+    lateOutcomeClient.resolveEmpty(message.result.requestId);
+    return;
+  }
   if (message.type === "client.delivery.batch")
     assertOwningClientDeliveryFence(identity, message.batch);
   const deliveries =
     message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
-  const consumed = consumeVoiceWorkStatusDeliveries(
-    workStatus,
-    identity,
-    workStatusReceiptCursor,
-    deliveries,
-  );
-  workStatus = consumed.status;
-  workStatusReceiptCursor = consumed.throughCursor;
+  let blocked = false;
+  const recoveredRequestIds: string[] = [];
+  for (const delivery of deliveries) {
+    assertOwningClientDeliveryFence(identity, delivery);
+    if (delivery.cursor <= workStatusReceiptCursor) continue;
+    if (delivery.cursor !== workStatusReceiptCursor + 1) {
+      blocked = true;
+      break;
+    }
+    if (delivery.payload.kind === "context_snapshot") {
+      workStatusReceiptCursor = delivery.cursor;
+      continue;
+    }
+    if (delivery.payload.kind === "late_outcome") {
+      recoveredRequestIds.push(lateOutcomeClient.apply(delivery));
+      workStatusReceiptCursor = delivery.cursor;
+      continue;
+    }
+    const next = applyVoiceWorkStatusDelivery(workStatus, identity, delivery);
+    if (!next.applied) {
+      blocked = true;
+      break;
+    }
+    workStatus = next.status;
+    workStatusReceiptCursor = delivery.cursor;
+  }
   workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
-  if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
-  if (consumed.blocked && message.type === "client.delivery") await readWorkStatus();
+  void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
+  try {
+    if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
+  } catch (error) {
+    const failure =
+      error instanceof Error ? error : new Error("Late result acknowledgement failed");
+    lateOutcomeClient.reject(recoveredRequestIds, failure);
+    throw error;
+  }
+  lateOutcomeClient.resolve(recoveredRequestIds);
+  if (blocked && message.type === "client.delivery") await readWorkStatus();
+}
+
+async function requestLateOutcome(): Promise<boolean> {
+  if (!identity) throw new Error("Control session is not ready");
+  const requestId = crypto.randomUUID();
+  const response = lateOutcomeClient.begin(requestId);
+  await sendDeliveryControl({
+    type: "client.late_outcome.retrieve",
+    request: { ...deliveryFence(identity), requestId },
+  }).catch((error) => {
+    lateOutcomeClient.cancel(requestId);
+    throw error;
+  });
+  return response;
 }
 
 async function readWorkStatus() {
   if (!identity) throw new Error("Control session is not ready");
   await sendDeliveryControl({
     type: "client.delivery.read",
-    request: { ...deliveryFence(identity), afterCursor: workStatusReceiptCursor },
+    request: {
+      ...deliveryFence(identity),
+      afterCursor: workStatusReceiptCursor,
+    },
   });
 }
 
@@ -330,6 +423,7 @@ function setActivity(next: VoiceOrbActivity) {
   activity = next;
   activityLabel.textContent = running ? next : "Ready";
   orb.setState({ phase: running ? "active" : "inactive", activity: next });
+  void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
 }
 
 function entry(label: string, text: string, kind: "voice" | "operator" | "error" = "voice") {
@@ -346,6 +440,7 @@ function entry(label: string, text: string, kind: "voice" | "operator" | "error"
   item.append(heading, content);
   timeline.append(item);
   timeline.scrollTop = timeline.scrollHeight;
+  void bubbleClient.setText(text).catch(reportBubblePresentationError);
 }
 
 function clearTimeline(message = "Start or resume a voice session.") {
@@ -354,6 +449,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   empty.className = "empty";
   empty.textContent = message;
   timeline.append(empty);
+  void bubbleClient.setText(message).catch(reportBubblePresentationError);
   latestTaskText.clear();
   activeTaskId = undefined;
   pendingApproval = undefined;
@@ -441,6 +537,8 @@ function renderSessionCatalog() {
   startButton.disabled = !running && selected?.deletion !== undefined;
   resetSessionButton.disabled =
     running || !selected || selected.deletion !== undefined || selected.hasOutstandingWork;
+  checkResultsButton.disabled =
+    !selected || selected.deletion !== undefined || selected.hasOutstandingWork;
   deleteSessionButton.disabled = running || !selected || selected.hasOutstandingWork;
   deleteSessionButton.textContent = selectedRetry ? "Retry deletion" : "Delete";
   deleteAllSessionsButton.disabled =
@@ -562,7 +660,9 @@ function frequencyBands(analyser: AnalyserNode | undefined): VoiceOrbAudioBands 
 }
 
 function updateOrbAudio() {
-  orb.setAudioBands(frequencyBands(activity === "speaking" ? outputAnalyser : micAnalyser));
+  const audio = frequencyBands(activity === "speaking" ? outputAnalyser : micAnalyser);
+  orb.setAudioBands(audio);
+  void bubbleClient.setAudio(audio).catch(reportBubblePresentationError);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
@@ -585,7 +685,10 @@ async function sendCommandNow(
   if (result.sent) return result;
   if (!result.reason?.includes("Stale connection epoch"))
     throw new Error(result.reason ?? "Unable to reconcile control command");
-  command = { ...command, connectionEpoch: reconnectedIdentity.connectionEpoch };
+  command = {
+    ...command,
+    connectionEpoch: reconnectedIdentity.connectionEpoch,
+  };
   result = await window.overseer.control.send(command);
   if (!result.sent) throw new Error(result.reason ?? "Control command retry failed");
   return result;
@@ -678,7 +781,10 @@ function handleControlEvent(event: EventEnvelope) {
       break;
     case "TaskApprovalRequired":
       if (event.taskId) {
-        pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
+        pendingApproval = {
+          approvalId: event.payload.approvalId,
+          taskId: event.taskId,
+        };
         approvalPrompt.textContent = event.payload.prompt;
         approval.dataset.visible = "true";
       }
@@ -723,11 +829,18 @@ window.overseer.control.onMessage((raw) => {
       message.type === "client.delivery.batch" ||
       message.type === "client.delivery.receipt"
     ) {
-      void handleWorkStatusMessage(message).catch(showError);
+      const operation = deliveryMessageTask.then(() => handleWorkStatusMessage(message));
+      deliveryMessageTask = operation.catch(showError);
+    } else if (message.type === "client.late_outcome.empty") {
+      const parsed = parseClientDeliveryControlServerMessage(message);
+      if (parsed.type !== "client.late_outcome.empty" || !identity) return;
+      assertOwningClientDeliveryFence(identity, parsed.result);
+      lateOutcomeClient.resolveEmpty(parsed.result.requestId);
     } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
+      lateOutcomeClient.rejectAll(new Error(messageText));
       if (!identity) {
         rejectControlReady?.(new Error(messageText));
         return;
@@ -740,6 +853,7 @@ window.overseer.control.onMessage((raw) => {
 });
 
 window.overseer.control.onStatus(() => {
+  lateOutcomeClient.rejectAll(new Error("Control disconnected before result recovery completed"));
   if (!running) return;
   setStatus("Control disconnected");
   if (voiceProvider === "gemini" && !controlReconnectTask) {
@@ -897,6 +1011,7 @@ async function withLifecycleControl<T>(
   try {
     return await operation();
   } finally {
+    await deliveryMessageTask;
     await window.overseer.control.disconnect();
     identity = undefined;
     sessionSettingsForm.hidden = true;
@@ -1002,7 +1117,10 @@ async function deleteHistory(scope: { kind: "session"; sessionId: string } | { k
       scope.kind === "all" ? "HistoryDeleteAll" : "HistoryDeleteSession",
       scope.kind === "all"
         ? { confirmationToken: preview.confirmationToken }
-        : { targetSessionId: scope.sessionId, confirmationToken: preview.confirmationToken },
+        : {
+            targetSessionId: scope.sessionId,
+            confirmationToken: preview.confirmationToken,
+          },
     );
     deletionState = (result.outcome as { deletion?: { state?: unknown } } | undefined)?.deletion
       ?.state as string | undefined;
@@ -1057,7 +1175,11 @@ function playGeminiAudio(mimeType: string, data: string) {
 async function startGeminiMedia(currentIdentity: ControlIdentity) {
   const captureGeneration = geminiAudioGate.rotate();
   microphone = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
   });
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -1099,7 +1221,11 @@ async function startGeminiMedia(currentIdentity: ControlIdentity) {
 
 async function startMedia() {
   microphone = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
   });
   audioContext = new AudioContext();
   await audioContext.resume();
@@ -1140,13 +1266,23 @@ async function startMedia() {
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "");
   if (!call.available) throw new Error(call.reason);
-  await currentPeer.setRemoteDescription({ type: "answer", sdp: call.answerSdp });
+  await currentPeer.setRemoteDescription({
+    type: "answer",
+    sdp: call.answerSdp,
+  });
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
 async function stopSession() {
   let endCallError: Error | undefined;
+  let bubbleExitError = bubbleRestoreFailure;
+  bubbleRestoreFailure = undefined;
   running = false;
+  try {
+    await exitVoiceBubble();
+  } catch (error) {
+    bubbleExitError = error instanceof Error ? error : new Error("Voice bubble restore failed");
+  }
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
   channel?.close();
@@ -1189,6 +1325,7 @@ async function stopSession() {
     sessionLibraryStatus.textContent =
       error instanceof Error ? error.message : "Unable to refresh sessions";
   });
+  if (bubbleExitError) throw bubbleExitError;
   if (endCallError) throw endCallError;
 }
 
@@ -1224,6 +1361,7 @@ async function toggleSession() {
     if (voiceProvider === "gemini") await startGeminiMedia(currentIdentity);
     else await startMedia();
     await loadSessionCatalog();
+    await enterVoiceBubble();
   } catch (error) {
     showError(error);
     await stopSession();
@@ -1234,6 +1372,10 @@ startButton.addEventListener("click", () => {
   lifecycleTask = lifecycleTask.then(toggleSession).catch(showError);
 });
 
+window.overseer.bubble.onEndRequest(() => {
+  if (running) lifecycleTask = lifecycleTask.then(stopSession).catch(showError);
+});
+
 newSessionButton.addEventListener("click", () => {
   if (running) return;
   sessionSelection = createNewSessionSelection();
@@ -1241,6 +1383,25 @@ newSessionButton.addEventListener("click", () => {
   clearTimeline("Press Start voice to create a new session and operator thread.");
   renderSessionCatalog();
   startButton.focus();
+});
+
+checkResultsButton.addEventListener("click", () => {
+  checkResultsButton.disabled = true;
+  sessionLibraryStatus.textContent = "Checking this session for completed results…";
+  lifecycleTask = lifecycleTask
+    .then(async () => {
+      const found = running
+        ? await requestLateOutcome()
+        : await withLifecycleControl(() => requestLateOutcome());
+      renderSessionCatalog();
+      sessionLibraryStatus.textContent = found
+        ? "Recovered the newest completed result."
+        : "No new completed results for this session.";
+    })
+    .catch((error) => {
+      renderSessionCatalog();
+      showError(error);
+    });
 });
 
 resetSessionButton.addEventListener("click", () => {
@@ -1358,10 +1519,15 @@ defaultsForm.addEventListener("submit", (event) => {
           noise_reduction:
             defaultsNoiseSelect.value === "off"
               ? null
-              : { type: defaultsNoiseSelect.value as "near_field" | "far_field" },
+              : {
+                  type: defaultsNoiseSelect.value as "near_field" | "far_field",
+                },
           turn_detection:
             defaultsTurnTypeSelect.value === "server_vad"
-              ? { type: "server_vad", threshold: Number(defaultsThresholdInput.value) }
+              ? {
+                  type: "server_vad",
+                  threshold: Number(defaultsThresholdInput.value),
+                }
               : {
                   type: "semantic_vad",
                   eagerness: defaultsEagernessSelect.value as "low" | "medium" | "high" | "auto",

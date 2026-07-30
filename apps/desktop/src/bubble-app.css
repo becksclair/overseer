@@ -1,0 +1,129 @@
+:root {
+  color-scheme: light;
+  font-family:
+    Inter,
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  background: transparent;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+.bubble {
+  width: 451px;
+  height: 374px;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.bubble {
+  position: relative;
+  user-select: none;
+}
+
+.orb-shadow {
+  position: absolute;
+  top: 21px;
+  left: 86px;
+  width: 145px;
+  height: 145px;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+#orb-host {
+  position: absolute;
+  top: -47.5px;
+  left: -47.5px;
+  width: 240px;
+  height: 240px;
+}
+
+#orb-host .voice-orb {
+  --voice-orb-size: 240px !important;
+}
+
+#orb-host .voice-orb__canvas {
+  filter: drop-shadow(0 0 4px rgb(154 154 249 / 55%));
+}
+
+.presentation-pill {
+  position: absolute;
+  top: 168px;
+  left: 54px;
+  width: 397px;
+  height: 45px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 18px;
+  border: 1px solid rgba(221, 215, 229, 0.66);
+  border-right: 0;
+  border-radius: 23px 0 0 23px;
+  background: rgba(253, 252, 254, 0.92);
+  box-shadow: 0 3px 12px rgba(57, 44, 85, 0.06);
+  backdrop-filter: blur(16px);
+  pointer-events: none;
+}
+
+#bubble-text {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+  overflow: hidden;
+  color: #6f6974;
+  font-size: 21px;
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bubble-actions {
+  pointer-events: auto;
+  display: flex;
+  gap: 2px;
+}
+
+.bubble-actions button {
+  min-width: 40px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 0 8px;
+  color: #776f81;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.bubble-actions button:hover,
+.bubble-actions button:focus-visible {
+  border-color: #ddd7e5;
+  color: #2f2838;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+.bubble-actions button:focus-visible {
+  outline: 2px solid #6658d8;
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-orb__canvas {
+    transform: none;
+  }
+}

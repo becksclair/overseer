@@ -14,6 +14,7 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"gemini.tool.call"');
   expect(commandTypes).toContain('"client.delivery.read"');
   expect(commandTypes).toContain('"client.delivery.ack"');
+  expect(commandTypes).toContain('"client.late_outcome.retrieve"');
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
 });

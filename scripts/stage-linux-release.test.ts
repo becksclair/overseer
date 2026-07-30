@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stageLinuxRelease } from "./stage-linux-release";
+import { createHash } from "node:crypto";
+import {
+  assertCleanInputRegionDependency,
+  INPUT_REGION_DEPENDENCY_COMMIT,
+  stageLinuxRelease,
+} from "./stage-linux-release";
 
 const temporaryPaths: string[] = [];
 
@@ -23,12 +28,17 @@ async function fixture() {
   const files = {
     desktopMain: join(input, "main.cjs"),
     preload: join(input, "preload.cjs"),
+    bubblePreload: join(input, "bubble-preload.cjs"),
     rendererHtml: join(input, "renderer.html"),
+    bubbleHtml: join(input, "bubble.html"),
     rendererBundle: join(input, "desktop-app.js"),
     rendererStyles: join(input, "desktop-app.css"),
+    bubbleBundle: join(input, "bubble-app.js"),
+    bubbleStyles: join(input, "bubble-app.css"),
     spikeRunner: join(input, "spike-runner.js"),
     audioWorklet: join(input, "gemini-audio-worklet.js"),
     daemonExecutable: join(input, "overseerd"),
+    inputRegionNative: join(input, "electron-wayland-clickthrough.linux-x64-gnu.node"),
   };
   await Promise.all(Object.values(files).map((path) => writeFile(path, `fixture:${path}\n`)));
   await writeFile(join(electronRuntime, "electron"), "electron\n");
@@ -40,10 +50,28 @@ async function fixture() {
       writeFile(join(metadataRoot, name), await readFile(join(projectMetadata, name))),
     ),
   );
-  return { root, electronRuntime, metadataRoot, ...files };
+  const inputRegionInspection = {
+    dependencyCommit: INPUT_REGION_DEPENDENCY_COMMIT,
+    artifactSha256: createHash("sha256")
+      .update(await readFile(files.inputRegionNative))
+      .digest("hex"),
+    electronVersion: "42.1.0" as const,
+    minimumGlibc: null,
+    publicationReady: false as const,
+  };
+  return { root, electronRuntime, metadataRoot, inputRegionInspection, ...files };
 }
 
 describe("stageLinuxRelease", () => {
+  test("rejects dirty input-region dependency provenance", () => {
+    expect(() => assertCleanInputRegionDependency("")).not.toThrow();
+    expect(() =>
+      assertCleanInputRegionDependency(" M scripts/inspect-native-artifact.ts\n"),
+    ).toThrow("input-region dependency checkout must be clean");
+    expect(() => assertCleanInputRegionDependency("?? untracked-input.ts\n")).toThrow(
+      "input-region dependency checkout must be clean",
+    );
+  });
   test("creates the stable package-root contract with executable entrypoints", async () => {
     const input = await fixture();
     const output = join(import.meta.dir, "../dist/release/test-stage");
@@ -52,11 +80,18 @@ describe("stageLinuxRelease", () => {
 
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/release.json"), "utf8")),
-    ).toEqual({
+    ).toMatchObject({
       schemaVersion: 1,
       appId: "com.heliasar.overseer",
       version: "0.1.0",
       layout: "linux-package-root",
+      inputRegions: {
+        dependencyCommit: "39192924ba12a1f6fc2ffc3028d436a49f585d08",
+        artifactSha256: input.inputRegionInspection.artifactSha256,
+        electronVersion: "42.1.0",
+        minimumGlibc: null,
+        publicationReady: false,
+      },
     });
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/app/package.json"), "utf8")),
@@ -74,8 +109,23 @@ describe("stageLinuxRelease", () => {
       (await stat(join(output, "usr/lib/overseer/electron/chrome-sandbox"))).mode & 0o7777,
     ).toBe(0o4755);
     expect(
+      await readFile(
+        join(
+          output,
+          "usr/lib/overseer/electron/resources/electron-wayland-clickthrough.linux-x64-gnu.node",
+        ),
+        "utf8",
+      ),
+    ).toContain("fixture:");
+    expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/desktop-app.css"), "utf8"),
     ).toContain("fixture:");
+    expect(
+      await readFile(join(output, "usr/lib/overseer/app/dist/bubble-app.css"), "utf8"),
+    ).toContain("fixture:");
+    expect(await readFile(join(output, "usr/lib/overseer/app/bubble.html"), "utf8")).toContain(
+      "fixture:",
+    );
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/spike-runner.js"), "utf8"),
     ).toContain("fixture:");
@@ -85,6 +135,35 @@ describe("stageLinuxRelease", () => {
     expect(
       await readFile(join(output, "usr/share/applications/com.heliasar.overseer.desktop"), "utf8"),
     ).toContain("Exec=overseer");
+  });
+
+  test("rejects native bytes that do not match the inspection", async () => {
+    const input = await fixture();
+    const output = join(import.meta.dir, "../dist/release/test-stage-mismatched-native");
+    temporaryPaths.push(output);
+    await writeFile(input.inputRegionNative, "different native bytes\n");
+    await expect(stageLinuxRelease({ ...input, output, version: "0.1.0" })).rejects.toThrow(
+      "input-region inspection does not match the native artifact bytes",
+    );
+  });
+
+  test("rejects an inspection from a different dependency commit", async () => {
+    const input = await fixture();
+    const output = join(import.meta.dir, "../dist/release/test-stage-mismatched-commit");
+    temporaryPaths.push(output);
+    await expect(
+      stageLinuxRelease({
+        ...input,
+        inputRegionInspection: {
+          ...input.inputRegionInspection,
+          dependencyCommit: "0000000000000000000000000000000000000000",
+        },
+        output,
+        version: "0.1.0",
+      }),
+    ).rejects.toThrow(
+      "input-region inspection dependency commit does not match the consumer snapshot",
+    );
   });
 
   test("rejects invalid versions before replacing an existing output", async () => {

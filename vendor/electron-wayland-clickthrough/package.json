@@ -1,0 +1,12 @@
+{
+  "name": "electron-wayland-clickthrough",
+  "version": "0.0.0-private+3919292",
+  "private": true,
+  "description": "Private reviewed Electron Wayland Clickthrough consumer snapshot",
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./early": "./src/early.ts"
+  }
+}

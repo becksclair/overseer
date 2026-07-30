@@ -20,6 +20,7 @@
         "@capacitor/android": "8.4.2",
         "@capacitor/core": "8.4.2",
         "@overseer/protocol": "workspace:*",
+        "@overseer/provider-gemini": "workspace:*",
       },
       "devDependencies": {
         "@capacitor/cli": "8.4.2",
@@ -31,6 +32,7 @@
       "dependencies": {
         "@overseer/opencode-operator": "workspace:*",
         "@overseer/protocol": "workspace:*",
+        "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
         "@overseer/session-core": "workspace:*",
       },
@@ -40,10 +42,11 @@
       "dependencies": {
         "@overseer/protocol": "workspace:*",
         "@overseer/provider-gemini": "workspace:*",
+        "electron-wayland-clickthrough": "workspace:*",
         "ws": "8.21.1",
       },
       "devDependencies": {
-        "electron": "42.3.0",
+        "electron": "42.1.0",
       },
     },
     "packages/opencode-operator": {
@@ -77,6 +80,10 @@
       "dependencies": {
         "@overseer/protocol": "workspace:*",
       },
+    },
+    "vendor/electron-wayland-clickthrough": {
+      "name": "electron-wayland-clickthrough",
+      "version": "0.0.0-private+3919292",
     },
   },
   "packages": {
@@ -348,7 +355,9 @@
 
     "detect-libc": ["detect-libc@2.1.2", "", {}, "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ=="],
 
-    "electron": ["electron@42.3.0", "", { "dependencies": { "@electron/get": "^5.0.0", "@types/node": "^24.9.0", "extract-zip": "^2.0.1" }, "bin": { "electron": "cli.js", "install-electron": "install.js" } }, "sha512-9ZiLdRXk+WDxW1OgIUz8J2rIQ5TYU9o629gCOjU48Q3dQiOmym7osWsH5Ubs/Jh4uuFLn6m6SBD2rmRXLAPz9g=="],
+    "electron": ["electron@42.1.0", "", { "dependencies": { "@electron/get": "^5.0.0", "@types/node": "^24.9.0", "extract-zip": "^2.0.1" }, "bin": { "electron": "cli.js", "install-electron": "install.js" } }, "sha512-0szNwC/0dWtkvNce5j3ThiuL0TxBNrZN/BZhdOiGwbLreiD/+u3MGpkct4hA5Ycagb8MXjpEr5/oosi+FwuKRQ=="],
+
+    "electron-wayland-clickthrough": ["electron-wayland-clickthrough@workspace:vendor/electron-wayland-clickthrough"],
 
     "elementtree": ["elementtree@0.1.7", "", { "dependencies": { "sax": "1.1.4" } }, "sha512-wkgGT6kugeQk/P6VZ/f4T+4HB41BVgNBq5CDIZVbQ02nvTVqAiVTbskxxu3eA/X96lMlfYOwnLQpN2v5E1zDEg=="],
 

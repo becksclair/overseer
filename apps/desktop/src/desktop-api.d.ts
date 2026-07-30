@@ -22,6 +22,18 @@ interface Window {
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     voice: { provider(): Promise<VoiceProvider> };
+    bubble: {
+      enter(epoch: number): Promise<Availability>;
+      exit(): Promise<Availability>;
+      hide(): Promise<Availability>;
+      present(presentation: {
+        epoch: number;
+        activity: "idle" | "listening" | "thinking" | "speaking";
+        text: string;
+        audio: { low: number; mid: number; high: number; overall: number };
+      }): Promise<Availability>;
+      onEndRequest(listener: () => void): () => void;
+    };
     gemini: {
       start(identity: { sessionId: string; connectionEpoch: number }): Promise<Availability>;
       sendAudio(audio: {

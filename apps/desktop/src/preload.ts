@@ -16,6 +16,17 @@ contextBridge.exposeInMainWorld("overseer", {
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),
   },
+  bubble: {
+    enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),
+    exit: () => ipcRenderer.invoke("voice-bubble-exit"),
+    hide: () => ipcRenderer.invoke("voice-bubble-hide"),
+    present: (presentation: unknown) => ipcRenderer.invoke("voice-bubble-present", presentation),
+    onEndRequest: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on("voice-bubble-end-request", handler);
+      return () => ipcRenderer.removeListener("voice-bubble-end-request", handler);
+    },
+  },
   gemini: {
     start: (identity: Identity) => ipcRenderer.invoke("gemini-start", identity),
     sendAudio: (audio: { mimeType: string; data: string }) =>

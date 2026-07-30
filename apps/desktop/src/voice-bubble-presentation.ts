@@ -1,0 +1,33 @@
+import type { VoiceOrbActivity, VoiceOrbAudioBands } from "./voice-orb.ts";
+
+export interface VoiceBubblePresentation {
+  epoch: number;
+  activity: VoiceOrbActivity;
+  text: string;
+  audio: VoiceOrbAudioBands;
+}
+
+const activities = new Set<VoiceOrbActivity>(["idle", "listening", "thinking", "speaking"]);
+
+export function parseVoiceBubblePresentation(
+  input: unknown,
+  expectedEpoch: number,
+  active: boolean,
+): VoiceBubblePresentation | undefined {
+  if (!active || !input || typeof input !== "object" || Array.isArray(input)) return undefined;
+  const presentation = input as Partial<VoiceBubblePresentation>;
+  const audio = presentation.audio;
+  if (
+    presentation.epoch !== expectedEpoch ||
+    !presentation.activity ||
+    !activities.has(presentation.activity) ||
+    typeof presentation.text !== "string" ||
+    presentation.text.length > 2048 ||
+    !audio ||
+    ![audio.low, audio.mid, audio.high, audio.overall].every(
+      (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1,
+    )
+  )
+    return undefined;
+  return presentation as VoiceBubblePresentation;
+}

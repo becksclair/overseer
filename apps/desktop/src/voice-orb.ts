@@ -1,3 +1,5 @@
+import { CODEX_FRAGMENT_SHADER, CODEX_VERTEX_SHADER } from "./voice-orb-shaders.ts";
+
 /**
  * Voice orb visual ported from the Codex Desktop renderer shipped in this workspace.
  * Reference: src/webview/assets/app-initial-BTphDPeq.js (WebGL orb renderer).
@@ -22,117 +24,16 @@ export interface VoiceOrbAudioBands {
   overall: number;
 }
 
-const VERTEX_SHADER = `
-attribute vec2 a_position;
-varying vec2 v_uv;
-void main() {
-  v_uv = a_position * 0.5 + 0.5;
-  gl_Position = vec4(a_position, 0.0, 1.0);
-}`;
-
-const FRAGMENT_SHADER = `
-precision highp float;
-varying vec2 v_uv;
-uniform vec2 u_resolution;
-uniform float u_time;
-uniform vec4 u_audio;
-uniform vec4 u_cumulativeAudio;
-uniform float u_micLevel;
-uniform float u_outputLevel;
-uniform float u_stateListen;
-uniform float u_stateThink;
-uniform float u_stateSpeak;
-
-#define PI 3.14159265359
-
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0)), f.x), f.y);
-}
-
-float fbm(vec2 p) {
-  float value = 0.0;
-  float amplitude = 0.5;
-  for (int i = 0; i < 5; i++) {
-    value += amplitude * noise(p);
-    p = p * 2.02 + vec2(13.1, 7.7);
-    amplitude *= 0.5;
-  }
-  return value;
-}
-
-vec3 linearBurn(vec3 base, vec3 blend, float opacity) {
-  return mix(base, max(base + blend - 1.0, 0.0), opacity);
-}
-
-void main() {
-  vec2 st = v_uv - 0.5;
-  st.x *= u_resolution.x / u_resolution.y;
-  float sound = max(max(u_audio.x, u_audio.y), max(u_audio.z, u_audio.w));
-  float stateAmount = max(u_stateListen, max(u_stateThink, u_stateSpeak));
-  float audioEnergy = smoothstep(0.08, 0.72, max(sound, u_micLevel));
-  float outputEnergy = smoothstep(0.04, 0.46, u_outputLevel);
-  float breath = sin(u_time * PI * 0.34) * 0.5 + 0.5;
-  float maxRadius = min(0.36, min(0.5, 0.5 * u_resolution.x / u_resolution.y) - 0.16);
-  float radius = mix(maxRadius * 0.88, maxRadius * 0.94, u_stateThink);
-  radius *= mix(0.82, 1.0, smoothstep(0.0, 0.9, stateAmount));
-  radius += outputEnergy * maxRadius * 0.12;
-  radius += (1.0 - u_stateThink) * (1.0 - outputEnergy) * breath * maxRadius * 0.01;
-  radius = min(maxRadius, radius);
-
-  vec2 lifted = st - vec2(sin(u_time * 0.43) * 0.0028, sin(u_time * 0.36 + 1.7) * 0.0035);
-  float edgeWidth = max(1.25 / min(u_resolution.x, u_resolution.y), 0.0014);
-  float distanceToOrb = length(lifted) - radius;
-  if (distanceToOrb > edgeWidth) discard;
-  float edge = 1.0 - smoothstep(-edgeWidth, edgeWidth, distanceToOrb);
-
-  vec2 uv = lifted / (2.0 * radius) + 0.5;
-  float energyScale = 1.0 + audioEnergy * 0.22;
-  float time = u_time * 0.34;
-  vec2 warp = vec2(
-    fbm(uv * 3.1 + vec2(time * 0.19, u_cumulativeAudio.x * 0.085)),
-    fbm(uv * 3.4 + vec2(u_cumulativeAudio.y * 0.075, -time * 0.17))
-  ) - 0.5;
-  uv += warp * (0.18 + audioEnergy * 0.04);
-  uv.y += sin(uv.x * 5.4 + u_cumulativeAudio.w * 0.19) * audioEnergy * 0.016;
-  uv.y = 1.0 - uv.y;
-  float angle = -0.16;
-  uv = mat2(cos(angle), -sin(angle), sin(angle), cos(angle)) * (uv - 0.5) + 0.5;
-
-  vec2 q = vec2(fbm(uv * 0.625 + time * 0.075), fbm(uv * 0.625 - time * 0.064));
-  vec2 r = vec2(fbm(uv * 1.25 + q + vec2(0.3, 9.2) + u_cumulativeAudio.y * 0.035),
-    fbm(uv * 1.25 + q + vec2(8.3, 0.8) + u_cumulativeAudio.z * 0.027));
-  float fullFbm = pow(clamp((fbm(uv * 1.25 + r - q) * 2.3 + 0.5) * 0.5, 0.0, 1.0), 0.55);
-
-  vec3 mainColor = mix(vec3(0.94, 0.965, 1.0), vec3(1.0, 0.99, 0.96), u_micLevel);
-  vec3 lowColor = vec3(0.36, 0.34, 0.96);
-  vec3 midColor = mix(vec3(0.57, 0.64, 1.0), vec3(0.96, 0.92, 1.0), u_micLevel);
-  vec3 highColor = vec3(1.0, 0.99, 0.97);
-  float lowField = smoothstep(0.24, 0.76, fbm(uv * 2.0 + vec2(fullFbm * 1.2, time * 0.5)));
-  float midField = smoothstep(0.18, 0.82, fbm(uv * 4.0 + vec2(293.0, time + u_cumulativeAudio.y * 0.5)));
-  float highField = smoothstep(0.3, 0.8, fbm(uv * 6.0 + vec2(153.0, time * 1.2)));
-  vec3 color = linearBurn(mainColor, lowColor, (1.0 - lowField) * energyScale);
-  color = linearBurn(color, mix(mainColor, midColor, 1.0 - midField), lowField);
-  color = mix(color, mix(mainColor, highColor, 1.0 - highField), lowField * midField);
-  color = mix(color, highColor, smoothstep(0.58, 0.9, fbm(uv * 12.0 + r * 0.4)) * (0.035 + audioEnergy * 0.025));
-  gl_FragColor = vec4(color, edge * smoothstep(0.0, 0.18, stateAmount + 0.3));
-}`;
+const VERTEX_SHADER = CODEX_VERTEX_SHADER;
+const FRAGMENT_SHADER = CODEX_FRAGMENT_SHADER;
 
 const QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
 
 export function resolveVoiceOrbState(phase: VoiceOrbPhase, activity: VoiceOrbActivity) {
   if (phase === "inactive") return { listen: 0, think: 0, speak: 0 };
-  if (phase === "starting" || activity === "thinking") return { listen: 0, think: 1, speak: 0 };
-  if (activity === "speaking") return { listen: 0, think: 0, speak: 1 };
+  if (phase === "starting") return { listen: 0, think: 1, speak: 0 };
+  if (activity === "thinking") return { listen: 0.65, think: 1, speak: 0 };
+  if (activity === "speaking") return { listen: 0.2, think: 0, speak: 1 };
   return { listen: 1, think: 0, speak: 0 };
 }
 
@@ -142,13 +43,24 @@ function syntheticBands(
   level: number,
   time: number,
 ) {
-  const activityScale = activity === "speaking" ? 1 : activity === "listening" ? 0.72 : 0.28;
-  const amount = Math.max(0, Math.min(1, level || activityScale));
-  target[0] = amount * (0.56 + Math.sin(time * 2.1) * 0.14);
-  target[1] = amount * (0.48 + Math.sin(time * 2.9 + 1.3) * 0.16);
-  target[2] = amount * (0.38 + Math.sin(time * 4.2 + 2.1) * 0.12);
-  target[3] = amount * (0.62 + Math.sin(time * 1.7 + 0.4) * 0.1);
+  const amount = Math.max(activity === "speaking" ? 0.42 : 0, Math.min(1, level));
+  const pulse = smoothstep(0.08, 0.72, Math.sin(time * 0.78) * 0.5 + 0.5);
+  const motion = 0.58 + Math.sin(time * 3.1 + 0.6) * 0.17 + Math.sin(time * 4.2 + 2.1) * 0.12;
+  const speaking = activity === "speaking" ? amount * (0.08 + pulse * Math.max(0.24, motion)) : 0;
+  const thinking =
+    activity === "thinking" ? amount * (0.1 + (Math.sin(time * 1.4) * 0.5 + 0.5) * 0.06) : 0;
+  const listening = activity === "listening" ? amount * 0.08 : 0;
+  const overall = Math.min(1, Math.max(speaking, thinking, listening));
+  target[0] = overall * (0.82 + Math.sin(time * 1.1) * 0.14);
+  target[1] = overall * (0.76 + Math.sin(time * 1.5 + 1.2) * 0.16);
+  target[2] = overall * (0.68 + Math.sin(time * 1.9 + 2.1) * 0.18);
+  target[3] = overall;
   return target;
+}
+
+function smoothstep(edge0: number, edge1: number, value: number) {
+  const amount = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
+  return amount * amount * (3 - 2 * amount);
 }
 
 export class VoiceOrb {
@@ -175,6 +87,7 @@ export class VoiceOrb {
   private speak = 0;
   private mic = 0;
   private output = 0;
+  private hasState = false;
 
   constructor(options: { size?: number; label?: string } = {}) {
     this.element = document.createElement("div");
@@ -206,6 +119,13 @@ export class VoiceOrb {
     };
     this.element.dataset.phase = next.phase;
     this.element.dataset.activity = next.activity;
+    if (!this.hasState) {
+      const target = resolveVoiceOrbState(next.phase, next.activity);
+      this.listen = target.listen;
+      this.think = target.think;
+      this.speak = target.speak;
+      this.hasState = true;
+    }
     if (this.state.reduceMotion || next.previewTimeMs !== undefined || next.phase === "inactive") {
       this.stop();
       this.render((next.previewTimeMs ?? performance.now()) / 1000, 0.016);
@@ -285,7 +205,21 @@ export class VoiceOrb {
       bands[1] = this.published.mid;
       bands[2] = this.published.high;
       bands[3] = this.published.overall;
-    } else syntheticBands(bands, this.state.activity, this.state.audioLevel, time);
+      const frameScale = delta * 60;
+      const blend = 1 - Math.exp(-delta / 2);
+      for (let index = 0; index < 4; index++) {
+        const level = bands[index]! * frameScale;
+        this.audio[index] = this.audio[index]! + (level - this.audio[index]!) * blend;
+        this.cumulative[index] = this.cumulative[index]! + bands[index]! * frameScale * 40 * blend;
+      }
+      const overall = Math.max(bands[0]!, bands[1]!, bands[2]!, bands[3]!);
+      this.mic +=
+        (overall - this.mic) * (1 - Math.exp(-delta / (overall > this.mic ? 0.12 : 0.32)));
+      this.output +=
+        (bands[3]! - this.output) * (1 - Math.exp(-delta / (bands[3]! > this.output ? 0.09 : 0.3)));
+      return;
+    }
+    syntheticBands(bands, this.state.activity, this.state.audioLevel, time);
     if (this.state.reduceMotion) bands.fill(0);
     const deterministic = this.state.previewTimeMs !== undefined;
     for (let index = 0; index < 4; index++) {

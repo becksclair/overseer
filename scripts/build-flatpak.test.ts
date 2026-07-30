@@ -97,6 +97,7 @@ describe("private Flatpak build", () => {
     expect(manifest).not.toContain("--socket=session-bus");
     expect(manifest).not.toContain("--socket=system-bus");
     expect(launcher).toContain("zypak-wrapper.sh");
+    expect(launcher).not.toContain("EWC_NATIVE_PATH");
     expect(launcher).toContain("OVERSEER_DATABASE");
     expect(launcher).toContain('LOCK="$DATA_DIR/foreground.lock"');
     expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");

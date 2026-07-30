@@ -5,17 +5,19 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 
 const APP_ID = "com.heliasar.overseer";
+export const INPUT_REGION_DEPENDENCY_COMMIT = "39192924ba12a1f6fc2ffc3028d436a49f585d08";
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
@@ -28,14 +30,49 @@ export interface LinuxReleaseInputs {
   output: string;
   desktopMain: string;
   preload: string;
+  bubblePreload: string;
   rendererHtml: string;
+  bubbleHtml: string;
   rendererBundle: string;
   rendererStyles: string;
+  bubbleBundle: string;
+  bubbleStyles: string;
   spikeRunner: string;
   audioWorklet: string;
   daemonExecutable: string;
   electronRuntime: string;
+  inputRegionNative: string;
+  inputRegionInspection: InputRegionInspection;
   metadataRoot: string;
+}
+
+export interface InputRegionInspection {
+  dependencyCommit: string;
+  artifactSha256: string;
+  electronVersion: "42.1.0";
+  minimumGlibc: null;
+  publicationReady: false;
+}
+
+async function verifyInputRegionInspection(
+  artifact: string,
+  inspection: InputRegionInspection,
+): Promise<Uint8Array> {
+  const bytes = await readFile(artifact);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (inspection.artifactSha256 !== digest)
+    throw new Error("input-region inspection does not match the native artifact bytes");
+  if (inspection.dependencyCommit !== INPUT_REGION_DEPENDENCY_COMMIT)
+    throw new Error(
+      "input-region inspection dependency commit does not match the consumer snapshot",
+    );
+  if (
+    inspection.electronVersion !== "42.1.0" ||
+    inspection.minimumGlibc !== null ||
+    inspection.publicationReady !== false
+  )
+    throw new Error("input-region inspection compatibility metadata is invalid");
+  return bytes;
 }
 
 async function requireFile(path: string, label: string) {
@@ -84,17 +121,26 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
   await Promise.all([
     requireFile(inputs.desktopMain, "desktop main bundle"),
     requireFile(inputs.preload, "desktop preload"),
+    requireFile(inputs.bubblePreload, "voice bubble preload"),
     requireFile(inputs.rendererHtml, "desktop renderer HTML"),
+    requireFile(inputs.bubbleHtml, "voice bubble renderer HTML"),
     requireFile(inputs.rendererBundle, "desktop renderer bundle"),
     requireFile(inputs.rendererStyles, "desktop renderer styles"),
+    requireFile(inputs.bubbleBundle, "voice bubble renderer bundle"),
+    requireFile(inputs.bubbleStyles, "voice bubble renderer styles"),
     requireFile(inputs.spikeRunner, "desktop spike runner"),
     requireFile(inputs.audioWorklet, "desktop Gemini audio worklet"),
     requireFile(inputs.daemonExecutable, "daemon executable"),
     requireDirectory(inputs.electronRuntime, "Electron runtime"),
     requireFile(join(inputs.electronRuntime, "electron"), "Electron executable"),
+    requireFile(inputs.inputRegionNative, "Electron Wayland Clickthrough native artifact"),
     requireFile(join(inputs.metadataRoot, `${APP_ID}.desktop`), "desktop entry"),
     requireFile(join(inputs.metadataRoot, `${APP_ID}.metainfo.xml`), "AppStream metadata"),
   ]);
+  const inputRegionNativeBytes = await verifyInputRegionInspection(
+    inputs.inputRegionNative,
+    inputs.inputRegionInspection,
+  );
 
   const projectRoot = resolve(import.meta.dir, "..");
   await assertSafeOutput(projectRoot, inputs.output);
@@ -107,9 +153,13 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     const appRoot = join(libRoot, "app");
     await copyFile(inputs.desktopMain, join(appRoot, "main.cjs"), 0o644);
     await copyFile(inputs.preload, join(appRoot, "dist/preload.cjs"), 0o644);
+    await copyFile(inputs.bubblePreload, join(appRoot, "dist/bubble-preload.cjs"), 0o644);
     await copyFile(inputs.rendererHtml, join(appRoot, "renderer.html"), 0o644);
+    await copyFile(inputs.bubbleHtml, join(appRoot, "bubble.html"), 0o644);
     await copyFile(inputs.rendererBundle, join(appRoot, "dist/desktop-app.js"), 0o644);
     await copyFile(inputs.rendererStyles, join(appRoot, "dist/desktop-app.css"), 0o644);
+    await copyFile(inputs.bubbleBundle, join(appRoot, "dist/bubble-app.js"), 0o644);
+    await copyFile(inputs.bubbleStyles, join(appRoot, "dist/bubble-app.css"), 0o644);
     await copyFile(inputs.spikeRunner, join(appRoot, "dist/spike-runner.js"), 0o644);
     await copyFile(inputs.audioWorklet, join(appRoot, "dist/gemini-audio-worklet.js"), 0o644);
     await writeFile(
@@ -126,6 +176,12 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     const sandboxPath = join(libRoot, "electron/chrome-sandbox");
     const sandboxMode = Bun.spawnSync(["chmod", "4755", sandboxPath]);
     if (!sandboxMode.success) throw new Error("failed to set the Electron sandbox mode");
+    const inputRegionDestination = join(
+      libRoot,
+      "electron/resources/electron-wayland-clickthrough.linux-x64-gnu.node",
+    );
+    await mkdir(dirname(inputRegionDestination), { recursive: true });
+    await writeFile(inputRegionDestination, inputRegionNativeBytes, { mode: 0o644 });
 
     await copyFile(
       join(inputs.metadataRoot, `${APP_ID}.desktop`),
@@ -147,7 +203,20 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     await chmod(launcherPath, 0o755);
     await writeFile(
       join(libRoot, "release.json"),
-      `${JSON.stringify({ schemaVersion: 1, appId: APP_ID, version: inputs.version, layout: "linux-package-root" }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          appId: APP_ID,
+          version: inputs.version,
+          layout: "linux-package-root",
+          inputRegions: {
+            ...inputs.inputRegionInspection,
+            nativeResource: "electron-wayland-clickthrough.linux-x64-gnu.node",
+          },
+        },
+        null,
+        2,
+      )}\n`,
       { mode: 0o644 },
     );
 
@@ -174,15 +243,80 @@ function valueAfter(args: string[], flag: string) {
   return args[index + 1];
 }
 
+export function assertCleanInputRegionDependency(status: string): void {
+  if (status.trim())
+    throw new Error("input-region dependency checkout must be clean before release staging");
+}
+
 async function buildAndStage(args: string[]) {
   const projectRoot = resolve(import.meta.dir, "..");
   const version = valueAfter(args, "--version");
+  const inputRegionNative = process.env.EWC_NATIVE_ARTIFACT;
+  if (!inputRegionNative)
+    throw new Error("EWC_NATIVE_ARTIFACT must name the inspected private native artifact");
+  const resolvedInputRegionNative = resolve(inputRegionNative);
+  const dependencyRoot = resolve(dirname(resolvedInputRegionNative), "../..");
+  const expectedArtifact = resolve(
+    dependencyRoot,
+    "packages/linux-x64-gnu/electron-wayland-clickthrough.linux-x64-gnu.node",
+  );
+  if ((await realpath(resolvedInputRegionNative)) !== (await realpath(expectedArtifact)))
+    throw new Error("EWC_NATIVE_ARTIFACT must be the dependency workspace's inspected artifact");
+  const statusProcess = Bun.spawnSync(
+    ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+    { cwd: dependencyRoot, stdout: "pipe", stderr: "inherit" },
+  );
+  if (!statusProcess.success) throw new Error("input-region dependency status is unavailable");
+  assertCleanInputRegionDependency(statusProcess.stdout.toString());
+  const nativeStatBefore = await stat(resolvedInputRegionNative);
+  const inspectionProcess = Bun.spawnSync(["bun", "run", "inspect:native"], {
+    cwd: dependencyRoot,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  if (!inspectionProcess.success) throw new Error("input-region native inspection failed");
+  const inspectionReport = JSON.parse(inspectionProcess.stdout.toString());
+  if (
+    inspectionReport?.kind !== "native-artifact-inspection" ||
+    inspectionReport?.metadata?.minimumGlibc !== null ||
+    inspectionReport?.metadata?.publicationReady !== false ||
+    !inspectionReport?.metadata?.electronVersions?.includes("42.1.0")
+  )
+    throw new Error("input-region native inspection report is incompatible");
+  const commitProcess = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+    cwd: dependencyRoot,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  if (!commitProcess.success) throw new Error("input-region dependency commit is unavailable");
+  const dependencyCommit = commitProcess.stdout.toString().trim();
+  if (dependencyCommit !== INPUT_REGION_DEPENDENCY_COMMIT)
+    throw new Error("input-region dependency commit does not match the consumer snapshot");
+  const inspectedNativeBytes = await readFile(resolvedInputRegionNative);
+  const nativeStatAfter = await stat(resolvedInputRegionNative);
+  if (
+    nativeStatBefore.dev !== nativeStatAfter.dev ||
+    nativeStatBefore.ino !== nativeStatAfter.ino ||
+    nativeStatBefore.size !== nativeStatAfter.size ||
+    nativeStatBefore.mtimeMs !== nativeStatAfter.mtimeMs ||
+    nativeStatBefore.ctimeMs !== nativeStatAfter.ctimeMs
+  )
+    throw new Error("input-region native artifact changed during inspection");
+  const inputRegionInspection: InputRegionInspection = {
+    dependencyCommit,
+    artifactSha256: createHash("sha256").update(inspectedNativeBytes).digest("hex"),
+    electronVersion: "42.1.0",
+    minimumGlibc: null,
+    publicationReady: false,
+  };
   const output = resolve(
     projectRoot,
     args.includes("--output") ? valueAfter(args, "--output") : `dist/release/linux-x64-${version}`,
   );
   await assertSafeOutput(projectRoot, output);
   const buildRoot = await mkdtemp(join(tmpdir(), "overseer-linux-build-"));
+  const inputRegionSnapshot = join(buildRoot, "electron-wayland-clickthrough.linux-x64-gnu.node");
+  await writeFile(inputRegionSnapshot, inspectedNativeBytes, { mode: 0o644 });
   const run = (command: string[]) => {
     const result = Bun.spawnSync(command, {
       cwd: projectRoot,
@@ -210,13 +344,19 @@ async function buildAndStage(args: string[]) {
       output,
       desktopMain: join(buildRoot, "main.cjs"),
       preload: join(buildRoot, "preload.cjs"),
+      bubblePreload: join(buildRoot, "bubble-preload.cjs"),
       rendererHtml: join(projectRoot, "apps/desktop/renderer.html"),
+      bubbleHtml: join(projectRoot, "apps/desktop/bubble.html"),
       rendererBundle: join(buildRoot, "renderer/desktop-app.js"),
       rendererStyles: join(buildRoot, "renderer/desktop-app.css"),
+      bubbleBundle: join(buildRoot, "renderer/bubble-app.js"),
+      bubbleStyles: join(buildRoot, "renderer/bubble-app.css"),
       spikeRunner: join(buildRoot, "renderer/spike-runner.js"),
       audioWorklet: join(buildRoot, "renderer/gemini-audio-worklet.js"),
       daemonExecutable: join(buildRoot, "overseerd"),
       electronRuntime: join(projectRoot, "apps/desktop/node_modules/electron/dist"),
+      inputRegionNative: inputRegionSnapshot,
+      inputRegionInspection,
       metadataRoot: join(projectRoot, "packaging/linux"),
     });
     const manifest = JSON.parse(

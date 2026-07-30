@@ -182,6 +182,17 @@ const commandReceipts = new AndroidCommandReceipts();
 let heardUtterances = 0;
 const voiceStartup = new VoiceStartupFence();
 const pendingMedia = new PendingCleanup();
+const renderedLateOutcomeDeliveries = new Set<string>();
+const pendingLateOutcomeRequests = new Map<
+  string,
+  { resolve(value: boolean): void; reject(error: Error): void }
+>();
+
+function rejectPendingLateOutcomeRequests(message: string): void {
+  const error = new Error(message);
+  for (const pending of pendingLateOutcomeRequests.values()) pending.reject(error);
+  pendingLateOutcomeRequests.clear();
+}
 
 function clearWorkStatus() {
   workStatus = undefined;
@@ -225,6 +236,11 @@ async function handleWorkStatusMessage(input: unknown) {
     workStatusReceiptCursor = Math.max(workStatusReceiptCursor, message.receipt.throughCursor);
     return;
   }
+  if (message.type === "client.late_outcome.empty") {
+    pendingLateOutcomeRequests.get(message.result.requestId)?.resolve(false);
+    pendingLateOutcomeRequests.delete(message.result.requestId);
+    return;
+  }
   if (message.type === "client.delivery.batch")
     assertOwningClientDeliveryFence(identity, message.batch);
   const deliveries =
@@ -248,6 +264,22 @@ async function readWorkStatus() {
     type: "client.delivery.read",
     request: { ...deliveryFence(identity), afterCursor: workStatusReceiptCursor },
   });
+}
+
+async function requestLateOutcome(): Promise<boolean> {
+  if (!identity) throw new Error("Control session is not ready");
+  const requestId = crypto.randomUUID();
+  const response = new Promise<boolean>((resolve, reject) => {
+    pendingLateOutcomeRequests.set(requestId, { resolve, reject });
+  });
+  await sendDeliveryControl({
+    type: "client.late_outcome.retrieve",
+    request: { ...deliveryFence(identity), requestId },
+  }).catch((error) => {
+    pendingLateOutcomeRequests.delete(requestId);
+    throw error;
+  });
+  return response;
 }
 
 declare global {
@@ -340,6 +372,21 @@ function renderCatalog() {
     );
     const actions = document.createElement("div");
     actions.className = "session-actions";
+    const checkResults = document.createElement("button");
+    checkResults.type = "button";
+    checkResults.textContent = "Check results";
+    checkResults.disabled = running || connecting || lifecycleBusy || item.deletion !== undefined;
+    checkResults.addEventListener("click", () => {
+      checkResults.disabled = true;
+      sessionLifecycleStatus.textContent = "Checking this session for completed results…";
+      void withLifecycleControl(item, () => requestLateOutcome())
+        .then((found) => {
+          sessionLifecycleStatus.textContent = found
+            ? "Recovered the newest completed result."
+            : "No new completed results for this session.";
+        })
+        .catch(showLifecycleError);
+    });
     const reset = document.createElement("button");
     reset.type = "button";
     reset.textContent = "Reset";
@@ -368,7 +415,7 @@ function renderCatalog() {
           showLifecycleError,
         ),
     );
-    actions.append(reset, remove);
+    actions.append(checkResults, reset, remove);
     row.append(resume, actions);
     sessionsRoot.append(row);
   }
@@ -576,6 +623,14 @@ function handleEvent(event: EventEnvelope) {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
+  if (message.type === "client.late_outcome.empty") {
+    const parsed = parseClientDeliveryControlServerMessage(message);
+    if (parsed.type !== "client.late_outcome.empty" || !identity) return;
+    assertOwningClientDeliveryFence(identity, parsed.result);
+    pendingLateOutcomeRequests.get(parsed.result.requestId)?.resolve(false);
+    pendingLateOutcomeRequests.delete(parsed.result.requestId);
+    return;
+  }
   if (
     message.type === "client.delivery" ||
     message.type === "client.delivery.batch" ||
@@ -599,9 +654,49 @@ async function onControlMessage(raw: string) {
       await handleWorkStatusMessage(parsed);
       return;
     }
+    if (parsed.type === "client.late_outcome.empty") return;
     const deliveries =
       parsed.type === "client.delivery" ? [parsed.delivery] : parsed.batch.deliveries;
     for (const delivery of deliveries) {
+      if (delivery.payload.kind === "late_outcome") {
+        if (!identity) continue;
+        assertOwningClientDeliveryFence(identity, delivery);
+        if (delivery.cursor <= workStatusReceiptCursor) continue;
+        if (delivery.cursor !== workStatusReceiptCursor + 1) {
+          await readWorkStatus();
+          break;
+        }
+        const storageKey = `overseer.lateOutcomeDelivery:${delivery.deliveryId}`;
+        const previouslySurfaced = localStorage.getItem(storageKey) !== null;
+        localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            sessionId: delivery.voiceSessionId,
+            threadGeneration: delivery.threadGeneration,
+            contextEpoch: delivery.contextEpoch,
+            information: delivery.payload.outcome.information,
+          }),
+        );
+        if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
+          renderedLateOutcomeDeliveries.add(delivery.deliveryId);
+          entry("Recovered result", delivery.payload.outcome.information, "operator");
+        }
+        const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
+        workStatusReceiptCursor = delivery.cursor;
+        acknowledgedDeliveryCursor = Math.max(acknowledgedDeliveryCursor, delivery.cursor);
+        try {
+          await acknowledgeWorkStatus(delivery.cursor);
+        } catch (error) {
+          const failure =
+            error instanceof Error ? error : new Error("Late result acknowledgement failed");
+          pendingLateOutcomeRequests.get(requestId)?.reject(failure);
+          pendingLateOutcomeRequests.delete(requestId);
+          throw error;
+        }
+        pendingLateOutcomeRequests.get(requestId)?.resolve(true);
+        pendingLateOutcomeRequests.delete(requestId);
+        continue;
+      }
       if (delivery.payload.kind === "voice_update_batch") {
         await handleWorkStatusMessage({ type: "client.delivery", delivery });
         continue;
@@ -648,11 +743,12 @@ async function onControlMessage(raw: string) {
         });
         acknowledgedDeliveryCursor = delivery.cursor;
         workStatusReceiptCursor = Math.max(workStatusReceiptCursor, delivery.cursor);
+        const pendingIdentity = pendingGeminiSessionIdentity;
         if (
-          pendingGeminiSessionIdentity?.sessionId === delivery.voiceSessionId &&
-          pendingGeminiSessionIdentity.connectionEpoch === delivery.connectionEpoch
+          pendingIdentity?.sessionId === delivery.voiceSessionId &&
+          pendingIdentity.connectionEpoch === delivery.connectionEpoch
         ) {
-          sessionReadyResolve?.(pendingGeminiSessionIdentity);
+          sessionReadyResolve?.(pendingIdentity);
           sessionReadyResolve = undefined;
           sessionReadyReject = undefined;
           pendingGeminiSessionIdentity = undefined;
@@ -708,6 +804,11 @@ async function onControlMessage(raw: string) {
   else if (message.type === "command" && typeof message.commandId === "string") {
     commandReceipts.accept(message.commandId, message.duplicate === true, message.outcome);
   } else if (message.type === "error") {
+    const recoveryError = message.error as { message?: unknown } | undefined;
+    const failure = new Error(
+      typeof recoveryError?.message === "string" ? recoveryError.message : "Control request failed",
+    );
+    rejectPendingLateOutcomeRequests(failure.message);
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
     if (
@@ -1620,26 +1721,29 @@ void Native.addListener(
 );
 void Native.addListener("controlStatus", (event) => {
   if (event.state === "connected") connection.textContent = "Control connected";
-  else if (connecting) {
-    commandReceipts.rejectAll("Control disconnected before command acknowledgement");
-    sessionReadyReject?.(new Error("Control disconnected before the session was ready"));
-  } else if (running && document.visibilityState === "visible") {
-    commandReceipts.rejectAll("Control disconnected before command acknowledgement");
-    connection.textContent = "Reconnecting";
-    identity = undefined;
-    window.setTimeout(() => {
-      if (!running || !selectedSessionId) return;
-      const ready = waitForSession();
-      void Native.connectControl({
-        mode: "resume",
-        sessionId: selectedSessionId,
-        afterSequence: readSessionCursor(localStorage, selectedSessionId),
-        provider: activeProvider,
-      })
-        .then(() => ready)
-        .catch(showError);
-    }, 500);
-  } else commandReceipts.rejectAll("Control disconnected before command acknowledgement");
+  else {
+    rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
+    if (connecting) {
+      commandReceipts.rejectAll("Control disconnected before command acknowledgement");
+      sessionReadyReject?.(new Error("Control disconnected before the session was ready"));
+    } else if (running && document.visibilityState === "visible") {
+      commandReceipts.rejectAll("Control disconnected before command acknowledgement");
+      connection.textContent = "Reconnecting";
+      identity = undefined;
+      window.setTimeout(() => {
+        if (!running || !selectedSessionId) return;
+        const ready = waitForSession();
+        void Native.connectControl({
+          mode: "resume",
+          sessionId: selectedSessionId,
+          afterSequence: readSessionCursor(localStorage, selectedSessionId),
+          provider: activeProvider,
+        })
+          .then(() => ready)
+          .catch(showError);
+      }, 500);
+    } else commandReceipts.rejectAll("Control disconnected before command acknowledgement");
+  }
 });
 void Native.addListener("foregroundLost", () => void stopVoice().catch(() => undefined));
 document.addEventListener("visibilitychange", () => {

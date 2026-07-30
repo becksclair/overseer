@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Overseer voice</title>
+    <link rel="stylesheet" href="./dist/bubble-app.css" />
+  </head>
+  <body>
+    <main class="bubble" aria-label="Overseer background voice">
+      <div class="orb-shadow"><div id="orb-host"></div></div>
+      <div class="presentation-pill">
+        <p id="bubble-text" aria-live="polite">Listening…</p>
+        <div class="bubble-actions" aria-label="Background voice controls">
+          <button id="bubble-hide" type="button" data-bubble-hit-region="true">Hide</button>
+          <button id="bubble-end" type="button" data-bubble-hit-region="true">End</button>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="./dist/bubble-app.js"></script>
+  </body>
+</html>

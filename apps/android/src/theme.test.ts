@@ -48,4 +48,14 @@ describe("Android light theme", () => {
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
   });
+
+  test("keeps a touch-visible explicit late-result action with durable local deduplication", async () => {
+    const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+    expect(source).toContain('checkResults.textContent = "Check results"');
+    expect(source).toContain('type: "client.late_outcome.retrieve"');
+    expect(source).toContain("overseer.lateOutcomeDelivery:");
+    expect(source).toContain(
+      'rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed")',
+    );
+  });
 });

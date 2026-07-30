@@ -9,6 +9,8 @@ import { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger } from "./voice-st
 import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
 import { DesktopGeminiCoordinator, GeminiContextSnapshotStage } from "./gemini-main-coordinator.ts";
 import { isCurrentControlRecord, permitsDesktopMedia } from "./desktop-host-policy.ts";
+import { installVoiceBubble } from "./voice-bubble-main.ts";
+import { desktopDeliveryRoute } from "./desktop-delivery-router.ts";
 import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
@@ -875,7 +877,7 @@ function createWindow() {
     minWidth: 420,
     minHeight: 600,
     show: !process.argv.includes("--spike") && !process.argv.includes("--voice-harness"),
-    backgroundColor: "#0d0d10",
+    backgroundColor: "#f5f2f8",
     webPreferences: {
       preload: path.join(bundleRoot, "preload.cjs"),
       contextIsolation: true,
@@ -891,7 +893,21 @@ function createWindow() {
       permitsDesktopMedia(window.webContents.id, webContents.id, permission, details.requestingUrl),
     ),
   );
+  installVoiceBubble({
+    desktopWindow: window,
+    bundleRoot,
+    sourceRoot,
+    onOwnerDestroyed: () => {
+      closeGemini(window.webContents.id);
+      closeControl(window.webContents.id);
+    },
+    onOwnerRendererGone: () => {
+      closeGemini(window.webContents.id);
+      closeControl(window.webContents.id);
+    },
+  });
   window.webContents.once("did-finish-load", () => {
+    window.webContents.on("will-navigate", (event) => event.preventDefault());
     if (process.argv.includes("--voice-harness")) {
       void runVoiceHarness(window);
     } else if (process.argv.includes("--spike")) {
@@ -920,10 +936,6 @@ function createWindow() {
           app.exit(1);
         });
     }
-  });
-  window.webContents.once("destroyed", () => {
-    closeGemini(window.webContents.id);
-    closeControl(window.webContents.id);
   });
   void window.loadFile(path.join(sourceRoot, "renderer.html"));
 }
@@ -990,50 +1002,11 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         const identity = record.identity;
         if (!identity)
           throw new Error("Gemini context delivery arrived before control authentication");
-        let acceptedContext = false;
         for (const delivery of deliveries) {
-          if (delivery.payload.kind === "voice_update_batch") {
-            if (!event.sender.isDestroyed())
-              event.sender.send(
-                "control-message",
-                JSON.stringify({ type: "client.delivery", delivery }),
-              );
-            continue;
-          }
-          if (delivery.payload.kind !== "context_snapshot") break;
-          geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
-          acceptedContext = true;
-          const ack = {
-            type: "client.delivery.ack",
-            ack: {
-              voiceSessionId: delivery.voiceSessionId,
-              recipientId: delivery.recipientId,
-              owner: delivery.owner,
-              connectionEpoch: delivery.connectionEpoch,
-              expectedThreadGeneration: delivery.threadGeneration,
-              expectedContextEpoch: delivery.contextEpoch,
-              throughCursor: delivery.cursor,
-              receipt: "local_client",
-            },
-          };
-          if (!sendGeminiControl(event.sender.id, ack))
-            throw new Error("Gemini context delivery acknowledgement failed");
-          if (!event.sender.isDestroyed())
-            event.sender.send(
-              "control-message",
-              JSON.stringify({
-                type: "client.delivery.receipt",
-                receipt: {
-                  ...ack.ack,
-                  acknowledgedAt: new Date().toISOString(),
-                },
-              }),
-            );
+          if (desktopDeliveryRoute(delivery) === "context")
+            geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
         }
-        if (acceptedContext && record.pendingGeminiSessionRaw && !event.sender.isDestroyed()) {
-          event.sender.send("control-message", record.pendingGeminiSessionRaw);
-          record.pendingGeminiSessionRaw = undefined;
-        }
+        if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
         return;
       }
       if (deliveryMessage.type === "client.delivery.receipt") {
@@ -1046,12 +1019,18 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           receipt.connectionEpoch !== record.identity.connectionEpoch
         )
           throw new Error("Gemini context delivery receipt is stale or mismatched");
+        let acknowledgedContext = false;
         try {
           geminiContextStage.validateReceipt(event.sender.id, receipt);
+          acknowledgedContext = true;
         } catch {
           // A receipt may acknowledge renderer-owned work-status delivery without a context snapshot.
         }
         if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
+        if (acknowledgedContext && record.pendingGeminiSessionRaw && !event.sender.isDestroyed()) {
+          event.sender.send("control-message", record.pendingGeminiSessionRaw);
+          record.pendingGeminiSessionRaw = undefined;
+        }
         return;
       }
     } catch (error) {
@@ -1183,7 +1162,8 @@ ipcMain.handle("control-send", (event, message) => {
   if (
     outgoing?.type === "ClientAck" ||
     outgoing?.type === "client.delivery.read" ||
-    outgoing?.type === "client.delivery.ack"
+    outgoing?.type === "client.delivery.ack" ||
+    outgoing?.type === "client.late_outcome.retrieve"
   ) {
     record.socket.send(payload);
     return { sent: true };

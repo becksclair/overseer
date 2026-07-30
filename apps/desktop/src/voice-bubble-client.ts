@@ -1,0 +1,79 @@
+import { createBoundedLatestPublisher } from "./bounded-latest-publisher.ts";
+import type { VoiceOrbActivity, VoiceOrbAudioBands } from "./voice-orb.ts";
+
+interface BubbleApi {
+  enter(epoch: number): Promise<{ available: boolean; reason?: string }>;
+  exit(): Promise<{ available: boolean; reason?: string }>;
+  present(presentation: {
+    epoch: number;
+    activity: VoiceOrbActivity;
+    text: string;
+    audio: VoiceOrbAudioBands;
+  }): Promise<{ available: boolean; reason?: string }>;
+}
+
+interface BubblePresentation {
+  activity: VoiceOrbActivity;
+  text: string;
+  audio: VoiceOrbAudioBands;
+}
+
+export function createVoiceBubbleClient(options: {
+  api: BubbleApi;
+  now(): number;
+  setTimer(callback: () => void, delay: number): number;
+  clearTimer(timer: number): void;
+  onError(error: unknown): void;
+}) {
+  let active = false;
+  let activity: VoiceOrbActivity = "idle";
+  let text = "Listening…";
+  let audio: VoiceOrbAudioBands = { low: 0, mid: 0, high: 0, overall: 0 };
+  const publisher = createBoundedLatestPublisher<BubblePresentation>({
+    intervalMs: 66,
+    now: options.now,
+    setTimer: options.setTimer,
+    clearTimer: options.clearTimer,
+    deliver: async (presentation, epoch) => {
+      const result = await options.api.present({ ...presentation, epoch });
+      if (!result.available) throw new Error(result.reason ?? "Voice bubble presentation failed");
+    },
+    onScheduledError: options.onError,
+  });
+
+  const publish = () => (active ? publisher.request({ activity, text, audio }) : Promise.resolve());
+
+  return {
+    async enter() {
+      const epoch = publisher.reset();
+      const entered = await options.api.enter(epoch);
+      if (!entered.available) throw new Error(entered.reason ?? "Voice bubble is unavailable");
+      active = true;
+      await publish();
+    },
+    async exit() {
+      if (!active) return;
+      active = false;
+      publisher.reset();
+      const exited = await options.api.exit();
+      if (!exited.available) throw new Error(exited.reason ?? "Voice bubble restore failed");
+    },
+    setActivity(next: VoiceOrbActivity) {
+      activity = next;
+      return publish();
+    },
+    setText(next: string) {
+      text = next;
+      return publish();
+    },
+    setAudio(next: VoiceOrbAudioBands) {
+      audio = next;
+      return publish();
+    },
+    resetText(next = "Listening…") {
+      text = next;
+      return publish();
+    },
+    active: () => active,
+  };
+}
