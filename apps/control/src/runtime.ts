@@ -1277,6 +1277,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (terminal) void deliverTerminalCallback(terminal);
             }
           }
+          const binding = ledger.operatorBinding(session.sessionId);
+          if (!binding)
+            throw new Error(`Voice session ${session.sessionId} has no active OpenCode binding`);
+          const snapshotRequest = {
+            snapshotId: `gemini-reconstruction:${crypto.randomUUID()}`,
+            voiceSessionId: session.sessionId,
+            connectionEpoch: session.connectionEpoch,
+            expectedThreadGeneration: binding.threadGeneration,
+            expectedContextEpoch: binding.contextEpoch,
+          };
+          const snapshot = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+          ledger.restoreContextSnapshot(snapshotRequest);
+          service.enqueueOwningClientDelivery({
+            deliveryId: `gemini-reconstruction:${crypto.randomUUID()}`,
+            voiceSessionId: session.sessionId,
+            connectionEpoch: session.connectionEpoch,
+            expectedThreadGeneration: binding.threadGeneration,
+            expectedContextEpoch: binding.contextEpoch,
+            payload: { kind: "context_snapshot", snapshot },
+          });
         }
       },
       afterCommit: async (command, commit) => {

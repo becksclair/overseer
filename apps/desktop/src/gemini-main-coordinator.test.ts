@@ -7,9 +7,42 @@ import type {
 import type { GeminiControlClientMessage } from "@overseer/protocol";
 import {
   DesktopGeminiCoordinator,
+  GeminiContextSnapshotStage,
   type DesktopControlIdentity,
   type GeminiRendererTarget,
 } from "./gemini-main-coordinator.ts";
+
+const snapshot = {
+  schemaVersion: 1 as const,
+  snapshotId: "snap",
+  voiceSessionId: "voice",
+  threadGeneration: 1,
+  contextEpoch: 1,
+  capturedThroughSequence: 2,
+  tag: "overseer_context_snapshot" as const,
+  possiblyStale: true as const,
+  dialogue: [
+    { sequence: 2, role: "assistant" as const, text: "world" },
+    { sequence: 1, role: "user" as const, text: "hello" },
+  ],
+  tasks: [],
+  metrics: {
+    dialogue: {
+      maxItems: 12,
+      maxUtf8Bytes: 12000,
+      includedItems: 2,
+      includedUtf8Bytes: 10,
+      truncatedItems: 0,
+    },
+    tasks: {
+      maxItems: 8,
+      maxUtf8Bytes: 4000,
+      includedItems: 0,
+      includedUtf8Bytes: 0,
+      truncatedItems: 0,
+    },
+  },
+};
 
 class FakeSocket implements GeminiLiveSocket {
   readonly sent: string[] = [];
@@ -90,6 +123,33 @@ async function start(value: ReturnType<typeof fixture>) {
 }
 
 describe("DesktopGeminiCoordinator", () => {
+  test("stages, deduplicates, consumes, and fences context delivery", () => {
+    const stage = new GeminiContextSnapshotStage();
+    const identity = { sessionId: "voice", connectionEpoch: 1 };
+    const delivery = {
+      schemaVersion: 1,
+      deliveryId: "d1",
+      voiceSessionId: "voice",
+      recipientId: "desktop",
+      owner: "desktop" as const,
+      connectionEpoch: 1,
+      threadGeneration: 1,
+      contextEpoch: 1,
+      cursor: 1,
+      payload: { kind: "context_snapshot" as const, snapshot },
+      createdAt: "2026-07-30T08:00:00.000Z",
+    };
+    expect(stage.stage(7, delivery, identity, "desktop")).toBe("staged");
+    expect(stage.stage(7, delivery, identity, "desktop")).toBe("duplicate");
+    expect(() => stage.stage(7, { ...delivery, deliveryId: "d2" }, identity, "desktop")).toThrow(
+      "duplicate mismatch",
+    );
+    expect(stage.consume(7, identity).dialogue[0]?.text).toBe("world");
+    expect(() => stage.consume(7, identity)).toThrow("required");
+    expect(() =>
+      stage.stage(7, delivery, { sessionId: "other", connectionEpoch: 1 }, "desktop"),
+    ).toThrow("stale");
+  });
   test("starts a recorded Gemini session when the new-session default is OpenAI", async () => {
     const value = fixture({ OVERSEER_VOICE_PROVIDER: "openai" });
     expect(await start(value)).toBeDefined();

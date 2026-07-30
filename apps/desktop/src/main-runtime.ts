@@ -7,8 +7,13 @@ import path from "node:path";
 import WebSocketClient from "ws";
 import { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger } from "./voice-state-ledger.ts";
 import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
-import { DesktopGeminiCoordinator } from "./gemini-main-coordinator.ts";
+import { DesktopGeminiCoordinator, GeminiContextSnapshotStage } from "./gemini-main-coordinator.ts";
 import { isCurrentControlRecord, permitsDesktopMedia } from "./desktop-host-policy.ts";
+import {
+  parseClientDeliveryControlServerMessage,
+  type ClientDelivery,
+  type ClientDeliveryReceipt,
+} from "@overseer/protocol";
 
 // OpenAI credentials belong exclusively to overseerd, even if the desktop was launched
 // from a shell that happened to export one.
@@ -23,6 +28,7 @@ if (process.argv.includes("--fake-media")) {
 }
 
 const controlSockets = new Map();
+const geminiContextStage = new GeminiContextSnapshotStage();
 const voiceHarnessEnabled = process.argv.includes("--voice-harness");
 const QUESTION_HARNESS_OPERATOR_INSTRUCTION =
   "Use the question tool exactly once. Ask `Which target should the harness select?` with header `Target` and exactly two options: `Desktop` described as `KDE desktop app`, and `Android` described as `Mobile app`. Do not answer the question yourself. After the explicit answer arrives, immediately answer exactly OVERSEER_QUESTION_ANSWERED.";
@@ -755,6 +761,7 @@ async function runVoiceHarness(window) {
 }
 
 function closeControl(webContentsId) {
+  geminiContextStage.clear(webContentsId);
   const record = controlSockets.get(webContentsId);
   controlSockets.delete(webContentsId);
   if (!record) return;
@@ -794,6 +801,9 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
   currentControlIdentity: (webContentsId) => controlSockets.get(webContentsId)?.identity,
   sendControl: sendGeminiControl,
   createLogicalCallId: () => crypto.randomUUID(),
+  consumeStagedContextSnapshot: (webContentsId, identity) =>
+    geminiContextStage.consume(webContentsId, identity),
+  clearStagedContextSnapshot: (webContentsId) => geminiContextStage.clear(webContentsId),
 });
 
 function controlUrl() {
@@ -953,7 +963,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   }
   const record = {
     socket,
+    clientId: bootstrap.clientId,
     pending: new Map(),
+    pendingGeminiSessionRaw: undefined,
     ...(voiceHarnessEnabled ? { events: [], commands: [] } : {}),
   };
   controlSockets.set(event.sender.id, record);
@@ -964,6 +976,71 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       message = JSON.parse(raw);
     } catch {
       message = undefined;
+    }
+    // Owning-client deliveries are consumed by the main process and never enter renderer UI.
+    try {
+      const deliveryMessage = parseClientDeliveryControlServerMessage(message);
+      const deliveries: ClientDelivery[] =
+        deliveryMessage.type === "client.delivery"
+          ? [deliveryMessage.delivery]
+          : deliveryMessage.type === "client.delivery.batch"
+            ? deliveryMessage.batch.deliveries
+            : [];
+      if (deliveries.length) {
+        const identity = record.identity;
+        if (!identity)
+          throw new Error("Gemini context delivery arrived before control authentication");
+        let acceptedContext = false;
+        for (const delivery of deliveries) {
+          if (delivery.payload.kind !== "context_snapshot") continue;
+          geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
+          acceptedContext = true;
+          const ack = {
+            type: "client.delivery.ack",
+            ack: {
+              voiceSessionId: delivery.voiceSessionId,
+              recipientId: delivery.recipientId,
+              owner: delivery.owner,
+              connectionEpoch: delivery.connectionEpoch,
+              expectedThreadGeneration: delivery.threadGeneration,
+              expectedContextEpoch: delivery.contextEpoch,
+              throughCursor: delivery.cursor,
+              receipt: "local_client",
+            },
+          };
+          if (!sendGeminiControl(event.sender.id, ack))
+            throw new Error("Gemini context delivery acknowledgement failed");
+        }
+        if (acceptedContext && record.pendingGeminiSessionRaw && !event.sender.isDestroyed()) {
+          event.sender.send("control-message", record.pendingGeminiSessionRaw);
+          record.pendingGeminiSessionRaw = undefined;
+        }
+        return;
+      }
+      if (deliveryMessage.type === "client.delivery.receipt") {
+        const receipt: ClientDeliveryReceipt = deliveryMessage.receipt;
+        if (
+          receipt.owner !== "desktop" ||
+          receipt.recipientId !== record.clientId ||
+          !record.identity ||
+          receipt.voiceSessionId !== record.identity.sessionId ||
+          receipt.connectionEpoch !== record.identity.connectionEpoch
+        )
+          throw new Error("Gemini context delivery receipt is stale or mismatched");
+        geminiContextStage.validateReceipt(event.sender.id, receipt);
+        return;
+      }
+    } catch (error) {
+      if (
+        message?.type === "client.delivery" ||
+        message?.type === "client.delivery.batch" ||
+        message?.type === "client.delivery.receipt"
+      ) {
+        console.warn(
+          `Ignoring invalid Gemini client delivery: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
     }
     if (
       record.events &&
@@ -983,6 +1060,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         message.sessionId,
         message.connectionEpoch,
       );
+      if (message.provider === "gemini") {
+        record.pendingGeminiSessionRaw = raw;
+        return;
+      }
     }
     if (message?.type === "gemini.tool.result") {
       geminiCoordinator.acceptControlMessage(event.sender, message);

@@ -296,6 +296,21 @@ class Inbox {
       ]);
     }
   }
+
+  async next(): Promise<Record<string, any>> {
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      const message = this.#messages.shift();
+      if (message) return message;
+      if (Date.now() >= deadline) throw new Error("timeout waiting for websocket message");
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          this.#wake = resolve;
+        }),
+        Bun.sleep(10),
+      ]);
+    }
+  }
 }
 
 class FakeOpenAiRealtime {
@@ -2412,6 +2427,119 @@ describe("operator runtime", () => {
       ledger.close();
     }
   });
+  test("delivers one frozen Gemini reconstruction snapshot to the owning client on each fresh control epoch", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      "x-client-id": "desktop-reconstruction",
+    });
+    let resumed: Inbox | undefined;
+    try {
+      first.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "gemini-history",
+          provider: "gemini",
+          owner: "desktop",
+        }),
+      );
+      const initialSession = await first.next();
+      const initialDelivery = await first.next();
+      expect(initialSession.type).toBe("session");
+      expect(initialDelivery.type).toBe("client.delivery");
+      expect((await first.next()).type).toBe("event");
+      expect(initialDelivery.delivery).toMatchObject({
+        voiceSessionId: "gemini-history",
+        recipientId: "desktop-reconstruction",
+        owner: "desktop",
+        connectionEpoch: initialSession.connectionEpoch,
+        threadGeneration: 1,
+        contextEpoch: 1,
+        cursor: 1,
+        payload: {
+          kind: "context_snapshot",
+          snapshot: { dialogue: [], tasks: [] },
+        },
+      });
+      first.socket.send(
+        JSON.stringify({
+          type: "client.delivery.ack",
+          ack: {
+            voiceSessionId: "gemini-history",
+            recipientId: "desktop-reconstruction",
+            owner: "desktop",
+            connectionEpoch: initialSession.connectionEpoch,
+            expectedThreadGeneration: 1,
+            expectedContextEpoch: 1,
+            throughCursor: 1,
+            receipt: "local_client",
+          },
+        }),
+      );
+      expect(await first.type("client.delivery.receipt")).toMatchObject({
+        receipt: { throughCursor: 1, receipt: "local_client" },
+      });
+
+      runtime.appendEvent("gemini-history", initialSession.connectionEpoch, {
+        eventId: "history-user",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: "history-user-turn", text: "Earlier question" },
+      });
+      runtime.appendEvent("gemini-history", initialSession.connectionEpoch, {
+        eventId: "history-assistant",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "AssistantTurnFinal",
+        payload: { turnId: "history-assistant-turn", text: "Earlier answer" },
+      });
+      first.socket.close();
+      await Bun.sleep(20);
+
+      resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+        "x-client-id": "desktop-reconstruction",
+      });
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "gemini-history",
+          provider: "gemini",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const resumedSession = await resumed.next();
+      const resumedDelivery = await resumed.next();
+      expect(resumedSession.type).toBe("session");
+      expect(resumedDelivery.type).toBe("client.delivery");
+      expect(resumedSession.connectionEpoch).toBe(initialSession.connectionEpoch + 1);
+      expect(resumedDelivery.delivery).toMatchObject({
+        connectionEpoch: resumedSession.connectionEpoch,
+        cursor: 1,
+        payload: {
+          kind: "context_snapshot",
+          snapshot: {
+            voiceSessionId: "gemini-history",
+            threadGeneration: 1,
+            contextEpoch: 1,
+            dialogue: [
+              { sequence: expect.any(Number), role: "assistant", text: "Earlier answer" },
+              { sequence: expect.any(Number), role: "user", text: "Earlier question" },
+            ],
+          },
+        },
+      });
+      expect(resumedDelivery.delivery.payload.snapshot.snapshotId).not.toBe(
+        initialDelivery.delivery.payload.snapshot.snapshotId,
+      );
+    } finally {
+      first.socket.close();
+      resumed?.socket.close();
+      await runtime.close();
+    }
+  });
+
   test("routes normalized Gemini tools through the selected session and fences reconnect generations", async () => {
     const operator = new FakeOperator();
     const runtime = await createOperatorRuntime({ operators: managerFor(operator) });

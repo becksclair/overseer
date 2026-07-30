@@ -2,15 +2,19 @@ import {
   GEMINI_CONTROL_LIMITS,
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
+  contextSnapshotSchema,
+  type ContextSnapshot,
   type GeminiControlClientMessage,
   type GeminiControlServerMessage,
 } from "@overseer/protocol";
 import {
   GeminiLiveTransport,
+  GEMINI_LIVE_LIMITS,
   type GeminiLiveEvent,
   type GeminiLiveSetup,
   type GeminiLiveSocketFactory,
   type JsonValue,
+  type GeminiClientTurn,
 } from "./live-transport.ts";
 import type { GeminiReconnectTrigger } from "./session-resumption.ts";
 
@@ -51,6 +55,25 @@ export interface GeminiLiveRuntimeOptions {
   socketFactory: GeminiLiveSocketFactory;
   sendControl(message: GeminiControlClientMessage): void;
   onEvent?: (event: GeminiLiveEvent) => void;
+  contextSnapshot?: unknown;
+  initialHistory?: GeminiClientTurn[];
+}
+
+/** Convert a validated context snapshot's newest-first dialogue into Gemini's chronological text turns. */
+export function contextSnapshotToGeminiTurns(input: unknown): GeminiClientTurn[] {
+  const snapshot = contextSnapshotSchema.parse(input) as ContextSnapshot;
+  const turns = snapshot.dialogue.toReversed().map((item) => ({
+    role: item.role === "assistant" ? ("model" as const) : ("user" as const),
+    parts: [{ text: item.text }],
+  }));
+  if (turns.length > GEMINI_LIVE_LIMITS.clientTurns)
+    throw new Error("Gemini client content turn count is invalid");
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({ clientContent: { turns, turnComplete: true } }),
+  ).byteLength;
+  if (bytes > GEMINI_LIVE_LIMITS.outgoingFrameBytes)
+    throw new Error("Gemini initial history exceeds the configured limit");
+  return turns;
 }
 
 export class GeminiLiveRuntime {
@@ -72,6 +95,10 @@ export class GeminiLiveRuntime {
     this.#logicalCallId = options.logicalCallId;
     this.#sendControl = options.sendControl;
     this.#onEvent = options.onEvent;
+    const history =
+      options.contextSnapshot === undefined
+        ? (options.initialHistory ?? [])
+        : contextSnapshotToGeminiTurns(options.contextSnapshot);
     this.transport = new GeminiLiveTransport({
       url: options.url,
       setup: {
@@ -79,6 +106,7 @@ export class GeminiLiveRuntime {
         tools: [...(options.setup.tools ?? []), ...GEMINI_OPERATOR_TOOLS],
       },
       socketFactory: options.socketFactory,
+      initialHistory: history,
       onEvent: (event) => this.#handleEvent(event),
     });
   }

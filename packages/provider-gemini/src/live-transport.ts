@@ -158,6 +158,8 @@ export interface GeminiLiveTransportOptions {
   setup: GeminiLiveSetup;
   socketFactory: GeminiLiveSocketFactory;
   onEvent: (event: GeminiLiveEvent) => void;
+  /** Bounded text-only context sent once on a fresh connection. */
+  initialHistory?: GeminiClientTurn[];
 }
 
 const textEncoder = new TextEncoder();
@@ -201,6 +203,7 @@ export class GeminiLiveTransport {
   readonly #setup: GeminiLiveSetup;
   readonly #socketFactory: GeminiLiveSocketFactory;
   readonly #onEvent: (event: GeminiLiveEvent) => void;
+  readonly #initialHistory: GeminiClientTurn[];
   readonly #resumption = new GeminiSessionResumption();
   readonly #turns = new GeminiTurnAssembler();
   readonly #pendingTools = new Map<string, string>();
@@ -230,9 +233,18 @@ export class GeminiLiveTransport {
     this.#url = options.url;
     this.#socketFactory = options.socketFactory;
     this.#onEvent = options.onEvent;
+    this.#initialHistory = cloneInitialHistory(options.initialHistory ?? []);
     this.#setup = cloneJson(options.setup, "Gemini setup") as GeminiLiveSetup;
     encodeBounded(
-      { setup: { ...this.#setup, sessionResumption: {} } },
+      {
+        setup: {
+          ...this.#setup,
+          ...(this.#initialHistory.length
+            ? { historyConfig: { initialHistoryInClientContent: true } }
+            : {}),
+          sessionResumption: {},
+        },
+      },
       GEMINI_LIVE_LIMITS.outgoingFrameBytes,
       "Gemini setup",
     );
@@ -273,20 +285,7 @@ export class GeminiLiveTransport {
 
   sendClientContent(turn: string, turns: GeminiClientTurn[], turnComplete = true): void {
     this.#requireReady();
-    if (turns.length === 0 || turns.length > GEMINI_LIVE_LIMITS.clientTurns) {
-      throw new GeminiLiveTransportError(
-        "invalid-input",
-        "Gemini client content turn count is invalid",
-      );
-    }
-    for (const content of turns) {
-      if (content.parts.length === 0 || content.parts.some((part) => part.text.length === 0)) {
-        throw new GeminiLiveTransportError(
-          "invalid-input",
-          "Gemini client content requires text parts",
-        );
-      }
-    }
+    validateClientTurns(turns, "Gemini client content", false);
     this.#sendApplication({ clientContent: { turns, turnComplete } }, turn);
   }
 
@@ -406,12 +405,17 @@ export class GeminiLiveTransport {
       if (epoch !== this.#socketEpoch || this.#state !== "setting-up") return;
       const sessionResumption = handle ? { handle } : {};
       try {
+        const setupValue = {
+          setup: {
+            ...this.#setup,
+            ...(this.#initialHistory.length
+              ? { historyConfig: { initialHistoryInClientContent: true } }
+              : {}),
+            sessionResumption,
+          },
+        };
         socket.send(
-          encodeBounded(
-            { setup: { ...this.#setup, sessionResumption } },
-            GEMINI_LIVE_LIMITS.outgoingFrameBytes,
-            "Gemini setup",
-          ),
+          encodeBounded(setupValue, GEMINI_LIVE_LIMITS.outgoingFrameBytes, "Gemini setup"),
         );
       } catch (error) {
         this.#failAmbiguousSend(error, epoch);
@@ -458,6 +462,13 @@ export class GeminiLiveTransport {
         this.#state = "ready";
         this.#applicationSendAmbiguous = false;
         this.#checkpointAtLastSend = undefined;
+        if (!resumed && this.#initialHistory.length) {
+          try {
+            this.#sendHistory();
+          } catch {
+            return;
+          }
+        }
         const resolve = this.#setupResolve;
         this.#setupResolve = undefined;
         this.#setupReject = undefined;
@@ -693,6 +704,30 @@ export class GeminiLiveTransport {
     }
   }
 
+  #sendHistory(): void {
+    try {
+      const frame = encodeBounded(
+        { clientContent: { turns: this.#initialHistory, turnComplete: true } },
+        GEMINI_LIVE_LIMITS.outgoingFrameBytes,
+        "Gemini initial history",
+      );
+      const socket = this.#socket;
+      if (!socket)
+        throw new GeminiLiveTransportError("invalid-state", "Gemini socket is unavailable");
+      socket.send(frame);
+      this.#applicationSendAmbiguous = true;
+      this.#checkpointAtLastSend = this.#lastResumptionHandle;
+    } catch (error) {
+      this.#failAmbiguousSend(error, this.#socketEpoch);
+      throw new GeminiLiveTransportError(
+        "ambiguous-send",
+        "Gemini history send outcome is ambiguous",
+      );
+    } finally {
+      this.#initialHistory.length = 0;
+    }
+  }
+
   #planReconnect(trigger: GeminiReconnectTrigger): GeminiTransportReconnectPlan {
     if (this.#applicationSendAmbiguous) {
       return { kind: "fail-closed", trigger, reason: "ambiguous-send" };
@@ -755,6 +790,8 @@ export class GeminiLiveTransport {
   }
 
   #rejectSetup(error: Error): void {
+    // Never retain fresh-call context after setup has terminated, including failed setup.
+    this.#initialHistory.length = 0;
     const reject = this.#setupReject;
     this.#setupResolve = undefined;
     this.#setupReject = undefined;
@@ -781,6 +818,58 @@ function encodeBounded(value: unknown, limit: number, label: string): string {
 function cloneJson<T>(value: T, label: string): T {
   const encoded = encodeBounded(value, GEMINI_LIVE_LIMITS.outgoingFrameBytes, label);
   return JSON.parse(encoded) as T;
+}
+
+function cloneInitialHistory(history: GeminiClientTurn[]): GeminiClientTurn[] {
+  validateClientTurns(history, "Gemini initial history", true);
+  const cloned = cloneJson(history, "Gemini initial history");
+  if (cloned.length > 0) {
+    encodeBounded(
+      { clientContent: { turns: cloned, turnComplete: true } },
+      GEMINI_LIVE_LIMITS.outgoingFrameBytes,
+      "Gemini initial history",
+    );
+  }
+  return cloned;
+}
+
+function validateClientTurns(
+  input: unknown,
+  label: string,
+  allowEmpty: boolean,
+): asserts input is GeminiClientTurn[] {
+  if (
+    !Array.isArray(input) ||
+    (!allowEmpty && input.length === 0) ||
+    input.length > GEMINI_LIVE_LIMITS.clientTurns
+  )
+    throw new GeminiLiveTransportError("invalid-input", `${label} turn count is invalid`);
+  for (const turn of input) {
+    if (
+      !isRecord(turn) ||
+      Object.keys(turn).some((key) => key !== "role" && key !== "parts") ||
+      (turn.role !== "user" && turn.role !== "model") ||
+      !Array.isArray(turn.parts) ||
+      turn.parts.length === 0 ||
+      hasInvalidTextPart(turn.parts)
+    )
+      throw new GeminiLiveTransportError(
+        "invalid-input",
+        `${label} requires text-only user/model turns`,
+      );
+  }
+}
+
+function hasInvalidTextPart(parts: unknown[]): boolean {
+  for (const part of parts) {
+    if (
+      !isRecord(part) ||
+      Object.keys(part).some((key) => key !== "text") ||
+      !isNonEmptyString(part.text)
+    )
+      return true;
+  }
+  return false;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

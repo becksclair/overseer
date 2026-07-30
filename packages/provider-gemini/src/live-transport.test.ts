@@ -3,6 +3,7 @@ import {
   GEMINI_LIVE_LIMITS,
   GeminiLiveTransport,
   GeminiLiveTransportError,
+  type GeminiClientTurn,
   type GeminiLiveEvent,
   type GeminiLiveSetup,
   type GeminiLiveSocket,
@@ -110,6 +111,195 @@ async function connectReady(testHarness: ReturnType<typeof harness>): Promise<Fa
 }
 
 describe("GeminiLiveTransport", () => {
+  test("sends fresh-call history after setup and before announcing readiness", async () => {
+    const events: GeminiLiveEvent[] = [];
+    const sockets: FakeSocket[] = [];
+    const transport = new GeminiLiveTransport({
+      url: "wss://example.test/gemini-live",
+      setup,
+      initialHistory: [
+        { role: "user", parts: [{ text: "old question" }] },
+        { role: "model", parts: [{ text: "old answer" }] },
+      ],
+      socketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const connecting = transport.connect();
+    sockets[0]!.open();
+    expect(JSON.parse(sockets[0]!.sent[0]!)).toMatchObject({
+      setup: { historyConfig: { initialHistoryInClientContent: true } },
+    });
+    sockets[0]!.message({ setupComplete: {} });
+    await connecting;
+    expect(sockets[0]!.sent.slice(1).map((frame) => JSON.parse(frame))).toEqual([
+      {
+        clientContent: {
+          turns: [
+            { role: "user", parts: [{ text: "old question" }] },
+            { role: "model", parts: [{ text: "old answer" }] },
+          ],
+          turnComplete: true,
+        },
+      },
+    ]);
+    expect(events.map((event) => event.kind)).toEqual(["setup-complete"]);
+  });
+
+  test("empty history does not add config or frame", async () => {
+    const testHarness = harness();
+    const socket = await connectReady(testHarness);
+    expect(JSON.parse(socket.sent[0]!)).not.toHaveProperty("setup.historyConfig");
+    expect(socket.sent).toHaveLength(1);
+  });
+
+  test("fails startup closed when fresh history send ownership is ambiguous", async () => {
+    const sockets: FakeSocket[] = [];
+    const events: GeminiLiveEvent[] = [];
+    const transport = new GeminiLiveTransport({
+      url: "wss://example.test/gemini-live",
+      setup,
+      initialHistory: [{ role: "user", parts: [{ text: "uncertain history" }] }],
+      socketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const connecting = transport.connect();
+    sockets[0]!.open();
+    sockets[0]!.throwOnSend = true;
+    sockets[0]!.message({ setupComplete: {} });
+    await expect(connecting).rejects.toThrow("fake send failure");
+    expect(transport.state).toBe("failed");
+    expect(events).toEqual([
+      expect.objectContaining({
+        kind: "error",
+        code: "ambiguous-send",
+        reconnect: { kind: "fail-closed", trigger: "transport-closed", reason: "ambiguous-send" },
+      }),
+    ]);
+  });
+
+  test("fails closed when a fresh history frame has no newer provider checkpoint", async () => {
+    const sockets: FakeSocket[] = [];
+    const events: GeminiLiveEvent[] = [];
+    const transport = new GeminiLiveTransport({
+      url: "wss://example.test/gemini-live",
+      setup,
+      initialHistory: [{ role: "user", parts: [{ text: "frozen history" }] }],
+      socketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const connecting = transport.connect();
+    sockets[0]!.open();
+    sockets[0]!.message({ setupComplete: {} });
+    await connecting;
+    sockets[0]!.closeFromProvider({ code: 1006 });
+
+    expect(transport.state).toBe("failed");
+    expect(events.at(-1)).toMatchObject({
+      kind: "closed",
+      reconnect: { kind: "fail-closed", reason: "ambiguous-send" },
+    });
+    await expect(transport.reconnect("transport-closed")).rejects.toThrow(
+      "no matching safe resumption plan",
+    );
+    expect(sockets).toHaveLength(1);
+  });
+
+  test("checkpoint reconnect is exact and never replays fresh-call history", async () => {
+    const sockets: FakeSocket[] = [];
+    const transport = new GeminiLiveTransport({
+      url: "wss://example.test/gemini-live",
+      setup,
+      initialHistory: [{ role: "model", parts: [{ text: "frozen history" }] }],
+      socketFactory: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      onEvent: () => {},
+    });
+    const connecting = transport.connect();
+    sockets[0]!.open();
+    sockets[0]!.message({ setupComplete: {} });
+    await connecting;
+    sockets[0]!.message({
+      sessionResumptionUpdate: { resumable: true, newHandle: "after-history" },
+    });
+    sockets[0]!.closeFromProvider({ code: 1006 });
+
+    const reconnecting = transport.reconnect("transport-closed");
+    sockets[1]!.open();
+    expect(sockets[1]!.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { setup: { ...setup, sessionResumption: { handle: "after-history" } } },
+    ]);
+    sockets[1]!.message({ setupComplete: {} });
+    await reconnecting;
+    expect(sockets[1]!.sent).toHaveLength(1);
+  });
+
+  test("history bounds reject before opening", () => {
+    expect(
+      () =>
+        new GeminiLiveTransport({
+          url: "wss://example.test/gemini-live",
+          setup,
+          initialHistory: Array.from({ length: GEMINI_LIVE_LIMITS.clientTurns + 1 }, () => ({
+            role: "user",
+            parts: [{ text: "x" }],
+          })),
+          socketFactory: () => new FakeSocket(),
+          onEvent: () => {},
+        }),
+    ).toThrow("turn count");
+    expect(
+      () =>
+        new GeminiLiveTransport({
+          url: "wss://example.test/gemini-live",
+          setup,
+          initialHistory: [
+            { role: "user", parts: [{ text: "x".repeat(GEMINI_LIVE_LIMITS.outgoingFrameBytes) }] },
+          ],
+          socketFactory: () => new FakeSocket(),
+          onEvent: () => {},
+        }),
+    ).toThrow("exceeds");
+  });
+
+  test.each([
+    [{ role: "assistant", parts: [{ text: "wrong role" }] }],
+    [{ role: "user", parts: [] }],
+    [{ role: "model", parts: [{ text: "" }] }],
+    [{ role: "user", parts: [{ text: "valid", inlineData: "not text-only" }] }],
+    [{ role: "user", parts: Array(1) }],
+  ])("rejects malformed fresh history before opening a socket", (turn) => {
+    let opened = false;
+    expect(
+      () =>
+        new GeminiLiveTransport({
+          url: "wss://example.test/gemini-live",
+          setup,
+          initialHistory: [turn] as unknown as GeminiClientTurn[],
+          socketFactory: () => {
+            opened = true;
+            return new FakeSocket();
+          },
+          onEvent: () => {},
+        }),
+    ).toThrow("text-only user/model turns");
+    expect(opened).toBe(false);
+  });
+
   test("sends the exact setup first and holds application traffic behind setupComplete", async () => {
     const testHarness = harness();
     const connecting = testHarness.transport.connect();

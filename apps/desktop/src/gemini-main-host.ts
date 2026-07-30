@@ -6,6 +6,7 @@ import {
   type GeminiLiveSetup,
   type GeminiLiveSocket,
   type GeminiLiveSocketFactory,
+  type GeminiClientTurn,
 } from "@overseer/provider-gemini";
 import type { GeminiControlClientMessage } from "@overseer/protocol";
 
@@ -36,6 +37,7 @@ export interface DesktopGeminiHostOptions {
   sendControl(message: GeminiControlClientMessage): boolean;
   emit(event: DesktopGeminiEvent): void;
   turnSettleMs?: number;
+  initialHistory?: GeminiClientTurn[];
 }
 
 export function createBoundedGeminiSocket(
@@ -134,6 +136,7 @@ export class DesktopGeminiHost {
       socketFactory: options.socketFactory,
       sendControl: (message) => this.#forwardControl(message),
       onEvent: (event) => this.#acceptProviderEvent(event),
+      initialHistory: options.initialHistory,
     });
   }
 

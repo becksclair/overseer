@@ -6,6 +6,8 @@ An enrolled Android device starts Gemini only for a new voice session selected a
 
 The durable `GEMINI_API_KEY` remains daemon-only. The ephemeral token exists only in WebView memory for the foreground call and is never returned by a credential getter, persisted in Android Keystore, written to SQLite/history, or logged. Android sends raw microphone PCM directly to Gemini and schedules provider PCM directly to the device audio graph; `overseerd` receives only the existing normalized Gemini lifecycle and tool envelopes. Raw provider frames, audio, transcripts, credentials, and token material never enter the daemon ledger or retained acceptance output.
 
+Each fresh Gemini control epoch also receives one frozen `ContextSnapshot` through the authenticated owning-client delivery contract. Android accepts only the enrolled device's exact session, connection, thread-generation, and context-epoch fences, acknowledges only `local_client` receipt, and withholds provider startup until the snapshot is staged. Only its bounded finalized dialogue is reversed into chronological native `user`/`model` history; task projections, other sessions, stale epochs, pre-Reset generations, audio, and tokens are excluded. The one-use token permits `historyConfig.initialHistoryInClientContent`, but a local receipt or successful socket send never claims provider admission or exact resume.
+
 ## Unattended three-turn physical-device gate
 
 The feature-local acceptance build is explicit and opt-in:
@@ -33,6 +35,8 @@ Gemini 3.1 Live function calls are synchronous. Once a provider tool call arrive
 
 Explicit `End voice` closes Gemini media, provider/control transports, microphone tracks, playback sources, the audio graph, and the acceptance hook. It waits for the normalized `gemini.transport.ended` message to reach the native control send queue before disconnecting that control socket. An unrecoverable provider close uses the same complete teardown instead of leaving capture active. Moving the app out of the foreground also invokes this cleanup. A revoked enrolled credential cannot mint another ephemeral token. Exact session resume restores only the selected session and its unique recorded OpenCode thread.
 
-## Deferred scope
+## Silent reconstruction evidence and deferred scope
 
-Gemini startup `ContextSnapshot` delivery, generic model/settings discovery, provider switching or failover during a session, audio replay, daemon media proxying, background/push/wake/offline behavior, worker transport, late-outcome/voice-update consumption, packaging, and release acceptance remain out of scope. The provider-independent Android session lifecycle is covered separately in `docs/testing/android-session-lifecycle.md`.
+Deterministic Android host and control/runtime fixtures prove empty and non-empty fresh calls, chronological role preservation, one-shot reconstruction before live media, same-call checkpoint reconnect without `historyConfig` or replay, owning-device delivery acknowledgement, and stale/Reset/cross-session exclusion. A history send or close that leaves admission ambiguous fails the provider call closed; it is not retried into that session. The earlier physical three-turn acceptance run predates this consumer and therefore does not claim live fresh-call reconstruction proof. Retained evidence contains no history text, audio, provider payload, or token.
+
+Generic model/settings discovery, provider switching or failover during a session, audio replay, daemon media proxying, background/push/wake/offline behavior, worker transport, late-outcome/voice-update consumption, packaging, and release acceptance remain out of scope. The provider-independent Android session lifecycle is covered separately in `docs/testing/android-session-lifecycle.md`.

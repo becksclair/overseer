@@ -46,7 +46,9 @@ public class SecureCredentialPlugin extends Plugin {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "QuestionRespond",
-        "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll"
+        "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
+        "client.delivery.read", "client.delivery.ack",
+        "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call"
     );
     private static volatile SecureCredentialPlugin current;
 
@@ -598,7 +600,7 @@ public class SecureCredentialPlugin extends Plugin {
         try {
             JSONObject value = new JSONObject(message);
             String type = value.getString("type");
-            if (!COMMAND_TYPES.contains(type) && !type.startsWith("gemini."))
+            if (!COMMAND_TYPES.contains(type))
                 throw new IllegalArgumentException("Unsupported Android command");
             JSObject result = new JSObject();
             result.put("sent", socket.send(message));

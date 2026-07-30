@@ -34,9 +34,10 @@ export function createGeminiEphemeralTokenIssuer(options: {
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           tools: GEMINI_OPERATOR_TOOLS,
+          historyConfig: { initialHistoryInClientContent: true },
         },
         fieldMask:
-          "model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,tools",
+          "model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,tools,historyConfig.initialHistoryInClientContent",
       }),
     });
     if (!response.ok) throw new Error(`Gemini token provisioning failed (${response.status})`);

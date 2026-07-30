@@ -2,6 +2,7 @@ import {
   GeminiLiveRuntime,
   type GeminiLiveEvent,
   type GeminiLiveSocket,
+  type GeminiClientTurn,
 } from "@overseer/provider-gemini";
 import type { GeminiControlClientMessage } from "@overseer/protocol";
 
@@ -39,6 +40,7 @@ export class AndroidGeminiHost {
     onProviderEvent?: (event: GeminiLiveEvent) => void;
     socketFactory?: (url: string) => GeminiLiveSocket;
     settleMs?: number;
+    initialHistory?: GeminiClientTurn[];
   }) {
     if (!options.token || !options.model.startsWith("models/gemini-"))
       throw new Error("Gemini authorization is invalid");
@@ -57,6 +59,7 @@ export class AndroidGeminiHost {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
       },
+      initialHistory: options.initialHistory,
       socketFactory:
         options.socketFactory ??
         ((target) => {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type {
+  GeminiClientTurn,
   GeminiLiveSocket,
   GeminiSocketCloseEvent,
   GeminiSocketMessageEvent,
@@ -47,7 +48,7 @@ class FakeSocket implements GeminiLiveSocket {
   }
 }
 
-function fixture(turnSettleMs?: number) {
+function fixture(turnSettleMs?: number, initialHistory: GeminiClientTurn[] = []) {
   const sockets: FakeSocket[] = [];
   const control: GeminiControlClientMessage[] = [];
   const events: DesktopGeminiEvent[] = [];
@@ -67,6 +68,7 @@ function fixture(turnSettleMs?: number) {
     },
     emit: (event) => events.push(event),
     turnSettleMs,
+    initialHistory,
   });
   return { host, sockets, control, events };
 }
@@ -86,6 +88,27 @@ describe("DesktopGeminiHost", () => {
     const url = buildGeminiLiveUrl("a key/with?chars");
     expect(new URL(url).searchParams.get("key")).toBe("a key/with?chars");
     expect(url).not.toContain("a key/with?chars");
+  });
+
+  test("sends role-preserving initial history only on the first connection", async () => {
+    const value = fixture(undefined, [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "world" }] },
+    ]);
+    const socket = await ready(value);
+    const frames = socket.sent.map((entry) => JSON.parse(entry));
+    expect(frames).toContainEqual({
+      clientContent: {
+        turns: [
+          { role: "user", parts: [{ text: "hello" }] },
+          { role: "model", parts: [{ text: "world" }] },
+        ],
+        turnComplete: true,
+      },
+    });
+    socket.message({ goAway: { timeLeft: "1s" } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(socket.sent.filter((entry) => entry.includes("hello")).length).toBe(1);
   });
 
   test("starts after setup, forwards bounded audio and emits provider audio", async () => {

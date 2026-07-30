@@ -26,7 +26,13 @@ import {
   type AndroidControlIdentity,
 } from "./control.ts";
 import "./style.css";
-import type { GeminiControlServerMessage, Provider } from "@overseer/protocol";
+import {
+  parseClientDeliveryControlServerMessage,
+  type ClientDelivery,
+  type GeminiControlServerMessage,
+  type Provider,
+} from "@overseer/protocol";
+import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 
@@ -118,6 +124,13 @@ const newProvider = $("#new-provider") as HTMLSelectElement;
 
 let catalog: SessionCatalog = { sessions: [] };
 let identity: AndroidControlIdentity | undefined;
+let androidDeviceId: string | undefined;
+let stagedGeminiSnapshot:
+  | { delivery: ClientDelivery; history: ReturnType<typeof contextSnapshotToGeminiTurns> }
+  | undefined;
+let lastGeminiContextDelivery: ClientDelivery | undefined;
+let pendingGeminiSessionIdentity: AndroidControlIdentity | undefined;
+let acknowledgedDeliveryCursor = 0;
 let selectedSessionId: string | undefined;
 let running = false;
 let connecting = false;
@@ -487,6 +500,92 @@ function handleEvent(event: EventEnvelope) {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
+  if (
+    message.type === "client.delivery" ||
+    message.type === "client.delivery.batch" ||
+    message.type === "client.delivery.receipt"
+  ) {
+    const parsed = parseClientDeliveryControlServerMessage(message);
+    if (parsed.type === "client.delivery.receipt") {
+      const receipt = parsed.receipt;
+      const delivery = lastGeminiContextDelivery;
+      if (
+        !delivery ||
+        receipt.voiceSessionId !== delivery.voiceSessionId ||
+        receipt.recipientId !== delivery.recipientId ||
+        receipt.owner !== delivery.owner ||
+        receipt.connectionEpoch !== delivery.connectionEpoch ||
+        receipt.expectedThreadGeneration !== delivery.threadGeneration ||
+        receipt.expectedContextEpoch !== delivery.contextEpoch ||
+        receipt.throughCursor < delivery.cursor
+      )
+        throw new Error("Gemini context delivery receipt is stale or mismatched");
+      return;
+    }
+    const deliveries =
+      parsed.type === "client.delivery" ? [parsed.delivery] : parsed.batch.deliveries;
+    let accepted: ClientDelivery | undefined;
+    for (const delivery of deliveries) {
+      if (
+        !identity ||
+        identity.provider !== "gemini" ||
+        !androidDeviceId ||
+        delivery.owner !== "android" ||
+        delivery.recipientId !== `android:${androidDeviceId}` ||
+        delivery.voiceSessionId !== identity.sessionId ||
+        delivery.connectionEpoch !== identity.connectionEpoch ||
+        delivery.payload.kind !== "context_snapshot" ||
+        delivery.cursor <= acknowledgedDeliveryCursor
+      )
+        continue;
+      try {
+        const snapshot = delivery.payload.snapshot;
+        if (
+          snapshot.voiceSessionId !== delivery.voiceSessionId ||
+          snapshot.threadGeneration !== delivery.threadGeneration ||
+          snapshot.contextEpoch !== delivery.contextEpoch
+        )
+          throw new Error("Gemini context snapshot fence is mismatched");
+        stagedGeminiSnapshot = {
+          delivery,
+          history: contextSnapshotToGeminiTurns(snapshot),
+        };
+        lastGeminiContextDelivery = delivery;
+        accepted = delivery;
+        break;
+      } catch {
+        // Invalid or oversized snapshots fail closed and are never exposed to the UI.
+      }
+    }
+    if (accepted) {
+      await Native.sendControl({
+        message: JSON.stringify({
+          type: "client.delivery.ack",
+          ack: {
+            voiceSessionId: accepted.voiceSessionId,
+            recipientId: accepted.recipientId,
+            owner: accepted.owner,
+            connectionEpoch: accepted.connectionEpoch,
+            expectedThreadGeneration: accepted.threadGeneration,
+            expectedContextEpoch: accepted.contextEpoch,
+            throughCursor: accepted.cursor,
+            receipt: "local_client",
+          },
+        }),
+      });
+      acknowledgedDeliveryCursor = accepted.cursor;
+      if (
+        pendingGeminiSessionIdentity?.sessionId === accepted.voiceSessionId &&
+        pendingGeminiSessionIdentity.connectionEpoch === accepted.connectionEpoch
+      ) {
+        sessionReadyResolve?.(pendingGeminiSessionIdentity);
+        sessionReadyResolve = undefined;
+        sessionReadyReject = undefined;
+        pendingGeminiSessionIdentity = undefined;
+      }
+    }
+    return;
+  }
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
     geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
     return;
@@ -499,8 +598,33 @@ async function onControlMessage(raw: string) {
       connectionEpoch: Number(message.connectionEpoch),
       provider: message.provider as Provider,
     };
+    acknowledgedDeliveryCursor = 0;
+    stagedGeminiSnapshot = undefined;
+    lastGeminiContextDelivery = undefined;
+    pendingGeminiSessionIdentity = undefined;
     identity = next;
     void flushGeminiControl();
+    const sessionItem = catalog.sessions.find((item) => item.sessionId === next.sessionId);
+    if (next.provider === "gemini" && androidDeviceId && sessionItem) {
+      void Native.sendControl({
+        message: JSON.stringify({
+          type: "client.delivery.read",
+          request: {
+            voiceSessionId: next.sessionId,
+            recipientId: `android:${androidDeviceId}`,
+            owner: "android",
+            connectionEpoch: next.connectionEpoch,
+            expectedThreadGeneration: sessionItem.threadGeneration,
+            expectedContextEpoch: sessionItem.contextEpoch,
+            afterCursor: acknowledgedDeliveryCursor,
+          },
+        }),
+      }).catch(() => undefined);
+    }
+    if (next.provider === "gemini") {
+      pendingGeminiSessionIdentity = next;
+      return;
+    }
     sessionReadyResolve?.(next);
     sessionReadyResolve = undefined;
     sessionReadyReject = undefined;
@@ -639,6 +763,14 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
 }
 
 async function startGeminiMedia(current: AndroidControlIdentity, startupGeneration: number) {
+  const reconstruction = stagedGeminiSnapshot;
+  if (
+    !reconstruction ||
+    reconstruction.delivery.voiceSessionId !== current.sessionId ||
+    reconstruction.delivery.connectionEpoch !== current.connectionEpoch
+  )
+    throw new Error("Gemini context snapshot is required for a fresh call");
+  stagedGeminiSnapshot = undefined;
   let nextStream: MediaStream | undefined;
   let nextContext: AudioContext | undefined;
   let nextMeter: AnalyserNode | undefined;
@@ -682,6 +814,7 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
       token: authorization.token,
       model: authorization.model,
       logicalCallId: crypto.randomUUID(),
+      initialHistory: reconstruction.history,
       sendControl: sendGeminiControl,
       onProviderEvent:
         import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1"
@@ -869,6 +1002,10 @@ async function startVoice(
   const sessionId = mode === "start" ? crypto.randomUUID() : requestedSessionId;
   if (!sessionId) throw new Error("Select a session to resume");
   selectedSessionId = sessionId;
+  if (mode === "start") {
+    acknowledgedDeliveryCursor = 0;
+    stagedGeminiSnapshot = undefined;
+  }
   activeProvider =
     mode === "start" ? (newProvider.value as Provider) : (resumeProvider ?? "openai");
   if (activeProvider !== "openai" && activeProvider !== "gemini")
@@ -909,6 +1046,10 @@ async function startVoice(
 
 async function stopVoice(signal = true) {
   voiceStartup.invalidate();
+  stagedGeminiSnapshot = undefined;
+  lastGeminiContextDelivery = undefined;
+  pendingGeminiSessionIdentity = undefined;
+  acknowledgedDeliveryCursor = 0;
   await pendingMedia.cancel();
   const ending = identity;
   let endError: unknown;
@@ -1022,6 +1163,10 @@ async function withLifecycleControl<T>(item: SessionCatalogItem, operation: () =
   } finally {
     await Native.disconnectControl().catch(() => ({ closed: false }));
     identity = undefined;
+    stagedGeminiSnapshot = undefined;
+    lastGeminiContextDelivery = undefined;
+    pendingGeminiSessionIdentity = undefined;
+    acknowledgedDeliveryCursor = 0;
     activeProvider = "openai";
     lifecycleBusy = false;
     connection.textContent = "Offline";
@@ -1085,6 +1230,12 @@ async function resetSession(item: SessionCatalogItem) {
   )
     throw new Error("Reset generation was not published to the session catalog");
   clearSessionCursor(localStorage, item.sessionId);
+  if (selectedSessionId === item.sessionId) {
+    stagedGeminiSnapshot = undefined;
+    lastGeminiContextDelivery = undefined;
+    pendingGeminiSessionIdentity = undefined;
+    acknowledgedDeliveryCursor = 0;
+  }
   conversation.replaceChildren();
   sessionLifecycleStatus.textContent = `Generation ${current.threadGeneration} is ready with a verified empty operator thread.`;
 }
@@ -1283,6 +1434,7 @@ function labelled(text: string, control: HTMLElement) {
 
 async function showApp() {
   const status = await Native.status();
+  androidDeviceId = status.deviceId;
   enrollment.hidden = status.enrolled;
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;

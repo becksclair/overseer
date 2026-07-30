@@ -34,9 +34,10 @@ describe("Gemini ephemeral token issuer", () => {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         tools: expect.any(Array),
+        historyConfig: { initialHistoryInClientContent: true },
       },
       fieldMask:
-        "model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,tools",
+        "model,generationConfig.responseModalities,inputAudioTranscription,outputAudioTranscription,tools,historyConfig.initialHistoryInClientContent",
     });
     expect(body.bidiGenerateContentSetup).not.toHaveProperty("sessionResumption");
     expect(JSON.stringify(result)).not.toContain("durable-secret");

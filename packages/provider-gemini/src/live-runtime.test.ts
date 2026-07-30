@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { GeminiControlClientMessage } from "@overseer/protocol";
-import { GeminiLiveRuntime } from "./live-runtime.ts";
+import { contextSnapshotToGeminiTurns, GeminiLiveRuntime } from "./live-runtime.ts";
 import type {
   GeminiLiveSocket,
   GeminiSocketCloseEvent,
@@ -54,6 +54,45 @@ function harness() {
 }
 
 describe("GeminiLiveRuntime", () => {
+  test("maps only finalized snapshot dialogue into chronological native Gemini roles", () => {
+    expect(
+      contextSnapshotToGeminiTurns({
+        schemaVersion: 1,
+        snapshotId: "snapshot-1",
+        voiceSessionId: "voice-1",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        capturedThroughSequence: 4,
+        tag: "overseer_context_snapshot",
+        possiblyStale: true,
+        dialogue: [
+          { sequence: 4, role: "assistant", text: "Latest answer" },
+          { sequence: 3, role: "user", text: "Latest question" },
+        ],
+        tasks: [{ sequence: 2, status: "completed", title: "Private task", summary: "Excluded" }],
+        metrics: {
+          dialogue: {
+            maxItems: 12,
+            maxUtf8Bytes: 12_000,
+            includedItems: 2,
+            includedUtf8Bytes: 28,
+            truncatedItems: 0,
+          },
+          tasks: {
+            maxItems: 8,
+            maxUtf8Bytes: 4_000,
+            includedItems: 1,
+            includedUtf8Bytes: 20,
+            truncatedItems: 0,
+          },
+        },
+      }),
+    ).toEqual([
+      { role: "user", parts: [{ text: "Latest question" }] },
+      { role: "model", parts: [{ text: "Latest answer" }] },
+    ]);
+  });
+
   test("announces setup, normalizes tools, and correlates provider responses", async () => {
     const testHarness = harness();
     const connecting = testHarness.runtime.connect();

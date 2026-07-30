@@ -42,6 +42,28 @@ function fixture() {
   return { host, sockets, control, events, target: () => target };
 }
 
+function fixtureWithHistory(initialHistory: any[]) {
+  // Recreate with the same deterministic socket/control harness and explicit history.
+  const sockets: FakeSocket[] = [];
+  const control: unknown[] = [];
+  const events: unknown[] = [];
+  const host = new AndroidGeminiHost({
+    token: "ephemeral-value",
+    model: "models/gemini-3.1-flash-live-preview",
+    logicalCallId: "android-call",
+    initialHistory,
+    socketFactory: (_url) => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    sendControl: (message) => control.push(message),
+    onEvent: (event) => events.push(event),
+    settleMs: 2,
+  });
+  return { host, sockets, control, events };
+}
+
 async function ready(value: ReturnType<typeof fixture>) {
   const promise = value.host.start();
   value.sockets[0]!.emit("open");
@@ -57,6 +79,40 @@ const audioFrame = (data: string) => ({
 });
 
 describe("AndroidGeminiHost", () => {
+  test("starts fresh without client history", async () => {
+    const value = fixtureWithHistory([]);
+    const promise = value.host.start();
+    value.sockets[0]!.emit("open");
+    const setup = JSON.parse(value.sockets[0]!.sent[0]!);
+    expect(setup.setup.historyConfig).toBeUndefined();
+    expect(value.sockets[0]!.sent).toHaveLength(1);
+    value.sockets[0]!.message({ setupComplete: {} });
+    await promise;
+  });
+
+  test("sends finalized initial history exactly once on a fresh call", async () => {
+    const value = fixtureWithHistory([
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "hi" }] },
+    ]);
+    const promise = value.host.start();
+    value.sockets[0]!.emit("open");
+    const setup = JSON.parse(value.sockets[0]!.sent[0]!);
+    expect(setup.setup.historyConfig).toEqual({ initialHistoryInClientContent: true });
+    value.sockets[0]!.message({ setupComplete: {} });
+    expect(JSON.parse(value.sockets[0]!.sent[1]!)).toEqual({
+      clientContent: {
+        turns: [
+          { role: "user", parts: [{ text: "hello" }] },
+          { role: "model", parts: [{ text: "hi" }] },
+        ],
+        turnComplete: true,
+      },
+    });
+    expect(value.sockets[0]!.sent.filter((item) => item.includes("clientContent"))).toHaveLength(1);
+    await promise;
+  });
+
   test("uses only the ephemeral access token and releases a settled completed turn", async () => {
     const value = fixture();
     const socket = await ready(value);
@@ -84,6 +140,7 @@ describe("AndroidGeminiHost", () => {
     expect(setup.setup.sessionResumption.handle).toBe("checkpoint");
     second.message({ setupComplete: {} });
     await Bun.sleep(0);
+    expect(second.sent.some((item) => item.includes("clientContent"))).toBe(false);
     expect(value.control).toContainEqual(
       expect.objectContaining({ type: "gemini.transport.started", generation: 2 }),
     );

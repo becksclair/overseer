@@ -1,5 +1,15 @@
-import type { GeminiControlClientMessage } from "@overseer/protocol";
-import type { GeminiLiveSocketFactory } from "@overseer/provider-gemini";
+import {
+  clientDeliverySchema,
+  contextSnapshotSchema,
+  type ClientDelivery,
+  type ClientDeliveryReceipt,
+  type ContextSnapshot,
+  type GeminiControlClientMessage,
+} from "@overseer/protocol";
+import {
+  contextSnapshotToGeminiTurns,
+  type GeminiLiveSocketFactory,
+} from "@overseer/provider-gemini";
 import {
   resolveGeminiProviderConfiguration,
   resolveVoiceProviderConfiguration,
@@ -27,6 +37,84 @@ export interface DesktopGeminiCoordinatorOptions {
   currentControlIdentity(webContentsId: number): DesktopControlIdentity | undefined;
   sendControl(webContentsId: number, message: GeminiControlClientMessage): boolean;
   createLogicalCallId(): string;
+  consumeStagedContextSnapshot?: (
+    webContentsId: number,
+    identity: DesktopControlIdentity,
+  ) => ContextSnapshot | undefined;
+  clearStagedContextSnapshot?: (webContentsId: number) => void;
+}
+
+export class GeminiContextSnapshotStage {
+  readonly #staged = new Map<number, ClientDelivery>();
+  readonly #last = new Map<number, ClientDelivery>();
+
+  stage(
+    webContentsId: number,
+    delivery: unknown,
+    identity: DesktopControlIdentity,
+    recipientId: string,
+  ): "staged" | "duplicate" {
+    const value = clientDeliverySchema.parse(delivery);
+    if (value.payload?.kind !== "context_snapshot")
+      throw new Error("Gemini context delivery is invalid");
+    if (
+      value.owner !== "desktop" ||
+      value.recipientId !== recipientId ||
+      value.voiceSessionId !== identity.sessionId ||
+      value.connectionEpoch !== identity.connectionEpoch
+    )
+      throw new Error("Gemini context delivery is stale or mismatched");
+    const snapshot = contextSnapshotSchema.parse(value.payload.snapshot);
+    if (
+      snapshot.voiceSessionId !== value.voiceSessionId ||
+      snapshot.threadGeneration !== value.threadGeneration ||
+      snapshot.contextEpoch !== value.contextEpoch
+    )
+      throw new Error("Gemini context delivery snapshot fence is mismatched");
+    const previous = this.#last.get(webContentsId);
+    if (previous) {
+      if (JSON.stringify(previous) !== JSON.stringify(value))
+        throw new Error("Gemini context delivery duplicate mismatch");
+      return "duplicate";
+    }
+    this.#staged.set(webContentsId, value);
+    this.#last.set(webContentsId, value);
+    return "staged";
+  }
+
+  consume(webContentsId: number, identity: DesktopControlIdentity): ContextSnapshot {
+    const delivery = this.#staged.get(webContentsId);
+    if (!delivery) throw new Error("Gemini context snapshot is required for a fresh call");
+    if (
+      delivery.voiceSessionId !== identity.sessionId ||
+      delivery.connectionEpoch !== identity.connectionEpoch
+    )
+      throw new Error("Gemini context snapshot is stale or mismatched");
+    if (delivery.payload.kind !== "context_snapshot")
+      throw new Error("Gemini context delivery is invalid");
+    this.#staged.delete(webContentsId);
+    return delivery.payload.snapshot;
+  }
+
+  validateReceipt(webContentsId: number, receipt: ClientDeliveryReceipt): void {
+    const delivery = this.#last.get(webContentsId);
+    if (
+      !delivery ||
+      receipt.voiceSessionId !== delivery.voiceSessionId ||
+      receipt.recipientId !== delivery.recipientId ||
+      receipt.owner !== delivery.owner ||
+      receipt.connectionEpoch !== delivery.connectionEpoch ||
+      receipt.expectedThreadGeneration !== delivery.threadGeneration ||
+      receipt.expectedContextEpoch !== delivery.contextEpoch ||
+      receipt.throughCursor < delivery.cursor
+    )
+      throw new Error("Gemini context delivery receipt is stale or mismatched");
+  }
+
+  clear(webContentsId: number): void {
+    this.#staged.delete(webContentsId);
+    this.#last.delete(webContentsId);
+  }
 }
 
 function parseIdentity(input: unknown): DesktopControlIdentity {
@@ -86,7 +174,9 @@ export class DesktopGeminiCoordinator {
         current.connectionEpoch !== identity.connectionEpoch
       )
         throw new Error("Gemini control identity is stale or mismatched");
-      this.close(target.id);
+      this.#closeHost(target.id);
+      const snapshot = this.#options.consumeStagedContextSnapshot?.(target.id, identity);
+      const history = snapshot === undefined ? undefined : contextSnapshotToGeminiTurns(snapshot);
       const host = new DesktopGeminiHost({
         sessionId: identity.sessionId,
         controlEpoch: identity.connectionEpoch,
@@ -96,6 +186,7 @@ export class DesktopGeminiCoordinator {
         socketFactory: this.#options.socketFactory,
         sendControl: (message) => this.#options.sendControl(target.id, message),
         emit: (event) => this.#emit(target, event),
+        initialHistory: history,
       });
       this.#hosts.set(target.id, host);
       await host.start();
@@ -146,6 +237,11 @@ export class DesktopGeminiCoordinator {
   }
 
   close(webContentsId: number): void {
+    this.#closeHost(webContentsId);
+    this.#options.clearStagedContextSnapshot?.(webContentsId);
+  }
+
+  #closeHost(webContentsId: number): void {
     const host = this.#hosts.get(webContentsId);
     this.#hosts.delete(webContentsId);
     host?.close();

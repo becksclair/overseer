@@ -612,6 +612,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;
+            socket.send(
+              JSON.stringify({
+                type: "session",
+                sessionId: init.sessionId,
+                connectionEpoch: epoch,
+                provider: init.provider,
+              }),
+            );
             options.onSession?.({
               sessionId: init.sessionId,
               provider: init.provider,
@@ -631,14 +639,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ...(init.mode === "resume" ? { replayFrom: init.afterSequence } : {}),
               },
             });
-            socket.send(
-              JSON.stringify({
-                type: "session",
-                sessionId: init.sessionId,
-                connectionEpoch: epoch,
-                provider: init.provider,
-              }),
-            );
             if (replay)
               for (const event of replay.events)
                 socket.send(JSON.stringify({ type: "event", event, replay: true }));
