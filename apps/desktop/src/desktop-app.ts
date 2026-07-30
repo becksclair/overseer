@@ -7,13 +7,19 @@ import type {
   VoiceSettings,
 } from "@overseer/protocol";
 import {
+  assertOwningClientDeliveryFence,
+  consumeVoiceWorkStatusDeliveries,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
+  owningClientSessionSchema,
+  parseClientDeliveryControlServerMessage,
   sessionCatalogSchema,
   sessionDeletionStatusSchema,
   sessionSettingsRecordSchema,
   settingsCapabilitiesSchema,
+  voiceWorkStatusLabel,
 } from "@overseer/protocol";
+import type { OwningClientSession, VoiceWorkStatus } from "@overseer/protocol";
 import {
   activityForRealtimeEvent,
   createDesktopCommand,
@@ -49,6 +55,7 @@ const interruptButton = element<HTMLButtonElement>("#interrupt-speech");
 const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
 const activityLabel = element<HTMLElement>("#activity-label");
+const workStatusLabel = element<HTMLElement>("#work-status");
 const timeline = element<HTMLElement>("#timeline");
 const taskForm = element<HTMLFormElement>("#task-form");
 const taskInput = element<HTMLInputElement>("#task-input");
@@ -93,7 +100,9 @@ const lifecycleDialogMessage = element<HTMLElement>("#lifecycle-dialog-message")
 const lifecycleDialogError = element<HTMLElement>("#lifecycle-dialog-error");
 const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-confirm");
 
-let identity: ControlIdentity | undefined;
+let identity: OwningClientSession | undefined;
+let workStatus: VoiceWorkStatus | undefined;
+let workStatusReceiptCursor = 0;
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion:
@@ -137,6 +146,73 @@ let sessionCatalog: SessionCatalogItem[] = [];
 let renderedContextBoundaryFor: string | undefined;
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+
+function clearWorkStatus() {
+  workStatus = undefined;
+  workStatusReceiptCursor = 0;
+  workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
+}
+
+function deliveryFence(current: OwningClientSession) {
+  return {
+    voiceSessionId: current.sessionId,
+    recipientId: current.recipientId,
+    owner: current.owner,
+    connectionEpoch: current.connectionEpoch,
+    expectedThreadGeneration: current.threadGeneration,
+    expectedContextEpoch: current.contextEpoch,
+  };
+}
+
+async function sendDeliveryControl(message: unknown) {
+  const sent = await window.overseer.control.send(message);
+  if (!sent.sent) throw new Error(sent.reason ?? "Work status receipt was not sent");
+}
+
+async function acknowledgeWorkStatus(throughCursor: number) {
+  if (!identity) throw new Error("Control session is not ready");
+  await sendDeliveryControl({
+    type: "client.delivery.ack",
+    ack: {
+      ...deliveryFence(identity),
+      throughCursor,
+      receipt: "local_client",
+    },
+  });
+}
+
+async function handleWorkStatusMessage(input: unknown) {
+  if (!identity) throw new Error("Work status arrived before the control session identity");
+  const message = parseClientDeliveryControlServerMessage(input);
+  if (message.type === "client.delivery.receipt") {
+    assertOwningClientDeliveryFence(identity, message.receipt);
+    workStatusReceiptCursor = Math.max(workStatusReceiptCursor, message.receipt.throughCursor);
+    return;
+  }
+  if (message.type === "client.delivery.batch")
+    assertOwningClientDeliveryFence(identity, message.batch);
+  const deliveries =
+    message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
+  const consumed = consumeVoiceWorkStatusDeliveries(
+    workStatus,
+    identity,
+    workStatusReceiptCursor,
+    deliveries,
+  );
+  workStatus = consumed.status;
+  workStatusReceiptCursor = consumed.throughCursor;
+  workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
+  if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
+  if (consumed.blocked && message.type === "client.delivery") await readWorkStatus();
+}
+
+async function readWorkStatus() {
+  if (!identity) throw new Error("Control session is not ready");
+  await sendDeliveryControl({
+    type: "client.delivery.read",
+    request: { ...deliveryFence(identity), afterCursor: workStatusReceiptCursor },
+  });
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -634,15 +710,20 @@ window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
     if (message.type === "session") {
-      identity = {
-        sessionId: String(message.sessionId),
-        connectionEpoch: Number(message.connectionEpoch),
-      };
+      identity = owningClientSessionSchema.parse(message);
+      clearWorkStatus();
       taskInput.disabled = false;
       void loadSessionSettings().catch(showError);
+      void readWorkStatus().catch(showError);
       resolveControlReady?.();
       resolveControlReady = undefined;
       rejectControlReady = undefined;
+    } else if (
+      message.type === "client.delivery" ||
+      message.type === "client.delivery.batch" ||
+      message.type === "client.delivery.receipt"
+    ) {
+      void handleWorkStatusMessage(message).catch(showError);
     } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
@@ -854,6 +935,7 @@ async function resetSelectedSession() {
     });
   });
   clearSessionCursor(localStorage, selected.sessionId);
+  clearWorkStatus();
   clearTimeline("Session reset. Press Start voice to continue with its new empty operator thread.");
   await loadSessionCatalog();
 }
@@ -867,6 +949,7 @@ function finishLocalDeletion(scope: { kind: "session"; sessionId: string } | { k
     if (sessionSelection.sessionId === scope.sessionId)
       sessionSelection = createNewSessionSelection();
   }
+  clearWorkStatus();
   clearTimeline("History deletion completed. Start a new voice session when ready.");
 }
 
@@ -1154,6 +1237,7 @@ startButton.addEventListener("click", () => {
 newSessionButton.addEventListener("click", () => {
   if (running) return;
   sessionSelection = createNewSessionSelection();
+  clearWorkStatus();
   clearTimeline("Press Start voice to create a new session and operator thread.");
   renderSessionCatalog();
   startButton.focus();

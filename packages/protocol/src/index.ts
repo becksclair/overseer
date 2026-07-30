@@ -1474,6 +1474,160 @@ export const parseClientDeliveryControlClientMessage = (input: unknown) =>
 export const parseClientDeliveryControlServerMessage = (input: unknown) =>
   clientDeliveryControlServerMessageSchema.parse(input);
 
+export const owningClientSessionSchema = z
+  .object({
+    type: z.literal("session"),
+    sessionId: z.string().min(1),
+    connectionEpoch: z.number().int().positive(),
+    provider: providerSchema,
+    recipientId: z.string().min(1),
+    owner: sessionOwnerSchema,
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+  })
+  .strict();
+
+export type OwningClientSession = z.infer<typeof owningClientSessionSchema>;
+export type VoiceWorkStatus = {
+  voiceSessionId: string;
+  recipientId: string;
+  owner: SessionOwner;
+  connectionEpoch: number;
+  threadGeneration: number;
+  contextEpoch: number;
+  deliveryCursor: number;
+  delegationId: string;
+  taskId: string;
+  throughSourceSequence: number;
+  kind: z.infer<typeof voiceUpdateKindSchema>;
+};
+
+type OwningClientFenceValue = {
+  voiceSessionId: string;
+  recipientId: string;
+  owner: SessionOwner;
+  connectionEpoch: number;
+  threadGeneration?: number;
+  contextEpoch?: number;
+  expectedThreadGeneration?: number;
+  expectedContextEpoch?: number;
+};
+
+export function assertOwningClientDeliveryFence(
+  identity: OwningClientSession,
+  value: OwningClientFenceValue,
+): void {
+  const expectedFence = {
+    voiceSessionId: identity.sessionId,
+    recipientId: identity.recipientId,
+    owner: identity.owner,
+    connectionEpoch: identity.connectionEpoch,
+    threadGeneration: identity.threadGeneration,
+    contextEpoch: identity.contextEpoch,
+  };
+  const actualFence = {
+    voiceSessionId: value.voiceSessionId,
+    recipientId: value.recipientId,
+    owner: value.owner,
+    connectionEpoch: value.connectionEpoch,
+    threadGeneration: value.threadGeneration ?? value.expectedThreadGeneration,
+    contextEpoch: value.contextEpoch ?? value.expectedContextEpoch,
+  };
+  for (const key of Object.keys(expectedFence) as Array<keyof typeof expectedFence>)
+    if (actualFence[key] !== expectedFence[key])
+      throw new Error(`Voice work status ${key} does not match the active owning client`);
+}
+
+export function applyVoiceWorkStatusDelivery(
+  current: VoiceWorkStatus | undefined,
+  identity: OwningClientSession,
+  input: unknown,
+): { applied: boolean; status: VoiceWorkStatus | undefined; delivery: ClientDelivery } {
+  const delivery = clientDeliverySchema.parse(input);
+  assertOwningClientDeliveryFence(identity, delivery);
+  if (delivery.payload.kind !== "voice_update_batch")
+    return { applied: false, status: current, delivery };
+  if (current && delivery.cursor <= current.deliveryCursor)
+    return { applied: false, status: current, delivery };
+  const batch = delivery.payload.batch;
+  const latest = batch.updates.at(-1);
+  if (!latest) throw new Error("Voice work status delivery has no update");
+  if (current) {
+    const sameTask = current.delegationId === batch.delegationId && current.taskId === batch.taskId;
+    if (!sameTask) {
+      const accepted = batch.updates.find((update) => update.kind === "accepted");
+      if (!accepted || accepted.sourceSequence <= current.throughSourceSequence)
+        throw new Error("Voice work status changed task without a newer acceptance");
+    } else if (batch.throughSourceSequence < current.throughSourceSequence) {
+      throw new Error("Voice work status source sequence regressed");
+    }
+  }
+  return {
+    applied: true,
+    delivery,
+    status: {
+      voiceSessionId: delivery.voiceSessionId,
+      recipientId: delivery.recipientId,
+      owner: delivery.owner,
+      connectionEpoch: delivery.connectionEpoch,
+      threadGeneration: delivery.threadGeneration,
+      contextEpoch: delivery.contextEpoch,
+      deliveryCursor: delivery.cursor,
+      delegationId: batch.delegationId,
+      taskId: batch.taskId,
+      throughSourceSequence: batch.throughSourceSequence,
+      kind: latest.kind,
+    },
+  };
+}
+
+export function consumeVoiceWorkStatusDeliveries(
+  current: VoiceWorkStatus | undefined,
+  identity: OwningClientSession,
+  acknowledgedThroughCursor: number,
+  inputs: readonly unknown[],
+): {
+  status: VoiceWorkStatus | undefined;
+  throughCursor: number;
+  applied: number;
+  blocked: boolean;
+} {
+  let status = current;
+  let throughCursor = acknowledgedThroughCursor;
+  let applied = 0;
+  for (const input of inputs) {
+    const delivery = clientDeliverySchema.parse(input);
+    assertOwningClientDeliveryFence(identity, delivery);
+    if (delivery.cursor <= throughCursor) continue;
+    if (delivery.cursor !== throughCursor + 1 || delivery.payload.kind !== "voice_update_batch")
+      return { status, throughCursor, applied, blocked: true };
+    const next = applyVoiceWorkStatusDelivery(status, identity, delivery);
+    status = next.status;
+    throughCursor = delivery.cursor;
+    applied += next.applied ? 1 : 0;
+  }
+  return { status, throughCursor, applied, blocked: false };
+}
+
+export function voiceWorkStatusLabel(status: VoiceWorkStatus | undefined): string {
+  switch (status?.kind) {
+    case "accepted":
+      return "Accepted";
+    case "progress":
+      return "Working";
+    case "waiting_for_question":
+      return "Waiting for your answer";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return "No active work";
+  }
+}
+
 export type ClientDeliveryPayload = z.infer<typeof clientDeliveryPayloadSchema>;
 export type ClientDeliveryEnqueue = z.infer<typeof clientDeliveryEnqueueSchema>;
 export type ClientDeliveryRead = z.infer<typeof clientDeliveryReadSchema>;

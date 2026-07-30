@@ -138,6 +138,14 @@ summary:focus-visible {
   gap: 0.65rem;
   padding: 1.4rem 0 0.65rem;
 }
+
+.work-status {
+  margin: -0.35rem 0 0;
+  color: var(--color-text-muted);
+  font-size: 0.85rem;
+  font-weight: 650;
+  letter-spacing: 0.025em;
+}
 .orb {
   position: relative;
   width: 9rem;

@@ -3185,6 +3185,70 @@ export class Ledger {
     });
   }
 
+  voiceUpdateProjectionForEvent(event: EventEnvelope): VoiceUpdateBatch | null {
+    if (
+      !event.taskId ||
+      ![
+        "TaskAccepted",
+        "TaskProgress",
+        "TaskQuestion",
+        "TaskCompleted",
+        "TaskFailed",
+        "TaskCancelled",
+      ].includes(event.type)
+    )
+      return null;
+    const state = this.voiceProjectionTask(event.sessionId, event.taskId);
+    if (!state) return null;
+    const session = this.session(event.sessionId);
+    return this.voiceUpdateProjection({
+      voiceSessionId: event.sessionId,
+      delegationId: state.delegation_id,
+      taskId: event.taskId,
+      connectionEpoch: session.connection_epoch,
+      expectedThreadGeneration: state.thread_generation,
+      expectedContextEpoch: state.context_epoch,
+      afterSourceSequence: 0,
+    });
+  }
+
+  latestVoiceUpdateProjection(
+    voiceSessionId: string,
+    connectionEpoch: number,
+  ): VoiceUpdateBatch | null {
+    const session = this.session(voiceSessionId);
+    if (session.connection_epoch !== connectionEpoch)
+      throw new Error(
+        `Stale connection epoch ${connectionEpoch}; current epoch is ${session.connection_epoch}`,
+      );
+    const binding = this.operatorBinding(voiceSessionId);
+    if (!binding) return null;
+    const state = this.database
+      .query<VoiceProjectionTaskRow, [string, number, number]>(`
+        SELECT task.* FROM voice_projection_tasks AS task
+        WHERE task.session_id = ?
+          AND task.thread_generation = ?
+          AND task.context_epoch = ?
+        ORDER BY (
+          SELECT MAX(update_row.source_sequence)
+          FROM voice_projection_updates AS update_row
+          WHERE update_row.delegation_id = task.delegation_id
+        ) DESC
+        LIMIT 1
+      `)
+      .get(voiceSessionId, binding.threadGeneration, binding.contextEpoch);
+    if (!state) return null;
+    return this.voiceUpdateProjection({
+      voiceSessionId,
+      delegationId: state.delegation_id,
+      taskId: state.task_id,
+      connectionEpoch,
+      expectedThreadGeneration: binding.threadGeneration,
+      expectedContextEpoch: binding.contextEpoch,
+      afterSourceSequence: 0,
+    });
+  }
+
   private voiceProjectionTask(sessionId: string, taskId: string): VoiceProjectionTaskRow | null {
     return this.database
       .query<VoiceProjectionTaskRow, [string, string]>(`

@@ -226,14 +226,72 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const clients = new Map<unknown, SocketData>();
   let closed = false;
 
+  const deliverVoiceUpdate = (
+    socket: unknown,
+    data: SocketData,
+    batch: ReturnType<Ledger["voiceUpdateProjection"]>,
+  ) => {
+    if (!data.sessionId || !data.epoch || !data.owner || (socket as any).readyState !== 1) return;
+    const result = ledger.enqueueClientDelivery({
+      deliveryId: [
+        "voice-update",
+        batch.voiceSessionId,
+        batch.delegationId,
+        batch.connectionEpoch,
+        batch.throughSourceSequence,
+      ].join(":"),
+      voiceSessionId: batch.voiceSessionId,
+      recipientId: data.clientId,
+      owner: data.owner,
+      connectionEpoch: batch.connectionEpoch,
+      expectedThreadGeneration: batch.threadGeneration,
+      expectedContextEpoch: batch.contextEpoch,
+      payload: { kind: "voice_update_batch", batch },
+    });
+    if (!result.duplicate)
+      (socket as any).send(
+        JSON.stringify(
+          parseClientDeliveryControlServerMessage({
+            type: "client.delivery",
+            delivery: result.delivery,
+          }),
+        ),
+      );
+  };
+
   const publish = (event: EventEnvelope) => {
     for (const [socket, data] of clients) {
-      if (data.sessionId === event.sessionId && (socket as any).readyState === 1) {
+      if (
+        data.sessionId === event.sessionId &&
+        data.epoch === event.connectionEpoch &&
+        (socket as any).readyState === 1
+      ) {
         try {
           (socket as any).send(JSON.stringify({ type: "event", event }));
         } catch {
           /* closed concurrently */
         }
+      }
+    }
+    try {
+      const batch = ledger.voiceUpdateProjectionForEvent(event);
+      if (!batch) return;
+      const recipients = [...clients.entries()].filter(
+        ([socket, data]) =>
+          data.sessionId === batch.voiceSessionId &&
+          data.epoch === batch.connectionEpoch &&
+          data.owner !== undefined &&
+          (socket as any).readyState === 1,
+      );
+      if (recipients.length === 1) {
+        const [recipientSocket, recipientData] = recipients[0]!;
+        deliverVoiceUpdate(recipientSocket, recipientData, batch);
+      } else if (recipients.length > 1) throw new Error("Owning client connection is ambiguous");
+    } catch (error) {
+      try {
+        options.onError?.(error);
+      } catch {
+        /* diagnostics cannot overturn a durable event */
       }
     }
   };
@@ -618,6 +676,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
                 provider: init.provider,
+                recipientId: data.clientId,
+                owner: init.owner,
+                threadGeneration: ledger.operatorBinding(init.sessionId)?.threadGeneration,
+                contextEpoch: ledger.operatorBinding(init.sessionId)?.contextEpoch,
               }),
             );
             options.onSession?.({
@@ -643,6 +705,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               for (const event of replay.events)
                 socket.send(JSON.stringify({ type: "event", event, replay: true }));
             socket.send(JSON.stringify({ type: "event", event: ready }));
+            if (init.mode === "resume") {
+              const batch = ledger.latestVoiceUpdateProjection(init.sessionId, epoch);
+              if (batch) deliverVoiceUpdate(socket, data, batch);
+            }
             return;
           }
           if (

@@ -1,10 +1,12 @@
-import { PROTOCOL_VERSION, type CommandEnvelope, type Provider } from "@overseer/protocol";
+import {
+  PROTOCOL_VERSION,
+  type CommandEnvelope,
+  type OwningClientSession,
+  type Provider,
+} from "@overseer/protocol";
 import type { VoiceOrbActivity } from "./voice-orb.ts";
 
-export type ControlIdentity = {
-  sessionId: string;
-  connectionEpoch: number;
-};
+export type ControlIdentity = Pick<OwningClientSession, "sessionId" | "connectionEpoch">;
 
 export function createDesktopCommand(
   identity: ControlIdentity,

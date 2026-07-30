@@ -977,7 +977,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     } catch {
       message = undefined;
     }
-    // Owning-client deliveries are consumed by the main process and never enter renderer UI.
+    // Main consumes private Gemini snapshots; sanitized work projections continue to the renderer.
     try {
       const deliveryMessage = parseClientDeliveryControlServerMessage(message);
       const deliveries: ClientDelivery[] =
@@ -992,7 +992,15 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           throw new Error("Gemini context delivery arrived before control authentication");
         let acceptedContext = false;
         for (const delivery of deliveries) {
-          if (delivery.payload.kind !== "context_snapshot") continue;
+          if (delivery.payload.kind === "voice_update_batch") {
+            if (!event.sender.isDestroyed())
+              event.sender.send(
+                "control-message",
+                JSON.stringify({ type: "client.delivery", delivery }),
+              );
+            continue;
+          }
+          if (delivery.payload.kind !== "context_snapshot") break;
           geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
           acceptedContext = true;
           const ack = {
@@ -1010,6 +1018,17 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           };
           if (!sendGeminiControl(event.sender.id, ack))
             throw new Error("Gemini context delivery acknowledgement failed");
+          if (!event.sender.isDestroyed())
+            event.sender.send(
+              "control-message",
+              JSON.stringify({
+                type: "client.delivery.receipt",
+                receipt: {
+                  ...ack.ack,
+                  acknowledgedAt: new Date().toISOString(),
+                },
+              }),
+            );
         }
         if (acceptedContext && record.pendingGeminiSessionRaw && !event.sender.isDestroyed()) {
           event.sender.send("control-message", record.pendingGeminiSessionRaw);
@@ -1027,7 +1046,12 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           receipt.connectionEpoch !== record.identity.connectionEpoch
         )
           throw new Error("Gemini context delivery receipt is stale or mismatched");
-        geminiContextStage.validateReceipt(event.sender.id, receipt);
+        try {
+          geminiContextStage.validateReceipt(event.sender.id, receipt);
+        } catch {
+          // A receipt may acknowledge renderer-owned work-status delivery without a context snapshot.
+        }
+        if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
         return;
       }
     } catch (error) {
@@ -1156,7 +1180,11 @@ ipcMain.handle("control-send", (event, message) => {
       : message;
   const payload = JSON.stringify(outgoing);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
-  if (outgoing?.type === "ClientAck") {
+  if (
+    outgoing?.type === "ClientAck" ||
+    outgoing?.type === "client.delivery.read" ||
+    outgoing?.type === "client.delivery.ack"
+  ) {
     record.socket.send(payload);
     return { sent: true };
   }

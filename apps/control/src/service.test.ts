@@ -49,6 +49,11 @@ class SocketInbox {
       if (!type || message.type === type) return message;
     }
   }
+
+  async hasQueued(type: string, waitMs = 40): Promise<boolean> {
+    await Bun.sleep(waitMs);
+    return this.#messages.some((message) => message.type === type);
+  }
 }
 
 const command = (epoch: number, id = "cmd-1") => ({
@@ -692,7 +697,10 @@ describe("control service", () => {
         }),
       );
       const session = await inbox.next("session");
-      await inbox.next("event");
+      for (;;) {
+        const ready = await inbox.next("event");
+        if (ready.event?.type === "SessionReady" && ready.replay !== true) break;
+      }
       return { inbox, epoch: session.connectionEpoch as number };
     };
     try {
@@ -775,6 +783,344 @@ describe("control service", () => {
       resumed.inbox.socket.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("does not publish current raw events to a replaced connection epoch", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection(
+      "epoch-fenced-events",
+      "openai",
+      "desktop",
+      sessionBinding("epoch-fenced-events"),
+    );
+    const service = createControlService({ ledger, authenticate: () => true });
+    const resume = async () => {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        "x-client-id": "epoch-fenced-desktop",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "epoch-fenced-events",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      for (;;) {
+        const ready = await inbox.next("event");
+        if (ready.event?.type === "SessionReady" && ready.replay !== true) break;
+      }
+      return { inbox, epoch: session.connectionEpoch as number };
+    };
+    try {
+      const replaced = await resume();
+      const current = await resume();
+      expect(await replaced.inbox.hasQueued("event")).toBeFalse();
+      service.appendEvent("epoch-fenced-events", current.epoch, {
+        eventId: "current-secret-progress",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        taskId: "unprojected-task",
+        payload: { message: "SECRET_CURRENT_PROGRESS" },
+      });
+      expect(await current.inbox.next("event")).toMatchObject({
+        event: { payload: { message: "SECRET_CURRENT_PROGRESS" } },
+      });
+      expect(await replaced.inbox.hasQueued("event")).toBeFalse();
+      replaced.inbox.socket.close();
+      current.inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("delivers bounded work status to desktop/OpenAI and Android/Gemini owners", async () => {
+    for (const scenario of [
+      {
+        provider: "openai" as const,
+        owner: "desktop" as const,
+        sessionId: "desktop-openai-status",
+        clientId: "desktop-status-client",
+      },
+      {
+        provider: "gemini" as const,
+        owner: "android" as const,
+        sessionId: "android-gemini-status",
+        clientId: "android:status-device",
+        deviceId: "status-device",
+        credential: "status-device-credential-that-is-long-enough-for-tests",
+      },
+    ]) {
+      const ledger = new Ledger(":memory:");
+      if (scenario.deviceId && scenario.credential)
+        enrollTestDevice(ledger, scenario.deviceId, scenario.credential, "Status device");
+      ledger.startSessionConnection(
+        scenario.sessionId,
+        scenario.provider,
+        scenario.owner,
+        sessionBinding(scenario.sessionId),
+        undefined,
+        scenario.deviceId,
+      );
+      const errors: unknown[] = [];
+      const service = createControlService({
+        ledger,
+        authenticate: (request) =>
+          scenario.credential &&
+          request.headers.get("authorization") === `Bearer ${scenario.credential}`
+            ? { kind: "device" as const, deviceId: scenario.deviceId! }
+            : { kind: "admin" as const },
+        prepareSession: async () => ({
+          commit() {},
+          rollback() {},
+        }),
+        onError: (error) => errors.push(error),
+      });
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        "x-client-id": scenario.clientId,
+        ...(scenario.credential ? { authorization: `Bearer ${scenario.credential}` } : {}),
+      });
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId: scenario.sessionId,
+            provider: scenario.provider,
+            owner: scenario.owner,
+            afterSequence: 0,
+          }),
+        );
+        const session = await inbox.next();
+        expect(session).toMatchObject({ type: "session" });
+        expect(session).toMatchObject({
+          recipientId: scenario.clientId,
+          owner: scenario.owner,
+          threadGeneration: 1,
+          contextEpoch: 1,
+        });
+        await inbox.next("event");
+        const epoch = session.connectionEpoch as number;
+        const commandId = `${scenario.owner}-status-command`;
+        const taskId = `${scenario.owner}-status-task`;
+        const delegationId = `${scenario.owner}-status-delegation`;
+        ledger.commitCommand(
+          {
+            ...command(epoch, commandId),
+            sessionId: scenario.sessionId,
+            provider: scenario.provider,
+            source: scenario.owner,
+            taskId,
+          },
+          () => [
+            {
+              eventId: `${scenario.owner}-accepted`,
+              source: "operator",
+              ingestionPolicy: "eligible",
+              type: "TaskAccepted",
+              taskId,
+              payload: { title: "SECRET_ACCEPTED_TITLE" },
+            },
+          ],
+          service.publish,
+          {
+            delegationId,
+            sessionId: scenario.sessionId,
+            taskId,
+            commandId,
+            providerSessionId: `${scenario.provider}-session`,
+            providerCallId: `${scenario.provider}-call`,
+          },
+        );
+        let latest = await inbox.next("client.delivery");
+        expect(latest.delivery.payload.batch.updates.at(-1).kind).toBe("accepted");
+
+        for (let index = 0; index < 10; index += 1) {
+          ledger.appendTaskEvent(
+            commandId,
+            {
+              eventId: `${scenario.owner}-progress-${index}`,
+              source: "operator",
+              ingestionPolicy: "eligible",
+              type: "TaskProgress",
+              payload: { message: `SECRET_PROGRESS_${index}` },
+            },
+            undefined,
+            service.publish,
+          );
+          latest = await inbox.next("client.delivery");
+        }
+        expect(
+          latest.delivery.payload.batch.updates.filter(
+            (update: { kind: string }) => update.kind === "progress",
+          ),
+        ).toHaveLength(8);
+
+        ledger.appendTaskEvent(
+          commandId,
+          {
+            eventId: `${scenario.owner}-question`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskQuestion",
+            payload: {
+              questionId: "SECRET_QUESTION_ID",
+              prompt: "SECRET_QUESTION_PROMPT",
+              questions: [
+                {
+                  header: "Secret",
+                  question: "SECRET_QUESTION",
+                  options: [{ label: "Secret", description: "SECRET_OPTION" }],
+                },
+              ],
+            },
+          },
+          undefined,
+          service.publish,
+        );
+        latest = await inbox.next("client.delivery");
+        expect(latest.delivery.payload.batch.updates.at(-1).kind).toBe("waiting_for_question");
+        const deliveryCountBeforeApproval = ledger.database
+          .query<{ count: number }, [string]>(
+            "SELECT COUNT(*) AS count FROM client_deliveries WHERE session_id = ?",
+          )
+          .get(scenario.sessionId)!.count;
+        ledger.appendTaskEvent(
+          commandId,
+          {
+            eventId: `${scenario.owner}-approval`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskApprovalRequired",
+            payload: { approvalId: "SECRET_APPROVAL_ID", prompt: "SECRET_APPROVAL_PROMPT" },
+          },
+          undefined,
+          service.publish,
+        );
+        expect(
+          ledger.database
+            .query<{ count: number }, [string]>(
+              "SELECT COUNT(*) AS count FROM client_deliveries WHERE session_id = ?",
+            )
+            .get(scenario.sessionId)!.count,
+        ).toBe(deliveryCountBeforeApproval);
+
+        ledger.appendTaskEvent(
+          commandId,
+          {
+            eventId: `${scenario.owner}-terminal`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskCompleted",
+            payload: { summary: "SECRET_TERMINAL_SUMMARY" },
+          },
+          "completed",
+          service.publish,
+        );
+        latest = await inbox.next("client.delivery");
+        expect(latest.delivery.payload.batch.updates.at(-1)).toMatchObject({
+          kind: "completed",
+          terminal: true,
+        });
+        expect(JSON.stringify(latest.delivery)).not.toContain("SECRET_");
+        const throughCursor = latest.delivery.cursor as number;
+        inbox.socket.send(
+          JSON.stringify({
+            type: "client.delivery.ack",
+            ack: {
+              voiceSessionId: scenario.sessionId,
+              recipientId: scenario.clientId,
+              owner: scenario.owner,
+              connectionEpoch: epoch,
+              expectedThreadGeneration: 1,
+              expectedContextEpoch: 1,
+              throughCursor,
+              receipt: "local_client",
+            },
+          }),
+        );
+        expect(await inbox.next("client.delivery.receipt")).toMatchObject({
+          receipt: { throughCursor, receipt: "local_client" },
+        });
+        expect(errors).toEqual([]);
+
+        inbox.socket.close();
+        const resumed = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+          "x-client-id": scenario.clientId,
+          ...(scenario.credential ? { authorization: `Bearer ${scenario.credential}` } : {}),
+        });
+        resumed.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId: scenario.sessionId,
+            provider: scenario.provider,
+            owner: scenario.owner,
+            afterSequence: latest.delivery.payload.batch.throughSourceSequence,
+          }),
+        );
+        const resumedSession = await resumed.next("session");
+        await resumed.next("event");
+        const restored = await resumed.next("client.delivery");
+        expect(restored.delivery).toMatchObject({
+          connectionEpoch: resumedSession.connectionEpoch,
+          cursor: 1,
+          payload: { kind: "voice_update_batch" },
+        });
+        expect(restored.delivery.payload.batch.updates.at(-1).kind).toBe("completed");
+        resumed.socket.close();
+
+        const resetEpoch = resumedSession.connectionEpoch as number;
+        expect(
+          ledger.claimDelegationCallback(
+            delegationId,
+            scenario.sessionId,
+            `${scenario.provider}-session`,
+            `${scenario.provider}-call`,
+          ),
+        ).not.toBeNull();
+        ledger.completeDelegationCallback(
+          delegationId,
+          scenario.sessionId,
+          `${scenario.provider}-session`,
+          `${scenario.provider}-call`,
+        );
+        ledger.commitSessionReset(
+          {
+            protocolVersion: 1,
+            sessionId: scenario.sessionId,
+            provider: scenario.provider,
+            connectionEpoch: resetEpoch,
+            eventId: `${scenario.owner}-reset-event`,
+            commandId: `${scenario.owner}-reset-command`,
+            source: scenario.owner,
+            ingestionPolicy: "eligible",
+            createdAt: new Date().toISOString(),
+            type: "SessionReset",
+            payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+          },
+          {
+            ...sessionBinding(scenario.sessionId),
+            threadGeneration: 2,
+            contextEpoch: 2,
+            opencodeSessionId: `opencode-${scenario.sessionId}-reset`,
+          },
+        );
+        const resetConnection = ledger.resumeSessionConnection(
+          scenario.sessionId,
+          scenario.provider,
+          scenario.owner,
+          scenario.deviceId,
+        );
+        expect(ledger.latestVoiceUpdateProjection(scenario.sessionId, resetConnection)).toBeNull();
+      } finally {
+        inbox.socket.close();
+        await service.close();
+        ledger.close();
+      }
     }
   });
 

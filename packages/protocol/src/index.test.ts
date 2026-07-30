@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyVoiceWorkStatusDelivery,
   DEFAULT_VOICE_SETTINGS,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
@@ -21,6 +22,7 @@ import {
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  consumeVoiceWorkStatusDeliveries,
   clientDeliveryAckSchema,
   clientDeliveryBatchSchema,
   clientDeliveryEnqueueSchema,
@@ -34,6 +36,8 @@ import {
   lateOutcomeExplicitRetrievalRequestSchema,
   lateOutcomeMaterializationSchema,
   lateOutcomePresentationRequestSchema,
+  owningClientSessionSchema,
+  voiceWorkStatusLabel,
   workerReportSubmissionSchema,
 } from "./index.ts";
 
@@ -126,6 +130,137 @@ describe("owning-client delivery contract", () => {
         })),
       }),
     ).toThrow();
+  });
+
+  test("reduces only strictly fenced content-free voice work status", () => {
+    const identity = owningClientSessionSchema.parse({
+      type: "session",
+      sessionId: "voice-1",
+      connectionEpoch: 2,
+      provider: "openai",
+      recipientId: "desktop-1",
+      owner: "desktop",
+      threadGeneration: 1,
+      contextEpoch: 1,
+    });
+    const workDelivery = {
+      schemaVersion: 1 as const,
+      deliveryId: "voice-update-1",
+      voiceSessionId: identity.sessionId,
+      recipientId: identity.recipientId,
+      owner: identity.owner,
+      connectionEpoch: identity.connectionEpoch,
+      threadGeneration: identity.threadGeneration,
+      contextEpoch: identity.contextEpoch,
+      cursor: 1,
+      createdAt: "2026-07-30T08:00:00.000Z",
+      payload: {
+        kind: "voice_update_batch" as const,
+        batch: {
+          policyVersion: 1 as const,
+          voiceSessionId: identity.sessionId,
+          delegationId: "delegation-1",
+          taskId: "task-1",
+          threadGeneration: identity.threadGeneration,
+          contextEpoch: identity.contextEpoch,
+          connectionEpoch: identity.connectionEpoch,
+          afterSourceSequence: 0,
+          throughSourceSequence: 3,
+          updates: [
+            {
+              policyVersion: 1 as const,
+              voiceSessionId: identity.sessionId,
+              delegationId: "delegation-1",
+              taskId: "task-1",
+              threadGeneration: identity.threadGeneration,
+              contextEpoch: identity.contextEpoch,
+              connectionEpoch: identity.connectionEpoch,
+              sourceSequence: 1,
+              kind: "accepted" as const,
+              terminal: false,
+            },
+            {
+              policyVersion: 1 as const,
+              voiceSessionId: identity.sessionId,
+              delegationId: "delegation-1",
+              taskId: "task-1",
+              threadGeneration: identity.threadGeneration,
+              contextEpoch: identity.contextEpoch,
+              connectionEpoch: identity.connectionEpoch,
+              sourceSequence: 3,
+              kind: "progress" as const,
+              terminal: false,
+            },
+          ],
+          metrics: {
+            retainedUpdates: 2,
+            returnedUpdates: 2,
+            admittedProgress: 1,
+            coalescedProgress: 0,
+            admittedWaiting: 0,
+            coalescedWaiting: 0,
+          },
+        },
+      },
+    };
+    const applied = applyVoiceWorkStatusDelivery(undefined, identity, workDelivery);
+    expect(applied.applied).toBeTrue();
+    expect(applied.status).toMatchObject({
+      deliveryCursor: 1,
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      kind: "progress",
+    });
+    expect(voiceWorkStatusLabel(applied.status)).toBe("Working");
+    expect(JSON.stringify(applied.status)).not.toContain("message");
+    expect(applyVoiceWorkStatusDelivery(applied.status, identity, workDelivery)).toMatchObject({
+      applied: false,
+      status: applied.status,
+    });
+    expect(() =>
+      applyVoiceWorkStatusDelivery(applied.status, identity, {
+        ...workDelivery,
+        deliveryId: "cross-session",
+        voiceSessionId: "voice-2",
+        cursor: 2,
+      }),
+    ).toThrow("voiceSessionId");
+    expect(() =>
+      applyVoiceWorkStatusDelivery(applied.status, identity, {
+        ...workDelivery,
+        deliveryId: "stale-generation",
+        threadGeneration: 2,
+        cursor: 2,
+      }),
+    ).toThrow("threadGeneration");
+
+    const directGap = consumeVoiceWorkStatusDeliveries(undefined, identity, 0, [
+      { ...workDelivery, deliveryId: "voice-update-2", cursor: 2 },
+    ]);
+    expect(directGap).toMatchObject({
+      status: undefined,
+      throughCursor: 0,
+      applied: 0,
+      blocked: true,
+    });
+    const mixed = consumeVoiceWorkStatusDeliveries(undefined, identity, 0, [
+      {
+        ...workDelivery,
+        deliveryId: "late-outcome-1",
+        cursor: 1,
+        payload: {
+          kind: "late_outcome",
+          outcome: { policyVersion: 1, information: "A bounded result." },
+        },
+      },
+      { ...workDelivery, deliveryId: "voice-update-2", cursor: 2 },
+    ]);
+    expect(mixed).toMatchObject({
+      status: undefined,
+      throughCursor: 0,
+      applied: 0,
+      blocked: true,
+    });
   });
 });
 
