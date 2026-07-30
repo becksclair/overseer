@@ -75,6 +75,10 @@ run = "bun run build"
 description = "Stage an unsigned Linux package-root payload; pass --version <SemVer>"
 run = "bun run release:build"
 
+[tasks."package:flatpak:build"]
+description = "Build a private local Flatpak bundle; pass --version <SemVer>"
+run = "bun run package:flatpak:build"
+
 [tasks."daemon:dev"]
 description = "Run overseerd in this worktree on an explicitly selected port"
 run = '''

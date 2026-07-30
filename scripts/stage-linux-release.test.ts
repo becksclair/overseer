@@ -60,7 +60,11 @@ describe("stageLinuxRelease", () => {
     });
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/app/package.json"), "utf8")),
-    ).toMatchObject({ version: "0.1.0", main: "main.cjs" });
+    ).toMatchObject({
+      version: "0.1.0",
+      main: "main.cjs",
+      desktopName: "com.heliasar.overseer.desktop",
+    });
     expect(await readFile(join(output, "usr/bin/overseer"), "utf8")).toContain(
       "/usr/lib/overseer/electron/electron /usr/lib/overseer/app",
     );

@@ -19,6 +19,10 @@ const APP_ID = "com.heliasar.overseer";
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
+export function isReleaseVersion(version: string): boolean {
+  return RELEASE_VERSION.test(version);
+}
+
 export interface LinuxReleaseInputs {
   version: string;
   output: string;
@@ -74,7 +78,7 @@ async function copyFile(source: string, destination: string, mode?: number) {
 }
 
 export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
-  if (!RELEASE_VERSION.test(inputs.version)) {
+  if (!isReleaseVersion(inputs.version)) {
     throw new Error(`release version must be SemVer: ${inputs.version}`);
   }
   await Promise.all([
@@ -110,7 +114,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     await copyFile(inputs.audioWorklet, join(appRoot, "dist/gemini-audio-worklet.js"), 0o644);
     await writeFile(
       join(appRoot, "package.json"),
-      `${JSON.stringify({ name: "@overseer/desktop-release", version: inputs.version, private: true, main: "main.cjs" }, null, 2)}\n`,
+      `${JSON.stringify({ name: "@overseer/desktop-release", version: inputs.version, private: true, main: "main.cjs", desktopName: `${APP_ID}.desktop` }, null, 2)}\n`,
       { mode: 0o644 },
     );
     await copyFile(inputs.daemonExecutable, join(libRoot, "overseerd"), 0o755);

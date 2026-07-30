@@ -1,0 +1,126 @@
+#!/bin/sh
+set -eu
+
+APP_ROOT=/app/lib/overseer
+DAEMON="$APP_ROOT/overseerd"
+ELECTRON="$APP_ROOT/electron/electron"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}/overseer"
+DATA_DIR="${XDG_DATA_HOME:?XDG_DATA_HOME is required}/overseer"
+LOG="$RUNTIME_DIR/foreground.log"
+LOCK="$DATA_DIR/foreground.lock"
+
+: "${OPENAI_API_KEY:?OPENAI_API_KEY is required to start the private Overseer Flatpak}"
+
+mkdir -p "$RUNTIME_DIR" "$DATA_DIR"
+chmod 0700 "$RUNTIME_DIR" "$DATA_DIR"
+
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  echo "Overseer is already running" >&2
+  exit 0
+fi
+
+OVERSEER_CONTROL_TOKEN="$(openssl rand -hex 32)"
+export OVERSEER_CONTROL_TOKEN
+export OVERSEER_HOST=127.0.0.1
+export OVERSEER_DATABASE="$DATA_DIR/overseer.sqlite"
+
+daemon_pid=
+electron_pid=
+stop_process() {
+  pid="$1"
+  if [ -z "$pid" ]; then
+    return
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    remaining=100
+    while kill -0 "$pid" 2>/dev/null && [ "$remaining" -gt 0 ]; do
+      sleep 0.05
+      remaining=$((remaining - 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  stop_process "$electron_pid"
+  stop_process "$daemon_pid"
+  exit "$status"
+}
+
+forward_signal() {
+  signal="$1"
+  status="$2"
+  trap - HUP INT TERM
+  if [ -n "$electron_pid" ] && kill -0 "$electron_pid" 2>/dev/null; then
+    kill -"$signal" "$electron_pid" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'forward_signal HUP 129' HUP
+trap 'forward_signal INT 130' INT
+trap 'forward_signal TERM 143' TERM
+
+attempt=0
+ready=0
+while [ "$attempt" -lt 8 ]; do
+  random_port="$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')"
+  OVERSEER_PORT=$((40000 + random_port % 20000))
+  OVERSEER_CONTROL_URL="ws://127.0.0.1:$OVERSEER_PORT/v1/control"
+  export OVERSEER_PORT OVERSEER_CONTROL_URL
+
+  : >"$LOG"
+  "$DAEMON" >"$LOG" 2>&1 &
+  daemon_pid=$!
+
+  checks=0
+  while [ "$checks" -lt 20 ]; do
+    if kill -0 "$daemon_pid" 2>/dev/null &&
+      grep -Fq "overseerd listening on 127.0.0.1:$OVERSEER_PORT" "$LOG" &&
+      curl --silent --show-error --fail --connect-timeout 1 --max-time 1 \
+        "http://127.0.0.1:$OVERSEER_PORT/health" >/dev/null 2>&1 &&
+      kill -0 "$daemon_pid" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    if ! kill -0 "$daemon_pid" 2>/dev/null; then
+      break
+    fi
+    checks=$((checks + 1))
+    sleep 0.05
+  done
+  if [ "$ready" -eq 1 ]; then
+    break
+  fi
+
+  stop_process "$daemon_pid"
+  daemon_pid=
+  if ! grep -qiE 'address already in use|EADDRINUSE|port .* in use' "$LOG"; then
+    cat "$LOG" >&2
+    echo "Overseer foreground daemon failed before readiness" >&2
+    exit 1
+  fi
+  attempt=$((attempt + 1))
+done
+
+if [ "$ready" -ne 1 ]; then
+  cat "$LOG" >&2
+  echo "Overseer could not reserve a foreground daemon port" >&2
+  exit 1
+fi
+
+zypak-wrapper.sh "$ELECTRON" "$APP_ROOT/app" "$@" &
+electron_pid=$!
+set +e
+wait "$electron_pid"
+status=$?
+set -e
+electron_pid=
+exit "$status"
