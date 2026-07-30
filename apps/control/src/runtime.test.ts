@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   OpenCodeOperatorManagerContract,
   OpenCodeOperatorInterface,
@@ -11,11 +14,25 @@ import type {
 import type { ContextSnapshot, VoiceSettings } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
+
+const runtimeTemporaryDirectories: string[] = [];
+afterEach(() => {
+  for (const path of runtimeTemporaryDirectories.splice(0))
+    rmSync(path, { recursive: true, force: true });
+});
+
+function runtimeDatabasePath(): string {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
+  runtimeTemporaryDirectories.push(directory);
+  return join(directory, "overseer.sqlite");
+}
 
 class FakeOperator {
   readonly target: OperatorTarget;
   readonly client = {} as OpenCodeOperatorInterface["client"];
   readonly actions: OperatorAction[] = [];
+  readonly reconciliations = new Map<string, OperatorResult>();
   readonly #events: OperatorEvent[] = [];
   #wake: (() => void) | undefined;
 
@@ -37,8 +54,8 @@ class FakeOperator {
     return { kind: "accepted", commandId: action.commandId };
   }
 
-  async reconcile(): Promise<OperatorResult | undefined> {
-    return undefined;
+  async reconcile(commandId: string): Promise<OperatorResult | undefined> {
+    return this.reconciliations.get(commandId);
   }
 
   emit(event: OperatorEvent): void {
@@ -175,6 +192,41 @@ class DeferredPromptOperator extends FakeOperator {
     if (!this.#resolvePrompt) throw new Error("No pending prompt dispatch");
     this.#resolvePrompt(result);
     this.#resolvePrompt = undefined;
+  }
+}
+
+class DeferredReconcileOperator extends FakeOperator {
+  reconcilePending = false;
+  #resolveReconcile: ((result: OperatorResult) => void) | undefined;
+
+  override async reconcile(): Promise<OperatorResult | undefined> {
+    this.reconcilePending = true;
+    return await new Promise<OperatorResult>((resolve) => {
+      this.#resolveReconcile = resolve;
+    });
+  }
+
+  resolveReconcile(result: OperatorResult): void {
+    if (!this.#resolveReconcile) throw new Error("No pending reconciliation");
+    this.#resolveReconcile(result);
+    this.#resolveReconcile = undefined;
+    this.reconcilePending = false;
+  }
+}
+
+class IndeterminateReportOperator extends FakeOperator {
+  reconciliationCalls = 0;
+
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    this.actions.push(action);
+    if (action.kind !== "coordinator-report")
+      return { kind: "accepted", commandId: action.commandId };
+    return { kind: "indeterminate", commandId: action.commandId, reason: "ambiguous send" };
+  }
+
+  override async reconcile(): Promise<OperatorResult | undefined> {
+    this.reconciliationCalls += 1;
+    return undefined;
   }
 }
 
@@ -951,6 +1003,430 @@ describe("operator runtime", () => {
       inbox.socket.close();
     } finally {
       await runtime.close();
+    }
+  });
+
+  test("keeps one coordinator-owned child bounded, recoverable, and subordinate to the parent", async () => {
+    const path = runtimeDatabasePath();
+    let ledger = new Ledger(path);
+    const firstOperator = new FakeOperator();
+    const firstOpenAi = new FakeOpenAiRealtime();
+    const firstRuntime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(firstOperator),
+      openAiRealtime: firstOpenAi,
+    });
+    let rawCompleted: Record<string, unknown>;
+    let authentication: { workerPrincipalId: string; reportCapability: string };
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${firstRuntime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await firstRuntime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegated-parent",
+        name: "delegate_to_operator",
+        instruction: "Coordinate one bounded child project check",
+      });
+      const issued = firstRuntime.issueCoordinatorWorkerTask({
+        workerTaskId: "child-task-1",
+        workerPrincipalId: "child-principal-1",
+      });
+      authentication = {
+        workerPrincipalId: "child-principal-1",
+        reportCapability: issued.reportCapability,
+      };
+      const raw = (sequence: number, kind: string, summary: string) => ({
+        voiceSessionId: issued.task.voiceSessionId,
+        delegationId: issued.task.delegationId,
+        taskId: issued.task.taskId,
+        coordinatorOpenCodeSessionId: issued.task.coordinatorOpenCodeSessionId,
+        expectedThreadGeneration: issued.task.expectedThreadGeneration,
+        expectedContextEpoch: issued.task.expectedContextEpoch,
+        workerTaskId: issued.task.workerTaskId,
+        reportId: `child-report-${sequence}`,
+        sequence,
+        kind,
+        summary,
+        provenance: { verificationState: "not_run", artifactRefs: [] },
+      });
+
+      for (const report of [
+        raw(1, "status", "Inspecting the bounded project target"),
+        raw(2, "blocked", "The target configuration is not selected"),
+        raw(3, "decision_needed", "The coordinator must ask which target to use"),
+      ])
+        await firstRuntime.submitCoordinatorWorkerReport(report, authentication);
+      expect(firstOperator.actions.slice(1).map((action) => action.kind)).toEqual([
+        "coordinator-report",
+        "coordinator-report",
+        "coordinator-report",
+      ]);
+      expect(
+        ledger
+          .coordinatorWorkerReports("child-task-1")
+          .every((report) => report.deliveryState === "consumed"),
+      ).toBeTrue();
+
+      firstOperator.emit({
+        kind: "progress",
+        eventId: "coordinator-bounded-update",
+        sessionID: "operator-session",
+        text: "Reviewing the child report",
+      });
+      firstOperator.emit({
+        kind: "question",
+        eventId: "coordinator-question",
+        sessionID: "operator-session",
+        requestId: "coordinator-question-1",
+        prompt: "Which target should the coordinator use?",
+        questions: [
+          {
+            header: "Target",
+            question: "Which target should the coordinator use?",
+            options: [{ label: "Debug", description: "Use the debug target" }],
+          },
+        ],
+        verbatim: { privateWorkerPayload: "must-not-be-persisted" },
+      });
+      await until(() =>
+        ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskQuestion"),
+      );
+      expect(JSON.stringify(ledger.replay("voice-1", 0))).not.toContain("privateWorkerPayload");
+
+      inbox.socket.close();
+      const resumed = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const resumedSession = await resumed.type("session");
+      const liveStatus = await resumed.type("client.delivery");
+      expect(liveStatus.delivery.payload.batch.updates.at(-1).kind).toBe("waiting_for_question");
+      resumed.socket.close();
+
+      rawCompleted = raw(4, "completed", "The bounded child check passed");
+      const completed = ledger.commitCoordinatorWorkerReport(
+        encodeCoordinatorWorkerReport(rawCompleted, authentication),
+      ).report;
+      expect(ledger.claimCoordinatorWorkerReportDelivery(completed.reportId)).toBeTrue();
+      expect(
+        ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskCompleted"),
+      ).toBeFalse();
+      firstOperator.emit({
+        kind: "assistant-text",
+        eventId: "coordinator-final",
+        sessionID: "operator-session",
+        messageID: "coordinator-final-message",
+        text: "The coordinator verified the child result",
+        finalized: true,
+      });
+      firstOperator.emit({
+        kind: "completed",
+        eventId: "coordinator-idle",
+        sessionID: "operator-session",
+      });
+      await until(
+        () =>
+          ledger.coordinatorParentCompletionDeferral("voice-1", issued.task.taskId)?.eventId ===
+          "coordinator-idle",
+      );
+      await expect(
+        firstRuntime.submitCoordinatorWorkerReport(rawCompleted, {
+          ...authentication,
+          workerPrincipalId: "impersonating-child",
+        }),
+      ).rejects.toThrow("identity mismatch");
+
+      await fetch(`http://127.0.0.1:${firstRuntime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: resumedSession.connectionEpoch,
+        }),
+      });
+    } finally {
+      await firstRuntime.close();
+      ledger.close();
+    }
+
+    ledger = new Ledger(path);
+    const recoveredOperator = new DeferredReconcileOperator();
+    const recoveredRuntime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(recoveredOperator),
+    });
+    try {
+      await until(() => recoveredOperator.reconcilePending);
+      expect(
+        ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskCompleted"),
+      ).toBeFalse();
+      recoveredOperator.resolveReconcile({
+        kind: "accepted",
+        commandId: "coordinator-report:child-report-4",
+        providerMessageId: "persisted-child-report-message",
+      });
+      await until(
+        () => ledger.coordinatorWorkerReports("child-task-1").at(-1)?.deliveryState === "consumed",
+      );
+      recoveredOperator.emit({
+        kind: "assistant-text",
+        eventId: "coordinator-authoritative-synthesis",
+        sessionID: "operator-session",
+        messageID: "coordinator-authoritative-synthesis-message",
+        text: "The coordinator verified the consumed child result",
+        finalized: true,
+      });
+      expect(recoveredOperator.actions).toEqual([]);
+      await recoveredRuntime.submitCoordinatorWorkerReport(rawCompleted!, authentication!);
+      expect(recoveredOperator.actions).toEqual([]);
+      expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+      await until(() =>
+        ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskCompleted"),
+      );
+      expect(
+        ledger.coordinatorParentCompletionDeferral(
+          "voice-1",
+          ledger.coordinatorWorkerReports("child-task-1").at(-1)!.taskId,
+        ),
+      ).toBe(undefined);
+      await until(
+        () =>
+          ledger.database
+            .query<{ count: number }, []>(
+              "SELECT COUNT(*) AS count FROM late_outcome_candidates WHERE session_id = 'voice-1'",
+            )
+            .get()?.count === 1,
+      );
+
+      const recovery = await Inbox.open(`ws://127.0.0.1:${recoveredRuntime.port}/v1/control`);
+      recovery.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const recoverySession = await recovery.type("session");
+      recovery.socket.send(
+        JSON.stringify({
+          type: "client.late_outcome.retrieve",
+          request: {
+            requestId: crypto.randomUUID(),
+            voiceSessionId: "voice-1",
+            recipientId: recoverySession.recipientId,
+            owner: "desktop",
+            connectionEpoch: recoverySession.connectionEpoch,
+            expectedThreadGeneration: recoverySession.threadGeneration,
+            expectedContextEpoch: recoverySession.contextEpoch,
+          },
+        }),
+      );
+      let late = await recovery.type("client.delivery");
+      if (late.delivery.payload.kind !== "late_outcome")
+        late = await recovery.type("client.delivery");
+      expect(late.delivery.payload).toEqual({
+        kind: "late_outcome",
+        outcome: {
+          policyVersion: 1,
+          information: "The coordinator verified the consumed child result",
+        },
+      });
+      recovery.socket.close();
+    } finally {
+      await recoveredRuntime.close();
+      ledger.close();
+    }
+  });
+
+  test("bounds indeterminate coordinator report reconciliation in the current runtime", async () => {
+    const operator = new IndeterminateReportOperator();
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime: new FakeOpenAiRealtime(),
+    });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegated-parent",
+        name: "delegate_to_operator",
+        instruction: "Coordinate bounded work",
+      });
+      const issued = runtime.issueCoordinatorWorkerTask({
+        workerTaskId: "child-task-indeterminate",
+        workerPrincipalId: "child-principal-indeterminate",
+      });
+      const result = await runtime.submitCoordinatorWorkerReport(
+        {
+          voiceSessionId: issued.task.voiceSessionId,
+          delegationId: issued.task.delegationId,
+          taskId: issued.task.taskId,
+          coordinatorOpenCodeSessionId: issued.task.coordinatorOpenCodeSessionId,
+          expectedThreadGeneration: issued.task.expectedThreadGeneration,
+          expectedContextEpoch: issued.task.expectedContextEpoch,
+          workerTaskId: issued.task.workerTaskId,
+          reportId: "child-report-indeterminate",
+          sequence: 1,
+          kind: "completed",
+          summary: "Worker completed",
+          provenance: { verificationState: "passed", artifactRefs: [] },
+        },
+        {
+          workerPrincipalId: issued.task.workerPrincipalId,
+          reportCapability: issued.reportCapability,
+        },
+      );
+      expect(result.deliveryState).toBe("pending");
+      expect(operator.reconciliationCalls).toBe(3);
+      expect(
+        operator.actions.filter((action) => action.kind === "coordinator-report"),
+      ).toHaveLength(1);
+      expect(runtime.ledger.coordinatorWorkerReportDisposition(result.reportId)).toBe(
+        "delivery_indeterminate",
+      );
+      expect(
+        runtime.ledger.hasOutstandingCoordinatorWork(result.voiceSessionId, result.taskId),
+      ).toBeFalse();
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("counts the initial recovered reconciliation in the three-attempt budget", async () => {
+    const path = runtimeDatabasePath();
+    let ledger = new Ledger(path);
+    const firstRuntime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime: new FakeOpenAiRealtime(),
+    });
+    let reportId!: string;
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${firstRuntime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${firstRuntime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await firstRuntime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegated-parent",
+        name: "delegate_to_operator",
+        instruction: "Coordinate bounded work",
+      });
+      const issued = firstRuntime.issueCoordinatorWorkerTask({
+        workerTaskId: "child-task-recovered-indeterminate",
+        workerPrincipalId: "child-principal-recovered-indeterminate",
+      });
+      const committed = ledger.commitCoordinatorWorkerReport(
+        encodeCoordinatorWorkerReport(
+          {
+            voiceSessionId: issued.task.voiceSessionId,
+            delegationId: issued.task.delegationId,
+            taskId: issued.task.taskId,
+            coordinatorOpenCodeSessionId: issued.task.coordinatorOpenCodeSessionId,
+            expectedThreadGeneration: issued.task.expectedThreadGeneration,
+            expectedContextEpoch: issued.task.expectedContextEpoch,
+            workerTaskId: issued.task.workerTaskId,
+            reportId: "child-report-recovered-indeterminate",
+            sequence: 1,
+            kind: "completed",
+            summary: "Worker completed",
+            provenance: { verificationState: "passed", artifactRefs: [] },
+          },
+          {
+            workerPrincipalId: issued.task.workerPrincipalId,
+            reportCapability: issued.reportCapability,
+          },
+        ),
+      ).report;
+      reportId = committed.reportId;
+      expect(ledger.claimCoordinatorWorkerReportDelivery(reportId)).toBeTrue();
+      ledger.markCoordinatorWorkerReportDeliveryIndeterminate(reportId);
+      inbox.socket.close();
+    } finally {
+      await firstRuntime.close();
+      ledger.close();
+    }
+
+    ledger = new Ledger(path);
+    const recoveredOperator = new IndeterminateReportOperator();
+    const recoveredRuntime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(recoveredOperator),
+    });
+    try {
+      await until(
+        () => ledger.coordinatorWorkerReportDisposition(reportId) === "delivery_indeterminate",
+      );
+      expect(recoveredOperator.reconciliationCalls).toBe(3);
+      expect(
+        recoveredOperator.actions.filter((action) => action.kind === "coordinator-report"),
+      ).toEqual([]);
+      expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+    } finally {
+      await recoveredRuntime.close();
+      ledger.close();
     }
   });
 

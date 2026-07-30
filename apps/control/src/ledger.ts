@@ -9,6 +9,7 @@ import {
   CLIENT_DELIVERY_LIMITS,
   CLIENT_DELIVERY_SCHEMA_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
+  COORDINATOR_REPORT_LIMITS,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   LATE_OUTCOME_LIMITS,
@@ -81,7 +82,7 @@ import {
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 19;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -525,6 +526,13 @@ export type CoordinatorWorkerReportConsumeResult = {
   duplicate: boolean;
   report: CoordinatorWorkerReport;
 };
+export type CoordinatorParentCompletionDeferral = {
+  sessionId: string;
+  taskId: string;
+  operatorSessionId: string;
+  eventId: string;
+  deferredAt: string;
+};
 type CoordinatorWorkerTaskRow = {
   worker_task_id: string;
   session_id: string;
@@ -821,6 +829,75 @@ export class Ledger {
     if (version < 15) this.migrateAndroidEnrollment();
     if (version < 16) this.migrateAndroidSessionOwnership();
     if (version < 17) this.migrateClientDelivery();
+    if (version < 18) this.migrateCoordinatorReportDeliveryAttempts();
+    if (version < 19) this.migrateCoordinatorReportReconciliation();
+  }
+
+  private migrateCoordinatorReportReconciliation(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        ALTER TABLE coordinator_report_delivery_attempts
+          RENAME TO coordinator_report_delivery_attempts_v18;
+        CREATE TABLE coordinator_report_delivery_attempts (
+          report_id TEXT PRIMARY KEY
+            REFERENCES coordinator_worker_reports(report_id) ON DELETE CASCADE,
+          state TEXT NOT NULL CHECK (state IN ('dispatching','indeterminate','consumed')),
+          parent_event_sequence INTEGER CHECK (parent_event_sequence IS NULL OR parent_event_sequence >= 0),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO coordinator_report_delivery_attempts (
+          report_id, state, parent_event_sequence, updated_at
+        )
+        SELECT a.report_id, a.state,
+          CASE WHEN a.state = 'consumed' THEN s.last_event_sequence ELSE NULL END,
+          a.updated_at
+        FROM coordinator_report_delivery_attempts_v18 a
+        JOIN coordinator_worker_reports r ON r.report_id = a.report_id
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        JOIN sessions s ON s.session_id = t.session_id;
+        DROP TABLE coordinator_report_delivery_attempts_v18;
+        CREATE TABLE IF NOT EXISTS coordinator_report_terminal_dispositions (
+          report_id TEXT PRIMARY KEY
+            REFERENCES coordinator_worker_reports(report_id) ON DELETE CASCADE,
+          reason TEXT NOT NULL CHECK (reason IN (
+            'parent_terminal','binding_superseded','delivery_indeterminate','coalesced'
+          )),
+          fenced_at TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 19;
+      `);
+    });
+  }
+
+  private migrateCoordinatorReportDeliveryAttempts(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS coordinator_report_delivery_attempts (
+          report_id TEXT PRIMARY KEY
+            REFERENCES coordinator_worker_reports(report_id) ON DELETE CASCADE,
+          state TEXT NOT NULL CHECK (state IN ('dispatching','indeterminate','consumed')),
+          parent_event_sequence INTEGER CHECK (parent_event_sequence IS NULL OR parent_event_sequence >= 0),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS coordinator_report_terminal_dispositions (
+          report_id TEXT PRIMARY KEY
+            REFERENCES coordinator_worker_reports(report_id) ON DELETE CASCADE,
+          reason TEXT NOT NULL CHECK (reason IN (
+            'parent_terminal','binding_superseded','delivery_indeterminate','coalesced'
+          )),
+          fenced_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS coordinator_parent_completion_deferrals (
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          operator_session_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          deferred_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, task_id)
+        ) STRICT;
+        PRAGMA user_version = 18;
+      `);
+    });
   }
 
   private migrateClientDelivery(): void {
@@ -1865,7 +1942,8 @@ export class Ledger {
           UNION SELECT t.session_id
             FROM coordinator_worker_reports r
             JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
-            WHERE r.delivery_state = 'pending'
+            LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+            WHERE r.delivery_state = 'pending' AND d.report_id IS NULL
           UNION SELECT session_id FROM voice_session_settings WHERE apply_state = 'pending'
         `)
         .all()
@@ -2887,12 +2965,20 @@ export class Ledger {
               ? "cancelled"
               : undefined);
       if (state) {
+        if (state === "completed")
+          this.assertCoordinatorParentReadyToTerminateInside(dispatch.sessionId, dispatch.taskId);
+        else this.terminateCoordinatorWorkInside(dispatch.sessionId, dispatch.taskId);
         const now = new Date().toISOString();
         this.database
           .query(
             `UPDATE task_dispatches SET state=?, updated_at=?, completed_at=? WHERE command_id=?`,
           )
           .run(state, now, now, commandId);
+        this.database
+          .query(
+            `DELETE FROM coordinator_parent_completion_deferrals WHERE session_id = ? AND task_id = ?`,
+          )
+          .run(dispatch.sessionId, dispatch.taskId);
         this.database
           .query(`
             UPDATE operator_actions
@@ -3471,6 +3557,42 @@ export class Ledger {
         );
 
       const now = new Date().toISOString();
+      if (submission.kind !== "completed") {
+        const pending = this.database
+          .query<{ report_id: string }, [string]>(`
+            SELECT r.report_id
+            FROM coordinator_worker_reports r
+            LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+            WHERE r.worker_task_id = ? AND r.delivery_state = 'pending'
+              AND r.kind <> 'completed' AND d.report_id IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM coordinator_report_delivery_attempts a
+                WHERE a.report_id = r.report_id
+              )
+            ORDER BY r.sequence
+          `)
+          .all(submission.workerTaskId);
+        const overflow =
+          pending.length - COORDINATOR_REPORT_LIMITS.maxPendingNonterminalReports + 1;
+        for (const row of pending.slice(0, Math.max(0, overflow))) {
+          const deleted = this.database
+            .query(`
+              DELETE FROM coordinator_worker_reports
+              WHERE report_id = ? AND delivery_state = 'pending' AND kind <> 'completed'
+                AND NOT EXISTS (
+                  SELECT 1 FROM coordinator_report_terminal_dispositions d
+                  WHERE d.report_id = coordinator_worker_reports.report_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM coordinator_report_delivery_attempts a
+                  WHERE a.report_id = coordinator_worker_reports.report_id
+                )
+            `)
+            .run(row.report_id);
+          if (deleted.changes !== 1)
+            throw new Error(`Coordinator worker report ${row.report_id} could not be coalesced`);
+        }
+      }
       const report = coordinatorWorkerReportSchema.parse({
         policyVersion: COORDINATOR_REPORT_POLICY_VERSION,
         ...identity,
@@ -3540,6 +3662,8 @@ export class Ledger {
         `)
         .get(request.reportId, request.workerTaskId);
       if (!reportRow) throw new Error(`Unknown coordinator worker report ${request.reportId}`);
+      if (this.coordinatorWorkerReportDisposition(request.reportId))
+        throw new Error(`Coordinator worker report ${request.reportId} is fenced`);
       if (reportRow.delivery_state === "consumed")
         return { duplicate: true, report: this.mapCoordinatorWorkerReport(reportRow, taskRow) };
       const consumedAt = new Date().toISOString();
@@ -3550,6 +3674,18 @@ export class Ledger {
           WHERE report_id = ? AND delivery_state = 'pending'
         `)
         .run(consumedAt, request.reportId);
+      this.database
+        .query(`
+          UPDATE coordinator_report_delivery_attempts
+          SET state = 'consumed', parent_event_sequence = (
+            SELECT s.last_event_sequence
+            FROM coordinator_worker_reports r
+            JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+            JOIN sessions s ON s.session_id = t.session_id
+            WHERE r.report_id = ?
+          ), updated_at = ? WHERE report_id = ?
+        `)
+        .run(request.reportId, consumedAt, request.reportId);
       const consumed = this.coordinatorWorkerReportRow(request.reportId);
       if (!consumed) throw new Error(`Unknown coordinator worker report ${request.reportId}`);
       return {
@@ -3574,6 +3710,211 @@ export class Ledger {
       `)
       .all(workerTaskId)
       .map((row) => this.mapCoordinatorWorkerReport(row, task));
+  }
+
+  pendingCoordinatorWorkerReports(): CoordinatorWorkerReport[] {
+    return this.database
+      .query<CoordinatorWorkerReportRow & CoordinatorWorkerTaskRow, []>(`
+        SELECT r.*, t.*
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        JOIN operator_thread_bindings b
+          ON b.voice_session_id = t.session_id
+          AND b.opencode_session_id = t.coordinator_opencode_session_id
+          AND b.thread_generation = t.thread_generation
+          AND b.context_epoch = t.context_epoch
+          AND b.status = 'active'
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE r.delivery_state = 'pending'
+          AND d.report_id IS NULL
+        ORDER BY r.accepted_at, r.worker_task_id, r.sequence
+      `)
+      .all()
+      .map((row) => this.mapCoordinatorWorkerReport(row, row));
+  }
+
+  claimCoordinatorWorkerReportDelivery(reportId: string): boolean {
+    return this.transaction(() => {
+      const report = this.coordinatorWorkerReportRow(reportId);
+      if (!report) throw new Error(`Unknown coordinator worker report ${reportId}`);
+      if (report.delivery_state !== "pending") return false;
+      if (this.coordinatorWorkerReportDisposition(reportId)) return false;
+      return (
+        this.database
+          .query(`
+            INSERT INTO coordinator_report_delivery_attempts (
+              report_id, state, parent_event_sequence, updated_at
+            ) VALUES (?, 'dispatching', NULL, ?) ON CONFLICT(report_id) DO NOTHING
+          `)
+          .run(reportId, new Date().toISOString()).changes === 1
+      );
+    });
+  }
+
+  coordinatorWorkerReportDeliveryAttempt(
+    reportId: string,
+  ): "dispatching" | "indeterminate" | "consumed" | undefined {
+    return this.database
+      .query<{ state: "dispatching" | "indeterminate" | "consumed" }, [string]>(`
+        SELECT state FROM coordinator_report_delivery_attempts WHERE report_id = ?
+      `)
+      .get(reportId)?.state;
+  }
+
+  markCoordinatorWorkerReportDeliveryIndeterminate(reportId: string): void {
+    const changed = this.database
+      .query(`
+        UPDATE coordinator_report_delivery_attempts
+        SET state = 'indeterminate', updated_at = ?
+        WHERE report_id = ? AND state = 'dispatching'
+      `)
+      .run(new Date().toISOString(), reportId);
+    if (changed.changes !== 1)
+      throw new Error(`Coordinator report delivery ${reportId} is not dispatching`);
+  }
+
+  fenceCoordinatorWorkerReportDelivery(
+    reportId: string,
+    reason: "delivery_indeterminate" | "binding_superseded",
+  ): void {
+    this.transaction(() => this.fenceCoordinatorReportInside(reportId, reason));
+  }
+
+  coordinatorWorkerReportDisposition(reportId: string): string | undefined {
+    return this.database
+      .query<{ reason: string }, [string]>(`
+        SELECT reason FROM coordinator_report_terminal_dispositions WHERE report_id = ?
+      `)
+      .get(reportId)?.reason;
+  }
+
+  fenceSupersededCoordinatorReports(): number {
+    return this.transaction(() => {
+      const tasks = this.database
+        .query<{ worker_task_id: string; session_id: string; task_id: string }, []>(`
+          SELECT t.worker_task_id, t.session_id, t.task_id
+          FROM coordinator_worker_tasks t
+          WHERE (t.state = 'active' OR EXISTS (
+            SELECT 1 FROM coordinator_worker_reports r
+            LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+            WHERE r.worker_task_id = t.worker_task_id
+              AND r.delivery_state = 'pending' AND d.report_id IS NULL
+          )) AND NOT EXISTS (
+            SELECT 1 FROM operator_thread_bindings b
+            WHERE b.voice_session_id = t.session_id
+              AND b.opencode_session_id = t.coordinator_opencode_session_id
+              AND b.thread_generation = t.thread_generation
+              AND b.context_epoch = t.context_epoch AND b.status = 'active'
+          )
+        `)
+        .all();
+      const rows = this.database
+        .query<{ report_id: string; worker_task_id: string }, []>(`
+          SELECT r.report_id, r.worker_task_id
+          FROM coordinator_worker_reports r
+          JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+          LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+          WHERE r.delivery_state = 'pending' AND d.report_id IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM operator_thread_bindings b
+              WHERE b.voice_session_id = t.session_id
+                AND b.opencode_session_id = t.coordinator_opencode_session_id
+                AND b.thread_generation = t.thread_generation
+                AND b.context_epoch = t.context_epoch AND b.status = 'active'
+            )
+        `)
+        .all();
+      const now = new Date().toISOString();
+      for (const row of rows) {
+        this.fenceCoordinatorReportInside(row.report_id, "binding_superseded", now);
+      }
+      for (const task of tasks) {
+        this.database
+          .query(`
+            UPDATE coordinator_worker_tasks
+            SET state = 'completed', updated_at = ?, completed_at = COALESCE(completed_at, ?)
+            WHERE worker_task_id = ? AND state = 'active'
+          `)
+          .run(now, now, task.worker_task_id);
+        this.database
+          .query(`
+            DELETE FROM coordinator_parent_completion_deferrals
+            WHERE session_id = ? AND task_id = ?
+          `)
+          .run(task.session_id, task.task_id);
+      }
+      return tasks.length;
+    });
+  }
+
+  hasOutstandingCoordinatorWork(sessionId: string, taskId: string): boolean {
+    return this.coordinatorParentBlockerInside(sessionId, taskId) !== undefined;
+  }
+
+  deferCoordinatorParentCompletion(input: {
+    sessionId: string;
+    taskId: string;
+    operatorSessionId: string;
+    eventId: string;
+  }): CoordinatorParentCompletionDeferral {
+    return this.transaction(() => {
+      const dispatch = this.database
+        .query<{ found: number }, [string, string]>(`
+          SELECT 1 AS found FROM task_dispatches
+          WHERE session_id = ? AND task_id = ? AND state = 'active' LIMIT 1
+        `)
+        .get(input.sessionId, input.taskId);
+      if (dispatch === null) throw new Error("Deferred coordinator completion has no active task");
+      const binding = this.operatorBinding(input.sessionId);
+      if (!binding || binding.opencodeSessionId !== input.operatorSessionId)
+        throw new Error("Deferred coordinator completion has the wrong operator session");
+      if (!this.hasOutstandingCoordinatorWork(input.sessionId, input.taskId))
+        throw new Error("Deferred coordinator completion has no outstanding coordinator work");
+      this.database
+        .query(`
+          INSERT INTO coordinator_parent_completion_deferrals (
+            session_id, task_id, operator_session_id, event_id, deferred_at
+          ) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, task_id) DO NOTHING
+        `)
+        .run(
+          input.sessionId,
+          input.taskId,
+          input.operatorSessionId,
+          input.eventId,
+          new Date().toISOString(),
+        );
+      return this.coordinatorParentCompletionDeferral(input.sessionId, input.taskId)!;
+    });
+  }
+
+  coordinatorParentCompletionDeferral(
+    sessionId: string,
+    taskId: string,
+  ): CoordinatorParentCompletionDeferral | undefined {
+    const row = this.database
+      .query<
+        {
+          session_id: string;
+          task_id: string;
+          operator_session_id: string;
+          event_id: string;
+          deferred_at: string;
+        },
+        [string, string]
+      >(`
+        SELECT * FROM coordinator_parent_completion_deferrals
+        WHERE session_id = ? AND task_id = ?
+      `)
+      .get(sessionId, taskId);
+    return row
+      ? {
+          sessionId: row.session_id,
+          taskId: row.task_id,
+          operatorSessionId: row.operator_session_id,
+          eventId: row.event_id,
+          deferredAt: row.deferred_at,
+        }
+      : undefined;
   }
 
   /**
@@ -4170,6 +4511,92 @@ export class Ledger {
       .get(reportId);
   }
 
+  private assertCoordinatorParentReadyToTerminateInside(sessionId: string, taskId: string): void {
+    const blocker = this.coordinatorParentBlockerInside(sessionId, taskId);
+    if (blocker) throw new Error(blocker);
+  }
+
+  private fenceCoordinatorReportInside(
+    reportId: string,
+    reason: "parent_terminal" | "binding_superseded" | "delivery_indeterminate" | "coalesced",
+    fencedAt = new Date().toISOString(),
+  ): void {
+    this.database
+      .query(`
+        INSERT INTO coordinator_report_terminal_dispositions (report_id, reason, fenced_at)
+        VALUES (?, ?, ?) ON CONFLICT(report_id) DO NOTHING
+      `)
+      .run(reportId, reason, fencedAt);
+  }
+
+  private terminateCoordinatorWorkInside(sessionId: string, taskId: string): void {
+    const now = new Date().toISOString();
+    const reports = this.database
+      .query<{ report_id: string }, [string, string]>(`
+        SELECT r.report_id
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE t.session_id = ? AND t.task_id = ?
+          AND r.delivery_state = 'pending' AND d.report_id IS NULL
+      `)
+      .all(sessionId, taskId);
+    for (const report of reports)
+      this.fenceCoordinatorReportInside(report.report_id, "parent_terminal", now);
+    this.database
+      .query(`
+        UPDATE coordinator_worker_tasks
+        SET state = 'completed', updated_at = ?, completed_at = COALESCE(completed_at, ?)
+        WHERE session_id = ? AND task_id = ? AND state = 'active'
+      `)
+      .run(now, now, sessionId, taskId);
+  }
+
+  private coordinatorParentBlockerInside(sessionId: string, taskId: string): string | undefined {
+    const activeChild = this.database
+      .query<{ found: number }, [string, string]>(`
+        SELECT 1 AS found FROM coordinator_worker_tasks
+        WHERE session_id = ? AND task_id = ? AND state = 'active' LIMIT 1
+      `)
+      .get(sessionId, taskId);
+    if (activeChild !== null)
+      return "Parent task cannot terminate with outstanding coordinator child work";
+    const pendingReport = this.database
+      .query<{ found: number }, [string, string]>(`
+        SELECT 1 AS found
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE t.session_id = ? AND t.task_id = ? AND r.delivery_state = 'pending'
+          AND d.report_id IS NULL
+        LIMIT 1
+      `)
+      .get(sessionId, taskId);
+    if (pendingReport !== null)
+      return "Parent task cannot terminate before coordinator report consumption";
+    const unsynthesizedCompletion = this.database
+      .query<{ found: number }, [string, string]>(`
+        SELECT 1 AS found
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        JOIN coordinator_report_delivery_attempts a ON a.report_id = r.report_id
+        WHERE t.session_id = ? AND t.task_id = ?
+          AND r.kind = 'completed' AND r.delivery_state = 'consumed'
+          AND a.parent_event_sequence IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM session_events e
+            WHERE e.session_id = t.session_id
+              AND e.event_type = 'AssistantTurnFinal'
+              AND e.sequence > a.parent_event_sequence
+          )
+        LIMIT 1
+      `)
+      .get(sessionId, taskId);
+    if (unsynthesizedCompletion !== null)
+      return "Parent task cannot terminate before coordinator synthesis";
+    return undefined;
+  }
+
   private mapCoordinatorWorkerTask(row: CoordinatorWorkerTaskRow): DurableCoordinatorWorkerTask {
     return {
       voiceSessionId: row.session_id,
@@ -4500,6 +4927,26 @@ export class Ledger {
 
   private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
     this.assertSessionNotFrozenInside(sessionId);
+    const activeChildWork = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM coordinator_worker_tasks
+        WHERE session_id = ? AND state = 'active' LIMIT 1
+      `)
+      .get(sessionId);
+    if (activeChildWork !== null)
+      throw new Error(`${action} is blocked by outstanding coordinator child work`);
+    const pendingChildReport = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found
+        FROM coordinator_worker_reports r
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE t.session_id = ? AND r.delivery_state = 'pending'
+          AND d.report_id IS NULL LIMIT 1
+      `)
+      .get(sessionId);
+    if (pendingChildReport !== null)
+      throw new Error(`${action} is blocked by coordinator report delivery`);
     const outstanding = (
       table: "task_dispatches" | "operator_actions" | "delegation_steers",
       states: readonly string[],
@@ -4538,24 +4985,6 @@ export class Ledger {
       .get(sessionId);
     if (outstandingCallback !== null)
       throw new Error(`${action} is blocked by an outstanding delegation callback`);
-    const activeChildWork = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found FROM coordinator_worker_tasks
-        WHERE session_id = ? AND state = 'active' LIMIT 1
-      `)
-      .get(sessionId);
-    if (activeChildWork !== null)
-      throw new Error(`${action} is blocked by outstanding coordinator child work`);
-    const pendingChildReport = this.database
-      .query<{ found: number }, [string]>(`
-        SELECT 1 AS found
-        FROM coordinator_worker_reports r
-        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
-        WHERE t.session_id = ? AND r.delivery_state = 'pending' LIMIT 1
-      `)
-      .get(sessionId);
-    if (pendingChildReport !== null)
-      throw new Error(`${action} is blocked by coordinator report delivery`);
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM voice_session_settings

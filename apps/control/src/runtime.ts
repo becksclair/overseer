@@ -4,6 +4,7 @@ import {
   GEMINI_CONTROL_LIMITS,
   operatorThinkingEffortSchema,
   type CommandEnvelope,
+  type CoordinatorWorkerReport,
   type ContextSnapshot,
   type EventEnvelope,
   type GeminiControlClientMessage,
@@ -34,6 +35,10 @@ import {
   type PreparedSession,
   type SessionBootstrap,
 } from "./service.ts";
+import {
+  encodeCoordinatorWorkerReport,
+  type CoordinatorWorkerReportAuthentication,
+} from "./coordinator-worker-report.ts";
 
 type ActiveTask = TaskDispatch & { lastAssistantText?: string };
 type GeminiToolName = GeminiControlServerMessage["name"];
@@ -326,7 +331,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : {}),
       }
     : undefined;
+  const recoveredCoordinatorCompletion = recoveredTask
+    ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
+    : undefined;
   let operatorSettling = ledger.operatorSettling();
+  let coordinatorReportDelivery = Promise.resolve();
+  let deferredCoordinatorCompletion:
+    | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
+    | undefined = recoveredCoordinatorCompletion
+    ? {
+        event: {
+          kind: "completed",
+          eventId: recoveredCoordinatorCompletion.eventId,
+          sessionID: recoveredCoordinatorCompletion.operatorSessionId,
+        },
+        operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
+      }
+    : undefined;
   const abortsInFlight = new Set<string>();
   const failuresDuringAbort = new Map<
     string,
@@ -734,6 +755,76 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const events = await operator.events(abort.signal);
     startEventLoop(operator, events, abort);
     return operator;
+  };
+
+  const consumeCoordinatorReport = async (report: CoordinatorWorkerReport): Promise<void> => {
+    if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
+    const task = active;
+    if (
+      !task ||
+      task.state !== "active" ||
+      task.sessionId !== report.voiceSessionId ||
+      task.taskId !== report.taskId
+    )
+      return;
+    const operator = await operatorForSession(report.voiceSessionId);
+    if (operator.target.sessionID !== report.coordinatorOpenCodeSessionId) {
+      ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "binding_superseded");
+      replayDeferredCoordinatorCompletion();
+      return;
+    }
+    const commandId = `coordinator-report:${report.reportId}`;
+    const action: OperatorAction = {
+      kind: "coordinator-report",
+      commandId,
+      report,
+    };
+    const attempt = ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId);
+    let result: OperatorResult | undefined;
+    let reconciliationCount = 0;
+    if (attempt === "dispatching" || attempt === "indeterminate") {
+      result = await operator.reconcile(commandId, action);
+      reconciliationCount += 1;
+    } else if (ledger.claimCoordinatorWorkerReportDelivery(report.reportId))
+      result = await operator.dispatch(action);
+    else return;
+    if (!result || result.kind === "indeterminate") {
+      if (ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId) === "dispatching")
+        ledger.markCoordinatorWorkerReportDeliveryIndeterminate(report.reportId);
+      while (reconciliationCount < 3) {
+        result = await operator.reconcile(commandId, action);
+        reconciliationCount += 1;
+        if (result && result.kind !== "indeterminate") break;
+        await Promise.resolve();
+      }
+      if (!result || result.kind === "indeterminate") {
+        ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "delivery_indeterminate");
+        replayDeferredCoordinatorCompletion();
+        return;
+      }
+    }
+    if (result.kind !== "accepted") {
+      throw new Error("Coordinator rejected a sanitized worker report");
+    }
+    if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
+    ledger.consumeCoordinatorWorkerReport({
+      voiceSessionId: report.voiceSessionId,
+      delegationId: report.delegationId,
+      taskId: report.taskId,
+      coordinatorOpenCodeSessionId: report.coordinatorOpenCodeSessionId,
+      expectedThreadGeneration: report.expectedThreadGeneration,
+      expectedContextEpoch: report.expectedContextEpoch,
+      workerTaskId: report.workerTaskId,
+      workerPrincipalId: report.workerPrincipalId,
+      reportId: report.reportId,
+    });
+    replayDeferredCoordinatorCompletion();
+  };
+
+  const queueCoordinatorReport = (report: CoordinatorWorkerReport): Promise<void> => {
+    const delivery = coordinatorReportDelivery.then(() => consumeCoordinatorReport(report));
+    coordinatorReportDelivery = delivery.catch((error) => options.onError?.(error));
+    return delivery;
   };
 
   const dispatchPending = async (pending: TaskDispatch) => {
@@ -1413,9 +1504,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           taskId: undefined,
           payload: { turnId: event.messageID, text: event.text },
         });
+        replayDeferredCoordinatorCompletion();
         break;
       case "completed":
         if (task.lastAssistantText === undefined) return;
+        if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId)) {
+          const deferred = ledger.deferCoordinatorParentCompletion({
+            sessionId: task.sessionId,
+            taskId: task.taskId,
+            operatorSessionId,
+            eventId: event.eventId,
+          });
+          deferredCoordinatorCompletion ??= {
+            event: {
+              kind: "completed",
+              eventId: deferred.eventId,
+              sessionID: deferred.operatorSessionId,
+            },
+            operatorSessionId: deferred.operatorSessionId,
+          };
+          return;
+        }
         append(
           task,
           {
@@ -1450,14 +1559,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           "failed",
         );
         active = undefined;
+        deferredCoordinatorCompletion = undefined;
         break;
       case "cancelled":
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
         active = undefined;
+        deferredCoordinatorCompletion = undefined;
         ledger.setOperatorSettling(false);
         operatorSettling = false;
         break;
     }
+  }
+
+  function replayDeferredCoordinatorCompletion(): void {
+    const deferred = deferredCoordinatorCompletion;
+    const task = active;
+    if (!deferred || !task || ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
+      return;
+    handleOperatorEvent(deferred.event, deferred.operatorSessionId);
+    deferredCoordinatorCompletion = undefined;
   }
 
   if (recoveredOperatorEvents && subscribedOperator && eventAbort)
@@ -1470,6 +1590,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   for (const steer of recoveredSteers) {
     if (steer.state === "pending") void dispatchSteer(steer, false);
   }
+  if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
+  for (const report of ledger.pendingCoordinatorWorkerReports())
+    void queueCoordinatorReport(report);
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
     const terminal = ledger
@@ -1594,8 +1717,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     voiceUpdateProjection(input: unknown) {
       return ledger.voiceUpdateProjection(input);
     },
+    issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
+      const task = active;
+      if (!task || task.state !== "active")
+        throw new Error("No active coordinator task can issue child work");
+      if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
+        throw new Error("The coordinator already has outstanding child work");
+      const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+      const binding = ledger.operatorBinding(task.sessionId);
+      if (!delegation || delegation.callbackState !== "waiting_terminal" || !binding)
+        throw new Error("Active coordinator identity is incomplete");
+      return ledger.issueCoordinatorWorkerTask({
+        voiceSessionId: task.sessionId,
+        delegationId: delegation.delegationId,
+        taskId: task.taskId,
+        coordinatorOpenCodeSessionId: binding.opencodeSessionId,
+        expectedThreadGeneration: binding.threadGeneration,
+        expectedContextEpoch: binding.contextEpoch,
+        workerTaskId: input.workerTaskId,
+        workerPrincipalId: input.workerPrincipalId,
+      });
+    },
+    async submitCoordinatorWorkerReport(
+      input: unknown,
+      authentication: CoordinatorWorkerReportAuthentication,
+    ) {
+      const submission = encodeCoordinatorWorkerReport(input, authentication);
+      const committed = ledger.commitCoordinatorWorkerReport(submission);
+      if (committed.report.deliveryState === "pending")
+        await queueCoordinatorReport(committed.report);
+      return ledger
+        .coordinatorWorkerReports(committed.report.workerTaskId)
+        .find((report) => report.reportId === committed.report.reportId)!;
+    },
     handleOpenAiFunctionCall,
     async close() {
+      await coordinatorReportDelivery;
       await stopEventLoop();
       options.openAiRealtime?.closeAll();
       openAiConnections.clear();

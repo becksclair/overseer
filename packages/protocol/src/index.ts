@@ -1078,10 +1078,20 @@ export function parseGeminiControlServerMessage(input: unknown): GeminiControlSe
 /** Versioned, identity-fenced coordinator/worker report contract. */
 export const COORDINATOR_REPORT_POLICY_VERSION = 1 as const;
 export const COORDINATOR_REPORT_LIMITS = {
+  maxReportIdUtf8Bytes: 128,
   maxSummaryUtf8Bytes: 2_048,
   maxArtifactRefs: 8,
   maxArtifactRefUtf8Bytes: 256,
+  maxPendingNonterminalReports: 8,
 } as const;
+
+const coordinatorReportIdSchema = z
+  .string()
+  .min(1)
+  .superRefine((value, context) => {
+    if (utf8Length(value) > COORDINATOR_REPORT_LIMITS.maxReportIdUtf8Bytes)
+      context.addIssue({ code: "custom", message: "Report ID exceeds max UTF-8 byte length" });
+  });
 
 const coordinatorReportIdentitySchema = z
   .object({
@@ -1121,7 +1131,7 @@ const coordinatorReportKindSchema = z.enum(["status", "completed", "blocked", "d
 export const workerReportSubmissionSchema = coordinatorReportIdentitySchema
   .extend({
     reportCapability: z.string().min(32).max(128),
-    reportId: z.string().min(1),
+    reportId: coordinatorReportIdSchema,
     sequence: z.number().int().positive(),
     kind: coordinatorReportKindSchema,
     summary: z.string().trim().min(1),
@@ -1141,7 +1151,7 @@ export type WorkerReportSubmission = z.infer<typeof workerReportSubmissionSchema
 export const coordinatorWorkerReportSchema = coordinatorReportIdentitySchema
   .extend({
     policyVersion: z.literal(COORDINATOR_REPORT_POLICY_VERSION),
-    reportId: z.string().min(1),
+    reportId: coordinatorReportIdSchema,
     sequence: z.number().int().positive(),
     kind: coordinatorReportKindSchema,
     summary: z.string().min(1),
@@ -1213,7 +1223,7 @@ export const coordinatorWorkerReportSchema = coordinatorReportIdentitySchema
 export type CoordinatorWorkerReport = z.infer<typeof coordinatorWorkerReportSchema>;
 
 export const coordinatorWorkerReportConsumeSchema = coordinatorReportIdentitySchema
-  .extend({ reportId: z.string().min(1) })
+  .extend({ reportId: coordinatorReportIdSchema })
   .strict();
 export type CoordinatorWorkerReportConsume = z.infer<typeof coordinatorWorkerReportConsumeSchema>;
 

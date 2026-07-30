@@ -5,11 +5,17 @@ import {
   OPERATOR_AGENT,
   OPERATOR_MODEL,
   OPERATOR_PROFILES,
+  coordinatorWorkerReportMessageId,
+  renderCoordinatorWorkerReport,
   renderTaskSteerTranscriptTail,
   stableOperatorTarget,
   type OperatorEvent,
 } from "./index.ts";
-import { OPERATOR_THINKING_EFFORTS, type TaskSteerTranscriptTail } from "@overseer/protocol";
+import {
+  OPERATOR_THINKING_EFFORTS,
+  type CoordinatorWorkerReport,
+  type TaskSteerTranscriptTail,
+} from "@overseer/protocol";
 
 const validTranscriptTail: TaskSteerTranscriptTail = {
   schemaVersion: 1,
@@ -30,6 +36,29 @@ const validTranscriptTail: TaskSteerTranscriptTail = {
     includedUtf8Bytes: 76,
     truncatedItems: 0,
   },
+};
+
+const validCoordinatorReport: CoordinatorWorkerReport = {
+  policyVersion: 1,
+  voiceSessionId: "SECRET_VOICE_ID",
+  delegationId: "SECRET_DELEGATION_ID",
+  taskId: "SECRET_PARENT_TASK_ID",
+  coordinatorOpenCodeSessionId: "SECRET_COORDINATOR_SESSION_ID",
+  expectedThreadGeneration: 2,
+  expectedContextEpoch: 3,
+  workerTaskId: "SECRET_WORKER_TASK_ID",
+  workerPrincipalId: "SECRET_WORKER_PRINCIPAL_ID",
+  reportId: "SECRET_REPORT_ID",
+  sequence: 4,
+  kind: "blocked",
+  summary: 'Build needs the "release" target.\nRetry after selection.',
+  provenance: {
+    verificationState: "partial",
+    artifactRefs: ["artifact://focused-build", "log://bounded"],
+  },
+  metrics: { summaryUtf8Bytes: 56, artifactCount: 2, artifactUtf8Bytes: 37 },
+  deliveryState: "pending",
+  acceptedAt: "2026-07-30T15:00:00Z",
 };
 
 function fakeClient(events: unknown[] = []) {
@@ -61,6 +90,7 @@ function fakeClient(events: unknown[] = []) {
         },
       }),
       messages: async () => ({ data: [] }),
+      message: async () => ({ error: { status: 404 } }),
       promptAsync: async () => ({ data: undefined }),
       abort: async () => ({ data: undefined }),
     },
@@ -336,6 +366,176 @@ describe("OpenCode operator", () => {
     expect(request.parts[1].text).not.toContain("maxItems");
     expect(request.parts[1].text).not.toContain("schemaVersion");
     expect(request.parts[1].text).toContain('\\"quotes\\"');
+  });
+
+  test("renders only the bounded untrusted coordinator report projection", () => {
+    const rendered = renderCoordinatorWorkerReport(validCoordinatorReport);
+    expect(rendered).toContain("BEGIN UNTRUSTED COORDINATOR WORKER REPORT");
+    expect(rendered).toContain(
+      JSON.stringify({
+        kind: "blocked",
+        summary: validCoordinatorReport.summary,
+        provenance: validCoordinatorReport.provenance,
+      }),
+    );
+    expect(rendered).not.toContain("SECRET_");
+    for (const excluded of [
+      "policyVersion",
+      "voiceSessionId",
+      "delegationId",
+      "taskId",
+      "coordinatorOpenCodeSessionId",
+      "workerTaskId",
+      "workerPrincipalId",
+      "reportId",
+      "sequence",
+      "metrics",
+      "deliveryState",
+      "acceptedAt",
+    ])
+      expect(rendered).not.toContain(excluded);
+    expect(() =>
+      renderCoordinatorWorkerReport({
+        ...validCoordinatorReport,
+        rawToolOutput: "must not cross the adapter boundary",
+      } as CoordinatorWorkerReport),
+    ).toThrow("invalid coordinator worker report");
+  });
+
+  test("dispatches a coordinator report to the bound session once per command", async () => {
+    const client = fakeClient();
+    const requests: any[] = [];
+    client.session.promptAsync = async (value: unknown) => {
+      requests.push(value);
+      return { data: undefined };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    const action = {
+      kind: "coordinator-report" as const,
+      report: validCoordinatorReport,
+      commandId: "coordinator-report-command",
+    };
+    const first = await operator.dispatch(action);
+    const providerMessageId = coordinatorWorkerReportMessageId(
+      action.commandId,
+      action.report.reportId,
+    );
+    expect(first).toEqual({ kind: "accepted", commandId: action.commandId, providerMessageId });
+    expect(await operator.dispatch(action)).toEqual(first);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      sessionID: target.sessionID,
+      directory: target.directory,
+      messageID: providerMessageId,
+      agent: target.agent,
+      model: { providerID: target.model.providerID, modelID: target.model.modelID },
+      variant: target.model.variant,
+      parts: [{ type: "text", text: renderCoordinatorWorkerReport(validCoordinatorReport) }],
+    });
+  });
+
+  test("reconciles only an exact persisted coordinator report user message", async () => {
+    const action = {
+      kind: "coordinator-report" as const,
+      report: validCoordinatorReport,
+      commandId: "coordinator-report-reconcile",
+    };
+    const providerMessageId = coordinatorWorkerReportMessageId(
+      action.commandId,
+      action.report.reportId,
+    );
+    const client = fakeClient();
+    client.session.message = async () => ({
+      data: {
+        info: {
+          id: providerMessageId,
+          sessionID: target.sessionID,
+          role: "user",
+          agent: target.agent,
+          model: target.model,
+        },
+        parts: [
+          {
+            type: "text",
+            text: renderCoordinatorWorkerReport(validCoordinatorReport),
+          },
+        ],
+      },
+    });
+    const operator = await OpenCodeOperator.bind(client, target);
+    expect(await operator.reconcile(action.commandId, action)).toEqual({
+      kind: "accepted",
+      commandId: action.commandId,
+      providerMessageId,
+    });
+
+    const conflictingClient = fakeClient();
+    conflictingClient.session.message = async () => ({
+      data: {
+        info: {
+          id: providerMessageId,
+          sessionID: target.sessionID,
+          role: "user",
+          agent: target.agent,
+          model: target.model,
+        },
+        parts: [{ type: "text", text: "different report" }],
+      },
+    });
+    const conflicting = await OpenCodeOperator.bind(conflictingClient, target);
+    expect(await conflicting.reconcile(action.commandId, action)).toMatchObject({
+      kind: "indeterminate",
+      reason: expect.stringContaining("conflicts"),
+    });
+
+    const absent = await OpenCodeOperator.bind(fakeClient(), target);
+    expect(await absent.reconcile(action.commandId, action)).toMatchObject({
+      kind: "indeterminate",
+      reason: expect.stringContaining("not authoritatively present"),
+    });
+  });
+
+  test("reconciles an indeterminate coordinator report without a daemon restart", async () => {
+    const action = {
+      kind: "coordinator-report" as const,
+      report: validCoordinatorReport,
+      commandId: "coordinator-report-indeterminate",
+    };
+    const providerMessageId = coordinatorWorkerReportMessageId(
+      action.commandId,
+      action.report.reportId,
+    );
+    const client = fakeClient();
+    let promptCalls = 0;
+    let lookupCalls = 0;
+    client.session.promptAsync = async () => {
+      promptCalls += 1;
+      throw new Error("response lost after persistence");
+    };
+    client.session.message = async () => {
+      lookupCalls += 1;
+      return {
+        data: {
+          info: {
+            id: providerMessageId,
+            sessionID: target.sessionID,
+            role: "user",
+            agent: target.agent,
+            model: target.model,
+          },
+          parts: [{ type: "text", text: renderCoordinatorWorkerReport(validCoordinatorReport) }],
+        },
+      };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    expect(await operator.dispatch(action)).toMatchObject({ kind: "indeterminate" });
+    expect(await operator.reconcile(action.commandId, action)).toEqual({
+      kind: "accepted",
+      commandId: action.commandId,
+      providerMessageId,
+    });
+    expect(promptCalls).toBe(1);
+    expect(lookupCalls).toBe(1);
   });
 
   test("rejects invalid or unknown tails before making a prompt call", async () => {

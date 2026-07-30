@@ -6,6 +6,7 @@ import { replaySession } from "@overseer/session-core";
 import {
   androidEnrollmentQrSchema,
   CLIENT_DELIVERY_LIMITS,
+  COORDINATOR_REPORT_LIMITS,
   DEFAULT_VOICE_SETTINGS,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
 } from "@overseer/protocol";
@@ -662,7 +663,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(17);
+    ).toBe(19);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1004,29 +1005,15 @@ describe("SQLite ledger", () => {
     const ledger = new Ledger(":memory:");
     const epoch = startCoordinatorParent(ledger);
     const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
-    ledger.appendTaskEvent("command-1", {
-      eventId: "coordinator-parent-completed",
-      source: "operator",
-      ingestionPolicy: "eligible",
-      type: "TaskCompleted",
-      payload: { summary: "Coordinator synthesis complete" },
-    });
-    expect(
-      ledger.claimDelegationCallback(
-        "delegation-1",
-        "session-1",
-        "rtc-coordinator",
-        "call-coordinator",
-      ),
-    ).not.toBeNull();
-    expect(
-      ledger.completeDelegationCallback(
-        "delegation-1",
-        "session-1",
-        "rtc-coordinator",
-        "call-coordinator",
-      ),
-    ).not.toBeNull();
+    expect(() =>
+      ledger.appendTaskEvent("command-1", {
+        eventId: "coordinator-parent-completed-too-early",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "Coordinator synthesis complete" },
+      }),
+    ).toThrow("outstanding coordinator child work");
     expect(() =>
       ledger.commitSessionReset(
         resetCommand(epoch),
@@ -1061,12 +1048,208 @@ describe("SQLite ledger", () => {
       ...coordinatorWorkerIssue(),
       reportId: report.reportId,
     });
+    ledger.appendTaskEvent("command-1", {
+      eventId: "coordinator-parent-completed",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Coordinator synthesis complete" },
+    });
+    expect(
+      ledger.claimDelegationCallback(
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ),
+    ).not.toBeNull();
+    expect(
+      ledger.completeDelegationCallback(
+        "delegation-1",
+        "session-1",
+        "rtc-coordinator",
+        "call-coordinator",
+      ),
+    ).not.toBeNull();
     expect(
       ledger.commitSessionReset(
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ).outcome.reset,
     ).toMatchObject({ threadGeneration: 2, contextEpoch: 2 });
+    ledger.close();
+  });
+
+  test("recovers pending coordinator reports in deterministic parent order", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    const status = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability),
+    ).report;
+    const completed = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        reportId: "worker-report-completed",
+        sequence: 2,
+        kind: "completed",
+        summary: "Worker completed the bounded task",
+      }),
+    ).report;
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.pendingCoordinatorWorkerReports().map((report) => report.reportId)).toEqual([
+      status.reportId,
+      completed.reportId,
+    ]);
+    ledger.consumeCoordinatorWorkerReport({
+      ...coordinatorWorkerIssue(),
+      reportId: status.reportId,
+    });
+    expect(ledger.pendingCoordinatorWorkerReports().map((report) => report.reportId)).toEqual([
+      completed.reportId,
+    ]);
+    ledger.close();
+  });
+
+  test("atomically abandons coordinator children when the parent fails or is cancelled", () => {
+    for (const terminal of ["TaskFailed", "TaskCancelled"] as const) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+      const report = ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability),
+      ).report;
+      ledger.deferCoordinatorParentCompletion({
+        sessionId: "session-1",
+        taskId: "task-1",
+        operatorSessionId: "opencode-coordinator",
+        eventId: `deferred-${terminal}`,
+      });
+      ledger.appendTaskEvent(
+        "command-1",
+        terminal === "TaskFailed"
+          ? {
+              eventId: "parent-failed",
+              source: "operator",
+              ingestionPolicy: "eligible",
+              type: terminal,
+              payload: { code: "failed", message: "failed", retryable: false },
+            }
+          : {
+              eventId: "parent-cancelled",
+              source: "operator",
+              ingestionPolicy: "eligible",
+              type: terminal,
+              payload: {},
+            },
+      );
+      expect(ledger.coordinatorWorkerTask("worker-task-1")?.state).toBe("completed");
+      expect(ledger.coordinatorWorkerReportDisposition(report.reportId)).toBe("parent_terminal");
+      expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+      expect(ledger.hasOutstandingCoordinatorWork("session-1", "task-1")).toBeFalse();
+      expect(ledger.coordinatorParentCompletionDeferral("session-1", "task-1")).toBeUndefined();
+      expect(() =>
+        ledger.commitCoordinatorWorkerReport(
+          workerReport(issued.reportCapability, { reportId: "late-report", sequence: 2 }),
+        ),
+      ).toThrow("is completed");
+      ledger.close();
+    }
+  });
+
+  test("fences reports for superseded coordinator bindings without lifecycle blockage", () => {
+    const ledger = new Ledger(":memory:");
+    startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    const report = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability),
+    ).report;
+    ledger.database
+      .query("UPDATE operator_thread_bindings SET status = 'superseded' WHERE voice_session_id = ?")
+      .run("session-1");
+    expect(ledger.fenceSupersededCoordinatorReports()).toBe(1);
+    expect(ledger.coordinatorWorkerReportDisposition(report.reportId)).toBe("binding_superseded");
+    expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+    expect(ledger.hasOutstandingCoordinatorWork("session-1", "task-1")).toBeFalse();
+    ledger.close();
+  });
+
+  test("bounds durable nonterminal reports while reserving completion capacity", () => {
+    const ledger = new Ledger(":memory:");
+    startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    const finalSequence = 1_001;
+    for (let sequence = 1; sequence < finalSequence; sequence += 1)
+      ledger.commitCoordinatorWorkerReport(
+        workerReport(issued.reportCapability, {
+          reportId: `status-${sequence}`,
+          sequence,
+          summary: `Status ${sequence}`,
+        }),
+      );
+    const completed = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, {
+        reportId: `completed-${finalSequence}`,
+        sequence: finalSequence,
+        kind: "completed",
+        summary: "Completed",
+      }),
+    ).report;
+    expect(ledger.coordinatorWorkerReports(issued.task.workerTaskId)).toHaveLength(
+      COORDINATOR_REPORT_LIMITS.maxPendingNonterminalReports + 1,
+    );
+    expect(
+      ledger.database
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM coordinator_worker_reports WHERE worker_task_id = ?",
+        )
+        .get(issued.task.workerTaskId)?.count,
+    ).toBe(COORDINATOR_REPORT_LIMITS.maxPendingNonterminalReports + 1);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM coordinator_report_terminal_dispositions",
+        )
+        .get()?.count,
+    ).toBe(0);
+    expect(ledger.coordinatorWorkerReportDisposition("status-1")).toBeUndefined();
+    expect(ledger.pendingCoordinatorWorkerReports()).toHaveLength(
+      COORDINATOR_REPORT_LIMITS.maxPendingNonterminalReports + 1,
+    );
+    expect(ledger.pendingCoordinatorWorkerReports().at(-1)?.reportId).toBe(completed.reportId);
+    ledger.close();
+  });
+
+  test("records the synthesis boundary only when a completed report is consumed", () => {
+    const ledger = new Ledger(":memory:");
+    startCoordinatorParent(ledger);
+    const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
+    const report = ledger.commitCoordinatorWorkerReport(
+      workerReport(issued.reportCapability, { kind: "completed" }),
+    ).report;
+    expect(ledger.claimCoordinatorWorkerReportDelivery(report.reportId)).toBeTrue();
+    ledger.appendTaskEvent("command-1", {
+      eventId: "pre-consumption-final",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "pre", text: "Too early" },
+    });
+    ledger.consumeCoordinatorWorkerReport({
+      ...coordinatorWorkerIssue(),
+      reportId: report.reportId,
+    });
+    expect(ledger.hasOutstandingCoordinatorWork("session-1", "task-1")).toBeTrue();
+    ledger.appendTaskEvent("command-1", {
+      eventId: "post-consumption-final",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "post", text: "Authoritative synthesis" },
+    });
+    expect(ledger.hasOutstandingCoordinatorWork("session-1", "task-1")).toBeFalse();
     ledger.close();
   });
 
@@ -1085,7 +1268,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(17);
+    ).toBe(19);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1376,7 +1559,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(17);
+    ).toBe(19);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2329,7 +2512,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(17);
+    ).toBe(19);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")

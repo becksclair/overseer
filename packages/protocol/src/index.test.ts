@@ -579,6 +579,18 @@ describe("coordinator worker report contract", () => {
     expect(() =>
       workerReportSubmissionSchema.parse({
         ...base,
+        reportId: `${"r".repeat(COORDINATOR_REPORT_LIMITS.maxReportIdUtf8Bytes - 1)}😀`,
+      }),
+    ).toThrow("UTF-8");
+    expect(() =>
+      coordinatorWorkerReportConsumeSchema.parse({
+        ...identity,
+        reportId: `${"r".repeat(COORDINATOR_REPORT_LIMITS.maxReportIdUtf8Bytes - 1)}😀`,
+      }),
+    ).toThrow("UTF-8");
+    expect(() =>
+      workerReportSubmissionSchema.parse({
+        ...base,
         provenance: { verificationState: "passed", artifactRefs: Array(9).fill("x") },
       }),
     ).toThrow();
