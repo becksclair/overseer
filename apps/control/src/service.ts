@@ -6,6 +6,7 @@ import {
 } from "./ledger.ts";
 import type {
   CommandEnvelope,
+  ClientDeliveryEnqueue,
   EventEnvelope,
   GeminiControlClientMessage,
   GeminiControlServerMessage,
@@ -18,6 +19,8 @@ import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentTicketRequestSchema,
   parseCommandEnvelope,
+  parseClientDeliveryControlClientMessage,
+  parseClientDeliveryControlServerMessage,
   parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
   SETTINGS_CAPABILITIES,
@@ -65,6 +68,7 @@ export type GeminiEphemeralTokenRequest = {
   sessionId: string;
   connectionEpoch: number;
 };
+export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -139,6 +143,36 @@ const errorCode = (error: unknown) =>
 function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   if (value === true) return { kind: "admin" };
   return value === false ? undefined : value;
+}
+
+function handleClientDeliveryMessage(
+  ledger: Ledger,
+  socket: { send(data: string): unknown },
+  data: SocketData,
+  input: unknown,
+): void {
+  if (!data.sessionId || !data.epoch || !data.owner)
+    throw new Error("Control session is incomplete");
+  const message = parseClientDeliveryControlClientMessage(input);
+  const fence = message.type === "client.delivery.read" ? message.request : message.ack;
+  if (
+    fence.voiceSessionId !== data.sessionId ||
+    fence.recipientId !== data.clientId ||
+    fence.owner !== data.owner ||
+    fence.connectionEpoch !== data.epoch
+  )
+    throw new Error("Client delivery identity does not match the authenticated socket");
+  const response =
+    message.type === "client.delivery.read"
+      ? parseClientDeliveryControlServerMessage({
+          type: "client.delivery.batch",
+          batch: ledger.clientDeliveries(message.request),
+        })
+      : parseClientDeliveryControlServerMessage({
+          type: "client.delivery.receipt",
+          receipt: ledger.acknowledgeClientDelivery(message.ack),
+        });
+  socket.send(JSON.stringify(response));
 }
 
 function bootstrap(input: unknown): SessionBootstrap {
@@ -614,6 +648,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (
             typeof value === "object" &&
             value !== null &&
+            ((value as { type?: unknown }).type === "client.delivery.read" ||
+              (value as { type?: unknown }).type === "client.delivery.ack")
+          ) {
+            handleClientDeliveryMessage(ledger, socket, data, value);
+            return;
+          }
+          if (
+            typeof value === "object" &&
+            value !== null &&
             typeof (value as { type?: unknown }).type === "string" &&
             (value as { type: string }).type.startsWith("gemini.")
           ) {
@@ -740,6 +783,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
+      const recipients = [...clients.entries()].filter(
+        ([socket, data]) =>
+          data.sessionId === input.voiceSessionId &&
+          data.epoch === input.connectionEpoch &&
+          data.owner !== undefined &&
+          (socket as any).readyState === 1,
+      );
+      if (recipients.length !== 1)
+        throw new Error(
+          recipients.length === 0
+            ? "Owning client is not connected"
+            : "Owning client connection is ambiguous",
+        );
+      const [socket, data] = recipients[0]!;
+      const result = ledger.enqueueClientDelivery({
+        ...input,
+        recipientId: data.clientId,
+        owner: data.owner,
+      });
+      if (!result.duplicate)
+        (socket as any).send(
+          JSON.stringify(
+            parseClientDeliveryControlServerMessage({
+              type: "client.delivery",
+              delivery: result.delivery,
+            }),
+          ),
+        );
+      return result;
+    },
     hasGeminiRecipient(sessionId: string, connectionEpoch: number): boolean {
       for (const [socket, data] of clients)
         if (

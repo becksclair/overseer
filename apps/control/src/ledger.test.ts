@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
 import {
   androidEnrollmentQrSchema,
+  CLIENT_DELIVERY_LIMITS,
   DEFAULT_VOICE_SETTINGS,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
 } from "@overseer/protocol";
@@ -106,6 +107,35 @@ function snapshotRequest(
   return {
     snapshotId: "snapshot-1",
     voiceSessionId: "session-1",
+    connectionEpoch,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    ...overrides,
+  };
+}
+
+function clientDeliveryRequest(connectionEpoch: number, overrides: Record<string, unknown> = {}) {
+  return {
+    deliveryId: "delivery-1",
+    voiceSessionId: "session-1",
+    recipientId: "desktop-client-1",
+    owner: "desktop",
+    connectionEpoch,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+    payload: {
+      kind: "late_outcome",
+      outcome: { policyVersion: 1, information: "The result is ready." },
+    },
+    ...overrides,
+  };
+}
+
+function clientDeliveryFence(connectionEpoch: number, overrides: Record<string, unknown> = {}) {
+  return {
+    voiceSessionId: "session-1",
+    recipientId: "desktop-client-1",
+    owner: "desktop",
     connectionEpoch,
     expectedThreadGeneration: 1,
     expectedContextEpoch: 1,
@@ -632,7 +662,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(16);
+    ).toBe(17);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1055,7 +1085,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(16);
+    ).toBe(17);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1337,7 +1367,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(16);
+    ).toBe(17);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2290,7 +2320,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(16);
+    ).toBe(17);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -3007,6 +3037,169 @@ describe("SQLite ledger", () => {
     expect(ledger.claimDelegationSteer("steer-5")?.state).toBe("dispatching");
     expect(ledger.recoverDelegationSteers()[0]?.state).toBe("indeterminate");
     expect(ledger.claimDelegationSteer("steer-5")).toBeNull();
+    ledger.close();
+  });
+
+  test("persists fenced owning-client deliveries and only local receipt state", () => {
+    const path = databasePath();
+    const ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-delivery"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const request = clientDeliveryRequest(epoch);
+    const first = ledger.enqueueClientDelivery(request);
+    expect(first).toMatchObject({ duplicate: false, delivery: { cursor: 1 } });
+    expect(ledger.enqueueClientDelivery(request)).toMatchObject({
+      duplicate: true,
+      delivery: { cursor: 1 },
+    });
+    expect(
+      ledger.clientDeliveries({
+        ...clientDeliveryFence(epoch),
+        afterCursor: 0,
+      }),
+    ).toMatchObject({ throughCursor: 1, deliveries: [{ deliveryId: "delivery-1" }] });
+    const receipt = ledger.acknowledgeClientDelivery({
+      ...clientDeliveryFence(epoch),
+      throughCursor: 1,
+      receipt: "local_client",
+    });
+    expect(receipt).toMatchObject({ throughCursor: 1, receipt: "local_client" });
+    expect(receipt).not.toHaveProperty("providerConsumed");
+    expect(
+      ledger.clientDeliveries({
+        ...clientDeliveryFence(epoch),
+        afterCursor: 0,
+      }),
+    ).toMatchObject({ acknowledgedThroughCursor: 1, throughCursor: 1, deliveries: [] });
+    ledger.close();
+
+    const recovered = new Ledger(path);
+    expect(recovered.enqueueClientDelivery(request)).toMatchObject({
+      duplicate: true,
+      delivery: { cursor: 1 },
+    });
+    expect(
+      recovered.acknowledgeClientDelivery({
+        ...clientDeliveryFence(epoch),
+        throughCursor: 1,
+        receipt: "local_client",
+      }),
+    ).toEqual(receipt);
+    const nextEpoch = recovered.resumeSessionConnection("session-1", "openai", "desktop");
+    recovered.enqueueClientDelivery(
+      clientDeliveryRequest(nextEpoch, { deliveryId: "delivery-next-epoch" }),
+    );
+    recovered.acknowledgeClientDelivery({
+      ...clientDeliveryFence(nextEpoch),
+      throughCursor: 1,
+      receipt: "local_client",
+    });
+    expect(
+      recovered.database
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM client_delivery_receipts WHERE session_id = 'session-1'",
+        )
+        .get()?.count,
+    ).toBe(2);
+    recovered.close();
+  });
+
+  test("rejects cross-owner, stale generation, context, connection, and invalid receipt fences", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-delivery"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    for (const [overrides, message] of [
+      [{ owner: "android", recipientId: "android:device-1" }, "owner mismatch"],
+      [{ expectedThreadGeneration: 2 }, "thread generation"],
+      [{ expectedContextEpoch: 2 }, "context epoch"],
+      [{ connectionEpoch: epoch + 1 }, "Stale connection epoch"],
+    ] as const)
+      expect(() => ledger.enqueueClientDelivery(clientDeliveryRequest(epoch, overrides))).toThrow(
+        message,
+      );
+    ledger.enqueueClientDelivery(clientDeliveryRequest(epoch));
+    expect(() =>
+      ledger.acknowledgeClientDelivery({
+        ...clientDeliveryFence(epoch),
+        throughCursor: 2,
+        receipt: "local_client",
+      }),
+    ).toThrow("Invalid client delivery acknowledgement");
+    const nextEpoch = ledger.resumeSessionConnection("session-1", "openai", "desktop");
+    expect(() =>
+      ledger.acknowledgeClientDelivery({
+        ...clientDeliveryFence(epoch),
+        throughCursor: 1,
+        receipt: "local_client",
+      }),
+    ).toThrow("Stale connection epoch");
+    expect(
+      ledger.enqueueClientDelivery(
+        clientDeliveryRequest(nextEpoch, { deliveryId: "delivery-new-connection" }),
+      ).delivery.cursor,
+    ).toBe(1);
+    ledger.close();
+  });
+
+  test("bounds unacknowledged owning-client deliveries per connection", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-delivery"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    for (let index = 0; index < CLIENT_DELIVERY_LIMITS.maxPendingPerConnection; index += 1)
+      ledger.enqueueClientDelivery(
+        clientDeliveryRequest(epoch, { deliveryId: `delivery-${index}` }),
+      );
+    expect(() =>
+      ledger.enqueueClientDelivery(clientDeliveryRequest(epoch, { deliveryId: "delivery-over" })),
+    ).toThrow("pending bound");
+    expect(
+      ledger.clientDeliveries({
+        ...clientDeliveryFence(epoch),
+        afterCursor: 0,
+      }).deliveries,
+    ).toHaveLength(CLIENT_DELIVERY_LIMITS.maxBatch);
+    ledger.close();
+  });
+
+  test("binds Android deliveries to the session's enrolled-device identity", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "android-session",
+      "gemini",
+      "android",
+      operatorBinding("android-session", "opencode-android-delivery"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-1",
+    );
+    const request = {
+      ...clientDeliveryRequest(epoch),
+      voiceSessionId: "android-session",
+      owner: "android",
+      recipientId: "android:device-1",
+    };
+    expect(ledger.enqueueClientDelivery(request).delivery.recipientId).toBe("android:device-1");
+    expect(() =>
+      ledger.enqueueClientDelivery({
+        ...request,
+        deliveryId: "delivery-wrong-device",
+        recipientId: "android:device-2",
+      }),
+    ).toThrow("owning Android device");
     ledger.close();
   });
 

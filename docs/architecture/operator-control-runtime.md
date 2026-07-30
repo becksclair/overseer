@@ -136,6 +136,16 @@ Each retained update carries only the policy version, `delegationId`, `taskId`, 
 
 This core slice exposes the bounded reader only through the daemon runtime. It does not yet deliver updates to a provider, desktop, or Android consumer, and therefore makes no live update-presentation claim. Provider-call correlation and terminal function-call output continue through the existing delegation callback path rather than entering the projection.
 
+### Authenticated owning-client delivery
+
+The shared delivery prerequisite is implemented as a separate durable V1 ledger and authenticated control-WebSocket contract. It accepts only the three already established bounded payload schemas: a frozen `context_snapshot`, a `voice_update_batch`, or a normalized `late_outcome`. It is not an event authority, provider transport, presentation policy, semantic relevance evaluator, or UI feature.
+
+Every enqueue, read, and acknowledgement is fenced by the authenticated recipient ID, current session owner, voice-session ID, active thread generation, context epoch, and connection epoch. Android recipient identity is derived from the owning enrolled device; desktop identity is the stable authenticated control client ID. The daemon derives recipient and owner when enqueueing and rejects caller-provided socket identities that do not match the authenticated connection. A delivery ID is idempotent only for the byte-equivalent payload and fence; reuse with another identity or payload fails closed.
+
+Delivery cursors are monotonic within one recipient/session/connection tuple. At most 32 records may remain unacknowledged for that tuple, and one read returns at most 16 in strict cursor order. A cumulative acknowledgement cannot advance beyond an allocated cursor. It persists a receipt tagged literally `local_client`, marks only those local delivery records acknowledged, and says nothing about provider admission, Gemini history consumption, semantic relevance, UI rendering, context injection, notification, or speech.
+
+A new control connection receives a new epoch and a new cursor space. Records and receipts from an earlier connection remain durable for audit/idempotency but are fenced from reads and acknowledgements on the replacement connection; a producer must deliberately enqueue a new current-epoch delivery from its authoritative frozen source. This is the infrastructure reconnect contract, not automatic replay. Gemini fresh-call reconstruction, live voice-update consumption, and late-outcome presentation remain separate product slices.
+
 The terminal UI/reconnect projection is derived atomically from the durable terminal event. It is not another provider commentary update. Provider delivery is finalized answer → terminal commit/projection → exactly one still-valid-call callback.
 
 Cancellation, approval replies, and question answers use a second durable action outbox. They are committed as `pending`, claimed as `dispatching` before the SDK call, resumed only while provably pending, and quarantined as `indeterminate` after an interrupted attempt. A terminal task event atomically closes any remaining control actions for that task.

@@ -1335,3 +1335,155 @@ export const lateOutcomeMaterializationSchema = z
   });
 export type LateOutcomeMaterialization = z.infer<typeof lateOutcomeMaterializationSchema>;
 export type LateOutcomeDecisionReason = z.infer<typeof lateOutcomeDecisionReasonSchema>;
+
+export const CLIENT_DELIVERY_SCHEMA_VERSION = 1 as const;
+export const CLIENT_DELIVERY_LIMITS = {
+  maxPendingPerConnection: 32,
+  maxBatch: 16,
+} as const;
+
+export const clientDeliveryPayloadSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("context_snapshot"), snapshot: contextSnapshotSchema }).strict(),
+  z.object({ kind: z.literal("voice_update_batch"), batch: voiceUpdateBatchSchema }).strict(),
+  z.object({ kind: z.literal("late_outcome"), outcome: lateOutcomeMaterializationSchema }).strict(),
+]);
+
+const clientDeliveryFenceSchema = z
+  .object({
+    voiceSessionId: z.string().min(1),
+    recipientId: z.string().min(1),
+    owner: sessionOwnerSchema,
+    connectionEpoch: z.number().int().positive(),
+    expectedThreadGeneration: z.number().int().positive(),
+    expectedContextEpoch: z.number().int().positive(),
+  })
+  .strict();
+
+export const clientDeliveryEnqueueSchema = clientDeliveryFenceSchema
+  .extend({
+    deliveryId: z.string().min(1),
+    payload: clientDeliveryPayloadSchema,
+  })
+  .strict();
+
+export const clientDeliveryReadSchema = clientDeliveryFenceSchema
+  .extend({ afterCursor: z.number().int().nonnegative() })
+  .strict();
+
+export const clientDeliverySchema = z
+  .object({
+    schemaVersion: z.literal(CLIENT_DELIVERY_SCHEMA_VERSION),
+    deliveryId: z.string().min(1),
+    voiceSessionId: z.string().min(1),
+    recipientId: z.string().min(1),
+    owner: sessionOwnerSchema,
+    connectionEpoch: z.number().int().positive(),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    cursor: z.number().int().positive(),
+    payload: clientDeliveryPayloadSchema,
+    createdAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export const clientDeliveryBatchSchema = z
+  .object({
+    schemaVersion: z.literal(CLIENT_DELIVERY_SCHEMA_VERSION),
+    voiceSessionId: z.string().min(1),
+    recipientId: z.string().min(1),
+    owner: sessionOwnerSchema,
+    connectionEpoch: z.number().int().positive(),
+    threadGeneration: z.number().int().positive(),
+    contextEpoch: z.number().int().positive(),
+    afterCursor: z.number().int().nonnegative(),
+    acknowledgedThroughCursor: z.number().int().nonnegative(),
+    throughCursor: z.number().int().nonnegative(),
+    deliveries: z.array(clientDeliverySchema).max(CLIENT_DELIVERY_LIMITS.maxBatch),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    for (const [index, delivery] of value.deliveries.entries()) {
+      for (const identity of [
+        "voiceSessionId",
+        "recipientId",
+        "owner",
+        "connectionEpoch",
+        "threadGeneration",
+        "contextEpoch",
+      ] as const)
+        if (delivery[identity] !== value[identity])
+          context.addIssue({
+            code: "custom",
+            message: `Client delivery ${identity} does not match its batch`,
+            path: ["deliveries", index, identity],
+          });
+      if (delivery.cursor <= value.afterCursor)
+        context.addIssue({
+          code: "custom",
+          message: "Client delivery is not after the requested cursor",
+          path: ["deliveries", index, "cursor"],
+        });
+      if (index > 0 && delivery.cursor <= value.deliveries[index - 1]!.cursor)
+        context.addIssue({
+          code: "custom",
+          message: "Client deliveries must be strictly cursor ordered",
+          path: ["deliveries", index, "cursor"],
+        });
+    }
+    const newest = value.deliveries.at(-1)?.cursor ?? value.afterCursor;
+    if (
+      value.throughCursor !== Math.max(value.afterCursor, value.acknowledgedThroughCursor, newest)
+    )
+      context.addIssue({
+        code: "custom",
+        message: "Client delivery through cursor does not match returned content",
+        path: ["throughCursor"],
+      });
+  });
+
+export const clientDeliveryAckSchema = clientDeliveryFenceSchema
+  .extend({
+    throughCursor: z.number().int().positive(),
+    receipt: z.literal("local_client"),
+  })
+  .strict();
+
+export const clientDeliveryReceiptSchema = clientDeliveryFenceSchema
+  .extend({
+    throughCursor: z.number().int().positive(),
+    receipt: z.literal("local_client"),
+    acknowledgedAt: z.iso.datetime({ offset: true }),
+  })
+  .strict();
+
+export const clientDeliveryControlClientMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("client.delivery.read"), request: clientDeliveryReadSchema }).strict(),
+  z.object({ type: z.literal("client.delivery.ack"), ack: clientDeliveryAckSchema }).strict(),
+]);
+
+export const clientDeliveryControlServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("client.delivery"), delivery: clientDeliverySchema }).strict(),
+  z.object({ type: z.literal("client.delivery.batch"), batch: clientDeliveryBatchSchema }).strict(),
+  z
+    .object({ type: z.literal("client.delivery.receipt"), receipt: clientDeliveryReceiptSchema })
+    .strict(),
+]);
+
+export const parseClientDeliveryControlClientMessage = (input: unknown) =>
+  clientDeliveryControlClientMessageSchema.parse(input);
+export const parseClientDeliveryControlServerMessage = (input: unknown) =>
+  clientDeliveryControlServerMessageSchema.parse(input);
+
+export type ClientDeliveryPayload = z.infer<typeof clientDeliveryPayloadSchema>;
+export type ClientDeliveryEnqueue = z.infer<typeof clientDeliveryEnqueueSchema>;
+export type ClientDeliveryRead = z.infer<typeof clientDeliveryReadSchema>;
+export type ClientDelivery = z.infer<typeof clientDeliverySchema>;
+export type ClientDeliveryBatch = z.infer<typeof clientDeliveryBatchSchema>;
+export type ClientDeliveryAck = z.infer<typeof clientDeliveryAckSchema>;
+export type ClientDeliveryReceipt = z.infer<typeof clientDeliveryReceiptSchema>;
+export type ClientDeliveryControlClientMessage = z.infer<
+  typeof clientDeliveryControlClientMessageSchema
+>;
+export type ClientDeliveryControlServerMessage = z.infer<
+  typeof clientDeliveryControlServerMessageSchema
+>;

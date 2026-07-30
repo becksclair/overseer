@@ -6,6 +6,8 @@ import {
   DEFAULT_VOICE_SETTINGS,
   ANDROID_ENROLLMENT_TTL_MS,
   ANDROID_ENROLLMENT_VERSION,
+  CLIENT_DELIVERY_LIMITS,
+  CLIENT_DELIVERY_SCHEMA_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
   CONTEXT_SNAPSHOT_LIMITS,
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
@@ -16,6 +18,12 @@ import {
   VOICE_UPDATE_POLICY_VERSION,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
+  clientDeliveryAckSchema,
+  clientDeliveryBatchSchema,
+  clientDeliveryEnqueueSchema,
+  clientDeliveryReadSchema,
+  clientDeliveryReceiptSchema,
+  clientDeliverySchema,
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
@@ -46,6 +54,12 @@ import {
   type CoordinatorWorkerTaskIssue,
   type ContextSnapshot,
   type ContextSnapshotRequest,
+  type ClientDelivery,
+  type ClientDeliveryAck,
+  type ClientDeliveryBatch,
+  type ClientDeliveryEnqueue,
+  type ClientDeliveryRead,
+  type ClientDeliveryReceipt,
   type LateOutcomeCandidate,
   type LateOutcomeDecisionReason,
   type LateOutcomeExplicitRetrievalRequest,
@@ -65,7 +79,7 @@ import {
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -193,6 +207,36 @@ type SessionCatalogRow = {
 
 type SessionAuthorizationRow = {
   android_device_id: string | null;
+};
+
+type ClientDeliverySessionRow = {
+  owner: SessionOwner;
+  android_device_id: string | null;
+  connection_epoch: number;
+};
+
+type ClientDeliveryRow = {
+  delivery_id: string;
+  session_id: string;
+  recipient_id: string;
+  owner: SessionOwner;
+  connection_epoch: number;
+  thread_generation: number;
+  context_epoch: number;
+  cursor: number;
+  payload_json: string;
+  created_at: string;
+};
+
+type ClientDeliveryReceiptRow = {
+  session_id: string;
+  recipient_id: string;
+  owner: SessionOwner;
+  connection_epoch: number;
+  thread_generation: number;
+  context_epoch: number;
+  through_cursor: number;
+  acknowledged_at: string;
 };
 
 type CurrentAndroidSessionRow = {
@@ -774,6 +818,44 @@ export class Ledger {
     if (version < 14) this.migrateConfirmedDeletion();
     if (version < 15) this.migrateAndroidEnrollment();
     if (version < 16) this.migrateAndroidSessionOwnership();
+    if (version < 17) this.migrateClientDelivery();
+  }
+
+  private migrateClientDelivery(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS client_deliveries (
+          delivery_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          recipient_id TEXT NOT NULL,
+          owner TEXT NOT NULL CHECK (owner IN ('desktop','android')),
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          cursor INTEGER NOT NULL CHECK (cursor > 0),
+          kind TEXT NOT NULL CHECK (kind IN ('context_snapshot','voice_update_batch','late_outcome')),
+          payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
+          created_at TEXT NOT NULL,
+          acknowledged_at TEXT,
+          UNIQUE (session_id, recipient_id, connection_epoch, cursor)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS client_deliveries_pending
+          ON client_deliveries(session_id, recipient_id, connection_epoch, cursor)
+          WHERE acknowledged_at IS NULL;
+        CREATE TABLE IF NOT EXISTS client_delivery_receipts (
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          recipient_id TEXT NOT NULL,
+          owner TEXT NOT NULL CHECK (owner IN ('desktop','android')),
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          through_cursor INTEGER NOT NULL CHECK (through_cursor > 0),
+          acknowledged_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, recipient_id, connection_epoch)
+        ) STRICT, WITHOUT ROWID;
+        PRAGMA user_version = 17;
+      `);
+    });
   }
 
   private migrateAndroidSessionOwnership(): void {
@@ -4842,6 +4924,199 @@ export class Ledger {
     });
   }
 
+  enqueueClientDelivery(input: unknown): { duplicate: boolean; delivery: ClientDelivery } {
+    const request = clientDeliveryEnqueueSchema.parse(input);
+    return this.transaction(() => {
+      const binding = this.assertClientDeliveryFence(request);
+      this.assertClientDeliveryPayload(request, binding);
+      const existing = this.database
+        .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
+        .get(request.deliveryId);
+      if (existing) {
+        const delivery = this.mapClientDelivery(existing);
+        if (
+          delivery.voiceSessionId !== request.voiceSessionId ||
+          delivery.recipientId !== request.recipientId ||
+          delivery.owner !== request.owner ||
+          delivery.connectionEpoch !== request.connectionEpoch ||
+          delivery.threadGeneration !== request.expectedThreadGeneration ||
+          delivery.contextEpoch !== request.expectedContextEpoch ||
+          JSON.stringify(delivery.payload) !== JSON.stringify(request.payload)
+        )
+          throw new Error(`Client delivery ID ${request.deliveryId} was reused`);
+        return { duplicate: true, delivery };
+      }
+      const pending = this.database
+        .query<{ count: number }, [string, string, number]>(`
+          SELECT COUNT(*) AS count FROM client_deliveries
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+            AND acknowledged_at IS NULL
+        `)
+        .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.count;
+      if ((pending ?? 0) >= CLIENT_DELIVERY_LIMITS.maxPendingPerConnection)
+        throw new Error("Client delivery pending bound reached");
+      const cursor =
+        (this.database
+          .query<{ cursor: number }, [string, string, number]>(`
+            SELECT COALESCE(MAX(cursor), 0) AS cursor FROM client_deliveries
+            WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+          `)
+          .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.cursor ?? 0) +
+        1;
+      const createdAt = new Date().toISOString();
+      const delivery = clientDeliverySchema.parse({
+        schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+        deliveryId: request.deliveryId,
+        voiceSessionId: request.voiceSessionId,
+        recipientId: request.recipientId,
+        owner: request.owner,
+        connectionEpoch: request.connectionEpoch,
+        threadGeneration: binding.threadGeneration,
+        contextEpoch: binding.contextEpoch,
+        cursor,
+        payload: request.payload,
+        createdAt,
+      });
+      this.database
+        .query(`
+          INSERT INTO client_deliveries (
+            delivery_id, session_id, recipient_id, owner, connection_epoch,
+            thread_generation, context_epoch, cursor, kind, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          delivery.deliveryId,
+          delivery.voiceSessionId,
+          delivery.recipientId,
+          delivery.owner,
+          delivery.connectionEpoch,
+          delivery.threadGeneration,
+          delivery.contextEpoch,
+          delivery.cursor,
+          delivery.payload.kind,
+          JSON.stringify(delivery.payload),
+          delivery.createdAt,
+        );
+      return { duplicate: false, delivery };
+    });
+  }
+
+  clientDeliveries(input: unknown): ClientDeliveryBatch {
+    const request = clientDeliveryReadSchema.parse(input);
+    const binding = this.assertClientDeliveryFence(request);
+    const receipt = this.database
+      .query<ClientDeliveryReceiptRow, [string, string, number]>(`
+        SELECT * FROM client_delivery_receipts
+        WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+      `)
+      .get(request.voiceSessionId, request.recipientId, request.connectionEpoch);
+    const acknowledgedThroughCursor =
+      receipt &&
+      receipt.owner === request.owner &&
+      receipt.connection_epoch === request.connectionEpoch &&
+      receipt.thread_generation === binding.threadGeneration &&
+      receipt.context_epoch === binding.contextEpoch
+        ? receipt.through_cursor
+        : 0;
+    const deliveries = this.database
+      .query<ClientDeliveryRow, [string, string, number, number, number]>(`
+        SELECT * FROM client_deliveries
+        WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+          AND cursor > ? AND acknowledged_at IS NULL
+        ORDER BY cursor
+        LIMIT ?
+      `)
+      .all(
+        request.voiceSessionId,
+        request.recipientId,
+        request.connectionEpoch,
+        request.afterCursor,
+        CLIENT_DELIVERY_LIMITS.maxBatch,
+      )
+      .map((row) => this.mapClientDelivery(row));
+    return clientDeliveryBatchSchema.parse({
+      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+      voiceSessionId: request.voiceSessionId,
+      recipientId: request.recipientId,
+      owner: request.owner,
+      connectionEpoch: request.connectionEpoch,
+      threadGeneration: binding.threadGeneration,
+      contextEpoch: binding.contextEpoch,
+      afterCursor: request.afterCursor,
+      acknowledgedThroughCursor,
+      throughCursor: Math.max(
+        request.afterCursor,
+        acknowledgedThroughCursor,
+        deliveries.at(-1)?.cursor ?? 0,
+      ),
+      deliveries,
+    });
+  }
+
+  acknowledgeClientDelivery(input: unknown): ClientDeliveryReceipt {
+    const request = clientDeliveryAckSchema.parse(input);
+    return this.transaction(() => {
+      const binding = this.assertClientDeliveryFence(request);
+      const maximum = this.database
+        .query<{ cursor: number | null }, [string, string, number]>(`
+          SELECT MAX(cursor) AS cursor FROM client_deliveries
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+        `)
+        .get(request.voiceSessionId, request.recipientId, request.connectionEpoch)?.cursor;
+      if (maximum === null || maximum === undefined || request.throughCursor > maximum)
+        throw new Error(`Invalid client delivery acknowledgement ${request.throughCursor}`);
+      const acknowledgedAt = new Date().toISOString();
+      this.database
+        .query(`
+          UPDATE client_deliveries SET acknowledged_at = COALESCE(acknowledged_at, ?)
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ? AND cursor <= ?
+            AND acknowledged_at IS NULL
+        `)
+        .run(
+          acknowledgedAt,
+          request.voiceSessionId,
+          request.recipientId,
+          request.connectionEpoch,
+          request.throughCursor,
+        );
+      this.database
+        .query(`
+          INSERT INTO client_delivery_receipts (
+            session_id, recipient_id, owner, connection_epoch, thread_generation,
+            context_epoch, through_cursor, acknowledged_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(session_id, recipient_id, connection_epoch) DO UPDATE SET
+            owner = excluded.owner,
+            thread_generation = excluded.thread_generation,
+            context_epoch = excluded.context_epoch,
+            acknowledged_at = CASE
+              WHEN client_delivery_receipts.through_cursor >= excluded.through_cursor
+                THEN client_delivery_receipts.acknowledged_at
+              ELSE excluded.acknowledged_at
+            END,
+            through_cursor = MAX(client_delivery_receipts.through_cursor, excluded.through_cursor)
+        `)
+        .run(
+          request.voiceSessionId,
+          request.recipientId,
+          request.owner,
+          request.connectionEpoch,
+          binding.threadGeneration,
+          binding.contextEpoch,
+          request.throughCursor,
+          acknowledgedAt,
+        );
+      const row = this.database
+        .query<ClientDeliveryReceiptRow, [string, string, number]>(`
+          SELECT * FROM client_delivery_receipts
+          WHERE session_id = ? AND recipient_id = ? AND connection_epoch = ?
+        `)
+        .get(request.voiceSessionId, request.recipientId, request.connectionEpoch);
+      if (!row) throw new Error("Client delivery receipt was not persisted");
+      return this.mapClientDeliveryReceipt(row);
+    });
+  }
+
   acknowledge(clientId: string, sessionId: string, throughSequence: number): number {
     const session = this.session(sessionId);
     if (
@@ -4868,6 +5143,92 @@ export class Ledger {
     `)
         .get(clientId, sessionId)?.through_sequence ?? 0
     );
+  }
+
+  private assertClientDeliveryFence(
+    request: ClientDeliveryEnqueue | ClientDeliveryRead | ClientDeliveryAck,
+  ): OperatorBinding {
+    const session = this.database
+      .query<ClientDeliverySessionRow, [string]>(`
+        SELECT owner, android_device_id, connection_epoch FROM sessions WHERE session_id = ?
+      `)
+      .get(request.voiceSessionId);
+    if (!session) throw new Error(`Unknown session ${request.voiceSessionId}`);
+    if (session.owner !== request.owner) throw new Error("Client delivery owner mismatch");
+    if (session.connection_epoch !== request.connectionEpoch)
+      throw new Error(
+        `Stale connection epoch ${request.connectionEpoch}; current epoch is ${session.connection_epoch}`,
+      );
+    if (request.owner === "android") {
+      if (
+        !session.android_device_id ||
+        request.recipientId !== `android:${session.android_device_id}`
+      )
+        throw new Error("Client delivery recipient is not the owning Android device");
+    } else if (session.android_device_id !== null)
+      throw new Error("Client delivery desktop recipient cannot own an Android session");
+    const binding = this.operatorBinding(request.voiceSessionId);
+    if (!binding) throw new Error(`Session ${request.voiceSessionId} has no active binding`);
+    if (binding.threadGeneration !== request.expectedThreadGeneration)
+      throw new Error("Stale client delivery thread generation");
+    if (binding.contextEpoch !== request.expectedContextEpoch)
+      throw new Error("Stale client delivery context epoch");
+    return binding;
+  }
+
+  private assertClientDeliveryPayload(
+    request: ClientDeliveryEnqueue,
+    binding: OperatorBinding,
+  ): void {
+    if (request.payload.kind === "context_snapshot") {
+      const snapshot = request.payload.snapshot;
+      if (
+        snapshot.voiceSessionId !== request.voiceSessionId ||
+        snapshot.threadGeneration !== binding.threadGeneration ||
+        snapshot.contextEpoch !== binding.contextEpoch
+      )
+        throw new Error("Context snapshot does not match the client delivery fence");
+    }
+    if (request.payload.kind === "voice_update_batch") {
+      const batch = request.payload.batch;
+      if (
+        batch.voiceSessionId !== request.voiceSessionId ||
+        batch.threadGeneration !== binding.threadGeneration ||
+        batch.contextEpoch !== binding.contextEpoch ||
+        batch.connectionEpoch !== request.connectionEpoch
+      )
+        throw new Error("Voice update batch does not match the client delivery fence");
+    }
+  }
+
+  private mapClientDelivery(row: ClientDeliveryRow): ClientDelivery {
+    return clientDeliverySchema.parse({
+      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+      deliveryId: row.delivery_id,
+      voiceSessionId: row.session_id,
+      recipientId: row.recipient_id,
+      owner: row.owner,
+      connectionEpoch: row.connection_epoch,
+      threadGeneration: row.thread_generation,
+      contextEpoch: row.context_epoch,
+      cursor: row.cursor,
+      payload: JSON.parse(row.payload_json),
+      createdAt: row.created_at,
+    });
+  }
+
+  private mapClientDeliveryReceipt(row: ClientDeliveryReceiptRow): ClientDeliveryReceipt {
+    return clientDeliveryReceiptSchema.parse({
+      voiceSessionId: row.session_id,
+      recipientId: row.recipient_id,
+      owner: row.owner,
+      connectionEpoch: row.connection_epoch,
+      expectedThreadGeneration: row.thread_generation,
+      expectedContextEpoch: row.context_epoch,
+      throughCursor: row.through_cursor,
+      receipt: "local_client",
+      acknowledgedAt: row.acknowledged_at,
+    });
   }
 
   quickCheck(): string {

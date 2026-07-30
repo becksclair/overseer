@@ -669,6 +669,115 @@ describe("control service", () => {
     }
   });
 
+  test("delivers only to the authenticated owning client and records local receipts", async () => {
+    const ledger = new Ledger(":memory:");
+    ledger.startSessionConnection(
+      "delivery-session",
+      "openai",
+      "desktop",
+      sessionBinding("delivery-session"),
+    );
+    const service = createControlService({ ledger, authenticate: () => true });
+    const open = async () => {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        "x-client-id": "desktop-delivery-client",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "delivery-session",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      return { inbox, epoch: session.connectionEpoch as number };
+    };
+    try {
+      const first = await open();
+      const fence = {
+        voiceSessionId: "delivery-session",
+        recipientId: "desktop-delivery-client",
+        owner: "desktop" as const,
+        connectionEpoch: first.epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      };
+      service.enqueueOwningClientDelivery({
+        deliveryId: "delivery-service-1",
+        voiceSessionId: fence.voiceSessionId,
+        connectionEpoch: fence.connectionEpoch,
+        expectedThreadGeneration: fence.expectedThreadGeneration,
+        expectedContextEpoch: fence.expectedContextEpoch,
+        payload: {
+          kind: "late_outcome",
+          outcome: { policyVersion: 1, information: "A bounded result." },
+        },
+      });
+      expect(await first.inbox.next("client.delivery")).toMatchObject({
+        delivery: { recipientId: fence.recipientId, cursor: 1 },
+      });
+      first.inbox.socket.send(
+        JSON.stringify({
+          type: "client.delivery.read",
+          request: { ...fence, afterCursor: 0 },
+        }),
+      );
+      expect(await first.inbox.next("client.delivery.batch")).toMatchObject({
+        batch: { throughCursor: 1, deliveries: [{ deliveryId: "delivery-service-1" }] },
+      });
+      first.inbox.socket.send(
+        JSON.stringify({
+          type: "client.delivery.ack",
+          ack: { ...fence, throughCursor: 1, receipt: "local_client" },
+        }),
+      );
+      expect(await first.inbox.next("client.delivery.receipt")).toMatchObject({
+        receipt: { throughCursor: 1, receipt: "local_client" },
+      });
+      first.inbox.socket.send(
+        JSON.stringify({
+          type: "client.delivery.read",
+          request: { ...fence, recipientId: "another-client", afterCursor: 0 },
+        }),
+      );
+      expect(await first.inbox.next("error")).toMatchObject({
+        error: { message: expect.stringContaining("authenticated socket") },
+      });
+      first.inbox.socket.close();
+
+      const resumed = await open();
+      resumed.inbox.socket.send(
+        JSON.stringify({
+          type: "client.delivery.ack",
+          ack: { ...fence, throughCursor: 1, receipt: "local_client" },
+        }),
+      );
+      expect(await resumed.inbox.next("error")).toMatchObject({
+        error: { message: expect.stringContaining("authenticated socket") },
+      });
+      service.enqueueOwningClientDelivery({
+        deliveryId: "delivery-service-2",
+        voiceSessionId: fence.voiceSessionId,
+        connectionEpoch: resumed.epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+        payload: {
+          kind: "late_outcome",
+          outcome: { policyVersion: 1, information: "A new connection result." },
+        },
+      });
+      expect(await resumed.inbox.next("client.delivery")).toMatchObject({
+        delivery: { connectionEpoch: resumed.epoch, cursor: 1 },
+      });
+      resumed.inbox.socket.close();
+    } finally {
+      await service.close();
+    }
+  });
+
   test("resume replays old events before the new ready event", async () => {
     const service = createControlService({
       decide: (input) => [

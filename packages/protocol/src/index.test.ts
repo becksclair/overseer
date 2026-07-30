@@ -16,10 +16,15 @@ import {
   voiceUpdateProjectionRequestSchema,
   voiceSettingsSchema,
   COORDINATOR_REPORT_LIMITS,
+  CLIENT_DELIVERY_LIMITS,
   LATE_OUTCOME_LIMITS,
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  clientDeliveryAckSchema,
+  clientDeliveryBatchSchema,
+  clientDeliveryEnqueueSchema,
+  clientDeliverySchema,
   deletionOperationSchema,
   deletionPreviewRequestSchema,
   deletionPreviewResponseSchema,
@@ -31,6 +36,98 @@ import {
   lateOutcomePresentationRequestSchema,
   workerReportSubmissionSchema,
 } from "./index.ts";
+
+describe("owning-client delivery contract", () => {
+  const fence = {
+    voiceSessionId: "voice-1",
+    recipientId: "desktop-1",
+    owner: "desktop" as const,
+    connectionEpoch: 2,
+    expectedThreadGeneration: 1,
+    expectedContextEpoch: 1,
+  };
+  const payload = {
+    kind: "late_outcome" as const,
+    outcome: { policyVersion: 1 as const, information: "The result is ready." },
+  };
+  const delivery = clientDeliverySchema.parse({
+    schemaVersion: 1,
+    deliveryId: "delivery-1",
+    voiceSessionId: fence.voiceSessionId,
+    recipientId: fence.recipientId,
+    owner: fence.owner,
+    connectionEpoch: fence.connectionEpoch,
+    threadGeneration: fence.expectedThreadGeneration,
+    contextEpoch: fence.expectedContextEpoch,
+    cursor: 1,
+    payload,
+    createdAt: "2026-07-30T08:00:00.000Z",
+  });
+
+  test("accepts only established bounded payload kinds and local receipt acknowledgement", () => {
+    expect(
+      clientDeliveryEnqueueSchema.parse({ ...fence, deliveryId: "delivery-1", payload }),
+    ).toMatchObject({ deliveryId: "delivery-1", payload });
+    expect(
+      clientDeliveryAckSchema.parse({
+        ...fence,
+        throughCursor: 1,
+        receipt: "local_client",
+      }),
+    ).toMatchObject({ throughCursor: 1, receipt: "local_client" });
+    expect(() =>
+      clientDeliveryEnqueueSchema.parse({
+        ...fence,
+        deliveryId: "delivery-2",
+        payload: { kind: "provider_frame", raw: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      clientDeliveryAckSchema.parse({
+        ...fence,
+        throughCursor: 1,
+        receipt: "provider_consumed",
+      }),
+    ).toThrow();
+  });
+
+  test("enforces batch bounds, identities, ordering, and cursor honesty", () => {
+    const batch = {
+      schemaVersion: 1 as const,
+      voiceSessionId: fence.voiceSessionId,
+      recipientId: fence.recipientId,
+      owner: fence.owner,
+      connectionEpoch: fence.connectionEpoch,
+      threadGeneration: fence.expectedThreadGeneration,
+      contextEpoch: fence.expectedContextEpoch,
+      afterCursor: 0,
+      acknowledgedThroughCursor: 0,
+      throughCursor: 1,
+      deliveries: [delivery],
+    };
+    expect(clientDeliveryBatchSchema.parse(batch)).toEqual(batch);
+    expect(() =>
+      clientDeliveryBatchSchema.parse({
+        ...batch,
+        deliveries: [{ ...delivery, recipientId: "other-client" }],
+      }),
+    ).toThrow("recipientId");
+    expect(() => clientDeliveryBatchSchema.parse({ ...batch, throughCursor: 2 })).toThrow(
+      "through cursor",
+    );
+    expect(() =>
+      clientDeliveryBatchSchema.parse({
+        ...batch,
+        throughCursor: CLIENT_DELIVERY_LIMITS.maxBatch + 1,
+        deliveries: Array.from({ length: CLIENT_DELIVERY_LIMITS.maxBatch + 1 }, (_, index) => ({
+          ...delivery,
+          deliveryId: `delivery-${index + 1}`,
+          cursor: index + 1,
+        })),
+      }),
+    ).toThrow();
+  });
+});
 
 describe("session catalog contract", () => {
   test("accepts only bounded lifecycle metadata without provider or thread secrets", () => {
