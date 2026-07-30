@@ -84,10 +84,12 @@ export type ControlServiceOptions = {
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
+    androidDeviceId?: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   retryDeletion?: (
     deletionOperationId: string,
     actorId: string,
+    androidDeviceId?: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
@@ -281,13 +283,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ),
         );
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
-        if (authenticated.kind === "device")
-          return errorResponse("forbidden", "Android history deletion is unavailable", 403);
-        const actorId = request.headers.get("x-client-id");
+        const actorId =
+          authenticated.kind === "device"
+            ? `android:${authenticated.deviceId}`
+            : request.headers.get("x-client-id");
         if (!actorId)
           return errorResponse("invalid_request", "Deletion previews require x-client-id");
         try {
-          return json(ledger.createDeletionPreview(actorId, await request.json()));
+          return json(
+            ledger.createDeletionPreview(
+              actorId,
+              await request.json(),
+              authenticated.kind === "device" ? authenticated.deviceId : undefined,
+            ),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error));
         }
@@ -296,16 +305,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
         /^\/v1\/history\/deletion-operations\/([^/]+)\/retry$/,
       );
       if (deletionRetryMatch && request.method === "POST") {
-        if (authenticated.kind === "device")
-          return errorResponse("forbidden", "Android history deletion is unavailable", 403);
-        const actorId = request.headers.get("x-client-id");
+        const actorId =
+          authenticated.kind === "device"
+            ? `android:${authenticated.deviceId}`
+            : request.headers.get("x-client-id");
         if (!actorId)
           return errorResponse("invalid_request", "Deletion retry requires x-client-id");
         if (!options.retryDeletion)
           return errorResponse("unavailable", "History deletion retry is unavailable", 503);
         try {
           const deletionOperationId = decodeURIComponent(deletionRetryMatch[1] ?? "");
-          const result = await options.retryDeletion(deletionOperationId, actorId);
+          const result = await options.retryDeletion(
+            deletionOperationId,
+            actorId,
+            authenticated.kind === "device" ? authenticated.deviceId : undefined,
+          );
           const deletion = result.outcome.deletion;
           if (!deletion) throw new Error("Deletion retry returned no operation");
           return json(
@@ -518,6 +532,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       async message(socket, raw) {
         if (closed) return;
+        let commandId: string | undefined;
         try {
           const value = JSON.parse(String(raw));
           const data = socket.data;
@@ -614,6 +629,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           const command = parseCommandEnvelope(value);
+          commandId = command.commandId;
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
@@ -672,10 +688,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
-            if (data.principal.kind === "device")
-              throw new Error("Android history deletion is unavailable");
             if (!options.executeDeletion) throw new Error("History deletion is unavailable");
-            const result = await options.executeDeletion(command, data.clientId);
+            const result = await options.executeDeletion(
+              command,
+              data.clientId,
+              data.principal.kind === "device" ? data.principal.deviceId : undefined,
+            );
             socket.send(
               JSON.stringify({
                 type: "command",
@@ -703,6 +721,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           socket.send(
             JSON.stringify({
               type: "error",
+              ...(commandId ? { commandId } : {}),
               error: { code: "invalid_message", message: safeMessage(error) },
             }),
           );

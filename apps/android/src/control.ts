@@ -80,3 +80,61 @@ export function writeSessionCursor(storage: Storage, sessionId: string, sequence
   if (Number.isSafeInteger(sequence) && sequence > current)
     storage.setItem(sessionCursorKey(sessionId), String(sequence));
 }
+
+export function clearSessionCursor(storage: Pick<Storage, "removeItem">, sessionId: string): void {
+  storage.removeItem(sessionCursorKey(sessionId));
+}
+
+export type AndroidCommandReceipt = {
+  sent: true;
+  duplicate: boolean;
+  outcome: unknown;
+};
+
+type PendingReceipt = {
+  resolve(value: AndroidCommandReceipt): void;
+  reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export class AndroidCommandReceipts {
+  readonly #pending = new Map<string, PendingReceipt>();
+
+  wait(commandId: string, timeoutMs = 8_000): Promise<AndroidCommandReceipt> {
+    if (!commandId || this.#pending.has(commandId))
+      throw new Error("Control command is already pending");
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(commandId);
+        reject(new Error("Control command outcome is uncertain; refresh and retry verification"));
+      }, timeoutMs);
+      this.#pending.set(commandId, { resolve, reject, timer });
+    });
+  }
+
+  accept(commandId: string, duplicate: boolean, outcome: unknown): boolean {
+    const pending = this.#pending.get(commandId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.#pending.delete(commandId);
+    pending.resolve({ sent: true, duplicate, outcome });
+    return true;
+  }
+
+  reject(commandId: string, message: string): boolean {
+    const pending = this.#pending.get(commandId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.#pending.delete(commandId);
+    pending.reject(new Error(message));
+    return true;
+  }
+
+  rejectAll(message: string): void {
+    for (const [commandId, pending] of this.#pending) {
+      clearTimeout(pending.timer);
+      this.#pending.delete(commandId);
+      pending.reject(new Error(message));
+    }
+  }
+}

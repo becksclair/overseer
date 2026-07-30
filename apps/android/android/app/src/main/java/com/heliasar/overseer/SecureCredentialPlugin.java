@@ -17,6 +17,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.net.URLEncoder;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.Set;
@@ -347,6 +348,33 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod public void getSessions(PluginCall call) { runHttp(call, "/v1/sessions", "GET", null); }
+    @PluginMethod
+    public void previewHistoryDeletion(PluginCall call) {
+        JSObject scope = call.getObject("scope");
+        if (scope == null) {
+            call.reject("Deletion scope is required", "INVALID_ARGUMENT");
+            return;
+        }
+        try {
+            JSONObject body = new JSONObject();
+            body.put("scope", new JSONObject(scope.toString()));
+            runHttp(call, "/v1/history/deletion-previews", "POST", body);
+        } catch (Exception error) {
+            call.reject("Deletion preview failed", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    @PluginMethod
+    public void retryHistoryDeletion(PluginCall call) {
+        String deletionOperationId = call.getString("deletionOperationId");
+        if (deletionOperationId == null || deletionOperationId.isBlank()) {
+            call.reject("Deletion operation is required", "INVALID_ARGUMENT");
+            return;
+        }
+        String encoded = URLEncoder.encode(deletionOperationId, StandardCharsets.UTF_8)
+            .replace("+", "%20");
+        runHttp(call, "/v1/history/deletion-operations/" + encoded + "/retry", "POST", new JSONObject());
+    }
     @PluginMethod public void getSettingsCapabilities(PluginCall call) { runHttp(call, "/v1/settings/capabilities", "GET", null); }
     @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
 

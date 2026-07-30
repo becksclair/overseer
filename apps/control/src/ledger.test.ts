@@ -2402,6 +2402,162 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("scopes Android delete-all snapshots and retries to the owning device", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "android-a-1",
+      "openai",
+      "android",
+      operatorBinding("android-a-1", "opencode-a-1"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    ledger.startSessionConnection(
+      "android-a-2",
+      "openai",
+      "android",
+      operatorBinding("android-a-2", "opencode-a-2"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    ledger.startSessionConnection(
+      "android-b",
+      "openai",
+      "android",
+      operatorBinding("android-b", "opencode-b"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-b",
+    );
+    ledger.startSessionConnection(
+      "desktop",
+      "openai",
+      "desktop",
+      operatorBinding("desktop", "opencode-desktop"),
+    );
+    const globalGenerationBefore = ledger.database
+      .query<{ history_generation: number }, []>(
+        "SELECT history_generation FROM authority_state WHERE singleton = 1",
+      )
+      .get()!.history_generation;
+    const preview = ledger.createDeletionPreview(
+      "android:device-a",
+      { scope: { kind: "all" } },
+      "device-a",
+    );
+    expect(preview).toMatchObject({ sessionCount: 2, targetCount: 2 });
+    const prepared = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, {
+        sessionId: "android-a-1",
+        source: "android",
+        type: "HistoryDeleteAll",
+        payload: { confirmationToken: preview.confirmationToken },
+      }),
+      "android:device-a",
+      "device-a",
+    );
+    expect(ledger.deletionSessionIds(prepared.operation.deletionOperationId)).toEqual([
+      "android-a-1",
+      "android-a-2",
+    ]);
+    ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-a-1", {
+      state: "indeterminate",
+      error: "verification timed out",
+    });
+    expect(ledger.sessionCatalog("device-a").sessions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ deletion: expect.objectContaining({ state: "indeterminate" }) }),
+      ]),
+    );
+    expect(() =>
+      ledger.deletionOperationForRetry(
+        prepared.operation.deletionOperationId,
+        "android:device-a",
+        "device-b",
+      ),
+    ).toThrow("not authorized for this Android device");
+    expect(
+      ledger.deletionOperationForRetry(
+        prepared.operation.deletionOperationId,
+        "android:device-a",
+        "device-a",
+      ).deletionOperationId,
+    ).toBe(prepared.operation.deletionOperationId);
+    expect(ledger.sessionCatalog("device-b").sessions.map(({ sessionId }) => sessionId)).toEqual([
+      "android-b",
+    ]);
+    expect(ledger.resumeSessionConnection("desktop", "openai", "desktop")).toBe(2);
+    expect(ledger.resumeSessionConnection("android-b", "openai", "android", "device-b")).toBe(2);
+    ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-a-1", {
+      state: "verified-absent",
+    });
+    ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-a-2", {
+      state: "verified-absent",
+    });
+    expect(ledger.finalizeDeletion(prepared.operation.deletionOperationId).outcome.status).toBe(
+      "succeeded",
+    );
+    expect(ledger.sessionCatalog("device-a").sessions).toEqual([]);
+    expect(ledger.sessionCatalog("device-b").sessions.map(({ sessionId }) => sessionId)).toEqual([
+      "android-b",
+    ]);
+    expect(ledger.sessionCatalog().sessions.map(({ sessionId }) => sessionId)).toEqual(["desktop"]);
+    expect(
+      ledger.database
+        .query<{ history_generation: number }, []>(
+          "SELECT history_generation FROM authority_state WHERE singleton = 1",
+        )
+        .get()!.history_generation,
+    ).toBe(globalGenerationBefore);
+    expect(
+      ledger.database
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM deletion_tombstones WHERE scope = 'all'",
+        )
+        .get()!.count,
+    ).toBe(0);
+    ledger.close();
+  });
+
+  test("exposes and enforces outstanding-work blocking for an owning Android device", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "android-owned",
+      "openai",
+      "android",
+      operatorBinding("android-owned", "opencode-owned"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    ledger.commitCommand(
+      command(epoch, {
+        sessionId: "android-owned",
+        commandId: "android-work-command",
+        eventId: "android-work-event",
+        taskId: "android-work-task",
+        source: "android",
+      }),
+    );
+    expect(ledger.sessionCatalog("device-a").sessions[0]?.hasOutstandingWork).toBeTrue();
+    expect(() =>
+      ledger.createDeletionPreview(
+        "android:device-a",
+        { scope: { kind: "session", sessionId: "android-owned" } },
+        "device-a",
+      ),
+    ).toThrow("outstanding operator work");
+    expect(() =>
+      ledger.assertSessionResetAllowed(
+        resetCommand(epoch, {
+          sessionId: "android-owned",
+          source: "android",
+          commandId: "android-reset-command",
+          eventId: "android-reset-event",
+        }),
+      ),
+    ).toThrow("outstanding operator work");
+    ledger.close();
+  });
+
   test("delete-all freezes new sessions and reports content-free partial progress", () => {
     const ledger = new Ledger(":memory:");
     const epoch = ledger.startSessionConnection(

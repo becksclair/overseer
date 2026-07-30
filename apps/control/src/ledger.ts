@@ -274,6 +274,7 @@ type DeletionOperationRow = {
   event_id: string;
   command_created_at: string;
   scope: "session" | "all";
+  global_scope: 0 | 1;
   target_session_id: string | null;
   state: DeletionOperationState;
   session_count: number;
@@ -846,6 +847,7 @@ export class Ledger {
           event_id TEXT NOT NULL,
           command_created_at TEXT NOT NULL,
           scope TEXT NOT NULL CHECK (scope IN ('session','all')),
+          global_scope INTEGER NOT NULL DEFAULT 0 CHECK (global_scope IN (0,1)),
           target_session_id TEXT,
           state TEXT NOT NULL
             CHECK (state IN ('pending','failed','indeterminate','backend-verified','finalized')),
@@ -902,6 +904,17 @@ export class Ledger {
           ON deletion_operation_targets(deletion_operation_id, state);
         PRAGMA user_version = 14;
       `);
+      const hasGlobalScope = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(deletion_operations)")
+        .all()
+        .some(({ name }) => name === "global_scope");
+      if (!hasGlobalScope) {
+        this.database.exec(`
+          ALTER TABLE deletion_operations
+          ADD COLUMN global_scope INTEGER NOT NULL DEFAULT 0 CHECK (global_scope IN (0,1));
+          UPDATE deletion_operations SET global_scope = 1 WHERE scope = 'all';
+        `);
+      }
     });
   }
 
@@ -1822,11 +1835,15 @@ export class Ledger {
     return sessionCatalogSchema.parse({ sessions });
   }
 
-  createDeletionPreview(actorId: string, input: unknown): DeletionPreview {
+  createDeletionPreview(
+    actorId: string,
+    input: unknown,
+    androidDeviceId?: string,
+  ): DeletionPreview {
     if (!actorId) throw new Error("Deletion preview actor is required");
     const request = deletionPreviewRequestSchema.parse(input);
     return this.transaction(() => {
-      const snapshot = this.deletionSnapshotInside(request.scope);
+      const snapshot = this.deletionSnapshotInside(request.scope, androidDeviceId);
       for (const session of snapshot.sessions)
         this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
       const now = Date.now();
@@ -1859,7 +1876,7 @@ export class Ledger {
     });
   }
 
-  prepareDeletion(input: unknown, actorId: string): DeletionPreparation {
+  prepareDeletion(input: unknown, actorId: string, androidDeviceId?: string): DeletionPreparation {
     const command = parseCommandEnvelope(input);
     if (command.type !== "HistoryDeleteSession" && command.type !== "HistoryDeleteAll")
       throw new Error("History deletion command is required");
@@ -1876,6 +1893,7 @@ export class Ledger {
       }
 
       const anchor = this.session(command.sessionId);
+      this.assertSessionAuthorized(command.sessionId, androidDeviceId);
       if (anchor.provider !== command.provider)
         throw new Error(`Provider mismatch for ${command.sessionId}`);
       if (anchor.connection_epoch !== command.connectionEpoch)
@@ -1900,7 +1918,7 @@ export class Ledger {
       )
         throw new Error("Deletion confirmation scope changed");
 
-      const snapshot = this.deletionSnapshotInside(scope);
+      const snapshot = this.deletionSnapshotInside(scope, androidDeviceId);
       if (snapshot.sessionGenerationsJson !== preview.session_generations_json)
         throw new Error("Deletion session generation changed");
       if (snapshot.targetFingerprint !== preview.target_fingerprint)
@@ -1916,10 +1934,10 @@ export class Ledger {
         .query(`
           INSERT INTO deletion_operations (
             deletion_operation_id, command_id, request_hash, actor_id, anchor_session_id,
-            provider, connection_epoch, event_id, command_created_at, scope,
+            provider, connection_epoch, event_id, command_created_at, scope, global_scope,
             target_session_id, state, session_count, target_count, verified_count,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           deletionOperationId,
@@ -1932,6 +1950,7 @@ export class Ledger {
           command.eventId,
           command.createdAt,
           scope.kind,
+          scope.kind === "all" && androidDeviceId === undefined ? 1 : 0,
           scope.kind === "session" ? scope.sessionId : null,
           initialState,
           snapshot.sessions.length,
@@ -1993,7 +2012,11 @@ export class Ledger {
     return this.deletionOperationInside(deletionOperationId);
   }
 
-  deletionOperationForRetry(deletionOperationId: string, actorId: string): DeletionOperation {
+  deletionOperationForRetry(
+    deletionOperationId: string,
+    actorId: string,
+    androidDeviceId?: string,
+  ): DeletionOperation {
     if (!deletionOperationId || !actorId) throw new Error("Deletion retry identity is required");
     const row = this.database
       .query<{ actor_id: string }, [string]>(`
@@ -2002,6 +2025,20 @@ export class Ledger {
       .get(deletionOperationId);
     if (row === null) throw new Error(`Unknown deletion operation ${deletionOperationId}`);
     if (row.actor_id !== actorId) throw new Error("Deletion retry actor changed");
+    if (androidDeviceId !== undefined) {
+      const unauthorized = this.database
+        .query<{ found: number }, [string, string]>(`
+          SELECT 1 AS found
+          FROM deletion_operation_sessions ds
+          JOIN sessions s ON s.session_id = ds.session_id
+          WHERE ds.deletion_operation_id = ?
+            AND s.android_device_id IS NOT ?
+          LIMIT 1
+        `)
+        .get(deletionOperationId, androidDeviceId);
+      if (unauthorized !== null)
+        throw new Error("Deletion operation is not authorized for this Android device");
+    }
     return this.deletionOperationInside(deletionOperationId)!;
   }
 
@@ -4040,22 +4077,38 @@ export class Ledger {
     };
   }
 
-  private deletionSnapshotInside(scope: DeletionScope): {
+  private deletionSnapshotInside(
+    scope: DeletionScope,
+    androidDeviceId?: string,
+  ): {
     sessions: SessionRow[];
     bindings: OperatorBindingRow[];
     sessionGenerationsJson: string;
     targetFingerprint: string;
   } {
-    const sessions =
-      scope.kind === "session"
-        ? [this.session(scope.sessionId)]
-        : this.database
-            .query<SessionRow, []>(`
-              SELECT session_id, provider, history_generation,
-                     last_event_sequence, connection_epoch
-              FROM sessions ORDER BY session_id
-            `)
-            .all();
+    let sessions: SessionRow[];
+    if (scope.kind === "session") {
+      this.assertSessionAuthorized(scope.sessionId, androidDeviceId);
+      sessions = [this.session(scope.sessionId)];
+    } else if (androidDeviceId === undefined) {
+      sessions = this.database
+        .query<SessionRow, []>(`
+          SELECT session_id, provider, history_generation,
+                 last_event_sequence, connection_epoch
+          FROM sessions ORDER BY session_id
+        `)
+        .all();
+    } else {
+      sessions = this.database
+        .query<SessionRow, [string]>(`
+          SELECT session_id, provider, history_generation,
+                 last_event_sequence, connection_epoch
+          FROM sessions
+          WHERE android_device_id = ?
+          ORDER BY session_id
+        `)
+        .all(androidDeviceId);
+    }
     if (sessions.length === 0) throw new Error("There is no history to delete");
     const placeholders = sessions.map(() => "?").join(",");
     const bindings = this.database
@@ -4224,7 +4277,7 @@ export class Ledger {
     const frozen = this.database
       .query<{ deletion_operation_id: string }, []>(`
         SELECT deletion_operation_id FROM deletion_operations
-        WHERE scope = 'all' AND state <> 'finalized' LIMIT 1
+        WHERE global_scope = 1 AND state <> 'finalized' LIMIT 1
       `)
       .get();
     if (frozen) throw new Error(`History is frozen for delete-all ${frozen.deletion_operation_id}`);
@@ -4957,7 +5010,7 @@ export class Ledger {
     }
 
     const now = new Date().toISOString();
-    if (row.scope === "all") {
+    if (row.global_scope === 1) {
       const generation = this.database
         .query<{ history_generation: number }, []>(`
           UPDATE authority_state SET history_generation = history_generation + 1

@@ -48,9 +48,15 @@
             <h2>Sessions</h2>
             <p>New thread by default; exact history on resume.</p>
           </div>
-          <button id="new-session" type="button">New</button>
+          <div class="section-actions">
+            <button id="delete-all-sessions" class="danger" type="button" disabled>
+              Delete all
+            </button>
+            <button id="new-session" type="button">New</button>
+          </div>
         </div>
         <div id="sessions" class="session-list" role="list"></div>
+        <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
       <section id="conversation-panel" class="panel" hidden>

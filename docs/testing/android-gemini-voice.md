@@ -35,4 +35,4 @@ Explicit `End voice` closes Gemini media, provider/control transports, microphon
 
 ## Deferred scope
 
-Gemini startup `ContextSnapshot` delivery, generic model/settings discovery, provider switching or failover during a session, audio replay, daemon media proxying, background/push/wake/offline behavior, Android history deletion, worker transport, late-outcome/voice-update consumption, packaging, and release acceptance remain out of scope.
+Gemini startup `ContextSnapshot` delivery, generic model/settings discovery, provider switching or failover during a session, audio replay, daemon media proxying, background/push/wake/offline behavior, worker transport, late-outcome/voice-update consumption, packaging, and release acceptance remain out of scope. The provider-independent Android session lifecycle is covered separately in `docs/testing/android-session-lifecycle.md`.

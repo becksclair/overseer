@@ -676,13 +676,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const executeDeletion = async (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
+    androidDeviceId?: string,
   ) => {
-    const prepared = ledger.prepareDeletion(command, actorId);
+    const prepared = ledger.prepareDeletion(command, actorId, androidDeviceId);
     return continueDeletion(prepared.operation, prepared.duplicate);
   };
 
-  const retryDeletion = async (deletionOperationId: string, actorId: string) =>
-    continueDeletion(ledger.deletionOperationForRetry(deletionOperationId, actorId), true);
+  const retryDeletion = async (
+    deletionOperationId: string,
+    actorId: string,
+    androidDeviceId?: string,
+  ) =>
+    continueDeletion(
+      ledger.deletionOperationForRetry(deletionOperationId, actorId, androidDeviceId),
+      true,
+    );
 
   const operatorForSession = async (sessionId: string): Promise<OpenCodeOperatorInterface> => {
     const binding = ledger.operatorBinding(sessionId);

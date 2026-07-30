@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   createAndroidCommand,
+  AndroidCommandReceipts,
+  clearSessionCursor,
   PendingCleanup,
   readSessionCursor,
   VoiceStartupFence,
@@ -14,6 +16,9 @@ class MemoryStorage {
   }
   setItem(key: string, value: string) {
     this.values.set(key, value);
+  }
+  removeItem(key: string) {
+    this.values.delete(key);
   }
 }
 
@@ -41,6 +46,34 @@ describe("Android control", () => {
     writeSessionCursor(storage, "voice-a", 2);
     expect(readSessionCursor(storage, "voice-a")).toBe(4);
     expect(readSessionCursor(storage, "voice-b")).toBe(0);
+    clearSessionCursor(storage, "voice-a");
+    expect(readSessionCursor(storage, "voice-a")).toBe(0);
+  });
+
+  test("settles lifecycle commands only from their exact server receipt", async () => {
+    const receipts = new AndroidCommandReceipts();
+    const first = receipts.wait("command-a");
+    expect(receipts.accept("other-command", false, {})).toBeFalse();
+    expect(receipts.accept("command-a", false, { status: "succeeded" })).toBeTrue();
+    await expect(first).resolves.toEqual({
+      sent: true,
+      duplicate: false,
+      outcome: { status: "succeeded" },
+    });
+
+    const failed = receipts.wait("command-b");
+    expect(receipts.reject("other-command", "Unrelated request failed")).toBeFalse();
+    expect(
+      receipts.reject("command-b", "Reset is blocked by outstanding operator work"),
+    ).toBeTrue();
+    await expect(failed).rejects.toThrow("outstanding operator work");
+  });
+
+  test("marks a disconnected lifecycle command uncertain and retryable", async () => {
+    const receipts = new AndroidCommandReceipts();
+    const pending = receipts.wait("command-a");
+    receipts.rejectAll("Control disconnected before command acknowledgement");
+    await expect(pending).rejects.toThrow("before command acknowledgement");
   });
 
   test("fences a cancelled asynchronous voice startup", () => {

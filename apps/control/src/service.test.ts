@@ -572,6 +572,103 @@ describe("control service", () => {
     }
   });
 
+  test("keeps Android indeterminate deletion visible and retries only for its device", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "android-a",
+      "openai",
+      "android",
+      sessionBinding("android-a"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    const preview = ledger.createDeletionPreview(
+      "android:device-a",
+      { scope: { kind: "session", sessionId: "android-a" } },
+      "device-a",
+    );
+    const prepared = ledger.prepareDeletion(
+      {
+        protocolVersion: 1,
+        sessionId: "android-a",
+        provider: "openai",
+        connectionEpoch: epoch,
+        eventId: "android-delete-event",
+        commandId: "android-delete-command",
+        source: "android",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "HistoryDeleteSession",
+        payload: {
+          targetSessionId: "android-a",
+          confirmationToken: preview.confirmationToken,
+        },
+      },
+      "android:device-a",
+      "device-a",
+    );
+    ledger.recordDeletionTargetResult(
+      prepared.operation.deletionOperationId,
+      "opencode-android-a",
+      {
+        state: "indeterminate",
+        error: "verification timed out",
+      },
+    );
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === "Bearer device-a") return { kind: "device", deviceId: "device-a" };
+        if (token === "Bearer device-b") return { kind: "device", deviceId: "device-b" };
+        return false;
+      },
+      retryDeletion: async (deletionOperationId, actorId, androidDeviceId) => {
+        const operation = ledger.deletionOperationForRetry(
+          deletionOperationId,
+          actorId,
+          androidDeviceId,
+        );
+        ledger.recordDeletionTargetResult(deletionOperationId, "opencode-android-a", {
+          state: "verified-absent",
+        });
+        return ledger.finalizeDeletion(operation.deletionOperationId);
+      },
+    });
+    const retryUrl = `http://127.0.0.1:${service.port}/v1/history/deletion-operations/${prepared.operation.deletionOperationId}/retry`;
+    try {
+      const visible = await fetch(`http://127.0.0.1:${service.port}/v1/sessions`, {
+        headers: { authorization: "Bearer device-a" },
+      });
+      expect(await visible.json()).toMatchObject({
+        sessions: [{ deletion: { state: "indeterminate" } }],
+      });
+      const wrongDevice = await fetch(retryUrl, {
+        method: "POST",
+        headers: { authorization: "Bearer device-b" },
+      });
+      expect(wrongDevice.status).toBe(400);
+      const retried = await fetch(retryUrl, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer device-a",
+          "x-client-id": "attacker-controlled-value",
+        },
+      });
+      expect(await retried.json()).toMatchObject({ state: "finalized" });
+      expect(
+        await (
+          await fetch(`http://127.0.0.1:${service.port}/v1/sessions`, {
+            headers: { authorization: "Bearer device-a" },
+          })
+        ).json(),
+      ).toEqual({ sessions: [] });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("resume replays old events before the new ready event", async () => {
     const service = createControlService({
       decide: (input) => [
@@ -761,7 +858,7 @@ describe("control service", () => {
     }
   });
 
-  test("fences Android principals to their own sessions and denies deferred deletion", async () => {
+  test("fences Android lifecycle mutations to the owning device", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection(
       "android-a",
@@ -790,10 +887,34 @@ describe("control service", () => {
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer device-a") return { kind: "device", deviceId: "device-a" };
+        if (token === "Bearer device-b") return { kind: "device", deviceId: "device-b" };
         if (token === "Bearer admin") return { kind: "admin" };
         return false;
       },
       prepareSession: async () => ({ commit() {}, async rollback() {} }),
+      prepareReset: async (input) => {
+        const current = ledger.assertSessionResetAllowed(input);
+        return {
+          binding: {
+            ...current,
+            threadGeneration: current.threadGeneration + 1,
+            contextEpoch: current.contextEpoch + 1,
+            opencodeSessionId: `${current.opencodeSessionId}-reset`,
+          },
+          commit() {},
+          async rollback() {},
+        };
+      },
+      executeDeletion: async (input, actorId, androidDeviceId) => {
+        const prepared = ledger.prepareDeletion(input, actorId, androidDeviceId);
+        for (const target of prepared.operation.targets)
+          ledger.recordDeletionTargetResult(
+            prepared.operation.deletionOperationId,
+            target.opencodeSessionId,
+            { state: "verified-absent" },
+          );
+        return ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+      },
       createOpenAiCall: async () => ({ answerSdp: "v=0\r\nanswer" }),
       endOpenAiCall: () => ({ closed: true }),
     });
@@ -816,23 +937,19 @@ describe("control service", () => {
         });
         expect(call.status).toBe(400);
       }
-      expect(
-        (
-          await fetch(`${base}/v1/history/deletion-previews`, {
-            method: "POST",
-            headers: { ...headers, "x-client-id": "android:device-a" },
-            body: JSON.stringify({ scope: "session", sessionId: "android-a" }),
-          })
-        ).status,
-      ).toBe(403);
-      expect(
-        (
-          await fetch(`${base}/v1/history/deletion-operations/op/retry`, {
-            method: "POST",
-            headers: { ...headers, "x-client-id": "android:device-a" },
-          })
-        ).status,
-      ).toBe(403);
+      const ownedPreview = await fetch(`${base}/v1/history/deletion-previews`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ scope: { kind: "session", sessionId: "android-a" } }),
+      });
+      expect(ownedPreview.status).toBe(200);
+      expect(await ownedPreview.json()).toMatchObject({ sessionCount: 1, targetCount: 1 });
+      const otherPreview = await fetch(`${base}/v1/history/deletion-previews`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ scope: { kind: "session", sessionId: "android-b" } }),
+      });
+      expect(otherPreview.status).toBe(400);
 
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
         Authorization: "Bearer device-a",
@@ -866,17 +983,84 @@ describe("control service", () => {
           sessionId: "android-a",
           provider: "openai",
           connectionEpoch: session.connectionEpoch,
+          eventId: "android-reset-event",
+          commandId: "android-reset-command",
+          source: "android",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "SessionReset",
+          payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+        }),
+      );
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: "android-reset-command",
+        outcome: {
+          status: "succeeded",
+          reset: { threadGeneration: 2, contextEpoch: 2 },
+        },
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "android-a",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
+          eventId: "android-stale-reset-event",
+          commandId: "android-stale-reset-command",
+          source: "android",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "SessionReset",
+          payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+        }),
+      );
+      expect(await inbox.next("error")).toMatchObject({
+        commandId: "android-stale-reset-command",
+        error: { message: expect.stringContaining("generation") },
+      });
+
+      const allPreviewResponse = await fetch(`${base}/v1/history/deletion-previews`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ scope: { kind: "all" } }),
+      });
+      expect(allPreviewResponse.status).toBe(200);
+      const allPreview = (await allPreviewResponse.json()) as {
+        confirmationToken: string;
+        sessionCount: number;
+        targetCount: number;
+      };
+      expect(allPreview).toMatchObject({ sessionCount: 1, targetCount: 2 });
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "android-a",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
           eventId: "android-delete-event",
           commandId: "android-delete-command",
           source: "android",
           ingestionPolicy: "eligible",
           createdAt: new Date().toISOString(),
-          type: "HistoryDeleteSession",
-          payload: { targetSessionId: "android-a", confirmationToken: "not-authorized" },
+          type: "HistoryDeleteAll",
+          payload: { confirmationToken: allPreview.confirmationToken },
         }),
       );
-      expect(await inbox.next("error")).toMatchObject({
-        error: { message: "Android history deletion is unavailable" },
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: "android-delete-command",
+        outcome: {
+          status: "succeeded",
+          deletion: { state: "finalized", sessionCount: 1, targetCount: 2 },
+        },
+      });
+      expect(await (await fetch(`${base}/v1/sessions`, { headers })).json()).toEqual({
+        sessions: [],
+      });
+      const otherCatalog = await fetch(`${base}/v1/sessions`, {
+        headers: { authorization: "Bearer device-b" },
+      });
+      expect(await otherCatalog.json()).toMatchObject({
+        sessions: [{ sessionId: "android-b", threadGeneration: 1 }],
       });
       inbox.socket.close();
     } finally {
