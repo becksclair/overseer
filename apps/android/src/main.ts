@@ -41,6 +41,11 @@ import {
   writeSessionCursor,
   type AndroidControlIdentity,
 } from "./control.ts";
+import {
+  acknowledgeThenPresentRecoveredOpenAiResult,
+  openAiRecoveredResultEvents,
+  openAiTerminalResultWasSpoken,
+} from "./openai-recovery.ts";
 import "./style.css";
 import {
   type ClientDelivery,
@@ -190,6 +195,10 @@ let flushingGeminiControl = false;
 const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
 const acceptanceStartupEvents: string[] = [];
+const acceptanceOpenAiOracle = {
+  boundedAcknowledgementSpoken: false,
+  terminalResultSpoken: false,
+};
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -209,6 +218,7 @@ let heardUtterances = 0;
 const voiceStartup = new VoiceStartupFence();
 const pendingMedia = new PendingCleanup();
 const renderedLateOutcomeDeliveries = new Set<string>();
+const spokenLateOutcomeDeliveries = new Set<string>();
 const pendingLateOutcomeRequests = new Map<
   string,
   { resolve(value: boolean): void; reject(error: Error): void }
@@ -337,6 +347,13 @@ function startVoiceNativeOpenAiPlayback(text: string) {
   realtime.send(
     JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
   );
+}
+
+function speakRecoveredOpenAiResult(information: string) {
+  if (activeProvider !== "openai" || !realtime || realtime.readyState !== "open") return false;
+  for (const event of openAiRecoveredResultEvents(information))
+    realtime.send(JSON.stringify(event));
+  return true;
 }
 
 function handleVoiceNativeInput(text: string) {
@@ -482,8 +499,15 @@ declare global {
       trackEnded: boolean;
       contextClosed: boolean;
       providerClosed: boolean;
+      openAiProviderClosed: boolean;
       controlQueueDrained: boolean;
       controlDisconnected: boolean;
+    };
+    overseerAndroidOpenAiAcceptance?: {
+      providerEvents: string[];
+      durableEvents: string[];
+      spokenOracle(): typeof acceptanceOpenAiOracle;
+      requestLateOutcome(): Promise<boolean>;
     };
     overseerAndroidStartupAcceptance?: string[];
   }
@@ -844,6 +868,7 @@ async function onControlMessage(raw: string) {
     for (const delivery of deliveries) {
       if (delivery.payload.kind === "late_outcome") {
         if (!identity) continue;
+        const information = delivery.payload.outcome.information;
         assertOwningClientDeliveryFence(identity, delivery);
         if (delivery.cursor <= workStatusReceiptCursor) continue;
         if (delivery.cursor !== workStatusReceiptCursor + 1) {
@@ -861,7 +886,9 @@ async function onControlMessage(raw: string) {
             information: delivery.payload.outcome.information,
           }),
         );
-        if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
+        const newlySurfaced =
+          !previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId);
+        if (newlySurfaced) {
           renderedLateOutcomeDeliveries.add(delivery.deliveryId);
           const automatic = delivery.payload.outcome.presentation === "automatic_reentry";
           entry(
@@ -869,24 +896,22 @@ async function onControlMessage(raw: string) {
             delivery.payload.outcome.information,
             "operator",
           );
-          if (automatic && realtime?.readyState === "open") {
-            realtime.send(
-              JSON.stringify({
-                clientContent: {
-                  turns: [
-                    { role: "user", parts: [{ text: delivery.payload.outcome.information }] },
-                  ],
-                  turnComplete: true,
-                },
-              }),
-            );
-          }
         }
         const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
-        workStatusReceiptCursor = delivery.cursor;
-        acknowledgedDeliveryCursor = Math.max(acknowledgedDeliveryCursor, delivery.cursor);
+        const shouldSpeak = !spokenLateOutcomeDeliveries.has(delivery.deliveryId);
         try {
-          await acknowledgeWorkStatus(delivery.cursor);
+          const recovered = await acknowledgeThenPresentRecoveredOpenAiResult(
+            delivery.cursor,
+            () => acknowledgeWorkStatus(delivery.cursor),
+            () => !shouldSpeak || speakRecoveredOpenAiResult(information),
+          );
+          if (shouldSpeak && recovered.presented)
+            spokenLateOutcomeDeliveries.add(delivery.deliveryId);
+          workStatusReceiptCursor = recovered.throughCursor;
+          acknowledgedDeliveryCursor = Math.max(
+            acknowledgedDeliveryCursor,
+            recovered.throughCursor,
+          );
         } catch (error) {
           const failure =
             error instanceof Error ? error : new Error("Late result acknowledgement failed");
@@ -1077,6 +1102,12 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
   };
   pendingMedia.install(cleanup);
   try {
+    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+      acceptanceProviderEvents.length = 0;
+      acceptanceDurableEvents.length = 0;
+      acceptanceOpenAiOracle.boundedAcknowledgementSpoken = false;
+      acceptanceOpenAiOracle.terminalResultSpoken = false;
+    }
     nextMicrophone = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
@@ -1100,6 +1131,23 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
           transcript?: unknown;
           response?: unknown;
         };
+        if (
+          import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+          typeof value.type === "string" &&
+          acceptanceProviderEvents.length < 256
+        )
+          acceptanceProviderEvents.push(value.type);
+        if (
+          import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+          value.type === "response.output_audio_transcript.done" &&
+          typeof value.transcript === "string"
+        ) {
+          const normalized = value.transcript.toLowerCase();
+          if (/\b(operator|working|handing)\b/.test(normalized))
+            acceptanceOpenAiOracle.boundedAcknowledgementSpoken = true;
+          if (openAiTerminalResultWasSpoken(value.transcript))
+            acceptanceOpenAiOracle.terminalResultSpoken = true;
+        }
         if (value.type === "input_audio_buffer.speech_started") setActivity("listening");
         else if (value.type === "input_audio_buffer.speech_stopped") {
           heardUtterances += 1;
@@ -1183,6 +1231,15 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
     peer = nextPeer;
     realtime = nextRealtime;
     remoteAudio = nextRemoteAudio;
+    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+      delete window.overseerAndroidAcceptanceTeardown;
+      window.overseerAndroidOpenAiAcceptance = {
+        providerEvents: acceptanceProviderEvents,
+        durableEvents: acceptanceDurableEvents,
+        spokenOracle: () => ({ ...acceptanceOpenAiOracle }),
+        requestLateOutcome,
+      };
+    }
     analyserFrame = requestAnimationFrame(updateMeter);
   } catch (error) {
     pendingMedia.clear(cleanup);
@@ -1519,6 +1576,8 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
   let endError: unknown;
   const endingMicrophone = microphone;
   const endingAudioContext = audioContext;
+  const endingPeer = peer;
+  const endingRealtime = realtime;
   const acceptanceEnabled = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
   let controlQueueDrained = activeProvider !== "gemini";
   running = false;
@@ -1562,6 +1621,7 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
   acceptanceFixtureSpeaking = false;
   acceptanceInjecting = false;
   delete window.overseerAndroidAcceptance;
+  delete window.overseerAndroidOpenAiAcceptance;
   if (signal && ending?.provider === "openai")
     await Native.endOpenAiCall(ending).catch((error) => {
       endError = error;
@@ -1582,6 +1642,9 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
         endingMicrophone.getTracks().every((track) => track.readyState === "ended"),
       contextClosed: !endingAudioContext || endingAudioContext.state === "closed",
       providerClosed: acceptanceProviderEvents.some((event) => event === "closed:1000"),
+      openAiProviderClosed:
+        ending?.provider !== "openai" ||
+        (endingPeer?.connectionState === "closed" && endingRealtime?.readyState === "closed"),
       controlQueueDrained,
       controlDisconnected,
     };
