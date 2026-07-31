@@ -1,5 +1,39 @@
 type Adb = (...args: string[]) => Promise<{ text(): string }>;
 
+const ANDROID_COMMUNICATION_ROUTES = new Set([
+  "earpiece",
+  "speaker",
+  "headset",
+  "headphone",
+  "bt_sco",
+  "bt_sco_hs",
+  "bt_a2dp",
+  "usb_headset",
+  "ble_headset",
+]);
+
+export function parseAndroidCommunicationRoute(audioDump: string): string | undefined {
+  const route = audioDump.match(/Active communication device:.*?\btype:([a-z0-9_]+)/)?.[1];
+  return route && ANDROID_COMMUNICATION_ROUTES.has(route) ? route : undefined;
+}
+
+export async function assertAndroidDeviceInteractiveUnlocked(adb: Adb): Promise<void> {
+  const policy = (await adb("shell", "dumpsys", "window", "policy")).text();
+  const hasInteractiveState = policy.includes("interactiveState=");
+  const awake = hasInteractiveState
+    ? policy.includes("interactiveState=INTERACTIVE_STATE_AWAKE")
+    : policy.includes("screenState=SCREEN_STATE_ON");
+  const locked = /\bshowing=true\b/.test(policy);
+  if (!awake || locked)
+    throw new Error("Android acceptance requires the device to be awake and unlocked");
+}
+
+export async function readAndroidCommunicationRoute(adb: Adb): Promise<string> {
+  const route = parseAndroidCommunicationRoute((await adb("shell", "dumpsys", "audio")).text());
+  if (!route) throw new Error("Android communication route is unavailable");
+  return route;
+}
+
 export async function runAcceptanceCleanup(
   ...cleanups: Array<(() => Promise<void>) | undefined>
 ): Promise<void> {

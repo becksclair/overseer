@@ -1,4 +1,6 @@
 import {
+  assertAndroidDeviceInteractiveUnlocked,
+  readAndroidCommunicationRoute,
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
@@ -226,6 +228,8 @@ async function teardownComplete() {
 }
 
 try {
+  if (!process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV)
+    await assertAndroidDeviceInteractiveUnlocked(adb);
   const emulatorWav = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV;
   if (emulatorWav) {
     await replaceEmulatorWav(emulatorWav, silentWav());
@@ -301,6 +305,7 @@ try {
     afterFirst.microphoneForwarded <= beforeFirst.microphoneForwarded
   )
     throw new Error("Turn one bypassed the physical microphone path");
+  const initialCommunicationRoute = await readAndroidCommunicationRoute(adb);
 
   await adb("shell", "input", "keyevent", "KEYCODE_HOME");
   await waitFor(
@@ -365,6 +370,7 @@ try {
     afterSecond.microphoneForwarded <= beforeSecond.microphoneForwarded
   )
     throw new Error("Turn two bypassed the physical microphone path");
+  const resumedCommunicationRoute = await readAndroidCommunicationRoute(adb);
 
   result = {
     turns: 2,
@@ -384,6 +390,8 @@ try {
     lifecycleFence: true,
     sameSession: true,
     staleEventsExcluded: true,
+    initialCommunicationRoute,
+    resumedCommunicationRoute,
     captureCounts: afterSecond,
     retainedContent: false,
   };

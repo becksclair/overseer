@@ -1,6 +1,7 @@
 import { open } from "node:fs/promises";
 import { prepareDesktopCodingAcceptance } from "../spikes/desktop-coding-acceptance.ts";
 import {
+  assertAndroidDeviceInteractiveUnlocked,
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
@@ -220,6 +221,8 @@ async function foreground() {
 }
 
 try {
+  if (!process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV)
+    await assertAndroidDeviceInteractiveUnlocked(adb);
   await fixture.create();
   const instruction = fixture.operatorInstruction.replace(
     "use bash to replace the exact string",

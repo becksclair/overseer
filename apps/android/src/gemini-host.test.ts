@@ -200,4 +200,70 @@ describe("AndroidGeminiHost", () => {
       realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "BQY=" } },
     });
   });
+
+  test("tracks a cancelled tool-call batch across checkpoint reconnect", async () => {
+    const value = fixture();
+    const first = await ready(value);
+    value.host.sendAudio("AQI=");
+    first.message({
+      toolCall: {
+        functionCalls: [
+          { id: "provider-1", name: "delegate_to_operator", args: { instruction: "inspect" } },
+          { id: "provider-2", name: "steer_operator", args: { instruction: "focus" } },
+        ],
+      },
+    });
+    expect(JSON.parse(first.sent.at(-1)!)).toEqual({
+      realtimeInput: { audioStreamEnd: true },
+    });
+
+    first.message({ toolCallCancellation: { ids: ["provider-1"] } });
+    const pausedFrames = first.sent.length;
+    expect(value.host.sendAudio("AwQ=")).toBe(false);
+    expect(first.sent).toHaveLength(pausedFrames);
+
+    first.message({ sessionResumptionUpdate: { resumable: true, newHandle: "batch-checkpoint" } });
+    first.message({ goAway: { timeLeft: "5s" } });
+    await Bun.sleep(0);
+    const second = value.sockets[1]!;
+    second.emit("open");
+    expect(JSON.parse(second.sent[0]!)).toMatchObject({
+      setup: { sessionResumption: { handle: "batch-checkpoint" } },
+    });
+    second.message({ setupComplete: {} });
+    await Bun.sleep(0);
+    expect(value.control).toContainEqual(
+      expect.objectContaining({
+        type: "gemini.tool.call",
+        generation: 2,
+        providerCallId: "provider-2",
+      }),
+    );
+    expect(value.control).not.toContainEqual(
+      expect.objectContaining({
+        type: "gemini.tool.call",
+        generation: 2,
+        providerCallId: "provider-1",
+      }),
+    );
+
+    const sentBeforeLateResult = second.sent.length;
+    value.host.acceptControl({
+      schemaVersion: 1,
+      type: "gemini.tool.result",
+      logicalCallId: "android-call",
+      generation: 2,
+      providerCallId: "provider-1",
+      name: "delegate_to_operator",
+      result: { status: "completed", summary: "late" },
+    });
+    expect(second.sent).toHaveLength(sentBeforeLateResult);
+    expect(value.host.sendAudio("BQY=")).toBe(false);
+
+    second.message({ toolCallCancellation: { ids: ["provider-2"] } });
+    expect(value.host.sendAudio("Bwg=")).toBe(true);
+    expect(JSON.parse(second.sent.at(-1)!)).toEqual({
+      realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: "Bwg=" } },
+    });
+  });
 });

@@ -1,9 +1,18 @@
 import { expect, test } from "bun:test";
 import {
+  assertAndroidDeviceInteractiveUnlocked,
   createOneShotEnrollmentPayloadServer,
+  parseAndroidCommunicationRoute,
   runAcceptanceCleanup,
 } from "./android-acceptance-enrollment.ts";
 import { cleanupDisposableAcceptanceResources } from "./android-disposable-acceptance-daemon.ts";
+
+async function lockedAndroidDevice() {
+  return {
+    text: () =>
+      "screenState=SCREEN_STATE_ON\ninteractiveState=INTERACTIVE_STATE_AWAKE\nshowing=true",
+  };
+}
 
 test("serves an enrollment artifact exactly once without caching", async () => {
   const payload = JSON.stringify({
@@ -67,6 +76,36 @@ test("attempts every acceptance cleanup before reporting failures", async () => 
     ),
   ).rejects.toThrow("Android acceptance cleanup failed");
   expect(attempted).toEqual(["device", "daemon"]);
+});
+
+test("rejects a locked or sleeping physical device before acceptance setup", async () => {
+  await expect(assertAndroidDeviceInteractiveUnlocked(lockedAndroidDevice)).rejects.toThrow(
+    "awake and unlocked",
+  );
+  await expect(
+    assertAndroidDeviceInteractiveUnlocked(async () => ({
+      text: () =>
+        "screenState=SCREEN_STATE_ON\ninteractiveState=INTERACTIVE_STATE_AWAKE\nshowing=false",
+    })),
+  ).resolves.toBeUndefined();
+});
+
+test("retains only a closed-vocabulary active Android communication route", () => {
+  expect(
+    parseAndroidCommunicationRoute(
+      "Active communication device: AudioDeviceAttributes: role:output type:speaker addr:",
+    ),
+  ).toBe("speaker");
+  expect(
+    parseAndroidCommunicationRoute(
+      "Active communication device: AudioDeviceAttributes: role:output type:bt_sco_hs addr:",
+    ),
+  ).toBe("bt_sco_hs");
+  expect(
+    parseAndroidCommunicationRoute(
+      "Active communication device: AudioDeviceAttributes: role:output type:private_device addr:",
+    ),
+  ).toBeUndefined();
 });
 
 test("preserves disposable binding evidence until every thread deletion succeeds", async () => {
