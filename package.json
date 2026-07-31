@@ -42,6 +42,8 @@
     "android:install": "bun run --cwd apps/android install:android",
     "android:enroll:qr": "bun run scripts/android-enrollment.ts",
     "spike:android-lifecycle": "bun run scripts/android-lifecycle-acceptance.ts",
+    "spike:android-openai-coding": "bun run scripts/android-openai-coding-acceptance.ts",
+    "spike:android-openai-coding-emulator": "bun run scripts/android-openai-coding-emulator-acceptance.ts",
     "spike:android-gemini": "bun run scripts/android-gemini-voice-acceptance.ts",
     "spike:android-gemini-physical": "bun run scripts/android-gemini-physical-voice-acceptance.ts",
     "spike:android-gemini-emulator": "bun run scripts/android-gemini-emulator-voice-acceptance.ts"

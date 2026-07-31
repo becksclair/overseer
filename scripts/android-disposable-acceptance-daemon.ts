@@ -83,7 +83,13 @@ export async function cleanupDisposableAcceptanceResources(options: {
     throw new AggregateError(failures, "Disposable Android acceptance cleanup failed");
 }
 
-export async function startDisposableAndroidAcceptanceDaemon(repositoryRoot: string): Promise<{
+export async function startDisposableAndroidAcceptanceDaemon(
+  repositoryRoot: string,
+  options: {
+    displayName?: string;
+    acceptanceDelegationInstruction?: string;
+  } = {},
+): Promise<{
   enrollmentPayload: string;
   diagnostics(): { stdout: string; stderr: string };
   cleanup(): Promise<void>;
@@ -119,6 +125,11 @@ export async function startDisposableAndroidAcceptanceDaemon(repositoryRoot: str
       OVERSEER_DATABASE: database,
       OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
       OVERSEER_OPERATOR_PROFILE: "development",
+      ...(options.acceptanceDelegationInstruction
+        ? {
+            OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
+          }
+        : {}),
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -212,7 +223,10 @@ export async function startDisposableAndroidAcceptanceDaemon(repositoryRoot: str
         authorization: `Bearer ${controlToken}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ origin, displayName: "Gemini physical acceptance" }),
+      body: JSON.stringify({
+        origin,
+        displayName: options.displayName ?? "Gemini physical acceptance",
+      }),
     });
     if (!ticket.ok) throw new Error("Disposable enrollment artifact issuance failed");
     const envelope = (await ticket.json()) as { payload?: unknown };
