@@ -1,10 +1,33 @@
-import { parseCommandEnvelope, type CommandEnvelope, type Provider } from "@overseer/protocol";
+import {
+  parseCommandEnvelope,
+  type CommandEnvelope,
+  type OwningClientSession,
+  type Provider,
+} from "@overseer/protocol";
 
 export type AndroidControlIdentity = {
   sessionId: string;
   connectionEpoch: number;
   provider: Provider;
 };
+
+export function geminiDeliveryReadRequest(
+  session: OwningClientSession,
+  androidDeviceId: string,
+  afterCursor: number,
+) {
+  if (session.provider !== "gemini" || session.owner !== "android" || !androidDeviceId)
+    throw new Error("Gemini delivery session is invalid");
+  return {
+    voiceSessionId: session.sessionId,
+    recipientId: `android:${androidDeviceId}`,
+    owner: "android" as const,
+    connectionEpoch: session.connectionEpoch,
+    expectedThreadGeneration: session.threadGeneration,
+    expectedContextEpoch: session.contextEpoch,
+    afterCursor,
+  };
+}
 
 export class VoiceStartupFence {
   #generation = 0;

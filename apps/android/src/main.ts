@@ -34,6 +34,7 @@ import {
   createAndroidCommand,
   AndroidCommandReceipts,
   clearSessionCursor,
+  geminiDeliveryReadRequest,
   PendingCleanup,
   readSessionCursor,
   VoiceStartupFence,
@@ -92,6 +93,9 @@ type NativeBridge = {
     sessionId: string;
     connectionEpoch: number;
   }): Promise<{ token: string; model: string; expiresAt: string }>;
+  speakGeminiAcceptanceFixture(options: {
+    fixture: "turn-one" | "turn-two";
+  }): Promise<{ spoken: boolean }>;
   addListener(
     eventName: "controlMessage",
     listener: (event: { message: string }) => void,
@@ -176,12 +180,16 @@ const acceptanceCaptureCounts = {
   continuousBlocked: 0,
   fixtureForwarded: 0,
   fixtureBlocked: 0,
+  microphoneForwarded: 0,
+  microphoneBlocked: 0,
   forwardFailures: 0,
+  maxAmplitude: 0,
 };
 const geminiControlQueue: string[] = [];
 let flushingGeminiControl = false;
 const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
+const acceptanceStartupEvents: string[] = [];
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -413,6 +421,27 @@ async function readWorkStatus() {
   });
 }
 
+async function readGeminiStartupContext(session: OwningClientSession) {
+  if (!androidDeviceId) throw new Error("Android device identity is unavailable");
+  const deadline = Date.now() + 7_500;
+  while (
+    Date.now() < deadline &&
+    identity?.sessionId === session.sessionId &&
+    identity.connectionEpoch === session.connectionEpoch &&
+    pendingGeminiSessionIdentity?.sessionId === session.sessionId &&
+    pendingGeminiSessionIdentity.connectionEpoch === session.connectionEpoch
+  ) {
+    if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-read");
+    await Native.sendControl({
+      message: JSON.stringify({
+        type: "client.delivery.read",
+        request: geminiDeliveryReadRequest(session, androidDeviceId, acknowledgedDeliveryCursor),
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 async function requestLateOutcome(): Promise<boolean> {
   if (!identity) throw new Error("Control session is not ready");
   const requestId = crypto.randomUUID();
@@ -456,8 +485,12 @@ declare global {
       controlQueueDrained: boolean;
       controlDisconnected: boolean;
     };
+    overseerAndroidStartupAcceptance?: string[];
   }
 }
+
+if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
+  window.overseerAndroidStartupAcceptance = acceptanceStartupEvents;
 
 function setResult(message: string) {
   result.textContent = message;
@@ -569,6 +602,9 @@ function renderCatalog() {
   if (!catalog.sessions.length) sessionsRoot.textContent = "No previous voice sessions.";
   if (
     selectedSessionId &&
+    !running &&
+    !connecting &&
+    !lifecycleBusy &&
     !catalog.sessions.some(({ sessionId }) => sessionId === selectedSessionId)
   )
     selectedSessionId = undefined;
@@ -867,6 +903,7 @@ async function onControlMessage(raw: string) {
         continue;
       }
       if (delivery.payload.kind !== "context_snapshot") break;
+      if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
       if (
         !identity ||
         identity.provider !== "gemini" ||
@@ -913,6 +950,7 @@ async function onControlMessage(raw: string) {
           pendingIdentity?.sessionId === delivery.voiceSessionId &&
           pendingIdentity.connectionEpoch === delivery.connectionEpoch
         ) {
+          if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-ready");
           sessionReadyResolve?.(pendingIdentity);
           sessionReadyResolve = undefined;
           sessionReadyReject = undefined;
@@ -929,6 +967,7 @@ async function onControlMessage(raw: string) {
     return;
   }
   if (message.type === "session") {
+    if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (next.owner !== "android") throw new Error("Control session owner is invalid");
     acknowledgedDeliveryCursor = 0;
@@ -940,25 +979,15 @@ async function onControlMessage(raw: string) {
     clearWorkStatus();
     void readWorkStatus().catch(showError);
     void flushGeminiControl();
-    const sessionItem = catalog.sessions.find((item) => item.sessionId === next.sessionId);
-    if (next.provider === "gemini" && androidDeviceId && sessionItem) {
-      void Native.sendControl({
-        message: JSON.stringify({
-          type: "client.delivery.read",
-          request: {
-            voiceSessionId: next.sessionId,
-            recipientId: `android:${androidDeviceId}`,
-            owner: "android",
-            connectionEpoch: next.connectionEpoch,
-            expectedThreadGeneration: sessionItem.threadGeneration,
-            expectedContextEpoch: sessionItem.contextEpoch,
-            afterCursor: acknowledgedDeliveryCursor,
-          },
-        }),
-      }).catch(() => undefined);
-    }
     if (next.provider === "gemini") {
       pendingGeminiSessionIdentity = next;
+      void readGeminiStartupContext(next).catch((error) => {
+        if (
+          pendingGeminiSessionIdentity?.sessionId === next.sessionId &&
+          pendingGeminiSessionIdentity.connectionEpoch === next.connectionEpoch
+        )
+          sessionReadyReject?.(error instanceof Error ? error : new Error("Context read failed"));
+      });
       return;
     }
     sessionReadyResolve?.(next);
@@ -981,6 +1010,11 @@ async function onControlMessage(raw: string) {
     rejectPendingLateOutcomeRequests(failure.message);
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
+    if (
+      import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+      acceptanceStartupEvents.length < 64
+    )
+      acceptanceStartupEvents.push(`control-error:${errorMessage}`);
     if (
       typeof message.commandId !== "string" ||
       !commandReceipts.reject(message.commandId, errorMessage)
@@ -1271,15 +1305,26 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
       },
     });
     nextProcessor.onaudioprocess = (event) => {
-      if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
+      if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
         acceptanceCaptureCounts.nativeCallbacks += 1;
+        const samples = event.inputBuffer.getChannelData(0);
+        for (const sample of samples)
+          acceptanceCaptureCounts.maxAmplitude = Math.max(
+            acceptanceCaptureCounts.maxAmplitude,
+            Math.abs(sample),
+          );
+      }
       if (geminiHost !== nextHost || acceptanceInjecting) return;
       try {
-        forwardGeminiCapture(
+        const forwarded = forwardGeminiCapture(
           nextHost,
           event.inputBuffer.getChannelData(0),
           nextContext!.sampleRate,
         );
+        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+          if (forwarded) acceptanceCaptureCounts.microphoneForwarded += 1;
+          else acceptanceCaptureCounts.microphoneBlocked += 1;
+        }
       } catch (error) {
         showError(error);
       }
@@ -1463,7 +1508,7 @@ async function startVoice(
   }
 }
 
-async function stopVoice(signal = true) {
+async function stopVoice(signal = true, nativeBackgroundFence = false) {
   voiceStartup.invalidate();
   stagedGeminiSnapshot = undefined;
   lastGeminiContextDelivery = undefined;
@@ -1480,7 +1525,11 @@ async function stopVoice(signal = true) {
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
   realtime?.close();
-  geminiHost?.close();
+  const endingGeminiHost = geminiHost;
+  geminiHost = undefined;
+  if (geminiProcessor) geminiProcessor.onaudioprocess = null;
+  geminiProcessor?.disconnect();
+  endingGeminiHost?.close();
   if (acceptanceCaptureTimer !== undefined) clearInterval(acceptanceCaptureTimer);
   acceptanceCaptureTimer = undefined;
   if (activeProvider === "gemini") {
@@ -1488,10 +1537,15 @@ async function stopVoice(signal = true) {
       await waitForGeminiControlDrain();
       controlQueueDrained = true;
     } catch (error) {
-      endError = error;
+      if (nativeBackgroundFence) {
+        // Native closes the authenticated socket before publishing foregroundLost.
+        // That close is the background fence; its final local transport marker can
+        // no longer be delivered and must not survive into a later connection.
+        geminiControlQueue.length = 0;
+        controlQueueDrained = true;
+      } else endError = error;
     }
   }
-  geminiProcessor?.disconnect();
   stopGeminiPlayback();
   peer?.close();
   microphone?.getTracks().forEach((track) => track.stop());
@@ -1504,7 +1558,6 @@ async function stopVoice(signal = true) {
   remoteAudio = undefined;
   audioContext = undefined;
   analyser = undefined;
-  geminiHost = undefined;
   geminiProcessor = undefined;
   acceptanceFixtureSpeaking = false;
   acceptanceInjecting = false;
@@ -1542,6 +1595,7 @@ async function stopVoice(signal = true) {
   taskInput.disabled = true;
   connection.textContent = "Offline";
   setActivity("idle");
+  renderCatalog();
   await refreshCatalog().catch(() => undefined);
   if (endError) throw endError;
 }
@@ -1964,6 +2018,11 @@ void Native.addListener(
   (event) => void onControlMessage(event.message).catch(showError),
 );
 void Native.addListener("controlStatus", (event) => {
+  if (
+    import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+    acceptanceStartupEvents.length < 64
+  )
+    acceptanceStartupEvents.push(`control-status:${event.state}`);
   if (event.state === "connected") connection.textContent = "Control connected";
   else {
     rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
@@ -1989,9 +2048,9 @@ void Native.addListener("controlStatus", (event) => {
     } else commandReceipts.rejectAll("Control disconnected before command acknowledgement");
   }
 });
-void Native.addListener("foregroundLost", () => void stopVoice().catch(() => undefined));
+void Native.addListener("foregroundLost", () => void stopVoice(true, true).catch(() => undefined));
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && (running || connecting)) void stopVoice().catch(() => undefined);
+  if (document.hidden && (running || connecting)) void stopVoice(true, true).catch(() => undefined);
 });
 
 if (!Capacitor.isNativePlatform()) enrollment.textContent = "Install the Android app to enroll.";

@@ -59,19 +59,20 @@ bun run spike:desktop-settings
 
 Each scenario needs an outcome-specific oracle. The spoken transcript is supporting evidence unless the wording itself is the contract.
 
-| Scenario                      | Required evidence                                                                                                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Casual turn                   | Semantic spoken response; no operator task accepted                                                                                                               |
-| Read-only delegation          | One correlated handoff, `TaskAccepted`, finalized operator result, terminal task event, and faithful spoken delivery                                              |
-| Mutating delegation           | One correlated handoff, no mutation before any required approval, durable authoritative outcome, and no invented completion                                       |
-| Operator question or approval | Structured/verbatim prompt and correlated explicit UI response; voice alone never answers or approves                                                             |
-| VAD boundaries                | Controlled speech/silence fixture produces the expected turn boundaries with measured timestamps and no false extra delegation                                    |
-| Barge-in                      | Second utterance begins at a known playback offset; captured output stops within the asserted window; accepted backend work continues unless separately cancelled |
-| Backend cancellation          | A distinct correlated cancellation command produces the durable OpenCode outcome before the agent claims cancellation                                             |
-| Active steering               | A second synthesized utterance creates one durable same-task steer, changes the last finalized result, and creates no second task/delegation lifecycle            |
-| Reload or reconnect           | Task and dialogue replay without duplicate command, duplicate OpenCode action, or wrong-thread selection                                                          |
-| Settings defaults             | Both clients render only daemon-advertised values; a revision-fenced write changes future-session defaults without mutating an existing session                   |
-| Live audio settings           | The active call acknowledges both VAD/noise-reduction shapes; desired/applied revisions and visible state agree, including reconnect resend and failure cases     |
+| Scenario                      | Required evidence                                                                                                                                                                                   |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Casual turn                   | Semantic spoken response; no operator task accepted                                                                                                                                                 |
+| Read-only delegation          | One correlated handoff, `TaskAccepted`, finalized operator result, terminal task event, and faithful spoken delivery                                                                                |
+| Mutating delegation           | One correlated handoff, no mutation before any required approval, durable authoritative outcome, and no invented completion                                                                         |
+| Operator question or approval | Structured/verbatim prompt and correlated explicit UI response; voice alone never answers or approves                                                                                               |
+| VAD boundaries                | Controlled speech/silence fixture produces the expected turn boundaries with measured timestamps and no false extra delegation                                                                      |
+| Barge-in                      | Second utterance begins at a known playback offset; captured output stops within the asserted window; accepted backend work continues unless separately cancelled                                   |
+| Backend cancellation          | A distinct correlated cancellation command produces the durable OpenCode outcome before the agent claims cancellation                                                                               |
+| Active steering               | A second synthesized utterance creates one durable same-task steer, changes the last finalized result, and creates no second task/delegation lifecycle                                              |
+| Voice-guided coding           | One bounded instruction changes only a disposable target, crosses the existing explicit approval UI, runs one targeted test, and speaks a terminal result naming both the artifact and verification |
+| Reload or reconnect           | Task and dialogue replay without duplicate command, duplicate OpenCode action, or wrong-thread selection                                                                                            |
+| Settings defaults             | Both clients render only daemon-advertised values; a revision-fenced write changes future-session defaults without mutating an existing session                                                     |
+| Live audio settings           | The active call acknowledges both VAD/noise-reduction shapes; desired/applied revisions and visible state agree, including reconnect resend and failure cases                                       |
 
 Deletion acceptance is a separate structured protocol/ledger/OpenCode-adapter lane, never transcript semantics. It requires server-minted target-bound confirmation; stale/reused-token rejection; outstanding-work refusal; durable `deletionOperationId` and intent/freeze; distinct failed versus indeterminate states; verified absence of every current/prior Reset thread generation before local success; restart between backend success and local finalization; idempotent retry; delete-all frozen-target partial-progress counts; and proof that no thread ID is owned by two sessions. A local-only deletion cannot pass.
 
@@ -90,6 +91,29 @@ ContextSnapshot core acceptance remains the durable source proof. Capture is fen
 OpenAI startup-delivery acceptance exercises the production runtime and sideband gateway without using external credentials. Runtime fixtures prove an empty normal start, exact current-epoch snapshot capture, stale control-connection rejection, Reset generation/context fencing while provider startup is in flight, current same-session context delivery after runtime restart, and fresh recapture after explicit end/recreate on one control epoch. Provider fixtures inspect the actual call multipart session configuration and sideband frames: task background is bounded/tagged and omits internal identities and metrics; finalized dialogue is chronological and role-preserving; unrelated acknowledgements and errors cannot advance the barrier; no startup frame creates a response; empty context emits nothing; cross-session snapshots fail before the provider POST; concurrent creation is fenced; closing during the provider POST cannot resurrect a call; a ready same-call reconnect sends no history again; and an ambiguous pre-ready drop closes without reconnect before a clean new-call retry. These deterministic fixtures do not claim a paid external OpenAI run. Gemini fixtures separately prove owning-client delivery to KDE/Android, chronological bounded `user`/`model` history through `historyConfig.initialHistoryInClientContent`, empty-session omission, restart recapture, strict session/Reset/epoch fences, same-call checkpoint reconnect without replay, and fail-closed ambiguous history admission. That behavior is silent reconstruction, never provider-confirmed exact resume, and the earlier credentialed/physical runs did not exercise it.
 
 Late-outcome coverage now includes explicit owning-client recovery. Fixtures first prove that a completed coordinator child report cannot create a candidate, then materialize only an exact operator-authored parent terminal event after its callback becomes eligible and its originating realtime call has expired. Completed outcomes retain only their normalized summary; failed/cancelled payload text is discarded in favor of fixed content-free messages. Tests cover strict identity and current-generation creation, exact-repeat idempotency, 2,048-byte UTF-8 enforcement, rejection of empty/oversized/raw or non-parent sources, suppression of any later callback claim, atomic claim-plus-delivery, repeated request idempotency, stable-ID reconnect/restart rebinding, acknowledgement termination, desktop/Android local deduplication, and stale/cross-session/cross-owner/Reset fail-closed behavior. The legacy exact-identity core retrieval primitive can still address a retained historical candidate, but the user-facing action cannot cross a Reset boundary. Automatic relevance evaluation, natural conversational re-entry, provider injection, speech, notification, and background delivery remain unclaimed.
+
+The desktop coding gate is `bun run spike:desktop-coding`. It creates a disposable
+`acceptance-target.ts` plus one Bun test under `.overseer/`, speaks one instruction through the
+OpenAI Realtime media path, delegates through the recorded OpenCode thread, approves the single
+operator tool request through the existing desktop UI, and requires the final spoken result to name
+`acceptance-target.ts` and `bun test acceptance-target.test.ts passed`. The harness verifies the
+artifact content, one correlated delegation/approval/completion, one-to-eight bounded progress
+events, durable-terminal-before-final-speech ordering, sideband correlation, a transcript marker
+consistent with a brief handoff acknowledgement, and
+disposable thread/fixture cleanup. It uses no Gemini path.
+
+The provider instruction and unit fixture require one acknowledgement before delegation in the same
+response. The live audio gate does not currently prove acknowledgement cardinality or correlate that
+speech to a provider response boundary, so it must not be cited as evidence of that narrower ordering
+claim. This is an accepted limitation and is **won't fix for now**: the gate's authoritative contract
+remains the correlated delegation, approval, bounded mutation, targeted test, durable completion, and
+terminal spoken result. Revisit response-boundary instrumentation only if exact acknowledgement
+cardinality becomes an acceptance requirement.
+
+Provider-free runtime and ledger fixtures complement that credentialed gate: the same coding-shaped
+delegation may finish after the OpenAI call closes, creates no output on the expired call, retains a
+sanitized late outcome, rebinds one stable delivery across desktop reconnect, terminates after local
+acknowledgement, rejects stale/cross-owner identities, and cannot cross the current Reset boundary.
 
 ## Fixtures and evidence
 

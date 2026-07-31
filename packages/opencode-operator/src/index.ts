@@ -542,11 +542,18 @@ export type OperatorDeletionResult =
 function isNotFound(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const value = error as {
+    name?: unknown;
+    data?: { message?: unknown };
     status?: unknown;
     statusCode?: unknown;
     response?: { status?: unknown };
   };
-  return [value.status, value.statusCode, value.response?.status].some((status) => status === 404);
+  return (
+    [value.status, value.statusCode, value.response?.status].some((status) => status === 404) ||
+    (value.name === "NotFoundError" &&
+      typeof value.data?.message === "string" &&
+      value.data.message.startsWith("Session not found:"))
+  );
 }
 
 export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract {

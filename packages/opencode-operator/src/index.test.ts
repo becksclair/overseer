@@ -201,6 +201,33 @@ describe("OpenCode operator", () => {
     expect(calls).toEqual(["delete:s1", "get:s1"]);
   });
 
+  test("accepts the pinned 1.18.10 structured session-not-found error", async () => {
+    const client = fakeClient();
+    client.session.delete = async () => ({ data: true });
+    client.session.get = async () => ({
+      error: {
+        name: "NotFoundError",
+        data: { message: "Session not found: s1" },
+      },
+    });
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.deleteTarget(target)).resolves.toEqual({
+      kind: "verified-absent",
+      target,
+    });
+
+    client.session.get = async () => ({
+      error: {
+        name: "NotFoundError",
+        data: { message: "Project not found: /project" },
+      },
+    });
+    await expect(manager.deleteTarget(target)).resolves.toMatchObject({
+      kind: "indeterminate",
+      phase: "verify",
+    });
+  });
+
   test("continues verification after delete 404 and accepts only get 404", async () => {
     const client = fakeClient();
     const calls: string[] = [];

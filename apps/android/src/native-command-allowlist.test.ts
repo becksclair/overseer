@@ -18,3 +18,23 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
 });
+
+test("Android speech acceptance fixture stays debug-only, fixed, and fileless", async () => {
+  const source = await Bun.file(
+    new URL(
+      "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
+      import.meta.url,
+    ),
+  ).text();
+  const fixture = source.match(
+    /public void speakGeminiAcceptanceFixture\(PluginCall call\) \{([\s\S]*?)\n    \}/,
+  )?.[1];
+  expect(fixture).toBeDefined();
+  expect(fixture).toContain("!BuildConfig.DEBUG");
+  expect(fixture).toContain("!foreground");
+  expect(fixture).toContain('"turn-one"');
+  expect(fixture).toContain('"turn-two"');
+  expect(fixture).toContain("TextToSpeech.QUEUE_FLUSH");
+  expect(fixture).not.toContain("synthesizeToFile");
+  expect(fixture).not.toContain("File");
+});

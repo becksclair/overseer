@@ -20,7 +20,7 @@ const health = await get<{ healthy: boolean; version: string }>("/global/health"
 console.log(
   JSON.stringify(
     {
-      pass: health.healthy && health.version === "1.18.7" && before.id === operator.sessionID,
+      pass: health.healthy && health.version === "1.18.10" && before.id === operator.sessionID,
       serverVersion: health.version,
       stableSessionID: before.id === operator.sessionID,
       sessionID: operator.sessionID,

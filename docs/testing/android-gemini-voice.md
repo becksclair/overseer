@@ -27,6 +27,47 @@ The acceptance hook exists only in a build with `VITE_OVERSEER_ANDROID_ACCEPTANC
 
 The controlled physical-device gate passed unattended with three injected turns, three complete speaking cycles, three settled releases, one durable operator task completion, 501 observed native capture callbacks, 207 continuous attempts (169 forwarded, 31 blocked during the tool interval, and seven safely absorbed during reconnect), a safe-checkpoint transport drop, fresh resumed setup, and complete cleanup. It is the required regression gate for both the second-turn and post-second-assistant-reply stalls; repeated manual speech is no longer required for closeout. This is physical-device production-path proof with an opt-in deterministic sample source, not a claim that the final three-turn run used live spoken microphone content.
 
+## Physical microphone diagnostic gate
+
+The physical-input diagnostic invokes two fixed native Android `TextToSpeech` fixtures through the phone speaker while the unchanged production `getUserMedia` microphone path is active:
+
+```bash
+VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO=1 bun run android:install
+OVERSEER_ANDROID_GEMINI_PHYSICAL_ACCEPTANCE=1 \
+  OVERSEER_ANDROID_DEVICE=<adb-serial> \
+  bun run spike:android-gemini-physical
+```
+
+The runner starts a disposable loopback daemon and ledger with an in-memory admin token, exposes it on a uniquely allocated temporary Tailnet HTTPS port, and mints the same short-lived JSON artifact encoded into the ordinary QR through `/v1/android/enrollment-tickets`. It serves that artifact once from an in-memory loopback endpoint over a disposable ADB reverse and passes only the non-secret endpoint to opt-in instrumentation. Android validates it with the production `EnrollmentPayload` parser, generates the device ID and random bearer credential on-device, performs the normal one-use `/v1/android/enroll` exchange, and stores the result with the existing AES-GCM AndroidKeyStore envelope. The endpoint returns `410` after one read. Cleanup clears app data, removes both temporary routes, stops the daemon, deletes its ledger and exact disposable OpenCode threads, and drops all in-memory references; the ticket and credential never appear in command arguments, retained output, or files. QR scanning remains the only ordinary enrollment UI.
+
+The native voice fixture accepts only `turn-one` and `turn-two`, requires a foreground debug build, uses direct playback rather than `synthesizeToFile`, and never reads or retains captured audio. A normal web build has no acceptance hook. The harness requires nonzero media volume, native microphone callbacks and production-seam forwarding for both turns, complete provider playback/release cycles, full background teardown, exact resume of the same durable session, and a clean fresh host with no old release or durable events before turn two. It retains only closed-vocabulary state/event kinds, counters, and booleans; it removes its ephemeral ADB forwards and never prints audio, transcripts, tokens, credentials, session identifiers, or provider payloads. Because ambient or human speech shares the same physical microphone, this gate reports the invoked fixture separately from `fixtureCausallyVerified: false` and does not claim autonomous source attribution.
+
+### Default: private emulator microphone gate
+
+The same production `getUserMedia` capture and Gemini playback graph can run inaudibly through the emulator's WAV audio backend:
+
+```bash
+OVERSEER_ANDROID_GEMINI_EMULATOR_ACCEPTANCE=1 \
+  bun run spike:android-gemini-emulator
+```
+
+Use this as the default live-audio acceptance path. It is autonomous, repeatable, private, and exercises the complete QR-free disposable-enrollment, Android capture, Gemini Live, Android playback, lifecycle-fence, stale-event-rejection, retention, and cleanup contracts without putting sound into the room. Reserve a physical phone run for hardware-specific questions such as OEM audio routing, acoustic speaker-to-microphone pickup, permissions, or lifecycle behavior.
+
+Run it from the repository root with:
+
+- Android SDK/ADB and the `Medium_Phone_API_36.1` AVD installed, or set `OVERSEER_ANDROID_ACCEPTANCE_AVD` to another already-installed phone AVD with microphone support.
+- `VOICE_HELIASAR_API_KEY` available in the environment; never place it on the command line.
+- The ordinary daemon-side Gemini credential available through the existing Overseer environment.
+- No manually supplied enrollment token. The runner starts the disposable daemon, mints the standard one-use enrollment artifact, and seeds it through the loopback-only single-read endpoint itself.
+
+This command boots `Medium_Phone_API_36.1` read-only, installs the opt-in acceptance build, and runs the ordinary disposable enrollment and two-turn lifecycle harness. Each fixed utterance is generated through `https://voice.heliasar.com/v1/audio/speech`, held only long enough to overwrite the emulator's temporary `qemu_in.wav`, and started with `adb emu avd rewindaudio`. Android still captures it through the production microphone track and forwards measured native callbacks to Gemini. Emulator playback is written only to the temporary WAV backend, so neither fixture nor provider response is audible.
+
+The wrapper clears app data, kills the emulator, and deletes both temporary input and output WAV files after success or failure. It never persists or prints generated speech, Gemini output, transcripts, credentials, or enrollment artifacts. `VOICE_HELIASAR_API_KEY` and the ordinary Gemini daemon key remain environment-only. Set `OVERSEER_ANDROID_ACCEPTANCE_AVD` only to select another already-installed phone AVD with microphone support.
+
+A passing run must report two turns and speaking cycles, `productionMicrophone: true`, `fixtureSource: "voice.heliasar.com-emulator-wav"`, `fixtureCausallyVerified: true`, `privatePlayback: true`, lifecycle and same-session fences, stale-event exclusion, nonzero native microphone forwarding, `retainedContent: false`, and `cleanupConfirmed: true`. The verified private run observed 164 native microphone callbacks forwarded through the production path, two complete turns in one session, the background/resume fence, no stale events, no retained content, and complete cleanup.
+
+Do not interpret a physical-phone pass as autonomous fixture proof if a person spoke during the observation window. Physical acoustic checks may use controlled `voice.heliasar.com` playback from the host, but the emulator gate remains the preferred regression lane because its input and output routes are isolated and deterministic.
+
 ## Lifecycle and tool authority
 
 Provider tool calls are normalized through the authenticated Android control socket and existing durable OpenCode delegation/task contract. A matching late durable result after Gemini cancels its provider tool call is retained by the ledger but not sent back to a no-longer-pending provider call; that cancellation receipt survives same-call reconnect and remains bounded. Questions and approvals stay structured and UI-authoritative, cancellation remains explicit, and a provider checkpoint never creates a second voice session, OpenCode thread, delegation, or task slot.

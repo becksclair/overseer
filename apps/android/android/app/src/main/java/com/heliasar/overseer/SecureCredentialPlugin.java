@@ -2,8 +2,12 @@ package com.heliasar.overseer;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
+import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import com.getcapacitor.JSObject;
@@ -474,6 +478,55 @@ public class SecureCredentialPlugin extends Plugin {
             } catch (Exception error) {
                 call.reject("Gemini session authorization failed", safeCode(error), error);
             }
+        });
+    }
+
+    @PluginMethod
+    public void speakGeminiAcceptanceFixture(PluginCall call) {
+        String fixture = call.getString("fixture");
+        if (!BuildConfig.DEBUG || !foreground ||
+            !("turn-one".equals(fixture) || "turn-two".equals(fixture))) {
+            call.reject("Invalid Gemini acceptance fixture", "INVALID_ARGUMENT");
+            return;
+        }
+        final String text = "turn-one".equals(fixture)
+            ? "Hello Gemini. Please answer me now by saying hello and briefly identifying yourself."
+            : "Hello Gemini. This is my second request. Please say goodbye in one short sentence.";
+        getActivity().runOnUiThread(() -> {
+            final TextToSpeech[] holder = new TextToSpeech[1];
+            holder[0] = new TextToSpeech(getContext(), status -> {
+                TextToSpeech speech = holder[0];
+                if (speech == null || status != TextToSpeech.SUCCESS) {
+                    if (speech != null) speech.shutdown();
+                    call.reject("Android acceptance speech is unavailable", "TTS_UNAVAILABLE");
+                    return;
+                }
+                String utteranceId = UUID.randomUUID().toString();
+                speech.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+                speech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String ignored) {}
+                    @Override public void onDone(String completedId) {
+                        speech.shutdown();
+                        JSObject result = new JSObject();
+                        result.put("spoken", completedId.equals(utteranceId));
+                        call.resolve(result);
+                    }
+                    @Override public void onError(String ignored) {
+                        speech.shutdown();
+                        call.reject("Android acceptance speech failed", "TTS_FAILED");
+                    }
+                });
+                Bundle parameters = new Bundle();
+                parameters.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                if (speech.speak(text, TextToSpeech.QUEUE_FLUSH, parameters, utteranceId) !=
+                    TextToSpeech.SUCCESS) {
+                    speech.shutdown();
+                    call.reject("Android acceptance speech failed", "TTS_FAILED");
+                }
+            });
         });
     }
 

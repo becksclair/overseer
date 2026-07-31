@@ -34,7 +34,7 @@ flowchart LR
     OA["OpenAI Realtime<br/>WebRTC"]
     GL["Gemini Live<br/>WebSocket"]
     OVR["overseerd<br/>control and history"]
-    OC["OpenCode 1.18.7<br/>dedicated operator thread"]
+    OC["OpenCode 1.18.10<br/>dedicated operator thread"]
     T["Tools and workspace"]
 
     U <--> D
@@ -86,7 +86,7 @@ The release profile remains `openai/gpt-5.6-terra-fast`, variant `medium`, on th
 
 `overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
 
-The active thread for a voice session is created or verified from that session's durable exclusive binding; it is never inferred from title, recency, current UI focus, or global configuration. `overseerd` reuses the existing OpenCode `1.18.7` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
+The active thread for a voice session is created or verified from that session's durable exclusive binding; it is never inferred from title, recency, current UI focus, or global configuration. `overseerd` reuses the existing OpenCode `1.18.10` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
 
 ## Technology stack
 
@@ -101,7 +101,7 @@ The active thread for a voice session is created or verified from that session's
 | Control service        | Bun HTTP/WebSocket service                                                                   |
 | Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions          |
 | Protocol validation    | Zod discriminated unions                                                                     |
-| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.7` behind an adapter                                   |
+| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.10` behind an adapter                                  |
 | Tests                  | Bun tests, Kate-in-the-middle synthetic voice acceptance, and focused physical-device checks |
 
 Plain SQLite is an accepted first-slice tradeoff: app-level history encryption is deferred, but the storage boundary must permit migration later.
@@ -178,9 +178,11 @@ The physical Android OpenAI gate uses a disposable Tailnet endpoint and ledger. 
 
 The physical Android Gemini gate is unattended and opt-in. It drives three deterministic utterances through the production capture encoder/resampler while the physical microphone and audio graph remain active, measures native callbacks and continuous provider-seam forwarding, forces one durable operator task and a safe-checkpoint reconnect, crosses the post-second-reply boundary, requires three speaking/listening/release cycles, and verifies provider/control/media teardown. It retains only closed-vocabulary event kinds, counts, and pass/fail booleans; it deliberately does not claim that the passing run used live spoken microphone content.
 
+For ongoing Android Gemini live-audio regression testing, the private emulator microphone gate is the preferred default: `OVERSEER_ANDROID_GEMINI_EMULATOR_ACCEPTANCE=1 bun run spike:android-gemini-emulator`. It uses `voice.heliasar.com` fixtures, the production Android microphone/playback graph, autonomous disposable enrollment, lifecycle fencing, and fail-closed cleanup without audible room playback. Use a physical phone only when the hardware or acoustic boundary itself is under test; see `docs/testing/android-gemini-voice.md`.
+
 ## Spike commands
 
-The workspace pins Bun `1.3.14`, Java `21.0.2`, OpenCode SDK `1.18.7`, and Capacitor `8.4.2`.
+The workspace pins Bun `1.3.14`, Java `21.0.2`, OpenCode SDK `1.18.10`, and Capacitor `8.4.2`.
 
 ```bash
 bun install

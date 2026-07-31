@@ -46,6 +46,18 @@ function contextSnapshot(
 }
 
 describe("OpenAI realtime transport", () => {
+  test("bounds delegated-work speech to one pre-handoff acknowledgement and the durable result", () => {
+    expect(REALTIME_INSTRUCTIONS).toContain(
+      "first give one brief spoken acknowledgement that you are handing the work to the operator",
+    );
+    expect(REALTIME_INSTRUCTIONS).toContain(
+      "Do not add further progress claims before the tool result",
+    );
+    expect(REALTIME_INSTRUCTIONS).toContain(
+      "Never claim delegated work completed or cancelled until its tool output says so",
+    );
+  });
+
   test("uses protocol events for barge-in", () => {
     const controller = createBargeInController();
     expect(controller.cancelResponse()).toEqual({ type: "response.cancel" });

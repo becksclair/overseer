@@ -12,7 +12,9 @@ Decision: the missing upstream contract is deferred and not fixed. Overseer cont
 
 ## Pinned evidence
 
-The repository pins `@opencode-ai/sdk` and the OpenCode service contract to `1.18.7`.
+The repository originally pinned the evidence below to `1.18.7`; the current exact SDK and service
+compatibility gate is `1.18.10`. The caller-message reconciliation policy remains conservative
+unless a newer service contract supplies a stronger receipt or settled-absence guarantee.
 
 - The generated 1.18.7 SDK accepts `messageID` in `session.promptAsync` and sends it in the request body: [SDK source](https://github.com/anomalyco/opencode/blob/02981844b88aed33f06f1527da6c58d137975069/packages/sdk/js/src/v2/gen/sdk.gen.ts#L4090-L4139).
 - The same SDK exposes an exact `session.message(sessionID, messageID)` GET: [SDK source](https://github.com/anomalyco/opencode/blob/02981844b88aed33f06f1527da6c58d137975069/packages/sdk/js/src/v2/gen/sdk.gen.ts#L3835-L3866).

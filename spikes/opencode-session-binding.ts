@@ -207,10 +207,10 @@ try {
     health.error ||
     !health.data ||
     !("version" in health.data) ||
-    health.data.version !== "1.18.7"
+    health.data.version !== "1.18.10"
   )
     throw new Error(
-      `Expected OpenCode 1.18.7, received ${JSON.stringify(health.data ?? health.error)}`,
+      `Expected OpenCode 1.18.10, received ${JSON.stringify(health.data ?? health.error)}`,
     );
 
   ledger = new Ledger(ledgerPath);
@@ -249,7 +249,12 @@ try {
     owner: "desktop",
   });
   if (!duplicateError.includes("already exists; resume it") || firstManager.discarded.length !== 1)
-    throw new Error("Duplicate start did not fail closed and discard its disposable thread");
+    throw new Error(
+      `Duplicate start did not fail closed and discard its disposable thread: ${JSON.stringify({
+        duplicateError,
+        discarded: firstManager.discarded.length,
+      })}`,
+    );
 
   for (const socket of sockets.splice(0)) await socket.close();
   await runtime.close();

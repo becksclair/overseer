@@ -3,6 +3,7 @@ import {
   createAndroidCommand,
   AndroidCommandReceipts,
   clearSessionCursor,
+  geminiDeliveryReadRequest,
   PendingCleanup,
   readSessionCursor,
   VoiceStartupFence,
@@ -38,6 +39,33 @@ describe("Android control", () => {
       type: "TaskCancel",
     });
     expect(JSON.stringify(value)).not.toContain("credential");
+  });
+
+  test("reads fresh Gemini startup delivery from the authenticated session fence", () => {
+    expect(
+      geminiDeliveryReadRequest(
+        {
+          type: "session",
+          sessionId: "voice-new",
+          connectionEpoch: 4,
+          provider: "gemini",
+          recipientId: "android:device-a",
+          owner: "android",
+          threadGeneration: 2,
+          contextEpoch: 3,
+        },
+        "device-a",
+        0,
+      ),
+    ).toEqual({
+      voiceSessionId: "voice-new",
+      recipientId: "android:device-a",
+      owner: "android",
+      connectionEpoch: 4,
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 3,
+      afterCursor: 0,
+    });
   });
 
   test("advances but never regresses a per-session replay cursor", () => {

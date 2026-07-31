@@ -46,6 +46,22 @@ function approvalHarnessOperatorInstruction() {
     : undefined;
 }
 
+function codingHarnessOperatorInstruction() {
+  const fixturePath = process.argv
+    .find((argument) => argument.startsWith("--coding-fixture="))
+    ?.slice(17);
+  if (!fixturePath) return undefined;
+  const target = path.join(fixturePath, "acceptance-target.ts");
+  const test = path.join(fixturePath, "acceptance-target.test.ts");
+  return [
+    "Complete exactly this bounded coding task.",
+    `Use one bash tool call to replace the exact string "before" with "after" in ${target}, then run bun test ${test}.`,
+    "Do not touch any other file and do not claim success unless that targeted test exits successfully.",
+    "Briefly report progress before the tool call.",
+    "After the tool returns, answer exactly: Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+  ].join(" ");
+}
+
 function questionHarnessOperatorInstruction() {
   const scenario = process.argv
     .find((argument) => argument.startsWith("--voice-scenario="))
@@ -59,7 +75,11 @@ function voiceHarnessOperatorInstruction() {
     ?.slice(17);
   if (scenario === "active-steering")
     return "Draft a detailed fifteen-hundred-word analysis of desktop voice-agent architecture tradeoffs without using any tools. If a follow-up steering instruction arrives, obey it immediately.";
-  return approvalHarnessOperatorInstruction() ?? questionHarnessOperatorInstruction();
+  return (
+    codingHarnessOperatorInstruction() ??
+    approvalHarnessOperatorInstruction() ??
+    questionHarnessOperatorInstruction()
+  );
 }
 
 function settlePending(record, result) {
@@ -239,6 +259,7 @@ async function runVoiceHarness(window) {
     let steeringResult;
     let approvalResult;
     let questionResult;
+    let codingResult;
     if (scenario === "barge-in-delegation") {
       stage = "wait-for-active-delegated-speech";
       await waitForRenderer(
@@ -379,6 +400,43 @@ async function runVoiceHarness(window) {
         displayedPrompt,
       };
     }
+    if (scenario === "coding-acceptance") {
+      stage = "wait-for-coding-approval";
+      await waitForRenderer(
+        window,
+        'document.querySelector("#approval")?.dataset.visible === "true"',
+        60_000,
+      );
+      const displayedPrompt = await window.webContents.executeJavaScript(
+        'document.querySelector("#approval-prompt")?.textContent ?? ""',
+      );
+      await window.webContents.executeJavaScript(
+        'document.querySelector("#approval-approve").click()',
+      );
+      stage = "wait-for-coding-completion";
+      await waitForRenderer(
+        window,
+        'Array.from(document.querySelectorAll(".entry__label")).some((entry) => entry.textContent === "Completed")',
+        120_000,
+      );
+      responseStartedMs = Date.now() - startedAt;
+      stage = "wait-for-spoken-coding-result";
+      await waitForRenderer(
+        window,
+        'document.documentElement.dataset.operatorResultSpoken === "true"',
+        30_000,
+      );
+      const fixturePath = process.argv
+        .find((argument) => argument.startsWith("--coding-fixture="))
+        ?.slice(17);
+      const targetText = fixturePath
+        ? await readFile(path.join(fixturePath, "acceptance-target.ts"), "utf8")
+        : "";
+      codingResult = {
+        displayedPrompt,
+        artifactChanged: targetText.includes('"after"') && !targetText.includes('"before"'),
+      };
+    }
     if (scenario === "question-delegation") {
       stage = "wait-for-operator-question";
       await waitForRenderer(
@@ -442,6 +500,7 @@ async function runVoiceHarness(window) {
       scenario !== "backend-cancellation" &&
       scenario !== "approval-delegation" &&
       scenario !== "question-delegation" &&
+      scenario !== "coding-acceptance" &&
       scenario !== "active-steering"
     ) {
       stage = "wait-for-agent-speech";
@@ -526,9 +585,12 @@ async function runVoiceHarness(window) {
       (scenario !== "read-only-delegation" &&
         scenario !== "barge-in-delegation" &&
         scenario !== "approval-delegation" &&
-        scenario !== "question-delegation") ||
+        scenario !== "question-delegation" &&
+        scenario !== "coding-acceptance") ||
       (delegation.accepted === 1 &&
-        (scenario === "approval-delegation" || scenario === "question-delegation"
+        (scenario === "approval-delegation" ||
+        scenario === "question-delegation" ||
+        scenario === "coding-acceptance"
           ? delegation.assistantFinal >= 1
           : delegation.assistantFinal === 1) &&
         delegation.completed === 1 &&
@@ -629,6 +691,57 @@ async function runVoiceHarness(window) {
         questionResult.answersPreserved &&
         questionResult.structurePreserved &&
         questionResult.ordered);
+    if (scenario === "coding-acceptance") {
+      const approvalEvent = approvalsRequired[0];
+      const approvalCommand = approvalCommands[0];
+      const terminal = taskCompleted[0];
+      const finalText = assistantFinal.at(-1)?.payload?.text?.trim() ?? "";
+      const fixturePath = process.argv
+        .find((argument) => argument.startsWith("--coding-fixture="))
+        ?.slice(17);
+      const spokenAt = await window.webContents.executeJavaScript(
+        "Number(document.documentElement.dataset.operatorResultSpokenAt)",
+      );
+      codingResult = {
+        ...codingResult,
+        accepted: taskAccepted.length,
+        progress: events.filter((event) => event.type === "TaskProgress").length,
+        approvals: approvalCommands.length,
+        completed: taskCompleted.length,
+        correlated:
+          typeof delegatedTaskId === "string" &&
+          approvalEvent?.taskId === delegatedTaskId &&
+          approvalCommand?.taskId === delegatedTaskId &&
+          approvalCommand?.payload?.approvalId === approvalEvent?.payload?.approvalId &&
+          terminal?.taskId === delegatedTaskId,
+        targetedTestPassed: finalText.includes("bun test acceptance-target.test.ts passed"),
+        terminalNamesArtifactAndTest:
+          finalText.includes("acceptance-target.ts") &&
+          finalText.includes("acceptance-target.test.ts"),
+        approvalRunsTargetedTest:
+          typeof fixturePath === "string" &&
+          codingResult.displayedPrompt.includes(
+            `bun test ${path.join(fixturePath, "acceptance-target.test.ts")}`,
+          ),
+        spokenAfterDurable:
+          Number.isFinite(spokenAt) &&
+          typeof terminal?.receivedAt === "number" &&
+          spokenAt >= terminal.receivedAt,
+      };
+    }
+    const codingPass =
+      scenario !== "coding-acceptance" ||
+      (codingResult.accepted === 1 &&
+        codingResult.progress >= 1 &&
+        codingResult.progress <= 8 &&
+        codingResult.approvals === 1 &&
+        codingResult.completed === 1 &&
+        codingResult.correlated &&
+        codingResult.artifactChanged &&
+        codingResult.targetedTestPassed &&
+        codingResult.terminalNamesArtifactAndTest &&
+        codingResult.approvalRunsTargetedTest &&
+        codingResult.spokenAfterDurable);
     if (scenario === "backend-cancellation") {
       const spokenAt = await window.webContents.executeJavaScript(
         "Number(document.documentElement.dataset.operatorResultSpokenAt)",
@@ -704,7 +817,7 @@ async function runVoiceHarness(window) {
         bargeInResult.operatorContinued === true);
     const endErrors = await endVoiceAndCountErrors(window);
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: voiceState.pass && rendererErrors === 0 && endErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && steeringPass, scenario, connectedMs, responseStartedMs, voiceState, rendererErrors, endErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: voiceState.pass && rendererErrors === 0 && endErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && codingPass && steeringPass, scenario, connectedMs, responseStartedMs, voiceState, rendererErrors, endErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult, coding: codingResult })}`,
     );
   } catch (error) {
     const diagnostics = await window.webContents

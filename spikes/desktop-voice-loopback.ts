@@ -4,90 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import { Database } from "bun:sqlite";
+import { prepareDesktopCodingAcceptance } from "./desktop-coding-acceptance.ts";
+import type { DesktopResult } from "./desktop-voice-loopback-types.ts";
 
 type Discovery = {
   openai_base_url: string;
   token: string;
   capabilities?: { transcriptions?: boolean; speech?: boolean };
-};
-
-type DesktopResult = {
-  pass: boolean;
-  scenario?: string;
-  connectedMs?: number;
-  responseStartedMs?: number;
-  voiceState?: {
-    pass: boolean;
-    bounded: boolean;
-    timestampsValid: boolean;
-    speakingObserved: boolean;
-    completed: boolean;
-    transitionCount: number;
-    states: string[];
-  };
-  rendererErrors?: number;
-  endErrors?: number;
-  semanticState?: string;
-  observed?: {
-    defaults: Record<string, string>;
-    session: Record<string, string>;
-    errors: number;
-  };
-  delegation?: {
-    accepted: number;
-    assistantFinal: number;
-    completed: number;
-    correlated: boolean;
-    ordered: boolean;
-  };
-  bargeIn?: {
-    speechStarted: boolean;
-    audioCleared: boolean;
-    responseCancelled: boolean;
-    clearMs: number;
-    operatorContinued: boolean;
-    speechStartedAt: number;
-  };
-  cancellation?: {
-    accepted: number;
-    cancelCommands: number;
-    cancelled: number;
-    completed: number;
-    correlated: boolean;
-    spokenAfterDurable: boolean;
-  };
-  steering?: {
-    accepted: number;
-    assistantFinal: number;
-    completed: number;
-    uniqueTask: boolean;
-    finalReflectsSteer: boolean;
-    ordered: boolean;
-  };
-  approval?: {
-    accepted: number;
-    required: number;
-    responses: number;
-    completed: number;
-    correlated: boolean;
-    promptPreserved: boolean;
-    ordered: boolean;
-    markerAbsentBeforeApproval: boolean;
-    markerExistsAfterApproval: boolean;
-  };
-  question?: {
-    accepted: number;
-    required: number;
-    responsesBeforeAnswer: number;
-    responses: number;
-    completed: number;
-    correlated: boolean;
-    answersPreserved: boolean;
-    structurePreserved: boolean;
-    ordered: boolean;
-  };
-  stage?: string;
-  error?: string;
 };
 
 type SinkInput = { sink: string; processId?: number };
@@ -105,6 +28,7 @@ if (
   scenario !== "backend-cancellation" &&
   scenario !== "approval-delegation" &&
   scenario !== "question-delegation" &&
+  scenario !== "coding-acceptance" &&
   scenario !== "active-steering" &&
   scenario !== "settings-acceptance"
 )
@@ -114,18 +38,24 @@ const approvalMarker = join(
   ".overseer",
   `approval-${process.pid}-${crypto.randomUUID()}`,
 );
+const codingAcceptance =
+  scenario === "coding-acceptance"
+    ? await prepareDesktopCodingAcceptance(process.cwd())
+    : undefined;
 const prompt =
   scenario === "question-delegation"
     ? "Ask the operator to run the operator question harness. Do not answer the question yourself."
-    : scenario === "approval-delegation"
-      ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
-      : scenario === "backend-cancellation"
-        ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
-        : scenario === "active-steering"
-          ? "Ask the operator to draft a detailed fifteen-hundred-word analysis of the tradeoffs in a desktop voice-agent architecture without using any tools. Do not answer it yourself; I will clarify the requested output while it is working."
-          : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-            ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
-            : "What number comes immediately after seven? Answer briefly.";
+    : scenario === "coding-acceptance"
+      ? codingAcceptance!.prompt
+      : scenario === "approval-delegation"
+        ? "Ask the operator to create the approval harness marker. Do not perform or approve the action yourself."
+        : scenario === "backend-cancellation"
+          ? "Ask the operator to perform a thorough read-only inventory of every TypeScript source file in this project and summarize the major packages. Do not answer it yourself."
+          : scenario === "active-steering"
+            ? "Ask the operator to draft a detailed fifteen-hundred-word analysis of the tradeoffs in a desktop voice-agent architecture without using any tools. Do not answer it yourself; I will clarify the requested output while it is working."
+            : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+              ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+              : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
 const inputFixture = join(temporary, "caller-48k.wav");
@@ -170,6 +100,7 @@ let loopbackSinkId: string | undefined;
 const movedSinkInputs = new Map<string, string>();
 let sinkRouteAttempts = 0;
 const cleanupErrors: string[] = [];
+let worktreeBaseline: string | undefined;
 
 function enterStage(next: string): void {
   stage = next;
@@ -606,15 +537,20 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
   const matches =
     scenario === "question-delegation"
       ? /(^| )QUESTION ANSWERED( |$)/.test(normalized)
-      : scenario === "approval-delegation"
-        ? /(^| )APPROVED( |$)/.test(normalized)
-        : scenario === "backend-cancellation"
-          ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
-          : scenario === "active-steering"
-            ? /(^| )OVERSEER STEERED( |$)/.test(normalized)
-            : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-              ? /(^| )BUN( |$)/.test(normalized)
-              : /(^| )(EIGHT|8)( |$)/.test(normalized);
+      : scenario === "coding-acceptance"
+        ? /ACCEPTANCE TARGET/.test(normalized) &&
+          /ACCEPTANCE TARGET TEST/.test(normalized) &&
+          /PASSED/.test(normalized) &&
+          /(^| )(OPERATOR|HANDING|WORKING)( |$)/.test(normalized)
+        : scenario === "approval-delegation"
+          ? /(^| )APPROVED( |$)/.test(normalized)
+          : scenario === "backend-cancellation"
+            ? /(^| )(CANCELLED|CANCELED)( |$)/.test(normalized)
+            : scenario === "active-steering"
+              ? /(^| )OVERSEER STEERED( |$)/.test(normalized)
+              : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
+                ? /(^| )BUN( |$)/.test(normalized)
+                : /(^| )(EIGHT|8)( |$)/.test(normalized);
   return { length: normalized.length, matches };
 }
 
@@ -659,6 +595,7 @@ function measureAudibleStop(speechStartedAt: number | undefined) {
 try {
   enterStage("build-desktop");
   requireCommand("bun", ["run", "--cwd", "apps/desktop", "build"]);
+  worktreeBaseline = requireCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"]);
 
   let discovery: Discovery | undefined;
   if (scenario === "settings-acceptance") {
@@ -727,20 +664,32 @@ try {
   }
 
   enterStage("start-control-service");
-  if (scenario === "approval-delegation" || scenario === "question-delegation") {
+  if (scenario === "coding-acceptance") {
+    enterStage("create-coding-fixture");
+    await codingAcceptance!.create();
+  }
+  if (
+    scenario === "approval-delegation" ||
+    scenario === "question-delegation" ||
+    scenario === "coding-acceptance"
+  ) {
     const created = await openCodeClient.session.create({
       directory: process.cwd(),
       title:
         scenario === "question-delegation"
           ? "Overseer question voice acceptance"
-          : "Overseer approval voice acceptance",
+          : scenario === "coding-acceptance"
+            ? codingAcceptance!.session.title
+            : "Overseer approval voice acceptance",
       agent: "overseer",
       model: { providerID: "openai", id: "gpt-5.6-terra", variant: "low" },
       metadata: {
         purpose:
           scenario === "question-delegation"
             ? "overseer-disposable-question-acceptance"
-            : "overseer-disposable-approval-acceptance",
+            : scenario === "coding-acceptance"
+              ? codingAcceptance!.session.purpose
+              : "overseer-disposable-approval-acceptance",
       },
     });
     if (created.error || !created.data?.id)
@@ -795,6 +744,9 @@ try {
           : []),
         ...(scenario === "active-steering" ? [`--steering-fixture=${steeringFixture}`] : []),
         ...(scenario === "approval-delegation" ? [`--approval-marker=${approvalMarker}`] : []),
+        ...(scenario === "coding-acceptance"
+          ? [`--coding-fixture=${codingAcceptance!.directory}`]
+          : []),
         `--audio-fixture=${inputFixture}%noloop`,
       ],
       {
@@ -813,6 +765,7 @@ try {
       scenario === "backend-cancellation" ||
         scenario === "approval-delegation" ||
         scenario === "question-delegation" ||
+        scenario === "coding-acceptance" ||
         scenario === "active-steering"
         ? scenario === "active-steering"
           ? 240_000
@@ -821,6 +774,13 @@ try {
     );
     if (!desktopResult.pass)
       throw new Error(`Desktop voice driver failed: ${JSON.stringify(desktopResult)}`);
+    const codingOracle =
+      scenario === "coding-acceptance"
+        ? await codingAcceptance!.verify(
+            requireCommand("git", ["status", "--porcelain=v1", "--untracked-files=all"]) ===
+              worktreeBaseline,
+          )
+        : undefined;
     const acceptanceDatabase = new Database(join(temporary, "overseer.sqlite"), {
       readonly: true,
     });
@@ -881,6 +841,12 @@ try {
       desktopResult.pass &&
       (!transcriptRequired || transcript.matches) &&
       (scenario !== "barge-in-delegation" || audibleStop?.pass === true) &&
+      (scenario !== "coding-acceptance" ||
+        (codingOracle?.targetedTestPassed === true &&
+          JSON.stringify(codingOracle.fixtureFiles) ===
+            JSON.stringify(["acceptance-target.test.ts", "acceptance-target.ts"]) &&
+          codingOracle.worktreeUnchanged &&
+          codingOracle.siblingStateUnchanged)) &&
       sidebandPass;
     console.log(
       JSON.stringify(
@@ -900,6 +866,8 @@ try {
           steering: desktopResult.steering,
           approval: desktopResult.approval,
           question: desktopResult.question,
+          coding: desktopResult.coding,
+          codingOracle,
           sideband: sidebandResult,
           audibleStop,
           sinkRouteAttempts,
@@ -978,6 +946,7 @@ try {
     await rm(temporary, { recursive: true, force: true });
   else console.error(`Retained loopback artifacts at ${temporary}`);
   await rm(approvalMarker, { force: true });
+  await codingAcceptance?.cleanup();
   if (cleanupErrors.length > 0) {
     console.error(JSON.stringify({ stage: "cleanup", errors: cleanupErrors }));
     process.exitCode = 1;

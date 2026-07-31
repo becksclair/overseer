@@ -5,7 +5,7 @@
     "": {
       "name": "overseer",
       "devDependencies": {
-        "@opencode-ai/sdk": "1.18.7",
+        "@opencode-ai/sdk": "1.18.10",
         "@types/bun": "1.3.14",
         "@typescript/native": "npm:typescript@7.0.2",
         "oxfmt": "0.60.0",
@@ -52,7 +52,7 @@
     "packages/opencode-operator": {
       "name": "@overseer/opencode-operator",
       "dependencies": {
-        "@opencode-ai/sdk": "1.18.7",
+        "@opencode-ai/sdk": "1.18.10",
         "@overseer/protocol": "workspace:*",
       },
     },
@@ -121,7 +121,7 @@
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.1.6", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1", "@emnapi/runtime": "^1.7.1" } }, "sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg=="],
 
-    "@opencode-ai/sdk": ["@opencode-ai/sdk@1.18.7", "", { "dependencies": { "cross-spawn": "7.0.6" } }, "sha512-5txVELvCxzC3O/MYnRKdTvBN3TqQjE3PaEks3kDRA/moWzMSUhdm15xCth/Mz/NPYyGTn2u4IdScdV9vLTfLRg=="],
+    "@opencode-ai/sdk": ["@opencode-ai/sdk@1.18.10", "", { "dependencies": { "cross-spawn": "7.0.6" } }, "sha512-K+glWbBp5pfGepZ/6EHvuXY3IpVG2qgsEqF4z9mOiUQUrs6KWN72Vdp15Qsl2TCDbemgHWXKQKgbX3b8PSK2hg=="],
 
     "@overseer/android": ["@overseer/android@workspace:apps/android"],
 

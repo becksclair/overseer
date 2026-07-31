@@ -923,7 +923,7 @@ describe("operator runtime", () => {
     }
   });
 
-  test("keeps accepted OpenCode work durable after its provider call ends", async () => {
+  test("keeps one verified coding result recoverable exactly once after its OpenAI call ends", async () => {
     const operator = new FakeOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
     const runtime = await createOperatorRuntime({
@@ -955,9 +955,19 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         providerCallId: "call_voice_1",
         name: "delegate_to_operator",
-        instruction: "Finish after voice ends",
+        instruction:
+          "Change acceptance-target.ts, run bun test acceptance-target.test.ts, and report both",
       });
       const dispatch = runtime.ledger.recoverTaskDispatches()[0]!;
+      operator.emit({
+        kind: "progress",
+        eventId: "coding-progress",
+        sessionID: "operator-session",
+        text: "Editing the bounded target and running its targeted test",
+      });
+      await until(() =>
+        runtime.ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskProgress"),
+      );
       expect(
         (
           await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -976,7 +986,7 @@ describe("operator runtime", () => {
         eventId: "late-answer",
         sessionID: "operator-session",
         messageID: "message-late",
-        text: "Durable result",
+        text: "Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
         finalized: true,
       });
       operator.emit({ kind: "completed", eventId: "late-idle", sessionID: "operator-session" });
@@ -996,8 +1006,20 @@ describe("operator runtime", () => {
       expect(runtime.ledger.replay("voice-1", 0).events.at(-1)).toMatchObject({
         type: "TaskCompleted",
         taskId: dispatch.taskId,
-        payload: { summary: "Durable result" },
+        payload: {
+          summary: "Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+        },
       });
+      const projected = runtime.ledger.latestVoiceUpdateProjection(
+        "voice-1",
+        session.connectionEpoch,
+      );
+      expect(projected?.updates.map((update) => update.kind)).toEqual([
+        "accepted",
+        "progress",
+        "completed",
+      ]);
+      expect(JSON.stringify(projected)).not.toContain("acceptance-target");
       expect(openAiRealtime.outputs).toEqual([]);
       expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
       // The finalized assistant turn arrived after the provider call expired, so
@@ -1008,6 +1030,57 @@ describe("operator runtime", () => {
           `late-outcome:${runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!.delegationId}:${runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!.terminalEventSequence}`,
         ),
       ).toMatchObject({ state: "hidden" });
+      const recoveryRequest = {
+        requestId: crypto.randomUUID(),
+        voiceSessionId: "voice-1",
+        recipientId: session.recipientId,
+        owner: "desktop" as const,
+        connectionEpoch: session.connectionEpoch,
+        expectedThreadGeneration: session.threadGeneration,
+        expectedContextEpoch: session.contextEpoch,
+      };
+      const recovered = runtime.ledger.claimLatestLateOutcomeRecovery(recoveryRequest);
+      if (!recovered) throw new Error("coding late outcome was not recoverable");
+      expect(recovered).toMatchObject({
+        duplicate: false,
+        delivery: {
+          payload: {
+            kind: "late_outcome",
+            outcome: {
+              information:
+                "Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+            },
+          },
+        },
+      });
+      expect(runtime.ledger.claimLatestLateOutcomeRecovery(recoveryRequest)).toMatchObject({
+        duplicate: true,
+        delivery: { deliveryId: recovered.delivery?.deliveryId },
+      });
+      expect(() =>
+        runtime.ledger.claimLatestLateOutcomeRecovery({
+          ...recoveryRequest,
+          requestId: crypto.randomUUID(),
+          owner: "android",
+          recipientId: "android:other-device",
+        }),
+      ).toThrow("owner mismatch");
+      expect(() =>
+        runtime.ledger.assertSessionResetAllowed(resetCommand("voice-1", session.connectionEpoch)),
+      ).toThrow("unacknowledged late result");
+      runtime.ledger.acknowledgeClientDelivery({
+        voiceSessionId: "voice-1",
+        recipientId: session.recipientId,
+        owner: "desktop",
+        connectionEpoch: session.connectionEpoch,
+        expectedThreadGeneration: session.threadGeneration,
+        expectedContextEpoch: session.contextEpoch,
+        throughCursor: recovered.delivery!.cursor,
+        receipt: "local_client",
+      });
+      expect(
+        runtime.ledger.assertSessionResetAllowed(resetCommand("voice-1", session.connectionEpoch)),
+      ).toMatchObject({ threadGeneration: 1, contextEpoch: 1 });
       inbox.socket.close();
     } finally {
       await runtime.close();
