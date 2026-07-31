@@ -37,6 +37,23 @@ The controlled 2026-07-29 run used the selected unlocked physical Android device
 
 Revocation returned the app to its enrollment screen and changed the original device record to `revoked`. A fresh one-time QR created a separate active device credential while preserving the old revoked record; the replacement was then revoked as well. The Tailnet mapping, daemon/listener, temporary media and database state, Android process, and exact disposable OpenCode session were all removed, with no ADB reverse left behind.
 
+## OpenAI coding acceptance
+
+The preferred autonomous coding gate runs privately on a read-only Android emulator:
+
+```sh
+OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE=1 \
+  bun run spike:android-openai-coding-emulator
+```
+
+It reuses the desktop disposable coding fixture, the standard one-use Android enrollment exchange, and the ordinary authenticated OpenAI/OpenCode authority path. `voice.heliasar.com` supplies the temporary fixed spoken instruction to the emulator WAV microphone route; provider playback remains in the temporary emulator audio backend. The read-only emulator has no ambient input: the gate proves no task exists before replacing its silent WAV, observes a new GPT Realtime speech turn from that controlled injection, and then requires exactly one authoritative task. It also requires one safe approval, one tool action, the targeted test, background teardown, same-session resume under a new connection epoch, explicit exactly-once terminal recovery, spoken semantic confirmation naming both fixture artifacts and the passing test, and Reset to a verified empty next generation.
+
+The accepted 2026-07-31 run completed that full sequence with OpenAI GPT Realtime. It changed only `acceptance-target.ts`, ran only `acceptance-target.test.ts`, and spoke that the targeted test passed after explicit recovery on the resumed call. The gate also observed its bounded pre-handoff acknowledgement, one correlated approval, background provider/control teardown, a new connection epoch for the same voice session, no terminal speech before explicit recovery, no second recovery delivery, and a verified-empty generation 2 after Reset. The deterministic stale/cross-owner/device fences remained green in the full workspace suite.
+
+Two earlier reruns failed safely because the first reviewed oracle expected an input-transcription event that the configured Realtime call does not request. Closed-vocabulary stage diagnostics showed that the controlled audio still produced a Realtime speech turn and exactly one authoritative task. The final gate therefore proves spoken-input causality at the emulator media boundary without enabling or retaining a second transcription stream.
+
+Only closed-vocabulary event kinds, counts, and pass/fail booleans are retained. A successful gate removes the generated input, provider output, transcripts, enrollment artifact, device credential, daemon token, ledger, OpenCode threads, emulator data, ADB routes, and temporary WAV files in `finally`. If OpenCode thread deletion fails, the disposable ledger is deliberately retained so cleanup can be retried; the gate fails and reports that cleanup blocker. The acceptance hook exists only when `VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO=1`; production microphone, enrollment, dispatch, question/approval, and lifecycle behavior are unchanged.
+
 ## Deferred scope
 
-Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. Background voice, wake/push behavior, offline queues, packaged release acceptance, desktop refactoring, worker transport, and late-outcome/voice-update consumption remain out of scope.
+Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. Background voice, wake/push behavior, offline queues, packaged release acceptance, desktop refactoring, worker transport, and automatic late-result relevance selection remain out of scope.
