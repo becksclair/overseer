@@ -679,7 +679,24 @@ async function onControlMessage(raw: string) {
         );
         if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
           renderedLateOutcomeDeliveries.add(delivery.deliveryId);
-          entry("Recovered result", delivery.payload.outcome.information, "operator");
+          const automatic = delivery.payload.outcome.presentation === "automatic_reentry";
+          entry(
+            automatic ? "Continuing with completed result" : "Recovered result",
+            delivery.payload.outcome.information,
+            "operator",
+          );
+          if (automatic && realtime?.readyState === "open") {
+            realtime.send(
+              JSON.stringify({
+                clientContent: {
+                  turns: [
+                    { role: "user", parts: [{ text: delivery.payload.outcome.information }] },
+                  ],
+                  turnComplete: true,
+                },
+              }),
+            );
+          }
         }
         const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
         workStatusReceiptCursor = delivery.cursor;

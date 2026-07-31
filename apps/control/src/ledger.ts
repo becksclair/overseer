@@ -38,6 +38,7 @@ import {
   lateOutcomeMaterializationSchema,
   lateOutcomePresentationRequestSchema,
   lateOutcomeRecoveryRequestSchema,
+  lateOutcomeReentryRequestSchema,
   taskSteerTranscriptTailSchema,
   workerReportSubmissionSchema,
   voiceUpdateBatchSchema,
@@ -82,7 +83,7 @@ import {
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -568,6 +569,7 @@ type LateOutcomeCandidateRow = {
   delegation_id: string;
   task_id: string;
   terminal_event_sequence: number;
+  origin_event_sequence: number | null;
   policy_version: number;
   thread_generation: number;
   context_epoch: number;
@@ -593,6 +595,11 @@ export type LateOutcomeDecision =
   | {
       action: "retrieve";
       reason: "explicitly_retrieved";
+      materialization: LateOutcomeMaterialization;
+    }
+  | {
+      action: "reenter";
+      reason: "eligible";
       materialization: LateOutcomeMaterialization;
     }
   | {
@@ -831,6 +838,21 @@ export class Ledger {
     if (version < 17) this.migrateClientDelivery();
     if (version < 18) this.migrateCoordinatorReportDeliveryAttempts();
     if (version < 19) this.migrateCoordinatorReportReconciliation();
+    if (version < 20) this.migrateLateOutcomeAnchor();
+  }
+
+  private migrateLateOutcomeAnchor(): void {
+    this.transaction(() => {
+      const hasColumn = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(late_outcome_candidates)")
+        .all()
+        .some(({ name }) => name === "origin_event_sequence");
+      if (!hasColumn)
+        this.database.exec(
+          "ALTER TABLE late_outcome_candidates ADD COLUMN origin_event_sequence INTEGER",
+        );
+      this.database.exec("PRAGMA user_version = 20");
+    });
   }
 
   private migrateCoordinatorReportReconciliation(): void {
@@ -1088,6 +1110,7 @@ export class Ledger {
           delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id) ON DELETE CASCADE,
           task_id TEXT NOT NULL,
           terminal_event_sequence INTEGER NOT NULL CHECK (terminal_event_sequence > 0),
+          origin_event_sequence INTEGER,
           policy_version INTEGER NOT NULL CHECK (policy_version > 0),
           thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
           context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
@@ -1675,6 +1698,10 @@ export class Ledger {
         `Stale connection epoch ${connectionEpoch}; current epoch is ${session.connection_epoch}`,
       );
     }
+  }
+
+  sessionEventSequence(sessionId: string): number {
+    return this.session(sessionId).last_event_sequence;
   }
 
   private transaction<T>(operation: () => T): T {
@@ -4013,6 +4040,8 @@ export class Ledger {
         delegationId: request.delegationId,
         taskId: request.taskId,
         terminalEventSequence: request.terminalEventSequence,
+        originEventSequence:
+          request.originEventSequence ?? Math.max(1, request.terminalEventSequence - 1),
         expectedThreadGeneration: request.expectedThreadGeneration,
         expectedContextEpoch: request.expectedContextEpoch,
         outcomeKind: request.outcomeKind,
@@ -4027,9 +4056,10 @@ export class Ledger {
         .query(`
           INSERT INTO late_outcome_candidates (
             candidate_id, session_id, delegation_id, task_id, terminal_event_sequence,
+            origin_event_sequence,
             policy_version, thread_generation, context_epoch, outcome_kind, terminal_kind, information,
             information_utf8_bytes, state, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hidden', ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hidden', ?, ?)
         `)
         .run(
           candidate.candidateId,
@@ -4037,6 +4067,7 @@ export class Ledger {
           candidate.delegationId,
           candidate.taskId,
           candidate.terminalEventSequence,
+          candidate.originEventSequence,
           candidate.policyVersion,
           candidate.expectedThreadGeneration,
           candidate.expectedContextEpoch,
@@ -4163,6 +4194,66 @@ export class Ledger {
         expectedThreadGeneration: request.expectedThreadGeneration,
         expectedContextEpoch: request.expectedContextEpoch,
         payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
+      });
+    });
+  }
+
+  claimLatestLateOutcomeReentry(
+    input: unknown,
+  ): { duplicate: boolean; delivery: ClientDelivery } | null {
+    const request = lateOutcomeReentryRequestSchema.parse(input);
+    return this.transaction(() => {
+      const binding = this.assertClientDeliveryFence(request);
+      const deliveryId = `late-outcome-reentry:${request.candidateId}`;
+      const existing = this.database
+        .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
+        .get(deliveryId);
+      if (existing) return { duplicate: true, delivery: this.mapClientDelivery(existing) };
+      const row = this.database
+        .query<LateOutcomeCandidateRow, [string]>(`
+        SELECT * FROM late_outcome_candidates WHERE candidate_id = ? AND state = 'hidden'
+      `)
+        .get(request.candidateId);
+      if (!row) return null;
+      if (
+        row.session_id !== request.voiceSessionId ||
+        row.delegation_id !== request.delegationId ||
+        row.task_id !== request.taskId ||
+        row.terminal_event_sequence !== request.terminalEventSequence ||
+        row.thread_generation !== binding.threadGeneration ||
+        row.context_epoch !== binding.contextEpoch
+      )
+        return null;
+      const superseded = this.database
+        .query<{ found: number }, [string, number]>(`
+          SELECT 1 AS found FROM session_events
+          WHERE session_id = ? AND sequence > ?
+            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          LIMIT 1
+        `)
+        .get(
+          request.voiceSessionId,
+          row.origin_event_sequence ?? Math.max(1, row.terminal_event_sequence - 1),
+        );
+      if (superseded) return null;
+      const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");
+      if (!claimed) return null;
+      this.recordLateOutcomeDecisionInside("eligible");
+      return this.enqueueClientDeliveryInside({
+        deliveryId,
+        voiceSessionId: request.voiceSessionId,
+        recipientId: request.recipientId,
+        owner: request.owner,
+        connectionEpoch: request.connectionEpoch,
+        expectedThreadGeneration: request.expectedThreadGeneration,
+        expectedContextEpoch: request.expectedContextEpoch,
+        payload: {
+          kind: "late_outcome",
+          outcome: {
+            ...this.lateOutcomeMaterialization(claimed),
+            presentation: "automatic_reentry",
+          },
+        },
       });
     });
   }
@@ -4440,6 +4531,8 @@ export class Ledger {
       delegationId: row.delegation_id,
       taskId: row.task_id,
       terminalEventSequence: row.terminal_event_sequence,
+      originEventSequence:
+        row.origin_event_sequence ?? Math.max(1, row.terminal_event_sequence - 1),
       expectedThreadGeneration: row.thread_generation,
       expectedContextEpoch: row.context_epoch,
       outcomeKind: row.outcome_kind,

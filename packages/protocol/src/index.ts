@@ -1267,12 +1267,14 @@ export const lateOutcomeCandidateCreateSchema = lateOutcomeIdentitySchema
   .extend({
     outcomeKind: lateOutcomeKindSchema,
     originCallExpired: z.literal(true),
+    originEventSequence: z.number().int().positive().optional(),
   })
   .strict();
 export type LateOutcomeCandidateCreate = z.infer<typeof lateOutcomeCandidateCreateSchema>;
 
 export const lateOutcomeCandidateSchema = lateOutcomeIdentitySchema
   .extend({
+    originEventSequence: z.number().int().positive(),
     policyVersion: z.literal(LATE_OUTCOME_POLICY_VERSION),
     outcomeKind: lateOutcomeKindSchema,
     terminalKind: lateOutcomeTerminalKindSchema,
@@ -1333,6 +1335,7 @@ export const lateOutcomeMaterializationSchema = z
   .object({
     policyVersion: z.literal(LATE_OUTCOME_POLICY_VERSION),
     information: z.string().trim().min(1),
+    presentation: z.enum(["explicit_retrieval", "automatic_reentry"]).optional(),
   })
   .strict()
   .superRefine((value, context) => {
@@ -1373,6 +1376,16 @@ export const lateOutcomeRecoveryRequestSchema = clientDeliveryFenceSchema
   .extend({ requestId: z.string().uuid() })
   .strict();
 export type LateOutcomeRecoveryRequest = z.infer<typeof lateOutcomeRecoveryRequestSchema>;
+
+export const lateOutcomeReentryRequestSchema = lateOutcomeRecoveryRequestSchema
+  .extend({
+    candidateId: z.string().min(1),
+    delegationId: z.string().min(1),
+    taskId: z.string().min(1),
+    terminalEventSequence: z.number().int().positive(),
+  })
+  .strict();
+export type LateOutcomeReentryRequest = z.infer<typeof lateOutcomeReentryRequestSchema>;
 
 export const lateOutcomeRecoveryEmptySchema = clientDeliveryFenceSchema
   .extend({ requestId: z.string().uuid() })

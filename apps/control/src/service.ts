@@ -913,6 +913,42 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
+    tryAutomaticLateOutcomeReentry(input: {
+      voiceSessionId: string;
+      connectionEpoch: number;
+      expectedThreadGeneration: number;
+      expectedContextEpoch: number;
+      candidateId: string;
+      delegationId: string;
+      taskId: string;
+      terminalEventSequence: number;
+    }) {
+      const recipients = [...clients.entries()].filter(
+        ([socket, data]) =>
+          data.sessionId === input.voiceSessionId &&
+          data.epoch === input.connectionEpoch &&
+          data.owner !== undefined &&
+          (socket as any).readyState === 1,
+      );
+      if (recipients.length !== 1) return null;
+      const [socket, data] = recipients[0]!;
+      const result = ledger.claimLatestLateOutcomeReentry({
+        ...input,
+        recipientId: data.clientId,
+        owner: data.owner,
+        requestId: crypto.randomUUID(),
+      });
+      if (result && !result.duplicate)
+        (socket as any).send(
+          JSON.stringify(
+            parseClientDeliveryControlServerMessage({
+              type: "client.delivery",
+              delivery: result.delivery,
+            }),
+          ),
+        );
+      return result;
+    },
     hasGeminiRecipient(sessionId: string, connectionEpoch: number): boolean {
       for (const [socket, data] of clients)
         if (

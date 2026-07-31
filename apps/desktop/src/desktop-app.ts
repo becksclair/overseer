@@ -151,6 +151,22 @@ let renderedContextBoundaryFor: string | undefined;
 const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("Recovered result", information, "operator"),
+  reenter: (information) => {
+    if (voiceProvider !== "openai" || !channel || channel.readyState !== "open") return;
+    channel.send(
+      JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: information }],
+        },
+      }),
+    );
+    channel.send(
+      JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+    );
+  },
 });
 let deliveryMessageTask: Promise<void> = Promise.resolve();
 const latestTaskText = new Map<string, string>();

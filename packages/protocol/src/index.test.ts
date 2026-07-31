@@ -662,6 +662,7 @@ describe("late outcome relevance projection contract", () => {
     const base = {
       policyVersion: 1,
       ...identity,
+      originEventSequence: 1,
       outcomeKind: "research",
       terminalKind: "TaskCompleted",
       information: "x".repeat(LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes),

@@ -1000,6 +1000,14 @@ describe("operator runtime", () => {
       });
       expect(openAiRealtime.outputs).toEqual([]);
       expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+      // The finalized assistant turn arrived after the provider call expired, so
+      // automatic re-entry is suppressed; the bounded candidate remains available
+      // only through explicit retrieval.
+      expect(
+        runtime.ledger.lateOutcomeCandidate(
+          `late-outcome:${runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!.delegationId}:${runtime.ledger.delegationForTask("voice-1", dispatch.taskId)!.terminalEventSequence}`,
+        ),
+      ).toMatchObject({ state: "hidden" });
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -3154,6 +3162,202 @@ describe("operator runtime", () => {
         runtime.ledger.delegationForProviderCall("gemini-voice", "gemini-live-1", "provider-call-1")
           ?.callbackState,
       ).toBe("sent");
+    } finally {
+      inbox.socket.close();
+      resumed?.socket.close();
+      await runtime.close();
+    }
+  });
+
+  test("anchors a closed Gemini late outcome at close before finalized dialogue", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "gemini-closed",
+          provider: "gemini",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await inbox.type("event");
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.started",
+          logicalCallId: "closed-call",
+          generation: 1,
+        }),
+      );
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "closed-call",
+          generation: 1,
+          providerCallId: "closed-provider-call",
+          name: "delegate_to_operator",
+          arguments: { instruction: "Finish after close" },
+        }),
+      );
+      await until(() => operator.actions.length === 1);
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.ended",
+          logicalCallId: "closed-call",
+          generation: 1,
+          kind: "closed",
+          reconnectable: false,
+        }),
+      );
+      await Bun.sleep(10);
+      const closeSequence = runtime.ledger.sessionEventSequence("gemini-closed");
+      runtime.appendEvent("gemini-closed", session.connectionEpoch, {
+        eventId: "late-user",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "UserTurnFinal",
+        payload: { turnId: "late-user-turn", text: "Question after close" },
+      });
+      runtime.appendEvent("gemini-closed", session.connectionEpoch, {
+        eventId: "late-assistant",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "AssistantTurnFinal",
+        payload: { turnId: "late-assistant-turn", text: "Answer after close" },
+      });
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "closed-answer",
+        sessionID: "operator-session",
+        messageID: "closed-message",
+        text: "Closed result",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "closed-complete",
+        sessionID: "operator-session",
+      });
+      await until(
+        () =>
+          runtime.ledger.database
+            .query<{ count: number }, []>(
+              "SELECT COUNT(*) AS count FROM late_outcome_candidates WHERE session_id = 'gemini-closed'",
+            )
+            .get()?.count === 1,
+      );
+      const delegation = runtime.ledger.delegationForProviderCall(
+        "gemini-closed",
+        "closed-call",
+        "closed-provider-call",
+      )!;
+      expect(
+        runtime.ledger.lateOutcomeCandidate(
+          `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+        ),
+      ).toMatchObject({ state: "hidden", originEventSequence: closeSequence });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+    }
+  });
+
+  test("does not replay a closed Gemini callback on control reconnect", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    let resumed: Inbox | undefined;
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "gemini-reconnect-closed",
+          provider: "gemini",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      await inbox.type("event");
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.started",
+          logicalCallId: "reconnect-closed-call",
+          generation: 1,
+        }),
+      );
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "reconnect-closed-call",
+          generation: 1,
+          providerCallId: "reconnect-closed-provider-call",
+          name: "delegate_to_operator",
+          arguments: { instruction: "Finish after reconnect" },
+        }),
+      );
+      await until(() => operator.actions.length === 1);
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.ended",
+          logicalCallId: "reconnect-closed-call",
+          generation: 1,
+          kind: "closed",
+          reconnectable: false,
+        }),
+      );
+      inbox.socket.close();
+      await Bun.sleep(10);
+      resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "gemini-reconnect-closed",
+          provider: "gemini",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const resumedSession = await resumed.type("session");
+      expect(resumedSession.connectionEpoch).toBe(session.connectionEpoch + 1);
+      await resumed.type("event");
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "reconnect-answer",
+        sessionID: "operator-session",
+        messageID: "reconnect-message",
+        text: "Reconnect result",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "reconnect-complete",
+        sessionID: "operator-session",
+      });
+      await until(
+        () =>
+          runtime.ledger.database
+            .query<{ count: number }, []>(
+              "SELECT COUNT(*) AS count FROM late_outcome_candidates WHERE session_id = 'gemini-reconnect-closed'",
+            )
+            .get()?.count === 1,
+      );
+      expect(
+        runtime.ledger.lateOutcomeCandidate(
+          runtime.ledger.database
+            .query<{ candidate_id: string }, []>(
+              "SELECT candidate_id FROM late_outcome_candidates WHERE session_id = 'gemini-reconnect-closed'",
+            )
+            .get()!.candidate_id,
+        ),
+      ).toMatchObject({ state: "hidden" });
     } finally {
       inbox.socket.close();
       resumed?.socket.close();

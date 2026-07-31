@@ -13,6 +13,7 @@ export interface LateOutcomeClient {
 export function createLateOutcomeClient(options: {
   storage: Pick<Storage, "getItem" | "setItem">;
   render(information: string): void;
+  reenter?(information: string): void;
 }): LateOutcomeClient {
   const rendered = new Set<string>();
   const pending = new Map<string, { resolve(value: boolean): void; reject(error: Error): void }>();
@@ -57,7 +58,12 @@ export function createLateOutcomeClient(options: {
       );
       if (!previouslySurfaced && !rendered.has(delivery.deliveryId)) {
         rendered.add(delivery.deliveryId);
-        options.render(delivery.payload.outcome.information);
+        if (delivery.payload.outcome.presentation === "automatic_reentry") {
+          options.reenter?.(delivery.payload.outcome.information);
+          options.render(
+            `Continuing with completed result: ${delivery.payload.outcome.information}`,
+          );
+        } else options.render(delivery.payload.outcome.information);
       }
       return delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     },

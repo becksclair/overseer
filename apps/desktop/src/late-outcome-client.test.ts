@@ -12,6 +12,17 @@ function delivery(): ClientDelivery {
   } as ClientDelivery;
 }
 
+function automaticDelivery(): ClientDelivery {
+  return {
+    ...delivery(),
+    deliveryId: "late-outcome-reentry:session-1:1",
+    payload: {
+      kind: "late_outcome",
+      outcome: { information: "The build passed.", presentation: "automatic_reentry" },
+    },
+  } as ClientDelivery;
+}
+
 describe("desktop late-outcome client", () => {
   test("persists before one local render and resolves the correlated request", async () => {
     const records = new Map<string, string>();
@@ -43,5 +54,23 @@ describe("desktop late-outcome client", () => {
     const disconnected = client.begin("lost");
     client.rejectAll(new Error("disconnected"));
     await expect(disconnected).rejects.toThrow("disconnected");
+  });
+
+  test("labels and injects automatic re-entry exactly once", () => {
+    const records = new Map<string, string>();
+    const rendered: string[] = [];
+    const injected: string[] = [];
+    const client = createLateOutcomeClient({
+      storage: {
+        getItem: (key) => records.get(key) ?? null,
+        setItem: (key, value) => void records.set(key, value),
+      },
+      render: (information) => rendered.push(information),
+      reenter: (information) => injected.push(information),
+    });
+    client.apply(automaticDelivery());
+    client.apply(automaticDelivery());
+    expect(rendered).toEqual(["Continuing with completed result: The build passed."]);
+    expect(injected).toEqual(["The build passed."]);
   });
 });

@@ -49,6 +49,8 @@ type GeminiConnection = {
   logicalCallId: string;
   generation: number;
   state: "ready" | "reconnectable" | "closed";
+  /** Immutable session-event cursor captured when the transport became terminally closed. */
+  closedAtEventSequence?: number;
   calls: Map<
     string,
     {
@@ -378,7 +380,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let service: ReturnType<typeof createControlService>;
   const openAiConnections = new Map<
     string,
-    { connectionEpoch: number; providerSessionId: string }
+    { connectionEpoch: number; providerSessionId: string; state: "ready" | "closed" }
+  >();
+  const closedOpenAiCalls = new Map<
+    string,
+    { connectionEpoch: number; originEventSequence: number }
   >();
   const geminiConnections = new Map<string, GeminiConnection>();
 
@@ -390,11 +396,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
-  const materializeExpiredTerminal = (event: EventEnvelope) => {
+  const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorBinding(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
+    const activeGemini = geminiConnections.get(event.sessionId);
+    const closedGemini =
+      activeGemini?.state === "closed" &&
+      activeGemini.logicalCallId === delegation.providerSessionId;
+    const closedCall = closedOpenAiCalls.get(delegation.providerSessionId);
     ledger.createLateOutcomeCandidate({
       candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
       voiceSessionId: delegation.sessionId,
@@ -407,7 +418,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // the broad existing research class; compile/search producers remain explicit core callers.
       outcomeKind: "research",
       originCallExpired: true,
+      originEventSequence:
+        originEventSequence ??
+        (closedGemini ? activeGemini.closedAtEventSequence : undefined) ??
+        closedCall?.originEventSequence ??
+        Math.max(1, delegation.terminalEventSequence - 1),
     });
+    // A provider call may expire while the owning control client remains on the
+    // exact active session/binding. Claim and deliver only under that fence;
+    // otherwise the hidden candidate remains available to explicit retrieval.
+    const closedOpenAi = closedOpenAiCalls.get(delegation.providerSessionId);
+    if (closedGemini || closedOpenAi) {
+      try {
+        service.tryAutomaticLateOutcomeReentry({
+          voiceSessionId: event.sessionId,
+          connectionEpoch: (closedGemini ? activeGemini : closedOpenAi)!.connectionEpoch,
+          candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+          delegationId: delegation.delegationId,
+          taskId: delegation.taskId,
+          terminalEventSequence: delegation.terminalEventSequence,
+          expectedThreadGeneration: binding.threadGeneration,
+          expectedContextEpoch: binding.contextEpoch,
+        });
+      } catch (error) {
+        options.onError?.(error);
+      }
+    }
   };
 
   const deliverTerminalCallback = async (event: EventEnvelope): Promise<void> => {
@@ -469,6 +505,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     const openAi = openAiConnections.get(event.sessionId);
     if (!openAi || openAi.providerSessionId !== delegation.providerSessionId) {
+      materializeExpiredTerminal(event);
+      return;
+    }
+    if (closedOpenAiCalls.has(delegation.providerSessionId) && openAi.state !== "closed") {
+      materializeExpiredTerminal(event);
+      return;
+    }
+    if (openAi.state === "closed") {
       materializeExpiredTerminal(event);
       return;
     }
@@ -1140,6 +1184,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       current.state = message.reconnectable ? "reconnectable" : "closed";
       if (!message.reconnectable) {
+        // Capture the causal anchor exactly once at terminal close. Control reconnects
+        // must not move this origin into a later session-event tail.
+        current.closedAtEventSequence = ledger.sessionEventSequence(input.sessionId);
         const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
         if (eligible?.terminalEventSequence) {
           const terminal = ledger
@@ -1327,6 +1374,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             openAiConnections.set(sessionId, {
               connectionEpoch,
               providerSessionId: call.providerSessionId,
+              state: "ready",
             });
             if (settings.state !== "applied")
               ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
@@ -1340,7 +1388,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             if (!connection) return { closed: false };
             if (connection.connectionEpoch !== connectionEpoch)
               throw new Error("OpenAI call does not match the current control connection");
-            openAiConnections.delete(sessionId);
+            if (connection.state === "closed") return { closed: false };
+            connection.state = "closed";
+            closedOpenAiCalls.set(connection.providerSessionId, {
+              connectionEpoch,
+              originEventSequence: ledger.sessionEventSequence(sessionId),
+            });
             options.openAiRealtime!.closeCall(sessionId);
             const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
             if (eligible?.terminalEventSequence) {
@@ -1400,6 +1453,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         if (session.provider === "gemini") {
           const connection = geminiConnections.get(session.sessionId);
+          // A terminal Gemini call is immutable. A control reconnect receives a new
+          // service epoch, but must not rebase the closed call or replay its callback.
+          if (connection?.state === "closed") return;
           if (connection) {
             connection.connectionEpoch = session.connectionEpoch;
             const eligible = ledger.eligibleDelegation(session.sessionId, connection.logicalCallId);

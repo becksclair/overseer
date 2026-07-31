@@ -663,7 +663,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(19);
+    ).toBe(20);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1268,7 +1268,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(19);
+    ).toBe(20);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1544,6 +1544,70 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("claims automatic re-entry once and suppresses it after finalized dialogue", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "automatic-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Automatic result" },
+    });
+    ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence));
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "00000000-0000-4000-8000-000000000001",
+      candidateId: "candidate-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+    };
+    expect(ledger.claimLatestLateOutcomeReentry(request)).toMatchObject({
+      duplicate: false,
+      delivery: {
+        deliveryId: "late-outcome-reentry:candidate-1",
+        payload: {
+          kind: "late_outcome",
+          outcome: { presentation: "automatic_reentry", information: "Automatic result" },
+        },
+      },
+    });
+    expect(ledger.claimLatestLateOutcomeReentry(request)).toMatchObject({ duplicate: true });
+    expect(ledger.lateOutcomeCandidate("candidate-1")?.state).toBe("presented");
+    ledger.close();
+
+    const fenced = new Ledger(":memory:");
+    const fencedEpoch = startCoordinatorParent(fenced);
+    const fencedTerminal = fenced.appendTaskEvent("command-1", {
+      eventId: "automatic-superseded-terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Superseded result" },
+    });
+    fenced.createLateOutcomeCandidate(lateOutcomeRequest(fencedTerminal.sequence));
+    fenced.appendEvent("session-1", fencedEpoch, {
+      eventId: "final-user-turn",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: "final-user-turn", text: "I have moved on" },
+    });
+    expect(
+      fenced.claimLatestLateOutcomeReentry({
+        ...clientDeliveryFence(fencedEpoch),
+        requestId: "00000000-0000-4000-8000-000000000002",
+        candidateId: "candidate-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        terminalEventSequence: fencedTerminal.sequence,
+      }),
+    ).toBeNull();
+    expect(fenced.lateOutcomeCandidate("candidate-1")?.state).toBe("hidden");
+    fenced.close();
+  });
+
   test("migrates pre-late-outcome ledgers without inferring candidates", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
@@ -1559,7 +1623,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(19);
+    ).toBe(20);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2512,7 +2576,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(19);
+    ).toBe(20);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
