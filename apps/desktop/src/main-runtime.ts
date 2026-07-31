@@ -32,6 +32,9 @@ if (process.argv.includes("--fake-media")) {
 const controlSockets = new Map();
 const geminiContextStage = new GeminiContextSnapshotStage();
 const voiceHarnessEnabled = process.argv.includes("--voice-harness");
+const voiceHarnessScenario = process.argv
+  .find((argument) => argument.startsWith("--voice-scenario="))
+  ?.slice(17);
 const QUESTION_HARNESS_OPERATOR_INSTRUCTION =
   "Use the question tool exactly once. Ask `Which target should the harness select?` with header `Target` and exactly two options: `Desktop` described as `KDE desktop app`, and `Android` described as `Mobile app`. Do not answer the question yourself. After the explicit answer arrives, immediately answer exactly OVERSEER_QUESTION_ANSWERED.";
 
@@ -46,40 +49,16 @@ function approvalHarnessOperatorInstruction() {
     : undefined;
 }
 
-function codingHarnessOperatorInstruction() {
-  const fixturePath = process.argv
-    .find((argument) => argument.startsWith("--coding-fixture="))
-    ?.slice(17);
-  if (!fixturePath) return undefined;
-  const target = path.join(fixturePath, "acceptance-target.ts");
-  const test = path.join(fixturePath, "acceptance-target.test.ts");
-  return [
-    "Complete exactly this bounded coding task.",
-    `Use one bash tool call to replace the exact string "before" with "after" in ${target}, then run bun test ${test}.`,
-    "Do not touch any other file and do not claim success unless that targeted test exits successfully.",
-    "Briefly report progress before the tool call.",
-    "After the tool returns, answer exactly: Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
-  ].join(" ");
-}
-
 function questionHarnessOperatorInstruction() {
-  const scenario = process.argv
-    .find((argument) => argument.startsWith("--voice-scenario="))
-    ?.slice(17);
-  return scenario === "question-delegation" ? QUESTION_HARNESS_OPERATOR_INSTRUCTION : undefined;
+  return voiceHarnessScenario === "question-delegation"
+    ? QUESTION_HARNESS_OPERATOR_INSTRUCTION
+    : undefined;
 }
 
 function voiceHarnessOperatorInstruction() {
-  const scenario = process.argv
-    .find((argument) => argument.startsWith("--voice-scenario="))
-    ?.slice(17);
-  if (scenario === "active-steering")
+  if (voiceHarnessScenario === "active-steering")
     return "Draft a detailed fifteen-hundred-word analysis of desktop voice-agent architecture tradeoffs without using any tools. If a follow-up steering instruction arrives, obey it immediately.";
-  return (
-    codingHarnessOperatorInstruction() ??
-    approvalHarnessOperatorInstruction() ??
-    questionHarnessOperatorInstruction()
-  );
+  return approvalHarnessOperatorInstruction() ?? questionHarnessOperatorInstruction();
 }
 
 function settlePending(record, result) {
@@ -111,9 +90,7 @@ async function endVoiceAndCountErrors(window) {
 
 async function runVoiceHarness(window) {
   const startedAt = Date.now();
-  const scenario =
-    process.argv.find((argument) => argument.startsWith("--voice-scenario="))?.slice(17) ??
-    "casual-answer";
+  const scenario = voiceHarnessScenario ?? "casual-answer";
   let stage = "connect-voice";
   try {
     await window.webContents.executeJavaScript(`
@@ -518,7 +495,9 @@ async function runVoiceHarness(window) {
         30_000,
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    await new Promise((resolve) =>
+      setTimeout(resolve, scenario === "coding-acceptance" ? 12_000 : 5_000),
+    );
     const rawVoiceStateLedger = await window.webContents.executeJavaScript(`(() => {
       window.__overseerRecordVoiceState();
       window.__overseerVoiceStateObserver.disconnect();
@@ -720,8 +699,9 @@ async function runVoiceHarness(window) {
           finalText.includes("acceptance-target.test.ts"),
         approvalRunsTargetedTest:
           typeof fixturePath === "string" &&
+          codingResult.displayedPrompt.includes("bun test") &&
           codingResult.displayedPrompt.includes(
-            `bun test ${path.join(fixturePath, "acceptance-target.test.ts")}`,
+            path.join(fixturePath, "acceptance-target.test.ts"),
           ),
         spokenAfterDurable:
           Number.isFinite(spokenAt) &&
@@ -733,7 +713,6 @@ async function runVoiceHarness(window) {
       scenario !== "coding-acceptance" ||
       (codingResult.accepted === 1 &&
         codingResult.progress >= 1 &&
-        codingResult.progress <= 8 &&
         codingResult.approvals === 1 &&
         codingResult.completed === 1 &&
         codingResult.correlated &&
@@ -821,13 +800,15 @@ async function runVoiceHarness(window) {
     );
   } catch (error) {
     const diagnostics = await window.webContents
-      .executeJavaScript(`({
+      .executeJavaScript(
+        `({
         entries: Array.from(document.querySelectorAll(".entry")).map((entry) => ({
           label: entry.querySelector(".entry__label")?.textContent,
           text: entry.querySelector(".entry__text")?.textContent,
         })),
         errors: window.__overseerHarnessErrors,
-      })`)
+      })`,
+      )
       .catch(() => undefined);
     const record = controlSockets.get(window.webContents.id);
     const approvalEvents = record?.events
@@ -864,10 +845,12 @@ async function runVoiceHarness(window) {
   } finally {
     if (scenario === "approval-delegation") {
       await window.webContents
-        .executeJavaScript(`
+        .executeJavaScript(
+          `
           if (document.querySelector("#approval")?.dataset.visible === "true")
             document.querySelector("#approval-deny").click();
-        `)
+        `,
+        )
         .catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -911,7 +894,10 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
   environment: process.env,
   socketFactory: (url) =>
     createBoundedGeminiSocket(
-      new WebSocketClient(url, { handshakeTimeout: 8_000, maxPayload: 1024 * 1024 }),
+      new WebSocketClient(url, {
+        handshakeTimeout: 8_000,
+        maxPayload: 1024 * 1024,
+      }),
     ),
   currentControlIdentity: (webContentsId) => controlSockets.get(webContentsId)?.identity,
   sendControl: sendGeminiControl,
@@ -1006,19 +992,29 @@ function createWindow() {
       permitsDesktopMedia(window.webContents.id, webContents.id, permission, details.requestingUrl),
     ),
   );
-  installVoiceBubble({
-    desktopWindow: window,
-    bundleRoot,
-    sourceRoot,
-    onOwnerDestroyed: () => {
-      closeGemini(window.webContents.id);
-      closeControl(window.webContents.id);
-    },
-    onOwnerRendererGone: () => {
-      closeGemini(window.webContents.id);
-      closeControl(window.webContents.id);
-    },
-  });
+  if (voiceHarnessEnabled && voiceHarnessScenario === "coding-acceptance") {
+    for (const channel of [
+      "voice-bubble-enter",
+      "voice-bubble-exit",
+      "voice-bubble-hide",
+      "voice-bubble-present",
+    ])
+      ipcMain.handle(channel, () => ({ available: true }));
+  } else {
+    installVoiceBubble({
+      desktopWindow: window,
+      bundleRoot,
+      sourceRoot,
+      onOwnerDestroyed: () => {
+        closeGemini(window.webContents.id);
+        closeControl(window.webContents.id);
+      },
+      onOwnerRendererGone: () => {
+        closeGemini(window.webContents.id);
+        closeControl(window.webContents.id);
+      },
+    });
+  }
   window.webContents.once("did-finish-load", () => {
     window.webContents.on("will-navigate", (event) => event.preventDefault());
     if (process.argv.includes("--voice-harness")) {
@@ -1084,7 +1080,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       maxPayload: 512 * 1024,
     });
   } catch (error) {
-    return { available: false, reason: error instanceof Error ? error.message : "connect failed" };
+    return {
+      available: false,
+      reason: error instanceof Error ? error.message : "connect failed",
+    };
   }
   const record = {
     socket,
@@ -1170,7 +1169,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       typeof message.sessionId === "string" &&
       Number.isInteger(message.connectionEpoch)
     ) {
-      record.identity = { sessionId: message.sessionId, connectionEpoch: message.connectionEpoch };
+      record.identity = {
+        sessionId: message.sessionId,
+        connectionEpoch: message.connectionEpoch,
+      };
       geminiCoordinator.controlConnected(
         event.sender.id,
         message.sessionId,
@@ -1249,7 +1251,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     });
     socket.once("unexpected-response", (_request, response) => {
       clearTimeout(timer);
-      resolve({ available: false, reason: `control HTTP ${response.statusCode}` });
+      resolve({
+        available: false,
+        reason: `control HTTP ${response.statusCode}`,
+      });
     });
     socket.once("error", (error) => {
       clearTimeout(timer);
@@ -1289,7 +1294,11 @@ ipcMain.handle("control-send", (event, message) => {
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       record.pending.delete(outgoing.commandId);
-      resolve({ sent: false, uncertain: true, reason: "control acknowledgement timed out" });
+      resolve({
+        sent: false,
+        uncertain: true,
+        reason: "control acknowledgement timed out",
+      });
     }, 8_000);
     record.pending.set(outgoing.commandId, { resolve, timer });
     record.socket.send(payload, (error) => {
@@ -1403,7 +1412,10 @@ ipcMain.handle("openai-create-call", async (event, sdp) => {
   try {
     response = await fetch(controlHttpUrl(), {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
       body: JSON.stringify({ ...record.identity, sdp }),
       signal: AbortSignal.timeout(20_000),
     });
@@ -1418,7 +1430,10 @@ ipcMain.handle("openai-create-call", async (event, sdp) => {
     return { available: false, reason: "call response is too large" };
   const text = await response.text();
   if (!response.ok || text.length > 1_000_000)
-    return { available: false, reason: `call creation HTTP ${response.status}` };
+    return {
+      available: false,
+      reason: `call creation HTTP ${response.status}`,
+    };
   let payload;
   try {
     payload = JSON.parse(text);

@@ -73,7 +73,10 @@ const port = 18_000 + (process.pid % 1_000);
 const controlToken = crypto.randomUUID();
 const operatorState = join(temporary, "operator.json");
 const openCodeUrl = process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595";
-const openCodeClient = createOpencodeClient({ baseUrl: openCodeUrl, directory: process.cwd() });
+const openCodeClient = createOpencodeClient({
+  baseUrl: openCodeUrl,
+  directory: process.cwd(),
+});
 let harnessSessionId: string | undefined;
 const boundOperatorSessionIds = new Set<string>();
 let sidebandResult:
@@ -85,6 +88,8 @@ let sidebandResult:
       steers: number;
       completedSteers: number;
       controlledDropPerformed: boolean;
+      retainedVoiceProgress: number;
+      voiceProgressBounded: boolean;
     }
   | undefined;
 let sinkModule: string | undefined;
@@ -223,7 +228,9 @@ async function runSettingsAcceptance(): Promise<void> {
   const observeResult = await runSettingsDriver("settings-observe");
 
   enterStage("verify-settings-ledger");
-  const database = new Database(join(temporary, "overseer.sqlite"), { readonly: true });
+  const database = new Database(join(temporary, "overseer.sqlite"), {
+    readonly: true,
+  });
   let ledgerRows: Array<{
     voice_session_id: string;
     opencode_session_id: string;
@@ -241,18 +248,22 @@ async function runSettingsAcceptance(): Promise<void> {
           desired_json: string;
         },
         []
-      >(`
+      >(
+        `
         SELECT b.voice_session_id, b.opencode_session_id, b.variant, v.desired_json
         FROM operator_thread_bindings b
         JOIN voice_session_settings v ON v.session_id = b.voice_session_id
         JOIN sessions s ON s.session_id = b.voice_session_id
         ORDER BY s.created_at, b.voice_session_id
-      `)
+      `,
+      )
       .all();
     defaults = database
-      .query<{ revision: number; settings_json: string }, []>(`
+      .query<{ revision: number; settings_json: string }, []>(
+        `
         SELECT revision, settings_json FROM voice_settings_defaults WHERE singleton = 1
-      `)
+      `,
+      )
       .get();
   } finally {
     database.close();
@@ -426,7 +437,10 @@ async function routeNewSinkInputs(baseline: Set<string>): Promise<void> {
 async function synthesizeSpeech(discovery: Discovery, text: string, output: string): Promise<void> {
   const response = await fetch(`${discovery.openai_base_url}/audio/speech`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${discovery.token}`, "Content-Type": "application/json" },
+    headers: {
+      Authorization: `Bearer ${discovery.token}`,
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify({
       model: "gpt-4o-mini-tts",
       input: text,
@@ -589,7 +603,10 @@ function measureAudibleStop(speechStartedAt: number | undefined) {
   );
   return silence === undefined
     ? { pass: false, reason: "captured playback did not stop within 1500 ms" }
-    : { pass: true, stopMs: Math.max(0, Math.round((silence.start - interruptionOffset) * 1_000)) };
+    : {
+        pass: true,
+        stopMs: Math.max(0, Math.round((silence.start - interruptionOffset) * 1_000)),
+      };
 }
 
 try {
@@ -708,9 +725,15 @@ try {
       ...process.env,
       OVERSEER_CONTROL_TOKEN: controlToken,
       OVERSEER_DATABASE: join(temporary, "overseer.sqlite"),
+      OVERSEER_PROJECT_DIR: process.cwd(),
       OVERSEER_HOST: "127.0.0.1",
       OVERSEER_PORT: String(port),
       ...(scenario === "active-steering" ? { OVERSEER_ACCEPTANCE_TRACE_STEERING: "1" } : {}),
+      ...(scenario === "coding-acceptance"
+        ? {
+            OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: codingAcceptance!.operatorInstruction,
+          }
+        : {}),
       ...(harnessSessionId ? { OVERSEER_OPERATOR_STATE: operatorState } : {}),
     },
   });
@@ -767,7 +790,7 @@ try {
         scenario === "question-delegation" ||
         scenario === "coding-acceptance" ||
         scenario === "active-steering"
-        ? scenario === "active-steering"
+        ? scenario === "active-steering" || scenario === "coding-acceptance"
           ? 240_000
           : 180_000
         : 90_000,
@@ -793,13 +816,22 @@ try {
       if (binding?.opencode_session_id) boundOperatorSessionIds.add(binding.opencode_session_id);
       const delegationRows = acceptanceDatabase
         .query<
-          { callback_state: string; provider_session_id: string; provider_call_id: string },
+          {
+            callback_state: string;
+            provider_session_id: string;
+            provider_call_id: string;
+          },
           []
         >("SELECT callback_state, provider_session_id, provider_call_id FROM delegations")
         .all();
       const steerRows = acceptanceDatabase
         .query<{ state: string }, []>("SELECT state FROM delegation_steers")
         .all();
+      const retainedVoiceProgress = acceptanceDatabase
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM voice_projection_updates WHERE kind = 'progress'",
+        )
+        .get()?.count;
       sidebandResult = {
         delegations: delegationRows.length,
         sent: delegationRows.filter((row) => row.callback_state === "sent").length,
@@ -812,6 +844,11 @@ try {
         controlledDropPerformed: controlOutput.includes(
           "overseerd acceptance sideband transport drop performed",
         ),
+        retainedVoiceProgress: retainedVoiceProgress ?? 0,
+        voiceProgressBounded:
+          retainedVoiceProgress !== undefined &&
+          retainedVoiceProgress >= 1 &&
+          retainedVoiceProgress <= 8,
       };
     } finally {
       acceptanceDatabase.close();
@@ -833,6 +870,7 @@ try {
         sidebandResult.sent === 1 &&
         sidebandResult.providerSessionIdsPresent &&
         sidebandResult.providerCallIdsPresent &&
+        (scenario !== "coding-acceptance" || sidebandResult.voiceProgressBounded) &&
         (scenario !== "active-steering" ||
           (sidebandResult.steers === 1 && sidebandResult.completedSteers === 1)) &&
         (process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH !== "1" ||

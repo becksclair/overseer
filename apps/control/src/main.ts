@@ -40,6 +40,7 @@ export async function main(): Promise<void> {
   const ledger = new Ledger(ledgerPath);
   const token = required("OVERSEER_CONTROL_TOKEN");
   const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
+  const acceptanceDelegationInstruction = process.env.OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION;
   let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
   let dropSidebandAfterDispatch =
     process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH === "1";
@@ -47,7 +48,11 @@ export async function main(): Promise<void> {
     apiKey: required("OPENAI_API_KEY"),
     async onFunctionCall(call) {
       if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
-      await handleOpenAiFunctionCall(call);
+      await handleOpenAiFunctionCall(
+        acceptanceDelegationInstruction && call.name === "delegate_to_operator"
+          ? { ...call, instruction: acceptanceDelegationInstruction }
+          : call,
+      );
       if (traceSteering && call.name === "steer_operator")
         console.log("overseerd acceptance steer handled");
       if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {

@@ -3,8 +3,13 @@ import { spawnSync } from "node:child_process";
 import { mkdir, readFile, readdir, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 
-export const DESKTOP_CODING_ACCEPTANCE_PROMPT =
-  "Ask the operator to complete the bounded coding acceptance task exactly as provided, run its targeted test, and report the changed artifact and verification. Do not edit files, run tests, or approve the action yourself.";
+export function desktopCodingAcceptancePrompt(): string {
+  return [
+    "Ask the operator to change the desktop coding acceptance target from before to after.",
+    "It must use one shell action, run only its targeted test, and ask me for approval.",
+    "Then report the changed artifact and test result.",
+  ].join(" ");
+}
 
 async function snapshotTree(root: string, excluded: string): Promise<string[]> {
   const rows: string[] = [];
@@ -53,14 +58,23 @@ export async function prepareDesktopCodingAcceptance(repositoryRoot: string) {
     directory,
     target,
     test,
-    prompt: DESKTOP_CODING_ACCEPTANCE_PROMPT,
+    prompt: desktopCodingAcceptancePrompt(),
+    operatorInstruction: [
+      "Complete exactly this bounded coding task.",
+      `Make exactly one tool call: use bash to replace the exact string "before" with "after" in ${target} and then run bun test ${test} in that same call.`,
+      "Do not inspect the repository and do not call any tool before or after that one combined action.",
+      "Do not touch any other file and do not claim success unless that targeted test exits successfully.",
+      "After the tool returns, answer exactly: Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+    ].join(" "),
     session: {
       title: "Overseer desktop coding voice acceptance",
       purpose: "overseer-disposable-desktop-coding-acceptance",
     },
     async create() {
       await mkdir(directory, { recursive: true, mode: 0o700 });
-      await writeFile(target, 'export const acceptanceValue = "before";\n', { mode: 0o600 });
+      await writeFile(target, 'export const acceptanceValue = "before";\n', {
+        mode: 0o600,
+      });
       await writeFile(
         test,
         [
