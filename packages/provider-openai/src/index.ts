@@ -108,6 +108,24 @@ export const REALTIME_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    type: "function",
+    name: "submit_task_draft",
+    description:
+      "Submit a non-authoritative draft answer for the exact pending task question or approval. This never mutates work and must not be used as confirmation.",
+    parameters: {
+      type: "object",
+      properties: {
+        request_id: { type: "string" },
+        kind: { type: "string", enum: ["question", "approval"] },
+        answers: { type: "array", items: { type: "array", items: { type: "string" } } },
+        decision: { type: "string", enum: ["approve", "deny"] },
+        response: { type: "string" },
+      },
+      required: ["request_id", "kind"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 type Socket = {
@@ -130,8 +148,15 @@ export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
   providerCallId: string;
-  name: "delegate_to_operator" | "cancel_operator_task" | "steer_operator";
+  name: "delegate_to_operator" | "cancel_operator_task" | "steer_operator" | "submit_task_draft";
   instruction?: string;
+  draft?: {
+    requestId: string;
+    kind: "question" | "approval";
+    answers?: string[][];
+    decision?: "approve" | "deny";
+    response?: string;
+  };
 };
 export type GatewayOptions = {
   apiKey: string;
@@ -469,7 +494,8 @@ export class OpenAiRealtimeGateway {
     if (
       event.name !== "delegate_to_operator" &&
       event.name !== "cancel_operator_task" &&
-      event.name !== "steer_operator"
+      event.name !== "steer_operator" &&
+      event.name !== "submit_task_draft"
     )
       return;
     if (active.seen.has(event.call_id)) return;
@@ -492,6 +518,17 @@ export class OpenAiRealtimeGateway {
         return;
       args.instruction = instruction;
     }
+    if (event.name === "submit_task_draft") {
+      if (
+        typeof args.request_id !== "string" ||
+        (args.kind !== "question" && args.kind !== "approval")
+      )
+        return;
+      if (args.kind === "question" && (!Array.isArray(args.answers) || args.answers.length === 0))
+        return;
+      if (args.kind === "approval" && args.decision !== "approve" && args.decision !== "deny")
+        return;
+    }
     active.seen.add(event.call_id);
     const call: FunctionCall = {
       voiceSessionId: active.voiceSessionId,
@@ -500,7 +537,17 @@ export class OpenAiRealtimeGateway {
       name: event.name as FunctionCall["name"],
       ...(event.name === "delegate_to_operator" || event.name === "steer_operator"
         ? { instruction: args.instruction }
-        : {}),
+        : event.name === "submit_task_draft"
+          ? {
+              draft: {
+                requestId: args.request_id,
+                kind: args.kind,
+                answers: args.answers,
+                decision: args.decision,
+                response: args.response,
+              },
+            }
+          : {}),
     };
     Promise.resolve(this.opts.onFunctionCall(call)).catch((e) => this.opts.onError?.(e));
   }

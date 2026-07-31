@@ -44,6 +44,22 @@ export const GEMINI_OPERATOR_TOOLS: JsonValue[] = [
         description: "Cancel the active delegated work.",
         parameters: { type: "OBJECT", properties: {} },
       },
+      {
+        name: "submit_task_draft",
+        description:
+          "Submit a non-authoritative draft for the exact pending task question or approval; never mutates work.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            request_id: { type: "STRING" },
+            kind: { type: "STRING", enum: ["question", "approval"] },
+            answers: { type: "ARRAY", items: { type: "ARRAY", items: { type: "STRING" } } },
+            decision: { type: "STRING", enum: ["approve", "deny"] },
+            response: { type: "STRING" },
+          },
+          required: ["request_id", "kind"],
+        },
+      },
     ],
   },
 ];
@@ -215,6 +231,21 @@ export class GeminiLiveRuntime {
             arguments: {},
           });
           if (message.type !== "gemini.tool.call") throw new Error("Invalid Gemini tool call");
+          this.#pendingCalls.set(call.id, message);
+          this.#sendControl(message);
+        } else if (
+          call.name === "submit_task_draft" &&
+          typeof call.args === "object" &&
+          call.args !== null &&
+          !Array.isArray(call.args)
+        ) {
+          const message = parseGeminiControlClientMessage({
+            ...base,
+            name: call.name,
+            arguments: call.args,
+          });
+          if (message.type !== "gemini.tool.call")
+            throw new Error("Invalid Gemini draft tool call");
           this.#pendingCalls.set(call.id, message);
           this.#sendControl(message);
         } else {

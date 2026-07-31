@@ -380,7 +380,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let service: ReturnType<typeof createControlService>;
   const openAiConnections = new Map<
     string,
-    { connectionEpoch: number; providerSessionId: string; state: "ready" | "closed" }
+    {
+      connectionEpoch: number;
+      providerSessionId: string;
+      owner: "desktop" | "android";
+      state: "ready" | "closed";
+    }
   >();
   const closedOpenAiCalls = new Map<
     string,
@@ -1129,6 +1134,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const handleGeminiControl = async (input: {
     sessionId: string;
     connectionEpoch: number;
+    owner: "desktop" | "android" | "none" | "operator";
     message: GeminiControlClientMessage;
   }): Promise<void> => {
     ledger.assertCurrentConnection(input.sessionId, "gemini", input.connectionEpoch);
@@ -1201,7 +1207,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const seen = current.calls.get(message.providerCallId);
     if (seen) {
       const instruction =
-        message.name === "cancel_operator_task" ? undefined : message.arguments.instruction;
+        message.name === "cancel_operator_task" || message.name === "submit_task_draft"
+          ? undefined
+          : message.arguments.instruction;
       if (
         seen.name !== message.name ||
         seen.instruction !== instruction ||
@@ -1218,10 +1226,51 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     current.calls.set(message.providerCallId, {
       generation: message.generation,
       name: message.name,
-      ...(message.name === "cancel_operator_task"
+      ...(message.name === "cancel_operator_task" || message.name === "submit_task_draft"
         ? {}
         : { instruction: message.arguments.instruction }),
     });
+
+    if (message.name === "submit_task_draft") {
+      // Drafts are deliberately acknowledged without entering the command ledger.
+      // The owning client must independently render and arm the exact pending request.
+      const result = { status: "draft_received" } as const;
+      const binding = ledger.operatorBinding(input.sessionId);
+      const pending = active ? ledger.pendingTaskRequest(input.sessionId, active.taskId) : null;
+      if (
+        !active ||
+        !binding ||
+        !pending ||
+        pending.requestId !== message.arguments.request_id ||
+        pending.kind !== message.arguments.kind
+      )
+        throw new Error("Task draft does not match the daemon-authoritative pending request");
+      if (active && binding)
+        service.sendVoiceNativeDraft(input.sessionId, input.connectionEpoch, {
+          kind: message.arguments.kind,
+          fence: {
+            requestId: message.arguments.request_id,
+            taskId: active.taskId,
+            sessionId: input.sessionId,
+            connectionEpoch: input.connectionEpoch,
+            providerGeneration: message.generation,
+            threadGeneration: binding.threadGeneration,
+            contextEpoch: binding.contextEpoch,
+            owner: input.owner === "android" ? "android" : "desktop",
+          },
+          draft:
+            message.arguments.kind === "question"
+              ? { kind: "question", answers: message.arguments.answers ?? [] }
+              : {
+                  kind: "approval",
+                  decision: message.arguments.decision ?? "deny",
+                  response: message.arguments.response,
+                },
+        });
+      current.calls.get(message.providerCallId)!.result = result;
+      sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
+      return;
+    }
 
     if (message.name === "steer_operator") {
       const task = active;
@@ -1374,6 +1423,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             openAiConnections.set(sessionId, {
               connectionEpoch,
               providerSessionId: call.providerSessionId,
+              owner: ledger.sessionOwner(sessionId),
               state: "ready",
             });
             if (settings.state !== "applied")
@@ -1659,6 +1709,50 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
     const connection = assertOpenAiCall(call);
+    if (call.name === "submit_task_draft") {
+      if (!call.draft || call.draft.requestId.length === 0)
+        throw new Error("Task draft is missing");
+      const task = active;
+      const binding = ledger.operatorBinding(call.voiceSessionId);
+      if (!task || task.sessionId !== call.voiceSessionId || !binding)
+        throw new Error("No matching active task for draft");
+      const pending = ledger.pendingTaskRequest(call.voiceSessionId, task.taskId);
+      if (
+        !pending ||
+        pending.requestId !== call.draft.requestId ||
+        pending.kind !== call.draft.kind
+      )
+        throw new Error("Task draft does not match the daemon-authoritative pending request");
+      service.sendVoiceNativeDraft(call.voiceSessionId, connection.connectionEpoch, {
+        kind: call.draft.kind,
+        fence: {
+          requestId: call.draft.requestId,
+          taskId: task.taskId,
+          sessionId: call.voiceSessionId,
+          connectionEpoch: connection.connectionEpoch,
+          providerGeneration: 1,
+          threadGeneration: binding.threadGeneration,
+          contextEpoch: binding.contextEpoch,
+          owner: connection.owner,
+        },
+        draft:
+          call.draft.kind === "question"
+            ? { kind: "question", answers: call.draft.answers ?? [] }
+            : {
+                kind: "approval",
+                decision: call.draft.decision ?? "deny",
+                response: call.draft.response,
+              },
+      });
+      // No command is created: provider drafts are non-authoritative by contract.
+      await options.openAiRealtime!.sendFunctionOutput({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+        output: { status: "draft_received" },
+      });
+      return;
+    }
     if (call.name === "steer_operator") {
       if (!call.instruction) throw new Error("Steering instruction is missing");
       const duplicate = ledger.delegationSteerForProviderCall(

@@ -11,6 +11,14 @@ import {
   sessionDeletionStatusSchema,
   settingsCapabilitiesSchema,
   voiceWorkStatusLabel,
+  clearVoiceNativeState,
+  consumeVoiceNativeConfirmation,
+  emptyVoiceNativeState,
+  markVoiceNativePlaybackEnded,
+  markVoiceNativeSpeechEpoch,
+  receiveVoiceNativePending,
+  voiceNativeCommand,
+  voiceNativeDraftSchema,
   type DefaultSettingsRecord,
   type DeletionPreviewResponse,
   type EventEnvelope,
@@ -122,6 +130,8 @@ const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLInputElement;
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
+const voiceNativeDraft = $("#voice-native-draft");
+const voiceNativeDraftQuestion = $("#voice-native-draft-question");
 const question = $("#question");
 const questionPrompt = $("#question-prompt");
 const questionForm = $("#question-form") as HTMLFormElement;
@@ -175,6 +185,14 @@ const acceptanceDurableEvents: string[] = [];
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
+let voiceNativeState = emptyVoiceNativeState();
+let voiceNativeSpeechEpoch = 0;
+let voiceNativePlaybackActive = false;
+let voiceNativePlaybackResponseId: string | undefined;
+let voiceNativeAwaitingCancel = false;
+let voiceNativeCancelTimer: ReturnType<typeof setTimeout> | undefined;
+let voiceNativePendingPlaybackText: string | undefined;
+let voiceNativePlaybackTurn: string | undefined;
 let sessionReadyResolve: ((identity: OwningClientSession) => void) | undefined;
 let sessionReadyReject: ((error: Error) => void) | undefined;
 let controlSerial: Promise<unknown> = Promise.resolve();
@@ -198,6 +216,135 @@ function clearWorkStatus() {
   workStatus = undefined;
   workStatusReceiptCursor = 0;
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
+}
+
+function clearVoiceNative() {
+  voiceNativeState = clearVoiceNativeState();
+  voiceNativeSpeechEpoch = 0;
+  voiceNativePlaybackActive = false;
+  voiceNativePlaybackResponseId = undefined;
+  voiceNativeAwaitingCancel = false;
+  voiceNativePendingPlaybackText = undefined;
+  if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
+  voiceNativePlaybackTurn = undefined;
+  voiceNativeDraft.hidden = true;
+  voiceNativeDraftQuestion.hidden = true;
+  voiceNativeDraft.textContent = "";
+  voiceNativeDraftQuestion.textContent = "";
+}
+
+function voiceNativeFenceMatches(fence: {
+  sessionId: string;
+  connectionEpoch: number;
+  threadGeneration: number;
+  contextEpoch: number;
+  owner: string;
+  providerGeneration: number;
+}) {
+  return (
+    !!identity &&
+    fence.sessionId === identity.sessionId &&
+    fence.connectionEpoch === identity.connectionEpoch &&
+    fence.threadGeneration === identity.threadGeneration &&
+    fence.contextEpoch === identity.contextEpoch &&
+    fence.owner === "android" &&
+    fence.providerGeneration >= 1
+  );
+}
+
+function renderVoiceNativeDraft() {
+  const pending = voiceNativeState.pending;
+  const targets = [voiceNativeDraft, voiceNativeDraftQuestion];
+  if (!pending) {
+    for (const target of targets) {
+      target.hidden = true;
+      target.textContent = "";
+    }
+    return;
+  }
+  const text =
+    pending.draft.kind === "question"
+      ? pending.draft.answers
+          .map((answer, index) => `Answer ${index + 1}: ${answer.join(", ")}`)
+          .join(" · ")
+      : `${pending.draft.decision === "approve" ? "Approve" : "Deny"}${pending.draft.response ? `: ${pending.draft.response}` : ""}`;
+  const rendered = `Voice draft: ${text}. Say “confirm ${pending.kind === "question" ? "answer" : "approval"}”, “change answer”, or “cancel” after playback.`;
+  const target = pending.kind === "question" ? voiceNativeDraftQuestion : voiceNativeDraft;
+  target.textContent = rendered;
+  target.hidden = false;
+}
+
+function receiveVoiceNativeDraft(input: unknown) {
+  if (!identity) return;
+  let parsed;
+  try {
+    parsed = voiceNativeDraftSchema.parse(input);
+  } catch {
+    return;
+  }
+  if (!voiceNativeFenceMatches(parsed.fence)) return;
+  const localTaskId =
+    parsed.kind === "question" ? pendingQuestion?.taskId : pendingApproval?.taskId;
+  const localRequestId =
+    parsed.kind === "question" ? pendingQuestion?.payload.questionId : pendingApproval?.approvalId;
+  if (localTaskId !== parsed.fence.taskId || localRequestId !== parsed.fence.requestId) return;
+  voiceNativeState = receiveVoiceNativePending(voiceNativeState, parsed);
+  renderVoiceNativeDraft();
+  voiceNativePlaybackActive = true;
+  voiceNativePlaybackResponseId = undefined;
+  voiceNativePlaybackTurn = undefined;
+  const draft = voiceNativeState.pending?.draft;
+  const spoken =
+    draft?.kind === "question"
+      ? draft.answers.map((answer) => answer.join(", ")).join(". ")
+      : `${draft?.kind === "approval" && draft.decision === "approve" ? "Approve" : "Deny"}. ${draft?.kind === "approval" ? (draft.response ?? "") : ""}`;
+  if (activeProvider === "gemini")
+    voiceNativePlaybackTurn = geminiHost?.sendText(
+      `Draft: ${spoken}. Say confirm ${parsed.kind === "question" ? "answer" : "approval"}, change answer, or cancel.`,
+    );
+  else if (realtime?.readyState === "open") {
+    // Serialize draft playback into an owned provider slot before requesting its
+    // response; any subsequent response.created is for this draft request.
+    realtime.send(JSON.stringify({ type: "response.cancel" }));
+    realtime.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+    voiceNativeAwaitingCancel = true;
+    voiceNativePendingPlaybackText = `Read this draft aloud: ${spoken}`;
+    voiceNativeCancelTimer = setTimeout(() => clearVoiceNative(), 8_000);
+    return;
+  }
+}
+
+function startVoiceNativeOpenAiPlayback(text: string) {
+  if (!realtime || realtime.readyState !== "open") return;
+  realtime.send(
+    JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text }],
+      },
+    }),
+  );
+  realtime.send(
+    JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+  );
+}
+
+function handleVoiceNativeInput(text: string) {
+  if (!identity || !voiceNativeState.pending) return;
+  const fence = voiceNativeState.pending.fence;
+  voiceNativeSpeechEpoch += 1;
+  voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
+  const confirmationResult = consumeVoiceNativeConfirmation(voiceNativeState, fence, text);
+  const command = confirmationResult.confirmation
+    ? voiceNativeCommand(voiceNativeState, confirmationResult.confirmation)
+    : undefined;
+  voiceNativeState = confirmationResult.state;
+  if (!command) return;
+  void sendCommand(command.type, command.payload, fence.taskId)
+    .then(() => renderVoiceNativeDraft())
+    .catch(showError);
 }
 
 function deliveryFence(current: OwningClientSession) {
@@ -522,6 +669,7 @@ function sendCommand(
 
 function clearTask(taskId?: string) {
   if (taskId && activeTaskId !== taskId) return;
+  if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   activeTaskId = undefined;
   pendingApproval = undefined;
   pendingQuestion = undefined;
@@ -788,6 +936,7 @@ async function onControlMessage(raw: string) {
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
     identity = next;
+    clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
     void flushGeminiControl();
@@ -815,6 +964,10 @@ async function onControlMessage(raw: string) {
     sessionReadyResolve?.(next);
     sessionReadyResolve = undefined;
     sessionReadyReject = undefined;
+    return;
+  }
+  if (message.type === "voice.draft") {
+    receiveVoiceNativeDraft(message.draft);
     return;
   }
   if (message.type === "event") handleEvent(parseEventEnvelope(message.event));
@@ -908,14 +1061,64 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
     });
     nextRealtime.addEventListener("message", (event) => {
       try {
-        const value = JSON.parse(String(event.data)) as { type?: string };
+        const value = JSON.parse(String(event.data)) as {
+          type?: string;
+          transcript?: unknown;
+          response?: unknown;
+        };
         if (value.type === "input_audio_buffer.speech_started") setActivity("listening");
         else if (value.type === "input_audio_buffer.speech_stopped") {
           heardUtterances += 1;
           connection.textContent = `Connected · ${heardUtterances} heard`;
-        } else if (value.type === "response.created") setActivity("thinking");
-        else if (value.type?.includes("audio.delta")) setActivity("speaking");
+        } else if (value.type === "response.created") {
+          setActivity("thinking");
+          const response = value.response as { id?: unknown } | undefined;
+          voiceNativePlaybackResponseId =
+            typeof response?.id === "string" ? response.id : undefined;
+        } else if (value.type?.includes("audio.delta")) setActivity("speaking");
         else if (value.type === "response.done") setActivity("listening");
+        if (value.type === "input_audio_buffer.speech_started") {
+          voiceNativeSpeechEpoch += 1;
+          voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
+        }
+        if (
+          value.type === "conversation.item.input_audio_transcription.completed" &&
+          typeof value.transcript === "string"
+        )
+          handleVoiceNativeInput(value.transcript);
+        const doneResponse = value.response as { id?: unknown; status?: unknown } | undefined;
+        if (
+          value.type === "response.done" &&
+          voiceNativeAwaitingCancel &&
+          (doneResponse?.status === "cancelled" || doneResponse?.status === "failed")
+        ) {
+          voiceNativeAwaitingCancel = false;
+          if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
+          const text = voiceNativePendingPlaybackText;
+          voiceNativePendingPlaybackText = undefined;
+          if (text) startVoiceNativeOpenAiPlayback(text);
+          return;
+        }
+        if (
+          value.type === "response.done" &&
+          voiceNativePlaybackActive &&
+          typeof doneResponse?.id === "string" &&
+          doneResponse.id === voiceNativePlaybackResponseId &&
+          doneResponse.status === "completed"
+        ) {
+          voiceNativePlaybackActive = false;
+          voiceNativeState = markVoiceNativePlaybackEnded(
+            voiceNativeState,
+            ++voiceNativeSpeechEpoch,
+          );
+          renderVoiceNativeDraft();
+        }
+        if (value.type === "error") {
+          voiceNativePlaybackActive = false;
+          voiceNativePlaybackResponseId = undefined;
+          voiceNativeState = clearVoiceNativeState();
+          renderVoiceNativeDraft();
+        }
       } catch {
         /* provider diagnostics stay outside the UI */
       }
@@ -1008,24 +1211,44 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
       logicalCallId: crypto.randomUUID(),
       initialHistory: reconstruction.history,
       sendControl: sendGeminiControl,
-      onProviderEvent:
-        import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1"
-          ? (event) => {
-              const label =
-                event.kind === "closed"
-                  ? `closed:${event.code ?? "none"}`
-                  : event.kind === "error"
-                    ? `error:${event.code}`
-                    : event.kind === "server-content" && event.turnComplete
-                      ? "server-content:turn-complete"
-                      : event.kind === "server-content" && event.generationComplete
-                        ? "server-content:generation-complete"
-                        : event.kind === "server-content" && event.audio.length > 0
-                          ? "server-content:audio"
-                          : event.kind;
-              if (acceptanceProviderEvents.length < 256) acceptanceProviderEvents.push(label);
-            }
-          : undefined,
+      onProviderEvent: (event) => {
+        if (event.kind === "input-transcript") handleVoiceNativeInput(event.text);
+        if (
+          event.kind === "server-content" &&
+          event.turnComplete &&
+          !event.interrupted &&
+          voiceNativePlaybackActive &&
+          event.turn.turn === voiceNativePlaybackTurn
+        ) {
+          voiceNativePlaybackActive = false;
+          voiceNativeState = markVoiceNativePlaybackEnded(
+            voiceNativeState,
+            ++voiceNativeSpeechEpoch,
+          );
+          renderVoiceNativeDraft();
+        }
+        if (event.kind === "error" || event.kind === "closed") {
+          voiceNativePlaybackActive = false;
+          voiceNativePlaybackTurn = undefined;
+          voiceNativeState = clearVoiceNativeState();
+          renderVoiceNativeDraft();
+        }
+        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+          const label =
+            event.kind === "closed"
+              ? `closed:${event.code ?? "none"}`
+              : event.kind === "error"
+                ? `error:${event.code}`
+                : event.kind === "server-content" && event.turnComplete
+                  ? "server-content:turn-complete"
+                  : event.kind === "server-content" && event.generationComplete
+                    ? "server-content:generation-complete"
+                    : event.kind === "server-content" && event.audio.length > 0
+                      ? "server-content:audio"
+                      : event.kind;
+          if (acceptanceProviderEvents.length < 256) acceptanceProviderEvents.push(label);
+        }
+      },
       onEvent(event) {
         if (event.type === "ready") {
           connection.textContent = "Connected";
@@ -1034,6 +1257,10 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
           connection.textContent = "Reconnecting";
           setActivity("connecting");
         } else if (event.type === "interrupted") {
+          voiceNativePlaybackActive = false;
+          voiceNativePlaybackTurn = undefined;
+          voiceNativeState = clearVoiceNativeState();
+          renderVoiceNativeDraft();
           stopGeminiPlayback();
           setActivity("listening");
         } else if (event.type === "closed") {

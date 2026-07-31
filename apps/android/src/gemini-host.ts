@@ -80,6 +80,12 @@ export class AndroidGeminiHost {
     this.#runtime.transport.sendAudio(this.#turnId(), { mimeType: "audio/pcm;rate=16000", data });
     return true;
   }
+  sendText(text: string): string {
+    if (this.#closed) throw new Error("Gemini host is closed");
+    const turn = this.#turnId();
+    this.#runtime.transport.sendClientContent(turn, [{ role: "user", parts: [{ text }] }]);
+    return turn;
+  }
   acceptControl(message: unknown) {
     this.#runtime.acceptControlMessage(message);
     this.#audioInputPaused = this.#runtime.hasPendingToolCalls;

@@ -5980,6 +5980,46 @@ export class Ledger {
     );
   }
 
+  sessionOwner(sessionId: string): Extract<SessionOwner, "desktop" | "android"> {
+    const events = this.replay(sessionId, 0).events;
+    const owner = events
+      .toReversed()
+      .find((event) => event.type === "SessionReady" || event.type === "SessionOwnerChanged");
+    const value = owner?.payload.owner;
+    if (value !== "desktop" && value !== "android")
+      throw new Error("Session is not owned by an authenticated client");
+    return value;
+  }
+
+  pendingTaskRequest(
+    sessionId: string,
+    taskId: string,
+  ): { requestId: string; kind: "question" | "approval" } | null {
+    const event = this.replay(sessionId, 0)
+      .events.toReversed()
+      .find(
+        (candidate) =>
+          candidate.taskId === taskId &&
+          (candidate.type === "TaskQuestion" || candidate.type === "TaskApprovalRequired"),
+      );
+    if (!event) return null;
+    const requestId =
+      event.type === "TaskQuestion"
+        ? event.payload.questionId
+        : event.type === "TaskApprovalRequired"
+          ? event.payload.approvalId
+          : undefined;
+    if (!requestId) return null;
+    const action = this.database
+      .query<{ command_id: string }, [string, string, string]>(`
+        SELECT command_id FROM operator_actions
+        WHERE session_id = ? AND task_id = ? AND request_id = ? LIMIT 1
+      `)
+      .get(sessionId, taskId, requestId);
+    if (action) return null;
+    return { requestId, kind: event.type === "TaskQuestion" ? "question" : "approval" };
+  }
+
   private session(sessionId: string): SessionRow {
     const row = this.database
       .query<SessionRow, [string]>(`

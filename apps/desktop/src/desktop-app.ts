@@ -18,6 +18,14 @@ import {
   sessionSettingsRecordSchema,
   settingsCapabilitiesSchema,
   voiceWorkStatusLabel,
+  clearVoiceNativeState,
+  consumeVoiceNativeConfirmation,
+  emptyVoiceNativeState,
+  markVoiceNativePlaybackEnded,
+  markVoiceNativeSpeechEpoch,
+  receiveVoiceNativePending,
+  voiceNativeCommand,
+  voiceNativeDraftSchema,
 } from "@overseer/protocol";
 import type { OwningClientSession, VoiceWorkStatus } from "@overseer/protocol";
 import {
@@ -66,6 +74,7 @@ const questionFields = element<HTMLElement>("#question-fields");
 const questionSubmit = element<HTMLButtonElement>("#question-submit");
 const approval = element<HTMLElement>("#approval");
 const approvalPrompt = element<HTMLElement>("#approval-prompt");
+const voiceNativeDraft = element<HTMLElement>("#voice-native-draft");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
 const denyButton = element<HTMLButtonElement>("#approval-deny");
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
@@ -139,6 +148,13 @@ let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
 let operatorResultSpeechPending = false;
+let voiceNativeState = emptyVoiceNativeState();
+let voiceNativeSpeechEpoch = 0;
+let voiceNativePlaybackActive = false;
+let voiceNativePlaybackResponseId: string | undefined;
+let voiceNativeAwaitingCancel = false;
+let voiceNativeCancelTimer: ReturnType<typeof setTimeout> | undefined;
+let voiceNativePendingPlaybackText: string | undefined;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
 let sessionRevision = 0;
@@ -212,6 +228,122 @@ function clearWorkStatus() {
   workStatusReceiptCursor = 0;
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
   void bubbleClient.resetText().catch(reportBubblePresentationError);
+}
+
+function clearVoiceNative() {
+  voiceNativeState = clearVoiceNativeState();
+  voiceNativeSpeechEpoch = 0;
+  voiceNativePlaybackActive = false;
+  voiceNativePlaybackResponseId = undefined;
+  voiceNativeAwaitingCancel = false;
+  voiceNativePendingPlaybackText = undefined;
+  if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
+  voiceNativeDraft.hidden = true;
+  voiceNativeDraft.textContent = "";
+}
+
+function voiceNativeFenceMatches(fence: {
+  sessionId: string;
+  connectionEpoch: number;
+  threadGeneration: number;
+  contextEpoch: number;
+  owner: string;
+  providerGeneration: number;
+}) {
+  return (
+    !!identity &&
+    fence.sessionId === identity.sessionId &&
+    fence.connectionEpoch === identity.connectionEpoch &&
+    fence.threadGeneration === identity.threadGeneration &&
+    fence.contextEpoch === identity.contextEpoch &&
+    fence.owner === "desktop" &&
+    fence.providerGeneration === 1
+  );
+}
+
+function renderVoiceNativeDraft() {
+  const pending = voiceNativeState.pending;
+  if (!pending) {
+    voiceNativeDraft.hidden = true;
+    voiceNativeDraft.textContent = "";
+    return;
+  }
+  const text =
+    pending.draft.kind === "question"
+      ? pending.draft.answers
+          .map((answer, index) => `Answer ${index + 1}: ${answer.join(", ")}`)
+          .join(" · ")
+      : `${pending.draft.decision === "approve" ? "Approve" : "Deny"}${pending.draft.response ? `: ${pending.draft.response}` : ""}`;
+  voiceNativeDraft.textContent = `Voice draft: ${text}. Say “confirm ${pending.kind === "question" ? "answer" : "approval"}”, “change answer”, or “cancel” after playback.`;
+  voiceNativeDraft.hidden = false;
+}
+
+function receiveVoiceNativeDraft(input: unknown) {
+  if (!identity) return;
+  let parsed;
+  try {
+    parsed = voiceNativeDraftSchema.parse(input);
+  } catch {
+    return;
+  }
+  if (!voiceNativeFenceMatches(parsed.fence)) return;
+  const localTaskId =
+    parsed.kind === "question" ? pendingQuestion?.taskId : pendingApproval?.taskId;
+  const localRequestId =
+    parsed.kind === "question" ? pendingQuestion?.questionId : pendingApproval?.approvalId;
+  if (localTaskId !== parsed.fence.taskId || localRequestId !== parsed.fence.requestId) return;
+  voiceNativeState = receiveVoiceNativePending(voiceNativeState, parsed);
+  renderVoiceNativeDraft();
+  voiceNativePlaybackActive = true;
+  voiceNativePlaybackResponseId = undefined;
+  if (voiceProvider === "openai" && channel?.readyState === "open") {
+    // Serialize draft playback into an owned provider slot: cancel and clear any
+    // prior response before creating the draft response, so the next response.created
+    // is attributable to this exact request.
+    channel.send(JSON.stringify({ type: "response.cancel" }));
+    channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+    voiceNativeAwaitingCancel = true;
+    voiceNativePendingPlaybackText = voiceNativeDraft.textContent ?? "";
+    voiceNativeCancelTimer = setTimeout(() => clearVoiceNative(), 8_000);
+    return;
+  }
+  if (voiceProvider === "openai") return;
+}
+
+function startVoiceNativeOpenAiPlayback(text: string) {
+  if (!channel || channel.readyState !== "open") return;
+  channel.send(
+    JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text }],
+      },
+    }),
+  );
+  channel.send(
+    JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+  );
+}
+
+function handleVoiceNativeInput(text: string) {
+  if (!identity || !voiceNativeState.pending) return;
+  const fence = voiceNativeState.pending.fence;
+  voiceNativeSpeechEpoch += 1;
+  voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
+  const result = consumeVoiceNativeConfirmation(voiceNativeState, fence, text);
+  const command = result.confirmation
+    ? voiceNativeCommand(voiceNativeState, result.confirmation)
+    : undefined;
+  voiceNativeState = result.state;
+  if (!result.confirmation) return;
+  if (command && command.type !== "TaskCancel") {
+    void sendCommand(command.type, command.payload, fence.taskId).catch(showError);
+  } else if (command?.type === "TaskCancel") {
+    void sendCommand("TaskCancel", command.payload, fence.taskId).catch(showError);
+  }
+  renderVoiceNativeDraft();
 }
 
 function deliveryFence(current: OwningClientSession) {
@@ -739,6 +871,7 @@ async function delegate(instruction: string) {
 
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
+  if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   latestTaskText.delete(taskId);
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -833,6 +966,7 @@ window.overseer.control.onMessage((raw) => {
     const message = JSON.parse(raw) as Record<string, unknown>;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
+      clearVoiceNative();
       clearWorkStatus();
       taskInput.disabled = false;
       void loadSessionSettings().catch(showError);
@@ -852,7 +986,8 @@ window.overseer.control.onMessage((raw) => {
       if (parsed.type !== "client.late_outcome.empty" || !identity) return;
       assertOwningClientDeliveryFence(identity, parsed.result);
       lateOutcomeClient.resolveEmpty(parsed.result.requestId);
-    } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
+    } else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
+    else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
@@ -939,17 +1074,54 @@ function handleRealtime(raw: string) {
         : "Realtime request failed",
       "error",
     );
+    voiceNativePlaybackActive = false;
+    voiceNativePlaybackResponseId = undefined;
+    voiceNativeState = clearVoiceNativeState();
+    renderVoiceNativeDraft();
   }
   if (type === "input_audio_buffer.speech_started") {
+    voiceNativeSpeechEpoch += 1;
+    voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
     document.documentElement.dataset.harnessSpeechStarted = String(performance.now());
     document.documentElement.dataset.harnessSpeechStartedEpoch = String(Date.now());
   }
   if (type === "output_audio_buffer.cleared")
     document.documentElement.dataset.harnessAudioCleared = String(performance.now());
+  if (type === "response.created") {
+    const response = event.response as { id?: unknown } | undefined;
+    if (voiceNativePlaybackActive)
+      voiceNativePlaybackResponseId = typeof response?.id === "string" ? response.id : undefined;
+  }
   if (type === "response.done") {
     const response = event.response as { status?: unknown } | undefined;
+    if (
+      voiceNativeAwaitingCancel &&
+      (response?.status === "cancelled" || response?.status === "failed")
+    ) {
+      voiceNativeAwaitingCancel = false;
+      if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
+      const text = voiceNativePendingPlaybackText;
+      voiceNativePendingPlaybackText = undefined;
+      if (text) startVoiceNativeOpenAiPlayback(text);
+      return;
+    }
     if (typeof response?.status === "string")
       document.documentElement.dataset.harnessResponseStatus = response.status;
+    const responseId =
+      event.response && typeof event.response === "object"
+        ? (event.response as { id?: unknown }).id
+        : undefined;
+    if (
+      voiceNativePlaybackActive &&
+      typeof responseId === "string" &&
+      responseId === voiceNativePlaybackResponseId &&
+      response?.status === "completed"
+    ) {
+      voiceNativePlaybackActive = false;
+      voiceNativePlaybackResponseId = undefined;
+      voiceNativeState = markVoiceNativePlaybackEnded(voiceNativeState, ++voiceNativeSpeechEpoch);
+      renderVoiceNativeDraft();
+    }
   }
   const next = activityForRealtimeEvent(type, activity);
   if (next !== activity) {
@@ -959,8 +1131,10 @@ function handleRealtime(raw: string) {
   if (
     type === "conversation.item.input_audio_transcription.completed" &&
     typeof event.transcript === "string"
-  )
+  ) {
     entry("You", event.transcript);
+    handleVoiceNativeInput(event.transcript);
+  }
   if (type === "response.output_audio_transcript.done" && typeof event.transcript === "string")
     entry("Voice", event.transcript);
   if (type === "response.output_audio_transcript.done" && operatorResultSpeechPending) {

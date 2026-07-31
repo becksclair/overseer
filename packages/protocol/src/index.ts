@@ -1,5 +1,26 @@
 import { z } from "zod";
 
+export {
+  clearVoiceNativeState,
+  consumeVoiceNativeConfirmation,
+  emptyVoiceNativeState,
+  markVoiceNativePlaybackEnded,
+  markVoiceNativeSpeechEpoch,
+  parseVoiceNativeConfirmation,
+  receiveVoiceNativePending,
+  voiceNativeCommand,
+  voiceNativeDraftSchema,
+  voiceNativeFenceSchema,
+  voiceNativeKindSchema,
+} from "./voice-native.ts";
+export type {
+  VoiceNativeConfirmation,
+  VoiceNativeDraft,
+  VoiceNativeFence,
+  VoiceNativeKind,
+  VoiceNativeState,
+} from "./voice-native.ts";
+
 export const PROTOCOL_VERSION = 1 as const;
 export const ANDROID_ENROLLMENT_VERSION = 1 as const;
 export const ANDROID_ENROLLMENT_TTL_MS = 5 * 60_000;
@@ -1026,6 +1047,31 @@ export const geminiControlClientMessageSchema = z.union([
       arguments: z.object({}).strict(),
     })
     .strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.tool.call"),
+      providerCallId: geminiControlIdSchema,
+      name: z.literal("submit_task_draft"),
+      arguments: z
+        .object({
+          request_id: geminiControlIdSchema,
+          kind: z.enum(["question", "approval"]),
+          answers: z
+            .array(z.array(z.string().min(1)).min(1))
+            .min(1)
+            .optional(),
+          decision: z.enum(["approve", "deny"]).optional(),
+          response: z.string().min(1).optional(),
+        })
+        .strict()
+        .superRefine((value, context) => {
+          if (value.kind === "question" && !value.answers)
+            context.addIssue({ code: "custom", message: "Question drafts require answers" });
+          if (value.kind === "approval" && !value.decision)
+            context.addIssue({ code: "custom", message: "Approval drafts require a decision" });
+        }),
+    })
+    .strict(),
 ]);
 
 const geminiTerminalToolResultSchema = z.discriminatedUnion("status", [
@@ -1060,6 +1106,12 @@ export const geminiControlServerMessageSchema = z.union([
     .extend({
       name: z.literal("cancel_operator_task"),
       result: z.object({ status: z.literal("cancellation_requested") }).strict(),
+    })
+    .strict(),
+  geminiToolResultIdentitySchema
+    .extend({
+      name: z.literal("submit_task_draft"),
+      result: z.object({ status: z.literal("draft_received") }).strict(),
     })
     .strict(),
 ]);

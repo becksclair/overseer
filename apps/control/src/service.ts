@@ -61,9 +61,13 @@ export type PreparedReset = {
 export type OpenAiCallRequest = {
   sessionId: string;
   connectionEpoch: number;
+  owner?: Extract<SessionOwner, "desktop" | "android">;
   sdp: string;
 };
-export type OpenAiCallEndRequest = Omit<OpenAiCallRequest, "sdp">;
+export type OpenAiCallEndRequest = {
+  sessionId: string;
+  connectionEpoch: number;
+};
 export type GeminiEphemeralTokenRequest = {
   sessionId: string;
   connectionEpoch: number;
@@ -547,11 +551,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             throw new Error("Invalid OpenAI call request");
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
+          let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
+          try {
+            owner = ledger.sessionOwner(body.sessionId);
+          } catch {
+            // Test doubles may not persist a session timeline; the runtime still rejects
+            // any call that cannot resolve an authenticated client owner.
+          }
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
+              ...(owner ? { owner } : {}),
             }),
           );
         } catch (error) {
@@ -973,6 +985,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         )
           continue;
         (socket as any).send(encoded);
+        return true;
+      }
+      return false;
+    },
+    sendVoiceNativeDraft(sessionId: string, connectionEpoch: number, draft: unknown): boolean {
+      for (const [socket, data] of clients) {
+        if (
+          data.sessionId !== sessionId ||
+          data.epoch !== connectionEpoch ||
+          (socket as any).readyState !== 1
+        )
+          continue;
+        (socket as any).send(JSON.stringify({ type: "voice.draft", draft }));
         return true;
       }
       return false;
