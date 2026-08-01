@@ -16,6 +16,7 @@ import {
   type VoiceBubblePresentation,
 } from "./voice-bubble-presentation.ts";
 import { permitsDevelopmentNavigation } from "./development-renderer-url.ts";
+import { showDesktopWindow } from "./desktop-window-lifecycle.ts";
 
 export function installVoiceBubble(options: {
   desktopWindow: BrowserWindow;
@@ -96,6 +97,11 @@ export function installVoiceBubble(options: {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       {
+        label: "Show Overseer",
+        click: () => showDesktopWindow(desktopWindow),
+      },
+      { type: "separator" },
+      {
         label: "Show voice bubble",
         click: () => {
           host.show();
@@ -117,12 +123,14 @@ export function installVoiceBubble(options: {
             desktopWindow.webContents.send("voice-bubble-end-request");
         },
       },
+      { type: "separator" },
+      {
+        label: "Quit Overseer",
+        click: () => app.quit(),
+      },
     ]),
   );
-  tray.on("click", () => {
-    host.show();
-    sendPresentation();
-  });
+  tray.on("click", () => showDesktopWindow(desktopWindow));
 
   let blurTimer: ReturnType<typeof setTimeout> | undefined;
   const syncFocus = (focused: boolean) => {

@@ -259,6 +259,11 @@ The header `Online`/`Offline` badge reports `overseerd` health, independently of
 control-WebSocket state. Confirmed availability uses the application accent; voice lifecycle copy
 belongs to the central activity label.
 
+Closing the desktop main window hides it without terminating Electron or its tray-owned runtime.
+A left click on the Overseer tray icon restores and focuses the main window. The tray menu keeps
+voice-bubble controls separate and provides explicit **Show Overseer** and **Quit Overseer**
+actions; only explicit application quit tears down the desktop process.
+
 Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. The source tree can stage an unsigned Linux package root and build a private installable Flatpak whose daemon exists only while its Electron foreground is open. Native package recipes, signing, publishing, private-remote updates, and public distribution remain absent.
 
 ## Documentation

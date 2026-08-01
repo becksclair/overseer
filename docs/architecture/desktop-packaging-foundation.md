@@ -55,6 +55,12 @@ directory, waits for `/health`, and reaps the daemon when the Electron process c
 prevents two foreground daemons from sharing the same ledger. No systemd unit, background/wake
 path, native-companion fallback, or host-service discovery is shipped.
 
+Closing the main window does not close that Electron process: it hides to the system tray, and a
+tray left-click restores the window. The explicit **Quit Overseer** tray action remains the
+foreground-lifecycle boundary that closes Electron and allows the packaged launcher to reap its
+owned daemon. This is desktop shell persistence, not background Android voice or a detached daemon
+service.
+
 The static sandbox permissions are network (provider, OpenCode, and loopback control), PulseAudio
 (microphone and playback), Wayland with fallback X11, IPC, and DRI. There is no `home` or `host`
 filesystem grant and no session/system bus socket grant. Electron's existing main-process media

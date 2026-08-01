@@ -15,6 +15,7 @@ import {
   developmentRendererPage,
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
+import { installCloseToTray } from "./desktop-window-lifecycle.ts";
 import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
@@ -1003,6 +1004,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  installCloseToTray(app, window);
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(window.webContents.id, webContents?.id, permission, requestingOrigin),
   );

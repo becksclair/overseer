@@ -8,6 +8,11 @@ All three clients mount the same Codex-derived animated orb. Its contour is flus
 
 The desktop header status has one meaning: `Online` means the background `overseerd` health endpoint is available. It does not report whether a voice session or control WebSocket is active. Only confirmed health receives the filled accent badge; voice connection and activity copy remains in the central activity surface.
 
+The desktop close button follows tray application semantics: it hides the main window without
+ending Electron, and a tray left-click restores and focuses that window. The tray menu exposes
+**Show Overseer**, the separate voice-bubble actions, and **Quit Overseer** so hiding and explicit
+shutdown remain unambiguous.
+
 The reusable token families are `--color-*`, `--shadow-*`, and `--radius-*`. Both clients keep the same core canvas, surface, text, border, accent, shadow, and radius token names; platform-specific interaction states may extend that core. Desktop owns its values in `apps/desktop/src/desktop-app.css`, and Android owns its values in `apps/android/src/style.css`. This duplication is deliberate: neither renderer imports the other at runtime and no shared runtime or packaging contract is required for visual parity.
 
 ## Checks
@@ -29,6 +34,7 @@ The theme tests snapshot the semantic tokens and assert the responsive layout ga
 - session cards and native Reset/deletion confirmations preserve visible keyboard focus, while destructive and retry states remain distinguishable;
 - desktop reflows cleanly down to its 420 px native minimum without resizing the 260 px orb, and Android remains usable at 360 px including safe-area padding;
 - desktop, floating-window, and Android orb border/shadow treatments remain visually identical;
-- the Online badge appears only for confirmed daemon health and uses the accent treatment.
+- the Online badge appears only for confirmed daemon health and uses the accent treatment;
+- closing the main window leaves the tray process alive, tray left-click restores it, and explicit Quit remains available.
 
 Screenshot evidence belongs in `output/playwright/` and is not a shipped asset.
