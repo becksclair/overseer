@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { resolveVoiceOrbState } from "@overseer/ui";
+import { readFile } from "node:fs/promises";
 
 describe("resolveVoiceOrbState", () => {
   test("maps inactive, starting, listening, thinking, and speaking states", () => {
@@ -28,5 +29,35 @@ describe("resolveVoiceOrbState", () => {
       think: 0,
       speak: 1,
     });
+  });
+});
+
+describe("shared voice orb presentation", () => {
+  test("owns one border and shadow treatment for every renderer", async () => {
+    const sharedSource = await readFile(
+      new URL("../../../packages/ui/src/voice-orb.ts", import.meta.url),
+      "utf8",
+    );
+    const sharedCss = await readFile(
+      new URL("../../../packages/ui/src/voice-orb.css", import.meta.url),
+      "utf8",
+    );
+    const bubbleCss = await readFile(new URL("./bubble-app.css", import.meta.url), "utf8");
+    const ambientCss = await readFile(new URL("./ambient-app.css", import.meta.url), "utf8");
+
+    expect(sharedCss).toContain(".voice-orb__effect");
+    expect(sharedCss).not.toContain("drop-shadow");
+    expect(bubbleCss).not.toContain("filter: drop-shadow");
+    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*filter:\s*none;/s);
+    expect(sharedSource).toMatch(
+      /else if \(this\.frame === null\) \{\s*const now = performance\.now\(\) \/ 1000;\s*this\.render\(now, 0\.016\);/s,
+    );
+    expect(sharedSource).toMatch(
+      /this\.updateGeometry\(time\);\s*this\.renderEffect\(\);\s*if \(!this\.gl \|\| !this\.program\) return this\.renderFallback\(\);/s,
+    );
+    expect(sharedSource).toMatch(
+      /private renderFallback\(\) \{[\s\S]*const \{ x, y, radius \} = this\.geometry;[\s\S]*context\.arc\(x, y, radius,/,
+    );
+    expect(sharedSource).not.toContain("* 0.29");
   });
 });

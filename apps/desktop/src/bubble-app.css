@@ -52,10 +52,6 @@ body,
   --voice-orb-size: 240px !important;
 }
 
-#orb-host .voice-orb__canvas {
-  filter: drop-shadow(0 0 4px rgb(154 154 249 / 55%));
-}
-
 .presentation-pill {
   position: absolute;
   top: 168px;

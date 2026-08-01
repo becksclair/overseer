@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import ambientCss from "./ambient-app.css" with { type: "text" };
 import css from "./desktop-app.css" with { type: "text" };
 
 function themeTokens(source: string) {
@@ -20,6 +21,20 @@ describe("desktop light theme", () => {
     expect(css).toContain("@media (min-width: 900px)");
     expect(css).toContain("@media (max-width: 560px)");
     expect(css).toContain("grid-area: settings");
+  });
+
+  test("reflows the desktop shell down to the native minimum window width", () => {
+    expect(ambientCss).toContain("min-width: 0;");
+    expect(ambientCss).toContain("@media (max-width: 620px)");
+    expect(ambientCss).toContain('"brand chrome"');
+    expect(ambientCss).toContain('"actions actions"');
+    expect(ambientCss).toContain("#cancel-task:disabled");
+    expect(ambientCss).toContain("--voice-orb-size: 260px !important;");
+    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*width:\s*260px;[^}]*height:\s*260px;/s);
+    expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*justify-self:\s*center;/s);
+    expect(ambientCss).not.toContain("--voice-orb-size: clamp(");
+    expect(ambientCss).not.toContain("min-width: 560px");
+    expect(ambientCss).not.toContain("min-width: 760px");
   });
 
   test("keeps keyboard focus indicators visible", () => {

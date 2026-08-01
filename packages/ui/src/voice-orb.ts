@@ -28,6 +28,8 @@ const VERTEX_SHADER = CODEX_VERTEX_SHADER;
 const FRAGMENT_SHADER = CODEX_FRAGMENT_SHADER;
 
 const QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
+const ORB_BORDER_COLOR = "rgba(75, 70, 128, 0.72)";
+const ORB_SHADOW_COLOR = "rgba(74, 69, 112, 0.09)";
 
 export function resolveVoiceOrbState(phase: VoiceOrbPhase, activity: VoiceOrbActivity) {
   if (phase === "inactive") return { listen: 0, think: 0, speak: 0 };
@@ -66,6 +68,8 @@ function smoothstep(edge0: number, edge1: number, value: number) {
 export class VoiceOrb {
   readonly element: HTMLDivElement;
   readonly canvas: HTMLCanvasElement;
+  private readonly effectCanvas: HTMLCanvasElement;
+  private readonly effectContext: CanvasRenderingContext2D;
   private gl: WebGLRenderingContext | null;
   private context2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
@@ -88,16 +92,22 @@ export class VoiceOrb {
   private mic = 0;
   private output = 0;
   private hasState = false;
+  private readonly geometry = { x: 0, y: 0, radius: 0 };
 
   constructor(options: { size?: number; label?: string } = {}) {
     this.element = document.createElement("div");
     this.element.className = "voice-orb";
     this.element.style.setProperty("--voice-orb-size", `${options.size ?? 240}px`);
+    this.effectCanvas = document.createElement("canvas");
+    this.effectCanvas.className = "voice-orb__effect";
+    const effectContext = this.effectCanvas.getContext("2d");
+    if (!effectContext) throw new Error("Voice orb effect canvas is unavailable");
+    this.effectContext = effectContext;
     this.canvas = document.createElement("canvas");
     this.canvas.className = "voice-orb__canvas";
     this.canvas.setAttribute("role", "img");
     this.canvas.setAttribute("aria-label", options.label ?? "Voice activity");
-    this.element.append(this.canvas);
+    this.element.append(this.effectCanvas, this.canvas);
     this.gl = this.canvas.getContext("webgl", {
       alpha: true,
       antialias: false,
@@ -130,7 +140,9 @@ export class VoiceOrb {
       this.stop();
       this.render((next.previewTimeMs ?? performance.now()) / 1000, 0.016);
     } else if (this.frame === null) {
-      this.lastTime = performance.now() / 1000;
+      const now = performance.now() / 1000;
+      this.render(now, 0.016);
+      this.lastTime = now;
       this.frame = requestAnimationFrame(this.renderFrame);
     }
   }
@@ -168,7 +180,9 @@ export class VoiceOrb {
     this.resize();
     this.updateState(delta);
     this.updateAudio(delta, time);
-    if (!this.gl || !this.program) return this.renderFallback(time);
+    this.updateGeometry(time);
+    this.renderEffect();
+    if (!this.gl || !this.program) return this.renderFallback();
     const gl = this.gl;
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -248,6 +262,48 @@ export class VoiceOrb {
     const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
+    if (this.effectCanvas.width !== width) this.effectCanvas.width = width;
+    if (this.effectCanvas.height !== height) this.effectCanvas.height = height;
+  }
+
+  private updateGeometry(time: number) {
+    const width = this.effectCanvas.width;
+    const height = this.effectCanvas.height;
+    const resolution = Math.min(width, height);
+    const stateAmount = Math.max(this.listen, this.think, this.speak);
+    const entry = smoothstep(0, 0.9, stateAmount);
+    const maxDrawableRadius = Math.min(0.36, Math.min(0.5, (0.5 * width) / height) - 0.16);
+    const baseRadius = maxDrawableRadius * (0.88 + (0.94 - 0.88) * this.think);
+    const outputEnergy = smoothstep(0.04, 0.46, this.output);
+    const breath = Math.sin(time * Math.PI * 0.34) * 0.5 + 0.5;
+    const restingBreath = (1 - this.think) * (1 - outputEnergy) * breath * maxDrawableRadius * 0.01;
+    const radius = Math.min(
+      maxDrawableRadius,
+      baseRadius * (0.82 + (1 - 0.82) * entry) +
+        outputEnergy * maxDrawableRadius * 0.12 +
+        restingBreath,
+    );
+    this.geometry.x = width * (0.5 + Math.sin(time * 0.43) * 0.0028);
+    this.geometry.y = height * (0.5 - Math.sin(time * 0.36 + 1.7) * 0.0035);
+    this.geometry.radius = radius * resolution;
+  }
+
+  private renderEffect() {
+    const context = this.effectContext;
+    const width = this.effectCanvas.width;
+    const height = this.effectCanvas.height;
+    const pixelRatio = Math.min(devicePixelRatio || 1, 1.5);
+
+    context.clearRect(0, 0, width, height);
+    context.save();
+    context.fillStyle = ORB_BORDER_COLOR;
+    context.shadowColor = ORB_SHADOW_COLOR;
+    context.shadowBlur = 8 * pixelRatio;
+    context.shadowOffsetY = 3.5 * pixelRatio;
+    context.beginPath();
+    context.arc(this.geometry.x, this.geometry.y, this.geometry.radius, 0, Math.PI * 2);
+    context.fill();
+    context.restore();
   }
 
   private initializeWebGl(gl: WebGLRenderingContext) {
@@ -305,12 +361,10 @@ export class VoiceOrb {
     this.gl!.uniform1f(this.uniforms.get(name)!, value);
   }
 
-  private renderFallback(time: number) {
+  private renderFallback() {
     const context = this.context2d;
     if (!context) return;
-    const radius = Math.min(this.canvas.width, this.canvas.height) * 0.29;
-    const x = this.canvas.width / 2;
-    const y = this.canvas.height / 2 + Math.sin(time * 0.36) * 1.5;
+    const { x, y, radius } = this.geometry;
     context.clearRect(0, 0, this.canvas.width, this.canvas.height);
     const gradient = context.createLinearGradient(
       x - radius * 0.7,
@@ -323,7 +377,7 @@ export class VoiceOrb {
     gradient.addColorStop(1, "rgba(255, 253, 239, 0.98)");
     context.fillStyle = gradient;
     context.beginPath();
-    context.arc(x, y, radius * (1 + this.output * 0.12), 0, Math.PI * 2);
+    context.arc(x, y, radius, 0, Math.PI * 2);
     context.fill();
   }
 }

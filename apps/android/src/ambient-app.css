@@ -146,6 +146,9 @@ h2 {
   background: transparent;
   box-shadow: none;
 }
+.orb::before {
+  content: none;
+}
 #android-orb-host {
   grid-area: 1 / 1;
   display: grid;

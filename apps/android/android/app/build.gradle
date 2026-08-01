@@ -4,7 +4,7 @@ android {
     namespace = "com.heliasar.overseer"
     compileSdk = rootProject.ext.compileSdkVersion
     buildFeatures {
-        buildConfig true
+        buildConfig = true
     }
     defaultConfig {
         applicationId "com.heliasar.overseer"

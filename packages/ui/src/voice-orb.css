@@ -6,10 +6,17 @@
   contain: strict;
 }
 
+.voice-orb__effect,
 .voice-orb__canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.voice-orb__effect {
+  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
