@@ -1463,6 +1463,13 @@ describe("control service", () => {
     const qr = JSON.parse(issued.payload) as { ticket: string; displayName: string };
     const credential = "ccccccccccccccccccccccccccccccccccccccccccc";
     const deviceId = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
+    const selfIssued = ledger.createAndroidEnrollmentTicket({
+      origin: "https://overseer.example.ts/",
+      displayName: "Self revoke phone",
+    });
+    const selfQr = JSON.parse(selfIssued.payload) as { ticket: string; displayName: string };
+    const selfCredential = "ddddddddddddddddddddddddddddddddddddddddddd";
+    const selfDeviceId = "6d847367-f243-4bdb-93ed-2c8d9158338a";
     const service = createControlService({
       ledger,
       authenticate: (request) => {
@@ -1473,11 +1480,21 @@ describe("control service", () => {
       },
       exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
       createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
+      createAndroidEnrollmentQr: () => ({ qr: JSON.parse(issued.payload) }),
       listAndroidDevices: () => ledger.androidDevices(),
       revokeAndroidDevice: (id) => ledger.revokeAndroidDevice(id),
     });
     try {
       const base = `http://127.0.0.1:${service.port}`;
+      expect((await fetch(`${base}/v1/android/enrollment-qr`, { method: "POST" })).status).toBe(
+        401,
+      );
+      const enrollmentQr = await fetch(`${base}/v1/android/enrollment-qr`, {
+        method: "POST",
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(enrollmentQr.status).toBe(201);
+      expect((await enrollmentQr.json()).qr.displayName).toBe("Bex phone");
       const enrolled = await fetch(`${base}/v1/android/enroll`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1492,11 +1509,49 @@ describe("control service", () => {
       expect((await enrolled.json()).deviceId).toBe(deviceId);
       expect(
         (
+          await fetch(`${base}/v1/android/enroll`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ticket: selfQr.ticket,
+              deviceId: selfDeviceId,
+              displayName: selfQr.displayName,
+              credential: selfCredential,
+            }),
+          })
+        ).status,
+      ).toBe(201);
+      const devices = await fetch(`${base}/v1/android/devices`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(devices.status).toBe(200);
+      const activeDevices = (await devices.json()).devices;
+      expect(activeDevices).toHaveLength(2);
+      expect(activeDevices).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ deviceId, displayName: "Bex phone", status: "active" }),
+          expect.objectContaining({
+            deviceId: selfDeviceId,
+            displayName: "Self revoke phone",
+            status: "active",
+          }),
+        ]),
+      );
+      expect(
+        (
           await fetch(`${base}/v1/android/devices/self`, {
             headers: { authorization: `Bearer ${credential}` },
           })
         ).status,
       ).toBe(200);
+      expect(
+        (
+          await fetch(`${base}/v1/android/devices/${deviceId}`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${credential}` },
+          })
+        ).status,
+      ).toBe(403);
 
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
         Authorization: `Bearer ${credential}`,
@@ -1517,6 +1572,15 @@ describe("control service", () => {
           })
         ).status,
       ).toBe(401);
+      expect(
+        (
+          await fetch(`${base}/v1/android/devices/self`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${selfCredential}` },
+          })
+        ).status,
+      ).toBe(200);
+      expect(ledger.authenticateAndroidDevice(selfCredential)).toBeUndefined();
     } finally {
       await service.close();
       ledger.close();

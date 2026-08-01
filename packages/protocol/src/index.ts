@@ -63,10 +63,19 @@ export const enrolledAndroidDeviceSchema = z
   })
   .strict();
 
+export const androidEnrollmentQrResponseSchema = z
+  .object({ qr: androidEnrollmentQrSchema })
+  .strict();
+export const androidDeviceListResponseSchema = z
+  .object({ devices: z.array(enrolledAndroidDeviceSchema) })
+  .strict();
+
 export type AndroidEnrollmentQr = z.infer<typeof androidEnrollmentQrSchema>;
 export type AndroidEnrollmentTicketRequest = z.infer<typeof androidEnrollmentTicketRequestSchema>;
 export type AndroidEnrollmentExchange = z.infer<typeof androidEnrollmentExchangeSchema>;
 export type EnrolledAndroidDevice = z.infer<typeof enrolledAndroidDeviceSchema>;
+export type AndroidEnrollmentQrResponse = z.infer<typeof androidEnrollmentQrResponseSchema>;
+export type AndroidDeviceListResponse = z.infer<typeof androidDeviceListResponseSchema>;
 export const CONTEXT_SNAPSHOT_SCHEMA_VERSION = 1 as const;
 export const CONTEXT_SNAPSHOT_LIMITS = {
   dialogue: { maxItems: 12, maxUtf8Bytes: 12_000 },

@@ -4,11 +4,15 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./select": "./src/select.tsx",
+    "./select-enhancer": "./src/select-enhancer.tsx",
     "./styles.css": "./src/styles.css",
     "./voice-orb.css": "./src/voice-orb.css"
   },
   "dependencies": {
+    "@radix-ui/react-alert-dialog": "latest",
     "@radix-ui/react-dropdown-menu": "latest",
+    "@radix-ui/react-select": "latest",
     "@radix-ui/react-slot": "latest",
     "class-variance-authority": "latest",
     "clsx": "latest",

@@ -1666,6 +1666,18 @@ ipcMain.handle("settings-session-patch", (_event, sessionId, body) => {
   });
 });
 
+ipcMain.handle("devices-enrollment-qr", () =>
+  controlHttpRequest("/v1/android/enrollment-qr", { method: "POST" }),
+);
+ipcMain.handle("devices-list", () => controlHttpRequest("/v1/android/devices"));
+ipcMain.handle("devices-revoke", (_event, deviceId) => {
+  if (typeof deviceId !== "string" || !deviceId)
+    return { available: false, reason: "invalid device id" };
+  return controlHttpRequest(`/v1/android/devices/${encodeURIComponent(deviceId)}`, {
+    method: "DELETE",
+  });
+});
+
 ipcMain.handle("history-catalog", () => controlHttpRequest("/v1/sessions"));
 ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
   if (typeof clientId !== "string" || !clientId)

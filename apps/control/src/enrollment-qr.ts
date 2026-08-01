@@ -3,6 +3,7 @@ import {
   androidEnrollmentQrSchema,
   androidEnrollmentTicketRequestSchema,
 } from "@overseer/protocol";
+import QRCode from "qrcode";
 
 export type EnrollmentQrCliOptions = {
   origin?: string;
@@ -140,25 +141,22 @@ export async function detectEnrollmentOrigin(
   return origin;
 }
 
-export function enrollmentQrEncodeCommand(outputPath?: string): string[] {
-  return outputPath
-    ? ["qrencode", "-t", "PNG", "-s", "10", "-m", "4", "-o", outputPath]
-    : ["qrencode", "-t", "UTF8", "-o", "-"];
-}
-
 export async function renderEnrollmentQr(
   payload: string,
   outputPath = process.env.OVERSEER_ENROLLMENT_QR_OUTPUT,
 ): Promise<void> {
   const qrPayload = androidEnrollmentQrSchema.parse(JSON.parse(payload));
-  const encoder = Bun.spawn(enrollmentQrEncodeCommand(outputPath), {
-    stdin: "pipe",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  encoder.stdin.write(JSON.stringify(qrPayload));
-  encoder.stdin.end();
-  if ((await encoder.exited) !== 0) throw new Error("qrencode failed");
-  if (outputPath) console.log(`Enrollment QR image: ${outputPath}`);
+  const encoded = JSON.stringify(qrPayload);
+  if (outputPath) {
+    await QRCode.toFile(outputPath, encoded, { type: "png", scale: 10, margin: 4 });
+    console.log(`Enrollment QR image: ${outputPath}`);
+  } else {
+    process.stdout.write(await enrollmentQrUtf8(encoded));
+  }
   console.log(`Enrollment QR expires at ${qrPayload.expiresAt}`);
+}
+
+export async function enrollmentQrUtf8(payload: string): Promise<string> {
+  const parsed = androidEnrollmentQrSchema.parse(JSON.parse(payload));
+  return QRCode.toString(JSON.stringify(parsed), { type: "utf8" });
 }

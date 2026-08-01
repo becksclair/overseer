@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { createOpenCodeOperatorManager, type OperatorProfile } from "@overseer/opencode-operator";
+import { androidEnrollmentQrSchema } from "@overseer/protocol";
 import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
@@ -11,6 +12,7 @@ import {
   canonicalEnrollmentOrigin,
   detectEnrollmentOrigin,
   enrollmentTicketRequest,
+  generatedEnrollmentLabel,
   parseEnrollmentQrArgs,
   renderEnrollmentQr,
 } from "./enrollment-qr.ts";
@@ -79,12 +81,29 @@ export async function main(): Promise<void> {
   const createGeminiEphemeralToken = process.env.GEMINI_API_KEY
     ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
     : undefined;
+  const hostname = process.env.OVERSEER_HOST ?? "127.0.0.1";
+  const port = Number(process.env.OVERSEER_PORT ?? "8787");
+  let cachedEnrollmentOrigin: string | undefined;
+  const resolveEnrollmentOrigin = async () => {
+    if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
+    const origin = process.env.OVERSEER_PUBLIC_ORIGIN
+      ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
+      : await detectEnrollmentOrigin(hostname, port);
+    cachedEnrollmentOrigin = origin;
+    return origin;
+  };
+  const issueEnrollmentQr = async (displayName = generatedEnrollmentLabel()) => {
+    const issued = ledger.createAndroidEnrollmentTicket(
+      enrollmentTicketRequest(await resolveEnrollmentOrigin(), displayName),
+    );
+    return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
+  };
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
     ledger,
-    hostname: process.env.OVERSEER_HOST ?? "127.0.0.1",
-    port: Number(process.env.OVERSEER_PORT ?? "8787"),
+    hostname,
+    port,
     authenticate: (request): boolean | AuthPrincipal => {
       if (bearerMatches(request, token)) return { kind: "admin" };
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
@@ -92,6 +111,7 @@ export async function main(): Promise<void> {
       return device ? { kind: "device", deviceId: device.deviceId } : false;
     },
     createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
+    createAndroidEnrollmentQr: issueEnrollmentQr,
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
@@ -103,12 +123,7 @@ export async function main(): Promise<void> {
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
       ? canonicalEnrollmentOrigin(enrollmentQr.origin)
-      : process.env.OVERSEER_PUBLIC_ORIGIN
-        ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
-        : await detectEnrollmentOrigin(
-            runtime.server.hostname ?? process.env.OVERSEER_HOST ?? "127.0.0.1",
-            runtime.port ?? Number(process.env.OVERSEER_PORT ?? "8787"),
-          );
+      : await resolveEnrollmentOrigin();
     const issued = ledger.createAndroidEnrollmentTicket(
       enrollmentTicketRequest(origin, enrollmentQr.displayName),
     );

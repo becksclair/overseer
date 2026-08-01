@@ -342,7 +342,7 @@ public class SecureCredentialPlugin extends Plugin {
         io.execute(() -> {
             try {
                 DeviceConfig value = config();
-                execute(value, "/v1/android/devices/" + value.deviceId(), "DELETE", null);
+                execute(value, "/v1/android/devices/self", "DELETE", null);
                 clearLocal();
                 JSObject result = new JSObject();
                 result.put("revoked", true);

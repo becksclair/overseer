@@ -21,7 +21,9 @@ import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
+  androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
+  androidDeviceListResponseSchema,
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
@@ -130,6 +132,7 @@ export type ControlServiceOptions = {
   createAndroidEnrollmentTicket?: (
     request: ReturnType<typeof androidEnrollmentTicketRequestSchema.parse>,
   ) => unknown;
+  createAndroidEnrollmentQr?: () => unknown | Promise<unknown>;
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
   attachmentRoot?: string;
@@ -326,6 +329,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
+  const revokeAndroidDevice = (deviceId: string) => {
+    if (!options.revokeAndroidDevice)
+      return errorResponse("unavailable", "Android revocation is unavailable", 503);
+    try {
+      const revoked = options.revokeAndroidDevice(deviceId);
+      for (const [socket, data] of clients)
+        if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
+          try {
+            (socket as any).close(4003, "Device revoked");
+          } catch {
+            /* closed concurrently */
+          }
+      return json(revoked);
+    } catch (error) {
+      return errorResponse("invalid_request", safeMessage(error));
+    }
+  };
+
   const server = Bun.serve<SocketData>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
@@ -427,39 +448,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", safeMessage(error));
         }
       }
+      if (url.pathname === "/v1/android/enrollment-qr" && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (!options.createAndroidEnrollmentQr)
+          return errorResponse("unavailable", "Android enrollment is unavailable", 503);
+        try {
+          return json(
+            androidEnrollmentQrResponseSchema.parse(await options.createAndroidEnrollmentQr()),
+            201,
+          );
+        } catch (error) {
+          return errorResponse("invalid_enrollment", safeMessage(error), 400);
+        }
+      }
       if (url.pathname === "/v1/android/devices" && request.method === "GET") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Administrator authorization required", 403);
-        return json({ devices: options.listAndroidDevices?.() ?? [] });
+        return json(
+          androidDeviceListResponseSchema.parse({ devices: options.listAndroidDevices?.() ?? [] }),
+        );
       }
       if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Android device authorization required", 403);
         return json({ deviceId: authenticated.deviceId, status: "active" });
       }
+      if (url.pathname === "/v1/android/devices/self" && request.method === "DELETE") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Android device authorization required", 403);
+        return revokeAndroidDevice(authenticated.deviceId);
+      }
       const deviceMatch = url.pathname.match(/^\/v1\/android\/devices\/([^/]+)$/);
       if (deviceMatch && request.method === "DELETE") {
         const deviceId = decodeURIComponent(deviceMatch[1] ?? "");
-        if (
-          authenticated.kind !== "admin" &&
-          (authenticated.kind !== "device" || authenticated.deviceId !== deviceId)
-        )
-          return errorResponse("forbidden", "Device may revoke only itself", 403);
-        if (!options.revokeAndroidDevice)
-          return errorResponse("unavailable", "Android revocation is unavailable", 503);
-        try {
-          const revoked = options.revokeAndroidDevice(deviceId);
-          for (const [socket, data] of clients)
-            if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
-              try {
-                (socket as any).close(4003, "Device revoked");
-              } catch {
-                /* closed concurrently */
-              }
-          return json(revoked);
-        } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
-        }
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        return revokeAndroidDevice(deviceId);
       }
       if (url.pathname === "/v1/sessions" && request.method === "GET")
         return json(

@@ -13,6 +13,25 @@ function themeTokens(source: string) {
 }
 
 describe("desktop light theme", () => {
+  test("bundles Inter Variable and uses its medium weight by default", async () => {
+    const appSource = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    const shellSource = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
+    const bubbleSource = await Bun.file(new URL("./bubble-app.ts", import.meta.url)).text();
+    const bubbleCss = await Bun.file(new URL("./bubble-app.css", import.meta.url)).text();
+    const uiCss = await Bun.file(
+      new URL("../../../packages/ui/src/styles.css", import.meta.url),
+    ).text();
+    expect(appSource).toContain('import "@fontsource-variable/inter"');
+    expect(shellSource).toContain('import "@fontsource-variable/inter"');
+    expect(bubbleSource).toContain('import "@fontsource-variable/inter"');
+    expect(ambientCss).toContain("500 15px/1.5 Inter Variable");
+    expect(css).toContain("font-weight: 500");
+    expect(uiCss).toMatch(/\.ui-button\s*\{[^}]*font-weight:\s*500;/s);
+    expect(uiCss).toMatch(/\.ui-menu-content\s*\{[^}]*font-weight:\s*500;/s);
+    expect(uiCss).toMatch(/\.ui-alert-dialog-content\s*\{[^}]*font-weight:\s*500;/s);
+    expect(bubbleCss).toMatch(/\.bubble-actions button\s*\{[^}]*font-weight:\s*500;/s);
+  });
+
   test("keeps the semantic token contract stable", () => {
     expect(themeTokens(css)).toMatchSnapshot();
   });
@@ -21,6 +40,40 @@ describe("desktop light theme", () => {
     expect(css).toContain("@media (min-width: 900px)");
     expect(css).toContain("@media (max-width: 560px)");
     expect(css).toContain("grid-area: settings");
+  });
+
+  test("enhances every settings select with the shared shadcn control", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
+    const selectSource = await Bun.file(
+      new URL("../../../packages/ui/src/select.tsx", import.meta.url),
+    ).text();
+    expect(html.match(/<select\b/g)).toHaveLength(8);
+    expect(source).toContain('from "@overseer/ui/select-enhancer"');
+    expect(source).toContain("enhanceNativeSelects(document)");
+    expect(source).toContain("refreshEnhancedSelect(select)");
+    expect(selectSource).toContain('from "@radix-ui/react-select"');
+    expect(selectSource).toContain("SelectPrimitive.Portal");
+    const enhancerSource = await Bun.file(
+      new URL("../../../packages/ui/src/select-enhancer.tsx", import.meta.url),
+    ).text();
+    expect(enhancerSource).toContain("wrappingLabel.htmlFor = triggerId");
+    expect(ambientCss).not.toMatch(/\.settings-form select\s*\{[^}]*appearance:\s*none/s);
+  });
+
+  test("provides responsive device enrollment and management surfaces", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const shell = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
+    expect(html).toContain("data-open-devices");
+    expect(ambientCss).toContain(':root[data-panel="devices"] .devices-panel');
+    expect(ambientCss).toContain(".qr-frame");
+    expect(ambientCss).toContain(".device-row");
+    expect(shell).toContain("androidEnrollmentQrResponseSchema.parse");
+    expect(shell).toContain("AlertDialogContent");
+    expect(shell).toContain("window.overseer.devices.revoke");
+    expect(shell).toContain("secondsUntilExpiration(qr.expiresAt) <= 0");
+    expect(shell).toContain("[active, loadDevices, qr]");
+    expect(shell).not.toContain("[active, loadDevices, qr, secondsLeft]");
   });
 
   test("reflows the desktop shell down to the native minimum window width", () => {

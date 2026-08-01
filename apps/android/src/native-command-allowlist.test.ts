@@ -17,6 +17,7 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"client.late_outcome.retrieve"');
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
+  expect(source).toContain('execute(value, "/v1/android/devices/self", "DELETE", null)');
 });
 
 test("Android speech acceptance fixture stays debug-only, fixed, and fileless", async () => {

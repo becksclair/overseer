@@ -46,6 +46,7 @@ import {
   openAiRecoveredResultEvents,
   openAiTerminalResultWasSpoken,
 } from "./openai-recovery.ts";
+import "@fontsource-variable/inter";
 import "./style.css";
 import "./ambient-app.css";
 import {
@@ -57,6 +58,7 @@ import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import { VoiceOrb, type VoiceOrbActivity } from "@overseer/ui";
+import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
 
 type EnrollmentStatus = {
@@ -156,6 +158,7 @@ const questionForm = $("#question-form") as HTMLFormElement;
 const result = $("#result");
 const providerChoice = $("#provider-choice");
 const newProvider = $("#new-provider") as HTMLSelectElement;
+enhanceNativeSelects(document);
 
 let catalog: SessionCatalog = { sessions: [] };
 let identity: OwningClientSession | undefined;

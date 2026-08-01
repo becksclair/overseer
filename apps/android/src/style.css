@@ -1,7 +1,8 @@
 :root {
   color-scheme: light;
   font:
-    16px/1.5 Inter,
+    500 16px/1.5 Inter Variable,
+    Inter,
     ui-sans-serif,
     system-ui,
     sans-serif;
@@ -111,7 +112,7 @@ button {
   color: var(--color-text);
   background: var(--color-surface-solid);
   font-size: 0.8rem;
-  font-weight: 750;
+  font-weight: 500;
 }
 button:disabled {
   opacity: 0.45;
@@ -280,7 +281,7 @@ summary:focus-visible {
   display: block;
   margin-bottom: 0.35rem;
   font-size: 0.75rem;
-  font-weight: 750;
+  font-weight: 500;
 }
 .task-form > div {
   display: grid;
@@ -328,7 +329,7 @@ fieldset input[type="checkbox"] {
 }
 summary {
   cursor: pointer;
-  font-weight: 750;
+  font-weight: 500;
 }
 .settings-form {
   display: grid;
@@ -339,7 +340,7 @@ summary {
   display: grid;
   gap: 0.3rem;
   font-size: 0.75rem;
-  font-weight: 700;
+  font-weight: 500;
 }
 #result {
   min-height: 1.3rem;

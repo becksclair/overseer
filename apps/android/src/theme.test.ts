@@ -32,6 +32,14 @@ function themeTokens(source: string) {
 }
 
 describe("Android light theme", () => {
+  test("bundles Inter Variable and uses its medium weight by default", async () => {
+    const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+    expect(source).toContain('import "@fontsource-variable/inter"');
+    expect(androidCss).toContain("500 16px/1.5 Inter Variable");
+    expect(androidCss).toMatch(/button\s*\{[^}]*font-weight:\s*500;/s);
+    expect(androidCss).toMatch(/summary\s*\{[^}]*font-weight:\s*500;/s);
+  });
+
   test("matches the shared renderer token vocabulary", () => {
     const androidTokens = themeTokens(androidCss);
     const desktopTokens = themeTokens(desktopThemeCss);
@@ -47,6 +55,15 @@ describe("Android light theme", () => {
     expect(androidCss).toContain("outline: 3px solid var(--color-accent)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
+  });
+
+  test("enhances every provider select with the shared shadcn control", async () => {
+    const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+    const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+    expect(html.match(/<select\b/g)).toHaveLength(1);
+    expect(source).toContain('from "@overseer/ui/select-enhancer"');
+    expect(source).toContain("enhanceNativeSelects(document)");
+    expect(androidCss).not.toContain("appearance: none");
   });
 
   test("keeps a touch-visible explicit late-result action with durable local deduplication", async () => {

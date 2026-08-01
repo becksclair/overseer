@@ -1,3 +1,4 @@
+import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
 import "@overseer/ui/voice-orb.css";
@@ -31,6 +32,7 @@ import {
 } from "@overseer/protocol";
 import type { OwningClientSession, VoiceWorkStatus } from "@overseer/protocol";
 import { ArrowDown, ArrowUp, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
+import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
@@ -112,6 +114,7 @@ const thresholdField = element<HTMLElement>("#settings-threshold-field");
 const thresholdInput = element<HTMLInputElement>("#settings-threshold");
 const eagernessField = element<HTMLElement>("#settings-eagerness-field");
 const eagernessSelect = element<HTMLSelectElement>("#settings-eagerness");
+enhanceNativeSelects(document);
 const settingsApplyState = element<HTMLElement>("#settings-apply-state");
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
@@ -566,6 +569,17 @@ async function loadSettings() {
     defaultInput.turn_detection.type === "semantic_vad"
       ? defaultInput.turn_detection.eagerness
       : "auto";
+  for (const select of [
+    modelSelect,
+    effortSelect,
+    defaultsNoiseSelect,
+    defaultsTurnTypeSelect,
+    defaultsEagernessSelect,
+    noiseSelect,
+    turnTypeSelect,
+    eagernessSelect,
+  ])
+    refreshEnhancedSelect(select);
   renderDefaultTurnFields();
   defaultsForm.hidden = false;
   settingsStatus.textContent = `Revision ${defaultsRevision}`;
@@ -580,6 +594,8 @@ function setSessionAudio(audio: VoiceAudioSettings, revision: number) {
     input.turn_detection.type === "server_vad" ? String(input.turn_detection.threshold) : "0.5";
   eagernessSelect.value =
     input.turn_detection.type === "semantic_vad" ? input.turn_detection.eagerness : "auto";
+  for (const select of [noiseSelect, turnTypeSelect, eagernessSelect])
+    refreshEnhancedSelect(select);
   renderTurnFields();
 }
 async function loadSessionSettings() {

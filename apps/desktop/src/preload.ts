@@ -49,6 +49,11 @@ contextBridge.exposeInMainWorld("overseer", {
     updateSession: (sessionId: string, body: unknown) =>
       ipcRenderer.invoke("settings-session-patch", sessionId, body),
   },
+  devices: {
+    issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),
+    list: () => ipcRenderer.invoke("devices-list"),
+    revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
+  },
   history: {
     catalog: () => ipcRenderer.invoke("history-catalog"),
     preview: (clientId: string, scope: unknown) =>

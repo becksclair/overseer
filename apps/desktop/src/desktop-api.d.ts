@@ -68,6 +68,11 @@ interface Window {
       session(sessionId: string): Promise<SettingsResponse>;
       updateSession(sessionId: string, body: unknown): Promise<SettingsResponse>;
     };
+    devices: {
+      issueEnrollment(): Promise<SettingsResponse>;
+      list(): Promise<SettingsResponse>;
+      revoke(deviceId: string): Promise<SettingsResponse>;
+    };
     history: {
       catalog(): Promise<SettingsResponse>;
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;

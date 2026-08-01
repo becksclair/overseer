@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyVoiceWorkStatusDelivery,
+  androidDeviceListResponseSchema,
+  androidEnrollmentQrResponseSchema,
   DEFAULT_VOICE_SETTINGS,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
@@ -42,6 +44,30 @@ import {
   voiceWorkStatusLabel,
   workerReportSubmissionSchema,
 } from "./index.ts";
+
+test("Android enrollment management responses are strict and bounded", () => {
+  const qr = {
+    version: 1 as const,
+    origin: "https://overseer.example.ts/",
+    displayName: "Silver Otter",
+    ticket: "x".repeat(43),
+    expiresAt: "2026-08-01T12:05:00.000Z",
+  };
+  expect(androidEnrollmentQrResponseSchema.parse({ qr })).toEqual({ qr });
+  const device = {
+    deviceId: "5194aab1-84a4-4b2e-88e4-ff525df139dd",
+    displayName: "Silver Otter",
+    status: "active" as const,
+    createdAt: "2026-08-01T12:00:00.000Z",
+  };
+  expect(androidDeviceListResponseSchema.parse({ devices: [device] })).toEqual({
+    devices: [device],
+  });
+  expect(() => androidEnrollmentQrResponseSchema.parse({ qr, token: "secret" })).toThrow();
+  expect(() =>
+    androidDeviceListResponseSchema.parse({ devices: [{ ...device, extra: true }] }),
+  ).toThrow();
+});
 
 describe("owning-client delivery contract", () => {
   const fence = {

@@ -1,5 +1,16 @@
 export { Button, type ButtonProps } from "./button.tsx";
 export {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "./alert-dialog.tsx";
+export {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -24,9 +35,13 @@ export {
 export {
   ArrowDown,
   ArrowUp,
+  ChevronLeft,
   ChevronDown,
   FileText,
   History,
+  RefreshCw,
+  Smartphone,
+  Trash2,
   LoaderCircle,
   Menu,
   MessageSquareText,

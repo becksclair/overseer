@@ -1,10 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   enrollmentOriginFromTailscaleStatus,
-  enrollmentQrEncodeCommand,
   enrollmentTicketRequest,
+  enrollmentQrUtf8,
   parseEnrollmentQrArgs,
+  renderEnrollmentQr,
 } from "./enrollment-qr.ts";
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 describe("daemon enrollment QR arguments", () => {
   test("normalizes the HTTPS origin and supplies the default label", () => {
@@ -60,17 +69,22 @@ test("derives an origin only from one matching Tailscale Serve handler", () => {
   ).toBeUndefined();
 });
 
-test("enrollment QR renderer selects UTF8 by default and PNG when requested", () => {
-  expect(enrollmentQrEncodeCommand()).toEqual(["qrencode", "-t", "UTF8", "-o", "-"]);
-  expect(enrollmentQrEncodeCommand("/tmp/enrollment.png")).toEqual([
-    "qrencode",
-    "-t",
-    "PNG",
-    "-s",
-    "10",
-    "-m",
-    "4",
-    "-o",
-    "/tmp/enrollment.png",
-  ]);
+test("enrollment QR renderer writes a bundled PNG and rejects invalid input", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-enrollment-qr-"));
+  roots.push(root);
+  const output = join(root, "enrollment.png");
+  const payload = JSON.stringify({
+    version: 1,
+    origin: "https://phone.example.ts/",
+    displayName: "Kitchen phone",
+    ticket: "x".repeat(43),
+    expiresAt: "2026-08-01T12:05:00.000Z",
+  });
+  expect(await enrollmentQrUtf8(payload)).toContain("▀");
+  await renderEnrollmentQr(payload, output);
+  expect([...readFileSync(output).subarray(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+  await expect(renderEnrollmentQr("{}", output)).rejects.toThrow();
+  await expect(renderEnrollmentQr(payload, join(root, "missing", "qr.png"))).rejects.toThrow();
+  const source = await Bun.file(new URL("./enrollment-qr.ts", import.meta.url)).text();
+  expect(source).not.toContain(["qr", "encode"].join(""));
 });

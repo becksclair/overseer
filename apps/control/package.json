@@ -16,6 +16,10 @@
     "@overseer/protocol": "workspace:*",
     "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",
-    "@overseer/session-core": "workspace:*"
+    "@overseer/session-core": "workspace:*",
+    "qrcode": "1.5.4"
+  },
+  "devDependencies": {
+    "@types/qrcode": "1.5.6"
   }
 }
