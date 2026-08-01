@@ -14,6 +14,23 @@ type VoiceProvider =
 type SettingsResponse =
   | { available: true; body: unknown }
   | { available: false; reason: string; status?: number; code?: string };
+type AttachmentMetadata = {
+  id: string;
+  filename: string;
+  mime: string;
+  sizeBytes: number;
+  sha256: string;
+};
+type AttachmentUploadUpdate = {
+  requestId: string;
+  uploadId: string;
+  filename: string;
+  sessionId: string;
+  connectionEpoch: number;
+  state: "uploading" | "ready" | "failed";
+  attachment?: AttachmentMetadata;
+  error?: string;
+};
 
 interface Window {
   overseer: {
@@ -55,6 +72,15 @@ interface Window {
       catalog(): Promise<SettingsResponse>;
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
+    };
+    attachments: {
+      pick(request: {
+        requestId: string;
+        existingCount: number;
+        existingSizeBytes: number;
+      }): Promise<{ available: true } | { available: false; reason: string }>;
+      remove(attachmentId: string): Promise<SettingsResponse>;
+      onUpdate(listener: (update: AttachmentUploadUpdate) => void): () => void;
     };
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;

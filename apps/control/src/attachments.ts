@@ -1,0 +1,197 @@
+import { createHash, randomUUID } from "node:crypto";
+import { open, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protocol";
+import type { AttachmentRecord, Ledger } from "./ledger.ts";
+
+const READY_TTL_MS = 60 * 60 * 1_000;
+
+function sniff(prefix: Uint8Array, validText: boolean): AttachmentMetadata["mime"] | undefined {
+  if (
+    prefix.length >= 8 &&
+    prefix.slice(0, 8).every((value, index) => value === [137, 80, 78, 71, 13, 10, 26, 10][index])
+  )
+    return "image/png";
+  if (prefix.length >= 3 && prefix[0] === 0xff && prefix[1] === 0xd8 && prefix[2] === 0xff)
+    return "image/jpeg";
+  if (
+    prefix.length >= 12 &&
+    new TextDecoder().decode(prefix.slice(0, 4)) === "RIFF" &&
+    new TextDecoder().decode(prefix.slice(8, 12)) === "WEBP"
+  )
+    return "image/webp";
+  if (new TextDecoder().decode(prefix.slice(0, 5)) === "%PDF-") return "application/pdf";
+  if (validText) return "text/plain";
+  return undefined;
+}
+
+function safeFilename(value: string): string {
+  const filename = [...basename(value.replaceAll("\\", "/"))]
+    .filter((character) => {
+      const code = character.charCodeAt(0);
+      return code > 31 && code !== 127;
+    })
+    .join("")
+    .trim()
+    .slice(0, 200);
+  if (!filename) throw new Error("Attachment filename is required");
+  return filename;
+}
+
+export class AttachmentStore {
+  readonly root: string;
+  private readonly ready: Promise<void>;
+
+  constructor(
+    root: string,
+    private readonly ledger: Ledger,
+  ) {
+    this.root = root;
+    this.ready = this.initialize();
+  }
+
+  private async initialize(): Promise<void> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    await this.sweep();
+  }
+
+  async upload(input: {
+    sessionId: string;
+    ownerId: string;
+    epoch: number;
+    body: ReadableStream<Uint8Array> | null;
+    filename: string;
+    assertLive?: () => void;
+  }): Promise<AttachmentMetadata> {
+    await this.ready;
+    if (!input.body) throw new Error("Attachment body is required");
+    const id = randomUUID();
+    const temporaryPath = join(this.root, `.tmp-${id}`);
+    const finalPath = join(this.root, id);
+    const handle = await open(temporaryPath, "wx", 0o600);
+    const hash = createHash("sha256");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const prefix = new Uint8Array(16);
+    let prefixLength = 0;
+    let sizeBytes = 0;
+    let validText = true;
+    let promoted = false;
+    const reader = input.body.getReader();
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        const bytes = next.value;
+        sizeBytes += bytes.byteLength;
+        if (sizeBytes > MAX_ATTACHMENT_BYTES) throw new Error("Attachment exceeds 10 MiB");
+        const copied = Math.min(prefix.byteLength - prefixLength, bytes.byteLength);
+        if (copied > 0) {
+          prefix.set(bytes.subarray(0, copied), prefixLength);
+          prefixLength += copied;
+        }
+        if (validText)
+          try {
+            if (decoder.decode(bytes, { stream: true }).includes("\0")) validText = false;
+          } catch {
+            validText = false;
+          }
+        hash.update(bytes);
+        await handle.write(bytes);
+      }
+      if (validText)
+        try {
+          if (decoder.decode().includes("\0")) validText = false;
+        } catch {
+          validText = false;
+        }
+      const mime = sniff(prefix.subarray(0, prefixLength), validText);
+      if (!mime) throw new Error("Unsupported attachment type");
+      await handle.sync();
+      await handle.close();
+      await rename(temporaryPath, finalPath);
+      promoted = true;
+      input.assertLive?.();
+      const metadata: AttachmentRecord = {
+        id,
+        filename: safeFilename(input.filename),
+        mime,
+        sizeBytes,
+        sha256: hash.digest("hex"),
+        sessionId: input.sessionId,
+        ownerId: input.ownerId,
+        connectionEpoch: input.epoch,
+        createdAt: Date.now(),
+      };
+      this.ledger.registerAttachment(metadata);
+      return {
+        id: metadata.id,
+        filename: metadata.filename,
+        mime: metadata.mime,
+        sizeBytes: metadata.sizeBytes,
+        sha256: metadata.sha256,
+      };
+    } catch (error) {
+      try {
+        await handle.close();
+      } catch {
+        // Already closed after a successful stream.
+      }
+      await rm(promoted ? finalPath : temporaryPath, { force: true });
+      throw error;
+    }
+  }
+
+  async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {
+    await this.ready;
+    this.ledger.removeReadyAttachment(id, sessionId, ownerId, epoch);
+    await rm(join(this.root, id), { force: true });
+  }
+
+  async resolve(commandId: string): Promise<Array<AttachmentMetadata & { dataBase64: string }>> {
+    await this.ready;
+    const records = this.ledger.taskAttachmentRecords(commandId);
+    const resolved = [] as Array<AttachmentMetadata & { dataBase64: string }>;
+    for (const record of records) {
+      const bytes = await readFile(join(this.root, record.id));
+      if (
+        bytes.byteLength !== record.sizeBytes ||
+        createHash("sha256").update(bytes).digest("hex") !== record.sha256
+      )
+        throw new Error(`Attachment integrity check failed for ${record.id}`);
+      resolved.push({
+        id: record.id,
+        filename: record.filename,
+        mime: record.mime,
+        sizeBytes: record.sizeBytes,
+        sha256: record.sha256,
+        dataBase64: bytes.toString("base64"),
+      });
+    }
+    return resolved;
+  }
+
+  async sweep(now = Date.now()): Promise<void> {
+    const expired = this.ledger.expireAttachmentRecords(now);
+    for (const record of expired) await rm(join(this.root, record.id), { force: true });
+    const retained = new Set(this.ledger.attachmentIds());
+    for (const entry of await readdir(this.root, { withFileTypes: true })) {
+      const path = join(this.root, entry.name);
+      if (!entry.isFile()) continue;
+      if (entry.name.startsWith(".tmp-")) {
+        if (now - (await stat(path)).mtimeMs > READY_TTL_MS) await rm(path, { force: true });
+      } else if (!retained.has(entry.name)) await rm(path, { force: true });
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.ready;
+    const ids = this.ledger
+      .attachmentIds()
+      .filter((id) => this.ledger.attachmentRecord(id)?.sessionId === sessionId);
+    for (const id of ids) await rm(join(this.root, id), { force: true });
+  }
+
+  async close(): Promise<void> {
+    await this.ready;
+  }
+}

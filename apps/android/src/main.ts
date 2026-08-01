@@ -133,15 +133,17 @@ const conversation = $("#conversation");
 const connection = $("#connection");
 const activity = $("#activity");
 const workStatusLabel = $("#work-status");
-const orb = $("#orb") as HTMLButtonElement;
-const orbLabel = $("#orb-label");
-const voiceOrb = new VoiceOrb({ size: 148, label: "Overseer voice activity" }).mount(
-  $("#android-orb-host"),
-);
+const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
+const chatDrawer = $("#conversation-panel");
+const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
+const chatDrawerContent = $("#chat-drawer-content");
+const voiceOrb = new VoiceOrb({
+  size: 260,
+  label: "Overseer voice activity",
+}).mount($("#android-orb-host"));
 voiceOrb.setState({ phase: "active", activity: "idle" });
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
-const endButton = $("#end") as HTMLButtonElement;
 const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLInputElement;
 const approval = $("#approval");
@@ -159,7 +161,10 @@ let catalog: SessionCatalog = { sessions: [] };
 let identity: OwningClientSession | undefined;
 let androidDeviceId: string | undefined;
 let stagedGeminiSnapshot:
-  | { delivery: ClientDelivery; history: ReturnType<typeof contextSnapshotToGeminiTurns> }
+  | {
+      delivery: ClientDelivery;
+      history: ReturnType<typeof contextSnapshotToGeminiTurns>;
+    }
   | undefined;
 let lastGeminiContextDelivery: ClientDelivery | undefined;
 let pendingGeminiSessionIdentity: OwningClientSession | undefined;
@@ -241,6 +246,7 @@ function clearWorkStatus() {
   workStatus = undefined;
   workStatusReceiptCursor = 0;
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
+  workStatusLabel.hidden = true;
 }
 
 function clearVoiceNative() {
@@ -352,7 +358,10 @@ function startVoiceNativeOpenAiPlayback(text: string) {
     }),
   );
   realtime.send(
-    JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+    JSON.stringify({
+      type: "response.create",
+      response: { output_modalities: ["audio"] },
+    }),
   );
 }
 
@@ -433,6 +442,7 @@ async function handleWorkStatusMessage(input: unknown) {
   workStatus = consumed.status;
   workStatusReceiptCursor = consumed.throughCursor;
   workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
+  workStatusLabel.hidden = workStatus === undefined;
   if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
   if (consumed.blocked && message.type === "client.delivery") await readWorkStatus();
 }
@@ -441,7 +451,10 @@ async function readWorkStatus() {
   if (!identity) throw new Error("Control session is not ready");
   await sendDeliveryControl({
     type: "client.delivery.read",
-    request: { ...deliveryFence(identity), afterCursor: workStatusReceiptCursor },
+    request: {
+      ...deliveryFence(identity),
+      afterCursor: workStatusReceiptCursor,
+    },
   });
 }
 
@@ -493,7 +506,11 @@ declare global {
       states: string[];
       providerEvents: string[];
       durableEvents: string[];
-      captureReady(): { trackLive: boolean; contextRunning: boolean; processorAttached: boolean };
+      captureReady(): {
+        trackLive: boolean;
+        contextRunning: boolean;
+        processorAttached: boolean;
+      };
       captureCounts(): typeof acceptanceCaptureCounts;
       startContinuousCapture(inputRate: number): void;
       simulateTransportDrop(): void;
@@ -529,7 +546,7 @@ function setResult(message: string) {
 function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
   document.documentElement.dataset.activity = value;
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
-  orbLabel.textContent = running ? (value === "speaking" ? "Speaking" : "Live") : "Start";
+  voiceToggle.textContent = running ? "End voice" : connecting ? "Connecting…" : "Start voice";
   const orbActivity: VoiceOrbActivity = value === "connecting" ? "thinking" : value;
   voiceOrb.setState({
     phase: running && value === "connecting" ? "starting" : "active",
@@ -548,6 +565,13 @@ function entry(label: string, text: string, tone = "") {
   item.append(title, body);
   conversation.append(item);
   item.scrollIntoView({ block: "nearest" });
+}
+
+function setChatDrawer(open: boolean, focus = false) {
+  chatDrawer.dataset.open = String(open);
+  chatDrawerToggle.setAttribute("aria-expanded", String(open));
+  chatDrawerContent.setAttribute("aria-hidden", String(!open));
+  if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
 
 function retryableDeletion(item: SessionCatalogItem | undefined) {
@@ -627,9 +651,10 @@ function renderCatalog() {
     remove.addEventListener(
       "click",
       () =>
-        void deleteHistory({ kind: "session", sessionId: item.sessionId }).catch(
-          showLifecycleError,
-        ),
+        void deleteHistory({
+          kind: "session",
+          sessionId: item.sessionId,
+        }).catch(showLifecycleError),
     );
     actions.append(checkResults, reset, remove);
     row.append(resume, actions);
@@ -751,6 +776,7 @@ function clearTask(taskId?: string) {
 }
 
 function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
+  setChatDrawer(true);
   pendingQuestion = event;
   question.hidden = false;
   questionPrompt.textContent = event.payload.prompt;
@@ -818,8 +844,12 @@ function handleEvent(event: EventEnvelope) {
       renderQuestion(event);
       break;
     case "TaskApprovalRequired":
+      setChatDrawer(true);
       if (event.taskId)
-        pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
+        pendingApproval = {
+          approvalId: event.payload.approvalId,
+          taskId: event.taskId,
+        };
       approvalPrompt.textContent = event.payload.prompt;
       approval.hidden = false;
       break;
@@ -1121,7 +1151,11 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
       acceptanceOpenAiOracle.terminalResultSpoken = false;
     }
     nextMicrophone = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
     });
     voiceStartup.assertCurrent(startupGeneration);
     nextAudioContext = new AudioContext();
@@ -1234,7 +1268,10 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
       sdp: nextPeer.localDescription?.sdp ?? "",
     });
     voiceStartup.assertCurrent(startupGeneration);
-    await nextPeer.setRemoteDescription({ type: "answer", sdp: answer.answerSdp });
+    await nextPeer.setRemoteDescription({
+      type: "answer",
+      sdp: answer.answerSdp,
+    });
     voiceStartup.assertCurrent(startupGeneration);
     pendingMedia.clear(cleanup);
     microphone = nextMicrophone;
@@ -1289,7 +1326,11 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
   pendingMedia.install(cleanup);
   try {
     nextStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
     });
     voiceStartup.assertCurrent(startupGeneration);
     nextContext = new AudioContext();
@@ -1561,9 +1602,8 @@ async function startVoice(
     await startMedia(current, startupGeneration);
     voiceStartup.assertCurrent(startupGeneration);
     running = true;
-    endButton.disabled = false;
+    voiceToggle.disabled = false;
     interruptButton.disabled = false;
-    orb.disabled = true;
     taskInput.disabled = false;
     await refreshCatalog();
   } catch (error) {
@@ -1663,9 +1703,8 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
   identity = undefined;
   geminiControlQueue.length = 0;
   clearTask();
-  endButton.disabled = true;
+  voiceToggle.disabled = false;
   interruptButton.disabled = true;
-  orb.disabled = false;
   providerChoice.hidden = false;
   taskInput.disabled = true;
   connection.textContent = "Offline";
@@ -1838,7 +1877,9 @@ async function retryDeletion(deletion: SessionDeletionStatus) {
   try {
     sessionLifecycleStatus.textContent = "Retrying coupled deletion verification…";
     const retryResult = sessionDeletionStatusSchema.parse(
-      await Native.retryHistoryDeletion({ deletionOperationId: deletion.deletionOperationId }),
+      await Native.retryHistoryDeletion({
+        deletionOperationId: deletion.deletionOperationId,
+      }),
     );
     await applyDeletionResult(retryResult);
   } finally {
@@ -1895,7 +1936,10 @@ async function deleteHistory(scope: HistoryScope) {
       scope.kind === "all" ? "HistoryDeleteAll" : "HistoryDeleteSession",
       scope.kind === "all"
         ? { confirmationToken: preview.confirmationToken }
-        : { targetSessionId: scope.sessionId, confirmationToken: preview.confirmationToken },
+        : {
+            targetSessionId: scope.sessionId,
+            confirmationToken: preview.confirmationToken,
+          },
     );
     const outcome = receipt.outcome as { deletion?: unknown } | undefined;
     if (!outcome?.deletion) throw new Error("Deletion returned no operation status");
@@ -2003,8 +2047,61 @@ deleteAllSessionsButton.addEventListener(
   "click",
   () => void deleteHistory({ kind: "all" }).catch(showLifecycleError),
 );
-orb.addEventListener("click", () => void startVoice("start").catch(showError));
-endButton.addEventListener("click", () => void stopVoice().catch(showError));
+voiceToggle.addEventListener("click", () => {
+  if (connecting) return;
+  voiceToggle.disabled = true;
+  void (running ? stopVoice() : startVoice("start")).catch(showError).finally(() => {
+    voiceToggle.disabled = false;
+    setActivity(running ? "listening" : "idle");
+  });
+});
+let drawerDrag:
+  | { pointerId: number; startY: number; startOffset: number; closedOffset: number; moved: boolean }
+  | undefined;
+chatDrawerToggle.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  const closedOffset = chatDrawer.getBoundingClientRect().height - chatDrawerToggle.offsetHeight;
+  drawerDrag = {
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    startOffset: chatDrawer.dataset.open === "true" ? 0 : closedOffset,
+    closedOffset,
+    moved: false,
+  };
+  chatDrawerToggle.setPointerCapture(event.pointerId);
+  chatDrawer.style.transition = "none";
+});
+chatDrawerToggle.addEventListener("pointermove", (event) => {
+  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
+  const delta = event.clientY - drawerDrag.startY;
+  if (Math.abs(delta) > 5) drawerDrag.moved = true;
+  const offset = Math.max(0, Math.min(drawerDrag.closedOffset, drawerDrag.startOffset + delta));
+  chatDrawer.style.transform = `translateY(${offset}px)`;
+});
+function finishDrawerDrag(event: PointerEvent) {
+  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
+  const drag = drawerDrag;
+  drawerDrag = undefined;
+  chatDrawer.style.removeProperty("transition");
+  chatDrawer.style.removeProperty("transform");
+  if (!drag.moved) {
+    const opening = chatDrawer.dataset.open !== "true";
+    setChatDrawer(opening, opening);
+    return;
+  }
+  const offset = Math.max(
+    0,
+    Math.min(drag.closedOffset, drag.startOffset + event.clientY - drag.startY),
+  );
+  setChatDrawer(offset < drag.closedOffset / 2);
+}
+chatDrawerToggle.addEventListener("pointerup", finishDrawerDrag);
+chatDrawerToggle.addEventListener("pointercancel", finishDrawerDrag);
+chatDrawerToggle.addEventListener("click", (event) => {
+  if (event.detail !== 0) return;
+  const opening = chatDrawer.dataset.open !== "true";
+  setChatDrawer(opening, opening);
+});
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else if (realtime?.readyState === "open")

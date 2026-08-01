@@ -753,6 +753,21 @@ export type SessionCatalogItem = z.infer<typeof sessionCatalogItemSchema>;
 export type SessionCatalog = z.infer<typeof sessionCatalogSchema>;
 export type SessionDeletionStatus = z.infer<typeof sessionDeletionStatusSchema>;
 
+export const MAX_ATTACHMENT_FILES = 5;
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+
+export const attachmentMetadataSchema = z
+  .object({
+    id: z.string().min(1),
+    filename: z.string().min(1).max(200),
+    mime: z.enum(["image/png", "image/jpeg", "image/webp", "application/pdf", "text/plain"]),
+    sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type AttachmentMetadata = z.infer<typeof attachmentMetadataSchema>;
+
 const commandPayloadSchemas = {
   PairDevice: z.object({
     deviceId: z.string().min(1),
@@ -773,6 +788,14 @@ const commandPayloadSchemas = {
     .object({
       instruction: z.string().min(1),
       includeTranscriptTail: z.boolean().optional(),
+      attachmentIds: z
+        .array(z.string().min(1))
+        .max(MAX_ATTACHMENT_FILES)
+        .optional()
+        .superRefine((ids, ctx) => {
+          if (ids && new Set(ids).size !== ids.length)
+            ctx.addIssue({ code: "custom", message: "attachmentIds must be unique" });
+        }),
     })
     .strict(),
   TaskCancel: z.object({ reason: z.string().min(1).optional() }),
@@ -800,7 +823,16 @@ const eventPayloadSchemas = {
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
   AssistantTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
-  TaskAccepted: z.object({ title: z.string().min(1).optional() }),
+  TaskAccepted: z.object({
+    title: z.string().min(1).optional(),
+    submission: z
+      .object({
+        text: z.string(),
+        attachments: z.array(attachmentMetadataSchema).max(MAX_ATTACHMENT_FILES),
+      })
+      .strict()
+      .optional(),
+  }),
   TaskProgress: z.object({ message: z.string().min(1) }),
   TaskQuestion: z.object({
     questionId: z.string().min(1),

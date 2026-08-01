@@ -56,6 +56,15 @@ contextBridge.exposeInMainWorld("overseer", {
     retry: (clientId: string, deletionOperationId: string) =>
       ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
   },
+  attachments: {
+    pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
+    remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),
+    onUpdate: (listener: (update: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, update: unknown) => listener(update);
+      ipcRenderer.on("attachment-upload-update", handler);
+      return () => ipcRenderer.removeListener("attachment-upload-update", handler);
+    },
+  },
   control: {
     connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
     send: (message: unknown) => ipcRenderer.invoke("control-send", message),

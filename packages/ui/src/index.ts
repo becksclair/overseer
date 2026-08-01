@@ -22,11 +22,18 @@ export {
   type VoiceOrbState,
 } from "./voice-orb.ts";
 export {
+  ArrowDown,
+  ArrowUp,
   ChevronDown,
+  FileText,
   History,
+  LoaderCircle,
   Menu,
+  MessageSquareText,
   MoreHorizontal,
   PanelLeft,
+  Plus,
   Settings,
   SlidersHorizontal,
+  X,
 } from "lucide-react";

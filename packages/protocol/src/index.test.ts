@@ -952,6 +952,59 @@ const base = {
 } as const;
 
 describe("protocol envelopes", () => {
+  test("accepts ordered attachment IDs and rejects duplicates or overflow", () => {
+    const make = (attachmentIds: string[]) => ({
+      ...base,
+      commandId: "attachment-command",
+      taskId: "attachment-task",
+      type: "TaskSteer",
+      payload: { instruction: "Inspect these", attachmentIds },
+    });
+    expect(parseCommandEnvelope(make(["one", "two"]))).toMatchObject({
+      payload: { attachmentIds: ["one", "two"] },
+    });
+    expect(() => parseCommandEnvelope(make(["one", "one"]))).toThrow("unique");
+    expect(() => parseCommandEnvelope(make(["1", "2", "3", "4", "5", "6"]))).toThrow();
+  });
+
+  test("accepts bounded durable submission metadata and rejects unsupported MIME", () => {
+    const event = {
+      ...base,
+      source: "operator",
+      sequence: 1,
+      taskId: "attachment-task",
+      type: "TaskAccepted",
+      payload: {
+        title: "Inspect",
+        submission: {
+          text: "Inspect these",
+          attachments: [
+            {
+              id: "attachment-1",
+              filename: "notes.ts",
+              mime: "text/plain" as const,
+              sizeBytes: 4,
+              sha256: "a".repeat(64),
+            },
+          ],
+        },
+      },
+    };
+    expect(parseEventEnvelope(event).payload).toEqual(event.payload);
+    expect(() =>
+      parseEventEnvelope({
+        ...event,
+        payload: {
+          ...event.payload,
+          submission: {
+            ...event.payload.submission,
+            attachments: [{ ...event.payload.submission.attachments[0], mime: "text/html" }],
+          },
+        },
+      }),
+    ).toThrow();
+  });
+
   test("accepts a versioned client command without a sequence", () => {
     expect(
       parseCommandEnvelope({

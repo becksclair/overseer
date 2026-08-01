@@ -219,12 +219,22 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
   }
 }
 
-function promptAction(dispatch: TaskDispatch): OperatorAction {
+function promptAction(
+  dispatch: TaskDispatch,
+  attachments: Array<{
+    filename: string;
+    mime: string;
+    dataBase64: string;
+    sha256: string;
+    sizeBytes: number;
+  }> = [],
+): OperatorAction {
   return {
     kind: "prompt",
     text: dispatch.instruction,
     commandId: dispatch.commandId,
     ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
+    ...(attachments.length ? { attachments } : {}),
   };
 }
 
@@ -707,6 +717,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let operation = initialOperation;
     if (operation.state === "finalized") {
       const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
+      await service.attachments.sweep();
       return duplicate ? { ...finalized, duplicate: true } : finalized;
     }
     const sessionIds = ledger.deletionSessionIds(operation.deletionOperationId);
@@ -759,6 +770,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return ledger.deletionResult(operation.deletionOperationId, duplicate);
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
+    await service.attachments.sweep();
     const committed = duplicate ? { ...finalized, duplicate: true } : finalized;
     for (const event of committed.events) service.publish(event);
     for (const sessionId of sessionIds) {
@@ -880,10 +892,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const claimed = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     active = claimed;
-    let result: OperatorResult;
+    let result: OperatorResult | undefined;
+    let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
     try {
-      const operator = await operatorForSession(claimed.sessionId);
-      result = await operator.dispatch(promptAction(claimed));
+      attachments = await service.attachments.resolve(claimed.commandId);
+    } catch {
+      result = {
+        kind: "rejected",
+        commandId: claimed.commandId,
+        reason: "A submitted attachment is missing or corrupt",
+      };
+    }
+    try {
+      if (!result) {
+        const operator = await operatorForSession(claimed.sessionId);
+        result = await operator.dispatch(promptAction(claimed, attachments!));
+      }
     } catch {
       result = {
         kind: "indeterminate",
@@ -891,6 +915,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         reason: "OpenCode dispatch threw after the attempt began",
       };
     }
+    if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
     if (result.kind === "accepted") {
       active = ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active");

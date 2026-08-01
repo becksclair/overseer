@@ -15,6 +15,10 @@ import type {
   VoiceAudioSettings,
   VoiceSettings,
 } from "@overseer/protocol";
+import { AttachmentStore } from "./attachments.ts";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentTicketRequestSchema,
@@ -128,6 +132,7 @@ export type ControlServiceOptions = {
   ) => unknown;
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
+  attachmentRoot?: string;
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -238,6 +243,14 @@ function bootstrap(input: unknown): SessionBootstrap {
 export function createControlService(options: ControlServiceOptions = {}) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const temporaryAttachmentRoot =
+    !options.attachmentRoot && (!options.ledgerPath || options.ledgerPath === ":memory:");
+  const attachmentRoot =
+    options.attachmentRoot ??
+    (options.ledgerPath && options.ledgerPath !== ":memory:"
+      ? `${options.ledgerPath}.attachments`
+      : join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`));
+  const attachments = new AttachmentStore(attachmentRoot, ledger);
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<unknown, SocketData>();
@@ -335,6 +348,69 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      const attachmentMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/attachments(?:\/([^/]+))?$/,
+      );
+      if (attachmentMatch && (request.method === "POST" || request.method === "DELETE")) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop administrator authorization required", 403);
+        const sessionId = decodeURIComponent(attachmentMatch[1] ?? "");
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        try {
+          const live = [...clients.values()].some(
+            (data) =>
+              data.clientId === clientId &&
+              data.sessionId === sessionId &&
+              data.epoch === epoch &&
+              data.owner === "desktop" &&
+              data.principal.kind === "admin",
+          );
+          if (!live)
+            return errorResponse(
+              "forbidden",
+              "Attachment fence is not an active desktop connection",
+              403,
+            );
+          if (request.method === "DELETE") {
+            await attachments.remove(
+              decodeURIComponent(attachmentMatch[2] ?? ""),
+              sessionId,
+              clientId,
+              epoch,
+            );
+            return json({ ok: true });
+          }
+          const meta = await attachments.upload({
+            sessionId,
+            ownerId: clientId,
+            epoch,
+            body: request.body,
+            filename: request.headers.get("x-filename") ?? "attachment",
+            assertLive: () => {
+              const stillLive = [...clients.values()].some(
+                (data) =>
+                  data.clientId === clientId &&
+                  data.sessionId === sessionId &&
+                  data.epoch === epoch &&
+                  data.owner === "desktop" &&
+                  data.principal.kind === "admin",
+              );
+              if (!stillLive)
+                throw new Error("Attachment fence is no longer an active desktop connection");
+            },
+          });
+          return json({ attachment: meta }, 201);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
       if (url.pathname === "/v1/android/enrollment-tickets" && request.method === "POST") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Administrator authorization required", 403);
@@ -858,7 +934,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             return;
           }
-          const result = ledger.commitCommand(command, decide, publish);
+          const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId);
           socket.send(
             JSON.stringify({
               type: "command",
@@ -894,6 +970,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return ledger.appendEvent(sessionId, connectionEpoch, draft, publish);
     },
     publish,
+    attachments,
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
@@ -1006,7 +1083,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       server.stop(true);
+      await attachments.close();
       if (ownsLedger) ledger.close();
+      if (temporaryAttachmentRoot) await rm(attachmentRoot, { recursive: true, force: true });
     },
   };
 }

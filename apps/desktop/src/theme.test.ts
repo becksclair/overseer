@@ -27,7 +27,11 @@ describe("desktop light theme", () => {
     expect(ambientCss).toContain("min-width: 0;");
     expect(ambientCss).toContain("@media (max-width: 620px)");
     expect(ambientCss).toContain('"brand chrome"');
-    expect(ambientCss).toContain('"actions actions"');
+    expect(ambientCss).toContain('.chat-drawer[data-open="true"]');
+    expect(ambientCss).toContain("--drawer-handle-height: 2rem");
+    expect(ambientCss).toContain("transform: translateY(calc(100% - var(--drawer-handle-height)))");
+    expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
+    expect(ambientCss).not.toContain("border-top: 1px solid rgb(var(--ui-border))");
     expect(ambientCss).toContain("#cancel-task:disabled");
     expect(ambientCss).toContain("--voice-orb-size: 260px !important;");
     expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*width:\s*260px;[^}]*height:\s*260px;/s);
@@ -35,6 +39,7 @@ describe("desktop light theme", () => {
     expect(ambientCss).not.toContain("--voice-orb-size: clamp(");
     expect(ambientCss).not.toContain("min-width: 560px");
     expect(ambientCss).not.toContain("min-width: 760px");
+    expect(ambientCss).not.toContain("--voice-orb-size: 112px");
   });
 
   test("keeps keyboard focus indicators visible", () => {

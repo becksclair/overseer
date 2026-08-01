@@ -43,12 +43,22 @@ export type OperatorTarget = {
   model: OperatorModel;
 };
 
+/** A bounded, integrity-checked attachment accepted by the operator adapter. */
+export type OperatorAttachment = {
+  filename: string;
+  mime: string;
+  dataBase64: string;
+  sha256: string;
+  sizeBytes: number;
+};
+
 export type OperatorAction =
   | {
       kind: "prompt";
       text: string;
       commandId: string;
       transcriptTail?: TaskSteerTranscriptTail;
+      attachments?: OperatorAttachment[];
     }
   | { kind: "abort"; commandId: string }
   | {
@@ -150,6 +160,61 @@ function reason(error: unknown): string {
 }
 
 class RejectedError extends Error {}
+
+function renderPromptAttachments(attachments: OperatorAttachment[] | undefined): Array<{
+  type: "file";
+  mime: string;
+  filename: string;
+  url: string;
+}> {
+  if (attachments === undefined) return [];
+  if (!Array.isArray(attachments)) throw new RejectedError("invalid prompt attachments");
+  return attachments.map((attachment, index) => {
+    if (!attachment || typeof attachment !== "object")
+      throw new RejectedError(`invalid prompt attachment ${index}`);
+    const { filename, mime, dataBase64, sha256, sizeBytes } = attachment;
+    if (
+      typeof filename !== "string" ||
+      filename.length === 0 ||
+      filename.length > 255 ||
+      [...filename].some((character) => {
+        const code = character.charCodeAt(0);
+        return code <= 31 || code === 127 || character === "/" || character === "\\";
+      })
+    )
+      throw new RejectedError(`invalid prompt attachment filename ${index}`);
+    if (
+      typeof mime !== "string" ||
+      mime.length === 0 ||
+      mime.length > 255 ||
+      !/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/u.test(mime)
+    )
+      throw new RejectedError(`invalid prompt attachment mime ${index}`);
+    if (
+      typeof dataBase64 !== "string" ||
+      dataBase64.length % 4 !== 0 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(dataBase64)
+    )
+      throw new RejectedError(`invalid prompt attachment base64 ${index}`);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0)
+      throw new RejectedError(`invalid prompt attachment size ${index}`);
+    if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256))
+      throw new RejectedError(`invalid prompt attachment digest ${index}`);
+    const bytes = Buffer.from(dataBase64, "base64");
+    if (bytes.toString("base64") !== dataBase64)
+      throw new RejectedError(`non-canonical prompt attachment base64 ${index}`);
+    if (bytes.length !== sizeBytes)
+      throw new RejectedError(`prompt attachment size mismatch ${index}`);
+    if (createHash("sha256").update(bytes).digest("hex") !== sha256)
+      throw new RejectedError(`prompt attachment digest mismatch ${index}`);
+    return {
+      type: "file" as const,
+      mime,
+      filename,
+      url: `data:${mime};base64,${dataBase64}`,
+    };
+  });
+}
 
 const COMMAND_CACHE_LIMIT = 256;
 
@@ -255,18 +320,18 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
         const transcriptTail = action.transcriptTail
           ? renderTaskSteerTranscriptTail(action.transcriptTail)
           : undefined;
+        const attachments = renderPromptAttachments(action.attachments);
         const result = await this.client.session.promptAsync({
           sessionID: this.target.sessionID,
           directory: this.target.directory,
           agent: this.target.agent,
           model: { providerID: this.target.model.providerID, modelID: this.target.model.modelID },
           variant: this.target.model.variant,
-          parts: transcriptTail
-            ? [
-                { type: "text", text: action.text },
-                { type: "text", text: transcriptTail },
-              ]
-            : [{ type: "text", text: action.text }],
+          parts: [
+            { type: "text", text: action.text },
+            ...(transcriptTail ? [{ type: "text" as const, text: transcriptTail }] : []),
+            ...attachments,
+          ],
         });
         dataOrThrow(result, "session.promptAsync");
       } else if (action.kind === "coordinator-report") {

@@ -12,6 +12,7 @@ import {
   applyVoiceWorkStatusDelivery,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
+  MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
   parseClientDeliveryControlServerMessage,
   sessionCatalogSchema,
@@ -29,6 +30,9 @@ import {
   voiceNativeDraftSchema,
 } from "@overseer/protocol";
 import type { OwningClientSession, VoiceWorkStatus } from "@overseer/protocol";
+import { ArrowDown, ArrowUp, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
+import { createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import {
   activityForRealtimeEvent,
   createDesktopCommand,
@@ -69,7 +73,16 @@ const activityLabel = element<HTMLElement>("#activity-label");
 const workStatusLabel = element<HTMLElement>("#work-status");
 const timeline = element<HTMLElement>("#timeline");
 const taskForm = element<HTMLFormElement>("#task-form");
-const taskInput = element<HTMLInputElement>("#task-input");
+const taskInput = element<HTMLTextAreaElement>("#task-input");
+const sendTaskButton = element<HTMLButtonElement>("#send-task");
+const addAttachmentButton = element<HTMLButtonElement>("#add-attachment");
+const attachmentList = element<HTMLElement>("#attachment-list");
+const jumpLatestButton = element<HTMLButtonElement>("#jump-latest");
+const chatDrawer = element<HTMLElement>("#chat-drawer");
+const chatDrawerToggle = element<HTMLButtonElement>("#chat-drawer-toggle");
+const chatDrawerContent = element<HTMLElement>("#chat-drawer-content");
+const settingsPanel = element<HTMLElement>(".settings-panel");
+document.body.append(settingsPanel);
 const questionForm = element<HTMLFormElement>("#question");
 const questionFields = element<HTMLElement>("#question-fields");
 const questionSubmit = element<HTMLButtonElement>("#question-submit");
@@ -118,6 +131,16 @@ let identity: OwningClientSession | undefined;
 let workStatus: VoiceWorkStatus | undefined;
 let workStatusReceiptCursor = 0;
 let activeTaskId: string | undefined;
+let pendingSubmissionTaskId: string | undefined;
+type ComposerAttachment = {
+  uploadId: string;
+  filename: string;
+  state: "uploading" | "ready" | "failed";
+  attachment?: AttachmentMetadata;
+  error?: string;
+};
+const composerAttachments = new Map<string, ComposerAttachment>();
+let attachmentRoots: Root[] = [];
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion:
   | {
@@ -182,7 +205,10 @@ const lateOutcomeClient = createLateOutcomeClient({
       }),
     );
     channel.send(
-      JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+      JSON.stringify({
+        type: "response.create",
+        response: { output_modalities: ["audio"] },
+      }),
     );
   },
 });
@@ -229,6 +255,7 @@ function clearWorkStatus() {
   workStatus = undefined;
   workStatusReceiptCursor = 0;
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
+  workStatusLabel.hidden = true;
   void bubbleClient.resetText().catch(reportBubblePresentationError);
 }
 
@@ -325,7 +352,10 @@ function startVoiceNativeOpenAiPlayback(text: string) {
     }),
   );
   channel.send(
-    JSON.stringify({ type: "response.create", response: { output_modalities: ["audio"] } }),
+    JSON.stringify({
+      type: "response.create",
+      response: { output_modalities: ["audio"] },
+    }),
   );
 }
 
@@ -419,6 +449,7 @@ async function handleWorkStatusMessage(input: unknown) {
     workStatusReceiptCursor = delivery.cursor;
   }
   workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
+  workStatusLabel.hidden = workStatus === undefined;
   void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
   try {
     if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
@@ -594,11 +625,28 @@ function setActivity(next: VoiceOrbActivity) {
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
 }
 
-function entry(label: string, text: string, kind: "voice" | "operator" | "error" = "voice") {
+function timelinePinned() {
+  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 32;
+}
+
+function scrollToLatest() {
+  timeline.scrollTo({ top: timeline.scrollHeight, behavior: "smooth" });
+  jumpLatestButton.hidden = true;
+}
+
+function entry(
+  label: string,
+  text: string,
+  kind: "voice" | "operator" | "error" = "voice",
+  forceScroll = false,
+) {
+  const wasPinned = timelinePinned();
   timeline.querySelector(".empty")?.remove();
   const item = document.createElement("article");
   item.className = "entry";
   item.dataset.kind = kind;
+  item.dataset.role =
+    label === "You" ? "user" : label === "Voice" || label === "Operator" ? "prose" : "system";
   const heading = document.createElement("div");
   heading.className = "entry__label";
   heading.textContent = label;
@@ -607,8 +655,174 @@ function entry(label: string, text: string, kind: "voice" | "operator" | "error"
   content.textContent = text;
   item.append(heading, content);
   timeline.append(item);
-  timeline.scrollTop = timeline.scrollHeight;
+  if (wasPinned || forceScroll) {
+    timeline.scrollTop = timeline.scrollHeight;
+    jumpLatestButton.hidden = true;
+  } else {
+    jumpLatestButton.hidden = false;
+  }
   void bubbleClient.setText(text).catch(reportBubblePresentationError);
+}
+
+function mountIcon(selector: string, icon: typeof Plus, size = 19) {
+  createRoot(element(selector)).render(createElement(icon, { size, strokeWidth: 2 }));
+}
+
+mountIcon("#add-attachment-icon", Plus, 16);
+mountIcon("#send-task-icon", ArrowUp, 16);
+mountIcon("#jump-latest-icon", ArrowDown);
+
+function setChatDrawer(open: boolean, focus = false) {
+  chatDrawer.dataset.open = String(open);
+  chatDrawerToggle.setAttribute("aria-expanded", String(open));
+  chatDrawerContent.setAttribute("aria-hidden", String(!open));
+  if (open && focus) requestAnimationFrame(() => taskInput.focus());
+}
+
+let drawerDrag:
+  | { pointerId: number; startY: number; startOffset: number; closedOffset: number; moved: boolean }
+  | undefined;
+
+chatDrawerToggle.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  const closedOffset = chatDrawer.getBoundingClientRect().height - chatDrawerToggle.offsetHeight;
+  drawerDrag = {
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    startOffset: chatDrawer.dataset.open === "true" ? 0 : closedOffset,
+    closedOffset,
+    moved: false,
+  };
+  chatDrawerToggle.setPointerCapture(event.pointerId);
+  chatDrawer.style.transition = "none";
+});
+
+chatDrawerToggle.addEventListener("pointermove", (event) => {
+  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
+  const delta = event.clientY - drawerDrag.startY;
+  if (Math.abs(delta) > 5) drawerDrag.moved = true;
+  const offset = Math.max(0, Math.min(drawerDrag.closedOffset, drawerDrag.startOffset + delta));
+  chatDrawer.style.transform = `translateY(${offset}px)`;
+});
+
+function finishDrawerDrag(event: PointerEvent) {
+  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
+  const drag = drawerDrag;
+  drawerDrag = undefined;
+  chatDrawer.style.removeProperty("transition");
+  chatDrawer.style.removeProperty("transform");
+  if (!drag.moved) {
+    const opening = chatDrawer.dataset.open !== "true";
+    setChatDrawer(opening, opening);
+    return;
+  }
+  const offset = Math.max(
+    0,
+    Math.min(drag.closedOffset, drag.startOffset + event.clientY - drag.startY),
+  );
+  setChatDrawer(offset < drag.closedOffset / 2);
+}
+
+chatDrawerToggle.addEventListener("pointerup", finishDrawerDrag);
+chatDrawerToggle.addEventListener("pointercancel", finishDrawerDrag);
+chatDrawerToggle.addEventListener("click", (event) => {
+  if (event.detail !== 0) return;
+  const opening = chatDrawer.dataset.open !== "true";
+  setChatDrawer(opening, opening);
+});
+
+function resizeTaskInput() {
+  taskInput.style.height = "auto";
+  const lineHeight = Number.parseFloat(getComputedStyle(taskInput).lineHeight) || 22;
+  taskInput.style.height = `${Math.min(taskInput.scrollHeight, lineHeight * 6 + 20)}px`;
+}
+
+function updateComposerAvailability() {
+  const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
+  const readyCount = [...composerAttachments.values()].filter(
+    (item) => item.state === "ready",
+  ).length;
+  const canCompose = !!identity && !activeTaskId;
+  const hasText = taskInput.value.trim().length > 0;
+  taskInput.disabled = !canCompose;
+  addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
+  sendTaskButton.disabled = !canCompose || !hasText || uploading;
+}
+
+function renderAttachments() {
+  for (const root of attachmentRoots) root.unmount();
+  attachmentRoots = [];
+  attachmentList.replaceChildren();
+  for (const item of composerAttachments.values()) {
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    chip.dataset.state = item.state;
+    chip.title = item.error ?? item.filename;
+    const icon = document.createElement("span");
+    icon.className = "attachment-chip__icon";
+    const iconRoot = createRoot(icon);
+    attachmentRoots.push(iconRoot);
+    iconRoot.render(
+      createElement(item.state === "uploading" ? LoaderCircle : FileText, {
+        size: 15,
+        strokeWidth: 2,
+      }),
+    );
+    const name = document.createElement("span");
+    name.className = "attachment-chip__name";
+    name.textContent = item.filename;
+    const state = document.createElement("span");
+    state.className = "attachment-chip__state";
+    state.textContent =
+      item.state === "failed" ? "Failed" : item.state === "uploading" ? "Uploading" : "Ready";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "attachment-chip__remove";
+    remove.setAttribute("aria-label", `Remove ${item.filename}`);
+    remove.disabled = item.state === "uploading";
+    const removeRoot = createRoot(remove);
+    attachmentRoots.push(removeRoot);
+    removeRoot.render(createElement(X, { size: 14, strokeWidth: 2 }));
+    remove.addEventListener("click", () => {
+      void removeAttachment(item).catch(showError);
+    });
+    chip.append(icon, name, state, remove);
+    attachmentList.append(chip);
+  }
+  attachmentList.hidden = composerAttachments.size === 0;
+  updateComposerAvailability();
+}
+
+async function removeAttachment(item: ComposerAttachment) {
+  if (item.attachment) {
+    const result = await window.overseer.attachments.remove(item.attachment.id);
+    if (!result.available) throw new Error(result.reason);
+  }
+  composerAttachments.delete(item.uploadId);
+  renderAttachments();
+}
+
+async function discardComposerAttachments() {
+  const items = [...composerAttachments.values()];
+  composerAttachments.clear();
+  renderAttachments();
+  await Promise.allSettled(
+    items.map(async (item) => {
+      if (!item.attachment) return;
+      const result = await window.overseer.attachments.remove(item.attachment.id);
+      if (!result.available && !result.reason.includes("bound")) throw new Error(result.reason);
+    }),
+  );
+}
+
+function invalidateComposerAttachments(message: string) {
+  for (const item of composerAttachments.values()) {
+    if (item.state !== "ready") continue;
+    item.state = "failed";
+    item.attachment = undefined;
+    item.error = message;
+  }
+  renderAttachments();
 }
 
 function clearTimeline(message = "Start or resume a voice session.") {
@@ -853,6 +1067,16 @@ async function sendCommandNow(
   if (result.sent) return result;
   if (!result.reason?.includes("Stale connection epoch"))
     throw new Error(result.reason ?? "Unable to reconcile control command");
+  if (
+    type === "TaskSteer" &&
+    "attachmentIds" in payload &&
+    Array.isArray(payload.attachmentIds) &&
+    payload.attachmentIds.length > 0
+  ) {
+    const message = "The connection changed. Remove these files, reattach them, and send again.";
+    invalidateComposerAttachments(message);
+    throw new Error(message);
+  }
   command = {
     ...command,
     connectionEpoch: reconnectedIdentity.connectionEpoch,
@@ -872,19 +1096,21 @@ function sendCommand(
   return operation;
 }
 
-async function delegate(instruction: string) {
+async function delegate(instruction: string, attachmentIds: string[]) {
   if (activeTaskId) throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
   activeTaskId = taskId;
+  pendingSubmissionTaskId = taskId;
   cancelButton.disabled = false;
-  taskInput.disabled = true;
-  entry("Operator", instruction, "operator");
+  updateComposerAvailability();
+  scrollToLatest();
   try {
-    await sendCommand("TaskSteer", { instruction }, taskId);
+    await sendCommand("TaskSteer", { instruction, attachmentIds }, taskId);
   } catch (error) {
     if (activeTaskId === taskId) activeTaskId = undefined;
+    if (pendingSubmissionTaskId === taskId) pendingSubmissionTaskId = undefined;
     cancelButton.disabled = true;
-    taskInput.disabled = !identity;
+    updateComposerAvailability();
     throw error;
   }
 }
@@ -904,7 +1130,7 @@ function clearTaskState(taskId: string | undefined) {
   if (activeTaskId !== taskId) return;
   activeTaskId = undefined;
   cancelButton.disabled = true;
-  taskInput.disabled = !identity;
+  updateComposerAvailability();
 }
 
 function handleControlEvent(event: EventEnvelope) {
@@ -931,13 +1157,25 @@ function handleControlEvent(event: EventEnvelope) {
     case "TaskAccepted":
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
-      taskInput.disabled = true;
+      if (event.taskId && event.taskId === pendingSubmissionTaskId) {
+        if (event.payload.submission?.text)
+          entry("You", event.payload.submission.text, "voice", true);
+        pendingSubmissionTaskId = undefined;
+        taskInput.value = "";
+        composerAttachments.clear();
+        renderAttachments();
+        resizeTaskInput();
+      } else if (event.payload.submission?.text) {
+        entry("You", event.payload.submission.text, "voice");
+      }
+      updateComposerAvailability();
       entry("Task accepted", "OpenCode accepted the task", "operator");
       break;
     case "TaskProgress":
       entry("Progress", event.payload.message, "operator");
       break;
     case "TaskQuestion":
+      setChatDrawer(true);
       entry("Question", event.payload.prompt, "operator");
       if (event.taskId) {
         pendingQuestion = {
@@ -949,6 +1187,7 @@ function handleControlEvent(event: EventEnvelope) {
       }
       break;
     case "TaskApprovalRequired":
+      setChatDrawer(true);
       if (event.taskId) {
         pendingApproval = {
           approvalId: event.payload.approvalId,
@@ -988,7 +1227,7 @@ window.overseer.control.onMessage((raw) => {
       identity = owningClientSessionSchema.parse(message);
       clearVoiceNative();
       clearWorkStatus();
-      taskInput.disabled = false;
+      updateComposerAvailability();
       void loadSessionSettings().catch(showError);
       void readWorkStatus().catch(showError);
       resolveControlReady?.();
@@ -1518,6 +1757,7 @@ async function stopSession() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
+  await discardComposerAttachments();
   if (voiceProvider === "gemini") {
     await window.overseer.gemini.close();
   } else if (identity) {
@@ -1663,8 +1903,60 @@ taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const instruction = taskInput.value.trim();
   if (!instruction) return;
-  taskInput.value = "";
-  void delegate(instruction).catch(showError);
+  const attachmentIds = [...composerAttachments.values()].flatMap((item) =>
+    item.state === "ready" && item.attachment ? [item.attachment.id] : [],
+  );
+  void delegate(instruction, attachmentIds).catch(showError);
+});
+
+taskInput.addEventListener("input", () => {
+  resizeTaskInput();
+  updateComposerAvailability();
+});
+taskInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!sendTaskButton.disabled) taskForm.requestSubmit();
+});
+
+timeline.addEventListener("scroll", () => {
+  if (timelinePinned()) jumpLatestButton.hidden = true;
+});
+jumpLatestButton.addEventListener("click", scrollToLatest);
+
+addAttachmentButton.addEventListener("click", () => {
+  const requestId = crypto.randomUUID();
+  const ready = [...composerAttachments.values()].flatMap((item) =>
+    item.state === "ready" && item.attachment ? [item.attachment] : [],
+  );
+  void window.overseer.attachments
+    .pick({
+      requestId,
+      existingCount: ready.length,
+      existingSizeBytes: ready.reduce((total, item) => total + item.sizeBytes, 0),
+    })
+    .then((result) => {
+      if (!result.available) throw new Error(result.reason);
+    })
+    .catch(showError);
+});
+
+window.overseer.attachments.onUpdate((update) => {
+  if (
+    !identity ||
+    update.sessionId !== identity.sessionId ||
+    update.connectionEpoch !== identity.connectionEpoch
+  )
+    return;
+  const item: ComposerAttachment = {
+    uploadId: update.uploadId,
+    filename: update.filename,
+    state: update.state,
+    attachment: update.attachment,
+    error: update.error,
+  };
+  composerAttachments.set(update.uploadId, item);
+  renderAttachments();
 });
 
 async function answerApproval(decision: "approve" | "deny") {
@@ -1856,6 +2148,8 @@ type VoiceHarnessWindow = Window & {
 };
 
 setActivity("idle");
-taskInput.disabled = true;
+attachmentList.hidden = true;
+resizeTaskInput();
+updateComposerAvailability();
 void refreshServiceStatus();
 window.setInterval(() => void refreshServiceStatus(), 2_000);

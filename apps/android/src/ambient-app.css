@@ -117,8 +117,8 @@ h2 {
   align-content: center;
   justify-items: center;
   gap: 0.3rem;
-  min-height: min(52vh, 28rem);
-  padding: 1.25rem 0 0.5rem;
+  min-height: calc(100vh - 4.5rem);
+  padding: 1rem 0 6rem;
 }
 .provider-choice {
   position: absolute;
@@ -138,8 +138,8 @@ h2 {
 .orb {
   display: grid;
   place-items: center;
-  width: 10rem;
-  height: 10rem;
+  width: 16.25rem;
+  height: 16.25rem;
   border: 0;
   padding: 0;
   color: rgb(var(--ui-foreground));
@@ -155,15 +155,7 @@ h2 {
   place-items: center;
 }
 #android-orb-host .voice-orb {
-  --voice-orb-size: 148px !important;
-}
-#orb-label {
-  grid-area: 1 / 1;
-  align-self: end;
-  z-index: 1;
-  margin-bottom: -1.2rem;
-  font-size: 0.76rem;
-  font-weight: 650;
+  --voice-orb-size: 260px !important;
 }
 #activity {
   margin: 0.75rem 0 0;
@@ -181,10 +173,14 @@ h2 {
   background: rgb(var(--ui-card) / 0.8);
   font-size: 0.75rem;
 }
-.voice-actions {
-  display: flex;
-  gap: 0.4rem;
-  margin-top: 0.7rem;
+.work-status[hidden] {
+  display: none;
+}
+.voice-toggle {
+  min-width: 10.5rem;
+  min-height: 2.8rem;
+  margin-top: 0.65rem;
+  border-radius: 999px;
 }
 
 button,
@@ -215,14 +211,64 @@ button:disabled {
   color: rgb(var(--ui-destructive));
 }
 
-#conversation-panel:not([hidden]) {
+.chat-drawer:not([hidden]) {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 55;
   display: block;
+  max-height: 76vh;
+  border: 1px solid rgb(var(--ui-border));
+  border-bottom: 0;
+  border-radius: 1.2rem 1.2rem 0 0;
+  background: rgb(var(--ui-card));
+  box-shadow: 0 -14px 48px rgb(30 24 50 / 0.12);
+  transform: translateY(calc(100% - 4rem));
+  transition: transform 220ms ease;
 }
-#conversation-panel h2 {
-  display: none;
+.chat-drawer[data-open="true"] {
+  transform: translateY(0);
+}
+.chat-drawer__toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.4rem;
+  width: 100%;
+  min-height: 4rem;
+  border: 0;
+  padding: 0.5rem 1rem 0.65rem;
+  background: transparent;
+  text-align: center;
+  touch-action: none;
+  user-select: none;
+}
+.chat-drawer__grip {
+  width: 2.75rem;
+  height: 0.28rem;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: rgb(var(--ui-border));
+}
+.chat-drawer__title {
+  font-weight: 650;
+}
+.chat-drawer__content {
+  height: calc(76vh - 4rem);
+  padding: 0 0.85rem max(0.85rem, env(safe-area-inset-bottom));
+}
+.chat-drawer__content[aria-hidden="true"] {
+  visibility: hidden;
+}
+.chat-drawer__task-actions {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
 }
 .conversation {
-  max-height: 13rem;
+  max-height: calc(76vh - 12rem);
   overflow: auto;
   border-top: 1px solid rgb(var(--ui-border));
 }

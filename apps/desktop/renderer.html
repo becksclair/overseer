@@ -19,12 +19,7 @@
           <span class="status" id="connection-status">Offline</span>
         </div>
         <div id="app-chrome-root"></div>
-        <div class="session-actions">
-          <button class="button" id="interrupt-speech" type="button" disabled>Stop speech</button>
-          <button class="button button--primary" id="start-session" type="button">
-            Start voice
-          </button>
-        </div>
+        <button id="interrupt-speech" type="button" hidden aria-hidden="true" disabled></button>
       </header>
 
       <aside class="session-library" aria-labelledby="session-library-title">
@@ -62,106 +57,156 @@
       <section class="voice-stage" aria-label="Voice session">
         <div id="orb-host"></div>
         <div class="activity-label" id="activity-label">Ready</div>
-        <p class="work-status" id="work-status" aria-live="polite">No active work</p>
+        <p class="work-status" id="work-status" aria-live="polite" hidden>No active work</p>
+        <button class="button button--primary voice-toggle" id="start-session" type="button">
+          Start voice
+        </button>
       </section>
 
-      <section class="timeline" id="timeline" aria-live="polite">
-        <div class="empty">Start a voice session to talk or delegate work.</div>
-      </section>
-
-      <section class="settings-panel" aria-label="Voice settings">
-        <div class="settings-heading">
-          <div>
-            <span class="eyebrow">Voice settings</span>
-            <h2>Defaults for new sessions</h2>
-          </div>
-          <span class="settings-status" id="settings-status">Loading…</span>
-          <button class="panel-close" data-close-panel type="button">Close</button>
-        </div>
-        <form id="defaults-settings-form" class="settings-form" hidden>
-          <label
-            >Realtime model <span class="api-term">realtime.model</span
-            ><select id="settings-model"></select
-          ></label>
-          <label
-            >Operator thinking effort <span class="api-term">operator.thinking_effort</span
-            ><select id="settings-effort"></select
-          ></label>
-          <label
-            >Input noise reduction <span class="api-term">realtime.audio.input.noise_reduction</span
-            ><select id="defaults-settings-noise"></select
-          ></label>
-          <label
-            >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
-            ><select id="defaults-settings-turn-type"></select
-          ></label>
-          <label id="defaults-settings-threshold-field"
-            >Server VAD threshold <span class="api-term">server_vad.threshold</span
-            ><input id="defaults-settings-threshold" type="number" min="0" max="1" step="0.01"
-          /></label>
-          <label id="defaults-settings-eagerness-field" hidden
-            >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
-            ><select id="defaults-settings-eagerness"></select
-          ></label>
-          <div class="settings-note">All defaults apply to newly created sessions only.</div>
-          <button class="button button--primary" type="submit">Save defaults</button>
-        </form>
-        <form id="session-settings-form" class="settings-form" hidden>
-          <h2>Current session audio</h2>
-          <label
-            >Input noise reduction <span class="api-term">realtime.audio.input.noise_reduction</span
-            ><select id="settings-noise"></select
-          ></label>
-          <label
-            >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
-            ><select id="settings-turn-type"></select
-          ></label>
-          <label id="settings-threshold-field"
-            >Server VAD threshold <span class="api-term">server_vad.threshold</span
-            ><input id="settings-threshold" type="number" min="0" max="1" step="0.01"
-          /></label>
-          <label id="settings-eagerness-field" hidden
-            >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
-            ><select id="settings-eagerness"></select
-          ></label>
-          <div class="settings-apply" id="settings-apply-state" aria-live="polite"></div>
-          <button class="button button--primary" type="submit">Apply audio</button>
-        </form>
-      </section>
-
-      <section class="composer">
-        <form class="question" id="question" data-visible="false">
-          <span class="eyebrow">Operator needs your answer</span>
-          <p id="voice-native-draft" class="voice-native-draft" hidden></p>
-          <div id="question-fields"></div>
-          <div class="approval-actions">
-            <button class="button button--primary" id="question-submit" type="submit">
-              Send answer
+      <section class="chat-drawer" id="chat-drawer" data-open="false" aria-label="Text chat">
+        <button
+          class="chat-drawer__toggle"
+          id="chat-drawer-toggle"
+          type="button"
+          aria-controls="chat-drawer-content"
+          aria-expanded="false"
+        >
+          <span class="chat-drawer__grip" aria-hidden="true"></span>
+        </button>
+        <div class="chat-drawer__content" id="chat-drawer-content" aria-hidden="true">
+          <div class="conversation">
+            <section class="timeline" id="timeline" aria-live="polite">
+              <div class="empty">No text messages in this voice session yet.</div>
+            </section>
+            <button
+              class="jump-latest"
+              id="jump-latest"
+              type="button"
+              aria-label="Jump to latest message"
+              hidden
+            >
+              <span id="jump-latest-icon" aria-hidden="true"></span>
             </button>
           </div>
-        </form>
-        <div class="approval" id="approval" data-visible="false">
-          <span class="eyebrow">Operator approval required</span>
-          <p id="approval-prompt"></p>
-          <div class="approval-actions">
-            <button class="button button--primary" id="approval-approve" type="button">
-              Approve once
-            </button>
-            <button class="button" id="approval-deny" type="button">Deny</button>
-          </div>
+
+          <section class="settings-panel" aria-label="Voice settings">
+            <div class="settings-heading">
+              <div>
+                <span class="eyebrow">Voice settings</span>
+                <h2>Defaults for new sessions</h2>
+              </div>
+              <span class="settings-status" id="settings-status">Loading…</span>
+              <button class="panel-close" data-close-panel type="button">Close</button>
+            </div>
+            <form id="defaults-settings-form" class="settings-form" hidden>
+              <label
+                >Realtime model <span class="api-term">realtime.model</span
+                ><select id="settings-model"></select
+              ></label>
+              <label
+                >Operator thinking effort <span class="api-term">operator.thinking_effort</span
+                ><select id="settings-effort"></select
+              ></label>
+              <label
+                >Input noise reduction
+                <span class="api-term">realtime.audio.input.noise_reduction</span
+                ><select id="defaults-settings-noise"></select
+              ></label>
+              <label
+                >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
+                ><select id="defaults-settings-turn-type"></select
+              ></label>
+              <label id="defaults-settings-threshold-field"
+                >Server VAD threshold <span class="api-term">server_vad.threshold</span
+                ><input id="defaults-settings-threshold" type="number" min="0" max="1" step="0.01"
+              /></label>
+              <label id="defaults-settings-eagerness-field" hidden
+                >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
+                ><select id="defaults-settings-eagerness"></select
+              ></label>
+              <div class="settings-note">All defaults apply to newly created sessions only.</div>
+              <button class="button button--primary" type="submit">Save defaults</button>
+            </form>
+            <form id="session-settings-form" class="settings-form" hidden>
+              <h2>Current session audio</h2>
+              <label
+                >Input noise reduction
+                <span class="api-term">realtime.audio.input.noise_reduction</span
+                ><select id="settings-noise"></select
+              ></label>
+              <label
+                >Turn detection <span class="api-term">realtime.audio.input.turn_detection</span
+                ><select id="settings-turn-type"></select
+              ></label>
+              <label id="settings-threshold-field"
+                >Server VAD threshold <span class="api-term">server_vad.threshold</span
+                ><input id="settings-threshold" type="number" min="0" max="1" step="0.01"
+              /></label>
+              <label id="settings-eagerness-field" hidden
+                >Semantic VAD eagerness <span class="api-term">semantic_vad.eagerness</span
+                ><select id="settings-eagerness"></select
+              ></label>
+              <div class="settings-apply" id="settings-apply-state" aria-live="polite"></div>
+              <button class="button button--primary" type="submit">Apply audio</button>
+            </form>
+          </section>
+
+          <section class="composer">
+            <form class="question" id="question" data-visible="false">
+              <span class="eyebrow">Operator needs your answer</span>
+              <p id="voice-native-draft" class="voice-native-draft" hidden></p>
+              <div id="question-fields"></div>
+              <div class="approval-actions">
+                <button class="button button--primary" id="question-submit" type="submit">
+                  Send answer
+                </button>
+              </div>
+            </form>
+            <div class="approval" id="approval" data-visible="false">
+              <span class="eyebrow">Operator approval required</span>
+              <p id="approval-prompt"></p>
+              <div class="approval-actions">
+                <button class="button button--primary" id="approval-approve" type="button">
+                  Approve once
+                </button>
+                <button class="button" id="approval-deny" type="button">Deny</button>
+              </div>
+            </div>
+            <form class="task-form" id="task-form">
+              <div class="attachment-list" id="attachment-list" aria-live="polite"></div>
+              <textarea
+                id="task-input"
+                placeholder="Ask the OpenCode operator…"
+                autocomplete="off"
+                rows="1"
+                disabled
+              ></textarea>
+              <div class="composer-actions">
+                <button
+                  class="icon-button icon-button--add"
+                  id="add-attachment"
+                  type="button"
+                  aria-label="Add attachments"
+                  disabled
+                >
+                  <span id="add-attachment-icon" aria-hidden="true"></span>
+                </button>
+                <button
+                  class="icon-button icon-button--send"
+                  id="send-task"
+                  type="submit"
+                  aria-label="Send message"
+                  disabled
+                >
+                  <span id="send-task-icon" aria-hidden="true"></span>
+                </button>
+              </div>
+              <button class="button button--danger" id="cancel-task" type="button" disabled>
+                Cancel
+              </button>
+            </form>
+          </section>
         </div>
-        <form class="task-form" id="task-form">
-          <input
-            id="task-input"
-            placeholder="Ask the OpenCode operator…"
-            autocomplete="off"
-            disabled
-          />
-          <button class="button button--primary" type="submit">Send</button>
-          <button class="button button--danger" id="cancel-task" type="button" disabled>
-            Cancel
-          </button>
-        </form>
       </section>
 
       <dialog class="lifecycle-dialog" id="lifecycle-dialog">

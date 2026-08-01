@@ -1,73 +1,95 @@
-# Orb Treatment and Responsive Desktop Design QA
+# Voice-first Overseer Composer Bottom Alignment Design QA
 
 ## Evidence
 
-- Source visual truth: `/home/bex/Pictures/Screenshots/sky-orb.png`
-- Rendered implementation: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/android-orb-border-shadow-final.png`
-- Focused implementation crop: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/android-orb-focused-final.png`
-- Combined comparison: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/orb-border-shadow-comparison-final.png`
-- Final desktop live-layer capture: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/desktop-orb-balanced-shadow.png`
-- Final normalized source/desktop comparison: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/orb-border-shadow-comparison-balanced.png`
-- Final 3–4 px desktop shadow capture: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/desktop-orb-final-4px-shadow.png`
-- Final Android parity capture: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/android-orb-final-4px-shadow.png`
-- Responsive failure source: `/tmp/codex-clipboard-cf8c9f46-6513-46f0-af6d-9353a2b14c3b.png`
-- Final native 520 x 720 desktop capture: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/desktop-responsive-fixed-orb-520x720.webp`
-- Responsive before/final comparison: `/home/bex/.codex/visualizations/2026/07/31/019fb808-ebee-7352-8b6d-8eaa742283fe/overseer-ui-qa/desktop-responsive-final-comparison.png`
-- Source pixels: 720 x 624 at source density.
-- Implementation pixels: 1080 x 2400 emulator screenshot; focused comparison crop 720 x 624.
-- Android CSS viewport: 480 x 1067 CSS pixels at approximately 2.25 device pixels per CSS pixel.
-- State: active renderer with idle voice activity; the enrollment surface was temporarily hidden through WebView DevTools for visual inspection only.
+- Source visual truth: `/tmp/codex-clipboard-9f7dd59d-daad-47a5-9ecc-e4a1b913b10c.png`
+- Open drawer, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-composer-lowered-chat.png`
+- Open drawer, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-composer-lowered-chat.png`
+- Closed drawer, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-composer-lowered.png`
+- Closed drawer, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-composer-lowered.png`
+- Combined full-view comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/composer-lowered-comparison.png`
+- Compact composer, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-composer-compact-chat.png`
+- Compact composer, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-composer-compact-chat.png`
+- Same-viewport height comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/composer-height-before-after.png`
+- Minimal drawer chrome, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-minimal-drawer-chat.png`
+- Minimal drawer chrome, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-minimal-drawer-chat.png`
+- Drawer chrome before/after comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/drawer-chrome-before-after.png`
+- Flush transcript, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-chat-flush-chat.png`
+- Flush transcript, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-chat-flush-chat.png`
+- Handle-spacing before/after comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/chat-handle-spacing-before-after.png`
+- Balanced-handle source visual truth: `/tmp/codex-clipboard-d53558ad-3be6-4cfc-a1b4-f94836279e2f.png`
+- Balanced handle, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-balanced-handle-chat.png`
+- Balanced handle, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-balanced-handle-chat.png`
+- Balanced-handle focused comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/balanced-handle-source-comparison.png`
+- Compact-header source visual truth: `/tmp/codex-clipboard-68ac39c9-ab53-443c-8546-cc20ee3a68b9.png`
+- Compact header, 520 x 720 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-520x720-compact-header.png`
+- Compact header, 420 x 600 CSS: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/overseer-420x600-compact-header.png`
+- Compact-header focused comparison: `/home/bex/.codex/visualizations/2026/08/01/019fbcfb-dd45-7260-a74f-bccfa7554689/compact-header-source-comparison.png`
+- Source pixels: 940 x 1318. Implementation pixels: 780 x 1080 at 520 x 720 CSS and 630 x 900 at 420 x 600 CSS, device scale factor 1.5.
+- Density normalization: the source and 520 px implementation were scaled to a common 1080 px comparison height. Exact control placement was also verified from renderer geometry in CSS pixels, avoiding false precision from the differently sized screenshots.
+- State: light theme, populated text drawer open for the focused comparison, plus the idle voice console with the drawer closed at both required viewports.
 
 ## Full-view comparison
 
-The emulator screenshot confirms the orb remains centered within the Android voice surface and that the legacy conic-gradient glow is absent. Renderer-level inspection confirms the floating window uses the same effect and shader canvases without clipping. The final native 520 x 720 desktop capture confirms the header and composer no longer overflow, all actions remain visible, and the selected main orb size stays fixed and centered.
+The combined comparison confirms the requested change: both composer controls now sit on the lower guide indicated in the annotated source rather than floating near the textarea. They moved together by 12 CSS px, preserving their mutual baseline, side insets, visible size, and touch targets.
+
+The subsequent same-viewport comparison confirms the composer is 4 CSS px shorter without shifting the global action baseline. The reduction comes entirely from the one-line textarea track, removing excess air above the controls while preserving the six-line growth cap.
+
+The drawer-chrome comparison confirms the redundant title and transcript divider are gone. The open sheet now begins with the grip and content; the closed sheet exposes only a 32 CSS px handle strip rather than an empty title-height header.
+
+The final balanced-handle comparison restores the calmer source inset above the grip and applies the same inset below it. Native geometry measures 8.92 CSS px above and 8.25 CSS px below; the subpixel difference is the expected 1.5x density rounding. A centered approximately 72 x 32 CSS px drag target remains available.
+
+The compact-header comparison confirms the bar is reduced from 66 to approximately 56 CSS px and the brand, status pill, and Browse control share one measured centerline. Symmetric vertical padding replaces the prior asymmetric compact breakpoint padding.
+
+At the 420 x 600 minimum, the orb, activity label, voice control, header, and drawer handle remain visible without overlap or horizontal overflow. Opening the drawer intentionally covers the voice console and makes the text workflow primary only for the duration of that interaction.
 
 ## Focused comparison
 
-The combined source/implementation images were used to judge the requested component detail. The final contour is attached directly to the shader's live visible radius, with no wrapper padding. Its cool-violet edge and restrained gray-violet shadow follow radius changes, drift, breathing, and output expansion. The final desktop comparison normalizes both orb crops to the same component size. A focused crop was required because the requested fidelity concerns a subcomponent rather than full-screen layout.
-
-## Application identity
-
-`assets/branding/overseer-orb-icon.png` is the canonical 512 x 512 transparent application asset. The orb is optically centered and fills the square with only the edge clearance needed to preserve its contour and lower shadow; it is not re-cropped from a launcher derivative. Desktop main/floating windows, the tray, staged package root, hicolor installation, and Flatpak metadata consume this asset. Android legacy, round, and adaptive-foreground density resources are generated from the same source so launcher treatment remains consistent across platforms.
+The final focused crops place each supplied source beside its implementation at the same visible height. Renderer geometry additionally confirms a header height no greater than 60 CSS px; brand, status, and Browse centerlines within 1 CSS px; equal composer-control bottoms; a compact initial form height no greater than 118 CSS px; no more than 16 CSS px between the visible buttons and composer edge; no drawer-title element; a zero-width transcript top border; and handle padding balanced within 2 CSS px at both required viewports.
 
 ## Required fidelity surfaces
 
-- Fonts and typography: passed. The responsive reflow preserves existing type sizes, weights, and hierarchy without truncating visible controls.
-- Spacing and layout rhythm: passed. Border is flush with the animated edge; the main orb remains fixed at 260 px and centered while the narrow header and composer reflow without horizontal overflow.
-- Colors and visual tokens: passed. The contour is cool violet and the shadow is a low-opacity neutral lavender matching the source treatment.
-- Image quality and asset fidelity: passed. The original Codex-derived WebGL shader remains the visible orb; the underlay is resolution-aware and avoids the colored transparency artifacts produced by CSS `drop-shadow()`.
-- Copy and content: not applicable; no copy changed.
+- Fonts and typography: passed. Existing Inter/system typography is preserved. The brand, status, and Browse label are vertically centered as complete rendered line boxes; the orb state and single voice action retain stronger hierarchy.
+- Spacing and layout rhythm: passed. The header is approximately 56 CSS px with symmetric padding and one shared content centerline. The one-line composer is 4 CSS px shorter, while its controls retain equal 32 px visible geometry, one bottom baseline, and an inset within 16 CSS px of the composer edge. The drawer's title-height chrome and internal divider are removed, and the grip has visually equal 8 px padding above and below. Both required viewports remain stable.
+- Colors and visual tokens: passed. The implementation uses Overseer's existing violet primary, neutral surfaces, borders, muted foreground, focus, and destructive tokens.
+- Image quality and asset fidelity: passed. The shared shader orb remains sharp, and composer controls retain the established Lucide icon family. The obsolete drawer icons were removed rather than replaced with approximations; the grip is a standard native sheet affordance.
+- Copy and content: passed. The redundant drawer title and helper copy are removed; the sheet remains labelled “Text chat” semantically for assistive technology.
+- Responsiveness and accessibility: passed. The 32 px shadcn-scale actions have 48 px effective pointer targets, remain keyboard reachable and labelled, and stay bottom-aligned at both required widths.
+
+## Interaction evidence
+
+- Native Electron captures passed at 520 x 720 and 420 x 600 with the drawer closed and open.
+- Appending content while reading older messages preserved scroll position and revealed jump-to-latest; activating it returned within the 32 px bottom threshold.
+- The textarea grew from one line and remained capped at six lines.
+- Questions and approvals programmatically open the text drawer so authority decisions remain reachable.
+- Both capture runs reported `drawerOpen: true`, all interaction checks true, and no renderer errors.
+- The final native renderer check reported `compactHeader: true`, `headerVerticallyAligned: true`, `controlsBottomAligned: true`, `controlsNearComposerBottom: true`, `compactComposer: true`, `minimalDrawerChrome: true`, `balancedHandlePadding: true`, and `expandedTouchTarget: true` at both viewports. It measured 8.92 CSS px above and 8.25 CSS px below the grip; a point 6 px outside the visible 32 px composer circle still resolves to its button.
+- Click and keyboard activation still toggle the drawer; pointer dragging tracks the sheet continuously and snaps open or closed after crossing the midpoint.
+- The Android production web bundle passed after moving voice lifecycle to one control, increasing the shared orb to 260 px, and placing text chat in the same bottom-drawer model. A physical-device install was not performed because this task did not authorize replacing the installed app.
 
 ## Comparison history
 
-1. P1: a wrapper-sized border created visible padding and a false outer circle. Fixed by moving the treatment to live orb geometry.
-2. P2: CSS `drop-shadow()` sampled transparent WebGL RGB and produced a broad colored halo. Fixed with a dedicated shared 2D effect underlay.
-3. P2: Android's legacy `.orb::before` conic-gradient glow remained behind the shared orb. Fixed by disabling that obsolete pseudo-element in the ambient Android theme.
-4. P2: the contour was optically too heavy at Android density. Fixed by letting the underlay meet the shader radius exactly, using its antialiased edge for the one-pixel contour.
-5. P2: the desktop main window still stacked a legacy `drop-shadow(0 22px 26px ...)` on the orb host, creating excess elevation and diffusion. Fixed by disabling the legacy host filter in the ambient theme. Two initial shared-effect reductions left only about one visible pixel beneath the orb; the final shared effect uses a 3.5 px offset with an 8 px blur at 9% opacity to reproduce the source's 3–4 px soft lower band without recreating the surrounding elevated halo.
-6. P1: @Browser inspection after reload found both canvases still at their default 300 x 150 backing size and the effect canvas transparent because an active initial state deferred its first render exclusively to `requestAnimationFrame`. Fixed by rendering the first active frame synchronously before scheduling animation, making the border and shadow deterministic even when the host throttles the first animation frame.
-7. P2: the first narrow-window responsive pass reduced the main orb from the selected 260 px container to a viewport-dependent 205 px maximum. Fixed by making both the main-window orb and its layout host an invariant 260 px, explicitly centering that host on the full-width voice stage, and preserving the intended spacing while the surrounding shell reflows. Floating and Android retain their intentional fixed 240 px and 148 px surface sizes.
+1. Previous iteration, P2: the controls had the correct 32 px visible size and equal baseline, but the action row still sat about 12 px above the intended lower edge and looked visually detached from the composer bottom.
+2. Fix: translated the entire action row down by 12 CSS px, retaining 16 px icons and invisible 48 px pointer targets.
+3. Post-fix evidence: the combined comparison places the buttons on the annotated target line. Native captures at both required viewports report equal control bottoms, a bottom inset no greater than 16 CSS px, expanded hit targets, and no renderer errors.
+4. Follow-up P3: the corrected action placement left the one-line composer feeling slightly tall. The textarea minimum was reduced from 40 to 36 CSS px. The same-viewport before/after comparison shows the resulting subtle height reduction while the action baseline remains fixed; both native sizes pass the compact-height, auto-growth, and six-line-cap checks.
+5. Follow-up P2: the visible “Text chat” title and divider made the sheet feel like a panel nested inside another panel. The title node and transcript top border were removed, and the collapsed header was reduced to a 32 CSS px grip strip. The before/after comparison shows a continuous, cleaner transcript surface; both native sizes pass the explicit minimal-chrome check.
+6. Follow-up P2: after removing the title, the old header and transcript padding still left a large empty band beneath the grip. The open handle track was reduced to 16 CSS px, transcript top padding to 4 CSS px, and the first user-entry top margin to zero. The grip retains a centered 72 x 32 CSS px drag target. The before/after comparison and both native captures confirm the first message is within 6 CSS px of the grip.
+7. Follow-up P2: the compact revision over-corrected the grip's top inset and made its padding asymmetric. The source's calmer top inset was restored and mirrored below the grip, while removing the remaining transcript top padding. The final source comparison and native geometry show visually equal approximately 8 px insets at 520 x 720 and 420 x 600.
+8. Follow-up P2: the header was taller than its content required, and mixed intrinsic line and control heights made the row feel vertically uneven. Its minimum height was reduced from 4.4 to 3.75 rem, compact padding was made symmetric, and native geometry checks were added for the actual rendered centerlines. The source comparison and both target captures show a denser header with all three visible elements centered within 1 CSS px.
 
 ## Findings
 
-No actionable P0, P1, or P2 visual mismatch remains for the requested orb treatment or narrow desktop layout. The shader's animated content differs frame-to-frame from the static reference by design.
+No actionable P0, P1, or P2 mismatch remains for the requested composer control placement.
 
-## Primary checks
+## Verification
 
-- Android app built, installed, launched, and visually captured in the emulator.
-- Desktop preview reloaded with the shared effect and shader canvases present.
-- @Browser measured the main-window orb and host at exactly 260 x 260 px. Their centerline differed from the full-width voice stage by less than 0.00002 px, with no horizontal document overflow.
-- @Browser measured the lower shadow above 3% alpha for 3.33 CSS px beneath the solid contour, matching the requested 3–4 px band.
-- The real floating renderer measured a 240 x 240 px effect/shader pair, visible wrapper overflow, no host filter, and a 3 px lower shadow band at device pixel ratio 1.
-- The installed Android debug build measured a 148 x 148 px effect/shader pair, no host filter, no legacy pseudo-element glow, and a 3.33 px lower shadow band at device pixel ratio 2.625.
-- The host-provided in-app preview measured 595 px wide with `scrollWidth` 595 px, a fully contained composer, the intended two-row narrow header, and no console warnings or errors.
-- @Browser reported three console entries and no warnings or errors.
-- Shared orb state and presentation tests passed.
-- Canonical icon metadata, Android density coverage, desktop runtime/tray wiring, and Linux/Flatpak staging tests passed.
-- Full repository check, desktop build, and native Android build passed.
+- Full repository format check, lint, typecheck, and 405-test suite passed.
+- Desktop and Android production builds passed.
+- Native Electron interaction captures passed at 520 x 720 and 420 x 600.
 
 ## Follow-up polish
 
-None required for this component treatment.
+Physical Android visual acceptance remains a separate device-install step; it does not block the code-level and desktop visual result.
 
 final result: passed

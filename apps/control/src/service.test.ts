@@ -391,6 +391,72 @@ describe("control service", () => {
     }
   });
 
+  test("streams desktop attachments only through the live authenticated connection fence", async () => {
+    const service = createControlService({
+      authenticate: (request) => new URL(request.url).searchParams.get("token") === "test",
+      decide: (input) => [
+        {
+          eventId: `accepted-${input.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: input.taskId ?? input.commandId,
+          payload: { title: "Accepted" },
+        },
+      ],
+    });
+    try {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control?token=test`, {
+        "x-client-id": "attachment-client",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      const endpoint = `http://127.0.0.1:${service.port}/v1/sessions/session-1/attachments?token=test`;
+      const upload = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "x-client-id": "attachment-client",
+          "x-connection-epoch": String(session.connectionEpoch),
+          "x-filename": "notes.ts",
+          "content-type": "application/octet-stream",
+        },
+        body: "export const answer = 42;",
+      });
+      expect(upload.status).toBe(201);
+      const uploaded = (await upload.json()) as { attachment: { id: string; mime: string } };
+      expect(uploaded.attachment.mime).toBe("text/plain");
+      const withAttachment = {
+        ...command(session.connectionEpoch),
+        payload: { instruction: "go", attachmentIds: [uploaded.attachment.id] },
+      };
+      inbox.socket.send(JSON.stringify(withAttachment));
+      expect((await inbox.next("event")).event.payload.submission.attachments).toHaveLength(1);
+      expect((await inbox.next("command")).duplicate).toBeFalse();
+      const remove = await fetch(
+        `http://127.0.0.1:${service.port}/v1/sessions/session-1/attachments/${uploaded.attachment.id}?token=test`,
+        {
+          method: "DELETE",
+          headers: {
+            "x-client-id": "attachment-client",
+            "x-connection-epoch": String(session.connectionEpoch),
+          },
+        },
+      );
+      expect(remove.status).toBe(400);
+      inbox.socket.close();
+    } finally {
+      await service.close();
+    }
+  });
+
   test("binds deletion preview and execution to the authenticated websocket client", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection("session-1", "openai", "desktop", {

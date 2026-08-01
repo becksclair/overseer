@@ -14,6 +14,8 @@ import {
   CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   LATE_OUTCOME_LIMITS,
   LATE_OUTCOME_POLICY_VERSION,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
@@ -80,10 +82,11 @@ import {
   type WorkerReportSubmission,
   type AndroidEnrollmentExchange,
   type AndroidEnrollmentTicketRequest,
+  type AttachmentMetadata,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 20;
+const SCHEMA_VERSION = 21;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -96,6 +99,31 @@ const LATE_OUTCOME_DECISION_REASONS = [
 ] as const satisfies readonly LateOutcomeDecisionReason[];
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
+
+export type AttachmentRecord = AttachmentMetadata & {
+  sessionId: string;
+  ownerId: string;
+  connectionEpoch: number;
+  createdAt: number;
+  boundCommandId?: string;
+  ordinal?: number;
+  terminalAt?: number;
+};
+
+type AttachmentRow = {
+  id: string;
+  session_id: string;
+  owner_id: string;
+  connection_epoch: number;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: number;
+  bound_command_id: string | null;
+  ordinal: number | null;
+  terminal_at: number | null;
+};
 
 type DefaultSettingsRow = { revision: number; settings_json: string };
 type SessionSettingsRow = {
@@ -839,6 +867,34 @@ export class Ledger {
     if (version < 18) this.migrateCoordinatorReportDeliveryAttempts();
     if (version < 19) this.migrateCoordinatorReportReconciliation();
     if (version < 20) this.migrateLateOutcomeAnchor();
+    if (version < 21) this.migrateAttachments();
+  }
+
+  private migrateAttachments(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS attachments (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          owner_id TEXT NOT NULL,
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          filename TEXT NOT NULL,
+          mime TEXT NOT NULL CHECK (mime IN ('image/png','image/jpeg','image/webp','application/pdf','text/plain')),
+          size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 10485760),
+          sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+          created_at INTEGER NOT NULL,
+          bound_command_id TEXT,
+          ordinal INTEGER CHECK (ordinal IS NULL OR (ordinal >= 0 AND ordinal < 5)),
+          terminal_at INTEGER,
+          CHECK ((bound_command_id IS NULL AND ordinal IS NULL) OR (bound_command_id IS NOT NULL AND ordinal IS NOT NULL))
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS attachment_command_order
+          ON attachments(bound_command_id, ordinal) WHERE bound_command_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS attachment_session ON attachments(session_id);
+        CREATE INDEX IF NOT EXISTS attachment_expiry ON attachments(bound_command_id, terminal_at, created_at);
+        PRAGMA user_version = 21;
+      `);
+    });
   }
 
   private migrateLateOutcomeAnchor(): void {
@@ -2638,6 +2694,7 @@ export class Ledger {
     decide: (command: CommandEnvelope) => readonly EventDraft[] = () => [],
     publish?: (event: EventEnvelope) => void,
     finalDelegation?: DelegationInput,
+    actorId?: string,
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
@@ -2679,7 +2736,29 @@ export class Ledger {
             )
           : undefined;
 
-      const events = decide(command).map((draft) =>
+      const taskAttachments =
+        command.type === "TaskSteer"
+          ? this.bindTaskAttachmentsInside(
+              command.sessionId,
+              command.connectionEpoch,
+              command.commandId,
+              command.payload.attachmentIds,
+              actorId,
+            )
+          : [];
+
+      const eventDrafts = decide(command).map((draft) => {
+        if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
+        return Object.assign({}, draft, {
+          payload: Object.assign({}, draft.payload, {
+            submission: {
+              text: command.payload.instruction,
+              attachments: taskAttachments,
+            },
+          }),
+        });
+      });
+      const events = eventDrafts.map((draft) =>
         this.appendEventInside(
           command.sessionId,
           command.connectionEpoch,
@@ -2815,6 +2894,161 @@ export class Ledger {
 
     if (!committed.duplicate) for (const event of committed.events) publish?.(event);
     return committed;
+  }
+
+  registerAttachment(record: AttachmentRecord): void {
+    this.transaction(() => {
+      const session = this.session(record.sessionId);
+      if (session.connection_epoch !== record.connectionEpoch)
+        throw new Error("Attachment connection epoch is stale");
+      if (!record.id || !record.ownerId || !record.filename || record.filename.length > 200)
+        throw new Error("Invalid attachment metadata");
+      if (
+        !Number.isInteger(record.sizeBytes) ||
+        record.sizeBytes < 0 ||
+        record.sizeBytes > MAX_ATTACHMENT_BYTES ||
+        !/^[a-f0-9]{64}$/.test(record.sha256)
+      )
+        throw new Error("Invalid attachment integrity metadata");
+      this.database
+        .query(`
+          INSERT INTO attachments (
+            id, session_id, owner_id, connection_epoch, filename, mime,
+            size_bytes, sha256, created_at, bound_command_id, ordinal, terminal_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+        `)
+        .run(
+          record.id,
+          record.sessionId,
+          record.ownerId,
+          record.connectionEpoch,
+          record.filename,
+          record.mime,
+          record.sizeBytes,
+          record.sha256,
+          record.createdAt,
+        );
+    });
+  }
+
+  attachmentRecord(id: string): AttachmentRecord | undefined {
+    const row = this.database
+      .query<AttachmentRow, [string]>("SELECT * FROM attachments WHERE id = ?")
+      .get(id);
+    return row ? this.mapAttachment(row) : undefined;
+  }
+
+  removeReadyAttachment(
+    id: string,
+    sessionId: string,
+    ownerId: string,
+    connectionEpoch: number,
+  ): AttachmentRecord {
+    return this.transaction(() => {
+      const row = this.database
+        .query<AttachmentRow, [string]>("SELECT * FROM attachments WHERE id = ?")
+        .get(id);
+      if (
+        !row ||
+        row.session_id !== sessionId ||
+        row.owner_id !== ownerId ||
+        row.connection_epoch !== connectionEpoch ||
+        row.bound_command_id !== null
+      )
+        throw new Error("Attachment is missing, unauthorized, or already submitted");
+      this.database.query("DELETE FROM attachments WHERE id = ?").run(id);
+      return this.mapAttachment(row);
+    });
+  }
+
+  taskAttachmentRecords(commandId: string): AttachmentRecord[] {
+    return this.database
+      .query<AttachmentRow, [string]>(
+        "SELECT * FROM attachments WHERE bound_command_id = ? ORDER BY ordinal",
+      )
+      .all(commandId)
+      .map((row) => this.mapAttachment(row));
+  }
+
+  expireAttachmentRecords(now = Date.now()): AttachmentRecord[] {
+    return this.transaction(() => {
+      const rows = this.database
+        .query<AttachmentRow, [number, number]>(`
+          SELECT * FROM attachments
+          WHERE (bound_command_id IS NULL AND created_at < ?)
+             OR (terminal_at IS NOT NULL AND terminal_at < ?)
+        `)
+        .all(now - 60 * 60 * 1_000, now - 24 * 60 * 60 * 1_000);
+      for (const row of rows)
+        this.database.query("DELETE FROM attachments WHERE id = ?").run(row.id);
+      return rows.map((row) => this.mapAttachment(row));
+    });
+  }
+
+  attachmentIds(): string[] {
+    return this.database
+      .query<{ id: string }, []>("SELECT id FROM attachments")
+      .all()
+      .map(({ id }) => id);
+  }
+
+  private bindTaskAttachmentsInside(
+    sessionId: string,
+    connectionEpoch: number,
+    commandId: string,
+    ids: readonly string[] | undefined,
+    actorId: string | undefined,
+  ): AttachmentMetadata[] {
+    if (!ids?.length) return [];
+    if (!actorId) throw new Error("Attachment admission requires an authenticated client");
+    const rows = ids.map((id) => {
+      const row = this.database
+        .query<AttachmentRow, [string]>("SELECT * FROM attachments WHERE id = ?")
+        .get(id);
+      if (
+        !row ||
+        row.session_id !== sessionId ||
+        row.owner_id !== actorId ||
+        row.connection_epoch !== connectionEpoch ||
+        (row.bound_command_id !== null && row.bound_command_id !== commandId)
+      )
+        throw new Error("Attachment is missing, unauthorized, stale, or already submitted");
+      return row;
+    });
+    if (rows.reduce((total, row) => total + row.size_bytes, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
+      throw new Error("Task attachments exceed 20 MiB");
+    rows.forEach((row, ordinal) =>
+      this.database
+        .query("UPDATE attachments SET bound_command_id = ?, ordinal = ? WHERE id = ?")
+        .run(commandId, ordinal, row.id),
+    );
+    return rows.map((row) => {
+      const mapped = this.mapAttachment(row);
+      return {
+        id: mapped.id,
+        filename: mapped.filename,
+        mime: mapped.mime,
+        sizeBytes: mapped.sizeBytes,
+        sha256: mapped.sha256,
+      };
+    });
+  }
+
+  private mapAttachment(row: AttachmentRow): AttachmentRecord {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      ownerId: row.owner_id,
+      connectionEpoch: row.connection_epoch,
+      filename: row.filename,
+      mime: row.mime as AttachmentMetadata["mime"],
+      sizeBytes: row.size_bytes,
+      sha256: row.sha256,
+      createdAt: row.created_at,
+      ...(row.bound_command_id ? { boundCommandId: row.bound_command_id } : {}),
+      ...(row.ordinal !== null ? { ordinal: row.ordinal } : {}),
+      ...(row.terminal_at !== null ? { terminalAt: row.terminal_at } : {}),
+    };
   }
 
   recoverTaskDispatches(): TaskDispatch[] {
@@ -3001,6 +3235,9 @@ export class Ledger {
             `UPDATE task_dispatches SET state=?, updated_at=?, completed_at=? WHERE command_id=?`,
           )
           .run(state, now, now, commandId);
+        this.database
+          .query("UPDATE attachments SET terminal_at = ? WHERE bound_command_id = ?")
+          .run(Date.now(), commandId);
         this.database
           .query(
             `DELETE FROM coordinator_parent_completion_deferrals WHERE session_id = ? AND task_id = ?`,

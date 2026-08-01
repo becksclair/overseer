@@ -33,17 +33,14 @@
             <option value="gemini">Gemini Live</option>
           </select>
         </label>
-        <button id="orb" class="orb" type="button" aria-label="Start voice session">
+        <div id="orb" class="orb" aria-hidden="true">
           <span id="android-orb-host"></span>
-          <span id="orb-label">Start</span>
-        </button>
+        </div>
         <p id="activity" aria-live="polite">Ready</p>
         <p id="work-status" class="work-status" aria-live="polite">No active work</p>
-        <div class="voice-actions">
-          <button id="interrupt" type="button" disabled>Interrupt</button>
-          <button id="cancel" type="button" disabled>Cancel task</button>
-          <button id="end" class="danger" type="button" disabled>End voice</button>
-        </div>
+        <button id="voice-toggle" class="button--primary voice-toggle" type="button">
+          Start voice
+        </button>
       </section>
 
       <section id="sessions-panel" class="panel" hidden>
@@ -66,14 +63,29 @@
         <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
-      <section id="conversation-panel" class="panel" hidden>
-        <h2>Conversation</h2>
-        <div id="conversation" class="conversation" aria-live="polite"></div>
-        <form id="task-form" class="task-form">
-          <label for="task">Ask the operator</label>
-          <div><input id="task" autocomplete="off" /><button type="submit">Send</button></div>
-        </form>
+      <section id="conversation-panel" class="chat-drawer" data-open="false" hidden>
+        <button
+          id="chat-drawer-toggle"
+          class="chat-drawer__toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="chat-drawer-content"
+        >
+          <span class="chat-drawer__grip" aria-hidden="true"></span>
+          <span class="chat-drawer__title">Text chat</span>
+        </button>
+        <div id="chat-drawer-content" class="chat-drawer__content" aria-hidden="true">
+          <div id="conversation" class="conversation" aria-live="polite"></div>
+          <form id="task-form" class="task-form">
+            <label for="task">Ask the operator</label>
+            <div><input id="task" autocomplete="off" /><button type="submit">Send</button></div>
+          </form>
+          <div class="chat-drawer__task-actions">
+            <button id="cancel" type="button" disabled>Cancel task</button>
+          </div>
+        </div>
       </section>
+      <button id="interrupt" type="button" hidden aria-hidden="true" disabled></button>
 
       <section id="approval" class="panel action-card" hidden>
         <h2>Approval required</h2>

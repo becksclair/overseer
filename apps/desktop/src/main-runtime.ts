@@ -1,8 +1,9 @@
 // The inherited live harness is deliberately data-driven; new production seams live in checked
 // TypeScript modules and this runtime is still emitted only from TypeScript source.
 // @ts-nocheck
-import { app, BrowserWindow, ipcMain, session } from "electron";
-import { readFile } from "node:fs/promises";
+import { app, BrowserWindow, dialog, ipcMain, session } from "electron";
+import { createReadStream } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import WebSocketClient from "ws";
 import { MAX_VOICE_STATE_TRANSITIONS, analyzeVoiceStateLedger } from "./voice-state-ledger.ts";
@@ -16,6 +17,7 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray } from "./desktop-window-lifecycle.ts";
+import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
@@ -81,6 +83,188 @@ async function waitForRenderer(window, expression, timeoutMs) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`renderer condition timed out: ${expression}`);
+}
+
+async function captureConversationDesignQa(window) {
+  const output = process.env.OVERSEER_DESIGN_QA_OUTPUT;
+  if (!output) throw new Error("OVERSEER_DESIGN_QA_OUTPUT is required");
+  const width = Number(process.env.OVERSEER_DESIGN_QA_WIDTH ?? 520);
+  const height = Number(process.env.OVERSEER_DESIGN_QA_HEIGHT ?? 720);
+  window.setContentSize(width, height);
+  await window.webContents.executeJavaScript(`
+    window.__overseerDesignQaErrors = [];
+    window.addEventListener('error', (event) => window.__overseerDesignQaErrors.push(String(event.error ?? event.message)));
+    window.addEventListener('unhandledrejection', (event) => window.__overseerDesignQaErrors.push(String(event.reason)));
+  `);
+  const base = {
+    protocolVersion: 1,
+    sessionId: "design-qa-session",
+    provider: "openai",
+    connectionEpoch: 1,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    createdAt: "2026-08-01T12:00:00.000Z",
+    taskId: "design-qa-task",
+  };
+  const events = [
+    {
+      ...base,
+      eventId: "accepted",
+      sequence: 1,
+      type: "TaskAccepted",
+      payload: {
+        title: "Streaming scroll",
+        submission: {
+          text: "The streaming reply keeps making the whole thread jump around.",
+          attachments: [],
+        },
+      },
+    },
+    {
+      ...base,
+      eventId: "progress",
+      sequence: 2,
+      type: "TaskProgress",
+      payload: { message: "Inspecting the transcript scroll boundary" },
+    },
+    {
+      ...base,
+      eventId: "answer",
+      sequence: 3,
+      type: "AssistantTurnFinal",
+      payload: {
+        turnId: "answer-turn",
+        text: "That is the classic streaming scroll problem. Auto-scroll only while the reader is already at the bottom; the moment they scroll up, preserve their position and reveal a jump-to-latest control.",
+      },
+    },
+    {
+      ...base,
+      eventId: "completed",
+      sequence: 4,
+      type: "TaskCompleted",
+      payload: { summary: "Task completed" },
+    },
+  ];
+  for (const event of events) {
+    window.webContents.send("control-message", JSON.stringify({ type: "event", event }));
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  }
+  await window.webContents.executeJavaScript(`(() => {
+    const input = document.querySelector('#task-input');
+    input.disabled = false;
+    input.value = 'Okay, but what happens when a new message arrives?';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#add-attachment').disabled = false;
+    document.querySelector('#send-task').disabled = false;
+    document.querySelector('#timeline').scrollTop = document.querySelector('#timeline').scrollHeight;
+  })()`);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await mkdir(path.dirname(output), { recursive: true });
+  await writeFile(output, (await window.webContents.capturePage()).toPNG());
+  const extension = path.extname(output);
+  const chatOutput = `${output.slice(0, -extension.length)}-chat${extension}`;
+  await window.webContents.executeJavaScript(
+    'document.querySelector("#chat-drawer-toggle").click()',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  await window.webContents.executeJavaScript('document.querySelector("#timeline").scrollTop = 0');
+  await writeFile(chatOutput, (await window.webContents.capturePage()).toPNG());
+  await window.webContents.executeJavaScript(`(() => {
+    const drawerRect = document.querySelector('#chat-drawer').getBoundingClientRect();
+    const gripRect = document.querySelector('.chat-drawer__grip').getBoundingClientRect();
+    const firstEntryRect = document.querySelector('.entry').getBoundingClientRect();
+    window.__overseerHandleGeometry = {
+      top: gripRect.top - drawerRect.top,
+      bottom: firstEntryRect.top - gripRect.bottom,
+    };
+  })()`);
+  for (let index = 0; index < 6; index += 1)
+    window.webContents.send(
+      "control-message",
+      JSON.stringify({
+        type: "event",
+        event: {
+          ...base,
+          eventId: `overflow-${index}`,
+          sequence: 5 + index,
+          type: "TaskProgress",
+          payload: { message: `Earlier progress update ${index + 1}` },
+        },
+      }),
+    );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const beforeAppend = await window.webContents.executeJavaScript(`(() => {
+    const timeline = document.querySelector('#timeline');
+    timeline.scrollTop = 0;
+    return { top: timeline.scrollTop, scrollHeight: timeline.scrollHeight, clientHeight: timeline.clientHeight };
+  })()`);
+  window.webContents.send(
+    "control-message",
+    JSON.stringify({
+      type: "event",
+      event: {
+        ...base,
+        eventId: "later-progress",
+        sequence: 11,
+        type: "TaskProgress",
+        payload: { message: "A later streamed update" },
+      },
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const interactions = await window.webContents.executeJavaScript(`(async () => {
+    const timeline = document.querySelector('#timeline');
+    const jump = document.querySelector('#jump-latest');
+    const preserved = timeline.scrollTop === ${beforeAppend.top} && !jump.hidden;
+    jump.click();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const jumped = jump.hidden && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 32;
+    const input = document.querySelector('#task-input');
+    const compactComposerHeight = document.querySelector('#task-form').getBoundingClientRect().height;
+    input.value = 'one line';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const oneLineHeight = input.getBoundingClientRect().height;
+    input.value = '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const cappedHeight = input.getBoundingClientRect().height;
+    const addRect = document.querySelector('#add-attachment').getBoundingClientRect();
+    const sendRect = document.querySelector('#send-task').getBoundingClientRect();
+    const composerRect = document.querySelector('#task-form').getBoundingClientRect();
+    const headerRect = document.querySelector('.topbar').getBoundingClientRect();
+    const brandRect = document.querySelector('.brand strong').getBoundingClientRect();
+    const statusRect = document.querySelector('#connection-status').getBoundingClientRect();
+    const browseRect = document.querySelector('.app-chrome .ui-button:first-child').getBoundingClientRect();
+    const expandedHit = document.elementFromPoint(addRect.left - 6, addRect.top + addRect.height / 2);
+    return {
+      drawerOpen: document.querySelector('#chat-drawer').dataset.open === 'true',
+      preserved,
+      jumped,
+      controlsBottomAligned: Math.abs(addRect.bottom - sendRect.bottom) < 1,
+      controlsNearComposerBottom: composerRect.bottom - addRect.bottom <= 16,
+      compactComposer: compactComposerHeight <= 118,
+      compactHeader: headerRect.height <= 60,
+      headerVerticallyAligned:
+        Math.max(
+          Math.abs((brandRect.top + brandRect.bottom - browseRect.top - browseRect.bottom) / 2),
+          Math.abs((statusRect.top + statusRect.bottom - browseRect.top - browseRect.bottom) / 2)
+        ) <= 1,
+      minimalDrawerChrome:
+        !document.querySelector('.chat-drawer__title') &&
+        getComputedStyle(timeline).borderTopWidth === '0px',
+      handleTopPadding: window.__overseerHandleGeometry.top,
+      handleBottomPadding: window.__overseerHandleGeometry.bottom,
+      balancedHandlePadding:
+        Math.abs(
+          window.__overseerHandleGeometry.top - window.__overseerHandleGeometry.bottom
+        ) <= 2,
+      expandedTouchTarget: expandedHit?.closest('#add-attachment') !== null,
+      textareaGrew: cappedHeight > oneLineHeight,
+      textareaCapped: cappedHeight <= (parseFloat(getComputedStyle(input).lineHeight) * 6 + 22),
+      errors: window.__overseerDesignQaErrors,
+    };
+  })()`);
+  console.log(JSON.stringify({ output, chatOutput, width, height, interactions }));
+  app.quit();
 }
 
 async function endVoiceAndCountErrors(window) {
@@ -1041,7 +1225,12 @@ function createWindow() {
     window.webContents.on("will-navigate", (event, target) => {
       if (!permitsDevelopmentNavigation(target, developmentUrl)) event.preventDefault();
     });
-    if (process.argv.includes("--voice-harness")) {
+    if (process.argv.includes("--design-qa-capture")) {
+      void captureConversationDesignQa(window).catch((error) => {
+        console.error(String(error));
+        app.exit(1);
+      });
+    } else if (process.argv.includes("--voice-harness")) {
       void runVoiceHarness(window);
     } else if (process.argv.includes("--spike")) {
       void window.webContents
@@ -1345,6 +1534,100 @@ ipcMain.handle("voice-provider", () => {
   return geminiCoordinator.publicConfiguration();
 });
 ipcMain.handle("service-health", () => controlHealth());
+
+ipcMain.handle("attachments-pick", async (event, request) => {
+  const record = controlSockets.get(event.sender.id);
+  if (
+    !record?.identity ||
+    !request ||
+    typeof request.requestId !== "string" ||
+    !request.requestId ||
+    !Number.isInteger(request.existingCount) ||
+    request.existingCount < 0 ||
+    !Number.isInteger(request.existingSizeBytes) ||
+    request.existingSizeBytes < 0
+  )
+    return { available: false, reason: "Control session is not ready" };
+  const requestId = request.requestId;
+  const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+    title: "Attach files",
+    properties: ["openFile", "multiSelections"],
+  });
+  if (selected.canceled) return { available: true };
+  const files = await Promise.all(
+    selected.filePaths.map(async (filePath) => ({ filePath, details: await stat(filePath) })),
+  );
+  const selectionError = attachmentSelectionError(
+    files.map(({ details }) => ({ size: details.size, isFile: details.isFile() })),
+    { count: request.existingCount, sizeBytes: request.existingSizeBytes },
+  );
+  if (selectionError) return { available: false, reason: selectionError };
+
+  const identity = { ...record.identity };
+  for (const { filePath } of files) {
+    const uploadId = crypto.randomUUID();
+    const filename = path.basename(filePath);
+    const publish = (update) => {
+      if (!event.sender.isDestroyed())
+        event.sender.send("attachment-upload-update", {
+          requestId,
+          uploadId,
+          filename,
+          sessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+          ...update,
+        });
+    };
+    publish({ state: "uploading" });
+    try {
+      const current = controlSockets.get(event.sender.id);
+      if (
+        current !== record ||
+        current.identity?.sessionId !== identity.sessionId ||
+        current.identity?.connectionEpoch !== identity.connectionEpoch
+      )
+        throw new Error("Control session changed before upload");
+      const response = await controlHttpRequest(
+        `/v1/sessions/${encodeURIComponent(identity.sessionId)}/attachments`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Client-Id": record.clientId,
+            "X-Connection-Epoch": String(identity.connectionEpoch),
+            "X-Filename": filename,
+          },
+          body: createReadStream(filePath),
+          duplex: "half",
+        },
+      );
+      if (!response.available) throw new Error(response.reason);
+      publish({ state: "ready", attachment: response.body?.attachment });
+    } catch (error) {
+      publish({
+        state: "failed",
+        error: error instanceof Error ? error.message : "Attachment upload failed",
+      });
+    }
+  }
+  return { available: true };
+});
+
+ipcMain.handle("attachments-remove", async (event, attachmentId) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity || typeof attachmentId !== "string" || !attachmentId)
+    return { available: false, reason: "Control session is not ready" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+    },
+  );
+});
 
 ipcMain.handle("gemini-start", async (event, identity) => {
   return geminiCoordinator.start(event.sender, identity);

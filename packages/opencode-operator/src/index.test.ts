@@ -369,6 +369,83 @@ describe("OpenCode operator", () => {
     expect(request.parts).toEqual([{ type: "text", text: "hello" }]);
   });
 
+  test("appends validated attachments in the supplied order", async () => {
+    const client = fakeClient();
+    let request: any;
+    client.session.promptAsync = async (value: unknown) => {
+      request = value;
+      return { data: undefined };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    await operator.dispatch({
+      kind: "prompt",
+      text: "inspect these",
+      commandId: "with-attachments",
+      attachments: [
+        {
+          filename: "first.txt",
+          mime: "text/plain",
+          dataBase64: "aGVsbG8=",
+          sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+          sizeBytes: 5,
+        },
+        {
+          filename: "empty.bin",
+          mime: "application/octet-stream",
+          dataBase64: "",
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          sizeBytes: 0,
+        },
+      ],
+    });
+    expect(request.parts).toEqual([
+      { type: "text", text: "inspect these" },
+      {
+        type: "file",
+        mime: "text/plain",
+        filename: "first.txt",
+        url: "data:text/plain;base64,aGVsbG8=",
+      },
+      {
+        type: "file",
+        mime: "application/octet-stream",
+        filename: "empty.bin",
+        url: "data:application/octet-stream;base64,",
+      },
+    ]);
+  });
+
+  test("places attachments after the transcript-tail text", async () => {
+    const client = fakeClient();
+    let request: any;
+    client.session.promptAsync = async (value: unknown) => {
+      request = value;
+      return { data: undefined };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    await operator.dispatch({
+      kind: "prompt",
+      text: "steer",
+      commandId: "tail-and-attachment",
+      transcriptTail: validTranscriptTail,
+      attachments: [
+        {
+          filename: "context.txt",
+          mime: "text/plain",
+          dataBase64: "aA==",
+          sha256: "aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123",
+          sizeBytes: 1,
+        },
+      ],
+    });
+    expect(request.parts[0]).toEqual({ type: "text", text: "steer" });
+    expect(request.parts[1]).toEqual({
+      type: "text",
+      text: renderTaskSteerTranscriptTail(validTranscriptTail),
+    });
+    expect(request.parts[2].type).toBe("file");
+  });
+
   test("renders a validated tail as deterministic untrusted context after the action", async () => {
     const client = fakeClient();
     let request: any;
@@ -581,6 +658,40 @@ describe("OpenCode operator", () => {
       transcriptTail: invalid,
     });
     expect(result.kind).toBe("rejected");
+    expect(calls).toBe(0);
+  });
+
+  test("rejects invalid or corrupt attachments before making a prompt call", async () => {
+    const client = fakeClient();
+    let calls = 0;
+    client.session.promptAsync = async () => {
+      calls += 1;
+      return { data: undefined };
+    };
+    const operator = await OpenCodeOperator.bind(client, target);
+    const base = {
+      filename: "context.txt",
+      mime: "text/plain",
+      dataBase64: "aGVsbG8=",
+      sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      sizeBytes: 5,
+    };
+    await expect(
+      operator.dispatch({
+        kind: "prompt",
+        text: "inspect",
+        commandId: "bad-attachment-base64",
+        attachments: [{ ...base, dataBase64: "not base64" }],
+      }),
+    ).resolves.toMatchObject({ kind: "rejected" });
+    await expect(
+      operator.dispatch({
+        kind: "prompt",
+        text: "inspect",
+        commandId: "bad-attachment-digest",
+        attachments: [{ ...base, sha256: "0".repeat(64) }],
+      }),
+    ).resolves.toMatchObject({ kind: "rejected" });
     expect(calls).toBe(0);
   });
 
