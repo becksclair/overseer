@@ -80,24 +80,23 @@ description = "Build a private local Flatpak bundle; pass --version <SemVer>"
 run = "bun run package:flatpak:build"
 
 [tasks."daemon:dev"]
-description = "Run overseerd in this worktree on an explicitly selected port"
+description = "Run overseerd with checkout-isolated development defaults"
 run = '''
 set -eu
-: "${OVERSEER_PORT:?Set OVERSEER_PORT to a worktree-specific free port}"
-: "${OVERSEER_CONTROL_TOKEN:?Set OVERSEER_CONTROL_TOKEN}"
+eval "$(bun run scripts/dev-environment.ts)"
 : "${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
-export OVERSEER_PROJECT_DIR="$MISE_PROJECT_ROOT"
-export OVERSEER_DATABASE="${OVERSEER_DATABASE:-$MISE_PROJECT_ROOT/.overseer/overseer.sqlite}"
-bun run --cwd apps/control start
+echo "Starting overseerd for $OVERSEER_PROJECT_DIR on $OVERSEER_CONTROL_URL"
+cd apps/control
+bun --watch run src/main.ts
 '''
 
 [tasks."desktop:dev"]
-description = "Build and run the unpackaged Electron desktop against an explicit daemon URL"
+description = "Build and run Electron against this checkout's development daemon"
 run = '''
 set -eu
-: "${OVERSEER_CONTROL_URL:?Set OVERSEER_CONTROL_URL to this worktree's daemon websocket URL}"
-: "${OVERSEER_CONTROL_TOKEN:?Set OVERSEER_CONTROL_TOKEN}"
-bun run --cwd apps/desktop start -- --user-data-dir="$MISE_PROJECT_ROOT/.overseer/electron-dev"
+eval "$(bun run scripts/dev-environment.ts)"
+echo "Starting desktop for $OVERSEER_PROJECT_DIR against $OVERSEER_CONTROL_URL"
+bun run --cwd apps/desktop dev -- --user-data-dir="$MISE_PROJECT_ROOT/.overseer/electron-dev"
 '''
 
 [tasks."android:build"]

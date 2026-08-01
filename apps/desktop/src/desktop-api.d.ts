@@ -22,6 +22,7 @@ interface Window {
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     voice: { provider(): Promise<VoiceProvider> };
+    service: { health(): Promise<{ online: boolean }> };
     bubble: {
       enter(epoch: number): Promise<Availability>;
       exit(): Promise<Availability>;

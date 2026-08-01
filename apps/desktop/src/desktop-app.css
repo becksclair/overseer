@@ -104,6 +104,11 @@ button {
   font-size: 12px;
 }
 
+.status[data-online="true"] {
+  color: white;
+  background: var(--color-accent);
+}
+
 .eyebrow {
   font-weight: 700;
   letter-spacing: 0.08em;

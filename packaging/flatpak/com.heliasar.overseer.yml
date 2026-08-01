@@ -26,14 +26,10 @@ modules:
       - install -Dm755 overseer-flatpak /app/bin/overseer
       - install -Dm644 release/usr/share/applications/com.heliasar.overseer.desktop /app/share/applications/com.heliasar.overseer.desktop
       - install -Dm644 release/usr/share/metainfo/com.heliasar.overseer.metainfo.xml /app/share/metainfo/com.heliasar.overseer.metainfo.xml
-      - install -d /app/share/icons/hicolor/128x128/apps
-      - ffmpeg -hide_banner -loglevel error -i com.heliasar.overseer.png -vf scale=128:128 -frames:v 1 /app/share/icons/hicolor/128x128/apps/com.heliasar.overseer.png
+      - install -Dm644 release/usr/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png /app/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png
     sources:
       - type: dir
         path: ../../dist/release/flatpak-input
         dest: release
       - type: file
         path: overseer-flatpak
-      - type: file
-        path: ../../apps/android/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-        dest-filename: com.heliasar.overseer.png

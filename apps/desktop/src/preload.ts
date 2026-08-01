@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld("overseer", {
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),
   },
+  service: {
+    health: () => ipcRenderer.invoke("service-health"),
+  },
   bubble: {
     enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),
     exit: () => ipcRenderer.invoke("voice-bubble-exit"),

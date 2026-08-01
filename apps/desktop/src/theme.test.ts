@@ -43,6 +43,15 @@ describe("desktop light theme", () => {
     expect(css).not.toContain("outline: none");
   });
 
+  test("uses the accent treatment only for confirmed service availability", () => {
+    expect(ambientCss).toMatch(
+      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*rgb\(var\(--ui-primary-foreground\)\);[^}]*background:\s*rgb\(var\(--ui-primary\)\);/s,
+    );
+    expect(css).toMatch(
+      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*white;[^}]*background:\s*var\(--color-accent\);/s,
+    );
+  });
+
   test("keeps explicit late-result recovery visible and locally deduplicated", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();

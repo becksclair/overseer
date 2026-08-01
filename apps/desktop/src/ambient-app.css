@@ -82,6 +82,11 @@ select {
   font-weight: 600;
 }
 
+.status[data-online="true"] {
+  color: rgb(var(--ui-primary-foreground));
+  background: rgb(var(--ui-primary));
+}
+
 .app-chrome {
   display: flex;
   align-items: center;

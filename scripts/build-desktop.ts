@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -18,13 +18,13 @@ function run(command: string[]): void {
     throw new Error(`desktop build command failed (${result.exitCode}): ${command.join(" ")}`);
 }
 
-export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promise<void> {
-  const outputRoot = resolve(outputs.outputRoot);
-  const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
-  await Promise.all([
-    mkdir(outputRoot, { recursive: true }),
-    mkdir(rendererOutputRoot, { recursive: true }),
-  ]);
+export async function buildDesktopMainArtifacts(outputRootInput: string): Promise<void> {
+  const outputRoot = resolve(outputRootInput);
+  await mkdir(outputRoot, { recursive: true });
+  await copyFile(
+    resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),
+    resolve(outputRoot, "app-icon.png"),
+  );
   run([
     "bun",
     "build",
@@ -52,6 +52,13 @@ export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promi
     "--external=electron",
     `--outfile=${resolve(outputRoot, "bubble-preload.cjs")}`,
   ]);
+}
+
+export async function buildDesktopRendererArtifacts(
+  rendererOutputRootInput: string,
+): Promise<void> {
+  const rendererOutputRoot = resolve(rendererOutputRootInput);
+  await mkdir(rendererOutputRoot, { recursive: true });
   run([
     "bun",
     "build",
@@ -63,6 +70,13 @@ export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promi
     "--target=browser",
     `--outdir=${rendererOutputRoot}`,
   ]);
+}
+
+export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promise<void> {
+  const outputRoot = resolve(outputs.outputRoot);
+  const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
+  await buildDesktopMainArtifacts(outputRoot);
+  await buildDesktopRendererArtifacts(rendererOutputRoot);
 }
 
 if (import.meta.main) {

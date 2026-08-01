@@ -15,11 +15,13 @@ import {
   parseVoiceBubblePresentation,
   type VoiceBubblePresentation,
 } from "./voice-bubble-presentation.ts";
+import { permitsDevelopmentNavigation } from "./development-renderer-url.ts";
 
 export function installVoiceBubble(options: {
   desktopWindow: BrowserWindow;
   bundleRoot: string;
   sourceRoot: string;
+  developmentUrl?: string;
   onOwnerDestroyed(): void;
   onOwnerRendererGone(): void;
 }): void {
@@ -35,6 +37,7 @@ export function installVoiceBubble(options: {
     skipTaskbar: true,
     alwaysOnTop: true,
     focusable: false,
+    icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "bubble-preload.cjs"),
       contextIsolation: true,
@@ -86,9 +89,8 @@ export function installVoiceBubble(options: {
     event.sender.id === desktopWindow.webContents.id;
   const ownsBubble = (event: IpcMainInvokeEvent) => event.sender.id === bubbleWindow.webContents.id;
 
-  const trayIcon = nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#6658d8"/><circle cx="16" cy="16" r="6" fill="#fdfcfe"/></svg>').toString("base64")}`,
-  );
+  const trayIcon = nativeImage.createFromPath(path.join(bundleRoot, "app-icon.png"));
+  if (trayIcon.isEmpty()) throw new Error("Overseer tray icon is unavailable");
   const tray = new Tray(trayIcon.resize({ width: 22, height: 22 }));
   tray.setToolTip("Overseer voice");
   tray.setContextMenu(
@@ -220,7 +222,9 @@ export function installVoiceBubble(options: {
     });
   });
   bubbleWindow.webContents.once("did-finish-load", () => {
-    bubbleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+    bubbleWindow.webContents.on("will-navigate", (event, target) => {
+      if (!permitsDevelopmentNavigation(target, options.developmentUrl)) event.preventDefault();
+    });
     bubbleWindow.setOpacity(0);
     bubbleWindow.setIgnoreMouseEvents(true);
     bubbleWindow.showInactive();
@@ -230,5 +234,6 @@ export function installVoiceBubble(options: {
     }
     sendPresentation();
   });
-  void bubbleWindow.loadFile(path.join(sourceRoot, "bubble.html"));
+  if (options.developmentUrl) void bubbleWindow.loadURL(options.developmentUrl);
+  else void bubbleWindow.loadFile(path.join(sourceRoot, "bubble.html"));
 }

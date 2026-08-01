@@ -242,12 +242,18 @@ All tasks run from the `mise.toml` project root:
 | `mise run build`                                       | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                               |
 | `mise run release:build -- --version <SemVer>`         | Stages the unsigned Linux package-root payload below `dist/release/`; it never installs, enables services, signs, or publishes. See the [desktop packaging foundation](docs/architecture/desktop-packaging-foundation.md). |
 | `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable foreground Flatpak bundle below `dist/flatpak/`; it does not install, sign, publish, or create an Overseer distribution remote.                                                             |
-| `mise run daemon:dev`                                  | Requires `OVERSEER_PORT`, `OVERSEER_CONTROL_TOKEN`, and `OPENAI_API_KEY`; binds the explicit worktree-specific port and writes only the configured/worktree `.overseer` database.                                          |
-| `mise run desktop:dev`                                 | Requires the matching explicit `OVERSEER_CONTROL_URL` and token; builds and runs source Electron with a worktree-local `.overseer/electron-dev` profile.                                                                   |
+| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the daemon on source changes. Explicit `OVERSEER_*` values override those defaults.       |
+| `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
 | `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
 | `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
 | `mise run android:run`                                 | Requires exactly one unlocked ADB device; builds, installs, and launches `com.heliasar.overseer`, so this is an explicit external-device mutation.                                                                         |
 | `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                    |
+
+Desktop development keeps the production artifact path unchanged. Vite serves only the main and
+voice-bubble renderer pages in development: CSS updates through HMR, while imperative renderer
+module changes reload their page. Changes to Electron main or either preload rebuild the privileged
+bundle and restart Electron. A renderer or Electron restart may interrupt an active voice call;
+preserving a live call across arbitrary code replacement is not part of the development contract.
 
 Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. The source tree can stage an unsigned Linux package root and build a private installable Flatpak whose daemon exists only while its Electron foreground is open. Native package recipes, signing, publishing, private-remote updates, and public distribution remain absent.
 

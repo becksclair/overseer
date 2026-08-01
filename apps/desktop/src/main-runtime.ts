@@ -12,6 +12,10 @@ import { isCurrentControlRecord, permitsDesktopMedia } from "./desktop-host-poli
 import { installVoiceBubble } from "./voice-bubble-main.ts";
 import { desktopDeliveryRoute } from "./desktop-delivery-router.ts";
 import {
+  developmentRendererPage,
+  permitsDevelopmentNavigation,
+} from "./development-renderer-url.ts";
+import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryReceipt,
@@ -82,7 +86,7 @@ async function endVoiceAndCountErrors(window) {
   await window.webContents.executeJavaScript('document.querySelector("#start-session").click()');
   await waitForRenderer(
     window,
-    'document.querySelector("#connection-status")?.textContent === "Offline"',
+    'document.querySelector("#activity-label")?.textContent === "Ready"',
     15_000,
   );
   return await window.webContents.executeJavaScript("window.__overseerHarnessErrors.length");
@@ -127,7 +131,7 @@ async function runVoiceHarness(window) {
     `);
     await waitForRenderer(
       window,
-      'document.querySelector("#connection-status")?.textContent === "Voice connected"',
+      'document.querySelector("#activity-label")?.textContent === "listening"',
       20_000,
     );
     const connectedMs = Date.now() - startedAt;
@@ -931,6 +935,19 @@ function controlHttpBaseUrl() {
   return url;
 }
 
+async function controlHealth() {
+  try {
+    const response = await fetch(new URL("/health", controlHttpBaseUrl()), {
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!response.ok) return { online: false };
+    const body = await response.json();
+    return { online: body?.ok === true };
+  } catch {
+    return { online: false };
+  }
+}
+
 async function controlHttpRequest(endpointPath, options = {}) {
   const token = process.env.OVERSEER_CONTROL_TOKEN;
   if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
@@ -970,6 +987,7 @@ function createWindow() {
   const appPath = app.getAppPath();
   const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
   const bundleRoot = path.join(sourceRoot, "dist");
+  const developmentUrl = developmentRendererPage("renderer.html");
   const window = new BrowserWindow({
     width: 520,
     height: 720,
@@ -977,6 +995,7 @@ function createWindow() {
     minHeight: 600,
     show: !process.argv.includes("--spike") && !process.argv.includes("--voice-harness"),
     backgroundColor: "#f5f2f8",
+    icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "preload.cjs"),
       contextIsolation: true,
@@ -1005,6 +1024,7 @@ function createWindow() {
       desktopWindow: window,
       bundleRoot,
       sourceRoot,
+      developmentUrl: developmentRendererPage("bubble.html"),
       onOwnerDestroyed: () => {
         closeGemini(window.webContents.id);
         closeControl(window.webContents.id);
@@ -1016,7 +1036,9 @@ function createWindow() {
     });
   }
   window.webContents.once("did-finish-load", () => {
-    window.webContents.on("will-navigate", (event) => event.preventDefault());
+    window.webContents.on("will-navigate", (event, target) => {
+      if (!permitsDevelopmentNavigation(target, developmentUrl)) event.preventDefault();
+    });
     if (process.argv.includes("--voice-harness")) {
       void runVoiceHarness(window);
     } else if (process.argv.includes("--spike")) {
@@ -1046,7 +1068,8 @@ function createWindow() {
         });
     }
   });
-  void window.loadFile(path.join(sourceRoot, "renderer.html"));
+  if (developmentUrl) void window.loadURL(developmentUrl);
+  else void window.loadFile(path.join(sourceRoot, "renderer.html"));
 }
 
 ipcMain.handle("control-connect", async (event, bootstrap) => {
@@ -1319,6 +1342,7 @@ ipcMain.handle("control-disconnect", (event) => {
 ipcMain.handle("voice-provider", () => {
   return geminiCoordinator.publicConfiguration();
 });
+ipcMain.handle("service-health", () => controlHealth());
 
 ipcMain.handle("gemini-start", async (event, identity) => {
   return geminiCoordinator.start(event.sender, identity);

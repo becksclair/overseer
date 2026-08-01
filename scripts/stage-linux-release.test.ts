@@ -39,6 +39,7 @@ async function fixture() {
     bubbleStyles: join(input, "bubble-app.css"),
     spikeRunner: join(input, "spike-runner.js"),
     audioWorklet: join(input, "gemini-audio-worklet.js"),
+    appIcon: join(input, "app-icon.png"),
     daemonExecutable: join(input, "overseerd"),
     inputRegionNative: join(input, "electron-wayland-clickthrough.linux-x64-gnu.node"),
   };
@@ -139,6 +140,15 @@ describe("stageLinuxRelease", () => {
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/gemini-audio-worklet.js"), "utf8"),
+    ).toContain("fixture:");
+    expect(
+      await readFile(join(output, "usr/lib/overseer/app/dist/app-icon.png"), "utf8"),
+    ).toContain("fixture:");
+    expect(
+      await readFile(
+        join(output, "usr/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png"),
+        "utf8",
+      ),
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/share/applications/com.heliasar.overseer.desktop"), "utf8"),

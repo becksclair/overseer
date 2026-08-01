@@ -197,7 +197,7 @@ const bubbleClient = createVoiceBubbleClient({
   clearTimer: (timer) => window.clearTimeout(timer),
   onError: (error) => {
     if (!bubbleClient.active()) return;
-    setStatus(error instanceof Error ? error.message : "Voice bubble presentation failed");
+    setVoiceStatus(error instanceof Error ? error.message : "Voice bubble presentation failed");
     lifecycleTask = lifecycleTask.then(exitVoiceBubble).catch(showError);
   },
 });
@@ -565,8 +565,26 @@ async function loadSessionSettings() {
   sessionSettingsForm.hidden = false;
 }
 
-function setStatus(text: string) {
-  statusLabel.textContent = text;
+function setServiceStatus(online: boolean) {
+  statusLabel.textContent = online ? "Online" : "Offline";
+  statusLabel.dataset.online = String(online);
+}
+
+function setVoiceStatus(text: string) {
+  if (running) activityLabel.textContent = text;
+}
+
+let serviceHealthCheckPending = false;
+async function refreshServiceStatus() {
+  if (serviceHealthCheckPending) return;
+  serviceHealthCheckPending = true;
+  try {
+    setServiceStatus((await window.overseer.service.health()).online);
+  } catch {
+    setServiceStatus(false);
+  } finally {
+    serviceHealthCheckPending = false;
+  }
 }
 
 function setActivity(next: VoiceOrbActivity) {
@@ -1007,12 +1025,13 @@ window.overseer.control.onMessage((raw) => {
 
 window.overseer.control.onStatus(() => {
   lateOutcomeClient.rejectAll(new Error("Control disconnected before result recovery completed"));
+  void refreshServiceStatus();
   if (!running) return;
-  setStatus("Control disconnected");
+  setVoiceStatus("Control disconnected");
   if (voiceProvider === "gemini" && !controlReconnectTask) {
     identity = undefined;
     controlReconnectTask = startControl({ reconnect: true })
-      .then(() => setStatus("Voice connected"))
+      .then(() => setVoiceStatus("Voice connected"))
       .catch(async (error) => {
         showError(error);
         await stopSession();
@@ -1034,10 +1053,10 @@ window.overseer.gemini.onEvent((raw) => {
       reason?: string;
     };
     if (event.type === "ready") {
-      setStatus("Voice connected");
+      setVoiceStatus("Voice connected");
       setActivity("listening");
     } else if (event.type === "reconnecting") {
-      setStatus("Voice reconnecting…");
+      setVoiceStatus("Voice reconnecting…");
     } else if (event.type === "audio" && event.data && event.mimeType) {
       playGeminiAudio(event.mimeType, event.data);
     } else if (event.type === "input-transcript" && event.text) {
@@ -1375,7 +1394,11 @@ async function startGeminiMedia(currentIdentity: ControlIdentity) {
   });
   audioContext = new AudioContext();
   await audioContext.resume();
-  await audioContext.audioWorklet.addModule("./dist/gemini-audio-worklet.js");
+  const workletUrl =
+    location.protocol === "http:"
+      ? "/src/gemini-audio-worklet.ts"
+      : "./dist/gemini-audio-worklet.js";
+  await audioContext.audioWorklet.addModule(workletUrl);
   micAnalyser = audioContext.createAnalyser();
   micAnalyser.fftSize = 512;
   outputAnalyser = audioContext.createAnalyser();
@@ -1394,14 +1417,14 @@ async function startGeminiMedia(currentIdentity: ControlIdentity) {
   geminiCapture.port.addEventListener("message", (event: MessageEvent<ArrayBuffer>) => {
     if (!running || !geminiAudioGate.isCurrent(captureGeneration)) return;
     if (!geminiAudioGate.tryAcquire(captureGeneration)) {
-      setStatus("Voice audio backpressure");
+      setVoiceStatus("Voice audio backpressure");
       return;
     }
     const data = bytesToBase64(new Uint8Array(event.data));
     void window.overseer.gemini
       .sendAudio({ mimeType: "audio/pcm;rate=16000", data })
       .then((result) => {
-        if (!result.accepted && running) setStatus("Voice reconnecting…");
+        if (!result.accepted && running) setVoiceStatus("Voice reconnecting…");
       })
       .finally(() => {
         geminiAudioGate.release(captureGeneration);
@@ -1435,11 +1458,11 @@ async function startMedia() {
   channel = currentChannel;
   currentChannel.addEventListener("message", (event) => handleRealtime(String(event.data)));
   currentChannel.addEventListener("open", () => {
-    setStatus("Voice connected");
+    setVoiceStatus("Voice connected");
     setActivity("listening");
   });
   currentChannel.addEventListener("close", () => {
-    if (running) setStatus("Voice disconnected");
+    if (running) setVoiceStatus("Voice disconnected");
   });
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
   currentPeer.addEventListener("track", (event) => {
@@ -1511,7 +1534,6 @@ async function stopSession() {
   taskInput.disabled = true;
   startButton.textContent = "Start voice";
   interruptButton.disabled = true;
-  setStatus("Offline");
   setActivity("idle");
   await loadSessionCatalog().catch((error) => {
     sessionLibraryStatus.textContent =
@@ -1524,7 +1546,7 @@ async function stopSession() {
 function showError(error: unknown) {
   const message = error instanceof Error ? error.message : "Unexpected desktop error";
   entry("Error", message, "error");
-  setStatus("Needs attention");
+  setVoiceStatus("Needs attention");
 }
 
 async function toggleSession() {
@@ -1536,7 +1558,7 @@ async function toggleSession() {
   renderSessionCatalog();
   startButton.textContent = "End voice";
   interruptButton.disabled = false;
-  setStatus("Connecting…");
+  setVoiceStatus("Connecting…");
   orb.setState({ phase: "starting", activity: "thinking" });
   try {
     const resumeExisting = sessionSelection.mode === "resume";
@@ -1835,3 +1857,5 @@ type VoiceHarnessWindow = Window & {
 
 setActivity("idle");
 taskInput.disabled = true;
+void refreshServiceStatus();
+window.setInterval(() => void refreshServiceStatus(), 2_000);

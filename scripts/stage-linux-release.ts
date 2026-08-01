@@ -41,6 +41,7 @@ export interface LinuxReleaseInputs {
   bubbleStyles: string;
   spikeRunner: string;
   audioWorklet: string;
+  appIcon: string;
   daemonExecutable: string;
   electronRuntime: string;
   inputRegionNative: string;
@@ -134,6 +135,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     requireFile(inputs.bubbleStyles, "voice bubble renderer styles"),
     requireFile(inputs.spikeRunner, "desktop spike runner"),
     requireFile(inputs.audioWorklet, "desktop Gemini audio worklet"),
+    requireFile(inputs.appIcon, "application icon"),
     requireFile(inputs.daemonExecutable, "daemon executable"),
     requireDirectory(inputs.electronRuntime, "Electron runtime"),
     requireFile(join(inputs.electronRuntime, "electron"), "Electron executable"),
@@ -168,6 +170,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     await copyFile(inputs.bubbleStyles, join(appRoot, "dist/bubble-app.css"), 0o644);
     await copyFile(inputs.spikeRunner, join(appRoot, "dist/spike-runner.js"), 0o644);
     await copyFile(inputs.audioWorklet, join(appRoot, "dist/gemini-audio-worklet.js"), 0o644);
+    await copyFile(inputs.appIcon, join(appRoot, "dist/app-icon.png"), 0o644);
     await writeFile(
       join(appRoot, "package.json"),
       `${JSON.stringify({ name: "@overseer/desktop-release", version: inputs.version, private: true, main: "main.cjs", desktopName: `${APP_ID}.desktop` }, null, 2)}\n`,
@@ -197,6 +200,11 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     await copyFile(
       join(inputs.metadataRoot, `${APP_ID}.metainfo.xml`),
       join(temporary, `usr/share/metainfo/${APP_ID}.metainfo.xml`),
+      0o644,
+    );
+    await copyFile(
+      inputs.appIcon,
+      join(temporary, `usr/share/icons/hicolor/512x512/apps/${APP_ID}.png`),
       0o644,
     );
     await mkdir(join(temporary, "usr/bin"), { recursive: true });
@@ -361,6 +369,7 @@ async function buildAndStage(args: string[]) {
       bubbleStyles: join(buildRoot, "renderer/bubble-app.css"),
       spikeRunner: join(buildRoot, "renderer/spike-runner.js"),
       audioWorklet: join(buildRoot, "renderer/gemini-audio-worklet.js"),
+      appIcon: join(buildRoot, "app-icon.png"),
       daemonExecutable: join(buildRoot, "overseerd"),
       electronRuntime: join(projectRoot, "apps/desktop/node_modules/electron/dist"),
       inputRegionNative: inputRegionSnapshot,
