@@ -6,6 +6,7 @@ name = "overseer"
 script = '''
 set -eu
 cd "$CODEX_WORKTREE_PATH"
+mise trust --yes "$CODEX_WORKTREE_PATH/mise.toml"
 mise run bootstrap
 '''
 
