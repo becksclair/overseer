@@ -1,4 +1,4 @@
-import { androidEnrollmentQrSchema } from "../packages/protocol/src/index.ts";
+import { renderEnrollmentQr } from "../apps/control/src/enrollment-qr.ts";
 
 const [origin, ...labelParts] = process.argv.slice(2);
 const displayName = labelParts.join(" ").trim() || "Bex's Android";
@@ -25,19 +25,4 @@ const response = await fetch(new URL("/v1/android/enrollment-tickets", canonical
 });
 if (!response.ok) throw new Error(`Enrollment ticket request failed with HTTP ${response.status}`);
 const result = (await response.json()) as { payload?: unknown; expiresAt?: unknown };
-const payload = androidEnrollmentQrSchema.parse(JSON.parse(String(result.payload)));
-const encoder = Bun.spawn(
-  outputPath
-    ? ["qrencode", "-t", "PNG", "-s", "10", "-m", "4", "-o", outputPath]
-    : ["qrencode", "-t", "UTF8", "-o", "-"],
-  {
-    stdin: "pipe",
-    stdout: "inherit",
-    stderr: "inherit",
-  },
-);
-encoder.stdin.write(JSON.stringify(payload));
-encoder.stdin.end();
-if ((await encoder.exited) !== 0) throw new Error("qrencode failed");
-if (outputPath) console.log(`Enrollment QR image: ${outputPath}`);
-console.log(`Enrollment QR expires at ${payload.expiresAt}`);
+await renderEnrollmentQr(String(result.payload), outputPath);

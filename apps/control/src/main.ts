@@ -7,6 +7,13 @@ import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
+import {
+  canonicalEnrollmentOrigin,
+  detectEnrollmentOrigin,
+  enrollmentTicketRequest,
+  parseEnrollmentQrArgs,
+  renderEnrollmentQr,
+} from "./enrollment-qr.ts";
 
 function required(name: string): string {
   const value = process.env[name];
@@ -29,6 +36,7 @@ function bearerMatches(request: Request, expected: string): boolean {
 }
 
 export async function main(): Promise<void> {
+  const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
   const directory = process.env.OVERSEER_PROJECT_DIR ?? "/home/bex/projects/overseer";
   const operators = createOpenCodeOperatorManager(
     process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
@@ -91,6 +99,21 @@ export async function main(): Promise<void> {
     onError: () => console.error("overseerd background operation failed"),
   });
   handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;
+
+  if (enrollmentQr) {
+    const origin = enrollmentQr.origin
+      ? canonicalEnrollmentOrigin(enrollmentQr.origin)
+      : process.env.OVERSEER_PUBLIC_ORIGIN
+        ? canonicalEnrollmentOrigin(process.env.OVERSEER_PUBLIC_ORIGIN)
+        : await detectEnrollmentOrigin(
+            runtime.server.hostname ?? process.env.OVERSEER_HOST ?? "127.0.0.1",
+            runtime.port ?? Number(process.env.OVERSEER_PORT ?? "8787"),
+          );
+    const issued = ledger.createAndroidEnrollmentTicket(
+      enrollmentTicketRequest(origin, enrollmentQr.displayName),
+    );
+    await renderEnrollmentQr(issued.payload);
+  }
 
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   const stop = async () => {

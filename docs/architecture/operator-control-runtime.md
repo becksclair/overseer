@@ -209,6 +209,14 @@ bun run spike:opencode-question
 bun run spike:desktop-steering
 ```
 
+For local Android pairing, the daemon can mint and render one standard enrollment QR from its existing ledger while it starts serving:
+
+```bash
+OPENAI_API_KEY=... OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start -- --qr https://host.tailnet.ts/ "Bex phone"
+```
+
+Omit the origin to use `OVERSEER_PUBLIC_ORIGIN`, or a single unambiguous Tailscale Serve HTTPS handler proxying the daemon's loopback host and port; ambiguous or missing discovery fails closed. When omitted, the label is a generated adjective/noun pair. The terminal uses `qrencode` UTF8 output by default; set `OVERSEER_ENROLLMENT_QR_OUTPUT=/path/enrollment.png` for PNG output. The authenticated `android:enroll:qr` helper remains available for remote ticket issuance.
+
 The retained live validation bound the persisted operator thread and observed, in order:
 
 ```text
