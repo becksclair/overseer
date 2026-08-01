@@ -246,7 +246,7 @@ All tasks run from the `mise.toml` project root:
 | `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
 | `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
 | `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
-| `mise run android:run`                                 | Requires exactly one unlocked ADB device; builds, installs, and launches `com.heliasar.overseer`, so this is an explicit external-device mutation.                                                                         |
+| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds once, then installs and launches `com.heliasar.overseer` on every connected device. Any unauthorized/offline device or per-device failure makes the task fail.  |
 | `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                    |
 
 Desktop development keeps the production artifact path unchanged. Vite serves only the main and
@@ -254,6 +254,10 @@ voice-bubble renderer pages in development: CSS updates through HMR, while imper
 module changes reload their page. Changes to Electron main or either preload rebuild the privileged
 bundle and restart Electron. A renderer or Electron restart may interrupt an active voice call;
 preserving a live call across arbitrary code replacement is not part of the development contract.
+
+The header `Online`/`Offline` badge reports `overseerd` health, independently of voice-session or
+control-WebSocket state. Confirmed availability uses the application accent; voice lifecycle copy
+belongs to the central activity label.
 
 Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. The source tree can stage an unsigned Linux package root and build a private installable Flatpak whose daemon exists only while its Electron foreground is open. Native package recipes, signing, publishing, private-remote updates, and public distribution remain absent.
 

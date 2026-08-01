@@ -26,6 +26,10 @@ The emulator screenshot confirms the orb remains centered within the Android voi
 
 The combined source/implementation images were used to judge the requested component detail. The final contour is attached directly to the shader's live visible radius, with no wrapper padding. Its cool-violet edge and restrained gray-violet shadow follow radius changes, drift, breathing, and output expansion. The final desktop comparison normalizes both orb crops to the same component size. A focused crop was required because the requested fidelity concerns a subcomponent rather than full-screen layout.
 
+## Application identity
+
+`assets/branding/overseer-orb-icon.png` is the canonical 512 x 512 transparent application asset. The orb is optically centered and fills the square with only the edge clearance needed to preserve its contour and lower shadow; it is not re-cropped from a launcher derivative. Desktop main/floating windows, the tray, staged package root, hicolor installation, and Flatpak metadata consume this asset. Android legacy, round, and adaptive-foreground density resources are generated from the same source so launcher treatment remains consistent across platforms.
+
 ## Required fidelity surfaces
 
 - Fonts and typography: passed. The responsive reflow preserves existing type sizes, weights, and hierarchy without truncating visible controls.
@@ -59,6 +63,7 @@ No actionable P0, P1, or P2 visual mismatch remains for the requested orb treatm
 - The host-provided in-app preview measured 595 px wide with `scrollWidth` 595 px, a fully contained composer, the intended two-row narrow header, and no console warnings or errors.
 - @Browser reported three console entries and no warnings or errors.
 - Shared orb state and presentation tests passed.
+- Canonical icon metadata, Android density coverage, desktop runtime/tray wiring, and Linux/Flatpak staging tests passed.
 - Full repository check, desktop build, and native Android build passed.
 
 ## Follow-up polish

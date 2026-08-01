@@ -31,8 +31,9 @@ below is the first format-specific lane.
 The daemon binary is package input, but no systemd user unit is shipped yet. The current daemon's
 release environment, credential/enrollment ownership, and production endpoint defaults belong to
 later runtime and security slices; a unit cannot be enabled safely before those contracts are
-frozen. The desktop and AppStream metadata already use the frozen application ID, while icon files
-remain owned by the parallel identity lane. AppStream metadata uses the approved canonical public
+frozen. Desktop runtime, tray, package-root, hicolor installation, Flatpak metadata, and Android
+launcher resources now derive from the canonical transparent orb asset at
+`assets/branding/overseer-orb-icon.png`. AppStream metadata uses the approved canonical public
 homepage at `https://heliasar.com/projects/overseer/`.
 
 ## Private Flatpak foreground mode
@@ -61,6 +62,8 @@ permission gate remains authoritative for the local renderer. Provider and OpenC
 must be explicitly present in the launch environment; the generated loopback control token stays
 in the launcher, daemon, and Electron main process and is never exposed to renderer JavaScript.
 
-The build reuses the existing Android launcher image only as the currently checked-in application
-identity asset. Public distribution, Flathub, signing, update infrastructure, optional native
-companion mode, and final cross-platform identity production remain separate work.
+The build stages the canonical orb asset into the Electron runtime and the standard hicolor icon
+location; the Flatpak manifest installs that staged icon. Android keeps generated density-specific
+legacy, round, and adaptive-foreground resources from the same centered, near-unpadded source.
+Public distribution, Flathub, signing, update infrastructure, and optional native companion mode
+remain separate work.
