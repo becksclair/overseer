@@ -13,7 +13,10 @@
     "@capacitor/android": "8.4.2",
     "@capacitor/core": "8.4.2",
     "@overseer/protocol": "workspace:*",
-    "@overseer/provider-gemini": "workspace:*"
+    "@overseer/provider-gemini": "workspace:*",
+    "@overseer/ui": "workspace:*",
+    "react": "latest",
+    "react-dom": "latest"
   },
   "devDependencies": {
     "@capacitor/cli": "8.4.2",

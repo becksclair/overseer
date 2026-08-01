@@ -1,4 +1,4 @@
-import type { VoiceOrbActivity, VoiceOrbAudioBands } from "./voice-orb.ts";
+import type { VoiceOrbActivity, VoiceOrbAudioBands } from "@overseer/ui";
 
 export interface VoiceBubblePresentation {
   epoch: number;

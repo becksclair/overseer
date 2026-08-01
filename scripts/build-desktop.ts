@@ -56,6 +56,7 @@ export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promi
     "bun",
     "build",
     "apps/desktop/src/desktop-app.ts",
+    "apps/desktop/src/desktop-shell.tsx",
     "apps/desktop/src/bubble-app.ts",
     "apps/desktop/src/spike-runner.ts",
     "apps/desktop/src/gemini-audio-worklet.ts",

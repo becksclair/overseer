@@ -8,6 +8,7 @@
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
+    <link rel="stylesheet" href="./dist/desktop-shell.css" />
     <link rel="stylesheet" href="./dist/desktop-app.css" />
   </head>
   <body>
@@ -17,6 +18,7 @@
           <strong>Overseer</strong>
           <span class="status" id="connection-status">Offline</span>
         </div>
+        <div id="app-chrome-root"></div>
         <div class="session-actions">
           <button class="button" id="interrupt-speech" type="button" disabled>Stop speech</button>
           <button class="button button--primary" id="start-session" type="button">
@@ -32,6 +34,7 @@
             <h2 id="session-library-title">Voice sessions</h2>
           </div>
           <button class="button" id="new-session" type="button">New</button>
+          <button class="panel-close" data-close-panel type="button">Close</button>
         </div>
         <p class="session-library__status" id="session-library-status" aria-live="polite">
           Loading sessions…
@@ -73,6 +76,7 @@
             <h2>Defaults for new sessions</h2>
           </div>
           <span class="settings-status" id="settings-status">Loading…</span>
+          <button class="panel-close" data-close-panel type="button">Close</button>
         </div>
         <form id="defaults-settings-form" class="settings-form" hidden>
           <label
@@ -175,6 +179,7 @@
         </form>
       </dialog>
     </main>
+    <script type="module" src="./dist/desktop-shell.js"></script>
     <script type="module" src="./dist/desktop-app.js"></script>
     <script type="module" src="./dist/spike-runner.js"></script>
   </body>

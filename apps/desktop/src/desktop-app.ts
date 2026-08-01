@@ -1,5 +1,6 @@
 import "./desktop-app.css";
-import "./voice-orb.css";
+import "./ambient-app.css";
+import "@overseer/ui/voice-orb.css";
 import type {
   EventEnvelope,
   SessionCatalogItem,
@@ -33,7 +34,7 @@ import {
   createDesktopCommand,
   type ControlIdentity,
 } from "./desktop-state.ts";
-import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "./voice-orb.ts";
+import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
@@ -80,6 +81,7 @@ const denyButton = element<HTMLButtonElement>("#approval-deny");
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
   element("#orb-host"),
 );
+orb.setState({ phase: "active", activity: "idle" });
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const sessionSettingsForm = element<HTMLFormElement>("#session-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
@@ -570,7 +572,7 @@ function setStatus(text: string) {
 function setActivity(next: VoiceOrbActivity) {
   activity = next;
   activityLabel.textContent = running ? next : "Ready";
-  orb.setState({ phase: running ? "active" : "inactive", activity: next });
+  orb.setState({ phase: "active", activity: running ? next : "idle" });
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
 }
 

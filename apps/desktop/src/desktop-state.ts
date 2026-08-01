@@ -4,7 +4,7 @@ import {
   type OwningClientSession,
   type Provider,
 } from "@overseer/protocol";
-import type { VoiceOrbActivity } from "./voice-orb.ts";
+import type { VoiceOrbActivity } from "@overseer/ui";
 
 export type ControlIdentity = Pick<OwningClientSession, "sessionId" | "connectionEpoch">;
 

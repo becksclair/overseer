@@ -33,6 +33,8 @@ async function fixture() {
     bubbleHtml: join(input, "bubble.html"),
     rendererBundle: join(input, "desktop-app.js"),
     rendererStyles: join(input, "desktop-app.css"),
+    rendererShellBundle: join(input, "desktop-shell.js"),
+    rendererShellStyles: join(input, "desktop-shell.css"),
     bubbleBundle: join(input, "bubble-app.js"),
     bubbleStyles: join(input, "bubble-app.css"),
     spikeRunner: join(input, "spike-runner.js"),
@@ -119,6 +121,12 @@ describe("stageLinuxRelease", () => {
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/desktop-app.css"), "utf8"),
+    ).toContain("fixture:");
+    expect(
+      await readFile(join(output, "usr/lib/overseer/app/dist/desktop-shell.js"), "utf8"),
+    ).toContain("fixture:");
+    expect(
+      await readFile(join(output, "usr/lib/overseer/app/dist/desktop-shell.css"), "utf8"),
     ).toContain("fixture:");
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/bubble-app.css"), "utf8"),

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { resolveVoiceOrbState } from "./voice-orb.ts";
+import { resolveVoiceOrbState } from "@overseer/ui";
 
 describe("resolveVoiceOrbState", () => {
   test("maps inactive, starting, listening, thinking, and speaking states", () => {

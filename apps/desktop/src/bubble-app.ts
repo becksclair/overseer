@@ -1,6 +1,6 @@
 import "./bubble-app.css";
-import "./voice-orb.css";
-import { VoiceOrb } from "./voice-orb.ts";
+import "@overseer/ui/voice-orb.css";
+import { VoiceOrb } from "@overseer/ui";
 import { collectBubbleHitRegions } from "./voice-bubble-regions.ts";
 
 const text = document.querySelector<HTMLElement>("#bubble-text");

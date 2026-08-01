@@ -47,6 +47,7 @@ import {
   openAiTerminalResultWasSpoken,
 } from "./openai-recovery.ts";
 import "./style.css";
+import "./ambient-app.css";
 import {
   type ClientDelivery,
   type GeminiControlServerMessage,
@@ -55,6 +56,8 @@ import {
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
+import { VoiceOrb, type VoiceOrbActivity } from "@overseer/ui";
+import "@overseer/ui/voice-orb.css";
 
 type EnrollmentStatus = {
   enrolled: boolean;
@@ -132,6 +135,10 @@ const activity = $("#activity");
 const workStatusLabel = $("#work-status");
 const orb = $("#orb") as HTMLButtonElement;
 const orbLabel = $("#orb-label");
+const voiceOrb = new VoiceOrb({ size: 148, label: "Overseer voice activity" }).mount(
+  $("#android-orb-host"),
+);
+voiceOrb.setState({ phase: "active", activity: "idle" });
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
 const endButton = $("#end") as HTMLButtonElement;
@@ -523,6 +530,11 @@ function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "
   document.documentElement.dataset.activity = value;
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
   orbLabel.textContent = running ? (value === "speaking" ? "Speaking" : "Live") : "Start";
+  const orbActivity: VoiceOrbActivity = value === "connecting" ? "thinking" : value;
+  voiceOrb.setState({
+    phase: running && value === "connecting" ? "starting" : "active",
+    activity: orbActivity,
+  });
   const states = window.overseerAndroidAcceptance?.states;
   if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }

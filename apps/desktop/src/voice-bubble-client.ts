@@ -1,5 +1,5 @@
 import { createBoundedLatestPublisher } from "./bounded-latest-publisher.ts";
-import type { VoiceOrbActivity, VoiceOrbAudioBands } from "./voice-orb.ts";
+import type { VoiceOrbActivity, VoiceOrbAudioBands } from "@overseer/ui";
 
 interface BubbleApi {
   enter(epoch: number): Promise<{ available: boolean; reason?: string }>;

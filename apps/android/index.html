@@ -10,10 +10,13 @@
     <main id="app">
       <header class="page-header">
         <div>
-          <p class="eyebrow">OVERSEER / ANDROID</p>
+          <p class="eyebrow">OVERSEER</p>
           <h1>Voice</h1>
         </div>
-        <span id="connection" class="status-pill">Offline</span>
+        <div class="page-header__actions">
+          <span id="connection" class="status-pill">Offline</span>
+          <div id="app-chrome-root"></div>
+        </div>
       </header>
 
       <section id="enrollment" class="panel enrollment" hidden>
@@ -31,7 +34,7 @@
           </select>
         </label>
         <button id="orb" class="orb" type="button" aria-label="Start voice session">
-          <span class="orb__core"></span>
+          <span id="android-orb-host"></span>
           <span id="orb-label">Start</span>
         </button>
         <p id="activity" aria-live="polite">Ready</p>
@@ -50,6 +53,9 @@
             <p>New thread by default; exact history on resume.</p>
           </div>
           <div class="section-actions">
+            <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
+              Close
+            </button>
             <button id="delete-all-sessions" class="danger" type="button" disabled>
               Delete all
             </button>
@@ -88,11 +94,13 @@
 
       <details id="settings-panel" class="panel" hidden>
         <summary>Voice defaults &amp; device</summary>
+        <button class="panel-close" data-close-panel type="button">Close</button>
         <div id="settings"></div>
         <button id="revoke" class="danger" type="button">Revoke this phone</button>
       </details>
       <p id="result" role="status" aria-live="polite"></p>
     </main>
+    <script type="module" src="/src/android-shell.tsx"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

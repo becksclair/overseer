@@ -8,6 +8,7 @@
     { "path": "./packages/provider-openai" },
     { "path": "./packages/protocol" },
     { "path": "./packages/session-core" },
-    { "path": "./packages/opencode-operator" }
+    { "path": "./packages/opencode-operator" },
+    { "path": "./packages/ui" }
   ]
 }

@@ -35,6 +35,8 @@ export interface LinuxReleaseInputs {
   bubbleHtml: string;
   rendererBundle: string;
   rendererStyles: string;
+  rendererShellBundle: string;
+  rendererShellStyles: string;
   bubbleBundle: string;
   bubbleStyles: string;
   spikeRunner: string;
@@ -126,6 +128,8 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     requireFile(inputs.bubbleHtml, "voice bubble renderer HTML"),
     requireFile(inputs.rendererBundle, "desktop renderer bundle"),
     requireFile(inputs.rendererStyles, "desktop renderer styles"),
+    requireFile(inputs.rendererShellBundle, "desktop shell bundle"),
+    requireFile(inputs.rendererShellStyles, "desktop shell styles"),
     requireFile(inputs.bubbleBundle, "voice bubble renderer bundle"),
     requireFile(inputs.bubbleStyles, "voice bubble renderer styles"),
     requireFile(inputs.spikeRunner, "desktop spike runner"),
@@ -158,6 +162,8 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     await copyFile(inputs.bubbleHtml, join(appRoot, "bubble.html"), 0o644);
     await copyFile(inputs.rendererBundle, join(appRoot, "dist/desktop-app.js"), 0o644);
     await copyFile(inputs.rendererStyles, join(appRoot, "dist/desktop-app.css"), 0o644);
+    await copyFile(inputs.rendererShellBundle, join(appRoot, "dist/desktop-shell.js"), 0o644);
+    await copyFile(inputs.rendererShellStyles, join(appRoot, "dist/desktop-shell.css"), 0o644);
     await copyFile(inputs.bubbleBundle, join(appRoot, "dist/bubble-app.js"), 0o644);
     await copyFile(inputs.bubbleStyles, join(appRoot, "dist/bubble-app.css"), 0o644);
     await copyFile(inputs.spikeRunner, join(appRoot, "dist/spike-runner.js"), 0o644);
@@ -349,6 +355,8 @@ async function buildAndStage(args: string[]) {
       bubbleHtml: join(projectRoot, "apps/desktop/bubble.html"),
       rendererBundle: join(buildRoot, "renderer/desktop-app.js"),
       rendererStyles: join(buildRoot, "renderer/desktop-app.css"),
+      rendererShellBundle: join(buildRoot, "renderer/desktop-shell.js"),
+      rendererShellStyles: join(buildRoot, "renderer/desktop-shell.css"),
       bubbleBundle: join(buildRoot, "renderer/bubble-app.js"),
       bubbleStyles: join(buildRoot, "renderer/bubble-app.css"),
       spikeRunner: join(buildRoot, "renderer/spike-runner.js"),
