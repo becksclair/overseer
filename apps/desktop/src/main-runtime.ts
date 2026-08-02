@@ -1585,10 +1585,16 @@ ipcMain.handle("attachments-pick", async (event, request) => {
   });
   if (selected.canceled) return { available: true };
   const files = await Promise.all(
-    selected.filePaths.map(async (filePath) => ({ filePath, details: await stat(filePath) })),
+    selected.filePaths.map(async (filePath) => ({
+      filePath,
+      details: await stat(filePath),
+    })),
   );
   const selectionError = attachmentSelectionError(
-    files.map(({ details }) => ({ size: details.size, isFile: details.isFile() })),
+    files.map(({ details }) => ({
+      size: details.size,
+      isFile: details.isFile(),
+    })),
     { count: request.existingCount, sizeBytes: request.existingSizeBytes },
   );
   if (selectionError) return { available: false, reason: selectionError };
