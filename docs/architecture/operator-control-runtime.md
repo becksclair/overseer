@@ -12,6 +12,8 @@
 - client-owned Gemini Live transport with a strict normalized lifecycle/tool bridge on the authenticated control socket;
 - commit-before-publication command handling and session-scoped event fanout;
 - durable client acknowledgement cursors and explicit history deletion;
+- authenticated streaming attachment upload/removal with transactional task admission;
+- admin-only enrollment QR issuance, active-device listing, and device revocation;
 - one daemon-wide OpenCode operator task at a time, routed through the active voice session's recorded exclusive thread.
 
 The implemented entrypoint creates and verifies a brand-new OpenCode thread when a voice session is created, stores its exclusive binding in SQLite, and resumes only the exact recorded binding. Restart recovery rebinds the thread recorded for the active or settling task. Deterministic tests and the disposable live binding harness prove two sessions/two threads, ordered task loops, exact resume after runtime and ledger reopen, fail-closed duplicate/unknown/missing bindings, and cleanup. Daemon/core Reset generations, coupled confirmed deletion, desktop and owning-device Android lifecycle UI, deterministic ContextSnapshot capture/restore, OpenAI startup-context delivery, Gemini silent fresh-call reconstruction, initial delegation/call identity, active same-delegation steering, bounded normalized voice-update delivery/UI, and explicit late-result recovery are implemented. Automatic late-result relevance evaluation and conversational re-entry remain deferred.
@@ -216,6 +218,8 @@ OPENAI_API_KEY=... OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start -
 ```
 
 Omit the origin to use `OVERSEER_PUBLIC_ORIGIN`, or a single unambiguous Tailscale Serve HTTPS handler proxying the daemon's loopback host and port; ambiguous or missing discovery fails closed. When omitted, the label is a generated adjective/noun pair. The bundled JavaScript renderer writes UTF8 terminal output by default; set `OVERSEER_ENROLLMENT_QR_OUTPUT=/path/enrollment.png` for PNG output. The authenticated `android:enroll:qr` helper remains available for remote ticket issuance.
+
+The same ticket authority is exposed to the desktop through admin-authenticated `POST /v1/android/enrollment-qr`. Active-device listing and generic revocation are also admin-only. An enrolled Android credential can revoke only itself through `DELETE /v1/android/devices/self`; it cannot use the generic device-ID route. Electron main retains the admin token and the renderer receives only strict QR/device response shapes through typed IPC.
 
 The retained live validation bound the persisted operator thread and observed, in order:
 

@@ -1,4 +1,4 @@
-# Voice-first Overseer Composer Bottom Alignment Design QA
+# Voice-first Overseer Desktop Design QA
 
 ## Evidence
 
@@ -49,7 +49,7 @@ The final focused crops place each supplied source beside its implementation at 
 
 ## Required fidelity surfaces
 
-- Fonts and typography: passed. Existing Inter/system typography is preserved. The brand, status, and Browse label are vertically centered as complete rendered line boxes; the orb state and single voice action retain stronger hierarchy.
+- Fonts and typography: passed for the captured voice-first shell. Inter Variable is now bundled and weight 500 is the application default, including shared menus, selects, buttons, and dialogs. The brand, status, and Browse label are vertically centered as complete rendered line boxes; the orb state and single voice action retain stronger hierarchy.
 - Spacing and layout rhythm: passed. The header is approximately 56 CSS px with symmetric padding and one shared content centerline. The one-line composer is 4 CSS px shorter, while its controls retain equal 32 px visible geometry, one bottom baseline, and an inset within 16 CSS px of the composer edge. The drawer's title-height chrome and internal divider are removed, and the grip has visually equal 8 px padding above and below. Both required viewports remain stable.
 - Colors and visual tokens: passed. The implementation uses Overseer's existing violet primary, neutral surfaces, borders, muted foreground, focus, and destructive tokens.
 - Image quality and asset fidelity: passed. The shared shader orb remains sharp, and composer controls retain the established Lucide icon family. The obsolete drawer icons were removed rather than replaced with approximations; the grip is a standard native sheet affordance.
@@ -66,6 +66,7 @@ The final focused crops place each supplied source beside its implementation at 
 - The final native renderer check reported `compactHeader: true`, `headerVerticallyAligned: true`, `controlsBottomAligned: true`, `controlsNearComposerBottom: true`, `compactComposer: true`, `minimalDrawerChrome: true`, `balancedHandlePadding: true`, and `expandedTouchTarget: true` at both viewports. It measured 8.92 CSS px above and 8.25 CSS px below the grip; a point 6 px outside the visible 32 px composer circle still resolves to its button.
 - Click and keyboard activation still toggle the drawer; pointer dragging tracks the sheet continuously and snaps open or closed after crossing the midpoint.
 - The Android production web bundle passed after moving voice lifecycle to one control, increasing the shared orb to 260 px, and placing text chat in the same bottom-drawer model. A physical-device install was not performed because this task did not authorize replacing the installed app.
+- The subsequent device-management implementation adds a responsive Devices slide-over and AlertDialog, but those surfaces were not part of this earlier drawer capture set. Their component, interaction, responsive CSS, and production-build checks passed; fresh 520 x 720 and 420 x 600 screenshots remain separate visual evidence rather than being inferred from these images.
 
 ## Comparison history
 
@@ -84,8 +85,9 @@ No actionable P0, P1, or P2 mismatch remains for the requested composer control 
 
 ## Verification
 
-- Full repository format check, lint, typecheck, and 405-test suite passed.
+- The original drawer closeout passed 405 tests. The later attachment, device-management, Inter, and shared-select closeout passed the full 424-test suite.
 - Desktop and Android production builds passed.
+- The native Android debug APK build passed after the self-revocation endpoint change.
 - Native Electron interaction captures passed at 520 x 720 and 420 x 600.
 
 ## Follow-up polish

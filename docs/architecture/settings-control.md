@@ -41,7 +41,7 @@ No setting is model-visible prompt content. Credentials, configuration content, 
 
 ## Client behavior
 
-The desktop exposes all provider-native defaults and, while a call is active, a separate current-session audio form. It shows revision, pending, applied, conflict, and error state. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings responses.
+The desktop exposes all provider-native defaults and, while a call is active, a separate current-session audio form. It shows revision, pending, applied, conflict, and error state. Every select is presented through the shared Radix/shadcn-style control while retaining the existing native value/event bridge. The same settings surface includes a **Manage devices** row that opens the separate admin device panel; device enrollment/revocation does not become part of the versioned voice-settings document. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings and device-management responses.
 
 The foreground Android client exposes the same four default controls from the shared capability contract over its authenticated Tailnet HTTPS connection. Its native bridge injects the Keystore-protected per-device credential without returning it to WebView JavaScript, parses structured daemon responses, and restricts commands to typed allowlisted operations. The same authenticated native boundary owns the control WebSocket and OpenAI signaling while the WebView owns foreground WebRTC media and the rendered controls.
 

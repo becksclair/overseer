@@ -2,7 +2,7 @@
 
 Overseer’s desktop and Android renderers use the same semantic light-theme vocabulary while keeping platform layout rules local to each client. The theme is intentionally blue-violet: the desktop voice orb remains the identity anchor, and surrounding surfaces use warm neutral canvas, muted lavender elevation, dark plum text, hairline borders, and a restrained violet action accent.
 
-The current ambient layout is deliberately sparse: primary voice controls stay prominent, secondary configuration lives behind Browse, the composer remains anchored, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main orb remains exactly 260 px and horizontally centered; the floating and Android surfaces retain their intentional 240 px and 148 px sizes.
+The current ambient layout is deliberately voice-first: the centered orb and one start/stop action are primary, secondary configuration lives behind Browse, and text chat occupies a draggable bottom drawer only when needed. The composer is bottom-pinned inside that drawer, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main and Android orbs are 260 px; the floating surface remains intentionally 240 px.
 
 All three clients mount the same Codex-derived animated orb. Its contour is flush to the live shader/fallback geometry rather than a padded wrapper, and the shared lower shadow is a restrained 3–4 px blurred band rather than an elevated halo. The same orb rendering is also the canonical application identity asset for desktop runtime/tray/package surfaces and Android launcher resources. Detailed visual evidence and resolved mismatches are recorded in [`design-qa.md`](../../design-qa.md).
 
@@ -13,7 +13,9 @@ ending Electron, and a tray left-click restores and focuses that window. The tra
 **Show Overseer**, the separate voice-bubble actions, and **Quit Overseer** so hiding and explicit
 shutdown remain unambiguous.
 
-The reusable token families are `--color-*`, `--shadow-*`, and `--radius-*`. Both clients keep the same core canvas, surface, text, border, accent, shadow, and radius token names; platform-specific interaction states may extend that core. Desktop owns its values in `apps/desktop/src/desktop-app.css`, and Android owns its values in `apps/android/src/style.css`. This duplication is deliberate: neither renderer imports the other at runtime and no shared runtime or packaging contract is required for visual parity.
+Inter Variable is bundled by both applications and weight 500 is the default for application text, menus, dialogs, buttons, and selects. Shared React/shadcn-style primitives provide buttons, dropdown menus, Radix Select, and Radix AlertDialog. Existing imperative forms retain native selects as their value/event compatibility surface and use the shared enhancer to render the visible Radix control; wrapping labels target that visible trigger.
+
+The reusable token families are `--color-*`, `--shadow-*`, and `--radius-*`. Both clients keep the same core canvas, surface, text, border, accent, shadow, and radius token names; platform-specific interaction states may extend that core. Desktop owns its application values in `apps/desktop/src/desktop-app.css`, Android owns its values in `apps/android/src/style.css`, and `packages/ui/src/styles.css` defines shared component presentation. Platform layouts remain local even though the controls and semantic vocabulary are shared.
 
 ## Checks
 
@@ -33,6 +35,10 @@ The theme tests snapshot the semantic tokens and assert the responsive layout ga
 - settings labels, API terms, status copy, focus rings, and disabled controls remain legible;
 - session cards and native Reset/deletion confirmations preserve visible keyboard focus, while destructive and retry states remain distinguishable;
 - desktop reflows cleanly down to its 420 px native minimum without resizing the 260 px orb, and Android remains usable at 360 px including safe-area padding;
+- the text drawer exposes only its grip while closed, places content directly below balanced grip padding, and keeps composer actions bottom-aligned with touch-sized hit targets;
+- Inter medium applies to application copy and every shared menu, select, and confirmation surface;
+- every enhanced select remains keyboard operable, exposes the correct accessible name, and opens when its wrapping label is activated;
+- the Devices panel keeps its QR clear, its list scrollable, and destructive confirmation keyboard- and touch-operable at 520 × 720 and 420 × 600;
 - desktop, floating-window, and Android orb border/shadow treatments remain visually identical;
 - the Online badge appears only for confirmed daemon health and uses the accent treatment;
 - closing the main window leaves the tray process alive, tray left-click restores it, and explicit Quit remains available.
