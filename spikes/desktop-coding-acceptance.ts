@@ -4,11 +4,7 @@ import { mkdir, readFile, readdir, readlink, rm, stat, writeFile } from "node:fs
 import { join, relative } from "node:path";
 
 export function desktopCodingAcceptancePrompt(): string {
-  return [
-    "Ask the operator to change the desktop coding acceptance target from before to after.",
-    "It must use one shell action, run only its targeted test, and ask me for approval.",
-    "Then report the changed artifact and test result.",
-  ].join(" ");
+  return "change the desktop coding acceptance target from before to after through one shell action and ask me for approval before applying it then run only its targeted test and report the changed artifact and test result";
 }
 
 async function snapshotTree(root: string, excluded: string): Promise<string[]> {

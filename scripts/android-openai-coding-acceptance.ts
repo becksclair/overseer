@@ -1,4 +1,5 @@
 import { open } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { prepareDesktopCodingAcceptance } from "../spikes/desktop-coding-acceptance.ts";
 import {
   assertAndroidDeviceInteractiveUnlocked,
@@ -6,12 +7,21 @@ import {
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
+import {
+  canonicalizeEmulatorSpeechWav,
+  emulatorSpeechDurationMs,
+  silentEmulatorWav,
+} from "./emulator-wav-fixture.ts";
 
 const device = process.env.OVERSEER_ANDROID_DEVICE;
 if (process.env.OVERSEER_ANDROID_OPENAI_CODING_ACCEPTANCE !== "1" || !device)
   throw new Error("Set the Android OpenAI coding acceptance flag and device");
 if (!process.env.VOICE_HELIASAR_API_KEY)
   throw new Error("voice.heliasar.com authorization is unavailable");
+const emulatorGrpc = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_GRPC;
+const emulatorAudioSocket = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_AUDIO_SOCKET;
+if (Boolean(emulatorGrpc) !== Boolean(emulatorAudioSocket))
+  throw new Error("Emulator gRPC microphone host and audio socket must be configured together");
 
 const repositoryRoot = `${import.meta.dir}/..`;
 const adb = (...args: string[]) => Bun.$`adb -s ${device} ${args}`.quiet();
@@ -28,42 +38,100 @@ let daemonDiagnostics: (() => { stdout: string; stderr: string }) | undefined;
 let cleanupConfirmed = false;
 let acceptanceError: unknown;
 let result: Record<string, unknown> | undefined;
+let verifiedSpokenOracle:
+  | {
+      acknowledgementAudioNonEmpty?: boolean;
+      acknowledgementPlaybackCompleted?: boolean;
+      executionRequestedAfterPlayback?: boolean;
+      acknowledgementCount?: number;
+      internalArchitectureLeaked?: boolean;
+    }
+  | undefined;
+let verifiedAcknowledgementOracle: typeof verifiedSpokenOracle;
+let verifiedMediaStats:
+  | { packetsSent?: number; totalAudioEnergy?: number; maxAmplitude?: number }
+  | undefined;
+let audioInjector: ReturnType<typeof Bun.spawn> | undefined;
+let audioInjectorStdout = "";
+let audioInjectorStderr = "";
 const stages: string[] = [];
+
+async function startEmulatorAudioInjector() {
+  if (!emulatorGrpc || !emulatorAudioSocket) return;
+  audioInjector = Bun.spawn(
+    ["python3", `${import.meta.dir}/emulator-grpc-audio.py`, emulatorGrpc, emulatorAudioSocket],
+    {
+      env: process.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  let ready = false;
+  void (async () => {
+    const reader = audioInjector!.stdout.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      audioInjectorStdout = `${audioInjectorStdout}${new TextDecoder().decode(value)}`.slice(
+        -1_000,
+      );
+      if (audioInjectorStdout.includes("READY\n")) ready = true;
+    }
+  })();
+  void (async () => {
+    const reader = audioInjector!.stderr.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      audioInjectorStderr = `${audioInjectorStderr}${new TextDecoder().decode(value)}`.slice(
+        -2_000,
+      );
+    }
+  })();
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (ready) break;
+    if (audioInjector.exitCode !== null)
+      throw new Error(`Emulator microphone injector exited (${audioInjectorStderr.slice(-500)})`);
+    await Bun.sleep(50);
+  }
+  if (!ready) throw new Error("Emulator microphone injector did not become ready");
+}
+
+async function closeEmulatorAudioInjector() {
+  if (!audioInjector || !emulatorAudioSocket) return;
+  await new Promise<void>((resolve, reject) => {
+    const client = createConnection(emulatorAudioSocket);
+    const timeout = setTimeout(() => {
+      client.destroy();
+      reject(new Error("Emulator microphone injector did not close"));
+    }, 5_000);
+    client.once("error", reject);
+    client.once("connect", () => client.write(Buffer.alloc(8)));
+    client.on("data", (value) => {
+      clearTimeout(timeout);
+      client.end();
+      if (value.toString() === "OK") resolve();
+      else reject(new Error("Emulator microphone injector rejected shutdown"));
+    });
+  }).catch(() => audioInjector?.kill("SIGTERM"));
+  await Promise.race([audioInjector.exited, Bun.sleep(5_000)]);
+  if (audioInjector.exitCode === null) audioInjector.kill("SIGKILL");
+  await audioInjector.exited.catch(() => undefined);
+  audioInjector = undefined;
+}
 
 async function replaceWav(path: string, bytes: Uint8Array) {
   const file = await open(path, "r+");
   try {
-    await file.truncate(0);
+    const current = await file.stat();
+    if (current.size !== bytes.byteLength)
+      throw new Error("Emulator WAV replacement must preserve the open QEMU file length");
     await file.write(bytes, 0, bytes.byteLength, 0);
     await file.sync();
   } finally {
     await file.close();
   }
-}
-
-function silentWav(durationSeconds = 45) {
-  const sampleRate = 44_100;
-  const samples = sampleRate * durationSeconds;
-  const bytes = new Uint8Array(44 + samples * 2);
-  const view = new DataView(bytes.buffer);
-  const text = (offset: number, value: string) => {
-    for (let index = 0; index < value.length; index += 1)
-      bytes[offset + index] = value.charCodeAt(index);
-  };
-  text(0, "RIFF");
-  view.setUint32(4, bytes.byteLength - 8, true);
-  text(8, "WAVE");
-  text(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  text(36, "data");
-  view.setUint32(40, samples * 2, true);
-  return bytes;
 }
 
 async function synthesizeInstruction() {
@@ -86,11 +154,38 @@ async function synthesizeInstruction() {
 }
 
 async function playInstruction(audio: Uint8Array) {
+  if (emulatorAudioSocket) {
+    const injectedWav = canonicalizeEmulatorSpeechWav(
+      audio,
+      Math.max(2, Math.ceil(emulatorSpeechDurationMs(audio) / 1_000) + 1),
+    );
+    await new Promise<void>((resolve, reject) => {
+      const client = createConnection(emulatorAudioSocket);
+      const timeout = setTimeout(() => {
+        client.destroy();
+        reject(new Error("Emulator microphone injection timed out"));
+      }, 120_000);
+      client.once("error", reject);
+      client.once("connect", () => {
+        const size = Buffer.alloc(8);
+        size.writeBigUInt64BE(BigInt(injectedWav.byteLength));
+        client.write(size);
+        client.write(injectedWav);
+      });
+      client.on("data", (value) => {
+        clearTimeout(timeout);
+        client.end();
+        if (value.toString() === "OK") resolve();
+        else reject(new Error("Emulator microphone injection was rejected"));
+      });
+    });
+    return;
+  }
   const emulatorWav = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV;
   if (emulatorWav) {
-    await replaceWav(emulatorWav, audio);
+    await replaceWav(emulatorWav, canonicalizeEmulatorSpeechWav(audio, 45));
     await adb("emu", "avd", "rewindaudio");
-    await Bun.sleep(10_000);
+    await Bun.sleep(Math.max(10_000, emulatorSpeechDurationMs(audio) + 2_000));
     return;
   }
   const sink = process.env.OVERSEER_ANDROID_ACCEPTANCE_TTS_SINK;
@@ -106,9 +201,10 @@ async function playInstruction(audio: Uint8Array) {
 }
 
 async function silenceInput() {
+  if (emulatorGrpc) return;
   const emulatorWav = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV;
   if (!emulatorWav) return;
-  await replaceWav(emulatorWav, silentWav());
+  await replaceWav(emulatorWav, silentEmulatorWav(45));
   await adb("emu", "avd", "rewindaudio");
 }
 
@@ -167,15 +263,17 @@ async function waitFor(expression: string, label: string, timeoutMs = 60_000) {
   const appRunning = await adb("shell", "pidof", "com.heliasar.overseer")
     .then((output) => /^\d+$/.test(output.text().trim()))
     .catch(() => false);
-  const state = await evaluate(`({
+  const state = await evaluate(`(async () => ({
     connection: document.querySelector("#connection")?.textContent,
     activity: document.querySelector("#activity")?.textContent,
     result: document.querySelector("#result")?.textContent,
     lifecycle: document.querySelector("#session-lifecycle-status")?.textContent,
     events: window.overseerAndroidOpenAiAcceptance?.durableEvents ?? [],
     provider: window.overseerAndroidOpenAiAcceptance?.providerEvents ?? [],
-    oracle: window.overseerAndroidOpenAiAcceptance?.spokenOracle?.()
-  })`).catch(() => ({}));
+    oracle: window.overseerAndroidOpenAiAcceptance?.spokenOracle?.(),
+    stages: window.overseerAndroidOpenAiAcceptance?.mediaStages?.(),
+    media: await window.overseerAndroidOpenAiAcceptance?.mediaStats?.()
+  }))()`).catch(() => ({}));
   throw new Error(
     `${label} timed out (${JSON.stringify({
       stages,
@@ -242,23 +340,27 @@ try {
   });
   await adb("shell", "pm", "grant", "com.heliasar.overseer", "android.permission.RECORD_AUDIO");
   await adb("shell", "am", "force-stop", "com.heliasar.overseer");
+  if (emulatorAudioSocket) {
+    await startEmulatorAudioInjector();
+    stages.push("grpc-microphone-registered-before-webview");
+  }
   await foreground();
   stages.push("foregrounded");
   await attach();
   stages.push("debugger-attached");
   await waitFor(
-    'document.querySelector("#orb") instanceof HTMLButtonElement && !document.querySelector("#orb").disabled',
+    'document.querySelector("#voice-toggle") instanceof HTMLButtonElement && !document.querySelector("#voice-toggle").disabled',
     "Android voice controls",
     20_000,
   );
   stages.push("openai-connected");
   await evaluate(`(() => {
     const provider = document.querySelector("#new-provider");
-    const orb = document.querySelector("#orb");
-    if (!(provider instanceof HTMLSelectElement) || !(orb instanceof HTMLButtonElement))
+    const voiceToggle = document.querySelector("#voice-toggle");
+    if (!(provider instanceof HTMLSelectElement) || !(voiceToggle instanceof HTMLButtonElement))
       throw new Error("Voice controls are unavailable");
     provider.value = "openai";
-    orb.click();
+    voiceToggle.click();
   })()`);
   await waitFor(
     'window.overseerAndroidOpenAiAcceptance && document.querySelector("#connection")?.textContent === "Connected"',
@@ -295,16 +397,36 @@ try {
       (event) => event === "input_audio_buffer.speech_stopped"
     ).length > ${JSON.stringify(speechTurnsBefore)}`,
   );
+  verifiedMediaStats = (await evaluate(
+    "window.overseerAndroidOpenAiAcceptance?.mediaStats()",
+  )) as typeof verifiedMediaStats;
+  if (
+    !verifiedMediaStats ||
+    (verifiedMediaStats.packetsSent ?? 0) <= 0 ||
+    (verifiedMediaStats.totalAudioEnergy ?? 0) <= 0.0001 ||
+    (verifiedMediaStats.maxAmplitude ?? 0) <= 0.01
+  )
+    throw new Error("Controlled speech did not produce material WebRTC source energy");
   await waitFor(
     'window.overseerAndroidOpenAiAcceptance?.durableEvents.includes("TaskApprovalRequired")',
     "Coding approval",
     90_000,
   );
   await waitFor(
-    "window.overseerAndroidOpenAiAcceptance?.spokenOracle().boundedAcknowledgementSpoken === true",
-    "Bounded spoken acknowledgement",
+    `(() => {
+      const oracle = window.overseerAndroidOpenAiAcceptance?.spokenOracle();
+      return oracle?.acknowledgementAudioNonEmpty === true &&
+        oracle.acknowledgementPlaybackCompleted === true &&
+        oracle.executionRequestedAfterPlayback === true &&
+        oracle.acknowledgementCount === 1 &&
+        oracle.internalArchitectureLeaked === false;
+    })()`,
+    "Unified spoken acknowledgement",
     30_000,
   );
+  verifiedAcknowledgementOracle = (await evaluate(
+    "window.overseerAndroidOpenAiAcceptance?.spokenOracle()",
+  )) as typeof verifiedAcknowledgementOracle;
   await evaluate(`(() => {
     const approve = document.querySelector("#approve");
     if (!(approve instanceof HTMLButtonElement) || approve.closest("#approval")?.hidden)
@@ -365,10 +487,13 @@ try {
     "Spoken recovered terminal result",
     45_000,
   );
+  verifiedSpokenOracle = (await evaluate(
+    "window.overseerAndroidOpenAiAcceptance?.spokenOracle()",
+  )) as typeof verifiedSpokenOracle;
   const duplicate = await evaluate("window.overseerAndroidOpenAiAcceptance.requestLateOutcome()");
   if (duplicate !== false) throw new Error("Recovered result was delivered more than once");
 
-  await evaluate('document.querySelector("#end")?.click()');
+  await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     'document.querySelector("#connection")?.textContent === "Offline"',
     "OpenAI end",
@@ -417,11 +542,22 @@ try {
       JSON.stringify(["acceptance-target.test.ts", "acceptance-target.ts"])
   )
     throw new Error("Bounded coding fixture verification failed");
+  if (
+    verifiedAcknowledgementOracle?.acknowledgementAudioNonEmpty !== true ||
+    verifiedAcknowledgementOracle.acknowledgementPlaybackCompleted !== true ||
+    verifiedAcknowledgementOracle.executionRequestedAfterPlayback !== true ||
+    verifiedAcknowledgementOracle.acknowledgementCount !== 1 ||
+    verifiedSpokenOracle?.acknowledgementCount !== 0 ||
+    verifiedSpokenOracle.internalArchitectureLeaked !== false
+  )
+    throw new Error("Spoken response exposed the internal execution architecture");
   cleanupConfirmed = true;
   result = {
     provider: "openai",
     spokenInstruction,
-    boundedSpokenAcknowledgement: true,
+    microphoneEnergyVerified: true,
+    acknowledgementAudioNonEmpty: true,
+    internalArchitectureLeaked: false,
     authoritativeDispatch: true,
     safeApproval: true,
     oneTargetedMutationAndTest: true,
@@ -437,6 +573,7 @@ try {
   acceptanceError = error;
 } finally {
   socket?.close();
+  await closeEmulatorAudioInjector();
   if (devtoolsPort) await adb("forward", "--remove", `tcp:${devtoolsPort}`).catch(() => undefined);
   await adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
   try {

@@ -6,6 +6,11 @@ import {
 } from "./android-acceptance-enrollment.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { open } from "node:fs/promises";
+import {
+  canonicalizeEmulatorSpeechWav,
+  emulatorSpeechDurationMs,
+  silentEmulatorWav,
+} from "./emulator-wav-fixture.ts";
 
 type CaptureCounts = {
   nativeCallbacks: number;
@@ -35,37 +40,14 @@ let originalMediaVolume: number | undefined;
 async function replaceEmulatorWav(path: string, bytes: Uint8Array) {
   const fixtureFile = await open(path, "r+");
   try {
-    await fixtureFile.truncate(0);
+    const current = await fixtureFile.stat();
+    if (current.size !== bytes.byteLength)
+      throw new Error("Emulator WAV replacement must preserve the open QEMU file length");
     await fixtureFile.write(bytes, 0, bytes.byteLength, 0);
     await fixtureFile.sync();
   } finally {
     await fixtureFile.close();
   }
-}
-
-function silentWav(durationSeconds = 30) {
-  const sampleRate = 44_100;
-  const samples = sampleRate * durationSeconds;
-  const bytes = new Uint8Array(44 + samples * 2);
-  const view = new DataView(bytes.buffer);
-  const text = (offset: number, value: string) => {
-    for (let index = 0; index < value.length; index += 1)
-      bytes[offset + index] = value.charCodeAt(index);
-  };
-  text(0, "RIFF");
-  view.setUint32(4, bytes.byteLength - 8, true);
-  text(8, "WAVE");
-  text(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  text(36, "data");
-  view.setUint32(40, samples * 2, true);
-  return bytes;
 }
 
 async function protocol(method: string, params: unknown): Promise<any> {
@@ -184,9 +166,9 @@ async function speak(fixture: "turn-one" | "turn-two") {
     const audio = new Uint8Array(await response.arrayBuffer());
     const emulatorWav = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV;
     if (emulatorWav) {
-      await replaceEmulatorWav(emulatorWav, audio);
+      await replaceEmulatorWav(emulatorWav, canonicalizeEmulatorSpeechWav(audio));
       await adb("emu", "avd", "rewindaudio");
-      await Bun.sleep(10_000);
+      await Bun.sleep(Math.max(10_000, emulatorSpeechDurationMs(audio) + 2_000));
       return;
     }
     const privateSink = process.env.OVERSEER_ANDROID_ACCEPTANCE_TTS_SINK;
@@ -232,7 +214,7 @@ try {
     await assertAndroidDeviceInteractiveUnlocked(adb);
   const emulatorWav = process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV;
   if (emulatorWav) {
-    await replaceEmulatorWav(emulatorWav, silentWav());
+    await replaceEmulatorWav(emulatorWav, silentEmulatorWav());
     await adb("emu", "avd", "rewindaudio");
   }
   const disposable = await startDisposableAndroidAcceptanceDaemon(repositoryRoot);
@@ -262,17 +244,17 @@ try {
   await Bun.sleep(1_000);
   await attach();
   await waitFor(
-    'document.querySelector("#orb") instanceof HTMLButtonElement && !document.querySelector("#orb").disabled',
+    'document.querySelector("#voice-toggle") instanceof HTMLButtonElement && !document.querySelector("#voice-toggle").disabled',
     "Android voice controls",
     15_000,
   );
   await evaluate(`(() => {
     const provider = document.querySelector("#new-provider");
-    const orb = document.querySelector("#orb");
-    if (!(provider instanceof HTMLSelectElement) || !(orb instanceof HTMLButtonElement))
+    const voiceToggle = document.querySelector("#voice-toggle");
+    if (!(provider instanceof HTMLSelectElement) || !(voiceToggle instanceof HTMLButtonElement))
       throw new Error("Voice controls are unavailable");
     provider.value = "gemini";
-    orb.click();
+    voiceToggle.click();
   })()`);
   await waitFor(
     'window.overseerAndroidAcceptance?.states.includes("listening")',
@@ -286,6 +268,23 @@ try {
     'document.querySelector(".session-item[data-selected=true]")?.dataset.sessionId',
   )) as string | undefined;
   if (!sessionId) throw new Error("Started session is absent from the catalog");
+  const persona = (await evaluate("window.overseerAndroidAcceptance.persona")) as {
+    id: string;
+    revision: number;
+    displayName: string;
+    provider: string;
+    voice: string;
+    promptHash: string;
+  };
+  if (
+    persona.id !== "sky" ||
+    persona.revision !== 2 ||
+    persona.displayName !== "Sky" ||
+    persona.provider !== "gemini" ||
+    persona.voice !== "Kore" ||
+    !/^[a-f0-9]{64}$/.test(persona.promptHash)
+  )
+    throw new Error("Android Gemini persona snapshot is invalid");
   const ready = await evaluate("window.overseerAndroidAcceptance.captureReady()");
   if (!ready?.trackLive || !ready.contextRunning || !ready.processorAttached)
     throw new Error("Physical microphone path is not ready");
@@ -394,13 +393,14 @@ try {
     resumedCommunicationRoute,
     captureCounts: afterSecond,
     retainedContent: false,
+    persona,
   };
 } catch (error) {
   acceptanceError = error;
 } finally {
   if (socket?.readyState === WebSocket.OPEN) {
     try {
-      await evaluate(`document.querySelector("#end")?.click()`);
+      await evaluate(`document.querySelector("#voice-toggle")?.click()`);
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         cleanupConfirmed = await teardownComplete();

@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveVoiceFixtureService } from "./voice-fixture-service.ts";
 
-type Discovery = { openai_base_url: string; token: string; capabilities?: { speech?: boolean } };
 type CaptureCounts = {
   nativeCallbacks: number;
   continuousAttempts: number;
@@ -16,12 +16,7 @@ const device = process.env.OVERSEER_ANDROID_DEVICE;
 if (process.env.OVERSEER_ANDROID_GEMINI_ACCEPTANCE !== "1" || !device)
   throw new Error("Set OVERSEER_ANDROID_GEMINI_ACCEPTANCE=1 and OVERSEER_ANDROID_DEVICE");
 
-const state = process.env.XDG_STATE_HOME ?? join(process.env.HOME ?? "", ".local/state");
-const discovery = JSON.parse(
-  await readFile(join(state, "codex-voice/transcriber.json"), "utf8"),
-) as Discovery;
-if (!discovery.openai_base_url || !discovery.token || !discovery.capabilities?.speech)
-  throw new Error("codex-voice speech discovery is unavailable");
+const discovery = await resolveVoiceFixtureService();
 
 const temporary = await mkdtemp(join(tmpdir(), "overseer-android-gemini-"));
 const adb = (...args: string[]) => Bun.$`adb -s ${device} ${args}`.quiet();
@@ -379,10 +374,10 @@ try {
       await evaluate(
         socket,
         `(() => {
-          const end = document.querySelector("#end");
-          if (!(end instanceof HTMLButtonElement) || end.disabled)
+          const toggle = document.querySelector("#voice-toggle");
+          if (!(toggle instanceof HTMLButtonElement) || toggle.disabled)
             throw new Error("End voice is unavailable");
-          end.click();
+          toggle.click();
         })()`,
       );
       const teardownEnd = Date.now() + 10_000;

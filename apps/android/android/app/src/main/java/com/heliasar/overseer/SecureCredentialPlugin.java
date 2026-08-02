@@ -3,6 +3,11 @@ package com.heliasar.overseer;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.media.AudioRecordingConfiguration;
+import android.media.audiofx.AudioEffect;
+import android.os.Build;
 import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -39,6 +44,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "SecureCredential")
@@ -434,6 +440,44 @@ public class SecureCredentialPlugin extends Plugin {
                 call.reject("OpenAI call failed", safeCode(error), error);
             }
         });
+    }
+
+    @PluginMethod
+    public void getAudioDiagnostics(PluginCall call) {
+        AudioManager manager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        JSObject result = new JSObject();
+        result.put("mode", manager.getMode());
+        result.put("microphoneMuted", manager.isMicrophoneMute());
+        JSONArray recordings = new JSONArray();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            for (AudioRecordingConfiguration configuration : manager.getActiveRecordingConfigurations()) {
+                JSObject recording = new JSObject();
+                recording.put("sessionId", configuration.getClientAudioSessionId());
+                recording.put("clientAudioSource", configuration.getClientAudioSource());
+                recording.put("audioSource", configuration.getAudioSource());
+                recording.put("clientSilenced", configuration.isClientSilenced());
+                AudioDeviceInfo device = configuration.getAudioDevice();
+                if (device != null) {
+                    JSObject selected = new JSObject();
+                    selected.put("id", device.getId());
+                    selected.put("type", device.getType());
+                    selected.put("name", device.getProductName().toString());
+                    recording.put("device", selected);
+                }
+                JSObject format = new JSObject();
+                format.put("sampleRate", configuration.getFormat().getSampleRate());
+                format.put("channelMask", configuration.getFormat().getChannelMask());
+                format.put("encoding", configuration.getFormat().getEncoding());
+                recording.put("format", format);
+                JSONArray effects = new JSONArray();
+                for (AudioEffect.Descriptor effect : configuration.getEffects())
+                    effects.put(effect.name);
+                recording.put("effects", effects);
+                recordings.put(recording);
+            }
+        }
+        result.put("activeRecordings", recordings);
+        call.resolve(result);
     }
 
     @PluginMethod

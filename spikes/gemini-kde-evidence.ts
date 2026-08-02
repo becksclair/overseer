@@ -5,6 +5,10 @@ import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import { buildDesktopArtifacts } from "../scripts/build-desktop.ts";
+import {
+  resolveVoiceFixtureService,
+  type VoiceFixtureService as Discovery,
+} from "../scripts/voice-fixture-service.ts";
 import { GEMINI_TURN_SETTLE_MS } from "../apps/desktop/src/gemini-main-host.ts";
 import { resolveCurrentKdeSessionEnvironment } from "./kde-session-environment.ts";
 
@@ -269,12 +273,6 @@ export function patchDesktopForGeminiEvidence(source: string): string {
 }
 /* oxlint-enable no-useless-escape */
 
-type Discovery = {
-  openai_base_url: string;
-  token: string;
-  capabilities?: { speech?: boolean };
-};
-
 function run(command: string, args: string[]): string {
   const result = spawnSync(command, args, { cwd: process.cwd(), encoding: "utf8" });
   if (result.status !== 0) throw new Error(`${command} failed with status ${result.status}`);
@@ -371,13 +369,7 @@ async function main(): Promise<void> {
   let records: GeminiEvidenceRecord[] = [];
   let failure: "evidence-timeout" | "evidence-driver-failed" | undefined;
   try {
-    const discoveryPath = join(
-      process.env.XDG_STATE_HOME ?? join(process.env.HOME ?? "", ".local/state"),
-      "codex-voice/transcriber.json",
-    );
-    const discovery = JSON.parse(await readFile(discoveryPath, "utf8")) as Discovery;
-    if (!discovery.openai_base_url || !discovery.token || !discovery.capabilities?.speech)
-      throw new Error("codex-voice speech discovery is incomplete");
+    const discovery = await resolveVoiceFixtureService();
     await Promise.all([
       speech(discovery, "Please answer briefly: what color is a clear daytime sky?", firstNative),
       speech(

@@ -1,13 +1,15 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
+import { silentEmulatorWav } from "./emulator-wav-fixture.ts";
 
-const repositoryRoot = resolve(import.meta.dir, "..");
+const repositoryRoot = resolvePath(import.meta.dir, "..");
 const emulator = join(
   process.env.ANDROID_SDK_ROOT ?? join(process.env.HOME ?? "", "Android/Sdk"),
   "emulator/emulator",
 );
-const avd = process.env.OVERSEER_ANDROID_ACCEPTANCE_AVD ?? "Medium_Phone_API_36.1";
+const avd = process.env.OVERSEER_ANDROID_ACCEPTANCE_AVD ?? "Pixel_9a";
 if (process.env.OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE !== "1")
   throw new Error("Set OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE=1");
 if (!process.env.VOICE_HELIASAR_API_KEY)
@@ -42,40 +44,56 @@ async function emulatorSerials() {
   );
 }
 
-function silentWav(durationSeconds = 45) {
-  const sampleRate = 44_100;
-  const samples = sampleRate * durationSeconds;
-  const bytes = new Uint8Array(44 + samples * 2);
-  const view = new DataView(bytes.buffer);
-  const text = (offset: number, value: string) => {
-    for (let index = 0; index < value.length; index += 1)
-      bytes[offset + index] = value.charCodeAt(index);
-  };
-  text(0, "RIFF");
-  view.setUint32(4, bytes.byteLength - 8, true);
-  text(8, "WAVE");
-  text(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  text(36, "data");
-  view.setUint32(40, samples * 2, true);
-  return bytes;
+async function availablePort() {
+  const server = createServer();
+  await new Promise<void>((accept, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", accept);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Could not reserve a gRPC port");
+  await new Promise<void>((accept, reject) =>
+    server.close((error) => (error ? reject(error) : accept())),
+  );
+  return address.port;
+}
+
+async function emulatorGrpcToken(pid: number) {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  if (!runtime) throw new Error("XDG_RUNTIME_DIR is unavailable for emulator discovery");
+  const discoveryPaths = [
+    join(runtime, "avd/running", `pid_${pid}.ini`),
+    join(runtime, "avd/running", `pid_${pid}_info.ini`),
+  ];
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    for (const discovery of discoveryPaths) {
+      const contents = await readFile(discovery, "utf8").catch(() => "");
+      const token = contents
+        .split(/\r?\n/)
+        .find((line) => line.startsWith("grpc.token="))
+        ?.slice("grpc.token=".length);
+      if (token) return token;
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error("Android Emulator gRPC token was not published");
 }
 
 const temporary = await mkdtemp(join(tmpdir(), "overseer-android-openai-emulator-"));
 const input = join(temporary, "qemu_in.wav");
 const output = join(temporary, "qemu_out.wav");
+const audioSocket = join(temporary, "microphone.sock");
+const grpcPort = await availablePort();
 let serial: string | undefined;
 let stderrTail = "";
 let virtualDevice: ReturnType<typeof Bun.spawn> | undefined;
 
 try {
-  await writeFile(input, silentWav(), { mode: 0o600 });
+  // The headless emulator still needs a functioning audio backend before the
+  // gRPC microphone can replace its input stream. Its default Pulse backend is
+  // not available in the acceptance environment.
+  await writeFile(input, silentEmulatorWav(45), { mode: 0o600 });
   const existing = await emulatorSerials();
   virtualDevice = Bun.spawn(
     [
@@ -86,6 +104,9 @@ try {
       "-no-snapshot",
       "-read-only",
       "-no-window",
+      "-grpc",
+      String(grpcPort),
+      "-grpc-use-token",
     ],
     {
       cwd: temporary,
@@ -122,6 +143,8 @@ try {
     await Bun.sleep(500);
   }
   if (!serial) throw new Error("Android emulator did not finish booting");
+  if (!virtualDevice.pid) throw new Error("Android emulator process ID is unavailable");
+  const grpcToken = await emulatorGrpcToken(virtualDevice.pid);
   await command(["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
   await command(["adb", "-s", serial, "shell", "wm", "dismiss-keyguard"]);
   await command(["adb", "-s", serial, "shell", "input", "keyevent", "82"]);
@@ -132,6 +155,8 @@ try {
       ...process.env,
       ANDROID_SERIAL: serial,
       VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO: "1",
+      VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY:
+        process.env.OVERSEER_ANDROID_OPENAI_SENDONLY_DIAGNOSTIC ?? "0",
       MISE_TRUSTED_CONFIG_PATHS: join(repositoryRoot, "mise.toml"),
     },
     stdout: "inherit",
@@ -144,7 +169,9 @@ try {
     env: {
       ...process.env,
       OVERSEER_ANDROID_OPENAI_CODING_ACCEPTANCE: "1",
-      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV: input,
+      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_GRPC: `127.0.0.1:${grpcPort}`,
+      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_AUDIO_SOCKET: audioSocket,
+      OVERSEER_EMULATOR_GRPC_TOKEN: grpcToken,
       OVERSEER_ANDROID_DEVICE: serial,
     },
     stdout: "inherit",

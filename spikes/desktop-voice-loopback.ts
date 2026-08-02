@@ -1,17 +1,17 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
 import { Database } from "bun:sqlite";
 import { prepareDesktopCodingAcceptance } from "./desktop-coding-acceptance.ts";
-import type { DesktopResult } from "./desktop-voice-loopback-types.ts";
-
-type Discovery = {
-  openai_base_url: string;
-  token: string;
-  capabilities?: { transcriptions?: boolean; speech?: boolean };
-};
+import type { DesktopResult, VoiceTranscriptResult } from "./desktop-voice-loopback-types.ts";
+import {
+  resolveVoiceFixtureService,
+  transcribeVoiceFixture,
+  voiceTranscriptLeaksInternalArchitecture,
+  type VoiceFixtureService as Discovery,
+} from "../scripts/voice-fixture-service.ts";
 
 type SinkInput = { sink: string; processId?: number };
 type PactlSinkInput = {
@@ -54,7 +54,7 @@ const prompt =
           : scenario === "active-steering"
             ? "Ask the operator to draft a detailed fifteen-hundred-word analysis of the tradeoffs in a desktop voice-agent architecture without using any tools. Do not answer it yourself; I will clarify the requested output while it is working."
             : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
-              ? "Ask the operator to inspect this project's package.json and tell me which package manager it declares. Do not answer it yourself."
+              ? "Inspect this project's package JSON and report its declared package manager through the work path"
               : "What number comes immediately after seven? Answer briefly.";
 const temporary = await mkdtemp(join(tmpdir(), "overseer-kate-loopback-"));
 const inputNative = join(temporary, "caller-native.wav");
@@ -115,11 +115,6 @@ function enterStage(next: string): void {
 function recordCleanupError(operation: string, error: unknown): void {
   const detail = error instanceof Error ? error.message : (JSON.stringify(error) ?? String(error));
   cleanupErrors.push(`${operation}: ${detail.slice(0, 500)}`);
-}
-
-function discoveryPath(): string {
-  const state = process.env.XDG_STATE_HOME ?? join(process.env.HOME ?? "", ".local/state");
-  return join(state, "codex-voice/transcriber.json");
 }
 
 async function waitForOutput(
@@ -236,6 +231,9 @@ async function runSettingsAcceptance(): Promise<void> {
     opencode_session_id: string;
     variant: string;
     desired_json: string;
+    persona_id: string;
+    persona_revision: number;
+    package_hash: string;
   }>;
   let defaults: { revision: number; settings_json: string } | null;
   try {
@@ -246,14 +244,19 @@ async function runSettingsAcceptance(): Promise<void> {
           opencode_session_id: string;
           variant: string;
           desired_json: string;
+          persona_id: string;
+          persona_revision: number;
+          package_hash: string;
         },
         []
       >(
         `
-        SELECT b.voice_session_id, b.opencode_session_id, b.variant, v.desired_json
+        SELECT b.voice_session_id, b.opencode_session_id, b.variant, v.desired_json,
+               p.persona_id, p.persona_revision, p.package_hash
         FROM operator_thread_bindings b
         JOIN voice_session_settings v ON v.session_id = b.voice_session_id
         JOIN sessions s ON s.session_id = b.voice_session_id
+        JOIN session_persona_snapshots p ON p.session_id = b.voice_session_id
         ORDER BY s.created_at, b.voice_session_id
       `,
       )
@@ -274,6 +277,11 @@ async function runSettingsAcceptance(): Promise<void> {
     sessionId: row.voice_session_id,
     operatorSessionId: row.opencode_session_id,
     variant: row.variant,
+    persona: {
+      id: row.persona_id,
+      revision: row.persona_revision,
+      packageHash: row.package_hash,
+    },
     settings: JSON.parse(row.desired_json) as {
       realtime: { model: string };
       operator: { thinking_effort: string };
@@ -298,6 +306,7 @@ async function runSettingsAcceptance(): Promise<void> {
     controlResult.semanticState === "Applied · revision 2" &&
     controlResult.observed?.errors === 0 &&
     controlResult.observed.defaults.model === "gpt-realtime-2.1-mini" &&
+    controlResult.observed.defaults.persona === "sky" &&
     controlResult.observed.defaults.effort === "xhigh" &&
     controlResult.observed.defaults.noise === "far_field" &&
     controlResult.observed.defaults.turn === "semantic_vad" &&
@@ -309,9 +318,16 @@ async function runSettingsAcceptance(): Promise<void> {
     observeResult.endErrors === 0 &&
     observeResult.observed?.errors === 0 &&
     observeResult.observed.defaults.model === "gpt-realtime-2.1-mini" &&
+    observeResult.observed.defaults.persona === "sky" &&
     observeResult.observed.defaults.effort === "xhigh" &&
     observeResult.observed.session.noise === "far_field" &&
     observeResult.observed.session.turn === "semantic_vad";
+  const skySnapshots = desired.every(
+    (row) =>
+      row.persona.id === "sky" &&
+      row.persona.revision === 3 &&
+      /^[a-f0-9]{64}$/.test(row.persona.packageHash),
+  );
   const pass =
     controlPass &&
     observePass &&
@@ -321,7 +337,8 @@ async function runSettingsAcceptance(): Promise<void> {
     desired.length === 2 &&
     distinctVoiceSessions === 2 &&
     distinctOperatorSessions === 2 &&
-    observedFreshSnapshot;
+    observedFreshSnapshot &&
+    skySnapshots;
   console.log(
     JSON.stringify(
       {
@@ -334,6 +351,7 @@ async function runSettingsAcceptance(): Promise<void> {
           distinctVoiceSessions,
           distinctOperatorSessions,
           freshMiniXhighSnapshot: observedFreshSnapshot,
+          skySnapshots,
         },
       },
       null,
@@ -467,7 +485,7 @@ async function synthesize(discovery: Discovery): Promise<void> {
     "-ac",
     "2",
     "-af",
-    "adelay=3000:all=1,apad=pad_dur=1",
+    "silenceremove=stop_periods=-1:stop_duration=0.25:stop_threshold=-42dB,adelay=3000:all=1,apad=pad_dur=1",
     "-c:a",
     "pcm_s16le",
     inputFixture,
@@ -532,22 +550,9 @@ async function synthesize(discovery: Discovery): Promise<void> {
   }
 }
 
-async function transcribe(discovery: Discovery): Promise<{ length: number; matches: boolean }> {
-  const form = new FormData();
-  form.set("model", "whisper-1");
-  form.set("file", Bun.file(outputCapture), "agent-output.wav");
-  const response = await fetch(`${discovery.openai_base_url}/audio/transcriptions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${discovery.token}` },
-    body: form,
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (!response.ok) throw new Error(`codex-voice transcription returned HTTP ${response.status}`);
-  const body = (await response.json()) as { text?: string };
-  const normalized = String(body.text ?? "")
-    .toUpperCase()
-    .replaceAll(/[^A-Z0-9]+/g, " ")
-    .trim();
+async function transcribe(discovery: Discovery): Promise<VoiceTranscriptResult> {
+  const normalized = await transcribeVoiceFixture(discovery, outputCapture);
+  const internalArchitectureLeaked = voiceTranscriptLeaksInternalArchitecture(normalized);
   const matches =
     scenario === "question-delegation"
       ? /(^| )QUESTION ANSWERED( |$)/.test(normalized)
@@ -555,7 +560,7 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
         ? /ACCEPTANCE TARGET/.test(normalized) &&
           /ACCEPTANCE TARGET TEST/.test(normalized) &&
           /PASSED/.test(normalized) &&
-          /(^| )(OPERATOR|HANDING|WORKING)( |$)/.test(normalized)
+          !internalArchitectureLeaked
         : scenario === "approval-delegation"
           ? /(^| )APPROVED( |$)/.test(normalized)
           : scenario === "backend-cancellation"
@@ -565,7 +570,11 @@ async function transcribe(discovery: Discovery): Promise<{ length: number; match
               : scenario === "read-only-delegation" || scenario === "barge-in-delegation"
                 ? /(^| )BUN( |$)/.test(normalized)
                 : /(^| )(EIGHT|8)( |$)/.test(normalized);
-  return { length: normalized.length, matches };
+  return {
+    length: normalized.length,
+    matches,
+    internalArchitectureLeaked,
+  };
 }
 
 function measureAudibleStop(speechStartedAt: number | undefined) {
@@ -634,11 +643,7 @@ try {
     ]);
   } else {
     enterStage("discover-codex-voice");
-    discovery = JSON.parse(await readFile(discoveryPath(), "utf8")) as Discovery;
-    if (!discovery.openai_base_url || !discovery.token)
-      throw new Error("codex-voice discovery is incomplete");
-    if (!discovery.capabilities?.speech || !discovery.capabilities?.transcriptions)
-      throw new Error("codex-voice speech and transcription capabilities are required");
+    discovery = await resolveVoiceFixtureService();
     enterStage("synthesize-caller");
     await synthesize(discovery);
 
@@ -897,6 +902,8 @@ try {
           transcriptLength: transcript.length,
           transcriptMatched: transcript.matches,
           transcriptRequired,
+          acknowledgement: desktopResult.acknowledgement,
+          internalArchitectureLeaked: transcript.internalArchitectureLeaked,
           rendererErrors: desktopResult.rendererErrors,
           delegation: desktopResult.delegation,
           bargeIn: desktopResult.bargeIn,

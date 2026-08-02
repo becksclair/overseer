@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { silentEmulatorWav } from "./emulator-wav-fixture.ts";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
 const emulator = join(
@@ -43,36 +44,11 @@ async function emulatorSerials() {
   );
 }
 
-function silentWav(durationSeconds = 30) {
-  const sampleRate = 44_100;
-  const samples = sampleRate * durationSeconds;
-  const bytes = new Uint8Array(44 + samples * 2);
-  const view = new DataView(bytes.buffer);
-  const text = (offset: number, value: string) => {
-    for (let index = 0; index < value.length; index += 1)
-      bytes[offset + index] = value.charCodeAt(index);
-  };
-  text(0, "RIFF");
-  view.setUint32(4, bytes.byteLength - 8, true);
-  text(8, "WAVE");
-  text(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  text(36, "data");
-  view.setUint32(40, samples * 2, true);
-  return bytes;
-}
-
 const temporary = await mkdtemp(join(tmpdir(), "overseer-android-emulator-"));
 const input = join(temporary, "qemu_in.wav");
 const output = join(temporary, "qemu_out.wav");
 const existing = await emulatorSerials();
-await writeFile(input, silentWav(), { mode: 0o600 });
+await writeFile(input, silentEmulatorWav(), { mode: 0o600 });
 
 let serial: string | undefined;
 let stderrTail = "";

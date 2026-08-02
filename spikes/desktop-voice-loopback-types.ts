@@ -3,6 +3,14 @@ export type DesktopResult = {
   scenario?: string;
   connectedMs?: number;
   responseStartedMs?: number;
+  acknowledgement?: {
+    requested: number;
+    count: number;
+    audioNonEmpty: boolean;
+    playbackCompletedAt: number;
+    executionRequestedAt: number;
+    failed: boolean;
+  };
   voiceState?: {
     pass: boolean;
     bounded: boolean;
@@ -87,4 +95,10 @@ export type DesktopResult = {
   };
   stage?: string;
   error?: string;
+};
+
+export type VoiceTranscriptResult = {
+  length: number;
+  matches: boolean;
+  internalArchitectureLeaked: boolean;
 };
