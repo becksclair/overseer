@@ -6,12 +6,19 @@
 
 The current settings document is:
 
+- `persona_id`: one ID from the daemon-advertised persona catalog;
 - OpenAI Realtime provider and model;
 - `audio.input.noise_reduction`: `null`, `near_field`, or `far_field`;
 - `audio.input.turn_detection`: either `server_vad` with threshold `0..1`, or `semantic_vad` with `low`, `medium`, `high`, or `auto` eagerness;
 - OpenCode operator thinking effort: `none`, `low`, `medium`, `high`, `xhigh`, or `max`.
 
 The selectable realtime models are `gpt-realtime-2.1` and `gpt-realtime-2.1-mini`. Persisted pre-settings sessions migrate with readable `gpt-realtime` snapshots, but that legacy model cannot be selected for new defaults. The strict allowlist is deliberate: the provider models endpoint proves account availability but does not publish the per-model audio capability metadata needed to validate arbitrary identifiers.
+
+The current persona catalog exposes Base and Sky revision 3. Sky is the default for newly created
+sessions. The persona selector changes only the global template; there is no mid-session selector.
+Session catalogs show the bound persona summary but cannot change it. Complete prompt and voice
+snapshots, compatibility migration, and provider/operator separation are specified in
+[persona-packages.md](persona-packages.md).
 
 The provider contract was rechecked on 2026-07-28 against OpenAI's [Realtime client events](https://developers.openai.com/api/reference/resources/realtime/client-events), [Realtime VAD guide](https://developers.openai.com/api/docs/guides/realtime-vad), [Realtime server events](https://developers.openai.com/api/reference/resources/realtime/server-events), and the model pages for [GPT Realtime 2.1](https://developers.openai.com/api/docs/models/gpt-realtime-2.1) and [GPT Realtime 2.1 mini](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini). These are observed provider facts adapted to Overseer's existing ownership boundaries, not a copied external architecture.
 
@@ -23,7 +30,7 @@ Each stored document has a schema version and monotonically increasing revision.
 
 Application semantics are fixed:
 
-- realtime model and operator effort are pinned when a new session and OpenCode thread are created;
+- persona package, provider voices, realtime model, and operator effort are pinned when a new session and OpenCode thread are created;
 - explicit resume uses the exact recorded session snapshot and binding;
 - noise reduction and turn detection may change on the active OpenAI call through an absolute `session.update`;
 - the desired revision advances before the provider call, while the applied revision advances only after a matching `session.updated` acknowledgement;

@@ -16,7 +16,10 @@ The harness must be used for changes to realtime prompts, provider adapters, del
 
 ## Current implementation
 
-It uses the active `codex-voice` discovery file for both ends of the test:
+It resolves one bounded speech/transcription fixture service for both ends of the test. The preferred
+local source is `${XDG_STATE_HOME:-$HOME/.local/state}/codex-voice/transcriber.json`. If that file is
+absent, the harness uses `VOICE_HELIASAR_API_KEY` with `https://voice.heliasar.com/v1` and health-checks
+both speech and transcription before starting:
 
 1. synthesize a controlled caller utterance through `/v1/audio/speech`;
 2. feed the resulting WAV through Chromium's explicit test audio device into the real Electron/WebRTC microphone path;
@@ -98,17 +101,20 @@ OpenAI Realtime media path, delegates through the recorded OpenCode thread, appr
 operator tool request through the existing desktop UI, and requires the final spoken result to name
 `acceptance-target.ts` and `bun test acceptance-target.test.ts passed`. The harness verifies the
 artifact content, one correlated delegation/approval/completion, one-to-eight bounded progress
-events, durable-terminal-before-final-speech ordering, sideband correlation, a transcript marker
-consistent with a brief handoff acknowledgement, and
+events, durable-terminal-before-final-speech ordering, sideband correlation, a brief request-specific
+acknowledgement, no spoken backend/operator/handoff/delegation terminology, and
 disposable thread/fixture cleanup. It uses no Gemini path.
 
-The provider instruction and unit fixture require one acknowledgement before delegation in the same
-response. The live audio gate does not currently prove acknowledgement cardinality or correlate that
-speech to a provider response boundary, so it must not be cited as evidence of that narrower ordering
-claim. This is an accepted limitation and is **won't fix for now**: the gate's authoritative contract
-remains the correlated delegation, approval, bounded mutation, targeted test, durable completion, and
-terminal spoken result. Revisit response-boundary instrumentation only if exact acknowledgement
-cardinality becomes an acceptance requirement.
+Server VAD commits speech without creating a response. The renderer then creates a speech-only
+response tagged `execution_acknowledgement`, requires non-empty audio and
+`output_audio_buffer.stopped`, and only then creates the separately tagged execution response. The
+daemon admits function calls only from that second response. The gate records purpose, cardinality,
+local-playback completion, and dispatch ordering without retaining acknowledgement text. Empty,
+failed, cancelled, stale, or unplayed acknowledgement fails closed with no dispatch. A definitively
+failed or unsent execution response releases the turn; an ambiguous observed function call remains
+fenced until durable `TaskAccepted`, and an unrelated task terminal cannot release it. Progress is
+rendered only from contiguous current-epoch content-free voice-update projections; duplicate, replayed,
+gapped, stale, or cross-session state remains silent.
 
 Provider-free runtime and ledger fixtures complement that credentialed gate: the same coding-shaped
 delegation may finish after the OpenAI call closes, creates no output on the expired call, retains a
@@ -123,7 +129,7 @@ Store bounded timing evidence for comparisons, but do not turn one baseline into
 
 ## Prerequisites
 
-- Bun, `ffmpeg`, and Electron are available; voice-media scenarios additionally require `pactl` and a healthy `codex-voice-server.service` advertising speech and transcription;
+- Bun, `ffmpeg`, and Electron are available; voice-media scenarios additionally require `pactl` and either a healthy local `codex-voice` discovery endpoint or `VOICE_HELIASAR_API_KEY` for the health-checked remote fixture service;
 - `OPENAI_API_KEY` is present only in the `overseerd` process environment for the Realtime call; Electron scrubs it if inherited accidentally.
 
 This is a deterministic acceptance scenario, not an endurance test. Direct text injection does not replace it because the generated caller audio still traverses media acquisition, provider VAD, WebRTC, output playback, loopback capture, and transcription.
