@@ -66,7 +66,7 @@ async function fixture() {
     artifactSha256: createHash("sha256")
       .update(await readFile(files.inputRegionNative))
       .digest("hex"),
-    electronVersion: "42.1.0" as const,
+    electronVersion: "42.3.0" as const,
     minimumGlibc: null,
     publicationReady: false as const,
   };
@@ -99,7 +99,7 @@ describe("stageLinuxRelease", () => {
       inputRegions: {
         dependencyCommit: "39192924ba12a1f6fc2ffc3028d436a49f585d08",
         artifactSha256: input.inputRegionInspection.artifactSha256,
-        electronVersion: "42.1.0",
+        electronVersion: "42.3.0",
         minimumGlibc: null,
         publicationReady: false,
       },

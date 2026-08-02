@@ -26,7 +26,7 @@ describe("private input-regions dependency gates", () => {
       platform: "linux",
       arch: "x64",
       session: "wayland",
-      electronVersions: ["42.1.0"],
+      electronVersions: ["42.3.0"],
       minimumGlibc: null,
     });
   });

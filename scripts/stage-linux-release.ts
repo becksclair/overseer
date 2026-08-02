@@ -53,7 +53,7 @@ export interface LinuxReleaseInputs {
 export interface InputRegionInspection {
   dependencyCommit: string;
   artifactSha256: string;
-  electronVersion: "42.1.0";
+  electronVersion: "42.3.0";
   minimumGlibc: null;
   publicationReady: false;
 }
@@ -71,7 +71,7 @@ async function verifyInputRegionInspection(
       "input-region inspection dependency commit does not match the consumer snapshot",
     );
   if (
-    inspection.electronVersion !== "42.1.0" ||
+    inspection.electronVersion !== "42.3.0" ||
     inspection.minimumGlibc !== null ||
     inspection.publicationReady !== false
   )
@@ -301,7 +301,7 @@ async function buildAndStage(args: string[]) {
     inspectionReport?.kind !== "native-artifact-inspection" ||
     inspectionReport?.metadata?.minimumGlibc !== null ||
     inspectionReport?.metadata?.publicationReady !== false ||
-    !inspectionReport?.metadata?.electronVersions?.includes("42.1.0")
+    !inspectionReport?.metadata?.electronVersions?.includes("42.3.0")
   )
     throw new Error("input-region native inspection report is incompatible");
   const commitProcess = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
@@ -326,7 +326,7 @@ async function buildAndStage(args: string[]) {
   const inputRegionInspection: InputRegionInspection = {
     dependencyCommit,
     artifactSha256: createHash("sha256").update(inspectedNativeBytes).digest("hex"),
-    electronVersion: "42.1.0",
+    electronVersion: "42.3.0",
     minimumGlibc: null,
     publicationReady: false,
   };

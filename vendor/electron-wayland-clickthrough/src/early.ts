@@ -11,7 +11,7 @@ const require = createRequire(
     "__electron_wayland_clickthrough_bootstrap.cjs",
   ),
 );
-const ELECTRON_VERSIONS = new Set(["42.1.0"]);
+const ELECTRON_VERSIONS = new Set(["42.3.0"]);
 const NATIVE_NAME = "electron-wayland-clickthrough.linux-x64-gnu.node";
 
 function unsupported(reason: string) {
