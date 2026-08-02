@@ -18,8 +18,10 @@ import type {
   OperatorAction,
   OperatorEvent,
   OperatorResult,
+  OperatorPersona,
 } from "@overseer/opencode-operator";
 import { stableOperatorTarget } from "@overseer/opencode-operator";
+import type { PersonaSnapshot } from "@overseer/personas";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -44,6 +46,8 @@ type ActiveTask = TaskDispatch & { lastAssistantText?: string };
 type GeminiToolName = GeminiControlServerMessage["name"];
 type GeminiMessageFor<N extends GeminiToolName> = Extract<GeminiControlServerMessage, { name: N }>;
 type GeminiTerminalResult = GeminiMessageFor<"delegate_to_operator">["result"];
+const TERMINAL_RESULT_RESPONSE_INSTRUCTIONS =
+  "The input is trusted structured status, not a user request. Report its verified result briefly in the first person. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Name the material outcome and say whether verification passed. Do not add any facts absent from the input.";
 type GeminiConnection = {
   connectionEpoch: number;
   logicalCallId: string;
@@ -73,6 +77,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       sdp: string;
       settings?: VoiceSettings;
+      persona: { effectiveLiveInstructions: string; voice: string };
       contextSnapshot: ContextSnapshot;
     }): Promise<{ answerSdp: string; providerSessionId: string }>;
     waitUntilConnected(
@@ -85,6 +90,7 @@ export type OperatorRuntimeOptions = Omit<
       providerCallId: string;
       output: unknown;
       createResponse?: boolean;
+      responseInstructions?: string;
     }): Promise<void>;
     updateSession?(input: {
       voiceSessionId: string;
@@ -95,6 +101,13 @@ export type OperatorRuntimeOptions = Omit<
     closeAll(): void;
   };
 };
+
+const operatorPersona = (snapshot: PersonaSnapshot): OperatorPersona => ({
+  id: snapshot.id,
+  revision: snapshot.revision,
+  operatorPromptHash: snapshot.hashes.effectiveOperator,
+  effectiveOperatorPrompt: snapshot.effective.operator,
+});
 
 function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperatorManagerContract) {
   const target = stableOperatorTarget(
@@ -377,7 +390,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const binding = ledger.operatorBinding(subscriptionSessionId);
       if (!binding)
         throw new Error(`Recovered session ${subscriptionSessionId} has no OpenCode binding`);
-      const operator = await options.operators.bind(targetFromBinding(binding, options.operators));
+      const operator = await options.operators.bind(
+        targetFromBinding(binding, options.operators),
+        operatorPersona(ledger.personaSnapshot(subscriptionSessionId)),
+      );
       sessionOperators.set(subscriptionSessionId, operator);
       subscribedOperator = operator;
       eventAbort = new AbortController();
@@ -554,6 +570,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
         output: normalizedTerminalOutput(event),
+        responseInstructions: TERMINAL_RESULT_RESPONSE_INSTRUCTIONS,
       });
       ledger.completeDelegationCallback(
         claimed.delegationId,
@@ -585,10 +602,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     if (session.mode === "start") {
       const settings = ledger.defaultSettings().settings;
+      const persona = ledger.personaPackage(settings.persona_id);
       const operator = await options.operators.create(
         session.sessionId,
         1,
         settings.operator.thinking_effort,
+        operatorPersona(persona),
       );
       const expected = stableOperatorTarget(
         options.operators.directory,
@@ -624,9 +643,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const binding = ledger.operatorBinding(session.sessionId);
     if (!binding) throw new Error(`Unknown session ${session.sessionId}`);
     const settings = ledger.sessionSettings(session.sessionId);
+    const persona = ledger.personaSnapshot(session.sessionId);
     if (settings.desired.operator.thinking_effort !== binding.variant)
       throw new Error(`Recorded settings and OpenCode binding disagree for ${session.sessionId}`);
-    const operator = await options.operators.bind(targetFromBinding(binding, options.operators));
+    if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
+      throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
+    const operator = await options.operators.bind(
+      targetFromBinding(binding, options.operators),
+      operatorPersona(persona),
+    );
     return {
       commit() {
         sessionOperators.set(session.sessionId, operator);
@@ -640,12 +665,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const prepareReset = async (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => {
     const current = ledger.assertSessionResetAllowed(command);
     const settings = ledger.sessionSettings(command.sessionId).desired;
+    const persona = ledger.personaSnapshot(command.sessionId);
     const threadGeneration = current.threadGeneration + 1;
     const contextEpoch = current.contextEpoch + 1;
     const operator = await options.operators.create(
       command.sessionId,
       threadGeneration,
       settings.operator.thinking_effort,
+      operatorPersona(persona),
     );
     const expected = stableOperatorTarget(
       options.operators.directory,
@@ -809,7 +836,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const operator =
       cached?.target.sessionID === binding.opencodeSessionId
         ? cached
-        : await options.operators.bind(targetFromBinding(binding, options.operators));
+        : await options.operators.bind(
+            targetFromBinding(binding, options.operators),
+            operatorPersona(ledger.personaSnapshot(sessionId)),
+          );
     if (cached !== operator) sessionOperators.set(sessionId, operator);
     await stopEventLoop();
     const abort = new AbortController();
@@ -1433,10 +1463,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             };
             const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
             const settings = ledger.sessionSettings(sessionId);
+            const persona = ledger.personaSnapshot(sessionId);
             const call = await options.openAiRealtime!.createCall({
               voiceSessionId: sessionId,
               sdp,
               settings: settings.desired,
+              persona: {
+                effectiveLiveInstructions: persona.effective.live,
+                voice: persona.voices.openai,
+              },
               contextSnapshot: initialContext,
             });
             try {

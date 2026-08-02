@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   assertOwningClientDeliveryFence,
+  consumedVoiceProgressUpdates,
   consumeVoiceWorkStatusDeliveries,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
@@ -56,6 +57,7 @@ import {
 } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
+import { OpenAiTurnOrchestrator } from "@overseer/provider-openai";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import { VoiceOrb, type VoiceOrbActivity } from "@overseer/ui";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
@@ -95,6 +97,19 @@ type NativeBridge = {
     connectionEpoch: number;
     sdp: string;
   }): Promise<{ answerSdp: string }>;
+  getAudioDiagnostics(): Promise<{
+    mode: number;
+    microphoneMuted: boolean;
+    activeRecordings: Array<{
+      sessionId: number;
+      clientAudioSource: number;
+      audioSource: number;
+      clientSilenced: boolean;
+      device?: { id: number; type: number; name: string };
+      format: { sampleRate: number; channelMask: number; encoding: number };
+      effects: string[];
+    }>;
+  }>;
   endOpenAiCall(options: {
     sessionId: string;
     connectionEpoch: number;
@@ -211,9 +226,15 @@ const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
 const acceptanceStartupEvents: string[] = [];
 const acceptanceOpenAiOracle = {
-  boundedAcknowledgementSpoken: false,
+  acknowledgementAudioNonEmpty: false,
+  acknowledgementPlaybackCompleted: false,
+  executionRequestedAfterPlayback: false,
+  acknowledgementCount: 0,
+  internalArchitectureLeaked: false,
   terminalResultSpoken: false,
 };
+let openAiTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
+let acceptanceOpenAiMaxAmplitude = 0;
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -369,8 +390,12 @@ function startVoiceNativeOpenAiPlayback(text: string) {
 }
 
 function speakRecoveredOpenAiResult(information: string) {
-  if (activeProvider !== "openai" || !realtime || realtime.readyState !== "open") return false;
-  for (const event of openAiRecoveredResultEvents(information))
+  if (activeProvider !== "openai" || !identity || !realtime || realtime.readyState !== "open")
+    return false;
+  for (const event of openAiRecoveredResultEvents(information, {
+    voiceSessionId: identity.sessionId,
+    connectionEpoch: identity.connectionEpoch,
+  }))
     realtime.send(JSON.stringify(event));
   return true;
 }
@@ -436,6 +461,7 @@ async function handleWorkStatusMessage(input: unknown) {
     assertOwningClientDeliveryFence(identity, message.batch);
   const deliveries =
     message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
+  const progressAfterCursor = workStatusReceiptCursor;
   const consumed = consumeVoiceWorkStatusDeliveries(
     workStatus,
     identity,
@@ -447,6 +473,21 @@ async function handleWorkStatusMessage(input: unknown) {
   workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
   workStatusLabel.hidden = workStatus === undefined;
   if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
+  for (const update of consumedVoiceProgressUpdates(
+    identity,
+    progressAfterCursor,
+    workStatusReceiptCursor,
+    deliveries,
+  ))
+    openAiTurnOrchestrator?.presentProgress({
+      voiceSessionId: update.voiceSessionId,
+      connectionEpoch: update.connectionEpoch,
+      taskId: update.taskId,
+      sourceSequence: update.sourceSequence,
+      phase: "execution",
+      activity: "working",
+      evidence: "verified_activity",
+    });
   if (consumed.blocked && message.type === "client.delivery") await readWorkStatus();
 }
 
@@ -501,6 +542,14 @@ async function requestLateOutcome(): Promise<boolean> {
 declare global {
   interface Window {
     overseerAndroidAcceptance?: {
+      persona: {
+        id: string;
+        revision: number;
+        displayName: string;
+        provider: "gemini";
+        voice: string;
+        promptHash: string;
+      };
       injectCapturePcm16(
         chunks: string[],
         inputRate: number,
@@ -534,6 +583,25 @@ declare global {
       providerEvents: string[];
       durableEvents: string[];
       spokenOracle(): typeof acceptanceOpenAiOracle;
+      mediaStats(): Promise<{
+        connectionState: RTCPeerConnectionState;
+        track: { enabled: boolean; muted: boolean; readyState: MediaStreamTrackState };
+        transceiver: { direction: RTCRtpTransceiverDirection; currentDirection: string | null };
+        packetsSent: number;
+        bytesSent: number;
+        totalAudioEnergy: number;
+        totalSamplesDuration: number;
+        maxAmplitude: number;
+        androidAudio: Awaited<ReturnType<NativeBridge["getAudioDiagnostics"]>>;
+      }>;
+      mediaStages(): Array<{
+        stage: string;
+        trackReadyState: MediaStreamTrackState;
+        transceiverDirection?: RTCRtpTransceiverDirection;
+        transceiverCurrentDirection?: string | null;
+        localAudioDirection?: string;
+        remoteAudioDirection?: string;
+      }>;
       requestLateOutcome(): Promise<boolean>;
     };
     overseerAndroidStartupAcceptance?: string[];
@@ -606,7 +674,7 @@ function renderCatalog() {
     const title = document.createElement("strong");
     title.textContent = `${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })} · ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
     const state = document.createElement("span");
-    state.textContent = sessionLifecycleLabel(item);
+    state.textContent = `${item.persona.displayName} r${item.persona.revision} · ${sessionLifecycleLabel(item)}`;
     resume.append(title, state);
     resume.disabled = running || connecting || lifecycleBusy || item.deletion !== undefined;
     resume.addEventListener(
@@ -836,6 +904,7 @@ function handleEvent(event: EventEnvelope) {
       entry("Overseer", event.payload.text, "assistant");
       break;
     case "TaskAccepted":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskStarted(event.taskId);
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
       entry("Operator", event.payload.title ?? "Working on it", "operator");
@@ -857,14 +926,17 @@ function handleEvent(event: EventEnvelope) {
       approval.hidden = false;
       break;
     case "TaskCompleted":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Completed", event.payload.summary ?? "Done", "operator");
       clearTask(event.taskId);
       break;
     case "TaskFailed":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Failed", event.payload.message, "error");
       clearTask(event.taskId);
       break;
     case "TaskCancelled":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
       clearTask(event.taskId);
       break;
@@ -1118,11 +1190,22 @@ function updateMeter() {
     analyser.getByteFrequencyData(values);
     const peak = Math.max(...values) / 255;
     document.documentElement.style.setProperty("--audio-level", String(peak));
+    if (
+      import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
+      activeProvider === "openai"
+    )
+      acceptanceOpenAiMaxAmplitude = Math.max(acceptanceOpenAiMaxAmplitude, peak);
   }
   analyserFrame = requestAnimationFrame(updateMeter);
 }
 
-async function startMedia(current: AndroidControlIdentity, startupGeneration: number) {
+const audioDirection = (description?: RTCSessionDescription | null) =>
+  description?.sdp.match(/m=audio[^]*?\r?\na=(sendrecv|sendonly|recvonly|inactive)\r?\n/)?.[1];
+
+async function startMedia(
+  current: AndroidControlIdentity & Pick<OwningClientSession, "livePersona">,
+  startupGeneration: number,
+) {
   if (current.provider === "gemini") return startGeminiMedia(current, startupGeneration);
   let nextMicrophone: MediaStream | undefined;
   let nextAudioContext: AudioContext | undefined;
@@ -1130,7 +1213,35 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
   let nextPeer: RTCPeerConnection | undefined;
   let nextRealtime: RTCDataChannel | undefined;
   let nextRemoteAudio: HTMLAudioElement | undefined;
+  let nextTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
+  const acceptanceSendOnly =
+    import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1";
+  const acceptanceMediaStages: Array<{
+    stage: string;
+    trackReadyState: MediaStreamTrackState;
+    transceiverDirection?: RTCRtpTransceiverDirection;
+    transceiverCurrentDirection?: string | null;
+    localAudioDirection?: string;
+    remoteAudioDirection?: string;
+  }> = [];
+  const recordAcceptanceMediaStage = (stage: string) => {
+    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO !== "1" || !nextMicrophone) return;
+    const transceiver = nextPeer
+      ?.getTransceivers()
+      .find((candidate) => candidate.sender.track?.kind === "audio");
+    acceptanceMediaStages.push({
+      stage,
+      trackReadyState: nextMicrophone.getAudioTracks()[0]?.readyState ?? "ended",
+      transceiverDirection: transceiver?.direction,
+      transceiverCurrentDirection: transceiver?.currentDirection,
+      localAudioDirection: audioDirection(nextPeer?.localDescription),
+      remoteAudioDirection: audioDirection(nextPeer?.remoteDescription),
+    });
+  };
   const cleanup = async () => {
+    if (openAiTurnOrchestrator === nextTurnOrchestrator) openAiTurnOrchestrator = undefined;
+    nextTurnOrchestrator?.close();
+    nextTurnOrchestrator = undefined;
     nextRealtime?.close();
     nextRealtime = undefined;
     nextPeer?.close();
@@ -1150,8 +1261,13 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
       acceptanceProviderEvents.length = 0;
       acceptanceDurableEvents.length = 0;
-      acceptanceOpenAiOracle.boundedAcknowledgementSpoken = false;
+      acceptanceOpenAiOracle.acknowledgementAudioNonEmpty = false;
+      acceptanceOpenAiOracle.acknowledgementPlaybackCompleted = false;
+      acceptanceOpenAiOracle.executionRequestedAfterPlayback = false;
+      acceptanceOpenAiOracle.acknowledgementCount = 0;
+      acceptanceOpenAiOracle.internalArchitectureLeaked = false;
       acceptanceOpenAiOracle.terminalResultSpoken = false;
+      acceptanceOpenAiMaxAmplitude = 0;
     }
     nextMicrophone = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -1161,6 +1277,7 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
       },
     });
     voiceStartup.assertCurrent(startupGeneration);
+    recordAcceptanceMediaStage("get-user-media");
     nextAudioContext = new AudioContext();
     await nextAudioContext.resume();
     voiceStartup.assertCurrent(startupGeneration);
@@ -1169,6 +1286,30 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
     nextAudioContext.createMediaStreamSource(nextMicrophone).connect(nextAnalyser);
     nextPeer = new RTCPeerConnection();
     nextRealtime = nextPeer.createDataChannel("oai-events");
+    nextTurnOrchestrator = new OpenAiTurnOrchestrator({
+      voiceSessionId: current.sessionId,
+      connectionEpoch: current.connectionEpoch,
+      send: (event) => {
+        if (nextRealtime?.readyState !== "open") return false;
+        nextRealtime.send(JSON.stringify(event));
+        return true;
+      },
+      activeTask: () => activeTaskId !== undefined,
+      onTransition: (transition) => {
+        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO !== "1") return;
+        if (transition === "acknowledgement_audio_nonempty") {
+          acceptanceOpenAiOracle.acknowledgementAudioNonEmpty = true;
+          acceptanceOpenAiOracle.acknowledgementCount += 1;
+        } else if (transition === "acknowledgement_playback_completed") {
+          acceptanceOpenAiOracle.acknowledgementPlaybackCompleted = true;
+        } else if (transition === "execution_response_requested") {
+          acceptanceOpenAiOracle.executionRequestedAfterPlayback =
+            acceptanceOpenAiOracle.acknowledgementPlaybackCompleted;
+        }
+      },
+    });
+    openAiTurnOrchestrator = nextTurnOrchestrator;
+    recordAcceptanceMediaStage("peer-created");
     nextRealtime.addEventListener("open", () => {
       connection.textContent = "Connected";
       setActivity("listening");
@@ -1192,8 +1333,8 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
           typeof value.transcript === "string"
         ) {
           const normalized = value.transcript.toLowerCase();
-          if (/\b(operator|working|handing)\b/.test(normalized))
-            acceptanceOpenAiOracle.boundedAcknowledgementSpoken = true;
+          if (/\b(?:backend|operator|handoff)\b/.test(normalized))
+            acceptanceOpenAiOracle.internalArchitectureLeaked = true;
           if (openAiTerminalResultWasSpoken(value.transcript))
             acceptanceOpenAiOracle.terminalResultSpoken = true;
         }
@@ -1212,6 +1353,11 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
           voiceNativeSpeechEpoch += 1;
           voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
         }
+        nextTurnOrchestrator?.handle(value);
+        if (value.type === "input_audio_buffer.speech_started")
+          nextTurnOrchestrator?.noteSpeechStarted();
+        if (value.type === "input_audio_buffer.speech_stopped")
+          nextTurnOrchestrator?.noteSpeechStopped();
         if (
           value.type === "conversation.item.input_audio_transcription.completed" &&
           typeof value.transcript === "string"
@@ -1254,8 +1400,14 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
         /* provider diagnostics stay outside the UI */
       }
     });
-    for (const track of nextMicrophone.getTracks()) nextPeer.addTrack(track, nextMicrophone);
+    for (const track of nextMicrophone.getTracks()) {
+      if (acceptanceSendOnly)
+        nextPeer.addTransceiver(track, { direction: "sendonly", streams: [nextMicrophone] });
+      else nextPeer.addTrack(track, nextMicrophone);
+    }
+    recordAcceptanceMediaStage("track-attached");
     nextPeer.addEventListener("track", (event) => {
+      if (acceptanceSendOnly) return;
       const stream = event.streams[0] ?? new MediaStream([event.track]);
       nextRemoteAudio?.pause();
       nextRemoteAudio = document.createElement("audio");
@@ -1264,6 +1416,7 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
       void nextRemoteAudio.play().catch(showError);
     });
     await nextPeer.setLocalDescription(await nextPeer.createOffer());
+    recordAcceptanceMediaStage("local-description");
     voiceStartup.assertCurrent(startupGeneration);
     const answer = await Native.createOpenAiCall({
       sessionId: current.sessionId,
@@ -1275,6 +1428,7 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
       type: "answer",
       sdp: answer.answerSdp,
     });
+    recordAcceptanceMediaStage("remote-description");
     voiceStartup.assertCurrent(startupGeneration);
     pendingMedia.clear(cleanup);
     microphone = nextMicrophone;
@@ -1289,6 +1443,53 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
         providerEvents: acceptanceProviderEvents,
         durableEvents: acceptanceDurableEvents,
         spokenOracle: () => ({ ...acceptanceOpenAiOracle }),
+        mediaStages: () => acceptanceMediaStages.map((stage) => Object.assign({}, stage)),
+        async mediaStats() {
+          const audioTrack = nextMicrophone?.getAudioTracks()[0];
+          const transceiver = nextPeer
+            ?.getTransceivers()
+            .find((candidate) => candidate.sender.track?.kind === "audio");
+          if (!nextPeer || !audioTrack || !transceiver)
+            throw new Error("OpenAI acceptance media is unavailable");
+          let packetsSent = 0;
+          let bytesSent = 0;
+          let totalAudioEnergy = 0;
+          let totalSamplesDuration = 0;
+          (await nextPeer.getStats()).forEach((raw) => {
+            const value = raw as Record<string, unknown>;
+            if (
+              value.type === "outbound-rtp" &&
+              (value.kind === "audio" || value.mediaType === "audio")
+            ) {
+              packetsSent += typeof value.packetsSent === "number" ? value.packetsSent : 0;
+              bytesSent += typeof value.bytesSent === "number" ? value.bytesSent : 0;
+            }
+            if (value.type === "media-source" && value.kind === "audio") {
+              totalAudioEnergy +=
+                typeof value.totalAudioEnergy === "number" ? value.totalAudioEnergy : 0;
+              totalSamplesDuration +=
+                typeof value.totalSamplesDuration === "number" ? value.totalSamplesDuration : 0;
+            }
+          });
+          return {
+            connectionState: nextPeer.connectionState,
+            track: {
+              enabled: audioTrack.enabled,
+              muted: audioTrack.muted,
+              readyState: audioTrack.readyState,
+            },
+            transceiver: {
+              direction: transceiver.direction,
+              currentDirection: transceiver.currentDirection,
+            },
+            packetsSent,
+            bytesSent,
+            totalAudioEnergy,
+            totalSamplesDuration,
+            maxAmplitude: acceptanceOpenAiMaxAmplitude,
+            androidAudio: await Native.getAudioDiagnostics(),
+          };
+        },
         requestLateOutcome,
       };
     }
@@ -1300,7 +1501,10 @@ async function startMedia(current: AndroidControlIdentity, startupGeneration: nu
   }
 }
 
-async function startGeminiMedia(current: AndroidControlIdentity, startupGeneration: number) {
+async function startGeminiMedia(
+  current: AndroidControlIdentity & Pick<OwningClientSession, "livePersona">,
+  startupGeneration: number,
+) {
   const reconstruction = stagedGeminiSnapshot;
   if (
     !reconstruction ||
@@ -1357,6 +1561,13 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
       model: authorization.model,
       logicalCallId: crypto.randomUUID(),
       initialHistory: reconstruction.history,
+      systemInstruction:
+        current.livePersona.provider === "gemini"
+          ? current.livePersona.systemInstruction
+          : (() => {
+              throw new Error("Gemini persona configuration is unavailable");
+            })(),
+      voice: current.livePersona.provider === "gemini" ? current.livePersona.voice : "",
       sendControl: sendGeminiControl,
       onProviderEvent: (event) => {
         if (event.kind === "input-transcript") handleVoiceNativeInput(event.text);
@@ -1459,6 +1670,19 @@ async function startGeminiMedia(current: AndroidControlIdentity, startupGenerati
       >)
         acceptanceCaptureCounts[key] = 0;
       window.overseerAndroidAcceptance = {
+        persona:
+          current.livePersona.provider === "gemini"
+            ? {
+                id: identity!.persona.id,
+                revision: identity!.persona.revision,
+                displayName: identity!.persona.displayName,
+                provider: "gemini",
+                voice: current.livePersona.voice,
+                promptHash: current.livePersona.promptHash,
+              }
+            : (() => {
+                throw new Error("Gemini persona acceptance configuration is unavailable");
+              })(),
         states: ["listening"],
         providerEvents: acceptanceProviderEvents,
         durableEvents: acceptanceDurableEvents,
@@ -1969,6 +2193,17 @@ async function loadSettings() {
     const form = document.createElement("form");
     form.className = "settings-form";
     const model = document.createElement("select");
+    const persona = document.createElement("select");
+    capabilities.personas.forEach((item) =>
+      persona.add(
+        new Option(
+          `${item.displayName} · r${item.revision}`,
+          item.id,
+          item.id === defaults.settings.persona_id,
+          item.id === defaults.settings.persona_id,
+        ),
+      ),
+    );
     capabilities.realtime.models
       .filter((item) => item.selectable)
       .forEach((item) =>
@@ -1992,7 +2227,11 @@ async function loadSettings() {
         ),
       ),
     );
-    form.append(labelled("Realtime model", model), labelled("Operator effort", effort));
+    form.append(
+      labelled("Persona", persona),
+      labelled("Realtime model", model),
+      labelled("Operator effort", effort),
+    );
     const save = document.createElement("button");
     save.type = "submit";
     save.textContent = "Save defaults";
@@ -2004,6 +2243,7 @@ async function loadSettings() {
           expectedRevision: defaults.revision,
           settings: {
             ...defaults.settings,
+            persona_id: persona.value,
             realtime: {
               ...defaults.settings.realtime,
               model: model.value as VoiceSettings["realtime"]["model"],

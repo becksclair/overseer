@@ -3,6 +3,12 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  loadBundledPersonas,
+  type PersonaRegistry,
+  type PersonaSnapshot,
+} from "@overseer/personas";
+import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
+import {
   DEFAULT_VOICE_SETTINGS,
   ANDROID_ENROLLMENT_TTL_MS,
   ANDROID_ENROLLMENT_VERSION,
@@ -86,7 +92,7 @@ import {
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 
-const SCHEMA_VERSION = 21;
+const SCHEMA_VERSION = 22;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -235,6 +241,9 @@ type SessionCatalogRow = {
   thread_generation: number;
   context_epoch: number;
   context_start_sequence: number;
+  persona_id: string;
+  persona_revision: number;
+  persona_display_name: string;
 };
 
 type SessionAuthorizationRow = {
@@ -737,14 +746,21 @@ function truncateUtf8(value: string, maximum: number): string {
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
+  readonly #personas: PersonaRegistry;
 
-  constructor(path: string, initialSettings: VoiceSettings = DEFAULT_VOICE_SETTINGS) {
+  constructor(
+    path: string,
+    initialSettings: VoiceSettings = DEFAULT_VOICE_SETTINGS,
+    personas: PersonaRegistry = loadBundledPersonas(),
+  ) {
     this.#initialSettings = selectableVoiceSettingsSchema.parse(initialSettings);
+    this.#personas = personas;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.database = new Database(path, { create: true, strict: true });
     if (path !== ":memory:") chmodSync(path, 0o600);
     this.configure();
     this.migrate();
+    this.assertPersonaRevisions();
   }
 
   close(): void {
@@ -868,6 +884,110 @@ export class Ledger {
     if (version < 19) this.migrateCoordinatorReportReconciliation();
     if (version < 20) this.migrateLateOutcomeAnchor();
     if (version < 21) this.migrateAttachments();
+    if (version < 22) this.migratePersonas();
+  }
+
+  private migratePersonas(): void {
+    this.transaction(() => {
+      const now = new Date().toISOString();
+      const base = legacyBaseV1Snapshot(now);
+      this.database.exec(`
+        CREATE TABLE IF NOT EXISTS session_persona_snapshots (
+          session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+          persona_id TEXT NOT NULL,
+          persona_revision INTEGER NOT NULL CHECK (persona_revision >= 1),
+          package_hash TEXT NOT NULL CHECK (length(package_hash) = 64),
+          snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+          created_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      const sessions = this.database
+        .query<{ session_id: string }, []>("SELECT session_id FROM sessions")
+        .all();
+      const statement = this.database.query(
+        `INSERT OR IGNORE INTO session_persona_snapshots (session_id, persona_id, persona_revision, package_hash, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const { session_id } of sessions)
+        statement.run(
+          session_id,
+          base.id,
+          base.revision,
+          base.hashes.package,
+          JSON.stringify(base),
+          now,
+        );
+
+      const rows = this.database
+        .query<{ session_id: string; desired_json: string; applied_json: string }, []>(
+          "SELECT session_id, desired_json, applied_json FROM voice_session_settings",
+        )
+        .all();
+      const sessionUpdate = this.database.query(
+        "UPDATE voice_session_settings SET schema_version = 2, desired_json = ?, applied_json = ?, updated_at = ? WHERE session_id = ?",
+      );
+      for (const row of rows) {
+        const desired = { ...JSON.parse(row.desired_json), schema_version: 2, persona_id: "base" };
+        const applied = { ...JSON.parse(row.applied_json), schema_version: 2, persona_id: "base" };
+        sessionUpdate.run(JSON.stringify(desired), JSON.stringify(applied), now, row.session_id);
+      }
+      const defaults = this.database
+        .query<{ schema_version: number; revision: number; settings_json: string }, []>(
+          "SELECT schema_version, revision, settings_json FROM voice_settings_defaults WHERE singleton = 1",
+        )
+        .get();
+      if (!defaults) throw new Error("Missing voice settings defaults during persona migration");
+      if (defaults.schema_version < 2) {
+        const globalSettings = {
+          ...JSON.parse(defaults.settings_json),
+          schema_version: 2,
+          persona_id: "sky",
+        };
+        this.database
+          .query(
+            "UPDATE voice_settings_defaults SET schema_version = 2, revision = ?, settings_json = ?, updated_at = ? WHERE singleton = 1",
+          )
+          .run(defaults.revision + 1, JSON.stringify(globalSettings), now);
+      }
+      this.database.exec("PRAGMA user_version = 22");
+    });
+  }
+
+  private assertPersonaRevisions(): void {
+    const rows = this.database
+      .query<{ persona_id: string; persona_revision: number; package_hash: string }, []>(
+        "SELECT DISTINCT persona_id, persona_revision, package_hash FROM session_persona_snapshots",
+      )
+      .all();
+    const bundled = new Map(
+      [...this.#personas.all(), legacyBaseV1Snapshot()].map((persona) => [
+        `${persona.id}:${persona.revision}`,
+        persona.hashes.package,
+      ]),
+    );
+    for (const row of rows) {
+      const hash = bundled.get(`${row.persona_id}:${row.persona_revision}`);
+      if (hash !== undefined && hash !== row.package_hash)
+        throw new Error(
+          `Persona ${row.persona_id} revision ${row.persona_revision} changed without a revision bump`,
+        );
+    }
+  }
+
+  personaCatalog() {
+    return this.#personas.catalog();
+  }
+  personaPackage(id: string): PersonaSnapshot {
+    return this.#personas.get(id);
+  }
+
+  personaSnapshot(sessionId: string): PersonaSnapshot {
+    const row = this.database
+      .query<{ snapshot_json: string }, [string]>(
+        "SELECT snapshot_json FROM session_persona_snapshots WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (!row) throw new Error(`Session ${sessionId} has no persona snapshot`);
+    return JSON.parse(row.snapshot_json) as PersonaSnapshot;
   }
 
   private migrateAttachments(): void {
@@ -1787,6 +1907,7 @@ export class Ledger {
 
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
+    this.#personas.get(settings.persona_id);
     return this.transaction(() => {
       this.assertNoGlobalDeletionFreezeInside();
       const current = this.defaultSettings();
@@ -1980,10 +2101,12 @@ export class Ledger {
       .query<SessionCatalogRow, [string | null, string | null]>(`
         SELECT s.session_id, s.provider, s.created_at, s.updated_at,
                s.last_event_sequence, b.thread_generation, b.context_epoch,
-               b.context_start_sequence
+               b.context_start_sequence, p.persona_id, p.persona_revision,
+               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name
         FROM sessions s
         JOIN operator_thread_bindings b
           ON b.voice_session_id = s.session_id AND b.status = 'active'
+        JOIN session_persona_snapshots p ON p.session_id = s.session_id
         WHERE (? IS NULL AND s.android_device_id IS NULL)
            OR s.android_device_id = ?
         ORDER BY s.updated_at DESC, s.session_id DESC
@@ -2050,6 +2173,11 @@ export class Ledger {
           contextEpoch: row.context_epoch,
           contextStartSequence: row.context_start_sequence,
           hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+          persona: {
+            id: row.persona_id,
+            revision: row.persona_revision,
+            displayName: row.persona_display_name,
+          },
         },
         deletion
           ? {
@@ -2547,6 +2675,19 @@ export class Ledger {
           now,
         );
       const snapshot = selectableVoiceSettingsSchema.parse(settings);
+      const persona = this.#personas.get(snapshot.persona_id);
+      this.database
+        .query(
+          `INSERT INTO session_persona_snapshots (session_id, persona_id, persona_revision, package_hash, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          persona.id,
+          persona.revision,
+          persona.hashes.package,
+          JSON.stringify({ ...persona, createdAt: now }),
+          now,
+        );
       this.database
         .query(`
           INSERT INTO voice_session_settings (
@@ -2662,7 +2803,7 @@ export class Ledger {
         )
         .get()?.history_generation;
       if (generation === undefined) throw new Error("Missing authority state");
-      this.database
+      const inserted = this.database
         .query(`
         INSERT INTO sessions (
           session_id, provider, history_generation, owner, created_at, updated_at
@@ -2670,6 +2811,21 @@ export class Ledger {
         ON CONFLICT(session_id) DO NOTHING
       `)
         .run(sessionId, provider, generation, owner, now, now);
+      if (inserted.changes === 1) {
+        const persona = this.#personas.get(this.defaultSettings().settings.persona_id);
+        this.database
+          .query(
+            `INSERT INTO session_persona_snapshots (session_id, persona_id, persona_revision, package_hash, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            sessionId,
+            persona.id,
+            persona.revision,
+            persona.hashes.package,
+            JSON.stringify({ ...persona, createdAt: now }),
+            now,
+          );
+      }
 
       const session = this.session(sessionId);
       if (session.provider !== provider)

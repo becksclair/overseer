@@ -329,6 +329,7 @@ async function runVoiceHarness(window) {
       );
       const observed = await window.webContents.executeJavaScript(`({
         defaults: {
+          persona: document.querySelector("#settings-persona").value,
           model: document.querySelector("#settings-model").value,
           effort: document.querySelector("#settings-effort").value,
         },
@@ -354,6 +355,7 @@ async function runVoiceHarness(window) {
       );
       stage = "save-default-settings";
       await window.webContents.executeJavaScript(`(() => {
+        document.querySelector("#settings-persona").value = "sky";
         document.querySelector("#settings-model").value = "gpt-realtime-2.1-mini";
         document.querySelector("#settings-effort").value = "xhigh";
         document.querySelector("#defaults-settings-noise").value = "far_field";
@@ -398,6 +400,7 @@ async function runVoiceHarness(window) {
       );
       const observed = await window.webContents.executeJavaScript(`({
         defaults: {
+          persona: document.querySelector("#settings-persona").value,
           model: document.querySelector("#settings-model").value,
           effort: document.querySelector("#settings-effort").value,
           noise: document.querySelector("#defaults-settings-noise").value,
@@ -703,6 +706,24 @@ async function runVoiceHarness(window) {
     const rendererErrors = await window.webContents.executeJavaScript(
       "window.__overseerHarnessErrors.length",
     );
+    const acknowledgement = await window.webContents.executeJavaScript(`({
+      requested: Number(document.documentElement.dataset.acknowledgementRequested ?? "0"),
+      count: Number(document.documentElement.dataset.acknowledgementCount ?? "0"),
+      audioNonEmpty: document.documentElement.dataset.acknowledgementAudioNonEmpty === "true",
+      playbackCompletedAt: Number(document.documentElement.dataset.acknowledgementPlaybackCompletedAt),
+      executionRequestedAt: Number(document.documentElement.dataset.executionResponseRequestedAt),
+      failed: document.documentElement.dataset.acknowledgementFailed === "true",
+    })`);
+    const acknowledgementPass =
+      scenario === "casual-answer"
+        ? acknowledgement.requested === 0 && acknowledgement.count === 0 && !acknowledgement.failed
+        : acknowledgement.requested >= 1 &&
+          acknowledgement.count === acknowledgement.requested &&
+          acknowledgement.audioNonEmpty &&
+          Number.isFinite(acknowledgement.playbackCompletedAt) &&
+          Number.isFinite(acknowledgement.executionRequestedAt) &&
+          acknowledgement.playbackCompletedAt <= acknowledgement.executionRequestedAt &&
+          !acknowledgement.failed;
     const events = controlSockets.get(window.webContents.id)?.events ?? [];
     const taskAccepted = events.filter((event) => event.type === "TaskAccepted");
     const assistantFinal = events.filter((event) => event.type === "AssistantTurnFinal");
@@ -985,7 +1006,7 @@ async function runVoiceHarness(window) {
         bargeInResult.operatorContinued === true);
     const endErrors = await endVoiceAndCountErrors(window);
     console.log(
-      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: voiceState.pass && rendererErrors === 0 && endErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && codingPass && steeringPass, scenario, connectedMs, responseStartedMs, voiceState, rendererErrors, endErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult, coding: codingResult })}`,
+      `OVERSEER_VOICE_RESULT=${JSON.stringify({ pass: voiceState.pass && acknowledgementPass && rendererErrors === 0 && endErrors === 0 && delegationPass && bargeInPass && cancellationPass && approvalPass && questionPass && codingPass && steeringPass, scenario, connectedMs, responseStartedMs, voiceState, acknowledgement, rendererErrors, endErrors, delegation, bargeIn: bargeInResult, cancellation, steering: steeringResult, approval: approvalResult, question: questionResult, coding: codingResult })}`,
     );
   } catch (error) {
     const diagnostics = await window.webContents
@@ -995,6 +1016,14 @@ async function runVoiceHarness(window) {
           label: entry.querySelector(".entry__label")?.textContent,
           text: entry.querySelector(".entry__text")?.textContent,
         })),
+        acknowledgement: {
+          requested: Number(document.documentElement.dataset.acknowledgementRequested ?? "0"),
+          count: Number(document.documentElement.dataset.acknowledgementCount ?? "0"),
+          audioNonEmpty: document.documentElement.dataset.acknowledgementAudioNonEmpty === "true",
+          playbackCompletedAt: Number(document.documentElement.dataset.acknowledgementPlaybackCompletedAt),
+          executionRequestedAt: Number(document.documentElement.dataset.executionResponseRequestedAt),
+          failed: document.documentElement.dataset.acknowledgementFailed === "true",
+        },
         errors: window.__overseerHarnessErrors,
       })`,
       )
@@ -1386,6 +1415,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       record.identity = {
         sessionId: message.sessionId,
         connectionEpoch: message.connectionEpoch,
+        livePersona: message.livePersona,
       };
       geminiCoordinator.controlConnected(
         event.sender.id,

@@ -53,7 +53,16 @@ interface Window {
       onEndRequest(listener: () => void): () => void;
     };
     gemini: {
-      start(identity: { sessionId: string; connectionEpoch: number }): Promise<Availability>;
+      start(identity: {
+        sessionId: string;
+        connectionEpoch: number;
+        livePersona: {
+          provider: "gemini";
+          voice: string;
+          systemInstruction: string;
+          promptHash: string;
+        };
+      }): Promise<Availability>;
       sendAudio(audio: {
         mimeType: string;
         data: string;

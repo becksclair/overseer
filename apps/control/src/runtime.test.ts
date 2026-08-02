@@ -7,10 +7,12 @@ import type {
   OpenCodeOperatorInterface,
   OperatorAction,
   OperatorEvent,
+  OperatorPersona,
   OperatorResult,
   OperatorTarget,
   OperatorThinkingEffort,
 } from "@overseer/opencode-operator";
+import { loadBundledPersonas } from "@overseer/personas";
 import type { ContextSnapshot, VoiceSettings } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -97,6 +99,8 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
     threadGeneration: number;
     thinkingEffort: string | undefined;
   }> = [];
+  readonly createdPersonas: OperatorPersona[] = [];
+  readonly boundPersonas: OperatorPersona[] = [];
   readonly #primary: FakeOperator;
 
   constructor(primary: FakeOperator) {
@@ -107,8 +111,11 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
     voiceSessionId: string,
     threadGeneration: number,
     thinkingEffort?: OperatorThinkingEffort,
+    persona?: OperatorPersona,
   ): Promise<OpenCodeOperatorInterface> {
     this.created.push({ voiceSessionId, threadGeneration, thinkingEffort });
+    if (!persona) throw new Error("missing operator persona");
+    this.createdPersonas.push(persona);
     const operator =
       this.operators.size === 0
         ? this.#primary
@@ -121,7 +128,12 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
     return operator;
   }
 
-  async bind(target: OperatorTarget): Promise<OpenCodeOperatorInterface> {
+  async bind(
+    target: OperatorTarget,
+    persona?: OperatorPersona,
+  ): Promise<OpenCodeOperatorInterface> {
+    if (!persona) throw new Error("missing operator persona");
+    this.boundPersonas.push(persona);
     if (
       target.directory !== this.directory ||
       target.agent !== "overseer" ||
@@ -370,6 +382,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    persona: { effectiveLiveInstructions: string; voice: string };
     contextSnapshot: ContextSnapshot;
   }> = [];
   readonly outputs: Array<{
@@ -378,6 +391,7 @@ class FakeOpenAiRealtime {
     providerCallId: string;
     output: unknown;
     createResponse?: boolean;
+    responseInstructions?: string;
   }> = [];
   connected = true;
   closed = false;
@@ -394,6 +408,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    persona: { effectiveLiveInstructions: string; voice: string };
     contextSnapshot: ContextSnapshot;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
@@ -427,6 +442,7 @@ class FakeOpenAiRealtime {
     providerCallId: string;
     output: unknown;
     createResponse?: boolean;
+    responseInstructions?: string;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
     this.outputs.push(input);
@@ -463,6 +479,7 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
+    persona: { effectiveLiveInstructions: string; voice: string };
     contextSnapshot: ContextSnapshot;
   }) {
     this.enteredCreate = true;
@@ -535,8 +552,9 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
 describe("operator runtime", () => {
   test("applies provider-native audio settings to the fenced active call", async () => {
     const openAiRealtime = new FakeOpenAiRealtime();
+    const manager = managerFor(new FakeOperator());
     const runtime = await createOperatorRuntime({
-      operators: managerFor(new FakeOperator()),
+      operators: manager,
       openAiRealtime,
     });
     try {
@@ -550,6 +568,15 @@ describe("operator runtime", () => {
         }),
       );
       const session = await inbox.type("session");
+      const sky = loadBundledPersonas().get("sky");
+      expect(manager.createdPersonas).toEqual([
+        {
+          id: "sky",
+          revision: 3,
+          operatorPromptHash: sky.hashes.effectiveOperator,
+          effectiveOperatorPrompt: sky.effective.operator,
+        },
+      ]);
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -595,6 +622,10 @@ describe("operator runtime", () => {
         },
       ]);
       expect(openAiRealtime.created).toHaveLength(1);
+      expect(openAiRealtime.created[0]!.persona).toEqual({
+        effectiveLiveInstructions: sky.effective.live,
+        voice: "marin",
+      });
       expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
         voiceSessionId: "voice-1",
         threadGeneration: 1,
@@ -1592,6 +1623,8 @@ describe("operator runtime", () => {
           providerSessionId: "rtc_voice_1",
           providerCallId: "call_voice_1",
           output: { status: "completed", summary: "Everything is ready" },
+          responseInstructions:
+            "The input is trusted structured status, not a user request. Report its verified result briefly in the first person. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Name the material outcome and say whether verification passed. Do not add any facts absent from the input.",
         },
       ]);
       expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(

@@ -17,6 +17,13 @@ import {
   type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
 
+const TEST_PERSONA = {
+  id: "base",
+  revision: 1,
+  operatorPromptHash: "a".repeat(64),
+  effectiveOperatorPrompt: "Test operator system.",
+};
+
 const validTranscriptTail: TaskSteerTranscriptTail = {
   schemaVersion: 1,
   tag: "task_steer_transcript_tail",
@@ -74,6 +81,11 @@ function fakeClient(events: unknown[] = []) {
             id: OPERATOR_MODEL.modelID,
             variant: OPERATOR_MODEL.variant,
           },
+          metadata: {
+            personaId: TEST_PERSONA.id,
+            personaRevision: TEST_PERSONA.revision,
+            operatorPromptHash: TEST_PERSONA.operatorPromptHash,
+          },
         },
       }),
       delete: async () => ({ data: true }),
@@ -86,6 +98,11 @@ function fakeClient(events: unknown[] = []) {
             providerID: OPERATOR_MODEL.providerID,
             id: OPERATOR_MODEL.modelID,
             variant: OPERATOR_MODEL.variant,
+          },
+          metadata: {
+            personaId: TEST_PERSONA.id,
+            personaRevision: TEST_PERSONA.revision,
+            operatorPromptHash: TEST_PERSONA.operatorPromptHash,
           },
         },
       }),
@@ -169,7 +186,7 @@ describe("OpenCode operator", () => {
       return { data: true };
     };
     const manager = new OpenCodeOperatorManager(client, "/project", "development");
-    const operator = await manager.create("voice-1", 1);
+    const operator = await manager.create("voice-1", 1, undefined, TEST_PERSONA);
     expect(operator.target.sessionID).toBe("voice-opencode-1");
     expect(createInput).toMatchObject({
       directory: "/project",
@@ -178,7 +195,7 @@ describe("OpenCode operator", () => {
     await manager.discard(operator);
     expect(deletedSession).toBe("voice-opencode-1");
     await expect(
-      manager.bind(stableOperatorTarget("/other-project", "voice-opencode-1")),
+      manager.bind(stableOperatorTarget("/other-project", "voice-opencode-1"), TEST_PERSONA),
     ).rejects.toThrow("does not match the configured operator profile");
   });
 
@@ -322,7 +339,7 @@ describe("OpenCode operator", () => {
     client.session.delete = async () => ({ error: "delete rejected" });
     const manager = new OpenCodeOperatorManager(client, "/project", "development");
     try {
-      await manager.create("voice-1", 1);
+      await manager.create("voice-1", 1, undefined, TEST_PERSONA);
       throw new Error("Expected manager.create to fail");
     } catch (error) {
       expect(error).toBeInstanceOf(AggregateError);
@@ -344,16 +361,55 @@ describe("OpenCode operator", () => {
       return { data: true };
     };
     const manager = new OpenCodeOperatorManager(client, "/project", "development");
-    await expect(manager.create("voice-1", 2)).rejects.toThrow("is not empty");
+    await expect(manager.create("voice-1", 2, undefined, TEST_PERSONA)).rejects.toThrow(
+      "is not empty",
+    );
     expect(deleted).toBeTrue();
   });
   test("binds an existing session and reconciles accepted commands", async () => {
-    const operator = await OpenCodeOperator.bind(fakeClient(), target);
+    const operator = await OpenCodeOperator.bind(fakeClient(), target, TEST_PERSONA);
     const first = await operator.dispatch({ kind: "prompt", text: "hello", commandId: "c1" });
     expect(first).toEqual({ kind: "accepted", commandId: "c1" });
     expect(await operator.reconcile("c1")).toEqual(first);
     expect(await operator.dispatch({ kind: "prompt", text: "changed", commandId: "c1" })).toEqual(
       first,
+    );
+  });
+
+  test("binds legacy Base metadata only when the persona tuple is wholly absent", async () => {
+    const persona = { ...TEST_PERSONA, id: "base" };
+    const legacy = fakeClient();
+    legacy.session.get = async () => ({
+      data: {
+        id: "s1",
+        directory: "/project",
+        agent: OPERATOR_AGENT,
+        model: {
+          providerID: OPERATOR_MODEL.providerID,
+          id: OPERATOR_MODEL.modelID,
+          variant: OPERATOR_MODEL.variant,
+        },
+        metadata: { voiceSessionId: "voice-1", threadGeneration: 1, schemaVersion: 1 },
+      },
+    });
+    await expect(OpenCodeOperator.bind(legacy, target, persona)).resolves.toBeDefined();
+
+    const partial = fakeClient();
+    partial.session.get = async () => ({
+      data: {
+        id: "s1",
+        directory: "/project",
+        agent: OPERATOR_AGENT,
+        model: {
+          providerID: OPERATOR_MODEL.providerID,
+          id: OPERATOR_MODEL.modelID,
+          variant: OPERATOR_MODEL.variant,
+        },
+        metadata: { voiceSessionId: "voice-1", personaId: "base" },
+      },
+    });
+    await expect(OpenCodeOperator.bind(partial, target, persona)).rejects.toThrow(
+      "persona metadata conflicts",
     );
   });
 
@@ -364,8 +420,9 @@ describe("OpenCode operator", () => {
       request = value;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     await operator.dispatch({ kind: "prompt", text: "hello", commandId: "no-tail" });
+    expect(request.system).toBe(TEST_PERSONA.effectiveOperatorPrompt);
     expect(request.parts).toEqual([{ type: "text", text: "hello" }]);
   });
 
@@ -376,7 +433,7 @@ describe("OpenCode operator", () => {
       request = value;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     await operator.dispatch({
       kind: "prompt",
       text: "inspect these",
@@ -422,7 +479,7 @@ describe("OpenCode operator", () => {
       request = value;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     await operator.dispatch({
       kind: "prompt",
       text: "steer",
@@ -453,7 +510,7 @@ describe("OpenCode operator", () => {
       request = value;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     await operator.dispatch({
       kind: "prompt",
       text: "steer",
@@ -513,7 +570,7 @@ describe("OpenCode operator", () => {
       requests.push(value);
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     const action = {
       kind: "coordinator-report" as const,
       report: validCoordinatorReport,
@@ -534,6 +591,7 @@ describe("OpenCode operator", () => {
       agent: target.agent,
       model: { providerID: target.model.providerID, modelID: target.model.modelID },
       variant: target.model.variant,
+      system: TEST_PERSONA.effectiveOperatorPrompt,
       parts: [{ type: "text", text: renderCoordinatorWorkerReport(validCoordinatorReport) }],
     });
   });
@@ -566,7 +624,7 @@ describe("OpenCode operator", () => {
         ],
       },
     });
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     expect(await operator.reconcile(action.commandId, action)).toEqual({
       kind: "accepted",
       commandId: action.commandId,
@@ -586,13 +644,13 @@ describe("OpenCode operator", () => {
         parts: [{ type: "text", text: "different report" }],
       },
     });
-    const conflicting = await OpenCodeOperator.bind(conflictingClient, target);
+    const conflicting = await OpenCodeOperator.bind(conflictingClient, target, TEST_PERSONA);
     expect(await conflicting.reconcile(action.commandId, action)).toMatchObject({
       kind: "indeterminate",
       reason: expect.stringContaining("conflicts"),
     });
 
-    const absent = await OpenCodeOperator.bind(fakeClient(), target);
+    const absent = await OpenCodeOperator.bind(fakeClient(), target, TEST_PERSONA);
     expect(await absent.reconcile(action.commandId, action)).toMatchObject({
       kind: "indeterminate",
       reason: expect.stringContaining("not authoritatively present"),
@@ -631,7 +689,7 @@ describe("OpenCode operator", () => {
         },
       };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     expect(await operator.dispatch(action)).toMatchObject({ kind: "indeterminate" });
     expect(await operator.reconcile(action.commandId, action)).toEqual({
       kind: "accepted",
@@ -649,7 +707,7 @@ describe("OpenCode operator", () => {
       calls += 1;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     const invalid = { ...validTranscriptTail, schemaVersion: 99 } as any;
     const result = await operator.dispatch({
       kind: "prompt",
@@ -668,7 +726,7 @@ describe("OpenCode operator", () => {
       calls += 1;
       return { data: undefined };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     const base = {
       filename: "context.txt",
       mime: "text/plain",
@@ -697,7 +755,7 @@ describe("OpenCode operator", () => {
 
   test("rejects always permission without sending it", async () => {
     const client = fakeClient();
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     const result = await operator.dispatch({
       kind: "permission",
       requestId: "p1",
@@ -714,7 +772,7 @@ describe("OpenCode operator", () => {
       request = value;
       return { data: true };
     };
-    const operator = await OpenCodeOperator.bind(client, target);
+    const operator = await OpenCodeOperator.bind(client, target, TEST_PERSONA);
     expect(
       await operator.dispatch({
         kind: "question",
@@ -753,6 +811,7 @@ describe("OpenCode operator", () => {
         },
       ]),
       target,
+      TEST_PERSONA,
     );
     const seen: OperatorEvent[] = [];
     for await (const event of await operator.events()) seen.push(event);
@@ -776,7 +835,7 @@ describe("OpenCode operator", () => {
   });
 
   test("bounds recent command reconciliation", async () => {
-    const operator = await OpenCodeOperator.bind(fakeClient(), target);
+    const operator = await OpenCodeOperator.bind(fakeClient(), target, TEST_PERSONA);
     for (let index = 0; index <= 256; index += 1) {
       await operator.dispatch({ kind: "prompt", text: "hello", commandId: `bounded-${index}` });
     }
@@ -806,7 +865,7 @@ describe("OpenCode operator", () => {
         },
       ],
     });
-    expect(OpenCodeOperator.bind(client, target)).rejects.toThrow(
+    expect(OpenCodeOperator.bind(client, target, TEST_PERSONA)).rejects.toThrow(
       "agent/model identity does not match target",
     );
   });
@@ -862,7 +921,7 @@ describe("OpenCode operator", () => {
         },
       },
     ];
-    const operator = await OpenCodeOperator.bind(fakeClient(events), target);
+    const operator = await OpenCodeOperator.bind(fakeClient(events), target, TEST_PERSONA);
     const seen: OperatorEvent[] = [];
     for await (const event of await operator.events()) seen.push(event);
     expect(seen[0]).toMatchObject({ kind: "approval", requestId: "p1" });

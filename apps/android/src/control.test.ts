@@ -53,6 +53,13 @@ describe("Android control", () => {
           owner: "android",
           threadGeneration: 2,
           contextEpoch: 3,
+          persona: { id: "sky", revision: 1, displayName: "Sky" },
+          livePersona: {
+            provider: "gemini",
+            voice: "Kore",
+            systemInstruction: "Test",
+            promptHash: "a".repeat(64),
+          },
         },
         "device-a",
         0,

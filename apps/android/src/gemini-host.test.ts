@@ -29,6 +29,8 @@ function fixture() {
     token: "ephemeral-value",
     model: "models/gemini-3.1-flash-live-preview",
     logicalCallId: "android-call",
+    systemInstruction: "Test live system.",
+    voice: "Kore",
     socketFactory: (url) => {
       target = url;
       const socket = new FakeSocket();
@@ -51,6 +53,8 @@ function fixtureWithHistory(initialHistory: any[]) {
     token: "ephemeral-value",
     model: "models/gemini-3.1-flash-live-preview",
     logicalCallId: "android-call",
+    systemInstruction: "Test live system.",
+    voice: "Kore",
     initialHistory,
     socketFactory: (_url) => {
       const socket = new FakeSocket();
@@ -84,6 +88,12 @@ describe("AndroidGeminiHost", () => {
     const promise = value.host.start();
     value.sockets[0]!.emit("open");
     const setup = JSON.parse(value.sockets[0]!.sent[0]!);
+    expect(setup.setup).toMatchObject({
+      systemInstruction: { parts: [{ text: "Test live system." }] },
+      generationConfig: {
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } },
+      },
+    });
     expect(setup.setup.historyConfig).toBeUndefined();
     expect(value.sockets[0]!.sent).toHaveLength(1);
     value.sockets[0]!.message({ setupComplete: {} });

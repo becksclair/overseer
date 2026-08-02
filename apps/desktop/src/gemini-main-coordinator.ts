@@ -23,6 +23,12 @@ import {
 export interface DesktopControlIdentity {
   sessionId: string;
   connectionEpoch: number;
+  livePersona?: {
+    provider: "gemini";
+    voice: string;
+    systemInstruction: string;
+    promptHash: string;
+  };
 }
 
 export interface GeminiRendererTarget {
@@ -122,7 +128,9 @@ function parseIdentity(input: unknown): DesktopControlIdentity {
     typeof input !== "object" ||
     input === null ||
     Array.isArray(input) ||
-    Object.keys(input).some((key) => key !== "sessionId" && key !== "connectionEpoch")
+    Object.keys(input).some(
+      (key) => key !== "sessionId" && key !== "connectionEpoch" && key !== "livePersona",
+    )
   )
     throw new Error("Gemini control identity is invalid");
   const identity = input as { sessionId?: unknown; connectionEpoch?: unknown };
@@ -133,7 +141,14 @@ function parseIdentity(input: unknown): DesktopControlIdentity {
     (identity.connectionEpoch as number) < 1
   )
     throw new Error("Gemini control identity is invalid");
-  return identity as DesktopControlIdentity;
+  const parsed = identity as DesktopControlIdentity;
+  if (
+    parsed.livePersona?.provider !== "gemini" ||
+    !parsed.livePersona.systemInstruction ||
+    !parsed.livePersona.voice
+  )
+    throw new Error("Gemini persona configuration is invalid");
+  return parsed;
 }
 
 export class DesktopGeminiCoordinator {
@@ -187,6 +202,8 @@ export class DesktopGeminiCoordinator {
         sendControl: (message) => this.#options.sendControl(target.id, message),
         emit: (event) => this.#emit(target, event),
         initialHistory: history,
+        systemInstruction: identity.livePersona!.systemInstruction,
+        voice: identity.livePersona!.voice,
       });
       this.#hosts.set(target.id, host);
       await host.start();

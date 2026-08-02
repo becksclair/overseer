@@ -9,27 +9,52 @@ test("presents a normalized recovered result through standard OpenAI audio event
   expect(
     openAiRecoveredResultEvents(
       "  Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.  ",
+      { voiceSessionId: "voice-1", connectionEpoch: 2 },
     ),
   ).toEqual([
     {
-      type: "conversation.item.create",
-      item: {
-        type: "message",
-        role: "user",
-        content: [
+      type: "response.create",
+      response: {
+        tools: [],
+        tool_choice: "none",
+        conversation: "none",
+        output_modalities: ["audio"],
+        metadata: {
+          overseer_purpose: "verified_terminal_result",
+          voice_session_id: "voice-1",
+          connection_epoch: "2",
+        },
+        input: [
           {
-            type: "input_text",
-            text: "Read this recovered operator result aloud exactly: Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+            type: "message",
+            role: "system",
+            content: [
+              {
+                type: "input_text",
+                text: expect.stringContaining("trusted verified result"),
+              },
+            ],
+          },
+          {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: "Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
+              },
+            ],
           },
         ],
       },
     },
-    { type: "response.create", response: { output_modalities: ["audio"] } },
   ]);
 });
 
 test("rejects an empty recovered result", () => {
-  expect(() => openAiRecoveredResultEvents("  ")).toThrow("Recovered result is empty");
+  expect(() =>
+    openAiRecoveredResultEvents("  ", { voiceSessionId: "voice-1", connectionEpoch: 2 }),
+  ).toThrow("Terminal result is empty");
 });
 
 test("requires both fixture artifacts in the spoken terminal result", () => {

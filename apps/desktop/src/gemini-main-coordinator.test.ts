@@ -12,6 +12,13 @@ import {
   type GeminiRendererTarget,
 } from "./gemini-main-coordinator.ts";
 
+const livePersona = {
+  provider: "gemini" as const,
+  voice: "Kore",
+  systemInstruction: "Test live system.",
+  promptHash: "a".repeat(64),
+};
+
 const snapshot = {
   schemaVersion: 1 as const,
   snapshotId: "snap",
@@ -76,7 +83,7 @@ function fixture(environment: NodeJS.ProcessEnv = {}) {
   const sockets: FakeSocket[] = [];
   const control: GeminiControlClientMessage[] = [];
   const renderer: string[] = [];
-  let identity: DesktopControlIdentity = { sessionId: "voice", connectionEpoch: 1 };
+  let identity: DesktopControlIdentity = { sessionId: "voice", connectionEpoch: 1, livePersona };
   const coordinator = new DesktopGeminiCoordinator({
     environment: {
       OVERSEER_VOICE_PROVIDER: "gemini",
@@ -114,6 +121,7 @@ async function start(value: ReturnType<typeof fixture>) {
   const starting = value.coordinator.start(value.target, {
     sessionId: "voice",
     connectionEpoch: 1,
+    livePersona,
   });
   const socket = value.sockets[0];
   socket?.emit("open");
@@ -158,7 +166,7 @@ describe("DesktopGeminiCoordinator", () => {
   test("fences a superseded control close after replacement authentication", async () => {
     const value = fixture();
     const socket = await start(value);
-    value.setIdentity({ sessionId: "voice", connectionEpoch: 2 });
+    value.setIdentity({ sessionId: "voice", connectionEpoch: 2, livePersona });
     value.coordinator.controlConnected(7, "voice", 2);
     value.coordinator.controlDisconnected(7, 1);
     socket.message({
@@ -175,7 +183,11 @@ describe("DesktopGeminiCoordinator", () => {
   test("validates identity and audio inside the checked coordinator", async () => {
     const value = fixture();
     expect(
-      await value.coordinator.start(value.target, { sessionId: "other", connectionEpoch: 1 }),
+      await value.coordinator.start(value.target, {
+        sessionId: "other",
+        connectionEpoch: 1,
+        livePersona,
+      }),
     ).toEqual({
       available: false,
       reason: "Gemini control identity is stale or mismatched",

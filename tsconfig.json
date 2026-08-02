@@ -6,6 +6,7 @@
     { "path": "./apps/desktop" },
     { "path": "./packages/provider-gemini" },
     { "path": "./packages/provider-openai" },
+    { "path": "./packages/personas" },
     { "path": "./packages/protocol" },
     { "path": "./packages/session-core" },
     { "path": "./packages/opencode-operator" },

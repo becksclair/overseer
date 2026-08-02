@@ -33,6 +33,7 @@ const item = (overrides: Partial<SessionCatalogItem> = {}): SessionCatalogItem =
   contextEpoch: 1,
   contextStartSequence: 0,
   hasOutstandingWork: false,
+  persona: { id: "base", revision: 1, displayName: "Base" },
   ...overrides,
 });
 

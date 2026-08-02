@@ -29,7 +29,7 @@ import {
   parseClientDeliveryControlServerMessage,
   parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
-  SETTINGS_CAPABILITIES,
+  SETTINGS_CAPABILITIES_BASE,
 } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
 
@@ -547,7 +547,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname === "/v1/settings/capabilities" && request.method === "GET")
-        return json(SETTINGS_CAPABILITIES);
+        return json({ ...SETTINGS_CAPABILITIES_BASE, personas: ledger.personaCatalog() });
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
         return json(ledger.defaultSettings());
       if (url.pathname === "/v1/settings/defaults" && request.method === "PATCH") {
@@ -796,6 +796,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;
+            const persona = ledger.personaSnapshot(init.sessionId);
             socket.send(
               JSON.stringify({
                 type: "session",
@@ -806,6 +807,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 owner: init.owner,
                 threadGeneration: ledger.operatorBinding(init.sessionId)?.threadGeneration,
                 contextEpoch: ledger.operatorBinding(init.sessionId)?.contextEpoch,
+                persona: {
+                  id: persona.id,
+                  revision: persona.revision,
+                  displayName: persona.displayName,
+                },
+                livePersona:
+                  init.provider === "gemini"
+                    ? {
+                        provider: "gemini",
+                        voice: persona.voices.gemini,
+                        systemInstruction: persona.effective.live,
+                        promptHash: persona.hashes.effectiveLive,
+                      }
+                    : { provider: "openai", voice: persona.voices.openai },
               }),
             );
             const binding = ledger.operatorBinding(init.sessionId);

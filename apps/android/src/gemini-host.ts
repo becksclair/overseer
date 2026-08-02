@@ -41,6 +41,8 @@ export class AndroidGeminiHost {
     socketFactory?: (url: string) => GeminiLiveSocket;
     settleMs?: number;
     initialHistory?: GeminiClientTurn[];
+    systemInstruction: string;
+    voice: string;
   }) {
     if (!options.token || !options.model.startsWith("models/gemini-"))
       throw new Error("Gemini authorization is invalid");
@@ -55,7 +57,11 @@ export class AndroidGeminiHost {
       url: url.toString(),
       setup: {
         model: options.model,
-        generationConfig: { responseModalities: ["AUDIO"] },
+        systemInstruction: { parts: [{ text: options.systemInstruction }] },
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voice } } },
+        },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
       },

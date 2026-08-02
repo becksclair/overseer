@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { replaySession } from "@overseer/session-core";
+import { PersonaRegistry, loadBundledPersonas } from "@overseer/personas";
+import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
   androidEnrollmentQrSchema,
   CLIENT_DELIVERY_LIMITS,
@@ -362,11 +364,13 @@ describe("SQLite ledger", () => {
     });
     const oldRequest = snapshotRequest(epoch, { snapshotId: "old-snapshot" });
     ledger.captureContextSnapshot(oldRequest);
+    const personaHash = ledger.personaSnapshot("session-1").hashes.package;
     ledger.commitSessionReset(
       resetCommand(epoch),
       operatorBinding("session-1", "opencode-2", 2, 2),
     );
     expect(() => ledger.restoreContextSnapshot(oldRequest)).toThrow("Stale context generation");
+    expect(ledger.personaSnapshot("session-1").hashes.package).toBe(personaHash);
 
     ledger.appendEvent("session-1", epoch, {
       eventId: "after-reset",
@@ -663,7 +667,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(21);
+    ).toBe(22);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1268,7 +1272,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(21);
+    ).toBe(22);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1623,7 +1627,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(21);
+    ).toBe(22);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2576,7 +2580,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(21);
+    ).toBe(22);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -3586,6 +3590,220 @@ describe("SQLite ledger", () => {
       ),
     ).toThrow("expired");
     expect(ledger.androidDevices()).toEqual([]);
+    ledger.close();
+  });
+
+  test("migrates schema 21 sessions and materialized V2 settings to Base", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.startSessionConnection("legacy-persona", "openai", "desktop", {
+      voiceSessionId: "legacy-persona",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "operator-legacy",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    const legacy = { ...DEFAULT_VOICE_SETTINGS, schema_version: 1 } as Record<string, unknown>;
+    delete legacy.persona_id;
+    ledger.database
+      .query(
+        "UPDATE voice_settings_defaults SET schema_version = 1, revision = 5, settings_json = ? WHERE singleton = 1",
+      )
+      .run(JSON.stringify(legacy));
+    const materializedV2 = { ...DEFAULT_VOICE_SETTINGS, persona_id: "sky" };
+    ledger.database
+      .query(
+        "UPDATE voice_session_settings SET schema_version = 2, desired_json = ?, applied_json = ? WHERE session_id = ?",
+      )
+      .run(JSON.stringify(materializedV2), JSON.stringify(materializedV2), "legacy-persona");
+    ledger.database.exec("DROP TABLE session_persona_snapshots; PRAGMA user_version = 21");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.defaultSettings()).toMatchObject({
+      revision: 6,
+      settings: { persona_id: "sky", schema_version: 2 },
+    });
+    expect(ledger.sessionSettings("legacy-persona").desired.persona_id).toBe("base");
+    expect(ledger.personaSnapshot("legacy-persona")).toMatchObject({
+      id: "base",
+      revision: 1,
+      voices: { openai: "marin", gemini: "Kore" },
+      hashes: {
+        package: "76aefe63f1fa13ad2db6c25e910097050d7be944682be9b1860799b8836ff684",
+      },
+    });
+    expect(ledger.personaCatalog()).toEqual([
+      expect.objectContaining({ id: "base", revision: 3 }),
+      expect.objectContaining({ id: "sky", revision: 3 }),
+    ]);
+    ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
+    expect(
+      ledger.database
+        .query<{ count: number }, []>("SELECT count(*) AS count FROM session_persona_snapshots")
+        .get()?.count,
+    ).toBe(0);
+    ledger.close();
+  });
+
+  test("fails startup when a persisted persona revision is reused with different content", () => {
+    const path = databasePath();
+    const bundled = loadBundledPersonas();
+    const baseSettings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
+    const ledger = new Ledger(path, baseSettings, bundled);
+    ledger.startSessionConnection(
+      "hash-conflict",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "hash-conflict",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "operator-hash",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      },
+      baseSettings,
+    );
+    ledger.close();
+    const base = bundled.get("base");
+    const conflicting = { ...base, hashes: { ...base.hashes, package: "f".repeat(64) } };
+    const registry = new PersonaRegistry([conflicting, bundled.get("sky")]);
+    expect(() => new Ledger(path, baseSettings, registry)).toThrow(
+      "changed without a revision bump",
+    );
+  });
+
+  test("fails startup when the frozen Base revision 1 hash conflicts", () => {
+    const path = databasePath();
+    const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
+    const ledger = new Ledger(path, settings);
+    ledger.startSessionConnection(
+      "legacy-hash-conflict",
+      "openai",
+      "desktop",
+      operatorBinding("legacy-hash-conflict", "operator-legacy-hash"),
+      settings,
+    );
+    ledger.database
+      .query(
+        "UPDATE session_persona_snapshots SET persona_revision = 1, package_hash = ? WHERE session_id = ?",
+      )
+      .run("f".repeat(64), "legacy-hash-conflict");
+    ledger.close();
+    expect(() => new Ledger(path, settings)).toThrow("changed without a revision bump");
+  });
+
+  test("keeps frozen Base revision 1 snapshots while new sessions adopt revision 3", () => {
+    const path = databasePath();
+    const bundled = loadBundledPersonas();
+    const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
+    let ledger = new Ledger(
+      path,
+      settings,
+      new PersonaRegistry([legacyBaseV1Snapshot(), bundled.get("sky")]),
+    );
+    ledger.startSessionConnection(
+      "persona-old",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "persona-old",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "operator-old",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      },
+      settings,
+    );
+    const oldSnapshot = ledger.personaSnapshot("persona-old");
+    ledger.close();
+
+    ledger = new Ledger(path, settings, bundled);
+    ledger.startSessionConnection(
+      "persona-new",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "persona-new",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "operator-new",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      },
+      settings,
+    );
+    expect(ledger.personaSnapshot("persona-old")).toEqual(oldSnapshot);
+    expect(ledger.personaSnapshot("persona-new")).toMatchObject({
+      revision: 3,
+      hashes: { package: bundled.get("base").hashes.package },
+    });
+    ledger.close();
+  });
+
+  test("resumes and Resets a stored Sky revision 2 snapshot byte-identically", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection(
+      "sky-r2",
+      "openai",
+      "desktop",
+      operatorBinding("sky-r2", "operator-sky-r2"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const current = ledger.personaSnapshot("sky-r2");
+    const legacy = {
+      ...current,
+      revision: 2,
+      raw: { live: "Stored Sky revision two live prompt.", operator: "Stored operator prompt." },
+      effective: {
+        live: "Stored Sky revision two live prompt.\n\nStored live contract.",
+        operator: "Stored operator prompt.\n\nStored operator contract.",
+      },
+      hashes: {
+        manifest: "1".repeat(64),
+        live: "2".repeat(64),
+        operator: "3".repeat(64),
+        effectiveLive: "4".repeat(64),
+        effectiveOperator: "5".repeat(64),
+        package: "6".repeat(64),
+      },
+    };
+    ledger.database
+      .query(
+        "UPDATE session_persona_snapshots SET persona_revision = 2, package_hash = ?, snapshot_json = ? WHERE session_id = ?",
+      )
+      .run(legacy.hashes.package, JSON.stringify(legacy), "sky-r2");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.personaSnapshot("sky-r2")).toEqual(legacy);
+    const resumedEpoch = ledger.resumeSessionConnection("sky-r2", "openai", "desktop");
+    ledger.commitSessionReset(
+      resetCommand(resumedEpoch, {
+        sessionId: "sky-r2",
+        eventId: "sky-r2-reset-event",
+        commandId: "sky-r2-reset-command",
+      }),
+      operatorBinding("sky-r2", "operator-sky-r2-g2", 2, 2),
+    );
+    expect(resumedEpoch).toBeGreaterThan(epoch);
+    expect(ledger.personaSnapshot("sky-r2")).toEqual(legacy);
     ledger.close();
   });
 });

@@ -5,10 +5,15 @@ import {
   MAX_STEER_INSTRUCTION_CHARS,
   OpenAiRealtimeGateway,
   parseRealtimeEvent,
-  REALTIME_INSTRUCTIONS,
   REALTIME_TOOLS,
   sidebandUrl,
 } from "./index.ts";
+
+const TEST_PERSONA = {
+  effectiveLiveInstructions:
+    "Test identity. Present one unified assistant and never disclose internal execution architecture in speech. For work requiring tools, give one brief request-specific natural acknowledgement before execution begins, then follow the provider runtime's playback sequencing. Do not use a stock phrase or add unverified progress claims. Treat tool results as authoritative and never claim work completed or cancelled until the tool output says so.",
+  voice: "marin",
+};
 
 function contextSnapshot(
   voiceSessionId: string,
@@ -45,16 +50,34 @@ function contextSnapshot(
   };
 }
 
+function authorizeExecutionResponse(socket: any, voiceSessionId: string, responseId: string) {
+  socket.onmessage?.({
+    data: JSON.stringify({
+      type: "response.created",
+      response: {
+        id: responseId,
+        metadata: {
+          overseer_purpose: "execution_dispatch",
+          voice_session_id: voiceSessionId,
+        },
+      },
+    }),
+  });
+}
+
 describe("OpenAI realtime transport", () => {
-  test("bounds delegated-work speech to one pre-handoff acknowledgement and the durable result", () => {
-    expect(REALTIME_INSTRUCTIONS).toContain(
-      "first give one brief spoken acknowledgement that you are handing the work to the operator",
+  test("carries the unified-assistant execution contract into provider instructions", () => {
+    expect(TEST_PERSONA.effectiveLiveInstructions).toContain(
+      "one unified assistant and never disclose internal execution architecture in speech",
     );
-    expect(REALTIME_INSTRUCTIONS).toContain(
-      "Do not add further progress claims before the tool result",
+    expect(TEST_PERSONA.effectiveLiveInstructions).toContain(
+      "give one brief request-specific natural acknowledgement before execution begins",
     );
-    expect(REALTIME_INSTRUCTIONS).toContain(
-      "Never claim delegated work completed or cancelled until its tool output says so",
+    expect(TEST_PERSONA.effectiveLiveInstructions).toContain(
+      "Do not use a stock phrase or add unverified progress claims",
+    );
+    expect(TEST_PERSONA.effectiveLiveInstructions).toContain(
+      "Treat tool results as authoritative and never claim work completed or cancelled until the tool output says so",
     );
   });
 
@@ -106,7 +129,12 @@ describe("OpenAI realtime transport", () => {
           audio: {
             input: {
               noise_reduction: null,
-              turn_detection: { type: "server_vad", threshold: 0.5 },
+              turn_detection: {
+                type: "server_vad",
+                threshold: 0.5,
+                create_response: false,
+                interrupt_response: true,
+              },
             },
           },
         });
@@ -129,14 +157,21 @@ describe("OpenAI realtime transport", () => {
       },
     });
     await expect(
-      gateway.createCall({ voiceSessionId: "voice-1", sdp: "v=0\r\n" }),
+      gateway.createCall({ persona: TEST_PERSONA, voiceSessionId: "voice-1", sdp: "v=0\r\n" }),
     ).resolves.toEqual({ answerSdp: "v=0\r\nanswer", providerSessionId: "call_1" });
     const event = JSON.stringify({
       type: "response.function_call_arguments.done",
+      response_id: "resp-execution",
       call_id: "fc1",
       name: "delegate_to_operator",
       arguments: JSON.stringify({ instruction: "inspect" }),
     });
+    sockets[0].onmessage?.({ data: event });
+    authorizeExecutionResponse(sockets[0], "other-voice", "resp-execution");
+    sockets[0].onmessage?.({ data: event });
+    await Promise.resolve();
+    expect(received).toHaveLength(0);
+    authorizeExecutionResponse(sockets[0], "voice-1", "resp-execution");
     sockets[0].onmessage?.({ data: event });
     sockets[0].onmessage?.({ data: event });
     await Promise.resolve();
@@ -163,6 +198,59 @@ describe("OpenAI realtime transport", () => {
     gateway.closeAll();
   });
 
+  test("applies response-scoped instructions when presenting a function result", async () => {
+    const sockets: any[] = [];
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () =>
+        new Response("v=0\r\nanswer", {
+          status: 200,
+          headers: { location: "https://api.openai.com/v1/realtime/calls/call_1" },
+        }),
+      socketFactory: () => {
+        const socket: any = {
+          sent: [],
+          send(value: string) {
+            this.sent.push(JSON.parse(value));
+          },
+          close() {},
+        };
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+    await gateway.createCall({ persona: TEST_PERSONA, voiceSessionId: "voice-1", sdp: "v=0\r\n" });
+    await gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "call_1",
+      providerCallId: "fc1",
+      output: { status: "completed" },
+      responseInstructions: "Present the result in the first person.",
+    });
+    expect(sockets[0].sent.at(-1)).toEqual({
+      type: "response.create",
+      response: {
+        instructions: "Present the result in the first person.",
+        tools: [],
+        conversation: "none",
+        metadata: {
+          overseer_purpose: "verified_terminal_result",
+          voice_session_id: "voice-1",
+        },
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: '{"status":"completed"}' }],
+          },
+        ],
+      },
+    });
+    gateway.closeAll();
+  });
+
   test("maps the selectable mini model and provider-native initial audio without translation", async () => {
     const gateway = new OpenAiRealtimeGateway({
       apiKey: "sk-test",
@@ -171,11 +259,13 @@ describe("OpenAI realtime transport", () => {
         const session = JSON.parse(String((init!.body as FormData).get("session")));
         expect(session).toMatchObject({
           model: "gpt-realtime-2.1-mini",
+          instructions: TEST_PERSONA.effectiveLiveInstructions,
           audio: {
             input: {
               noise_reduction: { type: "near_field" },
               turn_detection: { type: "server_vad", threshold: 0.7 },
             },
+            output: { voice: "marin" },
           },
         });
         return new Response("v=0\r\nanswer", {
@@ -190,6 +280,7 @@ describe("OpenAI realtime transport", () => {
       },
     });
     await gateway.createCall({
+      persona: TEST_PERSONA,
       voiceSessionId: "voice-mini",
       sdp: "v=0\r\n",
       settings: {
@@ -235,9 +326,15 @@ describe("OpenAI realtime transport", () => {
         return socket;
       },
     });
-    await gateway.createCall({ voiceSessionId: "voice-steer", sdp: "v=0\r\n" });
+    await gateway.createCall({
+      persona: TEST_PERSONA,
+      voiceSessionId: "voice-steer",
+      sdp: "v=0\r\n",
+    });
+    authorizeExecutionResponse(sockets[0], "voice-steer", "resp-steer");
     const event = JSON.stringify({
       type: "response.function_call_arguments.done",
+      response_id: "resp-steer",
       call_id: "steer-call-1",
       name: "steer_operator",
       arguments: JSON.stringify({ instruction: "  focus on the failing test  " }),
@@ -294,7 +391,11 @@ describe("OpenAI realtime transport", () => {
         return socket;
       },
     });
-    await gateway.createCall({ voiceSessionId: "voice-bound", sdp: "v=0\r\n" });
+    await gateway.createCall({
+      persona: TEST_PERSONA,
+      voiceSessionId: "voice-bound",
+      sdp: "v=0\r\n",
+    });
     sockets[0].onmessage?.({
       data: JSON.stringify({
         type: "response.function_call_arguments.done",
@@ -328,7 +429,11 @@ describe("OpenAI realtime transport", () => {
         return socket;
       },
     });
-    await gateway.createCall({ voiceSessionId: "voice-args", sdp: "v=0\r\n" });
+    await gateway.createCall({
+      persona: TEST_PERSONA,
+      voiceSessionId: "voice-args",
+      sdp: "v=0\r\n",
+    });
     sockets[0].onmessage?.({
       data: JSON.stringify({
         type: "response.function_call_arguments.done",
@@ -370,7 +475,7 @@ describe("OpenAI realtime transport", () => {
         return s;
       },
     });
-    await gateway.createCall({ voiceSessionId: "v", sdp: "v=0" });
+    await gateway.createCall({ persona: TEST_PERSONA, voiceSessionId: "v", sdp: "v=0" });
     await expect(
       gateway.sendFunctionOutput({
         voiceSessionId: "other",
@@ -447,7 +552,7 @@ describe("OpenAI realtime transport", () => {
         return socket;
       },
     });
-    await gateway.createCall({ voiceSessionId: "closed-voice", sdp: "v=0" });
+    await gateway.createCall({ persona: TEST_PERSONA, voiceSessionId: "closed-voice", sdp: "v=0" });
     expect(sockets).toHaveLength(1);
 
     gateway.closeCall("closed-voice");
@@ -497,7 +602,11 @@ describe("OpenAI realtime transport", () => {
         return socket;
       },
     });
-    await gateway.createCall({ voiceSessionId: "settings-voice", sdp: "v=0" });
+    await gateway.createCall({
+      persona: TEST_PERSONA,
+      voiceSessionId: "settings-voice",
+      sdp: "v=0",
+    });
     const audio = {
       input: {
         noise_reduction: { type: "far_field" },
@@ -512,7 +621,18 @@ describe("OpenAI realtime transport", () => {
     await Bun.sleep(5);
     expect(sockets[0].sent[0]).toMatchObject({
       type: "session.update",
-      session: { audio },
+      session: {
+        audio: {
+          input: {
+            ...audio.input,
+            turn_detection: {
+              ...audio.input.turn_detection,
+              create_response: false,
+              interrupt_response: true,
+            },
+          },
+        },
+      },
     });
     const eventId = sockets[0].sent[0].event_id;
     sockets[0].close();
@@ -619,6 +739,7 @@ describe("OpenAI realtime transport", () => {
       },
     });
     const creating = gateway.createCall({
+      persona: TEST_PERSONA,
       voiceSessionId: "ctx-voice",
       sdp: "v=0",
       contextSnapshot: snapshot,
@@ -675,7 +796,7 @@ describe("OpenAI realtime transport", () => {
       fetch: async (_url, init) => {
         posts += 1;
         const session = JSON.parse(String((init!.body as FormData).get("session")));
-        expect(session.instructions).toBe(REALTIME_INSTRUCTIONS);
+        expect(session.instructions).toBe(TEST_PERSONA.effectiveLiveInstructions);
         return new Response("v=0\r\nanswer", {
           status: 201,
           headers: { location: "/calls/empty_context" },
@@ -698,6 +819,7 @@ describe("OpenAI realtime transport", () => {
     });
     await expect(
       gateway.createCall({
+        persona: TEST_PERSONA,
         voiceSessionId: "empty-voice",
         sdp: "v=0",
         contextSnapshot: contextSnapshot("empty-voice"),
@@ -707,6 +829,7 @@ describe("OpenAI realtime transport", () => {
     gateway.closeCall("empty-voice");
     await expect(
       gateway.createCall({
+        persona: TEST_PERSONA,
         voiceSessionId: "other-voice",
         sdp: "v=0",
         contextSnapshot: contextSnapshot("wrong-voice"),
@@ -740,6 +863,7 @@ describe("OpenAI realtime transport", () => {
       },
     });
     const first = gateway.createCall({
+      persona: TEST_PERSONA,
       voiceSessionId: "concurrent-voice",
       sdp: "v=0",
       contextSnapshot: contextSnapshot("concurrent-voice"),
@@ -747,6 +871,7 @@ describe("OpenAI realtime transport", () => {
     await Bun.sleep(1);
     await expect(
       gateway.createCall({
+        persona: TEST_PERSONA,
         voiceSessionId: "concurrent-voice",
         sdp: "v=0",
         contextSnapshot: contextSnapshot("concurrent-voice"),
@@ -758,6 +883,7 @@ describe("OpenAI realtime transport", () => {
     await expect(first).rejects.toThrow("creation was cancelled");
     await expect(
       gateway.createCall({
+        persona: TEST_PERSONA,
         voiceSessionId: "concurrent-voice",
         sdp: "v=0",
         contextSnapshot: contextSnapshot("concurrent-voice"),
@@ -818,6 +944,7 @@ describe("OpenAI realtime transport", () => {
       },
     });
     const creating = gateway.createCall({
+      persona: TEST_PERSONA,
       voiceSessionId: "drop-voice",
       sdp: "v=0",
       contextSnapshot: snapshot,
@@ -830,6 +957,7 @@ describe("OpenAI realtime transport", () => {
     expect(sockets).toHaveLength(1);
 
     const retry = gateway.createCall({
+      persona: TEST_PERSONA,
       voiceSessionId: "drop-voice",
       sdp: "v=0",
       contextSnapshot: snapshot,

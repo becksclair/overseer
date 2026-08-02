@@ -38,6 +38,8 @@ export interface DesktopGeminiHostOptions {
   emit(event: DesktopGeminiEvent): void;
   turnSettleMs?: number;
   initialHistory?: GeminiClientTurn[];
+  systemInstruction: string;
+  voice: string;
 }
 
 export function createBoundedGeminiSocket(
@@ -85,11 +87,17 @@ export function parseDesktopGeminiAudio(input: unknown): GeminiAudioChunk {
   return { mimeType: audio.mimeType, data: audio.data };
 }
 
-function setupFor(model: string): GeminiLiveSetup {
+function setupFor(model: string, systemInstruction: string, voice: string): GeminiLiveSetup {
   if (!model.startsWith("models/gemini-")) throw new Error("Gemini Live model is invalid");
+  if (!systemInstruction.trim() || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(voice))
+    throw new Error("Gemini persona configuration is invalid");
   return {
     model,
-    generationConfig: { responseModalities: ["AUDIO"] },
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+    },
     inputAudioTranscription: {},
     outputAudioTranscription: {},
   };
@@ -132,7 +140,11 @@ export class DesktopGeminiHost {
     this.#runtime = new GeminiLiveRuntime({
       logicalCallId: options.logicalCallId,
       url: buildGeminiLiveUrl(options.apiKey),
-      setup: setupFor(options.model ?? DEFAULT_GEMINI_LIVE_MODEL),
+      setup: setupFor(
+        options.model ?? DEFAULT_GEMINI_LIVE_MODEL,
+        options.systemInstruction,
+        options.voice,
+      ),
       socketFactory: options.socketFactory,
       sendControl: (message) => this.#forwardControl(message),
       onEvent: (event) => this.#acceptProviderEvent(event),

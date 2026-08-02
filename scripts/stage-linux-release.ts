@@ -43,6 +43,7 @@ export interface LinuxReleaseInputs {
   audioWorklet: string;
   appIcon: string;
   daemonExecutable: string;
+  personasRoot: string;
   electronRuntime: string;
   inputRegionNative: string;
   inputRegionInspection: InputRegionInspection;
@@ -137,6 +138,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     requireFile(inputs.audioWorklet, "desktop Gemini audio worklet"),
     requireFile(inputs.appIcon, "application icon"),
     requireFile(inputs.daemonExecutable, "daemon executable"),
+    requireDirectory(inputs.personasRoot, "persona packages"),
     requireDirectory(inputs.electronRuntime, "Electron runtime"),
     requireFile(join(inputs.electronRuntime, "electron"), "Electron executable"),
     requireFile(inputs.inputRegionNative, "Electron Wayland Clickthrough native artifact"),
@@ -177,6 +179,11 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       { mode: 0o644 },
     );
     await copyFile(inputs.daemonExecutable, join(libRoot, "overseerd"), 0o755);
+    await cp(inputs.personasRoot, join(libRoot, "personas"), {
+      recursive: true,
+      force: true,
+      preserveTimestamps: false,
+    });
     await cp(inputs.electronRuntime, join(libRoot, "electron"), {
       recursive: true,
       force: true,
@@ -371,6 +378,7 @@ async function buildAndStage(args: string[]) {
       audioWorklet: join(buildRoot, "renderer/gemini-audio-worklet.js"),
       appIcon: join(buildRoot, "app-icon.png"),
       daemonExecutable: join(buildRoot, "overseerd"),
+      personasRoot: join(projectRoot, "packages/personas/personas"),
       electronRuntime: join(projectRoot, "apps/desktop/node_modules/electron/dist"),
       inputRegionNative: inputRegionSnapshot,
       inputRegionInspection,

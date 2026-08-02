@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@overseer/opencode-operator": "workspace:*",
+    "@overseer/personas": "workspace:*",
     "@overseer/protocol": "workspace:*",
     "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",

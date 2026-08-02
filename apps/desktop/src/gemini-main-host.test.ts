@@ -56,6 +56,8 @@ function fixture(turnSettleMs?: number, initialHistory: GeminiClientTurn[] = [])
     sessionId: "voice-session",
     controlEpoch: 1,
     logicalCallId: "desktop-call",
+    systemInstruction: "Test live system.",
+    voice: "Kore",
     apiKey: "secret-key",
     socketFactory: () => {
       const socket = new FakeSocket();
@@ -114,6 +116,12 @@ describe("DesktopGeminiHost", () => {
   test("starts after setup, forwards bounded audio and emits provider audio", async () => {
     const value = fixture();
     const socket = await ready(value);
+    expect(JSON.parse(socket.sent[0] ?? "{}").setup).toMatchObject({
+      systemInstruction: { parts: [{ text: "Test live system." }] },
+      generationConfig: {
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } },
+      },
+    });
     expect(value.control[0]).toMatchObject({ type: "gemini.transport.started", generation: 1 });
     value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
     expect(JSON.parse(socket.sent.at(-1) ?? "{}")).toEqual({

@@ -43,6 +43,13 @@ export type OperatorTarget = {
   model: OperatorModel;
 };
 
+export type OperatorPersona = {
+  id: string;
+  revision: number;
+  operatorPromptHash: string;
+  effectiveOperatorPrompt: string;
+};
+
 /** A bounded, integrity-checked attachment accepted by the operator adapter. */
 export type OperatorAttachment = {
   filename: string;
@@ -244,10 +251,12 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
   readonly client: OpencodeClient;
   #commands = new Map<string, OperatorResult>();
   #started = false;
+  readonly #persona: OperatorPersona;
 
-  private constructor(client: OpencodeClient, target: OperatorTarget) {
+  private constructor(client: OpencodeClient, target: OperatorTarget, persona: OperatorPersona) {
     this.client = client;
     this.target = target;
+    this.#persona = persona;
   }
 
   #remember(commandId: string, result: OperatorResult): OperatorResult {
@@ -262,6 +271,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
   static async bind(
     client: OpencodeClient,
     target: OperatorTarget,
+    persona: OperatorPersona,
     options: { requireEmpty?: boolean } = {},
   ): Promise<OpenCodeOperator> {
     const session = dataOrThrow(
@@ -273,7 +283,21 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
     const sessionIdentity = session as typeof session & {
       agent?: string;
       model?: { providerID?: string; id?: string; variant?: string };
+      metadata?: Record<string, unknown>;
     };
+    const metadata = sessionIdentity.metadata;
+    const hasPersonaMetadata =
+      metadata !== undefined &&
+      ["personaId", "personaRevision", "operatorPromptHash"].some((key) => key in metadata);
+    const personaMetadataMatches =
+      metadata?.personaId === persona.id &&
+      metadata.personaRevision === persona.revision &&
+      metadata.operatorPromptHash === persona.operatorPromptHash;
+    if (
+      (!hasPersonaMetadata && persona.id !== "base") ||
+      (hasPersonaMetadata && !personaMetadataMatches)
+    )
+      throw new Error("OpenCode session persona metadata conflicts with the ledger snapshot");
     let identityMatches =
       sessionIdentity.agent === target.agent &&
       sessionIdentity.model?.providerID === target.model.providerID &&
@@ -304,7 +328,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
         user.info.model.variant === target.model.variant;
     if (!identityMatches)
       throw new Error("configured OpenCode session agent/model identity does not match target");
-    const operator = new OpenCodeOperator(client, target);
+    const operator = new OpenCodeOperator(client, target, persona);
     operator.#started = true;
     return operator;
   }
@@ -327,6 +351,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
           agent: this.target.agent,
           model: { providerID: this.target.model.providerID, modelID: this.target.model.modelID },
           variant: this.target.model.variant,
+          system: this.#persona.effectiveOperatorPrompt,
           parts: [
             { type: "text", text: action.text },
             ...(transcriptTail ? [{ type: "text" as const, text: transcriptTail }] : []),
@@ -347,6 +372,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
           agent: this.target.agent,
           model: { providerID: this.target.model.providerID, modelID: this.target.model.modelID },
           variant: this.target.model.variant,
+          system: this.#persona.effectiveOperatorPrompt,
           parts: [{ type: "text", text }],
         });
         dataOrThrow(result, "session.promptAsync");
@@ -420,6 +446,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
         role: string;
         agent?: string;
         model?: { providerID?: string; modelID?: string; variant?: string };
+        system?: string;
       };
       parts: Array<{ type?: string; text?: string }>;
     }>;
@@ -451,6 +478,7 @@ export class OpenCodeOperator implements OpenCodeOperatorContract {
       info.model?.providerID === this.target.model.providerID &&
       info.model.modelID === this.target.model.modelID &&
       info.model.variant === this.target.model.variant &&
+      (info.system === undefined || info.system === this.#persona.effectiveOperatorPrompt) &&
       parts.length === 1 &&
       parts[0]?.type === "text" &&
       parts[0].text === expectedText;
@@ -582,9 +610,10 @@ export interface OpenCodeOperatorManagerContract {
   create(
     voiceSessionId: string,
     threadGeneration: number,
-    thinkingEffort?: OperatorThinkingEffort,
+    thinkingEffort: OperatorThinkingEffort | undefined,
+    persona: OperatorPersona,
   ): Promise<OpenCodeOperatorContract>;
-  bind(target: OperatorTarget): Promise<OpenCodeOperatorContract>;
+  bind(target: OperatorTarget, persona: OperatorPersona): Promise<OpenCodeOperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
   discard(operator: OpenCodeOperatorContract): Promise<void>;
 }
@@ -635,11 +664,15 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
   async create(
     voiceSessionId: string,
     threadGeneration: number,
-    thinkingEffort: OperatorThinkingEffort = OPERATOR_PROFILES[this.profile].variant,
+    thinkingEffort: OperatorThinkingEffort | undefined,
+    persona: OperatorPersona,
   ): Promise<OpenCodeOperatorContract> {
     if (!voiceSessionId || !Number.isInteger(threadGeneration) || threadGeneration < 1)
       throw new Error("voiceSessionId and a positive threadGeneration are required");
-    const model = operatorModel(this.profile, thinkingEffort);
+    const model = operatorModel(
+      this.profile,
+      thinkingEffort ?? OPERATOR_PROFILES[this.profile].variant,
+    );
     const created = dataOrThrow(
       await this.client.session.create({
         directory: this.directory,
@@ -651,6 +684,9 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
           voiceSessionId,
           threadGeneration,
           schemaVersion: 1,
+          personaId: persona.id,
+          personaRevision: persona.revision,
+          operatorPromptHash: persona.operatorPromptHash,
         },
       }),
       "session.create",
@@ -675,7 +711,7 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
         }),
         "session.switchModel",
       );
-      return await OpenCodeOperator.bind(this.client, target, { requireEmpty: true });
+      return await OpenCodeOperator.bind(this.client, target, persona, { requireEmpty: true });
     } catch (error) {
       try {
         dataOrThrow(
@@ -697,7 +733,7 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
     }
   }
 
-  async bind(target: OperatorTarget): Promise<OpenCodeOperatorContract> {
+  async bind(target: OperatorTarget, persona: OperatorPersona): Promise<OpenCodeOperatorContract> {
     const expected = stableOperatorTarget(
       this.directory,
       target.sessionID,
@@ -712,7 +748,7 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
       target.model.variant !== expected.model.variant
     )
       throw new Error("recorded OpenCode binding does not match the configured operator profile");
-    return await OpenCodeOperator.bind(this.client, target);
+    return await OpenCodeOperator.bind(this.client, target, persona);
   }
 
   async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
@@ -806,10 +842,11 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
 export async function connectOpenCodeOperator(
   baseUrl: string,
   target: OperatorTarget,
+  persona: OperatorPersona,
 ): Promise<OpenCodeOperator> {
   if (!baseUrl) throw new Error("OpenCode base URL is required");
   const client = createOpencodeClient({ baseUrl, directory: target.directory });
-  return await OpenCodeOperator.bind(client, target);
+  return await OpenCodeOperator.bind(client, target, persona);
 }
 
 export function createOpenCodeOperatorManager(

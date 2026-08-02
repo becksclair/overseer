@@ -1,22 +1,10 @@
-export function openAiRecoveredResultEvents(information: string) {
-  const normalized = information.trim();
-  if (!normalized) throw new Error("Recovered result is empty");
-  return [
-    {
-      type: "conversation.item.create",
-      item: {
-        type: "message",
-        role: "user",
-        content: [
-          {
-            type: "input_text",
-            text: `Read this recovered operator result aloud exactly: ${normalized}`,
-          },
-        ],
-      },
-    },
-    { type: "response.create", response: { output_modalities: ["audio"] } },
-  ] as const;
+import { openAiTerminalPresentationEvent } from "@overseer/provider-openai";
+
+export function openAiRecoveredResultEvents(
+  information: string,
+  fence: { voiceSessionId: string; connectionEpoch: number },
+) {
+  return [openAiTerminalPresentationEvent({ information, ...fence })] as const;
 }
 
 function normalizedTranscript(value: string) {

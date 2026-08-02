@@ -11,6 +11,7 @@ import type {
 import {
   assertOwningClientDeliveryFence,
   applyVoiceWorkStatusDelivery,
+  consumedVoiceProgressUpdates,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
   MAX_ATTACHMENT_FILES,
@@ -51,6 +52,7 @@ import {
   PcmPlaybackTimeline,
   pcm16ToFloat,
 } from "./gemini-media.ts";
+import { OpenAiTurnOrchestrator, openAiTerminalPresentationEvent } from "@overseer/provider-openai";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -100,6 +102,7 @@ orb.setState({ phase: "active", activity: "idle" });
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const sessionSettingsForm = element<HTMLFormElement>("#session-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
+const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const defaultsNoiseSelect = element<HTMLSelectElement>("#defaults-settings-noise");
@@ -176,6 +179,7 @@ let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
 let operatorResultSpeechPending = false;
+let openAiTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let voiceNativePlaybackActive = false;
@@ -196,22 +200,16 @@ const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("Recovered result", information, "operator"),
   reenter: (information) => {
-    if (voiceProvider !== "openai" || !channel || channel.readyState !== "open") return;
+    if (voiceProvider !== "openai" || !identity || !channel || channel.readyState !== "open")
+      return;
     channel.send(
-      JSON.stringify({
-        type: "conversation.item.create",
-        item: {
-          type: "message",
-          role: "user",
-          content: [{ type: "input_text", text: information }],
-        },
-      }),
-    );
-    channel.send(
-      JSON.stringify({
-        type: "response.create",
-        response: { output_modalities: ["audio"] },
-      }),
+      JSON.stringify(
+        openAiTerminalPresentationEvent({
+          information,
+          voiceSessionId: identity.sessionId,
+          connectionEpoch: identity.connectionEpoch,
+        }),
+      ),
     );
   },
 });
@@ -425,6 +423,7 @@ async function handleWorkStatusMessage(input: unknown) {
     assertOwningClientDeliveryFence(identity, message.batch);
   const deliveries =
     message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
+  const progressAfterCursor = workStatusReceiptCursor;
   let blocked = false;
   const recoveredRequestIds: string[] = [];
   for (const delivery of deliveries) {
@@ -462,6 +461,21 @@ async function handleWorkStatusMessage(input: unknown) {
     lateOutcomeClient.reject(recoveredRequestIds, failure);
     throw error;
   }
+  for (const update of consumedVoiceProgressUpdates(
+    identity,
+    progressAfterCursor,
+    workStatusReceiptCursor,
+    deliveries,
+  ))
+    openAiTurnOrchestrator?.presentProgress({
+      voiceSessionId: update.voiceSessionId,
+      connectionEpoch: update.connectionEpoch,
+      taskId: update.taskId,
+      sourceSequence: update.sourceSequence,
+      phase: "execution",
+      activity: "working",
+      evidence: "verified_activity",
+    });
   lateOutcomeClient.resolve(recoveredRequestIds);
   if (blocked && message.type === "client.delivery") await readWorkStatus();
 }
@@ -531,6 +545,9 @@ async function loadSettings() {
   const defaults = defaultSettingsRecordSchema.parse(defaultsResult.body);
   defaultsRevision = defaults.revision;
   defaultsSettings = defaults.settings;
+  personaSelect.replaceChildren();
+  for (const persona of capabilities.personas)
+    option(personaSelect, persona.id, `${persona.displayName} · r${persona.revision}`);
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
@@ -557,6 +574,7 @@ async function loadSettings() {
   for (const value of capabilities.realtime.turn_detection.semantic_vad.eagerness)
     option(eagernessSelect, value);
   modelSelect.value = defaults.settings.realtime.model;
+  personaSelect.value = defaults.settings.persona_id;
   effortSelect.value = defaults.settings.operator.thinking_effort;
   const defaultInput = defaults.settings.realtime.audio.input;
   defaultsNoiseSelect.value = defaultInput.noise_reduction?.type ?? "off";
@@ -570,6 +588,7 @@ async function loadSettings() {
       ? defaultInput.turn_detection.eagerness
       : "auto";
   for (const select of [
+    personaSelect,
     modelSelect,
     effortSelect,
     defaultsNoiseSelect,
@@ -894,7 +913,7 @@ function renderSessionCatalog() {
     });
     const meta = document.createElement("span");
     meta.className = "session-card__meta";
-    meta.textContent = `${item.provider === "openai" ? "OpenAI" : "Gemini"} · ${item.lastSequence} events`;
+    meta.textContent = `${item.provider === "openai" ? "OpenAI" : "Gemini"} · ${item.persona.displayName} r${item.persona.revision} · ${item.lastSequence} events`;
     const state = document.createElement("span");
     state.className = "session-card__state";
     state.dataset.state = item.deletion?.state ?? "available";
@@ -1171,6 +1190,7 @@ function handleControlEvent(event: EventEnvelope) {
       entry("Operator", event.payload.text, "operator");
       break;
     case "TaskAccepted":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskStarted(event.taskId);
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
@@ -1214,6 +1234,7 @@ function handleControlEvent(event: EventEnvelope) {
       }
       break;
     case "TaskCompleted":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       if (!event.taskId || event.payload.summary !== latestTaskText.get(event.taskId))
         entry("Completed", event.payload.summary ?? "Task completed", "operator");
       else entry("Completed", "Task completed", "operator");
@@ -1221,11 +1242,13 @@ function handleControlEvent(event: EventEnvelope) {
       clearTaskState(event.taskId);
       break;
     case "TaskFailed":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Task failed", event.payload.message, "error");
       operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       break;
     case "TaskCancelled":
+      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Cancelled", event.payload.reason ?? "Task cancelled", "operator");
       operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
@@ -1341,6 +1364,9 @@ function handleRealtime(raw: string) {
     return;
   }
   const type = typeof event.type === "string" ? event.type : "";
+  openAiTurnOrchestrator?.handle(event);
+  if (type === "input_audio_buffer.speech_started") openAiTurnOrchestrator?.noteSpeechStarted();
+  if (type === "input_audio_buffer.speech_stopped") openAiTurnOrchestrator?.noteSpeechStopped();
   if (type === "error") {
     const realtimeError = event.error as { message?: unknown } | undefined;
     entry(
@@ -1638,7 +1664,9 @@ function playGeminiAudio(mimeType: string, data: string) {
   source.start(reservation.startAt);
 }
 
-async function startGeminiMedia(currentIdentity: ControlIdentity) {
+async function startGeminiMedia(
+  currentIdentity: ControlIdentity & Pick<OwningClientSession, "livePersona">,
+) {
   const captureGeneration = geminiAudioGate.rotate();
   microphone = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -1659,7 +1687,13 @@ async function startGeminiMedia(currentIdentity: ControlIdentity) {
   outputAnalyser = audioContext.createAnalyser();
   outputAnalyser.fftSize = 512;
   outputAnalyser.connect(audioContext.destination);
-  const started = await window.overseer.gemini.start(currentIdentity);
+  if (currentIdentity.livePersona.provider !== "gemini")
+    throw new Error("Gemini persona configuration is unavailable");
+  const started = await window.overseer.gemini.start({
+    sessionId: currentIdentity.sessionId,
+    connectionEpoch: currentIdentity.connectionEpoch,
+    livePersona: currentIdentity.livePersona,
+  });
   if (!started.available) throw new Error(started.reason);
   const source = audioContext.createMediaStreamSource(microphone);
   source.connect(micAnalyser);
@@ -1690,6 +1724,7 @@ async function startGeminiMedia(currentIdentity: ControlIdentity) {
 }
 
 async function startMedia() {
+  if (!identity) throw new Error("Control session is not ready");
   microphone = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,
@@ -1711,6 +1746,32 @@ async function startMedia() {
   const currentChannel = currentPeer.createDataChannel("oai-events");
   peer = currentPeer;
   channel = currentChannel;
+  openAiTurnOrchestrator = new OpenAiTurnOrchestrator({
+    voiceSessionId: identity.sessionId,
+    connectionEpoch: identity.connectionEpoch,
+    send: (event) => {
+      if (currentChannel.readyState !== "open") return false;
+      currentChannel.send(JSON.stringify(event));
+      return true;
+    },
+    activeTask: () => activeTaskId !== undefined,
+    onTransition: (transition) => {
+      if (transition === "acknowledgement_requested") {
+        const count = Number(document.documentElement.dataset.acknowledgementRequested ?? "0") + 1;
+        document.documentElement.dataset.acknowledgementRequested = String(count);
+      } else if (transition === "acknowledgement_audio_nonempty") {
+        const count = Number(document.documentElement.dataset.acknowledgementCount ?? "0") + 1;
+        document.documentElement.dataset.acknowledgementCount = String(count);
+        document.documentElement.dataset.acknowledgementAudioNonEmpty = "true";
+      } else if (transition === "acknowledgement_playback_completed") {
+        document.documentElement.dataset.acknowledgementPlaybackCompletedAt = String(Date.now());
+      } else if (transition === "execution_response_requested") {
+        document.documentElement.dataset.executionResponseRequestedAt = String(Date.now());
+      } else if (transition === "acknowledgement_failed") {
+        document.documentElement.dataset.acknowledgementFailed = "true";
+      }
+    },
+  });
   currentChannel.addEventListener("message", (event) => handleRealtime(String(event.data)));
   currentChannel.addEventListener("open", () => {
     setVoiceStatus("Voice connected");
@@ -1748,6 +1809,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  openAiTurnOrchestrator?.close();
+  openAiTurnOrchestrator = undefined;
   try {
     await exitVoiceBubble();
   } catch (error) {
@@ -1811,6 +1874,12 @@ async function toggleSession() {
     return;
   }
   running = true;
+  delete document.documentElement.dataset.acknowledgementCount;
+  delete document.documentElement.dataset.acknowledgementRequested;
+  delete document.documentElement.dataset.acknowledgementAudioNonEmpty;
+  delete document.documentElement.dataset.acknowledgementPlaybackCompletedAt;
+  delete document.documentElement.dataset.executionResponseRequestedAt;
+  delete document.documentElement.dataset.acknowledgementFailed;
   renderSessionCatalog();
   startButton.textContent = "End voice";
   interruptButton.disabled = false;
@@ -2033,6 +2102,7 @@ defaultsForm.addEventListener("submit", (event) => {
   if (!defaultsSettings) return;
   const settings: VoiceSettings = {
     ...defaultsSettings,
+    persona_id: personaSelect.value,
     realtime: {
       ...defaultsSettings.realtime,
       model: modelSelect.value as VoiceSettings["realtime"]["model"],

@@ -24,6 +24,7 @@ import {
   coordinatorWorkerReportConsumeSchema,
   coordinatorWorkerReportSchema,
   coordinatorWorkerTaskIssueSchema,
+  consumedVoiceProgressUpdates,
   consumeVoiceWorkStatusDeliveries,
   clientDeliveryAckSchema,
   clientDeliveryBatchSchema,
@@ -170,6 +171,8 @@ describe("owning-client delivery contract", () => {
       owner: "desktop",
       threadGeneration: 1,
       contextEpoch: 1,
+      persona: { id: "sky", revision: 1, displayName: "Sky" },
+      livePersona: { provider: "openai", voice: "marin" },
     });
     const workDelivery = {
       schemaVersion: 1 as const,
@@ -289,6 +292,23 @@ describe("owning-client delivery contract", () => {
       applied: 0,
       blocked: true,
     });
+
+    const firstProgress = { ...workDelivery, deliveryId: "voice-progress-1", cursor: 1 };
+    const laterProgress = { ...workDelivery, deliveryId: "voice-progress-3", cursor: 3 };
+    const admitted = consumeVoiceWorkStatusDeliveries(undefined, identity, 0, [
+      firstProgress,
+      laterProgress,
+    ]);
+    expect(admitted).toMatchObject({ throughCursor: 1, applied: 1, blocked: true });
+    expect(
+      consumedVoiceProgressUpdates(identity, 0, admitted.throughCursor, [
+        firstProgress,
+        laterProgress,
+      ]),
+    ).toHaveLength(1);
+    expect(
+      consumedVoiceProgressUpdates(identity, 1, admitted.throughCursor, [firstProgress]),
+    ).toEqual([]);
   });
 });
 
@@ -306,6 +326,7 @@ describe("session catalog contract", () => {
           contextEpoch: 2,
           contextStartSequence: 3,
           hasOutstandingWork: false,
+          persona: { id: "base", revision: 1, displayName: "Base" },
           deletion: {
             deletionOperationId: "delete-1",
             scope: { kind: "session", sessionId: "voice-1" },

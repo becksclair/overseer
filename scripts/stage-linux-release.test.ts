@@ -23,8 +23,16 @@ async function fixture() {
   const input = join(root, "input");
   const electronRuntime = join(input, "electron");
   const metadataRoot = join(input, "metadata");
+  const personasRoot = join(input, "personas");
   await mkdir(electronRuntime, { recursive: true });
   await mkdir(metadataRoot, { recursive: true });
+  for (const id of ["base", "sky"]) {
+    const personaRoot = join(personasRoot, id);
+    await mkdir(personaRoot, { recursive: true });
+    await writeFile(join(personaRoot, "persona.json"), `{"id":"${id}"}\n`);
+    await writeFile(join(personaRoot, "live.md"), `${id} live\n`);
+    await writeFile(join(personaRoot, "operator.md"), `${id} operator\n`);
+  }
   const files = {
     desktopMain: join(input, "main.cjs"),
     preload: join(input, "preload.cjs"),
@@ -62,7 +70,7 @@ async function fixture() {
     minimumGlibc: null,
     publicationReady: false as const,
   };
-  return { root, electronRuntime, metadataRoot, inputRegionInspection, ...files };
+  return { root, electronRuntime, metadataRoot, personasRoot, inputRegionInspection, ...files };
 }
 
 describe("stageLinuxRelease", () => {
@@ -108,6 +116,9 @@ describe("stageLinuxRelease", () => {
     );
     expect((await stat(join(output, "usr/bin/overseer"))).mode & 0o111).toBe(0o111);
     expect((await stat(join(output, "usr/lib/overseer/overseerd"))).mode & 0o111).toBe(0o111);
+    expect(await readFile(join(output, "usr/lib/overseer/personas/sky/operator.md"), "utf8")).toBe(
+      "sky operator\n",
+    );
     expect(
       (await stat(join(output, "usr/lib/overseer/electron/chrome-sandbox"))).mode & 0o7777,
     ).toBe(0o4755);

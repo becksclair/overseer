@@ -2,6 +2,9 @@ import { contextBridge, ipcRenderer } from "electron";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
+type GeminiIdentity = Identity & {
+  livePersona: { provider: "gemini"; voice: string; systemInstruction: string; promptHash: string };
+};
 type ControlBootstrap = {
   mode: "start" | "resume";
   sessionId: string;
@@ -31,7 +34,7 @@ contextBridge.exposeInMainWorld("overseer", {
     },
   },
   gemini: {
-    start: (identity: Identity) => ipcRenderer.invoke("gemini-start", identity),
+    start: (identity: GeminiIdentity) => ipcRenderer.invoke("gemini-start", identity),
     sendAudio: (audio: { mimeType: string; data: string }) =>
       ipcRenderer.invoke("gemini-send-audio", audio),
     close: () => ipcRenderer.invoke("gemini-close"),

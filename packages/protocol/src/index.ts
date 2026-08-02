@@ -406,7 +406,7 @@ export type VoiceUpdateProjectionRequest = z.infer<typeof voiceUpdateProjectionR
 export type VoiceUpdate = z.infer<typeof voiceUpdateSchema>;
 export type VoiceUpdateBatch = z.infer<typeof voiceUpdateBatchSchema>;
 
-export const SETTINGS_SCHEMA_VERSION = 1 as const;
+export const SETTINGS_SCHEMA_VERSION = 2 as const;
 export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;
 export const LEGACY_OPENAI_REALTIME_MODELS = ["gpt-realtime"] as const;
 export const OPERATOR_THINKING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
@@ -439,6 +439,7 @@ export const openAiTurnDetectionSchema = z.discriminatedUnion("type", [
 export const voiceSettingsSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
+    persona_id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
     realtime: z
       .object({
         provider: z.literal("openai"),
@@ -470,6 +471,7 @@ export type VoiceAudioSettings = z.infer<typeof voiceAudioSettingsSchema>;
 
 export const DEFAULT_VOICE_SETTINGS = {
   schema_version: SETTINGS_SCHEMA_VERSION,
+  persona_id: "sky",
   realtime: {
     provider: "openai",
     model: "gpt-realtime-2.1",
@@ -483,7 +485,7 @@ export const DEFAULT_VOICE_SETTINGS = {
   operator: { thinking_effort: "low" },
 } as const satisfies VoiceSettings;
 
-export const SETTINGS_CAPABILITIES = {
+export const SETTINGS_CAPABILITIES_BASE = {
   schema_version: SETTINGS_SCHEMA_VERSION,
   realtime: {
     providers: ["openai"],
@@ -510,12 +512,25 @@ export const SETTINGS_CAPABILITIES = {
   operator: { thinking_effort: OPERATOR_THINKING_EFFORTS },
   application: {
     live: ["realtime.audio.input.noise_reduction", "realtime.audio.input.turn_detection"],
-    new_session: ["realtime.provider", "realtime.model", "operator.thinking_effort"],
+    new_session: ["persona_id", "realtime.provider", "realtime.model", "operator.thinking_effort"],
   },
 } as const;
 export const settingsCapabilitiesSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
+    personas: z
+      .array(
+        z
+          .object({
+            id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+            displayName: z.string().min(1).max(128),
+            revision: z.number().int().positive(),
+            description: z.string().min(1).max(512),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(32),
     realtime: z
       .object({
         providers: z.tuple([z.literal("openai")]),
@@ -578,6 +593,28 @@ export const settingsCapabilitiesSchema = z
   })
   .strict();
 export type SettingsCapabilities = z.infer<typeof settingsCapabilitiesSchema>;
+
+export const personaSummarySchema = z
+  .object({
+    id: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+    revision: z.number().int().positive(),
+    displayName: z.string().min(1).max(128),
+  })
+  .strict();
+export type PersonaSummary = z.infer<typeof personaSummarySchema>;
+
+export const livePersonaConfigurationSchema = z.discriminatedUnion("provider", [
+  z.object({ provider: z.literal("openai"), voice: z.string().min(1).max(64) }).strict(),
+  z
+    .object({
+      provider: z.literal("gemini"),
+      voice: z.string().min(1).max(64),
+      systemInstruction: z.string().min(1).max(65_536),
+      promptHash: z.string().regex(/^[a-f0-9]{64}$/),
+    })
+    .strict(),
+]);
+export type LivePersonaConfiguration = z.infer<typeof livePersonaConfigurationSchema>;
 
 export const defaultSettingsRecordSchema = z
   .object({
@@ -750,6 +787,7 @@ export const sessionCatalogItemSchema = z
     contextEpoch: z.number().int().positive(),
     contextStartSequence: z.number().int().nonnegative(),
     hasOutstandingWork: z.boolean(),
+    persona: personaSummarySchema,
     deletion: sessionDeletionStatusSchema.optional(),
   })
   .strict();
@@ -1622,6 +1660,8 @@ export const owningClientSessionSchema = z
     owner: sessionOwnerSchema,
     threadGeneration: z.number().int().positive(),
     contextEpoch: z.number().int().positive(),
+    persona: personaSummarySchema,
+    livePersona: livePersonaConfigurationSchema,
   })
   .strict();
 
@@ -1745,6 +1785,35 @@ export function consumeVoiceWorkStatusDeliveries(
     applied += next.applied ? 1 : 0;
   }
   return { status, throughCursor, applied, blocked: false };
+}
+
+export function consumedVoiceProgressUpdates(
+  identity: OwningClientSession,
+  afterCursor: number,
+  throughCursor: number,
+  inputs: readonly unknown[],
+): VoiceUpdate[] {
+  if (
+    !Number.isInteger(afterCursor) ||
+    afterCursor < 0 ||
+    !Number.isInteger(throughCursor) ||
+    throughCursor < afterCursor
+  )
+    throw new Error("Consumed delivery cursor range is invalid");
+  const updates: VoiceUpdate[] = [];
+  for (const input of inputs) {
+    const delivery = clientDeliverySchema.parse(input);
+    assertOwningClientDeliveryFence(identity, delivery);
+    if (
+      delivery.cursor <= afterCursor ||
+      delivery.cursor > throughCursor ||
+      delivery.payload.kind !== "voice_update_batch"
+    )
+      continue;
+    for (const update of delivery.payload.batch.updates)
+      if (update.kind === "progress") updates.push(update);
+  }
+  return updates;
 }
 
 export function voiceWorkStatusLabel(status: VoiceWorkStatus | undefined): string {
