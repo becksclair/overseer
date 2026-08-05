@@ -2,15 +2,16 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  OpenCodeOperatorManagerContract,
-  OpenCodeOperatorInterface,
-  OperatorAction,
-  OperatorEvent,
-  OperatorPersona,
-  OperatorResult,
-  OperatorTarget,
-  OperatorThinkingEffort,
+import {
+  OPERATOR_PROFILES,
+  type OpenCodeOperatorManagerContract,
+  type OpenCodeOperatorInterface,
+  type OperatorAction,
+  type OperatorEvent,
+  type OperatorPersona,
+  type OperatorResult,
+  type OperatorTarget,
+  type OperatorThinkingEffort,
 } from "@overseer/opencode-operator";
 import { loadBundledPersonas } from "@overseer/personas";
 import type { ContextSnapshot, VoiceSettings } from "@overseer/protocol";
@@ -43,11 +44,7 @@ class FakeOperator {
       directory: "/project",
       sessionID,
       agent: "overseer",
-      model: {
-        providerID: "openai",
-        modelID: "gpt-5.6-terra",
-        variant: "low",
-      },
+      model: OPERATOR_PROFILES.development,
     };
   }
 
@@ -137,9 +134,9 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
     if (
       target.directory !== this.directory ||
       target.agent !== "overseer" ||
-      target.model.providerID !== "openai" ||
-      target.model.modelID !== "gpt-5.6-terra" ||
-      target.model.variant !== "low"
+      target.model.providerID !== OPERATOR_PROFILES.development.providerID ||
+      target.model.modelID !== OPERATOR_PROFILES.development.modelID ||
+      target.model.variant !== OPERATOR_PROFILES.development.variant
     )
       throw new Error("binding mismatch");
     const operator =
@@ -543,9 +540,9 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
     opencodeSessionId,
     directory: "/project",
     agent: "overseer",
-    providerId: "openai",
-    modelId: "gpt-5.6-terra",
-    variant: "low",
+    providerId: OPERATOR_PROFILES.development.providerID,
+    modelId: OPERATOR_PROFILES.development.modelID,
+    variant: OPERATOR_PROFILES.development.variant,
   } as const;
 }
 
@@ -2818,9 +2815,9 @@ describe("operator runtime", () => {
       opencodeSessionId: "operator-g1",
       directory: "/project",
       agent: "overseer",
-      providerId: "openai",
-      modelId: "gpt-5.6-terra",
-      variant: "low",
+      providerId: OPERATOR_PROFILES.development.providerID,
+      modelId: OPERATOR_PROFILES.development.modelID,
+      variant: OPERATOR_PROFILES.development.variant,
     });
     ledger.commitSessionReset(
       {
@@ -2843,9 +2840,9 @@ describe("operator runtime", () => {
         opencodeSessionId: "operator-g2",
         directory: "/project",
         agent: "overseer",
-        providerId: "openai",
-        modelId: "gpt-5.6-terra",
-        variant: "low",
+        providerId: OPERATOR_PROFILES.development.providerID,
+        modelId: OPERATOR_PROFILES.development.modelID,
+        variant: OPERATOR_PROFILES.development.variant,
       },
     );
     const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
@@ -2926,9 +2923,9 @@ describe("operator runtime", () => {
       opencodeSessionId: "operator-g1",
       directory: "/project",
       agent: "overseer",
-      providerId: "openai",
-      modelId: "gpt-5.6-terra",
-      variant: "low",
+      providerId: OPERATOR_PROFILES.development.providerID,
+      modelId: OPERATOR_PROFILES.development.modelID,
+      variant: OPERATOR_PROFILES.development.variant,
     });
     ledger.commitSessionReset(
       {
@@ -2951,9 +2948,9 @@ describe("operator runtime", () => {
         opencodeSessionId: "operator-g2",
         directory: "/project",
         agent: "overseer",
-        providerId: "openai",
-        modelId: "gpt-5.6-terra",
-        variant: "low",
+        providerId: OPERATOR_PROFILES.development.providerID,
+        modelId: OPERATOR_PROFILES.development.modelID,
+        variant: OPERATOR_PROFILES.development.variant,
       },
     );
     ledger.database

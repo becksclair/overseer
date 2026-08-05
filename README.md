@@ -72,17 +72,16 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 
 ## Operator configuration
 
-Development and acceptance testing use the normal tier to conserve priority capacity:
+Development and acceptance testing use the low operator variant:
 
 ```yaml
 operator:
   backend: opencode
-  model: openai/gpt-5.6-terra
+  model: opencode-zen/deepseek-v4-flash-free
   variant: low
-  service_tier: normal
 ```
 
-The release profile remains `openai/gpt-5.6-terra-fast`, variant `medium`, on the priority tier. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or tier.
+The release profile uses the same `opencode-zen/deepseek-v4-flash-free` model with variant `medium`. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or variant.
 
 `overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
 

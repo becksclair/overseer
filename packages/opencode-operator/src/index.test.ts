@@ -16,6 +16,7 @@ import {
   type CoordinatorWorkerReport,
   type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
+import opencodeConfig from "../../../opencode.json";
 
 const TEST_PERSONA = {
   id: "base",
@@ -133,11 +134,15 @@ const target = stableOperatorTarget("/project", "s1");
 
 describe("OpenCode operator", () => {
   test("selects development and release profiles explicitly", () => {
+    expect(opencodeConfig.agent.overseer).toMatchObject({
+      model: `${OPERATOR_PROFILES.development.providerID}/${OPERATOR_PROFILES.development.modelID}`,
+      variant: OPERATOR_PROFILES.development.variant,
+    });
     expect(stableOperatorTarget("/project", "s1").model).toBe(OPERATOR_PROFILES.development);
     expect(stableOperatorTarget("/project", "s1", "release").model).toBe(OPERATOR_PROFILES.release);
     expect(stableOperatorTarget("/project", "s1", "development", "high").model).toEqual({
-      providerID: "openai",
-      modelID: "gpt-5.6-terra",
+      providerID: "opencode-zen",
+      modelID: "deepseek-v4-flash-free",
       variant: "high",
     });
     for (const effort of OPERATOR_THINKING_EFFORTS) {

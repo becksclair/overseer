@@ -11,8 +11,16 @@ import {
 
 export const OPERATOR_AGENT = "overseer" as const;
 export const OPERATOR_PROFILES = {
-  development: { providerID: "openai", modelID: "gpt-5.6-terra", variant: "low" },
-  release: { providerID: "openai", modelID: "gpt-5.6-terra-fast", variant: "medium" },
+  development: {
+    providerID: "opencode-zen",
+    modelID: "deepseek-v4-flash-free",
+    variant: "low",
+  },
+  release: {
+    providerID: "opencode-zen",
+    modelID: "deepseek-v4-flash-free",
+    variant: "medium",
+  },
 } as const;
 export type OperatorProfile = keyof typeof OPERATOR_PROFILES;
 export type OperatorThinkingEffort = VoiceSettings["operator"]["thinking_effort"];
