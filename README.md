@@ -247,6 +247,8 @@ All tasks run from the `mise.toml` project root:
 | `mise run format:check`                                | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                        |
 | `mise run build`                                       | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                               |
 | `mise run release:build -- --version <SemVer>`         | Stages the unsigned Linux package-root payload below `dist/release/`; it never installs, enables services, signs, or publishes. See the [desktop packaging foundation](docs/architecture/desktop-packaging-foundation.md). |
+| `bun run release:saga:build`                           | Builds and validates the deterministic `linux/amd64` native-service archive for the root `package.json` version. Output is local only; publication is tag-workflow owned.                                                  |
+| `bun run release:saga:validate -- <archive> --smoke`   | Verifies the immutable archive layout, manifest, personas, ELF target, daemon version, loopback health, and authenticated control boundary.                                                                                |
 | `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable foreground Flatpak bundle below `dist/flatpak/`; it does not install, sign, publish, or create an Overseer distribution remote.                                                             |
 | `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the daemon on source changes. Explicit `OVERSEER_*` values override those defaults.       |
 | `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
@@ -271,6 +273,22 @@ voice-bubble controls separate and provides explicit **Show Overseer** and **Qui
 actions; only explicit application quit tears down the desktop process.
 
 Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. The source tree can stage an unsigned Linux package root and build a private installable Flatpak whose daemon exists only while its Electron foreground is open. Native package recipes, signing, publishing, private-remote updates, and public distribution remain absent.
+
+## Saga native-service canary
+
+Overseer owns its Saga artifact and installed-acceptance contracts. A strict `vX.Y.Z` tag whose
+version matches the root package and whose commit is on `main` builds the archive twice, requires
+identical SHA-256 digests, publishes it once to the generic package registry, reads the bytes and
+sidecar back, and dispatches the digest-bound scoped deployment workflow. The workflow accepts no
+mutable branch or package alias.
+
+The scoped path validates the downloaded artifact again, invokes the central locked installer, and
+then runs the producer-owned read-only installed acceptance. That acceptance proves the fixed-root
+binary and persona tree, reviewed unit, protected input metadata, and daemon version; it deliberately
+does not start, enable, restart, or health-check the installed unit, and reports the missing reviewed
+activation controller explicitly. Planned public ingress is
+`https://overseer.heliasar.com` to loopback origin `http://127.0.0.1:8787`, but ingress convergence is
+separately authorized only after installed acceptance and an exact plan digest exist.
 
 ## Documentation
 

@@ -8,6 +8,8 @@ import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
+import { controlListener } from "./daemon-config.ts";
+import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
   detectEnrollmentOrigin,
@@ -38,6 +40,10 @@ function bearerMatches(request: Request, expected: string): boolean {
 }
 
 export async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "--version") {
+    console.log(`overseerd ${projectPackage.version}`);
+    return;
+  }
   const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
   const directory = process.env.OVERSEER_PROJECT_DIR ?? "/home/bex/projects/overseer";
   const operators = createOpenCodeOperatorManager(
@@ -81,8 +87,7 @@ export async function main(): Promise<void> {
   const createGeminiEphemeralToken = process.env.GEMINI_API_KEY
     ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
     : undefined;
-  const hostname = process.env.OVERSEER_HOST ?? "127.0.0.1";
-  const port = Number(process.env.OVERSEER_PORT ?? "8787");
+  const { hostname, port } = controlListener(process.env);
   let cachedEnrollmentOrigin: string | undefined;
   const resolveEnrollmentOrigin = async () => {
     if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;

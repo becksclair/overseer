@@ -1,0 +1,89 @@
+name: Saga artifact producer
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  verify:
+    runs-on: saga-build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Bun dependencies
+        run: bun install --frozen-lockfile
+      - name: Verify producer contracts
+        run: bun run check
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: verify
+    runs-on: saga-build
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install pinned Bun dependencies
+        run: bun install --frozen-lockfile
+      - name: Verify strict tag, version, and main ancestry
+        run: |
+          set -euo pipefail
+          source_commit=$(git rev-parse HEAD)
+          tag_name=${GITHUB_REF_NAME}
+          [[ "$tag_name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'release tag must be strict vX.Y.Z' >&2; exit 1; }
+          project_version=$(bun -e 'import packageJson from "./package.json"; process.stdout.write(packageJson.version)')
+          [[ "${tag_name#v}" == "$project_version" ]] || { echo 'tag/project version mismatch' >&2; exit 1; }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$source_commit" FETCH_HEAD || { echo 'tag commit is not on main' >&2; exit 1; }
+          archive_name="overseer-linux-amd64-${source_commit}.tar.gz"
+          printf 'SOURCE_COMMIT=%s\nARCHIVE_NAME=%s\n' "$source_commit" "$archive_name" >> "$GITHUB_ENV"
+      - name: Build and validate deterministic linux/amd64 service artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist/saga/repro-a dist/saga/repro-b
+          bun run release:saga:build --source-commit "$SOURCE_COMMIT" --output "dist/saga/repro-a/$ARCHIVE_NAME"
+          bun run release:saga:build --source-commit "$SOURCE_COMMIT" --output "dist/saga/repro-b/$ARCHIVE_NAME"
+          cmp -- "dist/saga/repro-a/$ARCHIVE_NAME" "dist/saga/repro-b/$ARCHIVE_NAME"
+          cp -- "dist/saga/repro-a/$ARCHIVE_NAME" "$ARCHIVE_NAME"
+          cp -- "dist/saga/repro-a/$ARCHIVE_NAME.sha256" "$ARCHIVE_NAME.sha256"
+          digest=$(sha256sum "$ARCHIVE_NAME" | awk '{print $1}')
+          printf 'ARCHIVE_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
+      - name: Publish immutable Generic Package and read exact bytes back
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GITEA_TOKEN" || { echo 'GITEA_TOKEN is required' >&2; exit 1; }
+          base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer/${SOURCE_COMMIT}"
+          readback=$(mktemp -d "${RUNNER_TEMP}/overseer-readback.XXXXXX")
+          trap 'rm -rf -- "$readback"' EXIT
+          for artifact in "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256"; do
+            status=$(curl --silent --show-error --retry 3 --retry-all-errors \
+              -H "Authorization: token $GITEA_TOKEN" -w '%{http_code}' \
+              -o "$readback/existing" "$base/$artifact")
+            if [[ "$status" == 200 ]]; then
+              cmp -- "$artifact" "$readback/existing"
+            elif [[ "$status" == 404 ]]; then
+              curl --fail-with-body --retry 3 --retry-all-errors -X PUT \
+                -H "Authorization: token $GITEA_TOKEN" --upload-file "$artifact" "$base/$artifact"
+            else
+              echo "unexpected Generic Package preflight status for $artifact: $status" >&2
+              exit 1
+            fi
+            curl --fail-with-body --retry 3 --retry-all-errors \
+              -H "Authorization: token $GITEA_TOKEN" "$base/$artifact" -o "$readback/$artifact"
+            cmp -- "$artifact" "$readback/$artifact"
+          done
+          (cd "$readback" && sha256sum -c "$ARCHIVE_NAME.sha256")
+      - name: Invoke the separately scoped Saga deployment workflow
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -euo pipefail
+          artifact_url="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer/${SOURCE_COMMIT}/${ARCHIVE_NAME}"
+          payload=$(printf '{"event_type":"artifact-release","client_payload":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s","artifact_url":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256" "$artifact_url")
+          curl --fail-with-body --retry 3 --retry-all-errors -X POST \
+            -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
+            --data "$payload" "$GITHUB_SERVER_URL/api/v1/repos/${GITHUB_REPOSITORY}/dispatches"

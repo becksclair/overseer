@@ -235,5 +235,6 @@ export const loadBundledPersonas = (
   new PersonaRegistry(
     readdirSync(root, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
+      .toSorted((left, right) => left.name.localeCompare(right.name))
       .map((entry) => loadPersonaPackage(join(root, entry.name))),
   );

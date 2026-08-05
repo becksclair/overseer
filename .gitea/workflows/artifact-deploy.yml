@@ -1,0 +1,82 @@
+name: Scoped Saga artifact deployment
+
+on:
+  repository_dispatch:
+    types: [artifact-release]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      source_commit:
+        required: true
+        type: string
+      archive_sha256:
+        required: true
+        type: string
+
+concurrency:
+  group: overseer-saga-artifact-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: asgard-build-1
+    timeout-minutes: 45
+    steps:
+      - name: Resolve immutable release metadata
+        id: release
+        env:
+          EVENT_TAG: ${{ github.event.client_payload.release_tag }}
+          EVENT_COMMIT: ${{ github.event.client_payload.source_commit }}
+          EVENT_SHA256: ${{ github.event.client_payload.archive_sha256 }}
+          EVENT_URL: ${{ github.event.client_payload.artifact_url }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_COMMIT: ${{ inputs.source_commit }}
+          INPUT_SHA256: ${{ inputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          tag=${EVENT_TAG:-$INPUT_TAG}; commit=${EVENT_COMMIT:-$INPUT_COMMIT}; digest=${EVENT_SHA256:-$INPUT_SHA256}
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'release tag must be strict vX.Y.Z' >&2; exit 1; }
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo 'source commit must be 40 lowercase hex characters' >&2; exit 1; }
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo 'archive SHA-256 must be 64 lowercase hex characters' >&2; exit 1; }
+          filename="overseer-linux-amd64-${commit}.tar.gz"
+          url="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer/${commit}/${filename}"
+          [[ -z "$EVENT_URL" || "$EVENT_URL" == "$url" ]] || { echo 'dispatch artifact URL identity mismatch' >&2; exit 1; }
+          printf 'tag=%s\ncommit=%s\ndigest=%s\nurl=%s\n' "$tag" "$commit" "$digest" "$url" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.release.outputs.commit }}
+      - name: Revalidate tag ownership, project version, and main ancestry
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git fetch --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          test "$(git rev-parse "${RELEASE_TAG}^{commit}")" = "$SOURCE_COMMIT" || { echo 'release tag does not identify source commit' >&2; exit 1; }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$SOURCE_COMMIT" FETCH_HEAD || { echo 'release commit is not on main' >&2; exit 1; }
+          project_version=$(bun -e 'import packageJson from "./package.json"; process.stdout.write(packageJson.version)')
+          test "${RELEASE_TAG#v}" = "$project_version" || { echo 'release tag/project version mismatch' >&2; exit 1; }
+      - name: Install and accept only the exact Overseer artifact
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          SOURCE_COMMIT: ${{ steps.release.outputs.commit }}
+          ARCHIVE_SHA256: ${{ steps.release.outputs.digest }}
+          ARTIFACT_URL: ${{ steps.release.outputs.url }}
+          OVERSEER_ENV_SOURCE: /home/bex/.config/overseer/saga.env
+        run: |
+          set -euo pipefail
+          python3 scripts/deploy-saga-artifact.py \
+            --artifact-url "$ARTIFACT_URL" \
+            --release-tag "$RELEASE_TAG" \
+            --source-commit "$SOURCE_COMMIT" \
+            --archive-sha256 "$ARCHIVE_SHA256" \
+            --producer-root "$GITHUB_WORKSPACE" \
+            --central-repository /home/bex/personal/homelab \
+            --saga-repository /home/bex/personal/saga-homelab \
+            --environment-source "$OVERSEER_ENV_SOURCE" \
+            --ssh-target saga

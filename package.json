@@ -1,5 +1,6 @@
 {
   "name": "overseer",
+  "version": "0.1.0",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -9,6 +10,8 @@
   "scripts": {
     "build": "bun run --filter '*' build",
     "release:build": "bun run scripts/stage-linux-release.ts",
+    "release:saga:build": "bun run scripts/package-saga-artifact.ts",
+    "release:saga:validate": "python3 scripts/validate-saga-artifact.py",
     "package:flatpak:build": "bun run scripts/build-flatpak.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test",
     "test": "bun test scripts spikes apps packages vendor",
