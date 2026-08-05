@@ -282,11 +282,10 @@ identical SHA-256 digests, publishes it once to the generic package registry, re
 sidecar back, and dispatches the digest-bound scoped deployment workflow. The workflow accepts no
 mutable branch or package alias.
 
-The scoped path validates the downloaded artifact again, invokes the central locked installer, and
-then runs the producer-owned read-only installed acceptance. That acceptance proves the fixed-root
-binary and persona tree, reviewed unit, protected input metadata, and daemon version; it deliberately
-does not start, enable, restart, or health-check the installed unit, and reports the missing reviewed
-activation controller explicitly. Planned public ingress is
+The scoped path validates the downloaded artifact again, invokes the central locked installer, runs
+the producer-owned installed acceptance, and then invokes the separately guarded central activation
+controller. Activation rechecks the installed identities and process before proving loopback health;
+without both explicit Saga approval gates it stops before any systemd mutation. Planned public ingress is
 `https://overseer.heliasar.com` to loopback origin `http://127.0.0.1:8787`, but ingress convergence is
 separately authorized only after installed acceptance and an exact plan digest exist.
 

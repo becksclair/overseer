@@ -1,5 +1,4 @@
 name: Scoped Saga artifact deployment
-
 on:
   repository_dispatch:
     types: [artifact-release]
@@ -14,11 +13,9 @@ on:
       archive_sha256:
         required: true
         type: string
-
 concurrency:
   group: overseer-saga-artifact-deploy
   cancel-in-progress: false
-
 jobs:
   deploy:
     runs-on: asgard-build-1
@@ -79,4 +76,5 @@ jobs:
             --central-repository /home/bex/personal/homelab \
             --saga-repository /home/bex/personal/saga-homelab \
             --environment-source "$OVERSEER_ENV_SOURCE" \
+            --activate \
             --ssh-target saga

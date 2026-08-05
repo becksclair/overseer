@@ -106,7 +106,7 @@ text = unit.read_text()
 required = ["User=ubuntu", "Group=ubuntu", "EnvironmentFile=/srv/services-state/overseer/overseer.env", "ExecStart=/opt/saga-services/overseer/overseerd"]
 for directive in required:
     if [line.strip() for line in text.splitlines()].count(directive) != 1: raise SystemExit(f"unit directive mismatch: {directive}")
-print(json.dumps({"installed_binary_sha256": actual_binary, "version": reported, "unit": "overseer.service", "unit_user": "ubuntu", "unit_group": "ubuntu", "listener": "127.0.0.1:8787", "protected_inputs": [{"path": str(env), "owner": "ubuntu", "group": "ubuntu", "mode": "0600"}], "persona_package_sha256": personas_sha256}, sort_keys=True, separators=(",", ":")))
+print(json.dumps({"installed_binary_sha256": actual_binary, "version": version, "unit": "overseer.service", "unit_user": "ubuntu", "unit_group": "ubuntu", "listener": "127.0.0.1:8787", "protected_inputs": [{"path": str(env), "owner": "ubuntu", "group": "ubuntu", "mode": "0600"}], "persona_package_sha256": personas_sha256}, sort_keys=True, separators=(",", ":")))
 """
 
 
@@ -121,7 +121,9 @@ def accept(
         raise AcceptanceError("installed acceptance requires full immutable identities")
     validator = Path(__file__).with_name("validate-saga-artifact.py")
     subprocess.run(
-        [sys.executable, validator, archive, source_commit, archive_sha256], check=True
+        [sys.executable, validator, archive, source_commit, archive_sha256],
+        check=True,
+        stdout=subprocess.DEVNULL,
     )
     binary_sha256, version = expected_archive_identity(archive)
     unit = saga_repository / "services/overseer/overseer.service"

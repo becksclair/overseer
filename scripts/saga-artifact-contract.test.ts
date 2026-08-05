@@ -65,6 +65,7 @@ describe("Saga artifact release contract", () => {
     expect(deploy).toContain("release commit is not on main");
     expect(deploy).toContain("release tag/project version mismatch");
     expect(deploy).toContain("python3 scripts/deploy-saga-artifact.py");
+    expect(deploy).toContain("--activate");
     expect(deploy).not.toContain("systemctl");
     expect(deploy).not.toContain("saga-ingress");
 
@@ -73,7 +74,10 @@ describe("Saga artifact release contract", () => {
       join(root, "scripts/accept-installed-saga-service.py"),
       "utf8",
     );
-    expect(deployScript).toContain('"activation": "activation_controller_unavailable"');
+    expect(deployScript).toContain('activation = "activation_controller_unavailable"');
+    expect(deployScript).toContain("saga-overseer-activate.yml");
+    expect(deployScript).toContain("overseer_activation_binary_sha256");
+    expect(deployScript).toContain('"runtime_health": runtime_health');
     expect(acceptance).toContain('"activation": "activation_controller_unavailable"');
     expect(acceptance).toContain("installed runtime tree differs from the exact artifact contract");
   });

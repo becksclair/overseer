@@ -133,6 +133,10 @@ def deploy(args: argparse.Namespace) -> None:
     version = json.loads((args.producer_root / "package.json").read_text())["version"]
     if args.release_tag != f"v{version}":
         raise DeployError("release tag does not match the producer version")
+    unit = args.saga_repository / "services/overseer/overseer.service"
+    if not unit.is_file():
+        raise DeployError("reviewed Saga Ops unit is unavailable")
+    reviewed_unit_sha256 = sha256_file(unit)
 
     filename = f"overseer-linux-amd64-{args.source_commit}.tar.gz"
     with tempfile.TemporaryDirectory(prefix="overseer-saga-deploy-") as temporary:
@@ -221,6 +225,60 @@ def deploy(args: argparse.Namespace) -> None:
             capture_output=True,
             text=True,
         )
+        try:
+            acceptance_result = json.loads(acceptance.stdout)
+        except json.JSONDecodeError as error:
+            raise DeployError("installed acceptance returned invalid JSON") from error
+        if not isinstance(acceptance_result, dict):
+            raise DeployError("installed acceptance returned an invalid result")
+
+        activation = "activation_controller_unavailable"
+        runtime_health = "not_claimed"
+        if args.activate:
+            installed = acceptance_result.get("installed")
+            if not isinstance(installed, dict):
+                raise DeployError("installed acceptance omitted the installed identity")
+            binary_sha256 = installed.get("installed_binary_sha256")
+            version = installed.get("version")
+            persona_sha256 = installed.get("persona_package_sha256")
+            if not all(
+                isinstance(value, str)
+                for value in (binary_sha256, version, persona_sha256)
+            ):
+                raise DeployError("installed acceptance omitted activation provenance")
+            activation_playbook = (
+                args.central_repository / "ansible/playbooks/saga-overseer-activate.yml"
+            )
+            if not activation_playbook.is_file():
+                raise DeployError("central Overseer activation playbook is unavailable")
+            activation_vars = {
+                "overseer_activation_source_commit": args.source_commit,
+                "overseer_activation_artifact_sha256": args.archive_sha256,
+                "overseer_activation_binary_sha256": binary_sha256,
+                "overseer_activation_unit_sha256": reviewed_unit_sha256,
+                "overseer_activation_version": version,
+                "overseer_activation_persona_sha256": persona_sha256,
+            }
+            activation_vars_path = workspace / "activation-vars.json"
+            activation_vars_path.write_text(
+                json.dumps(activation_vars, sort_keys=True, separators=(",", ":"))
+                + "\n"
+            )
+            activation_vars_path.chmod(0o600)
+            subprocess.run(
+                [
+                    ansible,
+                    "-i",
+                    args.central_repository / "generated/saga/inventory.json",
+                    activation_playbook,
+                    "--extra-vars",
+                    f"@{activation_vars_path}",
+                ],
+                check=True,
+                env=environment,
+            )
+            activation = "verified"
+            runtime_health = "verified"
     print(
         json.dumps(
             {
@@ -230,8 +288,9 @@ def deploy(args: argparse.Namespace) -> None:
                 "archive_sha256": args.archive_sha256,
                 "central_commit": central_commit,
                 "saga_ops_commit": saga_commit,
-                "installed_acceptance": json.loads(acceptance.stdout),
-                "activation": "activation_controller_unavailable",
+                "installed_acceptance": acceptance_result,
+                "activation": activation,
+                "runtime_health": runtime_health,
                 "ingress": "not_requested",
             },
             sort_keys=True,
@@ -251,6 +310,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--saga-repository", type=Path, required=True)
     parser.add_argument("--environment-source", type=Path, required=True)
     parser.add_argument("--ssh-target", default="saga")
+    parser.add_argument("--activate", action="store_true")
     return parser.parse_args()
 
 
