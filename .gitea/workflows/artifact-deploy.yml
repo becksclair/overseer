@@ -1,8 +1,6 @@
 name: Scoped Saga artifact deployment
 
 on:
-  repository_dispatch:
-    types: [artifact-release]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -27,9 +25,9 @@ jobs:
     runs-on: saga-deploy
     timeout-minutes: 20
     env:
-      RELEASE_TAG: ${{ github.event.client_payload.release_tag || inputs.release_tag }}
-      SOURCE_COMMIT: ${{ github.event.client_payload.source_commit || inputs.source_commit }}
-      ARCHIVE_SHA256: ${{ github.event.client_payload.archive_sha256 || inputs.archive_sha256 }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
       DEPLOY_HOST: saga.example.ts.net
     steps:
       - name: Submit registered deployment and wait for result

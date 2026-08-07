@@ -26,6 +26,9 @@ jobs:
     needs: verify
     runs-on: saga-build
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,28 +65,28 @@ jobs:
           printf 'ARCHIVE_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
       - name: Publish immutable Generic Package and read exact bytes back
         env:
-          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
         run: |
           set -euo pipefail
-          test -n "$GITEA_TOKEN" || { echo 'GITEA_TOKEN is required' >&2; exit 1; }
+          test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
           base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer/${SOURCE_COMMIT}"
           readback=$(mktemp -d "${RUNNER_TEMP}/overseer-readback.XXXXXX")
           trap 'rm -rf -- "$readback"' EXIT
           for artifact in "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256"; do
             status=$(curl --silent --show-error --retry 3 --retry-all-errors \
-              -H "Authorization: token $GITEA_TOKEN" -w '%{http_code}' \
+              -H "Authorization: token $PACKAGE_TOKEN" -w '%{http_code}' \
               -o "$readback/existing" "$base/$artifact")
             if [[ "$status" == 200 ]]; then
               cmp -- "$artifact" "$readback/existing"
             elif [[ "$status" == 404 ]]; then
               curl --fail-with-body --retry 3 --retry-all-errors -X PUT \
-                -H "Authorization: token $GITEA_TOKEN" --upload-file "$artifact" "$base/$artifact"
+                -H "Authorization: token $PACKAGE_TOKEN" --upload-file "$artifact" "$base/$artifact"
             else
               echo "unexpected Generic Package preflight status for $artifact: $status" >&2
               exit 1
             fi
             curl --fail-with-body --retry 3 --retry-all-errors \
-              -H "Authorization: token $GITEA_TOKEN" "$base/$artifact" -o "$readback/$artifact"
+              -H "Authorization: token $PACKAGE_TOKEN" "$base/$artifact" -o "$readback/$artifact"
             cmp -- "$artifact" "$readback/$artifact"
           done
           (cd "$readback" && sha256sum -c "$ARCHIVE_NAME.sha256")
@@ -92,7 +95,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           set -euo pipefail
-          payload=$(printf '{"event_type":"artifact-release","client_payload":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256")
+          payload=$(printf '{"ref":"main","inputs":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256")
           curl --fail-with-body --retry 3 --retry-all-errors -X POST \
             -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
-            --data "$payload" "$GITHUB_SERVER_URL/api/v1/repos/${GITHUB_REPOSITORY}/dispatches"
+            --data "$payload" "$GITHUB_SERVER_URL/api/v1/repos/${GITHUB_REPOSITORY}/actions/workflows/artifact-deploy.yml/dispatches"
