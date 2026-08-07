@@ -82,8 +82,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           set -euo pipefail
-          artifact_url="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer/${SOURCE_COMMIT}/${ARCHIVE_NAME}"
-          payload=$(printf '{"event_type":"artifact-release","client_payload":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s","artifact_url":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256" "$artifact_url")
+          payload=$(printf '{"event_type":"artifact-release","client_payload":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256")
           curl --fail-with-body --retry 3 --retry-all-errors -X POST \
             -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
             --data "$payload" "$GITHUB_SERVER_URL/api/v1/repos/${GITHUB_REPOSITORY}/dispatches"

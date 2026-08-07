@@ -56,29 +56,17 @@ describe("Saga artifact release contract", () => {
       [...dispatch.matchAll(/^      ([a-z0-9_]+):$/gm)].map((match) => match[1]).toSorted(),
     ).toEqual(["archive_sha256", "release_tag", "source_commit"]);
     expect(deploy).toContain("cancel-in-progress: false");
-    expect(deploy).toContain('filename="overseer-linux-amd64-${commit}.tar.gz"');
-    expect(deploy).toContain("dispatch artifact URL identity mismatch");
-    expect(deploy).toContain("release tag does not identify source commit");
-    expect(deploy).toContain(
-      'git fetch --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"',
-    );
-    expect(deploy).toContain("release commit is not on main");
-    expect(deploy).toContain("release tag/project version mismatch");
-    expect(deploy).toContain("python3 scripts/deploy-saga-artifact.py");
-    expect(deploy).toContain("--activate");
+    expect(deploy).toContain("runs-on: saga-deploy");
+    expect(deploy).toContain("contents: none");
+    expect(deploy).toContain("SAGA_DEPLOY_SSH_KEY");
+    expect(deploy).toContain('"submit ${SOURCE_COMMIT} sha256:${ARCHIVE_SHA256}"');
+    expect(deploy).toContain('"status ${job_id}"');
+    expect(deploy).toContain("^overseer-[0-9a-f]{12}-[0-9a-f]{8}$");
+    expect(deploy).not.toContain("artifact_url");
+    expect(deploy).not.toContain("actions/checkout");
     expect(deploy).not.toContain("systemctl");
     expect(deploy).not.toContain("saga-ingress");
-
-    const deployScript = await readFile(join(root, "scripts/deploy-saga-artifact.py"), "utf8");
-    const acceptance = await readFile(
-      join(root, "scripts/accept-installed-saga-service.py"),
-      "utf8",
-    );
-    expect(deployScript).toContain('activation = "activation_controller_unavailable"');
-    expect(deployScript).toContain("saga-overseer-activate.yml");
-    expect(deployScript).toContain("overseer_activation_binary_sha256");
-    expect(deployScript).toContain('"runtime_health": runtime_health');
-    expect(acceptance).toContain('"activation": "activation_controller_unavailable"');
-    expect(acceptance).toContain("installed runtime tree differs from the exact artifact contract");
+    expect(deploy).not.toContain("deploy-saga-artifact.py");
+    expect(deploy).not.toContain("saga-overseer-activate.yml");
   });
 });
