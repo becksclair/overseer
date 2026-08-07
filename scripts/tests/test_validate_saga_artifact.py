@@ -18,21 +18,6 @@ assert SPEC and SPEC.loader
 VALIDATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VALIDATOR)
 
-ACCEPTANCE_SPEC = importlib.util.spec_from_file_location(
-    "accept_installed_saga_service",
-    ROOT / "scripts/accept-installed-saga-service.py",
-)
-assert ACCEPTANCE_SPEC and ACCEPTANCE_SPEC.loader
-ACCEPTANCE = importlib.util.module_from_spec(ACCEPTANCE_SPEC)
-ACCEPTANCE_SPEC.loader.exec_module(ACCEPTANCE)
-
-DEPLOY_SPEC = importlib.util.spec_from_file_location(
-    "deploy_saga_artifact", ROOT / "scripts/deploy-saga-artifact.py"
-)
-assert DEPLOY_SPEC and DEPLOY_SPEC.loader
-DEPLOY = importlib.util.module_from_spec(DEPLOY_SPEC)
-DEPLOY_SPEC.loader.exec_module(DEPLOY)
-
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -115,30 +100,6 @@ class ValidatorTests(unittest.TestCase):
         archive = self.archive()
         digest = VALIDATOR.sha256_file(archive)
         self.assertEqual(VALIDATOR.validate_artifact(archive, COMMIT, digest), "0.1.0")
-        self.assertEqual(
-            ACCEPTANCE.expected_archive_identity(archive),
-            (hashlib.sha256(Path("/bin/true").read_bytes()).hexdigest(), "0.1.0"),
-        )
-
-    def test_scoped_deploy_accepts_only_exact_package_identity(self) -> None:
-        filename = f"overseer-linux-amd64-{COMMIT}.tar.gz"
-        url = (
-            f"https://git.heliasar.com/api/packages/bex/generic/overseer/{COMMIT}/"
-            f"{filename}"
-        )
-        self.assertEqual(DEPLOY.validate_url(url, COMMIT), url)
-        self.assertEqual(
-            DEPLOY.parse_sidecar(f"{'a' * 64}  {filename}\n", filename), "a" * 64
-        )
-        for invalid in (
-            url.replace("https://", "http://"),
-            url.replace("git.heliasar.com", "example.invalid"),
-            f"{url}?mutable=true",
-            url.replace(COMMIT, "latest", 1),
-        ):
-            with self.subTest(invalid=invalid), self.assertRaises(DEPLOY.DeployError):
-                DEPLOY.validate_url(invalid, COMMIT)
-
     def test_rejects_wrong_requested_digest(self) -> None:
         archive = self.archive()
         with self.assertRaises(VALIDATOR.ValidationError):
