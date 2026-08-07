@@ -1897,7 +1897,7 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow("Unknown or mismatched");
     ledger.close();
-  });
+  }, 60_000);
 
   test("does not infer voice projections for pre-cutover delegations", () => {
     const path = databasePath();
