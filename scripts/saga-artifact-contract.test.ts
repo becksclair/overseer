@@ -49,7 +49,7 @@ describe("Saga artifact release contract", () => {
     expect(producer).toContain('cmp -- "$artifact" "$readback/$artifact"');
     expect(producer).toContain("PACKAGE_TOKEN");
     expect(producer).toContain("actions: write");
-    expect(producer).toContain('/actions/workflows/artifact-deploy.yml/dispatches');
+    expect(producer).toContain("/actions/workflows/artifact-deploy.yml/dispatches");
     expect(producer).not.toContain('"event_type":"artifact-release"');
 
     const dispatch = deploy
