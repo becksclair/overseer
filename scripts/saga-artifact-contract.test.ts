@@ -39,6 +39,8 @@ describe("Saga artifact release contract", () => {
     const packager = await readFile(join(root, "scripts/package-saga-artifact.ts"), "utf8");
     expect(packager).toContain('Bun.version !== "1.3.14"');
     expect(producer).toContain("release tag must be strict vX.Y.Z");
+    expect(producer).toContain("TMPDIR: /dev/shm");
+    expect(producer).toContain('test -d "$TMPDIR" && test -w "$TMPDIR"');
     expect(producer).toContain('archive_name="overseer-linux-amd64-${source_commit}.tar.gz"');
     expect(producer).toContain("dist/saga/repro-a/$ARCHIVE_NAME");
     expect(producer).toContain("dist/saga/repro-b/$ARCHIVE_NAME");
