@@ -9,6 +9,7 @@ import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
+import { overseerProjectDirectory } from "./project-directory.ts";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -45,7 +46,7 @@ export async function main(): Promise<void> {
     return;
   }
   const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
-  const directory = process.env.OVERSEER_PROJECT_DIR ?? "/home/bex/projects/overseer";
+  const directory = await overseerProjectDirectory(process.env);
   const operators = createOpenCodeOperatorManager(
     process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
     directory,
