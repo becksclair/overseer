@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSafeFlatpakOutput, createFlatpakBuildPlan } from "./build-flatpak.ts";
@@ -78,7 +78,7 @@ describe("private Flatpak build", () => {
     }
   });
 
-  test("keeps sandbox authority narrow and foreground lifecycle packaging-owned", async () => {
+  test("keeps sandbox authority narrow and routes production to Saga", async () => {
     const manifest = await readFile(
       resolve(projectRoot, "packaging/flatpak/com.heliasar.overseer.yml"),
       "utf8",
@@ -98,70 +98,10 @@ describe("private Flatpak build", () => {
     expect(manifest).not.toContain("--socket=system-bus");
     expect(launcher).toContain("zypak-wrapper.sh");
     expect(launcher).not.toContain("EWC_NATIVE_PATH");
-    expect(launcher).toContain("OVERSEER_DATABASE");
-    expect(launcher).toContain('LOCK="$DATA_DIR/foreground.lock"');
     expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");
-    expect(launcher).toContain("trap cleanup EXIT");
-    expect(launcher).toContain("/health");
-    expect(launcher).toContain("--connect-timeout 1 --max-time 1");
-    expect(launcher).toContain('kill -"$signal" "$electron_pid"');
-  });
-
-  test("terminates an alive daemon that never becomes healthy", async () => {
-    const root = await mkdtemp(join(tmpdir(), "overseer-flatpak-launcher-test-"));
-    try {
-      const appRoot = join(root, "app");
-      const binRoot = join(root, "bin");
-      const runtimeRoot = join(root, "runtime");
-      const dataRoot = join(root, "data");
-      await mkdir(join(appRoot, "electron"), { recursive: true });
-      await mkdir(binRoot, { recursive: true });
-      const launcherSource = await readFile(
-        resolve(projectRoot, "packaging/flatpak/overseer-flatpak"),
-        "utf8",
-      );
-      const launcher = join(root, "overseer-flatpak");
-      await writeFile(
-        launcher,
-        launcherSource.replace("APP_ROOT=/app/lib/overseer", `APP_ROOT=${appRoot}`),
-      );
-      await writeFile(
-        join(appRoot, "overseerd"),
-        "#!/bin/sh\ntrap 'exit 0' TERM INT HUP\nwhile :; do /bin/sleep 1; done\n",
-      );
-      await writeFile(join(appRoot, "electron/electron"), "fixture\n");
-      await writeFile(join(binRoot, "curl"), "#!/bin/sh\nexit 1\n");
-      await writeFile(join(binRoot, "sleep"), "#!/bin/sh\nexit 0\n");
-      await writeFile(join(binRoot, "zypak-wrapper.sh"), "#!/bin/sh\nexit 99\n");
-      await Promise.all(
-        [
-          launcher,
-          join(appRoot, "overseerd"),
-          join(binRoot, "curl"),
-          join(binRoot, "sleep"),
-          join(binRoot, "zypak-wrapper.sh"),
-        ].map((path) => chmod(path, 0o755)),
-      );
-      const child = Bun.spawn(["/bin/sh", launcher], {
-        env: {
-          ...process.env,
-          OPENAI_API_KEY: "test-only",
-          XDG_RUNTIME_DIR: runtimeRoot,
-          XDG_DATA_HOME: dataRoot,
-          PATH: `${binRoot}:/usr/bin:/bin`,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const timeout = setTimeout(() => child.kill(), 2_000);
-      const exitCode = await child.exited;
-      clearTimeout(timeout);
-      expect(exitCode).toBe(1);
-      expect(await new Response(child.stderr).text()).toContain(
-        "foreground daemon failed before readiness",
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(launcher).toContain("OVERSEER_RUNTIME_ENVIRONMENT=production");
+    expect(launcher).not.toContain("overseerd");
+    expect(launcher).not.toContain("OVERSEER_CONTROL_URL");
+    expect(launcher).not.toContain("OPENAI_API_KEY");
   });
 });

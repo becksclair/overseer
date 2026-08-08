@@ -46,9 +46,23 @@ export function resolveDevelopmentEnvironment(
     );
   }
 
+  const controlUrl = environment.OVERSEER_CONTROL_URL ?? `ws://127.0.0.1:${port}/v1/control`;
+  const parsedControlUrl = new URL(controlUrl);
+  if (
+    parsedControlUrl.protocol !== "ws:" ||
+    !["127.0.0.1", "[::1]", "localhost"].includes(parsedControlUrl.hostname) ||
+    parsedControlUrl.pathname !== "/v1/control" ||
+    parsedControlUrl.username ||
+    parsedControlUrl.password ||
+    parsedControlUrl.search ||
+    parsedControlUrl.hash
+  ) {
+    throw new Error("development OVERSEER_CONTROL_URL must be a canonical loopback ws URL");
+  }
+
   return {
     OVERSEER_CONTROL_TOKEN: token,
-    OVERSEER_CONTROL_URL: environment.OVERSEER_CONTROL_URL ?? `ws://127.0.0.1:${port}/v1/control`,
+    OVERSEER_CONTROL_URL: parsedControlUrl.toString(),
     OVERSEER_DATABASE: environment.OVERSEER_DATABASE ?? resolve(root, ".overseer/overseer.sqlite"),
     OVERSEER_DESKTOP_DEV_PORT: desktopPort,
     OVERSEER_DESKTOP_DEV_URL:

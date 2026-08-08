@@ -19,6 +19,10 @@ import {
 import { installCloseToTray } from "./desktop-window-lifecycle.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
+  controlHttpBaseUrl as routedControlHttpBaseUrl,
+  resolveDesktopControlRoute,
+} from "./control-routing.ts";
+import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryReceipt,
@@ -1125,12 +1129,16 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
   clearStagedContextSnapshot: (webContentsId) => geminiContextStage.clear(webContentsId),
 });
 
+function controlRoute() {
+  return resolveDesktopControlRoute(app.isPackaged, process.env);
+}
+
 function controlUrl() {
-  const value = process.env.OVERSEER_CONTROL_URL ?? "ws://127.0.0.1:8787/v1/control";
-  const url = new URL(value);
-  if (url.protocol !== "ws:" && url.protocol !== "wss:")
-    throw new Error("OVERSEER_CONTROL_URL must use ws or wss");
-  return url.toString();
+  return controlRoute().url;
+}
+
+function controlToken() {
+  return controlRoute().token;
 }
 
 function controlHttpUrl() {
@@ -1142,11 +1150,7 @@ function controlHttpUrl() {
 }
 
 function controlHttpBaseUrl() {
-  const url = new URL(controlUrl());
-  url.protocol = url.protocol === "wss:" ? "https:" : "http:";
-  url.pathname = "/";
-  url.search = "";
-  return url;
+  return routedControlHttpBaseUrl(controlRoute());
 }
 
 async function controlHealth() {
@@ -1163,7 +1167,7 @@ async function controlHealth() {
 }
 
 async function controlHttpRequest(endpointPath, options = {}) {
-  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  const token = controlToken();
   if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
   let response;
   try {
@@ -1293,7 +1297,7 @@ function createWindow() {
 }
 
 ipcMain.handle("control-connect", async (event, bootstrap) => {
-  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  const token = controlToken();
   if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
   if (
     !bootstrap ||
@@ -1759,7 +1763,7 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
 });
 
 ipcMain.handle("openai-create-call", async (event, sdp) => {
-  const token = process.env.OVERSEER_CONTROL_TOKEN;
+  const token = controlToken();
   const record = controlSockets.get(event.sender.id);
   if (!token || !record?.identity || record.socket.readyState !== WebSocketClient.OPEN)
     return { available: false, reason: "control session is not ready" };

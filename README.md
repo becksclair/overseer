@@ -248,9 +248,10 @@ All tasks run from the `mise.toml` project root:
 | `mise run release:build -- --version <SemVer>`         | Stages the unsigned Linux package-root payload below `dist/release/`; it never installs, enables services, signs, or publishes. See the [desktop packaging foundation](docs/architecture/desktop-packaging-foundation.md). |
 | `bun run release:saga:build`                           | Builds and validates the deterministic `linux/amd64` native-service archive for the root `package.json` version. Output is local only; publication is tag-workflow owned.                                                  |
 | `bun run release:saga:validate -- <archive> --smoke`   | Verifies the immutable archive layout, manifest, personas, ELF target, daemon version, loopback health, and authenticated control boundary.                                                                                |
-| `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable foreground Flatpak bundle below `dist/flatpak/`; it does not install, sign, publish, or create an Overseer distribution remote.                                                             |
-| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the daemon on source changes. Explicit `OVERSEER_*` values override those defaults.       |
+| `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable production Flatpak below `dist/flatpak/`; packaged clients target the canonical Saga service and require a control token at launch. It does not install, sign, or publish.                  |
+| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                    |
 | `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
+| `bun run test:integration:saga`                        | Explicit read-only local-app/Saga lane. It fails unless the exact opt-in flag, WSS endpoint, and separate control token below are present; the normal test gate skips it.                                                  |
 | `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
 | `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
 | `mise run android:run`                                 | Requires at least one authorized online ADB device; builds once, then installs and launches `com.heliasar.overseer` on every connected device. Any unauthorized/offline device or per-device failure makes the task fail.  |
@@ -271,7 +272,29 @@ A left click on the Overseer tray icon restores and focuses the main window. The
 voice-bubble controls separate and provides explicit **Show Overseer** and **Quit Overseer**
 actions; only explicit application quit tears down the desktop process.
 
-Use a distinct daemon port and control URL per worktree. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services plus their explicitly supplied credentials. The source tree can stage an unsigned Linux package root and build a private installable Flatpak whose daemon exists only while its Electron foreground is open. Native package recipes, signing, publishing, private-remote updates, and public distribution remain absent.
+Use a distinct loopback daemon port and control URL per checkout. Ordinary development and tests
+reject remote control URLs. Packaged desktop clients always select
+`wss://overseer.heliasar.com/v1/control`; they do not start or fall back to a local daemon, and
+`OVERSEER_CONTROL_URL` overrides are rejected. `OVERSEER_CONTROL_TOKEN` remains Electron-main-only
+and must be supplied by the production launch environment. Both package launchers set the explicit
+internal `OVERSEER_RUNTIME_ENVIRONMENT=production` marker before Electron starts. Android retains its explicit,
+Keystore-protected enrollment origin; production enrollment must use the Saga-issued QR.
+
+The only local-app/Saga test lane is read-only: it calls `/health` and authenticated
+`GET /v1/sessions`, and never creates, updates, or deletes Saga state. It is disabled in the normal
+test suite. Run it only with all three explicit inputs (values intentionally omitted):
+
+```sh
+OVERSEER_SAGA_INTEGRATION_READ_ONLY=I_UNDERSTAND_THIS_TARGETS_SAGA_READ_ONLY \
+OVERSEER_SAGA_INTEGRATION_CONTROL_URL=wss://overseer.heliasar.com/v1/control \
+OVERSEER_SAGA_INTEGRATION_CONTROL_TOKEN=... \
+bun run test:integration:saga
+```
+
+Missing or malformed opt-in, endpoint, or authentication configuration fails before any network
+request. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services
+plus their explicitly supplied credentials. Native package recipes, signing, publishing,
+private-remote updates, and public distribution remain absent.
 
 ## Saga native-service canary
 

@@ -36,7 +36,7 @@ launcher resources now derive from the canonical transparent orb asset at
 `assets/branding/overseer-orb-icon.png`. AppStream metadata uses the approved canonical public
 homepage at `https://heliasar.com/projects/overseer/`.
 
-## Private Flatpak foreground mode
+## Private Flatpak production client
 
 `mise run package:flatpak:build -- --version <SemVer>` now consumes the staged package root and
 produces a single-file private Flatpak bundle below `dist/flatpak/`. The package keeps the stable
@@ -49,24 +49,24 @@ and reused on later builds. An explicit `FLATPAK_USER_DIR` overrides that defaul
 builder store is required. The build ensures that store has the Flathub dependency remote needed
 for the pinned runtime; that remote is not an Overseer publishing or update channel.
 
-The installed command owns one self-contained foreground `overseerd`. It creates an ephemeral
-control token, selects an available loopback port, stores the ledger below Flatpak's XDG data
-directory, waits for `/health`, and reaps the daemon when the Electron process closes. A lock
-prevents two foreground daemons from sharing the same ledger. No systemd unit, background/wake
-path, native-companion fallback, or host-service discovery is shipped.
+The installed command is a client of the separately owned Saga `overseerd`. Packaged Electron
+selects the fixed `wss://overseer.heliasar.com/v1/control` route from the launcher's explicit
+`OVERSEER_RUNTIME_ENVIRONMENT=production` marker and rejects
+`OVERSEER_CONTROL_URL` overrides. The launcher requires `OVERSEER_CONTROL_TOKEN` and passes it only
+to Electron main; it does not start, discover, or fall back to a local daemon. The Saga service,
+account, protected environment, ingress, activation, and rollback remain owned by Saga Ops.
 
 Closing the main window does not close that Electron process: it hides to the system tray, and a
-tray left-click restores the window. The explicit **Quit Overseer** tray action remains the
-foreground-lifecycle boundary that closes Electron and allows the packaged launcher to reap its
-owned daemon. This is desktop shell persistence, not background Android voice or a detached daemon
-service.
+tray left-click restores the window. The explicit **Quit Overseer** tray action closes the client;
+it has no authority over the independently running Saga daemon. This is desktop shell persistence,
+not background Android voice or service lifecycle ownership.
 
-The static sandbox permissions are network (provider, OpenCode, and loopback control), PulseAudio
+The static sandbox permissions are network (Saga control and providers), PulseAudio
 (microphone and playback), Wayland with fallback X11, IPC, and DRI. There is no `home` or `host`
 filesystem grant and no session/system bus socket grant. Electron's existing main-process media
-permission gate remains authoritative for the local renderer. Provider and OpenCode credentials
-must be explicitly present in the launch environment; the generated loopback control token stays
-in the launcher, daemon, and Electron main process and is never exposed to renderer JavaScript.
+permission gate remains authoritative for the local renderer. The Saga control token must be
+explicitly present in the launch environment; it stays in the launcher and Electron main process
+and is never exposed to renderer JavaScript.
 
 The build stages the canonical orb asset into the Electron runtime and the standard hicolor icon
 location; the Flatpak manifest installs that staged icon. Android keeps generated density-specific

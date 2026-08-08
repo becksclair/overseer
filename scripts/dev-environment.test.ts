@@ -40,7 +40,7 @@ describe("development environment", () => {
     expect(
       resolveDevelopmentEnvironment("/worktree", "/main", {
         OVERSEER_CONTROL_TOKEN: "chosen-token",
-        OVERSEER_CONTROL_URL: "wss://daemon.example/v1/control",
+        OVERSEER_CONTROL_URL: "ws://localhost:4567/v1/control",
         OVERSEER_DATABASE: "/tmp/chosen.sqlite",
         OVERSEER_DESKTOP_DEV_PORT: "4568",
         OVERSEER_DESKTOP_DEV_URL: "http://localhost:4568",
@@ -48,7 +48,7 @@ describe("development environment", () => {
       }),
     ).toEqual({
       OVERSEER_CONTROL_TOKEN: "chosen-token",
-      OVERSEER_CONTROL_URL: "wss://daemon.example/v1/control",
+      OVERSEER_CONTROL_URL: "ws://localhost:4567/v1/control",
       OVERSEER_DATABASE: "/tmp/chosen.sqlite",
       OVERSEER_DESKTOP_DEV_PORT: "4568",
       OVERSEER_DESKTOP_DEV_URL: "http://localhost:4568",
@@ -66,5 +66,21 @@ describe("development environment", () => {
         OVERSEER_DESKTOP_DEV_PORT: "70000",
       }),
     ).toThrow("OVERSEER_DESKTOP_DEV_PORT must be an integer");
+  });
+
+  test("rejects remote development daemon overrides", () => {
+    expect(() =>
+      resolveDevelopmentEnvironment("/worktree", "/main", {
+        OVERSEER_CONTROL_URL: "wss://overseer.heliasar.com/v1/control",
+      }),
+    ).toThrow("must be a canonical loopback ws URL");
+  });
+
+  test("accepts the canonical IPv6 loopback daemon URL", () => {
+    expect(
+      resolveDevelopmentEnvironment("/worktree", "/main", {
+        OVERSEER_CONTROL_URL: "ws://[::1]:4567/v1/control",
+      }).OVERSEER_CONTROL_URL,
+    ).toBe("ws://[::1]:4567/v1/control");
   });
 });

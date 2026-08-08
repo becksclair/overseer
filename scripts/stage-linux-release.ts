@@ -218,7 +218,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     const launcherPath = join(temporary, "usr/bin/overseer");
     await writeFile(
       launcherPath,
-      '#!/bin/sh\nexec /usr/lib/overseer/electron/electron /usr/lib/overseer/app "$@"\n',
+      '#!/bin/sh\nset -eu\n: "${OVERSEER_CONTROL_TOKEN:?OVERSEER_CONTROL_TOKEN is required for Saga}"\nexport OVERSEER_RUNTIME_ENVIRONMENT=production\nexec /usr/lib/overseer/electron/electron /usr/lib/overseer/app "$@"\n',
       { mode: 0o755 },
     );
     await chmod(launcherPath, 0o755);

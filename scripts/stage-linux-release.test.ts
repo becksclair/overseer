@@ -111,9 +111,10 @@ describe("stageLinuxRelease", () => {
       main: "main.cjs",
       desktopName: "com.heliasar.overseer.desktop",
     });
-    expect(await readFile(join(output, "usr/bin/overseer"), "utf8")).toContain(
-      "/usr/lib/overseer/electron/electron /usr/lib/overseer/app",
-    );
+    const launcher = await readFile(join(output, "usr/bin/overseer"), "utf8");
+    expect(launcher).toContain("/usr/lib/overseer/electron/electron /usr/lib/overseer/app");
+    expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");
+    expect(launcher).toContain("OVERSEER_RUNTIME_ENVIRONMENT=production");
     expect((await stat(join(output, "usr/bin/overseer"))).mode & 0o111).toBe(0o111);
     expect((await stat(join(output, "usr/lib/overseer/overseerd"))).mode & 0o111).toBe(0o111);
     expect(await readFile(join(output, "usr/lib/overseer/personas/sky/operator.md"), "utf8")).toBe(
