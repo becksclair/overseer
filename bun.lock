@@ -125,7 +125,7 @@
     },
     "vendor/electron-wayland-clickthrough": {
       "name": "electron-wayland-clickthrough",
-      "version": "0.0.0-private+3919292",
+      "version": "0.0.0-private+b3f34aa",
     },
   },
   "packages": {

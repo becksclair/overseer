@@ -2,9 +2,9 @@
 set -eu
 
 APP_ROOT=/app/lib/overseer
-ELECTRON="$APP_ROOT/electron/electron"
+ELECTRON="$APP_ROOT/electron/overseer"
 
 : "${OVERSEER_CONTROL_TOKEN:?OVERSEER_CONTROL_TOKEN is required for Saga}"
 export OVERSEER_RUNTIME_ENVIRONMENT=production
 
-exec zypak-wrapper.sh "$ELECTRON" "$APP_ROOT/app" "$@"
+exec zypak-wrapper.sh "$ELECTRON" "$@"

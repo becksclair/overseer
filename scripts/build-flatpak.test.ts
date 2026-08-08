@@ -97,6 +97,8 @@ describe("private Flatpak build", () => {
     expect(manifest).not.toContain("--socket=session-bus");
     expect(manifest).not.toContain("--socket=system-bus");
     expect(launcher).toContain("zypak-wrapper.sh");
+    expect(launcher).toContain('ELECTRON="$APP_ROOT/electron/overseer"');
+    expect(launcher).not.toContain('"$APP_ROOT/app"');
     expect(launcher).not.toContain("EWC_NATIVE_PATH");
     expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");
     expect(launcher).toContain("OVERSEER_RUNTIME_ENVIRONMENT=production");

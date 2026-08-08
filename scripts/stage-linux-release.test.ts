@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -74,6 +85,19 @@ async function fixture() {
 }
 
 describe("stageLinuxRelease", () => {
+  test("keeps the vendored package identity aligned with the pinned dependency commit", async () => {
+    const vendoredPackage = JSON.parse(
+      await readFile(
+        join(import.meta.dir, "../vendor/electron-wayland-clickthrough/package.json"),
+        "utf8",
+      ),
+    ) as { version?: string };
+
+    expect(vendoredPackage.version).toBe(
+      `0.0.0-private+${INPUT_REGION_DEPENDENCY_COMMIT.slice(0, 7)}`,
+    );
+  });
+
   test("rejects dirty input-region dependency provenance", () => {
     expect(() => assertCleanInputRegionDependency("")).not.toThrow();
     expect(() =>
@@ -97,7 +121,7 @@ describe("stageLinuxRelease", () => {
       version: "0.1.0",
       layout: "linux-package-root",
       inputRegions: {
-        dependencyCommit: "39192924ba12a1f6fc2ffc3028d436a49f585d08",
+        dependencyCommit: "b3f34aa29b0cb2323c135792ccd2117b7405b86f",
         artifactSha256: input.inputRegionInspection.artifactSha256,
         electronVersion: "42.3.0",
         minimumGlibc: null,
@@ -112,11 +136,21 @@ describe("stageLinuxRelease", () => {
       desktopName: "com.heliasar.overseer.desktop",
     });
     const launcher = await readFile(join(output, "usr/bin/overseer"), "utf8");
-    expect(launcher).toContain("/usr/lib/overseer/electron/electron /usr/lib/overseer/app");
+    expect(launcher).toContain("/usr/lib/overseer/electron/overseer");
+    expect(launcher).not.toContain("/usr/lib/overseer/app");
     expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");
     expect(launcher).toContain("OVERSEER_RUNTIME_ENVIRONMENT=production");
     expect((await stat(join(output, "usr/bin/overseer"))).mode & 0o111).toBe(0o111);
     expect((await stat(join(output, "usr/lib/overseer/overseerd"))).mode & 0o111).toBe(0o111);
+    expect((await stat(join(output, "usr/lib/overseer/electron/overseer"))).mode & 0o111).toBe(
+      0o111,
+    );
+    expect(
+      (await lstat(join(output, "usr/lib/overseer/electron/resources/app"))).isSymbolicLink(),
+    ).toBe(true);
+    expect(await readlink(join(output, "usr/lib/overseer/electron/resources/app"))).toBe(
+      "../../app",
+    );
     expect(await readFile(join(output, "usr/lib/overseer/personas/sky/operator.md"), "utf8")).toBe(
       "sky operator\n",
     );
@@ -194,6 +228,23 @@ describe("stageLinuxRelease", () => {
     ).rejects.toThrow(
       "input-region inspection dependency commit does not match the consumer snapshot",
     );
+  });
+
+  test("rejects stale dependency metadata for a different Electron runtime", async () => {
+    const input = await fixture();
+    const output = join(import.meta.dir, "../dist/release/test-stage-stale-electron");
+    temporaryPaths.push(output);
+    await expect(
+      stageLinuxRelease({
+        ...input,
+        inputRegionInspection: {
+          ...input.inputRegionInspection,
+          electronVersion: "42.1.0" as "42.3.0",
+        },
+        output,
+        version: "0.1.0",
+      }),
+    ).rejects.toThrow("input-region inspection compatibility metadata is invalid");
   });
 
   test("rejects invalid versions before replacing an existing output", async () => {

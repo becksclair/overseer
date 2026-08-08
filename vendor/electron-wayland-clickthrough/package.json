@@ -1,6 +1,6 @@
 {
   "name": "electron-wayland-clickthrough",
-  "version": "0.0.0-private+3919292",
+  "version": "0.0.0-private+b3f34aa",
   "private": true,
   "description": "Private reviewed Electron Wayland Clickthrough consumer snapshot",
   "license": "UNLICENSED",

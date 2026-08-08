@@ -1,8 +1,7 @@
 # Private dependency snapshot
 
 This directory is the TypeScript consumer surface derived from private repository
-`electron-wayland-clickthrough` at commit `39192924ba12a1f6fc2ffc3028d436a49f585d08`,
-with its Electron compatibility target advanced locally pending the next dependency pin.
+`electron-wayland-clickthrough` at commit `b3f34aa29b0cb2323c135792ccd2117b7405b86f`.
 
 It remains private and supports only Linux x64 glibc, native Wayland, Electron
 42.3.0, with KWin 6.7.3 as the current acceptance environment. No minimum glibc,

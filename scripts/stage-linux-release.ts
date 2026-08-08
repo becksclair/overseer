@@ -9,6 +9,7 @@ import {
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -17,7 +18,7 @@ import { tmpdir } from "node:os";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 
 const APP_ID = "com.heliasar.overseer";
-export const INPUT_REGION_DEPENDENCY_COMMIT = "39192924ba12a1f6fc2ffc3028d436a49f585d08";
+export const INPUT_REGION_DEPENDENCY_COMMIT = "b3f34aa29b0cb2323c135792ccd2117b7405b86f";
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
@@ -189,6 +190,9 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       force: true,
       preserveTimestamps: false,
     });
+    await rename(join(libRoot, "electron/electron"), join(libRoot, "electron/overseer"));
+    await mkdir(join(libRoot, "electron/resources"), { recursive: true });
+    await symlink("../../app", join(libRoot, "electron/resources/app"));
     const sandboxPath = join(libRoot, "electron/chrome-sandbox");
     const sandboxMode = Bun.spawnSync(["chmod", "4755", sandboxPath]);
     if (!sandboxMode.success) throw new Error("failed to set the Electron sandbox mode");
@@ -218,7 +222,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     const launcherPath = join(temporary, "usr/bin/overseer");
     await writeFile(
       launcherPath,
-      '#!/bin/sh\nset -eu\n: "${OVERSEER_CONTROL_TOKEN:?OVERSEER_CONTROL_TOKEN is required for Saga}"\nexport OVERSEER_RUNTIME_ENVIRONMENT=production\nexec /usr/lib/overseer/electron/electron /usr/lib/overseer/app "$@"\n',
+      '#!/bin/sh\nset -eu\n: "${OVERSEER_CONTROL_TOKEN:?OVERSEER_CONTROL_TOKEN is required for Saga}"\nexport OVERSEER_RUNTIME_ENVIRONMENT=production\nexec /usr/lib/overseer/electron/overseer "$@"\n',
       { mode: 0o755 },
     );
     await chmod(launcherPath, 0o755);
