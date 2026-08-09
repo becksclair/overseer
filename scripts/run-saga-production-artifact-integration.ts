@@ -242,10 +242,42 @@ export async function runAllCleanupActions(
   return errors;
 }
 
+interface InterruptableProcess {
+  once(signal: NodeJS.Signals, listener: () => void): unknown;
+  off(signal: NodeJS.Signals, listener: () => void): unknown;
+  exitCode: number | undefined;
+  exit(code?: number): never;
+}
+
+export function installInterruptedCleanup(
+  cleanup: () => Promise<void>,
+  runtime: InterruptableProcess = process,
+): () => void {
+  let handlingInterruption = false;
+  const dispose = () => {
+    runtime.off("SIGINT", onSigint);
+    runtime.off("SIGTERM", onSigterm);
+  };
+  const handleInterruption = (exitCode: number) => {
+    if (handlingInterruption) return;
+    handlingInterruption = true;
+    void cleanup().finally(() => {
+      dispose();
+      runtime.exitCode = exitCode;
+      runtime.exit();
+    });
+  };
+  const onSigint = () => handleInterruption(130);
+  const onSigterm = () => handleInterruption(143);
+  runtime.once("SIGINT", onSigint);
+  runtime.once("SIGTERM", onSigterm);
+  return dispose;
+}
+
 async function runCommand(
   command: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv },
+  options: { cwd: string; env: NodeJS.ProcessEnv; onSpawn?: (child: ChildProcess) => void },
 ): Promise<void> {
   const child = spawn(command, args, {
     cwd: options.cwd,
@@ -253,6 +285,7 @@ async function runCommand(
     env: options.env,
     stdio: "ignore",
   });
+  options.onSpawn?.(child);
   if (!(await waitForExit(child, 120_000))) {
     await stopExactProcessGroup(child);
     throw new Error("production artifact build timed out");
@@ -402,85 +435,102 @@ async function run(): Promise<ProductionArtifactProof> {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "overseer-saga-production-"));
   const profile = join(temporaryRoot, "profile");
   const logPath = join(temporaryRoot, "electron.log");
+  let buildChild: ChildProcess | undefined;
   let child: ChildProcess | undefined;
   let observed: ObservedRendererProof | undefined;
   let before: LocalFallbackState | undefined;
   let during: LocalFallbackState | undefined;
   let runError: unknown;
+  const disposeInterruptedCleanup = installInterruptedCleanup(async () => {
+    await runAllCleanupActions([
+      async () => {
+        if (child) await stopExactProcessGroup(child);
+      },
+      async () => {
+        if (buildChild) await stopExactProcessGroup(buildChild);
+      },
+      () => rm(temporaryRoot, { recursive: true, force: true }),
+      () => rm(stagedRoot, { recursive: true, force: true }),
+    ]);
+  });
 
   try {
-    const buildEnvironment = environmentWithoutProductionSecrets(process.env);
-    buildEnvironment.EWC_NATIVE_ARTIFACT = inputs.nativeArtifact;
-    await runCommand(
-      "bun",
-      ["run", "release:build", "--version", "0.1.0-saga-integration", "--output", stagedRoot],
-      { cwd: projectRoot, env: buildEnvironment },
-    );
-    before = await readLocalFallbackState();
-    assertNoLocalFallback(before, "before launch");
-
-    const executable = join(stagedRoot, "usr/lib/overseer/electron/overseer");
-    const applicationEnvironment = environmentWithoutProductionSecrets(process.env);
-    applicationEnvironment.OVERSEER_RUNTIME_ENVIRONMENT = "production";
-    applicationEnvironment.OVERSEER_CONTROL_TOKEN = inputs.controlToken;
-    const log = openSync(logPath, "w", 0o600);
     try {
-      child = spawn(
-        executable,
-        [
-          "--no-sandbox",
-          "--remote-debugging-address=127.0.0.1",
-          "--remote-debugging-port=0",
-          `--user-data-dir=${profile}`,
-        ],
-        {
-          cwd: projectRoot,
-          detached: true,
-          env: applicationEnvironment,
-          stdio: ["ignore", log, log],
-        },
+      const buildEnvironment = environmentWithoutProductionSecrets(process.env);
+      buildEnvironment.EWC_NATIVE_ARTIFACT = inputs.nativeArtifact;
+      await runCommand(
+        "bun",
+        ["run", "release:build", "--version", "0.1.0-saga-integration", "--output", stagedRoot],
+        { cwd: projectRoot, env: buildEnvironment, onSpawn: (spawned) => (buildChild = spawned) },
       );
-    } finally {
-      closeSync(log);
-    }
-    const port = await waitForCdpPort(profile, child);
-    observed = await inspectRenderer(port, stagedRoot);
-    during = await readLocalFallbackState();
-    assertNoLocalFallback(during, "during launch");
-  } catch (error) {
-    runError = error;
-  } finally {
-    if (child) {
+      before = await readLocalFallbackState();
+      assertNoLocalFallback(before, "before launch");
+
+      const executable = join(stagedRoot, "usr/lib/overseer/electron/overseer");
+      const applicationEnvironment = environmentWithoutProductionSecrets(process.env);
+      applicationEnvironment.OVERSEER_RUNTIME_ENVIRONMENT = "production";
+      applicationEnvironment.OVERSEER_CONTROL_TOKEN = inputs.controlToken;
+      const log = openSync(logPath, "w", 0o600);
       try {
-        await stopExactProcessGroup(child);
-      } catch (error) {
-        runError ??= error;
+        child = spawn(
+          executable,
+          [
+            "--no-sandbox",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            `--user-data-dir=${profile}`,
+          ],
+          {
+            cwd: projectRoot,
+            detached: true,
+            env: applicationEnvironment,
+            stdio: ["ignore", log, log],
+          },
+        );
+      } finally {
+        closeSync(log);
+      }
+      const port = await waitForCdpPort(profile, child);
+      observed = await inspectRenderer(port, stagedRoot);
+      during = await readLocalFallbackState();
+      assertNoLocalFallback(during, "during launch");
+    } catch (error) {
+      runError = error;
+    } finally {
+      if (child) {
+        try {
+          await stopExactProcessGroup(child);
+        } catch (error) {
+          runError ??= error;
+        }
       }
     }
-  }
 
-  let after: LocalFallbackState | undefined;
-  const cleanupErrors = await runAllCleanupActions([
-    async () => {
-      after = await readLocalFallbackState();
-    },
-    () => rm(temporaryRoot, { recursive: true, force: true }),
-    () => rm(stagedRoot, { recursive: true, force: true }),
-  ]);
-  runError ??= cleanupErrors[0];
-  if (runError) throw runError;
-  if (!observed || !before || !during || !after) {
-    throw new Error("production proof was incomplete");
+    let after: LocalFallbackState | undefined;
+    const cleanupErrors = await runAllCleanupActions([
+      async () => {
+        after = await readLocalFallbackState();
+      },
+      () => rm(temporaryRoot, { recursive: true, force: true }),
+      () => rm(stagedRoot, { recursive: true, force: true }),
+    ]);
+    runError ??= cleanupErrors[0];
+    if (runError) throw runError;
+    if (!observed || !before || !during || !after) {
+      throw new Error("production proof was incomplete");
+    }
+    const proof = sanitizedProductionProof(observed, { before, during, after });
+    return {
+      ...proof,
+      cleanup: {
+        artifactExited: true,
+        profileRemoved: true,
+        stagedArtifactRemoved: true,
+      },
+    };
+  } finally {
+    disposeInterruptedCleanup();
   }
-  const proof = sanitizedProductionProof(observed, { before, during, after });
-  return {
-    ...proof,
-    cleanup: {
-      artifactExited: true,
-      profileRemoved: true,
-      stagedArtifactRemoved: true,
-    },
-  };
 }
 
 if (import.meta.main) {

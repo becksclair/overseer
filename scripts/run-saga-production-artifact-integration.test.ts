@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   countListeningPort,
   environmentWithoutProductionSecrets,
+  installInterruptedCleanup,
   localFallbackStateFrom,
   productionArtifactIntegrationInputs,
   rendererInspectionEnvironment,
@@ -177,5 +178,51 @@ describe("Saga production artifact integration", () => {
     ]);
     expect(attempted).toEqual(["after-state", "profile", "staged-artifact"]);
     expect(errors).toHaveLength(1);
+  });
+
+  test("on interruption cleans test-owned resources before exiting", async () => {
+    const listeners = new Map<string, () => void>();
+    const attempted: string[] = [];
+    let exitCode: number | undefined;
+    let exited = false;
+    const dispose = installInterruptedCleanup(
+      async () => {
+        await runAllCleanupActions([
+          async () => {
+            attempted.push("artifact-group");
+          },
+          async () => {
+            attempted.push("build-group");
+          },
+          async () => {
+            attempted.push("temporary-root");
+          },
+          async () => {
+            attempted.push("staged-root");
+          },
+        ]);
+      },
+      {
+        once: (signal, listener) => listeners.set(signal, listener),
+        off: (signal) => listeners.delete(signal),
+        get exitCode() {
+          return exitCode;
+        },
+        set exitCode(value) {
+          exitCode = value;
+        },
+        exit: () => {
+          exited = true;
+          return undefined as never;
+        },
+      },
+    );
+    listeners.get("SIGTERM")?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(attempted).toEqual(["artifact-group", "build-group", "temporary-root", "staged-root"]);
+    expect(exitCode).toBe(143);
+    expect(exited).toBe(true);
+    expect(listeners).toHaveLength(0);
+    dispose();
   });
 });
