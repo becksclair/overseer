@@ -39,8 +39,7 @@ jobs:
           arch_version=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
           arch_release=$(sed -n 's/^pkgrel=//p' packaging/arch/PKGBUILD)
           [[ "$arch_version" == "$project_version" && "$arch_release" == "$PACKAGE_RELEASE" ]] || { echo 'PKGBUILD identity mismatch' >&2; exit 1; }
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor "$source_commit" FETCH_HEAD || { echo 'tag commit is not on main' >&2; exit 1; }
+          git merge-base --is-ancestor "$source_commit" refs/remotes/origin/main || { echo 'tag commit is not on main' >&2; exit 1; }
           source_date_epoch=$(git show -s --format=%ct "$source_commit")
           printf 'SOURCE_COMMIT=%s\nRELEASE_TAG=%s\nVERSION=%s\nSOURCE_DATE_EPOCH=%s\n' \
             "$source_commit" "$tag_name" "$project_version" "$source_date_epoch" >> "$GITHUB_ENV"

@@ -25,6 +25,8 @@ describe("native package release workflow", () => {
     expect(workflow).toContain('tags: ["v*"]');
     expect(workflow).toContain("runs-on: saga-build");
     expect(workflow).not.toContain("runs-on: privileged-build");
+    expect(workflow).toContain("refs/remotes/origin/main");
+    expect(workflow).not.toContain("git fetch --no-tags origin main");
     expect(helper).toContain("pacman -U --noconfirm");
     expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
     expect(helper).toContain("typeof addon.bootstrapStatus");
