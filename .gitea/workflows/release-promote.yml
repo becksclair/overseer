@@ -1,0 +1,112 @@
+name: Promote validated release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: overseer-release-promotion
+  cancel-in-progress: false
+
+jobs:
+  create-immutable-tag:
+    runs-on: saga-build
+    timeout-minutes: 20
+    env:
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      VERSION: ${{ inputs.version }}
+      PACKAGE_RELEASE: "1"
+      DEBIAN_IMAGE: debian@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
+      UBUNTU_IMAGE: ubuntu@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+
+      - name: Verify promotion identity and main ancestry
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'source_commit must be a full lowercase commit' >&2; exit 1; }
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'version must be strict X.Y.Z' >&2; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          project_version=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",$/\1/p' package.json | head -n 1)
+          [[ "$project_version" == "$VERSION" ]] || { echo 'source commit/version mismatch' >&2; exit 1; }
+          git merge-base --is-ancestor "$SOURCE_COMMIT" refs/remotes/origin/main || { echo 'candidate commit is not on main' >&2; exit 1; }
+          release_tag="v$VERSION"
+          ! git show-ref --verify --quiet "refs/tags/$release_tag" || { echo 'immutable release tag already exists' >&2; exit 1; }
+          source_date_epoch=$(git show -s --format=%ct "$SOURCE_COMMIT")
+          printf 'RELEASE_TAG=%s\nSOURCE_DATE_EPOCH=%s\n' "$release_tag" "$source_date_epoch" >> "$GITHUB_ENV"
+
+      - name: Install digest-verified Bun
+        run: |
+          set -Eeuo pipefail
+          bun_root=$(mktemp -d "${RUNNER_TEMP}/overseer-bun.XXXXXX")
+          curl --fail --location --silent --show-error \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip \
+            -o "$bun_root/bun-linux-x64.zip"
+          printf '%s  %s\n' \
+            951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f \
+            "$bun_root/bun-linux-x64.zip" | sha256sum -c -
+          unzip -q "$bun_root/bun-linux-x64.zip" -d "$bun_root"
+          test "$("$bun_root/bun-linux-x64/bun" --version)" = 1.3.14
+          echo "$bun_root/bun-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Re-read and verify every attested candidate byte
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
+          base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer-release-candidate/${SOURCE_COMMIT}"
+          mkdir -p dist/promotion/artifacts dist/promotion/native-root
+          artifact_list=$(mktemp "${RUNNER_TEMP}/overseer-candidate-artifacts.XXXXXX")
+          curl --fail-with-body --retry 3 --retry-all-errors \
+            -H "Authorization: token $PACKAGE_TOKEN" "$base/candidate-release.json" \
+            -o dist/promotion/candidate-release.json
+          bun run release:candidate:list --candidate dist/promotion/candidate-release.json > "$artifact_list"
+          test -s "$artifact_list" || { echo 'candidate artifact list is empty' >&2; exit 1; }
+          while IFS= read -r name; do
+            curl --fail-with-body --retry 3 --retry-all-errors \
+              -H "Authorization: token $PACKAGE_TOKEN" "$base/$name" \
+              -o "dist/promotion/artifacts/$name"
+          done < "$artifact_list"
+          root_name="overseer-native-root-${SOURCE_COMMIT}.tar.gz"
+          tar --no-same-owner --no-same-permissions -C dist/promotion/native-root \
+            -xzf "dist/promotion/artifacts/$root_name"
+          arch_image=$(bun -e 'import input from "./packaging/arch/build-environment.json"; process.stdout.write(input.image)')
+          bun run release:candidate:verify \
+            --candidate dist/promotion/candidate-release.json \
+            --artifact-dir dist/promotion/artifacts --native-root dist/promotion/native-root \
+            --version "$VERSION" --release-tag "$RELEASE_TAG" \
+            --source-commit "$SOURCE_COMMIT" --package-release "$PACKAGE_RELEASE" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --env-identity "arch=$arch_image" \
+            --env-identity "debian12=$DEBIAN_IMAGE" \
+            --env-identity "ubuntu2404=$UBUNTU_IMAGE"
+
+      - name: Create the one immutable release tag
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$GITEA_TOKEN" || { echo 'GITEA_TOKEN is required' >&2; exit 1; }
+          endpoint="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}/tags"
+          status=$(curl --silent --show-error --retry 3 --retry-all-errors \
+            -H "Authorization: token $GITEA_TOKEN" -w '%{http_code}' \
+            -o "${RUNNER_TEMP}/existing-tag.json" "$endpoint/$RELEASE_TAG")
+          [[ "$status" == 404 ]] || { echo "release tag preflight expected 404, got $status" >&2; exit 1; }
+          payload=$(bun -e 'process.stdout.write(JSON.stringify({tag_name: process.env.RELEASE_TAG, target: process.env.SOURCE_COMMIT, message: `Overseer ${process.env.RELEASE_TAG}`}))')
+          curl --fail-with-body --retry 3 --retry-all-errors -X POST \
+            -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
+            --data "$payload" "$endpoint"

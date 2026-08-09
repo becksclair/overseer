@@ -19,36 +19,53 @@ describe("native package release workflow", () => {
     expect(pkgbuild).not.toMatch(/^install=/m);
   });
 
-  test("publishes Arch only after disposable installation and keeps signing host-owned", async () => {
-    const workflow = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+  test("proves exact package and service bytes before a release tag exists", async () => {
+    const candidate = await readFile(join(".gitea/workflows/native-candidate.yml"), "utf8");
     const helper = await readFile(join("scripts/build-arch-package.sh"), "utf8");
-    expect(workflow).toContain('tags: ["v*"]');
-    expect(workflow).toContain("runs-on: saga-build");
-    expect(workflow).not.toContain("runs-on: privileged-build");
-    expect(workflow).toContain("refs/remotes/origin/main");
-    expect(workflow).not.toContain("git fetch --no-tags origin main");
-    const dependencyCheckout = workflow.slice(
-      workflow.indexOf("- name: Check out pinned private input-region source"),
-      workflow.indexOf("- name: Download the pinned private native dependency artifact"),
+    expect(() => Bun.YAML.parse(candidate)).not.toThrow();
+    expect(candidate).toContain("branches: [main]");
+    expect(candidate).not.toContain('tags: ["v*"]');
+    expect(candidate).toContain("candidate version already has an immutable tag");
+    expect(candidate).toContain("persist-credentials: false");
+    expect(candidate).toContain("ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}");
+    expect(candidate).toContain("ssh-known-hosts: ${{ vars.PRIVATE_DEPENDENCY_SSH_KNOWN_HOSTS }}");
+    expect(candidate).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
+    expect(candidate).toContain("input-region artifact identity mismatch");
+    expect(candidate).toContain('env -u PACKAGE_TOKEN bun run --cwd "$dependency" inspect:native');
+    expect(candidate).toContain("Build and compare canonical native payloads");
+    expect(candidate).toContain("diff --no-dereference --recursive --brief");
+    expect(candidate).toContain("build_arch a & first=$!");
+    expect(candidate).toContain("build_arch b & second=$!");
+    expect(candidate).toContain("build_debian a & first=$!");
+    expect(candidate).toContain("build_debian b & second=$!");
+    expect(candidate).toContain("arch_group=$!");
+    expect(candidate).toContain("debian_group=$!");
+    expect(candidate).toContain("release:saga:build");
+    expect(candidate.match(/release:saga:build/g)).toHaveLength(2);
+    expect(candidate).toContain("Validate Debian and Ubuntu installed artifacts concurrently");
+    expect(candidate).toContain("--clear-groups /usr/bin/overseer -e");
+    expect(candidate).toContain("typeof addon.setInputRegion");
+    expect(candidate).toContain("apt-get purge -y overseer");
+    expect(candidate).toContain('test -z "$(pgrep -x overseerd || true)"');
+    expect(candidate).toMatch(/debian@sha256:[0-9a-f]{64}/);
+    expect(candidate).toMatch(/ubuntu@sha256:[0-9a-f]{64}/);
+    expect(candidate).toContain("test:release-candidate:disposable");
+    expect(candidate).toContain('"$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST" preflight');
+    expect(candidate).toContain("secrets.PACMAN_PREFLIGHT_SSH_KEY");
+    expect(candidate).not.toContain("secrets.PACMAN_PUBLISH_SSH_KEY");
+    expect(candidate).not.toContain("ssh-keyscan");
+    expect(candidate).toContain("overseer-release-candidate/${SOURCE_COMMIT}");
+    expect(candidate).toContain("release:candidate:write");
+    expect(candidate).toContain("release:candidate:verify");
+    expect(candidate.match(/--env-identity/g)).toHaveLength(6);
+    expect(candidate).toContain("release:candidate:list");
+    expect(candidate).toContain("candidate artifact list is empty");
+    expect(candidate).not.toContain("done < <(bun run release:candidate:list");
+    expect(candidate.indexOf("while IFS= read -r name")).toBeLessThan(
+      candidate.indexOf("upload_immutable dist/candidate-release.json candidate-release.json"),
     );
-    expect(dependencyCheckout).toContain("ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}");
-    expect(dependencyCheckout).toContain(
-      "ssh-known-hosts: ${{ vars.PRIVATE_DEPENDENCY_SSH_KNOWN_HOSTS }}",
-    );
-    expect(dependencyCheckout).toContain("persist-credentials: false");
-    expect(dependencyCheckout).not.toMatch(/^\s+token:/m);
-    const credentialFreeInspection = workflow.slice(
-      workflow.indexOf(
-        "- name: Inspect the pinned private native dependency artifact without credentials",
-      ),
-      workflow.indexOf("- name: Build and validate the canonical native payload twice"),
-    );
-    expect(credentialFreeInspection).not.toContain("PACKAGE_TOKEN");
-    expect(credentialFreeInspection).toContain('sha256sum "$artifact"');
-    expect(credentialFreeInspection).toContain('bun run --cwd "$dependency" inspect:native');
     expect(helper).toContain("pacman -U --noconfirm");
     expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
-    expect(helper).toContain("typeof addon.bootstrapStatus");
     expect(helper).toContain("pacman -Rns --noconfirm overseer");
     expect(helper).toContain("! pacman -Q overseer");
     expect(helper).toContain("pgrep -x overseerd");
@@ -56,67 +73,65 @@ describe("native package release workflow", () => {
     expect(helper.indexOf("release:native:validate")).toBeLessThan(
       helper.indexOf('"$runtime" run'),
     );
-    expect(workflow).toContain("Stream validated unsigned Arch artifact to Saga publisher");
-    expect(workflow.indexOf("scripts/build-arch-package.sh")).toBeLessThan(
-      workflow.indexOf("Stream validated unsigned Arch artifact to Saga publisher"),
+  });
+
+  test("gates the tag on candidate completion and promotes without rebuilding", async () => {
+    const promotion = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+    const tagGate = await readFile(join(".gitea/workflows/release-promote.yml"), "utf8");
+    expect(() => Bun.YAML.parse(promotion)).not.toThrow();
+    expect(() => Bun.YAML.parse(tagGate)).not.toThrow();
+    expect(promotion).toContain('tags: ["v*"]');
+    expect(promotion).toContain("candidate-release.json");
+    expect(promotion).toContain("release:candidate:verify");
+    expect(promotion).toContain("candidate artifact list is empty");
+    expect(promotion).not.toContain("done < <(bun run release:candidate:list");
+    expect(promotion.match(/--env-identity/g)).toHaveLength(3);
+    expect(promotion.indexOf("release:candidate:verify")).toBeLessThan(
+      promotion.indexOf("Sign the exact standalone Debian candidate bytes"),
     );
-    expect(workflow).toContain("PACMAN_PUBLISH_HOST_KEY");
-    expect(workflow).toContain("PACMAN_PUBLISH_USER");
-    expect(workflow).toContain('base64 --decode > "$ssh_dir/key"');
-    expect(workflow).toContain('"$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST"');
-    expect(workflow).toMatch(/^\s+"\$PACMAN_PUBLISH_USER@\$PACMAN_PUBLISH_HOST"\s*$/m);
-    expect(workflow).not.toContain("PACMAN_PUBLISH_SSH_COMMAND");
-    expect(workflow).not.toContain("PACMAN_PUBLISH_KNOWN_HOSTS");
-    expect(workflow).not.toContain("ssh-keyscan");
-    expect(workflow).not.toContain("bun.sh/install");
-    expect(workflow).toContain("951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f");
-    expect(workflow).not.toContain("rustup");
-    expect(workflow).not.toContain("build:native");
-    expect(workflow).not.toContain("static.rust-lang.org");
-    expect(workflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
-    expect(workflow).toContain("electron-wayland-clickthrough.linux-x64-gnu.node");
-    expect(workflow).toContain("attestation.artifactSha256");
-    expect(workflow).toContain('sha256sum "$artifact"');
-    expect(workflow).toContain("node apps/desktop/node_modules/electron/install.js");
-    expect(workflow.indexOf("node apps/desktop/node_modules/electron/install.js")).toBeLessThan(
-      workflow.indexOf("bun run release:build"),
+    expect(promotion).not.toContain("scripts/build-arch-package.sh");
+    expect(promotion).not.toContain("package:debian:build");
+    expect(promotion).not.toContain("release:build");
+    expect(promotion).not.toContain("release:saga:build");
+    expect(promotion).not.toContain("node apps/desktop/node_modules/electron/install.js");
+    expect(promotion).toContain('"$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST" publish');
+    expect(promotion).toContain("release:readback:verify");
+    expect(promotion).toContain("Verify served Arch bytes, signature, and repository selection");
+    expect(promotion).toContain("PACMAN_REPO_SIGNING_FINGERPRINT");
+    expect(promotion).toContain('grep -Fx "${VERSION}-${PACKAGE_RELEASE}" "$desc"');
+    expect(promotion).not.toContain("repo-add");
+    expect(promotion).not.toMatch(/gpg[^\n]*--detach-sign[^\n]*ARCH_PACKAGE/);
+    expect(tagGate).toContain("workflow_dispatch:");
+    expect(tagGate).toContain("release:candidate:verify");
+    expect(tagGate).toContain("candidate artifact list is empty");
+    expect(tagGate).not.toContain("done < <(bun run release:candidate:list");
+    expect(tagGate.match(/--env-identity/g)).toHaveLength(3);
+    expect(tagGate.indexOf("release:candidate:verify")).toBeLessThan(
+      tagGate.indexOf("Create the one immutable release tag"),
     );
-    expect(workflow).not.toContain("repo-add");
-    expect(workflow).not.toContain("publish-pacman-repo.sh");
-    expect(workflow).not.toMatch(/gpg[^\n]*ARCH_PACKAGE/);
-    expect(workflow).toContain("input-region-release-attestation.json");
-    expect(workflow).toContain("input-region artifact identity mismatch");
-    expect(workflow).not.toContain("metadata?.publicationReady !== true");
-    expect(workflow).toContain('INSPECTION_JSON="$inspection" ATTESTATION_PATH="$attestation"');
-    expect(workflow).not.toContain('split("\\n---\\n")');
-    expect(workflow).toContain("--clear-groups /usr/bin/overseer -e");
-    expect(workflow).toContain("typeof addon.setInputRegion");
-    expect(workflow).toContain("apt-get purge -y overseer");
-    expect(workflow).toContain("! dpkg-query -W overseer");
-    expect(workflow).toMatch(/debian@sha256:[0-9a-f]{64}/);
-    expect(workflow).toMatch(/ubuntu@sha256:[0-9a-f]{64}/);
+    expect(tagGate).toContain("release tag preflight expected 404");
+    expect(tagGate).toContain("/api/v1/repos/${GITHUB_REPOSITORY}/tags");
+    expect(tagGate).not.toContain("git tag -f");
+    expect(tagGate).not.toContain("git push --force");
   });
 
   test("keeps Debian a signed standalone download rather than an APT repository", async () => {
-    const workflow = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+    const promotion = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+    const candidate = await readFile(join(".gitea/workflows/native-candidate.yml"), "utf8");
     const docs = await readFile(join("docs/native-linux-packages.md"), "utf8");
-    expect(workflow).toContain("--detach-sign");
-    expect(workflow).toContain("overseer-native-provenance.json");
-    expect(workflow).toContain("--artifact dist/native/release/overseer-release-key.asc");
-    expect(workflow).toContain("--checksum-artifact dist/native/release/overseer-release-key.asc");
-    expect(workflow).toContain("overseer-native-provenance.json overseer-release-key.asc; do");
-    expect(workflow).toContain("committed Debian public key fingerprint mismatch");
-    expect(workflow).toContain("gpg --batch --import dist/native/release/overseer-release-key.asc");
-    expect(workflow).toContain(
-      'gpg --batch --verify "$readback/existing" "dist/native/release/${name%.asc}"',
-    );
-    expect(workflow).toContain('gpg --batch --verify "$readback/$name" "$readback/${name%.asc}"');
-    expect(workflow).toContain('if [[ "$name" == *.asc && "$name" != overseer-release-key.asc ]]');
-    expect(workflow).not.toContain("aptly");
-    expect(workflow).not.toContain("reprepro");
-    expect(workflow).not.toContain("apt-ftparchive");
-    expect(workflow).not.toContain("dpkg-scanpackages");
-    expect(workflow).not.toContain("dists/");
+    expect(promotion).toContain("--detach-sign");
+    expect(promotion).toContain("overseer-native-provenance.json");
+    expect(promotion).toContain("committed Debian public key fingerprint mismatch");
+    expect(promotion).toContain("release:readback:verify");
+    expect(candidate).toContain('--checksum-artifact "$artifacts/$deb_name"');
+    expect(candidate).toContain('--checksum-artifact "$artifacts/overseer-release-key.asc"');
+    for (const workflow of [candidate, promotion]) {
+      expect(workflow).not.toContain("aptly");
+      expect(workflow).not.toContain("reprepro");
+      expect(workflow).not.toContain("apt-ftparchive");
+      expect(workflow).not.toContain("dpkg-scanpackages");
+      expect(workflow).not.toContain("dists/");
+    }
     expect(docs).toContain("There is no APT repository");
     expect(docs).toContain("sudo apt install ./overseer_");
     const control = await readFile(join("packaging/debian/control.in"), "utf8");

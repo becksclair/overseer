@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -12,6 +12,10 @@
     "release:build": "bun run scripts/stage-linux-release.ts",
     "release:saga:build": "bun run scripts/package-saga-artifact.ts",
     "release:saga:validate": "python3 scripts/validate-saga-artifact.py",
+    "release:candidate:write": "bun run scripts/write-release-candidate.ts",
+    "release:candidate:verify": "bun run scripts/verify-release-candidate.ts",
+    "release:candidate:list": "bun run scripts/verify-release-candidate.ts --list-artifacts",
+    "release:readback:verify": "bun run scripts/verify-immutable-release-readback.ts",
     "release:native:validate": "bun run scripts/validate-native-package-root.ts",
     "package:arch:build": "scripts/build-arch-package.sh",
     "package:debian:build": "bun run scripts/build-debian-package.ts",
@@ -21,6 +25,9 @@
     "test": "bun test scripts spikes apps packages vendor",
     "test:integration:saga": "bun run scripts/run-saga-read-only-integration.ts",
     "test:integration:saga-production": "bun run scripts/run-saga-production-artifact-integration.ts",
+    "test:release-candidate": "bun test scripts/release-candidate-contract.test.ts scripts/immutable-release-artifact.test.ts",
+    "test:release-candidate:disposable": "bun run scripts/disposable-immutable-release-test.ts",
+    "test:release-candidate:shell": "scripts/test-release-candidate.sh",
     "format": "oxfmt -c .oxfmtrc.json .",
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
     "lint": "oxlint -c .oxlintrc.json .",

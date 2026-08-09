@@ -1,0 +1,314 @@
+name: Release candidate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overseer-release-candidate-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-validate-store:
+    runs-on: saga-build
+    timeout-minutes: 90
+    env:
+      PACKAGE_RELEASE: "1"
+      EWC_COMMIT: b3f34aa29b0cb2323c135792ccd2117b7405b86f
+      CONTAINER_RUNTIME: ${{ vars.CONTAINER_RUNTIME }}
+      PACMAN_PUBLISH_HOST: ${{ vars.PACMAN_PUBLISH_HOST }}
+      PACMAN_PUBLISH_HOST_KEY: ${{ vars.PACMAN_PUBLISH_HOST_KEY }}
+      PACMAN_PUBLISH_USER: ${{ vars.PACMAN_PUBLISH_USER }}
+      DEBIAN_IMAGE: debian@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
+      UBUNTU_IMAGE: ubuntu@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve exact candidate identity
+        run: |
+          set -Eeuo pipefail
+          source_commit=$(git rev-parse HEAD)
+          [[ "$source_commit" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$source_commit" refs/remotes/origin/main || { echo 'candidate commit is not on main' >&2; exit 1; }
+          version=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",$/\1/p' package.json | head -n 1)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'package version must be strict X.Y.Z' >&2; exit 1; }
+          release_tag="v$version"
+          arch_version=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          arch_release=$(sed -n 's/^pkgrel=//p' packaging/arch/PKGBUILD)
+          [[ "$arch_version" == "$version" && "$arch_release" == "$PACKAGE_RELEASE" ]] || { echo 'PKGBUILD identity mismatch' >&2; exit 1; }
+          ! git show-ref --verify --quiet "refs/tags/$release_tag" || { echo 'candidate version already has an immutable tag' >&2; exit 1; }
+          source_date_epoch=$(git show -s --format=%ct "$source_commit")
+          printf 'SOURCE_COMMIT=%s\nRELEASE_TAG=%s\nVERSION=%s\nSOURCE_DATE_EPOCH=%s\n' \
+            "$source_commit" "$release_tag" "$version" "$source_date_epoch" >> "$GITHUB_ENV"
+
+      - name: Install digest-verified Bun
+        run: |
+          set -Eeuo pipefail
+          bun_root=$(mktemp -d "${RUNNER_TEMP}/overseer-bun.XXXXXX")
+          curl --fail --location --silent --show-error \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip \
+            -o "$bun_root/bun-linux-x64.zip"
+          printf '%s  %s\n' \
+            951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f \
+            "$bun_root/bun-linux-x64.zip" | sha256sum -c -
+          unzip -q "$bun_root/bun-linux-x64.zip" -d "$bun_root"
+          test "$("$bun_root/bun-linux-x64/bun" --version)" = 1.3.14
+          echo "$bun_root/bun-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Check out pinned private input-region source
+        uses: actions/checkout@v4
+        with:
+          repository: bex/electron-wayland-clickthrough
+          ref: b3f34aa29b0cb2323c135792ccd2117b7405b86f
+          path: .release-inputs/electron-wayland-clickthrough
+          ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}
+          ssh-known-hosts: ${{ vars.PRIVATE_DEPENDENCY_SSH_KNOWN_HOSTS }}
+          persist-credentials: false
+
+      - name: Fetch and inspect the exact private native dependency
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
+          dependency=.release-inputs/electron-wayland-clickthrough
+          [[ "$(git -C "$dependency" rev-parse HEAD)" == "$EWC_COMMIT" ]]
+          artifact="$GITHUB_WORKSPACE/$dependency/packages/linux-x64-gnu/electron-wayland-clickthrough.linux-x64-gnu.node"
+          base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/electron-wayland-clickthrough-native/${EWC_COMMIT}"
+          curl --fail-with-body --retry 3 --retry-all-errors \
+            -H "Authorization: token $PACKAGE_TOKEN" \
+            "$base/electron-wayland-clickthrough.linux-x64-gnu.node" -o "$artifact"
+          expected_sha=$(bun -e 'import attestation from "./packaging/linux/input-region-release-attestation.json"; process.stdout.write(attestation.artifactSha256)')
+          [[ "$(sha256sum "$artifact" | cut -d' ' -f1)" == "$expected_sha" ]] || { echo 'input-region artifact identity mismatch' >&2; exit 1; }
+          inspection=$(env -u PACKAGE_TOKEN bun run --cwd "$dependency" inspect:native)
+          INSPECTION_JSON="$inspection" bun -e '
+            const report = JSON.parse(process.env.INSPECTION_JSON);
+            const attestation = await Bun.file("packaging/linux/input-region-release-attestation.json").json();
+            if (!report?.metadata?.electronVersions?.includes(attestation.electronVersion) || report?.elf?.highestObservedGlibcVersion !== attestation.highestObservedGlibcVersion || attestation.dependencyCommit !== process.env.EWC_COMMIT || attestation.consumerValidated !== true) process.exit(1);
+          '
+          test -z "$(git -C "$dependency" status --porcelain=v1 --untracked-files=all)"
+          printf 'EWC_NATIVE_ARTIFACT=%s\n' "$artifact" >> "$GITHUB_ENV"
+
+      - name: Build and compare canonical native payloads
+        run: |
+          set -Eeuo pipefail
+          bun install --frozen-lockfile
+          node apps/desktop/node_modules/electron/install.js
+          test -x apps/desktop/node_modules/electron/dist/electron
+          for replica in a b; do
+            root="dist/release/native-$replica"
+            bun run release:build --version "$VERSION" --output "$root" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+              --package-release "$PACKAGE_RELEASE"
+            bun run release:native:validate --root "$root" --version "$VERSION" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+              --package-release "$PACKAGE_RELEASE"
+          done
+          diff --no-dereference --recursive --brief dist/release/native-a dist/release/native-b
+
+      - name: Build native wrappers and Saga service artifact concurrently
+        run: |
+          set -Eeuo pipefail
+          wait_all() {
+            local status=0 pid
+            for pid in "$@"; do
+              wait "$pid" || status=1
+            done
+            return "$status"
+          }
+          build_arch() {
+            local replica=$1
+            scripts/build-arch-package.sh \
+              --root dist/release/native-a --output "dist/native/arch/$replica" \
+              --version "$VERSION" --release "$PACKAGE_RELEASE" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG"
+          }
+          build_debian() {
+            local replica=$1
+            SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" bun run package:debian:build \
+              --root dist/release/native-a --output "dist/native/debian/$replica/overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb" \
+              --version "$VERSION" --package-release "$PACKAGE_RELEASE" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG"
+          }
+          (
+            build_arch a & first=$!
+            build_arch b & second=$!
+            wait_all "$first" "$second"
+            cmp -- "dist/native/arch/a/overseer-${VERSION}-${PACKAGE_RELEASE}-x86_64.pkg.tar.zst" \
+              "dist/native/arch/b/overseer-${VERSION}-${PACKAGE_RELEASE}-x86_64.pkg.tar.zst"
+          ) & arch_group=$!
+          (
+            build_debian a & first=$!
+            build_debian b & second=$!
+            wait_all "$first" "$second"
+            cmp -- "dist/native/debian/a/overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb" \
+              "dist/native/debian/b/overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb"
+          ) & debian_group=$!
+          (
+            archive="overseer-linux-amd64-${SOURCE_COMMIT}.tar.gz"
+            mkdir -p dist/saga/repro-a dist/saga/repro-b
+            bun run release:saga:build --source-commit "$SOURCE_COMMIT" --output "dist/saga/repro-a/$archive"
+            bun run release:saga:build --source-commit "$SOURCE_COMMIT" --output "dist/saga/repro-b/$archive"
+            cmp -- "dist/saga/repro-a/$archive" "dist/saga/repro-b/$archive"
+            cmp -- "dist/saga/repro-a/$archive.sha256" "dist/saga/repro-b/$archive.sha256"
+          ) & service_group=$!
+          wait_all "$arch_group" "$debian_group" "$service_group"
+
+      - name: Validate Debian and Ubuntu installed artifacts concurrently
+        run: |
+          set -Eeuo pipefail
+          deb_name="overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb"
+          mkdir -p dist/candidate/artifacts
+          cp -- "dist/native/debian/a/$deb_name" "dist/candidate/artifacts/$deb_name"
+          validate_image() {
+            local image=$1
+            "$CONTAINER_RUNTIME" run --rm \
+              -e VERSION -e RELEASE_TAG -e SOURCE_COMMIT -e PACKAGE_RELEASE -e DEB_NAME="$deb_name" \
+              -v "$GITHUB_WORKSPACE/dist/candidate/artifacts:/release:ro" "$image" bash -Eeuo pipefail -c '
+                apt-get update
+                apt-get install -y --no-install-recommends /release/"$DEB_NAME" desktop-file-utils appstream jq procps
+                test -z "$(pgrep -x overseerd || true)"
+                dpkg -V overseer
+                test -x /usr/bin/overseer
+                test -L /usr/bin/overseerd
+                test "$(readlink /usr/bin/overseerd)" = ../lib/overseer/overseerd
+                test "$(stat -c %a /usr/lib/overseer/electron/chrome-sandbox)" = 4755
+                install -d -o 65534 -g 65534 -m 0700 /tmp/overseer-electron-smoke
+                HOME=/tmp/overseer-electron-smoke ELECTRON_RUN_AS_NODE=1 \
+                  OVERSEER_CONTROL_TOKEN=package-validation setpriv --reuid=65534 --regid=65534 \
+                  --clear-groups /usr/bin/overseer -e \
+                  "const addon=require(\"/usr/lib/overseer/electron/resources/electron-wayland-clickthrough.linux-x64-gnu.node\"); if(process.versions.electron!==\"42.3.0\"||typeof addon.bootstrapStatus!==\"function\"||typeof addon.setInputRegion!==\"function\") process.exit(1)"
+                desktop-file-validate /usr/share/applications/com.heliasar.overseer.desktop
+                appstreamcli validate --no-net /usr/share/metainfo/com.heliasar.overseer.metainfo.xml
+                test ! -e /usr/lib/systemd/system/overseerd.service
+                test ! -e /etc/systemd/system/overseerd.service
+                jq -e --arg version "$VERSION" --arg tag "$RELEASE_TAG" --arg commit "$SOURCE_COMMIT" --argjson release "$PACKAGE_RELEASE" \
+                  ".nativePackage.version == \$version and .nativePackage.releaseTag == \$tag and .nativePackage.sourceCommit == \$commit and .nativePackage.packageRelease == \$release" \
+                  /usr/lib/overseer/release.json >/dev/null
+                apt-get purge -y overseer
+                ! dpkg-query -W overseer
+                test ! -e /usr/bin/overseer
+                test ! -e /usr/bin/overseerd
+                test ! -e /usr/lib/overseer
+                test -z "$(pgrep -x overseerd || true)"
+              '
+          }
+          validate_image "$DEBIAN_IMAGE" & debian_pid=$!
+          validate_image "$UBUNTU_IMAGE" & ubuntu_pid=$!
+          status=0
+          wait "$debian_pid" || status=1
+          wait "$ubuntu_pid" || status=1
+          exit "$status"
+
+      - name: Exercise disposable signing and immutable readback idempotency
+        run: bun run test:release-candidate:disposable
+
+      - name: Preflight exact Arch bytes through the nonmutating Saga publisher
+        env:
+          PACMAN_PREFLIGHT_SSH_KEY: ${{ secrets.PACMAN_PREFLIGHT_SSH_KEY }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACMAN_PUBLISH_HOST" || { echo 'PACMAN_PUBLISH_HOST is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_HOST_KEY" || { echo 'PACMAN_PUBLISH_HOST_KEY is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_USER" || { echo 'PACMAN_PUBLISH_USER is required' >&2; exit 1; }
+          test -n "$PACMAN_PREFLIGHT_SSH_KEY" || { echo 'PACMAN_PREFLIGHT_SSH_KEY is required' >&2; exit 1; }
+          ssh_dir=$(mktemp -d "${RUNNER_TEMP}/overseer-pacman-preflight.XXXXXX")
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s' "$PACMAN_PREFLIGHT_SSH_KEY" | base64 --decode > "$ssh_dir/key"
+          chmod 0600 "$ssh_dir/key"
+          ssh-keygen -y -f "$ssh_dir/key" >/dev/null
+          printf '%s\n' "$PACMAN_PUBLISH_HOST_KEY" > "$ssh_dir/known_hosts"
+          chmod 0600 "$ssh_dir/known_hosts"
+          ssh-keygen -F "$PACMAN_PUBLISH_HOST" -f "$ssh_dir/known_hosts" >/dev/null || { echo 'pinned known_hosts does not contain PACMAN_PUBLISH_HOST' >&2; exit 1; }
+          arch_name="overseer-${VERSION}-${PACKAGE_RELEASE}-x86_64.pkg.tar.zst"
+          tar -C dist/native/arch/a -cf - "$arch_name" | \
+            ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+              "$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST" preflight
+
+      - name: Write exact candidate artifacts, provenance, and completion attestation
+        run: |
+          set -Eeuo pipefail
+          artifacts=dist/candidate/artifacts
+          arch_name="overseer-${VERSION}-${PACKAGE_RELEASE}-x86_64.pkg.tar.zst"
+          deb_name="overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb"
+          service_name="overseer-linux-amd64-${SOURCE_COMMIT}.tar.gz"
+          root_name="overseer-native-root-${SOURCE_COMMIT}.tar.gz"
+          cp -- "dist/native/arch/a/$arch_name" "$artifacts/$arch_name"
+          cp -- "dist/saga/repro-a/$service_name" "$artifacts/$service_name"
+          cp -- "dist/saga/repro-a/$service_name.sha256" "$artifacts/$service_name.sha256"
+          cp -- packaging/debian/overseer-release-key.asc "$artifacts/"
+          tar --format=posix --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+            --pax-option=delete=atime,delete=ctime -C dist/release/native-a -cf - . | gzip -n > "$artifacts/$root_name"
+          bun run package:native:metadata \
+            --root dist/release/native-a --output "$artifacts" \
+            --version "$VERSION" --package-release "$PACKAGE_RELEASE" \
+            --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+            --artifact "$artifacts/$arch_name" \
+            --artifact "$artifacts/$deb_name" \
+            --artifact "$artifacts/$service_name" \
+            --artifact "$artifacts/$service_name.sha256" \
+            --artifact "$artifacts/$root_name" \
+            --artifact "$artifacts/overseer-release-key.asc" \
+            --checksum-artifact "$artifacts/$deb_name" \
+            --checksum-artifact "$artifacts/overseer-release-key.asc"
+          (cd "$artifacts" && sha256sum -c SHA256SUMS)
+          arch_image=$(bun -e 'import input from "./packaging/arch/build-environment.json"; process.stdout.write(input.image)')
+          bun run release:candidate:write \
+            --output dist/candidate-release.json --artifact-dir "$artifacts" \
+            --native-root dist/release/native-a --version "$VERSION" \
+            --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \
+            --package-release "$PACKAGE_RELEASE" --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --env-identity "arch=$arch_image" \
+            --env-identity "debian12=$DEBIAN_IMAGE" \
+            --env-identity "ubuntu2404=$UBUNTU_IMAGE"
+          bun run release:candidate:verify \
+            --candidate dist/candidate-release.json --artifact-dir "$artifacts" \
+            --native-root dist/release/native-a --version "$VERSION" \
+            --release-tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT" \
+            --package-release "$PACKAGE_RELEASE" --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --env-identity "arch=$arch_image" \
+            --env-identity "debian12=$DEBIAN_IMAGE" \
+            --env-identity "ubuntu2404=$UBUNTU_IMAGE"
+
+      - name: Store immutable candidate by full source commit
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
+          base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer-release-candidate/${SOURCE_COMMIT}"
+          readback=$(mktemp -d "${RUNNER_TEMP}/overseer-candidate-readback.XXXXXX")
+          artifact_list=$(mktemp "${RUNNER_TEMP}/overseer-candidate-artifacts.XXXXXX")
+          trap 'rm -rf -- "$readback"' EXIT
+          upload_immutable() {
+            local source=$1 name=${2:-$(basename -- "$1")} status
+            status=$(curl --silent --show-error --retry 3 --retry-all-errors \
+              -H "Authorization: token $PACKAGE_TOKEN" -w '%{http_code}' \
+              -o "$readback/existing" "$base/$name")
+            if [[ "$status" == 200 ]]; then
+              cmp -- "$source" "$readback/existing"
+            elif [[ "$status" == 404 ]]; then
+              curl --fail-with-body --retry 3 --retry-all-errors -X PUT \
+                -H "Authorization: token $PACKAGE_TOKEN" --upload-file "$source" "$base/$name"
+            else
+              echo "unexpected candidate preflight status for $name: $status" >&2
+              return 1
+            fi
+            curl --fail-with-body --retry 3 --retry-all-errors \
+              -H "Authorization: token $PACKAGE_TOKEN" "$base/$name" -o "$readback/$name"
+            cmp -- "$source" "$readback/$name"
+          }
+          bun run release:candidate:list --candidate dist/candidate-release.json > "$artifact_list"
+          test -s "$artifact_list" || { echo 'candidate artifact list is empty' >&2; exit 1; }
+          while IFS= read -r name; do
+            upload_immutable "dist/candidate/artifacts/$name" "$name"
+          done < "$artifact_list"
+          upload_immutable dist/candidate-release.json candidate-release.json

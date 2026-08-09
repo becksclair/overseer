@@ -34,6 +34,7 @@ describe("Saga artifact release contract", () => {
   test("keeps publication and scoped deployment as separate immutable workflows", async () => {
     const producer = await readFile(join(root, ".gitea/workflows/artifact-producer.yml"), "utf8");
     const deploy = await readFile(join(root, ".gitea/workflows/artifact-deploy.yml"), "utf8");
+    const publish = producer.split("  publish:\n", 2)[1]!;
 
     expect(producer).toContain('tags: ["v*"]');
     const packager = await readFile(join(root, "scripts/package-saga-artifact.ts"), "utf8");
@@ -41,14 +42,32 @@ describe("Saga artifact release contract", () => {
     expect(producer).toContain("release tag must be strict vX.Y.Z");
     expect(producer).toContain("TMPDIR: /dev/shm");
     expect(producer).toContain('test -d "$TMPDIR" && test -w "$TMPDIR"');
-    expect(producer).toContain('archive_name="overseer-linux-amd64-${source_commit}.tar.gz"');
-    expect(producer).toContain("dist/saga/repro-a/$ARCHIVE_NAME");
-    expect(producer).toContain("dist/saga/repro-b/$ARCHIVE_NAME");
-    expect(producer).toContain(
-      'cmp -- "dist/saga/repro-a/$ARCHIVE_NAME" "dist/saga/repro-b/$ARCHIVE_NAME"',
+    expect(producer).not.toContain("release:saga:build");
+    expect(publish).toContain("git merge-base --is-ancestor");
+    expect(publish).toContain("generic/overseer-release-candidate/${source_commit}");
+    expect(publish).toContain("candidate-release.json");
+    expect(publish).toContain('readCandidate("dist/saga/candidate/candidate-release.json")');
+    expect(publish).toContain("candidate?.schemaVersion !== 1");
+    expect(publish).toContain("candidate?.sourceCommit !== sourceCommit");
+    expect(publish).toContain("candidate?.releaseTag !== releaseTag");
+    expect(publish).toContain("candidate?.version !== version");
+    expect(publish).toContain(
+      'candidate.requiredValidations.includes("saga-service-reproducible")',
     );
-    expect(producer).toContain('for artifact in "$ARCHIVE_NAME" "$ARCHIVE_NAME.sha256"');
-    expect(producer).toContain('cmp -- "$artifact" "$readback/$artifact"');
+    expect(publish).toContain('"saga-service-reproducible"');
+    expect(publish).toContain("CANDIDATE_SERVICE_SHA256");
+    expect(publish).toContain("CANDIDATE_SIDECAR_SHA256");
+    expect(publish).toContain(
+      'printf \'%s  %s\\n\' "$CANDIDATE_SERVICE_SHA256" "$SERVICE_ARCHIVE"',
+    );
+    expect(publish).toContain('sha256sum -c "$SERVICE_SIDECAR"');
+    expect(publish).toContain("generic/overseer/${SOURCE_COMMIT}");
+    expect(publish).toContain('cmp -- "dist/saga/candidate/$artifact" "$readback/existing"');
+    expect(publish).toContain('cmp -- "dist/saga/candidate/$artifact" "$readback/$artifact"');
+    expect(publish).not.toContain("release:saga:build");
+    expect(publish).not.toContain(
+      'PUT \\\n                -H "Authorization: token $PACKAGE_TOKEN" --upload-file "dist/saga/candidate/candidate-release.json"',
+    );
     expect(producer).toContain("PACKAGE_TOKEN");
     expect(producer).toContain("actions: write");
     expect(producer).toContain("/actions/workflows/artifact-deploy.yml/dispatches");

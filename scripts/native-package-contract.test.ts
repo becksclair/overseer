@@ -242,8 +242,8 @@ describe("native package contract", () => {
       expect(
         provenance.predicate.buildDefinition.externalParameters.archBuildEnvironment.image,
       ).toMatch(/^archlinux@sha256:[0-9a-f]{64}$/);
-      const releaseWorkflow = await readFile(
-        resolve(projectRoot, ".gitea/workflows/native-packages.yml"),
+      const candidateWorkflow = await readFile(
+        resolve(projectRoot, ".gitea/workflows/native-candidate.yml"),
         "utf8",
       );
       const inputArtifact = provenance.predicate.buildDefinition.resolvedDependencies.find(
@@ -252,8 +252,8 @@ describe("native package contract", () => {
       );
       expect(inputArtifact?.uri).toContain("electron-wayland-clickthrough-native/");
       expect(inputArtifact?.uri).toEndWith("/electron-wayland-clickthrough.linux-x64-gnu.node");
-      expect(releaseWorkflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
-      expect(releaseWorkflow).toContain("input-region-release-attestation.json");
+      expect(candidateWorkflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
+      expect(candidateWorkflow).toContain("input-region-release-attestation.json");
     } finally {
       if (previousEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
       else process.env.SOURCE_DATE_EPOCH = previousEpoch;

@@ -7,33 +7,39 @@ Installing or updating the desktop therefore never starts, restarts, or enables 
 
 ## Immutable release contract
 
-The tag workflow accepts only a strict `vX.Y.Z` tag whose version matches `package.json` and the
-Arch `PKGBUILD`, and whose commit is on `main`. It checks out the private input-region dependency at
-the commit pinned by the consumer snapshot, downloads the immutable consumer-validated binary
-published under that full dependency commit, verifies its attested SHA-256, and inspects it before
-staging the canonical `linux-package-root` twice. The payload manifest binds the tag, full source commit,
-package release, and payload digest. Native publication also requires that dependency to explicitly
-claim Electron 42.3.0 compatibility and match the committed consumer attestation by dependency
-commit, artifact SHA-256, observed glibc requirement, and package baseline. The producer's
-`publicationReady: false` describes publishing EWC as an independent artifact; it does not override
-Overseer's consumer-owned runtime evidence for these exact bytes. Missing or mismatched attestation
-evidence stops before either package is built or published. Arch and Debian builds consume that exact root and are each
-built twice with byte-for-byte comparison. The Arch builder image and package-repository snapshot
-are committed immutable inputs; Debian and Ubuntu validation images are digest-pinned.
+The release-candidate workflow runs on the exact commit on `main` before any release tag exists. It
+checks out the private input-region dependency at the commit pinned by the consumer snapshot,
+downloads the immutable consumer-validated binary under that full dependency commit, verifies its
+attested SHA-256, and inspects it before staging the canonical `linux-package-root` twice. The payload
+manifest binds the expected tag, full source commit, package release, and payload digest. Native
+publication also requires exact Electron 42.3.0, dependency-commit, artifact-digest, and glibc
+compatibility evidence. Missing or mismatched evidence stops before candidate completion.
 
-The Arch build runs in a disposable Arch container. Each replica is installed with `pacman -U` and
+The candidate builds byte-identical Arch and Debian wrappers plus the Saga service artifact. It
+stores those exact bytes, the canonical root archive, checksums, provenance, pinned environment
+identities, and a deterministic completion attestation in the private
+`overseer-release-candidate/<full-commit>` namespace. The completion attestation is uploaded last.
+The guarded promotion workflow re-reads every attested byte before creating `vX.Y.Z`; tag-triggered
+workflows then sign, publish, and deploy those bytes without rebuilding them. Failed promotion is
+resumed against the same immutable tag and commit rather than moving a tag.
+
+The Arch candidate build runs in a disposable Arch container. Each replica is installed with `pacman -U` and
 checked for package ownership, modes, desktop/AppStream metadata, immutable identity, absence of
-systemd integration, and absence of a running `overseerd` process. Only after these checks pass is
-the unsigned `.pkg.tar.zst` streamed over the existing forced-command SSH channel. Saga owns
+systemd integration, and absence of a running `overseerd` process. The exact unsigned package is
+also sent through Saga's nonmutating forced-command preflight with a preflight-only key, which checks
+host authentication, the live package allowlist, and package metadata without signing or changing
+the repository. That credential cannot select `publish`; tagged promotion uses a distinct
+publish-only key to send the same bytes. Saga owns
 package signing, repository database mutation, locking, and rollback. CI does not hold the Arch
 signing key and this repository does not contain the publisher or client repository configuration.
 The protected release configuration also supplies pinned Saga SSH host-key material; release jobs
 never learn publisher identity from the publication connection itself.
 
-The Debian build produces `overseer_<version>-<release>_amd64.deb`, installs it directly in clean
+The Debian candidate build produces `overseer_<version>-<release>_amd64.deb`, installs it directly in clean
 Debian 12 and Ubuntu 24.04 containers, and applies the same lifecycle and identity checks. It also
-produces `SHA256SUMS`, `SHA256SUMS.asc`, `overseer-native-provenance.json`, and an armored detached
-signature for the `.deb`. The protected release workflow owns the Debian signing-key import; the
+exercises disposable signing/readback with byte-different valid OpenPGP signatures before candidate
+completion. Tagged promotion produces `SHA256SUMS.asc` and an armored detached signature for the
+already-proven `.deb`. The protected release workflow owns the Debian signing-key import; the
 configured full fingerprint is checked against both the private key and the committed
 `overseer-release-key.asc` before signing. These immutable files are published as a
 Gitea Generic Package under the full source commit. There is no APT repository, `Release` file, or
