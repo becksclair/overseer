@@ -66,6 +66,7 @@ jobs:
           ref: b3f34aa29b0cb2323c135792ccd2117b7405b86f
           path: .release-inputs/electron-wayland-clickthrough
           ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}
+          ssh-known-hosts: ${{ vars.PRIVATE_DEPENDENCY_SSH_KNOWN_HOSTS }}
           persist-credentials: false
 
       - name: Build and inspect the pinned private native dependency

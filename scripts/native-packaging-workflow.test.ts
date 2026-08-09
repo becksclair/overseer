@@ -32,6 +32,9 @@ describe("native package release workflow", () => {
       workflow.indexOf("- name: Build and inspect the pinned private native dependency"),
     );
     expect(dependencyCheckout).toContain("ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}");
+    expect(dependencyCheckout).toContain(
+      "ssh-known-hosts: ${{ vars.PRIVATE_DEPENDENCY_SSH_KNOWN_HOSTS }}",
+    );
     expect(dependencyCheckout).toContain("persist-credentials: false");
     expect(dependencyCheckout).not.toMatch(/^\s+token:/m);
     expect(helper).toContain("pacman -U --noconfirm");
