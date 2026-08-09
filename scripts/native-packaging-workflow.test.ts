@@ -77,6 +77,10 @@ describe("native package release workflow", () => {
     expect(workflow).toContain("electron-wayland-clickthrough.linux-x64-gnu.node");
     expect(workflow).toContain("attestation.artifactSha256");
     expect(workflow).toContain('sha256sum "$artifact"');
+    expect(workflow).toContain("node apps/desktop/node_modules/electron/install.js");
+    expect(workflow.indexOf("node apps/desktop/node_modules/electron/install.js")).toBeLessThan(
+      workflow.indexOf("bun run release:build"),
+    );
     expect(workflow).not.toContain("repo-add");
     expect(workflow).not.toContain("publish-pacman-repo.sh");
     expect(workflow).not.toMatch(/gpg[^\n]*ARCH_PACKAGE/);

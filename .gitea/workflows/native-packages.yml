@@ -107,6 +107,8 @@ jobs:
         run: |
           set -Eeuo pipefail
           bun install --frozen-lockfile
+          node apps/desktop/node_modules/electron/install.js
+          test -x apps/desktop/node_modules/electron/dist/electron
           for replica in a b; do
             root="dist/release/native-$replica"
             bun run release:build --version "$VERSION" --output "$root" \
