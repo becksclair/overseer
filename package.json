@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -46,6 +46,7 @@
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",
     "android:install": "bun run --cwd apps/android install:android",
+    "android:release:identity": "bun run scripts/android-release-version.ts",
     "android:enroll:qr": "bun run scripts/android-enrollment.ts",
     "spike:android-lifecycle": "bun run scripts/android-lifecycle-acceptance.ts",
     "spike:android-openai-coding": "bun run scripts/android-openai-coding-acceptance.ts",

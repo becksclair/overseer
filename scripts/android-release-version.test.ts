@@ -1,0 +1,93 @@
+import { describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import projectPackage from "../package.json";
+import {
+  resolveAndroidReleaseIdentity,
+  verifyAndroidReleaseSource,
+} from "./android-release-version";
+
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+
+describe("Android immutable release version", () => {
+  test("derives stable artifact metadata from the strict repository version", () => {
+    expect(resolveAndroidReleaseIdentity("v0.1.8", COMMIT, "0.1.8")).toEqual({
+      releaseTag: "v0.1.8",
+      sourceCommit: COMMIT,
+      versionName: "0.1.8",
+      versionCode: 1009,
+    });
+    expect(resolveAndroidReleaseIdentity(`v${projectPackage.version}`, COMMIT).versionName).toBe(
+      projectPackage.version,
+    );
+  });
+
+  test("keeps version codes injective and ordered at component boundaries", () => {
+    const code = (version: string) =>
+      resolveAndroidReleaseIdentity(`v${version}`, COMMIT, version).versionCode;
+    expect(code("0.0.0")).toBe(1);
+    expect(code("0.0.999")).toBeLessThan(code("0.1.0"));
+    expect(code("0.999.999")).toBeLessThan(code("1.0.0"));
+    expect(code("2099.999.999")).toBe(2_100_000_000);
+    expect(new Set([code("0.1.8"), code("0.1.9"), code("0.2.0")]).size).toBe(3);
+  });
+
+  test("rejects missing, malformed, mismatched, and colliding identities", () => {
+    expect(() => resolveAndroidReleaseIdentity(undefined, COMMIT, "0.1.8")).toThrow(
+      "release tag is required",
+    );
+    expect(() => resolveAndroidReleaseIdentity("v0.1.8", undefined, "0.1.8")).toThrow(
+      "source commit is required",
+    );
+    for (const tag of ["0.1.8", "v00.1.8", "v0.1.8-rc.1", "v0.1.8+build", "v0.1.8 "])
+      expect(() => resolveAndroidReleaseIdentity(tag, COMMIT, "0.1.8")).toThrow(
+        "release tag must be strict vX.Y.Z",
+      );
+    expect(() => resolveAndroidReleaseIdentity("v0.1.8", COMMIT.toUpperCase(), "0.1.8")).toThrow(
+      "source commit must be 40 lowercase hexadecimal characters",
+    );
+    expect(() => resolveAndroidReleaseIdentity("v0.1.9", COMMIT, "0.1.8")).toThrow(
+      "release tag must match package.json version",
+    );
+    expect(() => resolveAndroidReleaseIdentity("v0.1.1000", COMMIT, "0.1.1000")).toThrow(
+      "component limits",
+    );
+    expect(() => resolveAndroidReleaseIdentity("v2100.0.0", COMMIT, "2100.0.0")).toThrow(
+      "component limits",
+    );
+  });
+
+  test("rejects reused source identity and dirty release inputs", () => {
+    const identity = resolveAndroidReleaseIdentity("v0.1.8", COMMIT, "0.1.8");
+    const other = "89abcdef0123456789abcdef0123456789abcdef";
+    expect(() =>
+      verifyAndroidReleaseSource(identity, { headCommit: other, tagCommit: COMMIT, dirty: false }),
+    ).toThrow("exact checked-out commit");
+    expect(() =>
+      verifyAndroidReleaseSource(identity, { headCommit: COMMIT, tagCommit: other, dirty: false }),
+    ).toThrow("release tag must resolve");
+    expect(() =>
+      verifyAndroidReleaseSource(identity, { headCommit: COMMIT, tagCommit: COMMIT, dirty: true }),
+    ).toThrow("checkout must be clean");
+    expect(() =>
+      verifyAndroidReleaseSource(identity, { headCommit: COMMIT, tagCommit: COMMIT, dirty: false }),
+    ).not.toThrow();
+  });
+
+  test("wires only the release variant to validated metadata", async () => {
+    const gradle = await readFile(
+      join(import.meta.dir, "../apps/android/android/app/build.gradle"),
+      "utf8",
+    );
+    expect(gradle).toContain("versionCode 1");
+    expect(gradle).toContain('versionName "1.0"');
+    expect(gradle).toContain('selector().withBuildType("release")');
+    expect(gradle).toContain("output.versionCode.set(releaseIdentity.map { it.versionCode })");
+    expect(gradle).toContain("output.versionName.set(releaseIdentity.map { it.versionName })");
+    expect(gradle).toContain('task.name == "preReleaseBuild"');
+    expect(gradle).toContain("OVERSEER_ANDROID_SIGNING_PROPERTIES");
+    expect(gradle).toContain("releaseTaskRequested && signingPropertiesPath");
+    expect(gradle).toContain("signingConfig signingConfigs.release");
+    expect(gradle).toContain("validateAndroidReleaseSigning");
+  });
+});

@@ -1,5 +1,80 @@
 apply plugin: 'com.android.application'
 
+import com.android.build.api.variant.BuildConfigField
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
+
+def repositoryRoot = file('../../../..')
+def releaseTag = providers.gradleProperty('overseerReleaseTag').orElse('')
+def releaseSourceCommit = providers.gradleProperty('overseerReleaseSourceCommit').orElse('')
+def releaseIdentityOutput = providers.exec {
+    workingDir repositoryRoot
+    commandLine(
+        'bun',
+        'run',
+        'scripts/android-release-version.ts',
+        '--release-tag',
+        releaseTag.get(),
+        '--source-commit',
+        releaseSourceCommit.get()
+    )
+}.standardOutput.asText
+def releaseIdentity = releaseIdentityOutput.map { output ->
+    new JsonSlurper().parseText(output.trim())
+}
+def releaseTaskRequested = gradle.startParameter.taskNames.any { requested ->
+    def taskName = requested.tokenize(':').last().toLowerCase()
+    taskName.contains('release') || taskName in ['assemble', 'build', 'bundle']
+}
+def signingPropertiesPath = providers.environmentVariable('OVERSEER_ANDROID_SIGNING_PROPERTIES').orNull
+def loadProtectedSigningProperties = { String rawPath ->
+    def propertiesFile = file(rawPath).canonicalFile
+    def canonicalRepository = repositoryRoot.canonicalFile
+    if (propertiesFile.toPath().startsWith(canonicalRepository.toPath()))
+        throw new GradleException('Android release signing properties must be outside the repository')
+    if (!propertiesFile.isFile())
+        throw new GradleException('Android release signing properties file is unavailable')
+    def unsafePermissions = [
+        PosixFilePermission.GROUP_READ,
+        PosixFilePermission.GROUP_WRITE,
+        PosixFilePermission.GROUP_EXECUTE,
+        PosixFilePermission.OTHERS_READ,
+        PosixFilePermission.OTHERS_WRITE,
+        PosixFilePermission.OTHERS_EXECUTE,
+    ] as Set
+    if (!Files.getPosixFilePermissions(propertiesFile.toPath()).intersect(unsafePermissions).isEmpty())
+        throw new GradleException('Android release signing properties must be owner-only')
+
+    def values = new Properties()
+    propertiesFile.withInputStream { values.load(it) }
+    def expectedKeys = ['storeFile', 'storePassword', 'storeType', 'keyAlias', 'keyPassword'] as Set
+    if (values.stringPropertyNames() != expectedKeys || expectedKeys.any { !values.getProperty(it) })
+        throw new GradleException('Android release signing properties are incomplete or malformed')
+    if (values.getProperty('storeType') != 'PKCS12')
+        throw new GradleException('Android release keystore must use PKCS12')
+    if (values.getProperty('keyAlias') != 'heliasar-overseer-release')
+        throw new GradleException('Android release key alias is invalid')
+
+    def keystoreFile = file(values.getProperty('storeFile')).canonicalFile
+    if (keystoreFile.toPath().startsWith(canonicalRepository.toPath()))
+        throw new GradleException('Android release keystore must be outside the repository')
+    if (!keystoreFile.isFile()) throw new GradleException('Android release keystore is unavailable')
+    if (!Files.getPosixFilePermissions(keystoreFile.toPath()).intersect(unsafePermissions).isEmpty())
+        throw new GradleException('Android release keystore must be owner-only')
+
+    return [
+        storeFile: keystoreFile,
+        storePassword: values.getProperty('storePassword'),
+        storeType: values.getProperty('storeType'),
+        keyAlias: values.getProperty('keyAlias'),
+        keyPassword: values.getProperty('keyPassword'),
+    ]
+}
+def releaseSigning = releaseTaskRequested && signingPropertiesPath
+    ? loadProtectedSigningProperties(signingPropertiesPath)
+    : null
+
 android {
     namespace = "com.heliasar.overseer"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -12,6 +87,8 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        buildConfigField "String", "OVERSEER_RELEASE_TAG", '"development"'
+        buildConfigField "String", "OVERSEER_RELEASE_SOURCE_COMMIT", '""'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -19,12 +96,68 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (releaseSigning != null) {
+                storeFile releaseSigning.storeFile
+                storePassword releaseSigning.storePassword
+                storeType releaseSigning.storeType
+                keyAlias releaseSigning.keyAlias
+                keyPassword releaseSigning.keyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
         }
     }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.each { output ->
+            output.versionCode.set(releaseIdentity.map { it.versionCode })
+            output.versionName.set(releaseIdentity.map { it.versionName })
+        }
+        variant.buildConfigFields.put(
+            "OVERSEER_RELEASE_TAG",
+            releaseIdentity.map {
+                new BuildConfigField("String", "\"${it.releaseTag}\"", "Immutable release tag")
+            }
+        )
+        variant.buildConfigFields.put(
+            "OVERSEER_RELEASE_SOURCE_COMMIT",
+            releaseIdentity.map {
+                new BuildConfigField("String", "\"${it.sourceCommit}\"", "Immutable source commit")
+            }
+        )
+    }
+}
+
+def validateAndroidReleaseIdentity = tasks.register("validateAndroidReleaseIdentity") {
+    group = "verification"
+    description = "Validate the immutable Android release tag and source commit without building"
+    doLast {
+        def identity = releaseIdentity.get()
+        logger.lifecycle("Android release identity ${identity.releaseTag} -> ${identity.versionName} (${identity.versionCode}) @ ${identity.sourceCommit}")
+    }
+}
+def validateAndroidReleaseSigning = tasks.register("validateAndroidReleaseSigning") {
+    group = "verification"
+    description = "Validate protected Android release signing configuration without building"
+    doLast {
+        if (releaseSigning == null)
+            throw new GradleException('OVERSEER_ANDROID_SIGNING_PROPERTIES is required')
+        logger.lifecycle("Android release signing configuration is valid for alias ${releaseSigning.keyAlias}")
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == "preReleaseBuild")
+        task.dependsOn(validateAndroidReleaseIdentity, validateAndroidReleaseSigning)
 }
 
 repositories {

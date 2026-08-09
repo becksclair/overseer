@@ -317,6 +317,35 @@ contract. `OVERSEER_CONTROL_URL` must remain unset because packaged production a
 canonical Saga endpoint. Missing confirmation, token, artifact, or a supplied URL override fails
 before any network request.
 
+### Android release identity and signing configuration
+
+Android Debug remains `versionCode=1`, `versionName=1.0`, and uses the normal Android debug
+signing behavior. An explicit Release build instead requires the repository's immutable producer
+identity: a strict `vX.Y.Z` tag matching `package.json` and the exact clean 40-character source
+commit resolved by that tag. The release-only Gradle contract derives `versionName=X.Y.Z` and a
+monotonic, collision-free Android `versionCode`; callers cannot supply either value independently.
+It also records the full tag and source commit in generated release `BuildConfig` metadata.
+
+Release signing is read only from the owner-protected properties file named by
+`OVERSEER_ANDROID_SIGNING_PROPERTIES`. Both that file and its PKCS12 keystore must be outside the
+repository with owner-only permissions, and the fixed key alias is `heliasar-overseer-release`.
+No password or keystore is accepted from source or normal build output. The identity and signing
+configuration can be checked without producing an APK or AAB:
+
+```sh
+OVERSEER_ANDROID_SIGNING_PROPERTIES=/protected/path/signing.properties \
+./apps/android/android/gradlew -p apps/android/android \
+  :app:validateAndroidReleaseIdentity :app:validateAndroidReleaseSigning \
+  -PoverseerReleaseTag=vX.Y.Z \
+  -PoverseerReleaseSourceCommit=<40-lowercase-hex-commit> \
+  --console=plain
+```
+
+Missing or malformed inputs fail closed. Signing files inside the repository or with permissive
+access are rejected, as are dirty or mismatched source identities and a release tag reused for a
+different commit. Release artifact production, installation, publication, and store integration
+remain separate work.
+
 ## Saga native-service canary
 
 Overseer owns its Saga artifact and installed-acceptance contracts. A strict `vX.Y.Z` tag whose
