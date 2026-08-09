@@ -215,6 +215,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
   const parent = dirname(resolve(inputs.output));
   await mkdir(parent, { recursive: true });
   const temporary = await mkdtemp(join(parent, ".linux-stage-"));
+  await chmod(temporary, 0o755);
 
   try {
     const libRoot = join(temporary, "usr/lib/overseer");

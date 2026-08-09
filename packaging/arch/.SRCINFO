@@ -1,6 +1,6 @@
 pkgbase = overseer
 	pkgdesc = Voice-first operator control desktop app and optional local daemon
-	pkgver = 0.1.18
+	pkgver = 0.1.19
 	pkgrel = 1
 	url = https://heliasar.com/projects/overseer/
 	arch = x86_64

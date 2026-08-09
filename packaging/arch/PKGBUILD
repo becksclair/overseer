@@ -1,6 +1,6 @@
 # Maintainer: Heliasar
 pkgname=overseer
-pkgver=0.1.18
+pkgver=0.1.19
 pkgrel=1
 pkgdesc='Voice-first operator control desktop app and optional local daemon'
 arch=('x86_64')

@@ -135,6 +135,7 @@ describe("stageLinuxRelease", () => {
       nativeRelease,
     });
 
+    expect((await stat(output)).mode & 0o7777).toBe(0o755);
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/release.json"), "utf8")),
     ).toMatchObject({
