@@ -51,7 +51,7 @@ describe("production coding acceptance lease", () => {
   });
 
   test("claims once, fences both identities, and returns one immutable instruction", async () => {
-    const { store } = await fixture();
+    const { store, projectDirectory } = await fixture();
     const { credential } = await store.prepare("run-identity");
     await store.claim(credential, "voice-owned");
     await expect(store.claim(credential, "voice-other")).rejects.toThrow("already claimed");
@@ -65,6 +65,22 @@ describe("production coding acceptance lease", () => {
     );
     expect(instruction).toContain("bun test");
     expect(instruction).not.toContain("voice-owned");
+    const command = instruction?.match(/BEGIN EXACT BASH COMMAND (.+) END EXACT BASH COMMAND/)?.[1];
+    expect(command).toBeString();
+    const execution = Bun.spawn(["bash", "-lc", command!], {
+      cwd: projectDirectory,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      execution.exited,
+      new Response(execution.stdout).text(),
+      new Response(execution.stderr).text(),
+    ]);
+    expect({ exitCode, stdout, stderr }).toMatchObject({ exitCode: 0 });
+    expect(await store.status(credential)).toMatchObject({
+      fixture: { artifactChanged: true },
+    });
     expect(await store.status(credential)).toMatchObject({
       state: "bound",
       instructionDispatched: false,

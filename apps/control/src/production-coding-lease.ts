@@ -66,6 +66,10 @@ function credentialHash(credential: string): string {
   return createHash("sha256").update(credential).digest("hex");
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
 function contained(parent: string, child: string): boolean {
   const path = relative(parent, child);
   return path !== "" && path !== ".." && !path.startsWith(`..${sep}`);
@@ -298,11 +302,16 @@ export class ProductionCodingLeaseStore {
         throw new Error("Production coding instruction was already dispatched");
       const target = join(lease.fixtureDirectory, TARGET_NAME);
       const test = join(lease.fixtureDirectory, TEST_NAME);
+      const command = `sed -i 's/"before"/"after"/' ${shellQuote(target)} && bun test ${shellQuote(test)}`;
       this.#dispatchClaims.add(lease.runId);
       return [
         "Complete exactly this bounded coding task.",
-        `Make exactly one tool call: use bash to replace the exact string "before" with "after" in ${target} and then run bun test ${test} in that same call.`,
-        "Do not inspect the repository and do not call any tool before or after that one combined action.",
+        "Make exactly one tool call.",
+        "Use bash with the command between the markers exactly as written; do not split, rewrite, retry, or call another tool.",
+        "BEGIN EXACT BASH COMMAND",
+        command,
+        "END EXACT BASH COMMAND",
+        "Do not inspect the repository before or after that one combined action.",
         "Do not touch any other file and do not claim success unless that targeted test exits successfully.",
         "After the tool returns, answer exactly: Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
       ].join(" ");
