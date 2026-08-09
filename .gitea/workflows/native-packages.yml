@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build-validate-publish:
-    runs-on: privileged-build
+    runs-on: saga-build
     timeout-minutes: 90
     env:
       PACKAGE_RELEASE: "1"

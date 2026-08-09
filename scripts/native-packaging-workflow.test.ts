@@ -23,6 +23,8 @@ describe("native package release workflow", () => {
     const workflow = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
     const helper = await readFile(join("scripts/build-arch-package.sh"), "utf8");
     expect(workflow).toContain('tags: ["v*"]');
+    expect(workflow).toContain("runs-on: saga-build");
+    expect(workflow).not.toContain("runs-on: privileged-build");
     expect(helper).toContain("pacman -U --noconfirm");
     expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
     expect(helper).toContain("typeof addon.bootstrapStatus");
