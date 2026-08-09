@@ -37,6 +37,8 @@ describe("Saga artifact release contract", () => {
     const publish = producer.split("  publish:\n", 2)[1]!;
 
     expect(producer).toContain('tags: ["v*"]');
+    expect(producer).toContain("workflow_dispatch:");
+    expect(producer).toContain("github.event_name == 'workflow_dispatch'");
     const packager = await readFile(join(root, "scripts/package-saga-artifact.ts"), "utf8");
     expect(packager).toContain('Bun.version !== "1.3.14"');
     expect(producer).toContain("release tag must be strict vX.Y.Z");

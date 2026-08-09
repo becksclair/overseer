@@ -81,6 +81,7 @@ describe("native package release workflow", () => {
     expect(() => Bun.YAML.parse(promotion)).not.toThrow();
     expect(() => Bun.YAML.parse(tagGate)).not.toThrow();
     expect(promotion).toContain('tags: ["v*"]');
+    expect(promotion).toContain("workflow_dispatch:");
     expect(promotion).toContain("candidate-release.json");
     expect(promotion).toContain("release:candidate:verify");
     expect(promotion).toContain("--no-same-owner --no-same-permissions");

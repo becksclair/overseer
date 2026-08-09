@@ -1,6 +1,7 @@
 name: Native Linux package promotion
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
