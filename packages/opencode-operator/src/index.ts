@@ -12,12 +12,12 @@ import {
 export const OPERATOR_AGENT = "overseer" as const;
 export const OPERATOR_PROFILES = {
   development: {
-    providerID: "opencode-zen",
+    providerID: "opencode",
     modelID: "deepseek-v4-flash-free",
     variant: "low",
   },
   release: {
-    providerID: "opencode-zen",
+    providerID: "opencode",
     modelID: "deepseek-v4-flash-free",
     variant: "medium",
   },

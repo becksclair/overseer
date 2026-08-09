@@ -77,11 +77,11 @@ Development and acceptance testing use the low operator variant:
 ```yaml
 operator:
   backend: opencode
-  model: opencode-zen/deepseek-v4-flash-free
+  model: opencode/deepseek-v4-flash-free
   variant: low
 ```
 
-The release profile uses the same `opencode-zen/deepseek-v4-flash-free` model with variant `medium`. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or variant.
+The release profile uses the same `opencode/deepseek-v4-flash-free` model with variant `medium`. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or variant.
 
 `overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
 

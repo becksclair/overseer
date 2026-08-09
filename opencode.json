@@ -5,7 +5,7 @@
       "name": "overseer",
       "description": "Authoritative low-latency operator for Overseer voice sessions.",
       "mode": "primary",
-      "model": "opencode-zen/deepseek-v4-flash-free",
+      "model": "opencode/deepseek-v4-flash-free",
       "variant": "low",
       "permission": {
         "*": "ask",

@@ -141,7 +141,7 @@ describe("OpenCode operator", () => {
     expect(stableOperatorTarget("/project", "s1").model).toBe(OPERATOR_PROFILES.development);
     expect(stableOperatorTarget("/project", "s1", "release").model).toBe(OPERATOR_PROFILES.release);
     expect(stableOperatorTarget("/project", "s1", "development", "high").model).toEqual({
-      providerID: "opencode-zen",
+      providerID: "opencode",
       modelID: "deepseek-v4-flash-free",
       variant: "high",
     });
