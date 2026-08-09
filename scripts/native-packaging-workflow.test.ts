@@ -84,6 +84,9 @@ describe("native package release workflow", () => {
     expect(promotion).toContain("candidate-release.json");
     expect(promotion).toContain("release:candidate:verify");
     expect(promotion).toContain("--no-same-owner --no-same-permissions");
+    expect(promotion).toContain(
+      "sandbox=dist/candidate/native-root/usr/lib/overseer/electron/chrome-sandbox",
+    );
     expect(promotion).toContain('test -f "$sandbox" && test ! -L "$sandbox"');
     expect(promotion).toContain('chmod 4755 "$sandbox"');
     expect(promotion).toContain("candidate artifact list is empty");
@@ -107,6 +110,9 @@ describe("native package release workflow", () => {
     expect(tagGate).toContain("workflow_dispatch:");
     expect(tagGate).toContain("release:candidate:verify");
     expect(tagGate).toContain("--no-same-owner --no-same-permissions");
+    expect(tagGate).toContain(
+      "sandbox=dist/promotion/native-root/usr/lib/overseer/electron/chrome-sandbox",
+    );
     expect(tagGate).toContain('test -f "$sandbox" && test ! -L "$sandbox"');
     expect(tagGate).toContain('chmod 4755 "$sandbox"');
     expect(tagGate).toContain("candidate artifact list is empty");
