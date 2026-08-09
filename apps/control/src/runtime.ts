@@ -932,8 +932,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         await Promise.resolve();
       }
       if (!result || result.kind === "indeterminate") {
-        ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "delivery_indeterminate");
-        replayDeferredCoordinatorCompletion();
+        // Keep the durable report outstanding. A bounded reconciliation pass may stop
+        // for this runtime, but only authoritative admission may consume the report
+        // and release the parent completion fence.
         return;
       }
     }

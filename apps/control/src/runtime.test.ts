@@ -1465,7 +1465,7 @@ describe("operator runtime", () => {
     }
   });
 
-  test("bounds indeterminate coordinator report reconciliation in the current runtime", async () => {
+  test("keeps indeterminate coordinator report delivery outstanding after bounded reconciliation", async () => {
     const operator = new IndeterminateReportOperator();
     const runtime = await createOperatorRuntime({
       operators: managerFor(operator),
@@ -1527,12 +1527,13 @@ describe("operator runtime", () => {
       expect(
         operator.actions.filter((action) => action.kind === "coordinator-report"),
       ).toHaveLength(1);
-      expect(runtime.ledger.coordinatorWorkerReportDisposition(result.reportId)).toBe(
-        "delivery_indeterminate",
-      );
+      expect(runtime.ledger.coordinatorWorkerReportDisposition(result.reportId)).toBeUndefined();
       expect(
         runtime.ledger.hasOutstandingCoordinatorWork(result.voiceSessionId, result.taskId),
-      ).toBeFalse();
+      ).toBeTrue();
+      expect(
+        runtime.ledger.pendingCoordinatorWorkerReports().map((report) => report.reportId),
+      ).toEqual([result.reportId]);
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -1617,14 +1618,15 @@ describe("operator runtime", () => {
       operators: managerFor(recoveredOperator),
     });
     try {
-      await until(
-        () => ledger.coordinatorWorkerReportDisposition(reportId) === "delivery_indeterminate",
-      );
+      await until(() => recoveredOperator.reconciliationCalls === 3);
       expect(recoveredOperator.reconciliationCalls).toBe(3);
       expect(
         recoveredOperator.actions.filter((action) => action.kind === "coordinator-report"),
       ).toEqual([]);
-      expect(ledger.pendingCoordinatorWorkerReports()).toEqual([]);
+      expect(ledger.coordinatorWorkerReportDisposition(reportId)).toBeUndefined();
+      expect(ledger.pendingCoordinatorWorkerReports().map((report) => report.reportId)).toEqual([
+        reportId,
+      ]);
     } finally {
       await recoveredRuntime.close();
       ledger.close();
