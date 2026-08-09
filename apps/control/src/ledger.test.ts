@@ -667,7 +667,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(22);
+    ).toBe(23);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1272,7 +1272,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(22);
+    ).toBe(23);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1627,7 +1627,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(22);
+    ).toBe(23);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2322,6 +2322,68 @@ describe("SQLite ledger", () => {
     reopened.close();
   });
 
+  test("projects owner and pending request without replaying the session history", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.beginConnection("session-1", "openai", "android");
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "ready-projection",
+      source: "system",
+      ingestionPolicy: "eligible",
+      type: "SessionReady",
+      payload: { owner: "android", resumed: false },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "owner-projection",
+      source: "system",
+      ingestionPolicy: "eligible",
+      type: "SessionOwnerChanged",
+      payload: { owner: "desktop" },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "question-projection",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskQuestion",
+      payload: {
+        questionId: "question-1",
+        prompt: "Which one?",
+        questions: [{ header: "Choice", question: "Which one?", options: [] }],
+      },
+    });
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "approval-projection",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskApprovalRequired",
+      payload: { approvalId: "approval-1", prompt: "Allow?" },
+    });
+
+    const replay = ledger.replay;
+    ledger.replay = (() => {
+      throw new Error("projection must not replay session history");
+    }) as typeof ledger.replay;
+    expect(ledger.sessionOwner("session-1")).toBe("desktop");
+    expect(ledger.pendingTaskRequest("session-1", "task-1")).toEqual({
+      requestId: "approval-1",
+      kind: "approval",
+    });
+
+    ledger.replay = replay;
+    ledger.commitCommand(
+      command(epoch, {
+        eventId: "approval-response-event",
+        commandId: "approval-response-command",
+        type: "ApprovalRespond",
+        payload: { approvalId: "approval-1", decision: "approve" },
+      }),
+      () => [],
+    );
+    expect(ledger.pendingTaskRequest("session-1", "task-1")).toBeNull();
+    ledger.close();
+  });
+
   test("deduplicates commands, preserves the outcome, and rejects ID reuse", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
@@ -2583,7 +2645,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(22);
+    ).toBe(23);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")

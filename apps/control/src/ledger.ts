@@ -91,8 +91,12 @@ import {
   type AttachmentMetadata,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
+import {
+  latestSessionOwner,
+  pendingTaskRequest as projectPendingTaskRequest,
+} from "./ledger-projections.ts";
 
-const SCHEMA_VERSION = 22;
+const SCHEMA_VERSION = 23;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -860,6 +864,8 @@ export class Ledger {
         ) STRICT;
 
         CREATE INDEX session_events_type ON session_events(session_id, event_type, sequence);
+        CREATE INDEX session_events_task_projection
+          ON session_events(session_id, event_type, json_extract(envelope_json, '$.taskId'), sequence);
         CREATE INDEX command_receipts_session ON command_receipts(session_id);
       `);
         this.database.exec("PRAGMA user_version = 1");
@@ -885,6 +891,17 @@ export class Ledger {
     if (version < 20) this.migrateLateOutcomeAnchor();
     if (version < 21) this.migrateAttachments();
     if (version < 22) this.migratePersonas();
+    if (version < 23) this.migrateLedgerProjections();
+  }
+
+  private migrateLedgerProjections(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE INDEX IF NOT EXISTS session_events_task_projection
+          ON session_events(session_id, event_type, json_extract(envelope_json, '$.taskId'), sequence);
+        PRAGMA user_version = 23;
+      `);
+    });
   }
 
   private migratePersonas(): void {
@@ -6400,11 +6417,8 @@ export class Ledger {
   }
 
   sessionOwner(sessionId: string): Extract<SessionOwner, "desktop" | "android"> {
-    const events = this.replay(sessionId, 0).events;
-    const owner = events
-      .toReversed()
-      .find((event) => event.type === "SessionReady" || event.type === "SessionOwnerChanged");
-    const value = owner?.payload.owner;
+    this.session(sessionId);
+    const value = latestSessionOwner(this.database, sessionId);
     if (value !== "desktop" && value !== "android")
       throw new Error("Session is not owned by an authenticated client");
     return value;
@@ -6414,29 +6428,17 @@ export class Ledger {
     sessionId: string,
     taskId: string,
   ): { requestId: string; kind: "question" | "approval" } | null {
-    const event = this.replay(sessionId, 0)
-      .events.toReversed()
-      .find(
-        (candidate) =>
-          candidate.taskId === taskId &&
-          (candidate.type === "TaskQuestion" || candidate.type === "TaskApprovalRequired"),
-      );
-    if (!event) return null;
-    const requestId =
-      event.type === "TaskQuestion"
-        ? event.payload.questionId
-        : event.type === "TaskApprovalRequired"
-          ? event.payload.approvalId
-          : undefined;
-    if (!requestId) return null;
+    this.session(sessionId);
+    const request = projectPendingTaskRequest(this.database, sessionId, taskId);
+    if (!request) return null;
     const action = this.database
       .query<{ command_id: string }, [string, string, string]>(`
         SELECT command_id FROM operator_actions
         WHERE session_id = ? AND task_id = ? AND request_id = ? LIMIT 1
       `)
-      .get(sessionId, taskId, requestId);
+      .get(sessionId, taskId, request.requestId);
     if (action) return null;
-    return { requestId, kind: event.type === "TaskQuestion" ? "question" : "approval" };
+    return request;
   }
 
   private session(sessionId: string): SessionRow {
