@@ -252,6 +252,7 @@ interface InterruptableProcess {
 export function installInterruptedCleanup(
   cleanup: () => Promise<void>,
   runtime: InterruptableProcess = process,
+  onInterruption?: () => void,
 ): () => void {
   let handlingInterruption = false;
   const dispose = () => {
@@ -261,6 +262,7 @@ export function installInterruptedCleanup(
   const handleInterruption = (exitCode: number) => {
     if (handlingInterruption) return;
     handlingInterruption = true;
+    onInterruption?.();
     void cleanup().finally(() => {
       dispose();
       runtime.exitCode = exitCode;
@@ -272,6 +274,10 @@ export function installInterruptedCleanup(
   runtime.once("SIGINT", onSigint);
   runtime.once("SIGTERM", onSigterm);
   return dispose;
+}
+
+export function throwIfInterrupted(interrupted: boolean): void {
+  if (interrupted) throw new Error("production integration interrupted");
 }
 
 async function runCommand(
@@ -441,21 +447,28 @@ async function run(): Promise<ProductionArtifactProof> {
   let before: LocalFallbackState | undefined;
   let during: LocalFallbackState | undefined;
   let runError: unknown;
-  const disposeInterruptedCleanup = installInterruptedCleanup(async () => {
-    await runAllCleanupActions([
-      async () => {
-        if (child) await stopExactProcessGroup(child);
-      },
-      async () => {
-        if (buildChild) await stopExactProcessGroup(buildChild);
-      },
-      () => rm(temporaryRoot, { recursive: true, force: true }),
-      () => rm(stagedRoot, { recursive: true, force: true }),
-    ]);
-  });
-
+  let interrupted = false;
+  const disposeInterruptedCleanup = installInterruptedCleanup(
+    async () => {
+      await runAllCleanupActions([
+        async () => {
+          if (child) await stopExactProcessGroup(child);
+        },
+        async () => {
+          if (buildChild) await stopExactProcessGroup(buildChild);
+        },
+        () => rm(temporaryRoot, { recursive: true, force: true }),
+        () => rm(stagedRoot, { recursive: true, force: true }),
+      ]);
+    },
+    process,
+    () => {
+      interrupted = true;
+    },
+  );
   try {
     try {
+      throwIfInterrupted(interrupted);
       const buildEnvironment = environmentWithoutProductionSecrets(process.env);
       buildEnvironment.EWC_NATIVE_ARTIFACT = inputs.nativeArtifact;
       await runCommand(
@@ -463,6 +476,7 @@ async function run(): Promise<ProductionArtifactProof> {
         ["run", "release:build", "--version", "0.1.0-saga-integration", "--output", stagedRoot],
         { cwd: projectRoot, env: buildEnvironment, onSpawn: (spawned) => (buildChild = spawned) },
       );
+      throwIfInterrupted(interrupted);
       before = await readLocalFallbackState();
       assertNoLocalFallback(before, "before launch");
 
@@ -472,6 +486,7 @@ async function run(): Promise<ProductionArtifactProof> {
       applicationEnvironment.OVERSEER_CONTROL_TOKEN = inputs.controlToken;
       const log = openSync(logPath, "w", 0o600);
       try {
+        throwIfInterrupted(interrupted);
         child = spawn(
           executable,
           [

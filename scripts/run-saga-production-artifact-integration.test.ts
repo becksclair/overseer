@@ -12,6 +12,7 @@ import {
   sanitizedProductionProof,
   SAGA_PRODUCTION_ARTIFACT_OPT_IN,
   stopProcessGroupById,
+  throwIfInterrupted,
 } from "./run-saga-production-artifact-integration";
 
 const completeEnvironment = {
@@ -185,8 +186,10 @@ describe("Saga production artifact integration", () => {
     const attempted: string[] = [];
     let exitCode: number | undefined;
     let exited = false;
+    let interrupted = false;
     const dispose = installInterruptedCleanup(
       async () => {
+        expect(interrupted).toBe(true);
         await runAllCleanupActions([
           async () => {
             attempted.push("artifact-group");
@@ -216,6 +219,9 @@ describe("Saga production artifact integration", () => {
           return undefined as never;
         },
       },
+      () => {
+        interrupted = true;
+      },
     );
     listeners.get("SIGTERM")?.();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -223,6 +229,7 @@ describe("Saga production artifact integration", () => {
     expect(exitCode).toBe(143);
     expect(exited).toBe(true);
     expect(listeners).toHaveLength(0);
+    expect(() => throwIfInterrupted(interrupted)).toThrow("production integration interrupted");
     dispose();
   });
 });
