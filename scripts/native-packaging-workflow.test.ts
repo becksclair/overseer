@@ -106,6 +106,12 @@ describe("native package release workflow", () => {
     expect(workflow).toContain("--checksum-artifact dist/native/release/overseer-release-key.asc");
     expect(workflow).toContain("overseer-native-provenance.json overseer-release-key.asc; do");
     expect(workflow).toContain("committed Debian public key fingerprint mismatch");
+    expect(workflow).toContain("gpg --batch --import dist/native/release/overseer-release-key.asc");
+    expect(workflow).toContain(
+      'gpg --batch --verify "$readback/existing" "dist/native/release/${name%.asc}"',
+    );
+    expect(workflow).toContain('gpg --batch --verify "$readback/$name" "$readback/${name%.asc}"');
+    expect(workflow).toContain('if [[ "$name" == *.asc && "$name" != overseer-release-key.asc ]]');
     expect(workflow).not.toContain("aptly");
     expect(workflow).not.toContain("reprepro");
     expect(workflow).not.toContain("apt-ftparchive");

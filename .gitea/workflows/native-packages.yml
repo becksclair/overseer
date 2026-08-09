@@ -226,15 +226,23 @@ jobs:
           set -Eeuo pipefail
           test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
           base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer-native/${SOURCE_COMMIT}"
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d "${RUNNER_TEMP}/overseer-debian-verification.XXXXXX")
           readback=$(mktemp -d "${RUNNER_TEMP}/overseer-native-readback.XXXXXX")
-          trap 'rm -rf -- "$readback"' EXIT
+          trap 'rm -rf -- "$GNUPGHOME" "$readback"' EXIT
+          chmod 0700 "$GNUPGHOME"
+          gpg --batch --import dist/native/release/overseer-release-key.asc
           for name in "$DEBIAN_PACKAGE" "$DEBIAN_PACKAGE.asc" SHA256SUMS SHA256SUMS.asc overseer-native-provenance.json overseer-release-key.asc; do
             source="dist/native/release/$name"
             status=$(curl --silent --show-error --retry 3 --retry-all-errors \
               -H "Authorization: token $PACKAGE_TOKEN" -w '%{http_code}' \
               -o "$readback/existing" "$base/$name")
             if [[ "$status" == 200 ]]; then
-              cmp -- "$source" "$readback/existing"
+              if [[ "$name" == *.asc && "$name" != overseer-release-key.asc ]]; then
+                gpg --batch --verify "$readback/existing" "dist/native/release/${name%.asc}"
+              else
+                cmp -- "$source" "$readback/existing"
+              fi
             elif [[ "$status" == 404 ]]; then
               curl --fail-with-body --retry 3 --retry-all-errors -X PUT \
                 -H "Authorization: token $PACKAGE_TOKEN" --upload-file "$source" "$base/$name"
@@ -244,7 +252,11 @@ jobs:
             fi
             curl --fail-with-body --retry 3 --retry-all-errors \
               -H "Authorization: token $PACKAGE_TOKEN" "$base/$name" -o "$readback/$name"
-            cmp -- "$source" "$readback/$name"
+            if [[ "$name" == *.asc && "$name" != overseer-release-key.asc ]]; then
+              gpg --batch --verify "$readback/$name" "$readback/${name%.asc}"
+            else
+              cmp -- "$source" "$readback/$name"
+            fi
           done
           (cd "$readback" && sha256sum -c SHA256SUMS)
 
