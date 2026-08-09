@@ -1,0 +1,24 @@
+# Maintainer: Heliasar
+pkgname=overseer
+pkgver=0.1.9
+pkgrel=1
+pkgdesc='Voice-first operator control desktop app and optional local daemon'
+arch=('x86_64')
+url='https://heliasar.com/projects/overseer/'
+license=('LicenseRef-proprietary')
+depends=(
+  'alsa-lib' 'at-spi2-core' 'bash' 'cairo' 'cups' 'dbus' 'expat' 'glib2' 'glibc' 'gtk3'
+  'hicolor-icon-theme'
+  'libdrm' 'libx11' 'libxcb' 'libxcomposite' 'libxdamage' 'libxext' 'libxfixes'
+  'libxkbcommon' 'libxrandr' 'mesa' 'nspr' 'nss' 'pango' 'systemd-libs'
+)
+optdepends=('xdg-utils: open links with the desktop default handler')
+options=('!debug' '!strip' '!emptydirs')
+source=()
+sha256sums=()
+
+package() {
+  : "${OVERSEER_RELEASE_ROOT:?OVERSEER_RELEASE_ROOT must name the validated package root}"
+  [[ -d "$OVERSEER_RELEASE_ROOT/usr/lib/overseer" ]] || return 1
+  cp -a -- "$OVERSEER_RELEASE_ROOT/." "$pkgdir/"
+}

@@ -19,6 +19,7 @@ import {
   INPUT_REGION_DEPENDENCY_COMMIT,
   stageLinuxRelease,
 } from "./stage-linux-release";
+import { validateNativePackageRoot } from "./native-package-contract.ts";
 
 const temporaryPaths: string[] = [];
 
@@ -68,8 +69,9 @@ async function fixture() {
   await chmod(join(electronRuntime, "electron"), 0o755);
   const projectMetadata = join(import.meta.dir, "../packaging/linux");
   await Promise.all(
-    ["com.heliasar.overseer.desktop", "com.heliasar.overseer.metainfo.xml"].map(async (name) =>
-      writeFile(join(metadataRoot, name), await readFile(join(projectMetadata, name))),
+    ["com.heliasar.overseer.desktop", "com.heliasar.overseer.metainfo.xml", "LICENSE"].map(
+      async (name) =>
+        writeFile(join(metadataRoot, name), await readFile(join(projectMetadata, name))),
     ),
   );
   const inputRegionInspection = {
@@ -78,8 +80,9 @@ async function fixture() {
       .update(await readFile(files.inputRegionNative))
       .digest("hex"),
     electronVersion: "42.3.0" as const,
-    minimumGlibc: null,
-    publicationReady: false as const,
+    producerMinimumGlibc: null,
+    producerPublicationReady: false as const,
+    highestObservedGlibcVersion: "2.34",
   };
   return { root, electronRuntime, metadataRoot, personasRoot, inputRegionInspection, ...files };
 }
@@ -111,12 +114,31 @@ describe("stageLinuxRelease", () => {
     const input = await fixture();
     const output = join(import.meta.dir, "../dist/release/test-stage");
     temporaryPaths.push(output);
-    await stageLinuxRelease({ ...input, output, version: "0.1.0" });
+    const nativeRelease = {
+      version: "0.1.0",
+      releaseTag: "v0.1.0",
+      sourceCommit: "0123456789abcdef0123456789abcdef01234567",
+      packageRelease: 1,
+    };
+    const inputRegionReleaseAttestation = {
+      schemaVersion: 1 as const,
+      ...input.inputRegionInspection,
+      minimumPackageGlibc: "2.36",
+      consumerValidated: true as const,
+      evidence: ["test-runtime-evidence"],
+    };
+    await stageLinuxRelease({
+      ...input,
+      inputRegionReleaseAttestation,
+      output,
+      version: "0.1.0",
+      nativeRelease,
+    });
 
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/release.json"), "utf8")),
     ).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: 2,
       appId: "com.heliasar.overseer",
       version: "0.1.0",
       layout: "linux-package-root",
@@ -124,9 +146,12 @@ describe("stageLinuxRelease", () => {
         dependencyCommit: "b3f34aa29b0cb2323c135792ccd2117b7405b86f",
         artifactSha256: input.inputRegionInspection.artifactSha256,
         electronVersion: "42.3.0",
-        minimumGlibc: null,
-        publicationReady: false,
+        producerMinimumGlibc: null,
+        producerPublicationReady: false,
+        highestObservedGlibcVersion: "2.34",
+        releaseAttestation: inputRegionReleaseAttestation,
       },
+      nativePackage: nativeRelease,
     });
     expect(
       JSON.parse(await readFile(join(output, "usr/lib/overseer/app/package.json"), "utf8")),
@@ -141,6 +166,7 @@ describe("stageLinuxRelease", () => {
     expect(launcher).toContain("OVERSEER_CONTROL_TOKEN");
     expect(launcher).toContain("OVERSEER_RUNTIME_ENVIRONMENT=production");
     expect((await stat(join(output, "usr/bin/overseer"))).mode & 0o111).toBe(0o111);
+    expect(await readlink(join(output, "usr/bin/overseerd"))).toBe("../lib/overseer/overseerd");
     expect((await stat(join(output, "usr/lib/overseer/overseerd"))).mode & 0o111).toBe(0o111);
     expect((await stat(join(output, "usr/lib/overseer/electron/overseer"))).mode & 0o111).toBe(
       0o111,
@@ -166,6 +192,9 @@ describe("stageLinuxRelease", () => {
         "utf8",
       ),
     ).toContain("fixture:");
+    await expect(validateNativePackageRoot(output, nativeRelease)).resolves.toMatchObject(
+      nativeRelease,
+    );
     expect(
       await readFile(join(output, "usr/lib/overseer/app/dist/desktop-app.css"), "utf8"),
     ).toContain("fixture:");
@@ -245,6 +274,25 @@ describe("stageLinuxRelease", () => {
         version: "0.1.0",
       }),
     ).rejects.toThrow("input-region inspection compatibility metadata is invalid");
+  });
+
+  test("rejects native publication without the exact consumer attestation", async () => {
+    const input = await fixture();
+    const output = join(import.meta.dir, "../dist/release/test-stage-unready-native");
+    temporaryPaths.push(output);
+    await expect(
+      stageLinuxRelease({
+        ...input,
+        output,
+        version: "0.1.0",
+        nativeRelease: {
+          version: "0.1.0",
+          releaseTag: "v0.1.0",
+          sourceCommit: "0123456789abcdef0123456789abcdef01234567",
+          packageRelease: 1,
+        },
+      }),
+    ).rejects.toThrow("native release requires an input-region consumer attestation");
   });
 
   test("rejects invalid versions before replacing an existing output", async () => {

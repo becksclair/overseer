@@ -1,8 +1,7 @@
 # Desktop packaging foundation
 
-The first packaging slice defines one unsigned Linux package-root payload. It does not install,
-enable, sign, publish, or run anything, and it does not define Flatpak runtime or daemon-mode
-behavior.
+The packaging foundation defines one unsigned Linux package-root payload shared by Flatpak, Arch,
+and Debian wrappers. Local staging does not install, enable, sign, publish, or run anything.
 
 ## Staged contract
 
@@ -13,6 +12,7 @@ input for later Arch, Debian, and RPM recipes:
 
 ```text
 usr/bin/overseer
+usr/bin/overseerd -> ../lib/overseer/overseerd
 usr/lib/overseer/
   app/
   electron/
@@ -22,16 +22,16 @@ usr/share/applications/com.heliasar.overseer.desktop
 usr/share/metainfo/com.heliasar.overseer.metainfo.xml
 ```
 
-`usr/lib/overseer/release.json` records schema version 1, application ID
-`com.heliasar.overseer`, the explicit release version, and the `linux-package-root` layout. Package
-recipes must preserve this tree and may add only format-owned metadata. Native-format build,
-install, run, update, uninstall, signing, and publication tasks remain absent; the Flatpak adapter
-below is the first format-specific lane.
+`usr/lib/overseer/release.json` records schema version 2, application ID
+`com.heliasar.overseer`, the explicit release version, and the `linux-package-root` layout. A native
+release build additionally records the strict tag, full source commit, package release, and a
+SHA-256 digest over payload paths, file bytes, modes, and symlink targets. Both native wrappers
+preserve that same tree and add only format-owned metadata. See [Native Linux packages](../native-linux-packages.md)
+for build, validation, signing, publication, update, and rollback ownership.
 
-The daemon binary is package input, but no systemd user unit is shipped yet. The current daemon's
-release environment, credential/enrollment ownership, and production endpoint defaults belong to
-later runtime and security slices; a unit cannot be enabled safely before those contracts are
-frozen. Desktop runtime, tray, package-root, hicolor installation, Flatpak metadata, and Android
+The daemon binary and `/usr/bin/overseerd` command are package input, but no systemd unit,
+maintainer hook, or other activation mechanism is shipped. It remains inactive until the user
+explicitly runs it. Desktop runtime, tray, package-root, hicolor installation, Flatpak metadata, and Android
 launcher resources now derive from the canonical transparent orb asset at
 `assets/branding/overseer-orb-icon.png`. AppStream metadata uses the approved canonical public
 homepage at `https://heliasar.com/projects/overseer/`.
@@ -71,5 +71,5 @@ and is never exposed to renderer JavaScript.
 The build stages the canonical orb asset into the Electron runtime and the standard hicolor icon
 location; the Flatpak manifest installs that staged icon. Android keeps generated density-specific
 legacy, round, and adaptive-foreground resources from the same centered, near-unpadded source.
-Public distribution, Flathub, signing, update infrastructure, and optional native companion mode
-remain separate work.
+Public distribution and Flathub remain separate work. Native distribution is limited to the
+private pacman lane and the signed standalone Debian download described above.

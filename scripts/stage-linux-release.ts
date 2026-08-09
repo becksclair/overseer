@@ -16,9 +16,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
+import {
+  computeNativePayloadSha256,
+  INPUT_REGION_DEPENDENCY_COMMIT,
+  type InputRegionReleaseAttestation,
+  type NativeReleaseIdentity,
+  validateNativeReleaseIdentity,
+} from "./native-package-contract.ts";
+import inputRegionReleaseAttestation from "../packaging/linux/input-region-release-attestation.json";
 
 const APP_ID = "com.heliasar.overseer";
-export const INPUT_REGION_DEPENDENCY_COMMIT = "b3f34aa29b0cb2323c135792ccd2117b7405b86f";
+export { INPUT_REGION_DEPENDENCY_COMMIT } from "./native-package-contract.ts";
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
@@ -48,15 +56,52 @@ export interface LinuxReleaseInputs {
   electronRuntime: string;
   inputRegionNative: string;
   inputRegionInspection: InputRegionInspection;
+  inputRegionReleaseAttestation?: InputRegionReleaseAttestation;
   metadataRoot: string;
+  nativeRelease?: NativeReleaseIdentity;
 }
 
 export interface InputRegionInspection {
   dependencyCommit: string;
   artifactSha256: string;
   electronVersion: "42.3.0";
-  minimumGlibc: null;
-  publicationReady: false;
+  producerMinimumGlibc: string | null;
+  producerPublicationReady: boolean;
+  highestObservedGlibcVersion: string;
+}
+
+function glibcParts(version: string): [number, number] {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+  if (!match) throw new Error("input-region compatibility version is invalid");
+  return [Number(match[1]), Number(match[2])];
+}
+
+function compareGlibc(left: string, right: string): number {
+  const [leftMajor, leftMinor] = glibcParts(left);
+  const [rightMajor, rightMinor] = glibcParts(right);
+  return leftMajor - rightMajor || leftMinor - rightMinor;
+}
+
+export function verifyInputRegionReleaseAttestation(
+  inspection: InputRegionInspection,
+  attestation: InputRegionReleaseAttestation,
+): void {
+  if (
+    attestation.schemaVersion !== 1 ||
+    attestation.consumerValidated !== true ||
+    attestation.dependencyCommit !== inspection.dependencyCommit ||
+    attestation.artifactSha256 !== inspection.artifactSha256 ||
+    attestation.electronVersion !== inspection.electronVersion ||
+    attestation.highestObservedGlibcVersion !== inspection.highestObservedGlibcVersion ||
+    !Array.isArray(attestation.evidence) ||
+    attestation.evidence.length === 0 ||
+    attestation.evidence.some((entry) => typeof entry !== "string" || !entry)
+  )
+    throw new Error(
+      "native release input-region attestation does not match the inspected artifact",
+    );
+  if (compareGlibc(attestation.highestObservedGlibcVersion, attestation.minimumPackageGlibc) > 0)
+    throw new Error("native release input-region artifact exceeds the package glibc baseline");
 }
 
 async function verifyInputRegionInspection(
@@ -71,12 +116,14 @@ async function verifyInputRegionInspection(
     throw new Error(
       "input-region inspection dependency commit does not match the consumer snapshot",
     );
+  if (inspection.electronVersion !== "42.3.0")
+    throw new Error("input-region inspection compatibility metadata is invalid");
   if (
-    inspection.electronVersion !== "42.3.0" ||
-    inspection.minimumGlibc !== null ||
-    inspection.publicationReady !== false
+    inspection.producerMinimumGlibc !== null &&
+    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(inspection.producerMinimumGlibc)
   )
     throw new Error("input-region inspection compatibility metadata is invalid");
+  glibcParts(inspection.highestObservedGlibcVersion);
   return bytes;
 }
 
@@ -123,6 +170,17 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
   if (!isReleaseVersion(inputs.version)) {
     throw new Error(`release version must be SemVer: ${inputs.version}`);
   }
+  if (inputs.nativeRelease) {
+    validateNativeReleaseIdentity(inputs.nativeRelease);
+    if (inputs.nativeRelease.version !== inputs.version)
+      throw new Error("native release identity version must match the staged payload");
+    if (!inputs.inputRegionReleaseAttestation)
+      throw new Error("native release requires an input-region consumer attestation");
+    verifyInputRegionReleaseAttestation(
+      inputs.inputRegionInspection,
+      inputs.inputRegionReleaseAttestation,
+    );
+  }
   await Promise.all([
     requireFile(inputs.desktopMain, "desktop main bundle"),
     requireFile(inputs.preload, "desktop preload"),
@@ -145,6 +203,7 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
     requireFile(inputs.inputRegionNative, "Electron Wayland Clickthrough native artifact"),
     requireFile(join(inputs.metadataRoot, `${APP_ID}.desktop`), "desktop entry"),
     requireFile(join(inputs.metadataRoot, `${APP_ID}.metainfo.xml`), "AppStream metadata"),
+    requireFile(join(inputs.metadataRoot, "LICENSE"), "package license"),
   ]);
   const inputRegionNativeBytes = await verifyInputRegionInspection(
     inputs.inputRegionNative,
@@ -184,11 +243,13 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       recursive: true,
       force: true,
       preserveTimestamps: false,
+      verbatimSymlinks: true,
     });
     await cp(inputs.electronRuntime, join(libRoot, "electron"), {
       recursive: true,
       force: true,
       preserveTimestamps: false,
+      verbatimSymlinks: true,
     });
     await rename(join(libRoot, "electron/electron"), join(libRoot, "electron/overseer"));
     await mkdir(join(libRoot, "electron/resources"), { recursive: true });
@@ -218,6 +279,11 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       join(temporary, `usr/share/icons/hicolor/512x512/apps/${APP_ID}.png`),
       0o644,
     );
+    await copyFile(
+      join(inputs.metadataRoot, "LICENSE"),
+      join(temporary, "usr/share/licenses/overseer/LICENSE"),
+      0o644,
+    );
     await mkdir(join(temporary, "usr/bin"), { recursive: true });
     const launcherPath = join(temporary, "usr/bin/overseer");
     await writeFile(
@@ -226,18 +292,30 @@ export async function stageLinuxRelease(inputs: LinuxReleaseInputs) {
       { mode: 0o755 },
     );
     await chmod(launcherPath, 0o755);
+    await symlink("../lib/overseer/overseerd", join(temporary, "usr/bin/overseerd"));
+    const nativePackage = inputs.nativeRelease
+      ? {
+          schemaVersion: 1,
+          ...inputs.nativeRelease,
+          payloadSha256: await computeNativePayloadSha256(temporary),
+        }
+      : undefined;
     await writeFile(
       join(libRoot, "release.json"),
       `${JSON.stringify(
         {
-          schemaVersion: 1,
+          schemaVersion: 2,
           appId: APP_ID,
           version: inputs.version,
           layout: "linux-package-root",
           inputRegions: {
             ...inputs.inputRegionInspection,
+            ...(inputs.inputRegionReleaseAttestation
+              ? { releaseAttestation: inputs.inputRegionReleaseAttestation }
+              : {}),
             nativeResource: "electron-wayland-clickthrough.linux-x64-gnu.node",
           },
+          ...(nativePackage ? { nativePackage } : {}),
         },
         null,
         2,
@@ -276,6 +354,19 @@ export function assertCleanInputRegionDependency(status: string): void {
 async function buildAndStage(args: string[]) {
   const projectRoot = resolve(import.meta.dir, "..");
   const version = valueAfter(args, "--version");
+  const nativeFlags = ["--source-commit", "--release-tag", "--package-release"];
+  const nativeFlagCount = nativeFlags.filter((flag) => args.includes(flag)).length;
+  if (nativeFlagCount !== 0 && nativeFlagCount !== nativeFlags.length)
+    throw new Error("native release identity arguments must be supplied together");
+  const nativeRelease = nativeFlagCount
+    ? {
+        version,
+        sourceCommit: valueAfter(args, "--source-commit"),
+        releaseTag: valueAfter(args, "--release-tag"),
+        packageRelease: Number(valueAfter(args, "--package-release")),
+      }
+    : undefined;
+  if (nativeRelease) validateNativeReleaseIdentity(nativeRelease);
   const inputRegionNative = process.env.EWC_NATIVE_ARTIFACT;
   if (!inputRegionNative)
     throw new Error("EWC_NATIVE_ARTIFACT must name the inspected private native artifact");
@@ -303,9 +394,11 @@ async function buildAndStage(args: string[]) {
   const inspectionReport = JSON.parse(inspectionProcess.stdout.toString());
   if (
     inspectionReport?.kind !== "native-artifact-inspection" ||
-    inspectionReport?.metadata?.minimumGlibc !== null ||
-    inspectionReport?.metadata?.publicationReady !== false ||
-    !inspectionReport?.metadata?.electronVersions?.includes("42.3.0")
+    typeof inspectionReport?.metadata?.publicationReady !== "boolean" ||
+    (inspectionReport?.metadata?.minimumGlibc !== null &&
+      typeof inspectionReport?.metadata?.minimumGlibc !== "string") ||
+    !inspectionReport?.metadata?.electronVersions?.includes("42.3.0") ||
+    typeof inspectionReport?.elf?.highestObservedGlibcVersion !== "string"
   )
     throw new Error("input-region native inspection report is incompatible");
   const commitProcess = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
@@ -331,9 +424,12 @@ async function buildAndStage(args: string[]) {
     dependencyCommit,
     artifactSha256: createHash("sha256").update(inspectedNativeBytes).digest("hex"),
     electronVersion: "42.3.0",
-    minimumGlibc: null,
-    publicationReady: false,
+    producerMinimumGlibc: inspectionReport.metadata.minimumGlibc,
+    producerPublicationReady: inspectionReport.metadata.publicationReady,
+    highestObservedGlibcVersion: inspectionReport.elf.highestObservedGlibcVersion,
   };
+  const releaseAttestation = inputRegionReleaseAttestation as InputRegionReleaseAttestation;
+  if (nativeRelease) verifyInputRegionReleaseAttestation(inputRegionInspection, releaseAttestation);
   const output = resolve(
     projectRoot,
     args.includes("--output") ? valueAfter(args, "--output") : `dist/release/linux-x64-${version}`,
@@ -386,7 +482,9 @@ async function buildAndStage(args: string[]) {
       electronRuntime: join(projectRoot, "apps/desktop/node_modules/electron/dist"),
       inputRegionNative: inputRegionSnapshot,
       inputRegionInspection,
+      inputRegionReleaseAttestation: nativeRelease ? releaseAttestation : undefined,
       metadataRoot: join(projectRoot, "packaging/linux"),
+      nativeRelease,
     });
     const manifest = JSON.parse(
       await readFile(join(output, "usr/lib/overseer/release.json"), "utf8"),

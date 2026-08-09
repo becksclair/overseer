@@ -1,0 +1,78 @@
+import { describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
+const projectRoot = resolve(import.meta.dir, "..");
+
+describe("native package release workflow", () => {
+  test("keeps one package identity aligned across project and Arch metadata", async () => {
+    const packageJson = JSON.parse(await readFile(join("package.json"), "utf8")) as {
+      version: string;
+    };
+    const pkgbuild = await readFile(join("packaging/arch/PKGBUILD"), "utf8");
+    const srcinfo = await readFile(join("packaging/arch/.SRCINFO"), "utf8");
+    expect(pkgbuild).toContain("pkgname=overseer");
+    expect(pkgbuild).toContain(`pkgver=${packageJson.version}`);
+    expect(srcinfo).toContain("pkgname = overseer");
+    expect(srcinfo).toContain(`pkgver = ${packageJson.version}`);
+    expect(pkgbuild).not.toContain(".service");
+    expect(pkgbuild).not.toMatch(/^install=/m);
+  });
+
+  test("publishes Arch only after disposable installation and keeps signing host-owned", async () => {
+    const workflow = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+    const helper = await readFile(join("scripts/build-arch-package.sh"), "utf8");
+    expect(workflow).toContain('tags: ["v*"]');
+    expect(helper).toContain("pacman -U --noconfirm");
+    expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
+    expect(helper).toContain("typeof addon.bootstrapStatus");
+    expect(helper).toContain("pacman -Rns --noconfirm overseer");
+    expect(helper).toContain("! pacman -Q overseer");
+    expect(helper).toContain("pgrep -x overseerd");
+    expect(helper).toContain("archive.archlinux.org/repos/");
+    expect(helper.indexOf("release:native:validate")).toBeLessThan(
+      helper.indexOf('"$runtime" run'),
+    );
+    expect(workflow).toContain("Stream validated unsigned Arch artifact to Saga publisher");
+    expect(workflow.indexOf("scripts/build-arch-package.sh")).toBeLessThan(
+      workflow.indexOf("Stream validated unsigned Arch artifact to Saga publisher"),
+    );
+    expect(workflow).toContain("PACMAN_PUBLISH_SSH_COMMAND");
+    expect(workflow).toContain("PACMAN_PUBLISH_KNOWN_HOSTS");
+    expect(workflow).not.toContain("ssh-keyscan");
+    expect(workflow).not.toContain("bun.sh/install");
+    expect(workflow).toContain("951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f");
+    expect(workflow).not.toContain("repo-add");
+    expect(workflow).not.toContain("publish-pacman-repo.sh");
+    expect(workflow).not.toMatch(/gpg[^\n]*ARCH_PACKAGE/);
+    expect(workflow).toContain("input-region-release-attestation.json");
+    expect(workflow).toContain("input-region artifact identity mismatch");
+    expect(workflow).not.toContain("metadata?.publicationReady !== true");
+    expect(workflow).toContain('INSPECTION_JSON="$inspection" ATTESTATION_PATH="$attestation"');
+    expect(workflow).not.toContain('split("\\n---\\n")');
+    expect(workflow).toContain("--clear-groups /usr/bin/overseer -e");
+    expect(workflow).toContain("typeof addon.setInputRegion");
+    expect(workflow).toContain("apt-get purge -y overseer");
+    expect(workflow).toContain("! dpkg-query -W overseer");
+    expect(workflow).toMatch(/debian@sha256:[0-9a-f]{64}/);
+    expect(workflow).toMatch(/ubuntu@sha256:[0-9a-f]{64}/);
+  });
+
+  test("keeps Debian a signed standalone download rather than an APT repository", async () => {
+    const workflow = await readFile(join(".gitea/workflows/native-packages.yml"), "utf8");
+    const docs = await readFile(join("docs/native-linux-packages.md"), "utf8");
+    expect(workflow).toContain("--detach-sign");
+    expect(workflow).toContain("overseer-native-provenance.json");
+    expect(workflow).not.toContain("aptly");
+    expect(workflow).not.toContain("reprepro");
+    expect(docs).toContain("There is no APT repository");
+    expect(docs).toContain("sudo apt install ./overseer_");
+    const control = await readFile(join("packaging/debian/control.in"), "utf8");
+    expect(control).toContain("libudev1");
+    expect(control).toContain("libgcc-s1");
+  });
+});
+
+function join(path: string): string {
+  return resolve(projectRoot, path);
+}

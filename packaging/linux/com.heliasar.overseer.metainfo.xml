@@ -14,6 +14,7 @@
   <url type="homepage">https://heliasar.com/projects/overseer/</url>
   <provides>
     <binary>overseer</binary>
+    <binary>overseerd</binary>
   </provides>
   <developer id="com.heliasar">
     <name>Heliasar</name>

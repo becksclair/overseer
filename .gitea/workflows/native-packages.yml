@@ -1,0 +1,251 @@
+name: Native Linux packages
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overseer-native-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-validate-publish:
+    runs-on: privileged-build
+    timeout-minutes: 90
+    env:
+      PACKAGE_RELEASE: "1"
+      EWC_COMMIT: b3f34aa29b0cb2323c135792ccd2117b7405b86f
+      CONTAINER_RUNTIME: ${{ vars.CONTAINER_RUNTIME }}
+      PACMAN_PUBLISH_HOST: ${{ vars.PACMAN_PUBLISH_HOST }}
+      PACMAN_PUBLISH_SSH_COMMAND: ${{ vars.PACMAN_PUBLISH_SSH_COMMAND }}
+      DEBIAN_RELEASE_SIGNING_FINGERPRINT: ${{ vars.DEBIAN_RELEASE_SIGNING_FINGERPRINT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable release identity
+        run: |
+          set -Eeuo pipefail
+          source_commit=$(git rev-parse HEAD)
+          tag_name=${GITHUB_REF_NAME}
+          [[ "$tag_name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'release tag must be strict vX.Y.Z' >&2; exit 1; }
+          project_version=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",$/\1/p' package.json | head -n 1)
+          [[ "${tag_name#v}" == "$project_version" ]] || { echo 'tag/project version mismatch' >&2; exit 1; }
+          arch_version=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          arch_release=$(sed -n 's/^pkgrel=//p' packaging/arch/PKGBUILD)
+          [[ "$arch_version" == "$project_version" && "$arch_release" == "$PACKAGE_RELEASE" ]] || { echo 'PKGBUILD identity mismatch' >&2; exit 1; }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$source_commit" FETCH_HEAD || { echo 'tag commit is not on main' >&2; exit 1; }
+          source_date_epoch=$(git show -s --format=%ct "$source_commit")
+          printf 'SOURCE_COMMIT=%s\nRELEASE_TAG=%s\nVERSION=%s\nSOURCE_DATE_EPOCH=%s\n' \
+            "$source_commit" "$tag_name" "$project_version" "$source_date_epoch" >> "$GITHUB_ENV"
+
+      - name: Install digest-verified Bun
+        run: |
+          set -Eeuo pipefail
+          bun_root=$(mktemp -d "${RUNNER_TEMP}/overseer-bun.XXXXXX")
+          curl --fail --location --silent --show-error \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-linux-x64.zip \
+            -o "$bun_root/bun-linux-x64.zip"
+          printf '%s  %s\n' \
+            951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f \
+            "$bun_root/bun-linux-x64.zip" | sha256sum -c -
+          unzip -q "$bun_root/bun-linux-x64.zip" -d "$bun_root"
+          test "$("$bun_root/bun-linux-x64/bun" --version)" = 1.3.14
+          echo "$bun_root/bun-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Check out pinned private input-region source
+        uses: actions/checkout@v4
+        with:
+          repository: bex/electron-wayland-clickthrough
+          ref: b3f34aa29b0cb2323c135792ccd2117b7405b86f
+          path: .release-inputs/electron-wayland-clickthrough
+          token: ${{ secrets.PRIVATE_DEPENDENCY_TOKEN }}
+          persist-credentials: false
+
+      - name: Build and inspect the pinned private native dependency
+        run: |
+          set -Eeuo pipefail
+          dependency=.release-inputs/electron-wayland-clickthrough
+          [[ "$(git -C "$dependency" rev-parse HEAD)" == "$EWC_COMMIT" ]]
+          bun install --cwd "$dependency" --frozen-lockfile
+          bun run --cwd "$dependency" build:native
+          inspection=$(bun run --cwd "$dependency" inspect:native)
+          attestation=packaging/linux/input-region-release-attestation.json
+          INSPECTION_JSON="$inspection" ATTESTATION_PATH="$attestation" bun -e '
+            const report = JSON.parse(process.env.INSPECTION_JSON);
+            const attestation = await Bun.file(process.env.ATTESTATION_PATH).json();
+            if (!report?.metadata?.electronVersions?.includes(attestation.electronVersion) || report?.elf?.highestObservedGlibcVersion !== attestation.highestObservedGlibcVersion || attestation?.dependencyCommit !== process.env.EWC_COMMIT || attestation?.consumerValidated !== true) process.exit(1);
+          '
+          test -z "$(git -C "$dependency" status --porcelain=v1 --untracked-files=all)"
+          artifact="$GITHUB_WORKSPACE/$dependency/packages/linux-x64-gnu/electron-wayland-clickthrough.linux-x64-gnu.node"
+          test -f "$artifact"
+          expected_sha=$(bun -e 'import attestation from "./packaging/linux/input-region-release-attestation.json"; process.stdout.write(attestation.artifactSha256)')
+          [[ "$(sha256sum "$artifact" | cut -d' ' -f1)" == "$expected_sha" ]] || { echo 'input-region artifact identity mismatch' >&2; exit 1; }
+          printf 'EWC_NATIVE_ARTIFACT=%s\n' "$artifact" >> "$GITHUB_ENV"
+
+      - name: Build and validate the canonical native payload twice
+        run: |
+          set -Eeuo pipefail
+          bun install --frozen-lockfile
+          for replica in a b; do
+            root="dist/release/native-$replica"
+            bun run release:build --version "$VERSION" --output "$root" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+              --package-release "$PACKAGE_RELEASE"
+            bun run release:native:validate --root "$root" --version "$VERSION" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+              --package-release "$PACKAGE_RELEASE"
+          done
+          diff --no-dereference --recursive --brief dist/release/native-a dist/release/native-b
+
+      - name: Build, install, and validate reproducible unsigned Arch packages
+        run: |
+          set -Eeuo pipefail
+          for replica in a b; do
+            scripts/build-arch-package.sh \
+              --root dist/release/native-a --output "dist/native/arch/$replica" \
+              --version "$VERSION" --release "$PACKAGE_RELEASE" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG"
+          done
+          arch_name="overseer-${VERSION}-${PACKAGE_RELEASE}-x86_64.pkg.tar.zst"
+          cmp -- "dist/native/arch/a/$arch_name" "dist/native/arch/b/$arch_name"
+          mkdir -p dist/native/release
+          cp -- "dist/native/arch/a/$arch_name" "dist/native/release/$arch_name"
+          printf 'ARCH_PACKAGE=%s\n' "$arch_name" >> "$GITHUB_ENV"
+
+      - name: Build and validate reproducible standalone Debian packages
+        run: |
+          set -Eeuo pipefail
+          deb_name="overseer_${VERSION}-${PACKAGE_RELEASE}_amd64.deb"
+          for replica in a b; do
+            SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" bun run package:debian:build \
+              --root dist/release/native-a --output "dist/native/debian/$replica/$deb_name" \
+              --version "$VERSION" --package-release "$PACKAGE_RELEASE" \
+              --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG"
+          done
+          cmp -- "dist/native/debian/a/$deb_name" "dist/native/debian/b/$deb_name"
+          cp -- "dist/native/debian/a/$deb_name" "dist/native/release/$deb_name"
+          for image in \
+            debian@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241 \
+            ubuntu@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90; do
+            "${CONTAINER_RUNTIME:-docker}" run --rm \
+              -e VERSION -e RELEASE_TAG -e SOURCE_COMMIT -e PACKAGE_RELEASE -e DEB_NAME="$deb_name" \
+              -v "$GITHUB_WORKSPACE/dist/native/release:/release:ro" "$image" bash -Eeuo pipefail -c '
+                apt-get update
+                apt-get install -y --no-install-recommends /release/"$DEB_NAME" desktop-file-utils appstream jq procps
+                test -z "$(pgrep -x overseerd || true)"
+                dpkg -V overseer
+                test -x /usr/bin/overseer
+                test -L /usr/bin/overseerd
+                test "$(readlink /usr/bin/overseerd)" = ../lib/overseer/overseerd
+                test "$(stat -c %a /usr/lib/overseer/electron/chrome-sandbox)" = 4755
+                install -d -o 65534 -g 65534 -m 0700 /tmp/overseer-electron-smoke
+                HOME=/tmp/overseer-electron-smoke ELECTRON_RUN_AS_NODE=1 \
+                  OVERSEER_CONTROL_TOKEN=package-validation setpriv --reuid=65534 --regid=65534 \
+                  --clear-groups /usr/bin/overseer -e \
+                  "const addon=require(\"/usr/lib/overseer/electron/resources/electron-wayland-clickthrough.linux-x64-gnu.node\"); if(process.versions.electron!==\"42.3.0\"||typeof addon.bootstrapStatus!==\"function\"||typeof addon.setInputRegion!==\"function\") process.exit(1)"
+                desktop-file-validate /usr/share/applications/com.heliasar.overseer.desktop
+                appstreamcli validate --no-net /usr/share/metainfo/com.heliasar.overseer.metainfo.xml
+                test ! -e /usr/lib/systemd/system/overseerd.service
+                test ! -e /etc/systemd/system/overseerd.service
+                jq -e --arg version "$VERSION" --arg tag "$RELEASE_TAG" --arg commit "$SOURCE_COMMIT" --argjson release "$PACKAGE_RELEASE" \
+                  ".nativePackage.version == \$version and .nativePackage.releaseTag == \$tag and .nativePackage.sourceCommit == \$commit and .nativePackage.packageRelease == \$release" \
+                  /usr/lib/overseer/release.json >/dev/null
+                apt-get purge -y overseer
+                ! dpkg-query -W overseer
+                test ! -e /usr/bin/overseer
+                test ! -e /usr/bin/overseerd
+                test ! -e /usr/lib/overseer
+              '
+          done
+          printf 'DEBIAN_PACKAGE=%s\n' "$deb_name" >> "$GITHUB_ENV"
+
+      - name: Write checksums and source provenance
+        run: |
+          set -Eeuo pipefail
+          bun run package:native:metadata \
+            --root dist/release/native-a --output dist/native/release \
+            --version "$VERSION" --package-release "$PACKAGE_RELEASE" \
+            --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
+            --artifact "dist/native/release/$ARCH_PACKAGE" \
+            --artifact "dist/native/release/$DEBIAN_PACKAGE" \
+            --checksum-artifact "dist/native/release/$DEBIAN_PACKAGE"
+          (cd dist/native/release && sha256sum -c SHA256SUMS)
+
+      - name: Sign the standalone Debian release files
+        env:
+          DEBIAN_RELEASE_SIGNING_KEY: ${{ secrets.DEBIAN_RELEASE_SIGNING_KEY }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$DEBIAN_RELEASE_SIGNING_KEY" || { echo 'DEBIAN_RELEASE_SIGNING_KEY is required' >&2; exit 1; }
+          [[ "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" =~ ^[0-9A-F]{40}$ ]] || { echo 'DEBIAN_RELEASE_SIGNING_FINGERPRINT must be a full uppercase fingerprint' >&2; exit 1; }
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d "${RUNNER_TEMP}/overseer-debian-signing.XXXXXX")
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          chmod 0700 "$GNUPGHOME"
+          printf '%s' "$DEBIAN_RELEASE_SIGNING_KEY" | gpg --batch --import
+          actual=$(gpg --batch --with-colons --fingerprint "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" | awk -F: '$1 == "fpr" { print $10; exit }')
+          [[ "$actual" == "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" ]] || { echo 'Debian signing key fingerprint mismatch' >&2; exit 1; }
+          for file in "$DEBIAN_PACKAGE" SHA256SUMS; do
+            gpg --batch --yes --armor --local-user "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" \
+              --detach-sign "dist/native/release/$file"
+            gpg --batch --verify "dist/native/release/$file.asc" "dist/native/release/$file"
+          done
+
+      - name: Publish immutable standalone Debian artifacts
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACKAGE_TOKEN" || { echo 'PACKAGE_TOKEN is required' >&2; exit 1; }
+          base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer-native/${SOURCE_COMMIT}"
+          readback=$(mktemp -d "${RUNNER_TEMP}/overseer-native-readback.XXXXXX")
+          trap 'rm -rf -- "$readback"' EXIT
+          for name in "$DEBIAN_PACKAGE" "$DEBIAN_PACKAGE.asc" SHA256SUMS SHA256SUMS.asc overseer-native-provenance.json; do
+            source="dist/native/release/$name"
+            status=$(curl --silent --show-error --retry 3 --retry-all-errors \
+              -H "Authorization: token $PACKAGE_TOKEN" -w '%{http_code}' \
+              -o "$readback/existing" "$base/$name")
+            if [[ "$status" == 200 ]]; then
+              cmp -- "$source" "$readback/existing"
+            elif [[ "$status" == 404 ]]; then
+              curl --fail-with-body --retry 3 --retry-all-errors -X PUT \
+                -H "Authorization: token $PACKAGE_TOKEN" --upload-file "$source" "$base/$name"
+            else
+              echo "unexpected Generic Package preflight status for $name: $status" >&2
+              exit 1
+            fi
+            curl --fail-with-body --retry 3 --retry-all-errors \
+              -H "Authorization: token $PACKAGE_TOKEN" "$base/$name" -o "$readback/$name"
+            cmp -- "$source" "$readback/$name"
+          done
+          (cd "$readback" && sha256sum -c SHA256SUMS)
+
+      - name: Stream validated unsigned Arch artifact to Saga publisher
+        env:
+          PACMAN_PUBLISH_SSH_KEY: ${{ secrets.PACMAN_PUBLISH_SSH_KEY }}
+          PACMAN_PUBLISH_KNOWN_HOSTS: ${{ secrets.PACMAN_PUBLISH_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$PACMAN_PUBLISH_HOST" || { echo 'PACMAN_PUBLISH_HOST is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_SSH_COMMAND" || { echo 'PACMAN_PUBLISH_SSH_COMMAND is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_SSH_KEY" || { echo 'PACMAN_PUBLISH_SSH_KEY is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_KNOWN_HOSTS" || { echo 'PACMAN_PUBLISH_KNOWN_HOSTS is required' >&2; exit 1; }
+          ssh_dir=$(mktemp -d "${RUNNER_TEMP}/overseer-pacman-publish.XXXXXX")
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$PACMAN_PUBLISH_SSH_KEY" > "$ssh_dir/key"
+          chmod 0600 "$ssh_dir/key"
+          host_for_scan=${PACMAN_PUBLISH_HOST#*@}
+          printf '%s\n' "$PACMAN_PUBLISH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 0600 "$ssh_dir/known_hosts"
+          ssh-keygen -F "$host_for_scan" -f "$ssh_dir/known_hosts" >/dev/null || { echo 'pinned known_hosts does not contain PACMAN_PUBLISH_HOST' >&2; exit 1; }
+          tar -C dist/native/release -cf - "$ARCH_PACKAGE" | \
+            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+              "$PACMAN_PUBLISH_HOST" "$PACMAN_PUBLISH_SSH_COMMAND"
