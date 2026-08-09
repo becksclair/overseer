@@ -100,6 +100,11 @@ export type OperatorRuntimeOptions = Omit<
     closeCall(voiceSessionId: string): void;
     closeAll(): void;
   };
+  productionCodingLeases?: {
+    claim(credential: string, voiceSessionId: string): Promise<void>;
+    bind(credential: string, voiceSessionId: string, opencodeSessionId: string): Promise<void>;
+    rollback(credential: string, voiceSessionId: string, opencodeSessionId?: string): Promise<void>;
+  };
 };
 
 const operatorPersona = (snapshot: PersonaSnapshot): OperatorPersona => ({
@@ -601,44 +606,82 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     if (session.mode === "start") {
-      const settings = ledger.defaultSettings().settings;
-      const persona = ledger.personaPackage(settings.persona_id);
-      const operator = await options.operators.create(
-        session.sessionId,
-        1,
-        settings.operator.thinking_effort,
-        operatorPersona(persona),
-      );
-      const expected = stableOperatorTarget(
-        options.operators.directory,
-        operator.target.sessionID,
-        options.operators.profile,
-        settings.operator.thinking_effort,
-      );
-      if (
-        operator.target.directory !== expected.directory ||
-        operator.target.agent !== expected.agent ||
-        operator.target.model.providerID !== expected.model.providerID ||
-        operator.target.model.modelID !== expected.model.modelID ||
-        operator.target.model.variant !== expected.model.variant
-      ) {
-        await options.operators.discard(operator);
-        throw new Error("Created OpenCode operator does not match the selected settings");
+      const leaseCredential = session.productionCodingLease;
+      let operator: OpenCodeOperatorInterface | undefined;
+      let binding: OperatorBinding | undefined;
+      let leaseClaimed = false;
+      try {
+        if (leaseCredential) {
+          if (!options.productionCodingLeases)
+            throw new Error("Production coding acceptance is unavailable");
+          await options.productionCodingLeases.claim(leaseCredential, session.sessionId);
+          leaseClaimed = true;
+        }
+        const settings = ledger.defaultSettings().settings;
+        const persona = ledger.personaPackage(settings.persona_id);
+        operator = await options.operators.create(
+          session.sessionId,
+          1,
+          settings.operator.thinking_effort,
+          operatorPersona(persona),
+        );
+        const expected = stableOperatorTarget(
+          options.operators.directory,
+          operator.target.sessionID,
+          options.operators.profile,
+          settings.operator.thinking_effort,
+        );
+        if (
+          operator.target.directory !== expected.directory ||
+          operator.target.agent !== expected.agent ||
+          operator.target.model.providerID !== expected.model.providerID ||
+          operator.target.model.modelID !== expected.model.modelID ||
+          operator.target.model.variant !== expected.model.variant
+        ) {
+          await options.operators.discard(operator);
+          throw new Error("Created OpenCode operator does not match the selected settings");
+        }
+        binding = bindingFromOperator(session.sessionId, operator);
+        if (leaseCredential)
+          await options.productionCodingLeases!.bind(
+            leaseCredential,
+            session.sessionId,
+            binding.opencodeSessionId,
+          );
+        const committedOperator = operator;
+        let committed = false;
+        return {
+          binding,
+          settings,
+          commit() {
+            sessionOperators.set(session.sessionId, committedOperator);
+            committed = true;
+          },
+          async rollback() {
+            if (leaseCredential)
+              await options.productionCodingLeases!.rollback(
+                leaseCredential,
+                session.sessionId,
+                binding!.opencodeSessionId,
+              );
+            if (!committed && ledger.operatorBindingOwner(binding!.opencodeSessionId) === undefined)
+              await options.operators.discard(committedOperator);
+          },
+        };
+      } catch (error) {
+        if (leaseCredential && leaseClaimed)
+          await options.productionCodingLeases!.rollback(
+            leaseCredential,
+            session.sessionId,
+            binding?.opencodeSessionId,
+          );
+        if (
+          operator &&
+          (!binding || ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
+        )
+          await options.operators.discard(operator).catch(() => undefined);
+        throw error;
       }
-      const binding = bindingFromOperator(session.sessionId, operator);
-      let committed = false;
-      return {
-        binding,
-        settings,
-        commit() {
-          sessionOperators.set(session.sessionId, operator);
-          committed = true;
-        },
-        async rollback() {
-          if (!committed && ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
-            await options.operators.discard(operator);
-        },
-      };
     }
     const binding = ledger.operatorBinding(session.sessionId);
     if (!binding) throw new Error(`Unknown session ${session.sessionId}`);

@@ -10,6 +10,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
 import { opencodeProjectDirectory, overseerProjectDirectory } from "./project-directory.ts";
+import { ProductionCodingLeaseStore } from "./production-coding-lease.ts";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -56,6 +57,10 @@ export async function main(): Promise<void> {
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  const productionCodingLeases = new ProductionCodingLeaseStore({
+    projectDirectory: directory,
+    statePath: `${ledgerPath}.production-coding-leases.json`,
+  });
   const token = required("OVERSEER_CONTROL_TOKEN");
   const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
   const acceptanceDelegationInstruction = process.env.OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION;
@@ -66,11 +71,27 @@ export async function main(): Promise<void> {
     apiKey: required("OPENAI_API_KEY"),
     async onFunctionCall(call) {
       if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
-      await handleOpenAiFunctionCall(
-        acceptanceDelegationInstruction && call.name === "delegate_to_operator"
-          ? { ...call, instruction: acceptanceDelegationInstruction }
-          : call,
-      );
+      const productionCodingInstruction =
+        call.name === "delegate_to_operator"
+          ? await productionCodingLeases.instructionFor(call.voiceSessionId)
+          : undefined;
+      try {
+        await handleOpenAiFunctionCall(
+          (productionCodingInstruction || acceptanceDelegationInstruction) &&
+            call.name === "delegate_to_operator"
+            ? {
+                ...call,
+                instruction: productionCodingInstruction ?? acceptanceDelegationInstruction,
+              }
+            : call,
+        );
+      } catch (error) {
+        if (productionCodingInstruction)
+          await productionCodingLeases.cancelInstructionDispatch(call.voiceSessionId);
+        throw error;
+      }
+      if (productionCodingInstruction)
+        await productionCodingLeases.markInstructionDispatched(call.voiceSessionId);
       if (traceSteering && call.name === "steer_operator")
         console.log("overseerd acceptance steer handled");
       if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {
@@ -109,6 +130,7 @@ export async function main(): Promise<void> {
     operators,
     openAiRealtime,
     ledger,
+    productionCodingLeases,
     hostname,
     port,
     authenticate: (request): boolean | AuthPrincipal => {
@@ -122,6 +144,30 @@ export async function main(): Promise<void> {
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    prepareProductionCodingLease: (runId) => productionCodingLeases.prepare(runId),
+    productionCodingLeaseStatus: async (credential) => {
+      const status = await productionCodingLeases.status(credential);
+      if (status.voiceSessionId && status.opencodeSessionId) {
+        const binding = ledger.operatorBinding(status.voiceSessionId);
+        if (binding && binding.opencodeSessionId !== status.opencodeSessionId)
+          throw new Error("Production coding lease OpenCode identity changed");
+      }
+      return status;
+    },
+    releaseProductionCodingLease: (credential) =>
+      productionCodingLeases.release(credential, ({ voiceSessionId, opencodeSessionId }) => {
+        const binding = ledger.operatorBinding(voiceSessionId);
+        if (binding)
+          throw new Error(
+            binding.opencodeSessionId === opencodeSessionId
+              ? "Production coding session must be deleted before fixture release"
+              : "Production coding lease OpenCode identity changed",
+          );
+        if (
+          ledger.sessionCatalog().sessions.some((session) => session.sessionId === voiceSessionId)
+        )
+          throw new Error("Production coding session history still exists");
+      }),
     createGeminiEphemeralToken,
     onError: () => console.error("overseerd background operation failed"),
   });

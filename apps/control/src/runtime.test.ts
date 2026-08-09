@@ -25,6 +25,98 @@ afterEach(() => {
     rmSync(path, { recursive: true, force: true });
 });
 
+describe("production coding lease runtime binding", () => {
+  test("claims the actual bootstrap session and binds the internally created OpenCode identity", async () => {
+    const manager = managerFor(new FakeOperator("opencode-owned"));
+    const calls: string[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      productionCodingLeases: {
+        async claim(credential, voiceSessionId) {
+          calls.push(`claim:${credential}:${voiceSessionId}`);
+        },
+        async bind(credential, voiceSessionId, opencodeSessionId) {
+          calls.push(`bind:${credential}:${voiceSessionId}:${opencodeSessionId}`);
+        },
+        async rollback(credential, voiceSessionId, opencodeSessionId) {
+          calls.push(`rollback:${credential}:${voiceSessionId}:${opencodeSessionId ?? "none"}`);
+        },
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      const credential = "lease-credential-with-at-least-thirty-two-characters";
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-owned",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+          productionCodingLease: credential,
+        }),
+      );
+      expect(await inbox.type("session")).toMatchObject({ sessionId: "voice-owned" });
+      expect(calls).toEqual([
+        `claim:${credential}:voice-owned`,
+        `bind:${credential}:voice-owned:opencode-owned`,
+      ]);
+      expect(runtime.ledger.operatorBinding("voice-owned")?.opencodeSessionId).toBe(
+        "opencode-owned",
+      );
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+    }
+  });
+
+  test("rolls back the exact claim and discards the provider session when binding fails", async () => {
+    const manager = managerFor(new FakeOperator("opencode-failed"));
+    const rollbacks: unknown[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      productionCodingLeases: {
+        async claim() {},
+        async bind() {
+          throw new Error("identity fence rejected");
+        },
+        async rollback(credential, voiceSessionId, opencodeSessionId) {
+          rollbacks.push({ credential, voiceSessionId, opencodeSessionId });
+        },
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      const credential = "lease-credential-with-at-least-thirty-two-characters";
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-failed",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+          productionCodingLease: credential,
+        }),
+      );
+      expect(await inbox.type("error")).toMatchObject({
+        error: { message: "identity fence rejected" },
+      });
+      expect(rollbacks).toEqual([
+        {
+          credential,
+          voiceSessionId: "voice-failed",
+          opencodeSessionId: "opencode-failed",
+        },
+      ]);
+      expect(manager.discarded).toEqual(["opencode-failed"]);
+      expect(runtime.ledger.operatorBinding("voice-failed")).toBeUndefined();
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+    }
+  });
+});
+
 function runtimeDatabasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
   runtimeTemporaryDirectories.push(directory);

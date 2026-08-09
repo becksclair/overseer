@@ -46,6 +46,14 @@ const voiceHarnessEnabled = process.argv.includes("--voice-harness");
 const voiceHarnessScenario = process.argv
   .find((argument) => argument.startsWith("--voice-scenario="))
   ?.slice(17);
+const productionCodingLease = process.env.OVERSEER_PRODUCTION_CODING_LEASE;
+if (
+  productionCodingLease &&
+  (!voiceHarnessEnabled ||
+    voiceHarnessScenario !== "coding-acceptance" ||
+    process.env.OVERSEER_RUNTIME_ENVIRONMENT !== "production")
+)
+  throw new Error("OVERSEER_PRODUCTION_CODING_LEASE requires the production coding voice harness");
 const QUESTION_HARNESS_OPERATOR_INSTRUCTION =
   "Use the question tool exactly once. Ask `Which target should the harness select?` with header `Target` and exactly two options: `Desktop` described as `KDE desktop app`, and `Android` described as `Mobile app`. Do not answer the question yourself. After the explicit answer arrives, immediately answer exactly OVERSEER_QUESTION_ANSWERED.";
 
@@ -602,12 +610,31 @@ async function runVoiceHarness(window) {
       const fixturePath = process.argv
         .find((argument) => argument.startsWith("--coding-fixture="))
         ?.slice(17);
-      const targetText = fixturePath
-        ? await readFile(path.join(fixturePath, "acceptance-target.ts"), "utf8")
-        : "";
+      const productionStatus = productionCodingLease
+        ? await controlHttpRequest("/v1/acceptance/production-coding-leases/current", {
+            headers: { "X-Overseer-Production-Coding-Lease": productionCodingLease },
+          })
+        : undefined;
+      if (productionStatus && !productionStatus.available) throw new Error(productionStatus.reason);
+      const targetText =
+        !productionCodingLease && fixturePath
+          ? await readFile(path.join(fixturePath, "acceptance-target.ts"), "utf8")
+          : "";
       codingResult = {
         displayedPrompt,
-        artifactChanged: targetText.includes('"after"') && !targetText.includes('"before"'),
+        artifactChanged: productionCodingLease
+          ? productionStatus?.body?.fixture?.artifactChanged === true
+          : targetText.includes('"after"') && !targetText.includes('"before"'),
+        ...(productionCodingLease
+          ? {
+              productionLeaseBound:
+                typeof productionStatus?.body?.voiceSessionId === "string" &&
+                typeof productionStatus?.body?.opencodeSessionId === "string",
+              productionFixtureExact:
+                JSON.stringify(productionStatus?.body?.fixture?.files) ===
+                JSON.stringify(["acceptance-target.test.ts", "acceptance-target.ts"]),
+            }
+          : {}),
       };
     }
     if (scenario === "question-delegation") {
@@ -912,11 +939,13 @@ async function runVoiceHarness(window) {
           finalText.includes("acceptance-target.ts") &&
           finalText.includes("acceptance-target.test.ts"),
         approvalRunsTargetedTest:
-          typeof fixturePath === "string" &&
           codingResult.displayedPrompt.includes("bun test") &&
-          codingResult.displayedPrompt.includes(
-            path.join(fixturePath, "acceptance-target.test.ts"),
-          ),
+          (productionCodingLease
+            ? codingResult.displayedPrompt.includes("acceptance-target.test.ts")
+            : typeof fixturePath === "string" &&
+              codingResult.displayedPrompt.includes(
+                path.join(fixturePath, "acceptance-target.test.ts"),
+              )),
         spokenAfterDurable:
           Number.isFinite(spokenAt) &&
           typeof terminal?.receivedAt === "number" &&
@@ -929,6 +958,8 @@ async function runVoiceHarness(window) {
         codingResult.progress >= 1 &&
         codingResult.approvals === 1 &&
         codingResult.completed === 1 &&
+        (!productionCodingLease || codingResult.productionLeaseBound === true) &&
+        (!productionCodingLease || codingResult.productionFixtureExact === true) &&
         codingResult.correlated &&
         codingResult.artifactChanged &&
         codingResult.targetedTestPassed &&
@@ -1493,6 +1524,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           provider: bootstrap.provider,
           owner: "desktop",
           afterSequence: bootstrap.afterSequence,
+          ...(productionCodingLease && bootstrap.mode === "start" ? { productionCodingLease } : {}),
         }),
       );
       resolve({ available: true });

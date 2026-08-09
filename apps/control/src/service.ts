@@ -20,6 +20,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
+  PRODUCTION_CODING_CONFIRMATION,
+  PRODUCTION_CODING_LEASE_HEADER,
+} from "./production-coding-lease.ts";
+import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
@@ -51,11 +55,12 @@ export type SessionBootstrap = {
   provider: Provider;
   owner: SessionOwner;
   afterSequence: number;
+  productionCodingLease?: string;
 };
 export type PreparedSession = {
   binding?: OperatorBinding;
   settings?: VoiceSettings;
-  commit(): void;
+  commit(): void | Promise<void>;
   rollback(): void | Promise<void>;
 };
 export type PreparedReset = {
@@ -135,6 +140,9 @@ export type ControlServiceOptions = {
   createAndroidEnrollmentQr?: () => unknown | Promise<unknown>;
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
+  prepareProductionCodingLease?: (runId: string) => Promise<unknown>;
+  productionCodingLeaseStatus?: (credential: string) => Promise<unknown>;
+  releaseProductionCodingLease?: (credential: string) => Promise<unknown>;
   attachmentRoot?: string;
 };
 
@@ -234,12 +242,23 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
+  const productionCodingLease = value.productionCodingLease;
+  if (
+    productionCodingLease !== undefined &&
+    (mode !== "start" ||
+      owner !== "desktop" ||
+      typeof productionCodingLease !== "string" ||
+      productionCodingLease.length < 32 ||
+      productionCodingLease.length > 256)
+  )
+    throw new Error("Invalid production coding lease bootstrap");
   return {
     mode,
     sessionId: value.sessionId,
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
+    ...(typeof productionCodingLease === "string" ? { productionCodingLease } : {}),
   };
 }
 
@@ -492,6 +511,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
             authenticated.kind === "device" ? authenticated.deviceId : undefined,
           ),
         );
+      if (url.pathname === "/v1/acceptance/production-coding-leases") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (request.method === "POST") {
+          if (!options.prepareProductionCodingLease)
+            return errorResponse("unavailable", "Production coding acceptance is unavailable", 503);
+          try {
+            const body = (await request.json()) as Record<string, unknown>;
+            if (
+              Object.keys(body).toSorted().join(",") !== "confirmation,runId" ||
+              body.confirmation !== PRODUCTION_CODING_CONFIRMATION ||
+              typeof body.runId !== "string"
+            )
+              throw new Error("Exact production coding confirmation and runId are required");
+            return json(await options.prepareProductionCodingLease(body.runId), 201);
+          } catch (error) {
+            return errorResponse("invalid_request", safeMessage(error));
+          }
+        }
+      }
+      if (url.pathname === "/v1/acceptance/production-coding-leases/current") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        const credential = request.headers.get(PRODUCTION_CODING_LEASE_HEADER) ?? "";
+        try {
+          if (request.method === "GET") {
+            if (!options.productionCodingLeaseStatus)
+              return errorResponse(
+                "unavailable",
+                "Production coding acceptance is unavailable",
+                503,
+              );
+            return json(await options.productionCodingLeaseStatus(credential));
+          }
+          if (request.method === "DELETE") {
+            if (!options.releaseProductionCodingLease)
+              return errorResponse(
+                "unavailable",
+                "Production coding acceptance is unavailable",
+                503,
+              );
+            return json(await options.releaseProductionCodingLease(credential));
+          }
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
         const actorId =
           authenticated.kind === "device"
@@ -785,7 +851,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                         init.owner,
                         data.principal.kind === "device" ? data.principal.deviceId : undefined,
                       );
-                prepared.commit();
+                await prepared.commit();
               } else {
                 epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
               }
@@ -937,7 +1003,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (result.duplicate) await prepared.rollback();
             else {
               try {
-                prepared.commit();
+                await prepared.commit();
               } catch (error) {
                 // The durable binding is authoritative; runtime lookup reconciles stale cache state.
                 try {
