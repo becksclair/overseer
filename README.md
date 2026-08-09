@@ -252,6 +252,7 @@ All tasks run from the `mise.toml` project root:
 | `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                    |
 | `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
 | `bun run test:integration:saga`                        | Explicit read-only local-app/Saga lane. It fails unless the exact opt-in flag, WSS endpoint, and separate control token below are present; the normal test gate skips it.                                                  |
+| `bun run test:integration:saga-production`             | Explicit live packaged-app/Saga lane. It stages and launches the standalone production artifact, verifies sanitized renderer health/session access and no local fallback, then removes its test-owned process and output.  |
 | `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
 | `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
 | `mise run android:run`                                 | Requires at least one authorized online ADB device; builds once, then installs and launches `com.heliasar.overseer` on every connected device. Any unauthorized/offline device or per-device failure makes the task fail.  |
@@ -295,6 +296,26 @@ Missing or malformed opt-in, endpoint, or authentication configuration fails bef
 request. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services
 plus their explicitly supplied credentials. Native package recipes, signing, publishing,
 private-remote updates, and public distribution remain absent.
+
+The stronger packaged-app lane exercises the actual staged renderer, preload, Electron main
+process, and canonical production route. It never discovers or copies a Saga credential: the
+caller must provide the protected production token and the inspected native EWC artifact. It also
+fails before launch if a local `overseerd` process or port 8787 listener already exists, checks the
+same invariant while the artifact is connected and after exact process-group cleanup, and emits
+only booleans, fixed keys, counts, and cleanup state. The normal test suite never runs this lane.
+
+```sh
+OVERSEER_SAGA_PRODUCTION_ARTIFACT_READ_ONLY=I_UNDERSTAND_THIS_LAUNCHES_THE_PRODUCTION_APP_AGAINST_SAGA_READ_ONLY \
+OVERSEER_CONTROL_TOKEN=... \
+EWC_NATIVE_ARTIFACT=/absolute/path/to/electron-wayland-clickthrough.linux-x64-gnu.node \
+bun run test:integration:saga-production
+```
+
+`EWC_NATIVE_ARTIFACT` must belong to the clean dependency checkout at the exact commit pinned by
+Overseer; the existing release builder verifies its metadata, commit, bytes, and Electron 42.3
+contract. `OVERSEER_CONTROL_URL` must remain unset because packaged production always selects the
+canonical Saga endpoint. Missing confirmation, token, artifact, or a supplied URL override fails
+before any network request.
 
 ## Saga native-service canary
 

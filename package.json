@@ -16,6 +16,7 @@
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test",
     "test": "bun test scripts spikes apps packages vendor",
     "test:integration:saga": "bun run scripts/run-saga-read-only-integration.ts",
+    "test:integration:saga-production": "bun run scripts/run-saga-production-artifact-integration.ts",
     "format": "oxfmt -c .oxfmtrc.json .",
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
     "lint": "oxlint -c .oxlintrc.json .",
