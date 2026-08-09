@@ -101,8 +101,10 @@ export class GeminiLiveRuntime {
     string,
     Extract<GeminiControlClientMessage, { type: "gemini.tool.call" }>
   >();
+  readonly #queuedResults = new Map<string, GeminiControlServerMessage>();
   readonly #cancelledCalls = new Map<string, GeminiControlServerMessage["name"]>();
   #generation = 1;
+  #pendingGeneration?: number;
   #announcedGeneration?: number;
   #endedGeneration?: number;
 
@@ -140,11 +142,13 @@ export class GeminiLiveRuntime {
   }
 
   async reconnect(trigger: GeminiReconnectTrigger): Promise<void> {
-    this.#generation += 1;
+    if (this.#pendingGeneration !== undefined)
+      throw new Error("Gemini reconnect is already pending");
+    this.#pendingGeneration = this.#generation + 1;
     try {
       await this.transport.reconnect(trigger);
     } catch (error) {
-      this.#generation -= 1;
+      this.#pendingGeneration = undefined;
       throw error;
     }
   }
@@ -160,14 +164,18 @@ export class GeminiLiveRuntime {
       this.#cancelledCalls.delete(message.providerCallId);
       return;
     }
-    this.transport.sendToolResponse([
-      {
-        id: message.providerCallId,
-        name: message.name,
-        response: message.result,
-      },
-    ]);
-    this.#pendingCalls.delete(message.providerCallId);
+    const pending = this.#pendingCalls.get(message.providerCallId);
+    if (!pending || pending.name !== message.name)
+      throw new Error("Gemini control result is not pending or is mismatched");
+    if (this.transport.state !== "ready") {
+      if (this.transport.state !== "reconnectable" && this.transport.state !== "setting-up")
+        throw new Error("Gemini control result arrived while the provider is unavailable");
+      if (this.#queuedResults.has(message.providerCallId))
+        throw new Error("Gemini control result is duplicated");
+      this.#queuedResults.set(message.providerCallId, message);
+      return;
+    }
+    this.#deliverControlResult(message);
   }
 
   close(): void {
@@ -190,6 +198,14 @@ export class GeminiLiveRuntime {
 
   #handleEvent(event: GeminiLiveEvent): void {
     if (event.kind === "setup-complete") {
+      if (event.resumed) {
+        if (this.#pendingGeneration !== this.#generation + 1)
+          throw new Error("Gemini resumed setup has no pending generation");
+        this.#generation = this.#pendingGeneration;
+        this.#pendingGeneration = undefined;
+      } else if (this.#pendingGeneration !== undefined) {
+        throw new Error("Gemini fresh setup cannot commit a pending generation");
+      }
       this.#announcedGeneration = this.#generation;
       this.#endedGeneration = undefined;
       this.#sendNormalized({
@@ -198,6 +214,8 @@ export class GeminiLiveRuntime {
         logicalCallId: this.#logicalCallId,
         generation: this.#generation,
       });
+      for (const result of this.#queuedResults.values()) this.#deliverControlResult(result);
+      this.#queuedResults.clear();
       for (const pending of this.#pendingCalls.values())
         this.#sendNormalized({ ...pending, generation: this.#generation });
     } else if (event.kind === "tool-call") {
@@ -275,5 +293,16 @@ export class GeminiLiveRuntime {
 
   #sendNormalized(message: GeminiControlClientMessage): void {
     this.#sendControl(parseGeminiControlClientMessage(message));
+  }
+
+  #deliverControlResult(message: GeminiControlServerMessage): void {
+    this.transport.sendToolResponse([
+      {
+        id: message.providerCallId,
+        name: message.name,
+        response: message.result,
+      },
+    ]);
+    this.#pendingCalls.delete(message.providerCallId);
   }
 }

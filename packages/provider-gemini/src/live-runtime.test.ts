@@ -147,6 +147,30 @@ describe("GeminiLiveRuntime", () => {
         ],
       },
     });
+    const sentAfterResult = socket.sent.length;
+    expect(() =>
+      testHarness.runtime.acceptControlMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "provider-1",
+        name: "delegate_to_operator",
+        result: { status: "completed", summary: "done" },
+      }),
+    ).toThrow("not pending or is mismatched");
+    expect(() =>
+      testHarness.runtime.acceptControlMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "unknown-provider-call",
+        name: "delegate_to_operator",
+        result: { status: "completed" },
+      }),
+    ).toThrow("not pending or is mismatched");
+    expect(socket.sent).toHaveLength(sentAfterResult);
   });
 
   test("increments generation only across a safe provider resumption", async () => {
@@ -159,7 +183,12 @@ describe("GeminiLiveRuntime", () => {
     first.message({
       toolCall: {
         functionCalls: [
-          { id: "pending-1", name: "delegate_to_operator", args: { instruction: "wait" } },
+          { id: "pending-result", name: "delegate_to_operator", args: { instruction: "wait" } },
+          {
+            id: "pending-reannounce",
+            name: "delegate_to_operator",
+            args: { instruction: "continue" },
+          },
         ],
       },
     });
@@ -173,24 +202,40 @@ describe("GeminiLiveRuntime", () => {
     const reconnecting = testHarness.runtime.reconnect("transport-closed");
     const second = testHarness.sockets[1]!;
     second.open();
+    expect(testHarness.runtime.generation).toBe(1);
+    expect(() =>
+      testHarness.runtime.acceptControlMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "pending-result",
+        name: "delegate_to_operator",
+        result: { status: "completed" },
+      }),
+    ).not.toThrow();
     second.message({ setupComplete: {} });
     await reconnecting;
+    expect(testHarness.runtime.generation).toBe(2);
+    expect(JSON.parse(second.sent.at(-1)!)).toMatchObject({
+      toolResponse: { functionResponses: [{ id: "pending-result" }] },
+    });
     expect(testHarness.control.at(-1)).toMatchObject({
       type: "gemini.tool.call",
       generation: 2,
-      providerCallId: "pending-1",
+      providerCallId: "pending-reannounce",
     });
     testHarness.runtime.acceptControlMessage({
       schemaVersion: 1,
       type: "gemini.tool.result",
       logicalCallId: "live-1",
       generation: 2,
-      providerCallId: "pending-1",
+      providerCallId: "pending-reannounce",
       name: "delegate_to_operator",
       result: { status: "completed" },
     });
     expect(JSON.parse(second.sent.at(-1)!)).toMatchObject({
-      toolResponse: { functionResponses: [{ id: "pending-1" }] },
+      toolResponse: { functionResponses: [{ id: "pending-reannounce" }] },
     });
     expect(() =>
       testHarness.runtime.acceptControlMessage({
