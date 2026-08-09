@@ -214,8 +214,17 @@ describe("native package contract", () => {
         subject: Array<{ name: string }>;
         predicate: {
           buildDefinition: {
-            externalParameters: { archBuildEnvironment: { image: string } };
-            resolvedDependencies: Array<{ digest: { gitCommit: string } }>;
+            externalParameters: {
+              archBuildEnvironment: { image: string };
+              nativeDependencyBuildEnvironment: {
+                rustVersion: string;
+                rustArchiveSha256: string;
+              };
+            };
+            resolvedDependencies: Array<{
+              uri: string;
+              digest: { gitCommit?: string; sha256?: string };
+            }>;
           };
         };
       };
@@ -228,9 +237,31 @@ describe("native package contract", () => {
           ({ digest }) => digest.gitCommit,
         ),
       ).toContain("b3f34aa29b0cb2323c135792ccd2117b7405b86f");
+      expect(provenance.predicate.buildDefinition.resolvedDependencies).toContainEqual({
+        uri: "https://static.rust-lang.org/dist/2025-06-26/rust-1.88.0-x86_64-unknown-linux-gnu.tar.xz",
+        digest: {
+          sha256: "7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca",
+        },
+      });
       expect(
         provenance.predicate.buildDefinition.externalParameters.archBuildEnvironment.image,
       ).toMatch(/^archlinux@sha256:[0-9a-f]{64}$/);
+      expect(
+        provenance.predicate.buildDefinition.externalParameters.nativeDependencyBuildEnvironment,
+      ).toEqual({
+        rustVersion: "1.88.0",
+        rustArchiveSha256: "7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca",
+      });
+      const nativeDependencyBuildEnvironment =
+        provenance.predicate.buildDefinition.externalParameters.nativeDependencyBuildEnvironment;
+      const releaseWorkflow = await readFile(
+        resolve(projectRoot, ".gitea/workflows/native-packages.yml"),
+        "utf8",
+      );
+      expect(releaseWorkflow).toContain(
+        `rust-${nativeDependencyBuildEnvironment.rustVersion}-x86_64-unknown-linux-gnu.tar.xz`,
+      );
+      expect(releaseWorkflow).toContain(nativeDependencyBuildEnvironment.rustArchiveSha256);
     } finally {
       if (previousEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
       else process.env.SOURCE_DATE_EPOCH = previousEpoch;
