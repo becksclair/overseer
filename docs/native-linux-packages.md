@@ -33,7 +33,8 @@ The Debian build produces `overseer_<version>-<release>_amd64.deb`, installs it 
 Debian 12 and Ubuntu 24.04 containers, and applies the same lifecycle and identity checks. It also
 produces `SHA256SUMS`, `SHA256SUMS.asc`, `overseer-native-provenance.json`, and an armored detached
 signature for the `.deb`. The protected release workflow owns the Debian signing-key import; the
-configured full fingerprint is checked before signing. These immutable files are published as a
+configured full fingerprint is checked against both the private key and the committed
+`overseer-release-key.asc` before signing. These immutable files are published as a
 Gitea Generic Package under the full source commit. There is no APT repository, `Release` file, or
 client source-list configuration in the initial Debian lane.
 
@@ -49,11 +50,14 @@ Do not add a second repository entry for Overseer. The host-owned repository and
 configuration remain authoritative.
 
 For Debian or Ubuntu, download the `.deb`, its `.asc`, `SHA256SUMS`, `SHA256SUMS.asc`, and
-`overseer-native-provenance.json` from the same immutable source-commit release. Import the Heliasar
-Debian release public key through the separately published trusted channel and verify that its full
-fingerprint matches the release announcement, then run from the download directory:
+`overseer-native-provenance.json` and `overseer-release-key.asc` from the same immutable
+source-commit release. Import the Heliasar Debian release public key only after verifying its full
+fingerprint is `4145 0592 965C 9E44 B879  9F69 669E 599D 0282 59B8`, then run from the download
+directory:
 
 ```sh
+gpg --show-keys --with-fingerprint overseer-release-key.asc
+gpg --import overseer-release-key.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS
 gpg --verify overseer_<version>-<release>_amd64.deb.asc \

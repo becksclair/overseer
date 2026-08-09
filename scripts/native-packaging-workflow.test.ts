@@ -41,8 +41,13 @@ describe("native package release workflow", () => {
     expect(workflow.indexOf("scripts/build-arch-package.sh")).toBeLessThan(
       workflow.indexOf("Stream validated unsigned Arch artifact to Saga publisher"),
     );
-    expect(workflow).toContain("PACMAN_PUBLISH_SSH_COMMAND");
-    expect(workflow).toContain("PACMAN_PUBLISH_KNOWN_HOSTS");
+    expect(workflow).toContain("PACMAN_PUBLISH_HOST_KEY");
+    expect(workflow).toContain("PACMAN_PUBLISH_USER");
+    expect(workflow).toContain('base64 --decode > "$ssh_dir/key"');
+    expect(workflow).toContain('"$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST"');
+    expect(workflow).toMatch(/^\s+"\$PACMAN_PUBLISH_USER@\$PACMAN_PUBLISH_HOST"\s*$/m);
+    expect(workflow).not.toContain("PACMAN_PUBLISH_SSH_COMMAND");
+    expect(workflow).not.toContain("PACMAN_PUBLISH_KNOWN_HOSTS");
     expect(workflow).not.toContain("ssh-keyscan");
     expect(workflow).not.toContain("bun.sh/install");
     expect(workflow).toContain("951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f");
@@ -67,8 +72,15 @@ describe("native package release workflow", () => {
     const docs = await readFile(join("docs/native-linux-packages.md"), "utf8");
     expect(workflow).toContain("--detach-sign");
     expect(workflow).toContain("overseer-native-provenance.json");
+    expect(workflow).toContain("--artifact dist/native/release/overseer-release-key.asc");
+    expect(workflow).toContain("--checksum-artifact dist/native/release/overseer-release-key.asc");
+    expect(workflow).toContain("overseer-native-provenance.json overseer-release-key.asc; do");
+    expect(workflow).toContain("committed Debian public key fingerprint mismatch");
     expect(workflow).not.toContain("aptly");
     expect(workflow).not.toContain("reprepro");
+    expect(workflow).not.toContain("apt-ftparchive");
+    expect(workflow).not.toContain("dpkg-scanpackages");
+    expect(workflow).not.toContain("dists/");
     expect(docs).toContain("There is no APT repository");
     expect(docs).toContain("sudo apt install ./overseer_");
     const control = await readFile(join("packaging/debian/control.in"), "utf8");

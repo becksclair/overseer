@@ -20,7 +20,8 @@ jobs:
       EWC_COMMIT: b3f34aa29b0cb2323c135792ccd2117b7405b86f
       CONTAINER_RUNTIME: ${{ vars.CONTAINER_RUNTIME }}
       PACMAN_PUBLISH_HOST: ${{ vars.PACMAN_PUBLISH_HOST }}
-      PACMAN_PUBLISH_SSH_COMMAND: ${{ vars.PACMAN_PUBLISH_SSH_COMMAND }}
+      PACMAN_PUBLISH_HOST_KEY: ${{ vars.PACMAN_PUBLISH_HOST_KEY }}
+      PACMAN_PUBLISH_USER: ${{ vars.PACMAN_PUBLISH_USER }}
       DEBIAN_RELEASE_SIGNING_FINGERPRINT: ${{ vars.DEBIAN_RELEASE_SIGNING_FINGERPRINT }}
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +65,7 @@ jobs:
           repository: bex/electron-wayland-clickthrough
           ref: b3f34aa29b0cb2323c135792ccd2117b7405b86f
           path: .release-inputs/electron-wayland-clickthrough
-          token: ${{ secrets.PRIVATE_DEPENDENCY_TOKEN }}
+          token: ${{ secrets.PACKAGE_TOKEN }}
           persist-credentials: false
 
       - name: Build and inspect the pinned private native dependency
@@ -168,13 +169,16 @@ jobs:
       - name: Write checksums and source provenance
         run: |
           set -Eeuo pipefail
+          cp packaging/debian/overseer-release-key.asc dist/native/release/
           bun run package:native:metadata \
             --root dist/release/native-a --output dist/native/release \
             --version "$VERSION" --package-release "$PACKAGE_RELEASE" \
             --source-commit "$SOURCE_COMMIT" --release-tag "$RELEASE_TAG" \
             --artifact "dist/native/release/$ARCH_PACKAGE" \
             --artifact "dist/native/release/$DEBIAN_PACKAGE" \
-            --checksum-artifact "dist/native/release/$DEBIAN_PACKAGE"
+            --artifact dist/native/release/overseer-release-key.asc \
+            --checksum-artifact "dist/native/release/$DEBIAN_PACKAGE" \
+            --checksum-artifact dist/native/release/overseer-release-key.asc
           (cd dist/native/release && sha256sum -c SHA256SUMS)
 
       - name: Sign the standalone Debian release files
@@ -191,6 +195,8 @@ jobs:
           printf '%s' "$DEBIAN_RELEASE_SIGNING_KEY" | gpg --batch --import
           actual=$(gpg --batch --with-colons --fingerprint "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" | awk -F: '$1 == "fpr" { print $10; exit }')
           [[ "$actual" == "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" ]] || { echo 'Debian signing key fingerprint mismatch' >&2; exit 1; }
+          public=$(gpg --batch --with-colons --show-keys dist/native/release/overseer-release-key.asc | awk -F: '$1 == "fpr" { print $10; exit }')
+          [[ "$public" == "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" ]] || { echo 'committed Debian public key fingerprint mismatch' >&2; exit 1; }
           for file in "$DEBIAN_PACKAGE" SHA256SUMS; do
             gpg --batch --yes --armor --local-user "$DEBIAN_RELEASE_SIGNING_FINGERPRINT" \
               --detach-sign "dist/native/release/$file"
@@ -206,7 +212,7 @@ jobs:
           base="${GITHUB_SERVER_URL}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/overseer-native/${SOURCE_COMMIT}"
           readback=$(mktemp -d "${RUNNER_TEMP}/overseer-native-readback.XXXXXX")
           trap 'rm -rf -- "$readback"' EXIT
-          for name in "$DEBIAN_PACKAGE" "$DEBIAN_PACKAGE.asc" SHA256SUMS SHA256SUMS.asc overseer-native-provenance.json; do
+          for name in "$DEBIAN_PACKAGE" "$DEBIAN_PACKAGE.asc" SHA256SUMS SHA256SUMS.asc overseer-native-provenance.json overseer-release-key.asc; do
             source="dist/native/release/$name"
             status=$(curl --silent --show-error --retry 3 --retry-all-errors \
               -H "Authorization: token $PACKAGE_TOKEN" -w '%{http_code}' \
@@ -229,22 +235,21 @@ jobs:
       - name: Stream validated unsigned Arch artifact to Saga publisher
         env:
           PACMAN_PUBLISH_SSH_KEY: ${{ secrets.PACMAN_PUBLISH_SSH_KEY }}
-          PACMAN_PUBLISH_KNOWN_HOSTS: ${{ secrets.PACMAN_PUBLISH_KNOWN_HOSTS }}
         run: |
           set -Eeuo pipefail
           test -n "$PACMAN_PUBLISH_HOST" || { echo 'PACMAN_PUBLISH_HOST is required' >&2; exit 1; }
-          test -n "$PACMAN_PUBLISH_SSH_COMMAND" || { echo 'PACMAN_PUBLISH_SSH_COMMAND is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_HOST_KEY" || { echo 'PACMAN_PUBLISH_HOST_KEY is required' >&2; exit 1; }
+          test -n "$PACMAN_PUBLISH_USER" || { echo 'PACMAN_PUBLISH_USER is required' >&2; exit 1; }
           test -n "$PACMAN_PUBLISH_SSH_KEY" || { echo 'PACMAN_PUBLISH_SSH_KEY is required' >&2; exit 1; }
-          test -n "$PACMAN_PUBLISH_KNOWN_HOSTS" || { echo 'PACMAN_PUBLISH_KNOWN_HOSTS is required' >&2; exit 1; }
           ssh_dir=$(mktemp -d "${RUNNER_TEMP}/overseer-pacman-publish.XXXXXX")
           trap 'rm -rf -- "$ssh_dir"' EXIT
-          printf '%s\n' "$PACMAN_PUBLISH_SSH_KEY" > "$ssh_dir/key"
+          printf '%s' "$PACMAN_PUBLISH_SSH_KEY" | base64 --decode > "$ssh_dir/key"
           chmod 0600 "$ssh_dir/key"
-          host_for_scan=${PACMAN_PUBLISH_HOST#*@}
-          printf '%s\n' "$PACMAN_PUBLISH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh-keygen -y -f "$ssh_dir/key" >/dev/null
+          printf '%s\n' "$PACMAN_PUBLISH_HOST_KEY" > "$ssh_dir/known_hosts"
           chmod 0600 "$ssh_dir/known_hosts"
-          ssh-keygen -F "$host_for_scan" -f "$ssh_dir/known_hosts" >/dev/null || { echo 'pinned known_hosts does not contain PACMAN_PUBLISH_HOST' >&2; exit 1; }
+          ssh-keygen -F "$PACMAN_PUBLISH_HOST" -f "$ssh_dir/known_hosts" >/dev/null || { echo 'pinned known_hosts does not contain PACMAN_PUBLISH_HOST' >&2; exit 1; }
           tar -C dist/native/release -cf - "$ARCH_PACKAGE" | \
-            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$ssh_dir/known_hosts" -i "$ssh_dir/key" \
-              "$PACMAN_PUBLISH_HOST" "$PACMAN_PUBLISH_SSH_COMMAND"
+              "$PACMAN_PUBLISH_USER@$PACMAN_PUBLISH_HOST"
