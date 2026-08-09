@@ -9,7 +9,7 @@ import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
-import { overseerProjectDirectory } from "./project-directory.ts";
+import { opencodeProjectDirectory, overseerProjectDirectory } from "./project-directory.ts";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -47,9 +47,10 @@ export async function main(): Promise<void> {
   }
   const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
   const directory = await overseerProjectDirectory(process.env);
+  const operatorDirectory = await opencodeProjectDirectory(directory);
   const operators = createOpenCodeOperatorManager(
     process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
-    directory,
+    operatorDirectory,
     operatorProfile(),
   );
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
