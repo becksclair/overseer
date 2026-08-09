@@ -16,3 +16,20 @@ bun run scripts/run-saga-production-coding-acceptance.ts
 Cleanup uses the ordinary authenticated single-session lifecycle: exact preview, confirmation token, `HistoryDeleteSession`, bounded retry of that deletion operation if needed, and catalog absence verification. Only then does it release the lease so the daemon removes and verifies absence of its recorded fixture. The runner never enumerates or broadly deletes OpenCode or Overseer sessions.
 
 The sanitized result reports only boolean proof and deletion retry count. It omits credentials, paths, run IDs, voice IDs, and OpenCode IDs.
+
+## Recover one finalized stranded run
+
+If a run's fixed fixture was removed after its normal exact session deletion finalized but before
+the lease could be released, an administrator may recover only that exact run:
+
+```bash
+curl --fail-with-body -X POST https://overseer.example.ts.net/v1/acceptance/production-coding-leases/recovery \
+  -H "Authorization: Bearer $OVERSEER_CONTROL_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"confirmation":"I_UNDERSTAND_THIS_RECOVERS_ONE_EXACT_FINALIZED_SAGA_ACCEPTANCE_LEASE","runId":"<exact recorded run ID>"}'
+```
+
+Recovery does not delete a fixture, session, or provider thread. It succeeds only when the exact
+lease is still `dispatched`, its recorded contained fixture is already absent, its exact session
+has a durable finalized single-session deletion receipt, and neither recorded identity remains
+bound. It then marks only that lease `cleaned` so a later opt-in acceptance can prepare a new run.

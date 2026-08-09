@@ -2445,6 +2445,8 @@ describe("SQLite ledger", () => {
     `)
       .get("delete-command-1");
     expect(deletionReceipt?.envelope_json).toBeNull();
+    expect(ledger.hasFinalizedExactSessionDeletion("session-1")).toBe(false);
+    expect(ledger.hasFinalizedExactSessionDeletion("session-other")).toBe(false);
     ledger.close();
   });
 
@@ -2560,6 +2562,7 @@ describe("SQLite ledger", () => {
       counts: { pending: 0, "verified-absent": 2, failed: 0, indeterminate: 0 },
     });
     expect(() => ledger.replay("voice-1", 0)).toThrow("Deleted session");
+    expect(ledger.hasFinalizedExactSessionDeletion("voice-1")).toBe(true);
     expect(ledger.deletionOperation(prepared.operation.deletionOperationId)?.targets).toEqual([]);
     ledger.close();
   });

@@ -2096,6 +2096,32 @@ export class Ledger {
       .get(opencodeSessionId)?.voice_session_id;
   }
 
+  hasFinalizedExactSessionDeletion(voiceSessionId: string): boolean {
+    return (
+      this.database
+        .query<{ found: number }, [string, string]>(`
+          SELECT 1 AS found
+          FROM deletion_operations operation
+          JOIN deletion_tombstones tombstone
+            ON tombstone.command_id = operation.command_id
+           AND tombstone.scope = 'session'
+           AND tombstone.target_session_id = operation.target_session_id
+          JOIN command_receipts receipt ON receipt.command_id = operation.command_id
+          WHERE operation.scope = 'session'
+            AND operation.global_scope = 0
+            AND operation.target_session_id = ?
+            AND operation.state = 'finalized'
+            AND operation.session_count = 1
+            AND operation.target_count > 0
+            AND operation.verified_count = operation.target_count
+            AND receipt.state = 'succeeded'
+            AND tombstone.target_session_id = ?
+          LIMIT 1
+        `)
+        .get(voiceSessionId, voiceSessionId) !== null
+    );
+  }
+
   sessionCatalog(androidDeviceId?: string): SessionCatalog {
     const rows = this.database
       .query<SessionCatalogRow, [string | null, string | null]>(`

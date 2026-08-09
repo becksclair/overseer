@@ -264,4 +264,53 @@ describe("production coding acceptance lease", () => {
       fixture: { present: false },
     });
   });
+
+  test("recovers only the exact dispatched missing fixture with finalized deletion evidence", async () => {
+    const { store, statePath, projectDirectory } = await fixture();
+    const { credential, status } = await store.prepare("run-finalized-recovery");
+    await store.claim(credential, "voice-finalized-recovery");
+    await store.bind(credential, "voice-finalized-recovery", "opencode-finalized-recovery");
+    await store.instructionFor("voice-finalized-recovery");
+    await store.markInstructionDispatched("voice-finalized-recovery");
+
+    let inspectedIdentity: unknown;
+    await expect(
+      store.recoverFinalizedMissingFixture("run-finalized-recovery", (identity) => {
+        inspectedIdentity = identity;
+        return true;
+      }),
+    ).rejects.toThrow("already absent fixture");
+    expect(inspectedIdentity).toBeUndefined();
+
+    await rm(join(projectDirectory, status.fixtureRelativePath), { recursive: true });
+    await expect(store.recoverFinalizedMissingFixture("run-other", () => true)).rejects.toThrow(
+      "Unknown production coding runId",
+    );
+    await expect(
+      store.recoverFinalizedMissingFixture("run-finalized-recovery", () => false),
+    ).rejects.toThrow("finalized exact session deletion");
+    expect(await store.status(credential)).toMatchObject({ state: "dispatched" });
+
+    const reconciled = await store.recoverFinalizedMissingFixture(
+      "run-finalized-recovery",
+      (identity) => {
+        inspectedIdentity = identity;
+        return true;
+      },
+    );
+    expect(inspectedIdentity).toEqual({
+      voiceSessionId: "voice-finalized-recovery",
+      opencodeSessionId: "opencode-finalized-recovery",
+    });
+    expect(reconciled).toMatchObject({ state: "cleaned", fixture: { present: false } });
+
+    const restarted = new ProductionCodingLeaseStore({ projectDirectory, statePath });
+    expect(await restarted.status(credential)).toMatchObject({
+      state: "cleaned",
+      fixture: { present: false },
+    });
+    await expect(
+      restarted.recoverFinalizedMissingFixture("run-finalized-recovery", () => true),
+    ).rejects.toThrow("not a recoverable dispatched run");
+  });
 });

@@ -145,6 +145,21 @@ export async function main(): Promise<void> {
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     prepareProductionCodingLease: (runId) => productionCodingLeases.prepare(runId),
+    recoverProductionCodingLease: async (runId) => {
+      const recovered = await productionCodingLeases.recoverFinalizedMissingFixture(
+        runId,
+        ({ voiceSessionId, opencodeSessionId }) =>
+          ledger.hasFinalizedExactSessionDeletion(voiceSessionId) &&
+          ledger.operatorBinding(voiceSessionId) === undefined &&
+          ledger.operatorBindingOwner(opencodeSessionId) === undefined &&
+          !ledger.sessionCatalog().sessions.some((session) => session.sessionId === voiceSessionId),
+      );
+      return {
+        runId: recovered.runId,
+        state: recovered.state,
+        fixture: { present: recovered.fixture.present },
+      };
+    },
     productionCodingLeaseStatus: async (credential) => {
       const status = await productionCodingLeases.status(credential);
       if (status.voiceSessionId && status.opencodeSessionId) {

@@ -4,6 +4,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 export const PRODUCTION_CODING_CONFIRMATION =
   "I_UNDERSTAND_THIS_CREATES_AND_DELETES_ONE_SAGA_ACCEPTANCE_SESSION";
+export const PRODUCTION_CODING_RECOVERY_CONFIRMATION =
+  "I_UNDERSTAND_THIS_RECOVERS_ONE_EXACT_FINALIZED_SAGA_ACCEPTANCE_LEASE";
 export const PRODUCTION_CODING_LEASE_HEADER = "x-overseer-production-coding-lease";
 
 const TARGET_NAME = "acceptance-target.ts";
@@ -60,6 +62,11 @@ export type ProductionCodingLeaseStoreOptions = {
   projectDirectory: string;
   statePath: string;
   now?: () => Date;
+};
+
+export type ProductionCodingLeaseIdentity = {
+  voiceSessionId: string;
+  opencodeSessionId: string;
 };
 
 function credentialHash(credential: string): string {
@@ -345,6 +352,36 @@ export class ProductionCodingLeaseStore {
 
   async status(credential: string): Promise<ProductionCodingLeaseStatus> {
     return await this.#serialize(async () => await this.#status(this.#byCredential(credential)));
+  }
+
+  async recoverFinalizedMissingFixture(
+    runId: string,
+    isFinalizedAndAbsent: (identity: ProductionCodingLeaseIdentity) => boolean,
+  ): Promise<ProductionCodingLeaseStatus> {
+    return await this.#serialize(async () => {
+      const lease = this.#leases.get(runId);
+      if (!lease) throw new Error("Unknown production coding runId");
+      if (lease.state !== "dispatched" || !lease.voiceSessionId || !lease.opencodeSessionId)
+        throw new Error("Production coding lease is not a recoverable dispatched run");
+      this.#assertFixturePath(lease.fixtureDirectory);
+      if (await pathExists(lease.fixtureDirectory))
+        throw new Error("Production coding recovery requires an already absent fixture");
+      if (
+        !isFinalizedAndAbsent({
+          voiceSessionId: lease.voiceSessionId,
+          opencodeSessionId: lease.opencodeSessionId,
+        })
+      )
+        throw new Error("Production coding recovery requires finalized exact session deletion");
+      const cleaned: LeaseRecord = {
+        ...lease,
+        state: "cleaned",
+        cleanedAt: this.#now().toISOString(),
+      };
+      this.#dispatchClaims.delete(lease.runId);
+      await this.#commit(cleaned);
+      return await this.#status(cleaned);
+    });
   }
 
   async #status(lease: LeaseRecord): Promise<ProductionCodingLeaseStatus> {

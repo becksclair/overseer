@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
   PRODUCTION_CODING_CONFIRMATION,
+  PRODUCTION_CODING_RECOVERY_CONFIRMATION,
   PRODUCTION_CODING_LEASE_HEADER,
 } from "./production-coding-lease.ts";
 import {
@@ -141,6 +142,7 @@ export type ControlServiceOptions = {
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
   prepareProductionCodingLease?: (runId: string) => Promise<unknown>;
+  recoverProductionCodingLease?: (runId: string) => Promise<unknown>;
   productionCodingLeaseStatus?: (credential: string) => Promise<unknown>;
   releaseProductionCodingLease?: (credential: string) => Promise<unknown>;
   attachmentRoot?: string;
@@ -554,6 +556,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
               );
             return json(await options.releaseProductionCodingLease(credential));
           }
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error));
+        }
+      }
+      if (
+        url.pathname === "/v1/acceptance/production-coding-leases/recovery" &&
+        request.method === "POST"
+      ) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (!options.recoverProductionCodingLease)
+          return errorResponse("unavailable", "Production coding recovery is unavailable", 503);
+        try {
+          const body = (await request.json()) as Record<string, unknown>;
+          if (
+            Object.keys(body).toSorted().join(",") !== "confirmation,runId" ||
+            body.confirmation !== PRODUCTION_CODING_RECOVERY_CONFIRMATION ||
+            typeof body.runId !== "string"
+          )
+            throw new Error("Exact production coding recovery confirmation and runId are required");
+          return json(await options.recoverProductionCodingLease(body.runId));
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error));
         }
