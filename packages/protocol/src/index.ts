@@ -1848,3 +1848,12 @@ export type ClientDeliveryControlClientMessage = z.infer<
 export type ClientDeliveryControlServerMessage = z.infer<
   typeof clientDeliveryControlServerMessageSchema
 >;
+
+export {
+  createOwningClientDeliveryController,
+  type ClientDeliveryContextDecision,
+  type ClientDeliveryContextResult,
+  type ClientDeliveryLateOutcomeResult,
+  type OwningClientDeliveryController,
+  type OwningClientDeliveryControllerOptions,
+} from "./client-delivery-controller.ts";

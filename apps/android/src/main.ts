@@ -1,12 +1,9 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
-  assertOwningClientDeliveryFence,
-  consumedVoiceProgressUpdates,
-  consumeVoiceWorkStatusDeliveries,
+  createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
   owningClientSessionSchema,
-  parseClientDeliveryControlServerMessage,
   parseEventEnvelope,
   sessionCatalogSchema,
   sessionDeletionStatusSchema,
@@ -29,7 +26,6 @@ import {
   type SessionDeletionStatus,
   type SettingsCapabilities,
   type VoiceSettings,
-  type VoiceWorkStatus,
 } from "@overseer/protocol";
 import {
   createAndroidCommand,
@@ -42,16 +38,13 @@ import {
   writeSessionCursor,
   type AndroidControlIdentity,
 } from "./control.ts";
-import {
-  acknowledgeThenPresentRecoveredOpenAiResult,
-  openAiRecoveredResultEvents,
-  openAiTerminalResultWasSpoken,
-} from "./openai-recovery.ts";
+import { openAiRecoveredResultEvents, openAiTerminalResultWasSpoken } from "./openai-recovery.ts";
 import "@fontsource-variable/inter";
 import "./style.css";
 import "./ambient-app.css";
 import {
   type ClientDelivery,
+  type ClientDeliveryControlClientMessage,
   type GeminiControlServerMessage,
   type Provider,
 } from "@overseer/protocol";
@@ -186,9 +179,6 @@ let stagedGeminiSnapshot:
   | undefined;
 let lastGeminiContextDelivery: ClientDelivery | undefined;
 let pendingGeminiSessionIdentity: OwningClientSession | undefined;
-let acknowledgedDeliveryCursor = 0;
-let workStatus: VoiceWorkStatus | undefined;
-let workStatusReceiptCursor = 0;
 let selectedSessionId: string | undefined;
 let running = false;
 let connecting = false;
@@ -255,20 +245,12 @@ const voiceStartup = new VoiceStartupFence();
 const pendingMedia = new PendingCleanup();
 const renderedLateOutcomeDeliveries = new Set<string>();
 const spokenLateOutcomeDeliveries = new Set<string>();
-const pendingLateOutcomeRequests = new Map<
-  string,
-  { resolve(value: boolean): void; reject(error: Error): void }
->();
-
 function rejectPendingLateOutcomeRequests(message: string): void {
-  const error = new Error(message);
-  for (const pending of pendingLateOutcomeRequests.values()) pending.reject(error);
-  pendingLateOutcomeRequests.clear();
+  deliveryController.rejectPending(new Error(message));
 }
 
 function clearWorkStatus() {
-  workStatus = undefined;
-  workStatusReceiptCursor = 0;
+  deliveryController.reset();
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
   workStatusLabel.hidden = true;
 }
@@ -416,90 +398,17 @@ function handleVoiceNativeInput(text: string) {
     .catch(showError);
 }
 
-function deliveryFence(current: OwningClientSession) {
-  return {
-    voiceSessionId: current.sessionId,
-    recipientId: current.recipientId,
-    owner: current.owner,
-    connectionEpoch: current.connectionEpoch,
-    expectedThreadGeneration: current.threadGeneration,
-    expectedContextEpoch: current.contextEpoch,
-  };
-}
-
-async function sendDeliveryControl(message: unknown) {
-  const sent = await Native.sendControl({ message: JSON.stringify(message) });
+async function sendDeliveryControl(message: ClientDeliveryControlClientMessage) {
+  const normalized =
+    message.type === "client.late_outcome.retrieve"
+      ? { type: "client.late_outcome.retrieve" as const, request: message.request }
+      : message;
+  const sent = await Native.sendControl({ message: JSON.stringify(normalized) });
   if (!sent.sent) throw new Error("Work status receipt was not sent");
 }
 
-async function acknowledgeWorkStatus(throughCursor: number) {
-  if (!identity) throw new Error("Control session is not ready");
-  await sendDeliveryControl({
-    type: "client.delivery.ack",
-    ack: {
-      ...deliveryFence(identity),
-      throughCursor,
-      receipt: "local_client",
-    },
-  });
-}
-
-async function handleWorkStatusMessage(input: unknown) {
-  if (!identity) throw new Error("Work status arrived before the control session identity");
-  const message = parseClientDeliveryControlServerMessage(input);
-  if (message.type === "client.delivery.receipt") {
-    assertOwningClientDeliveryFence(identity, message.receipt);
-    workStatusReceiptCursor = Math.max(workStatusReceiptCursor, message.receipt.throughCursor);
-    return;
-  }
-  if (message.type === "client.late_outcome.empty") {
-    pendingLateOutcomeRequests.get(message.result.requestId)?.resolve(false);
-    pendingLateOutcomeRequests.delete(message.result.requestId);
-    return;
-  }
-  if (message.type === "client.delivery.batch")
-    assertOwningClientDeliveryFence(identity, message.batch);
-  const deliveries =
-    message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
-  const progressAfterCursor = workStatusReceiptCursor;
-  const consumed = consumeVoiceWorkStatusDeliveries(
-    workStatus,
-    identity,
-    workStatusReceiptCursor,
-    deliveries,
-  );
-  workStatus = consumed.status;
-  workStatusReceiptCursor = consumed.throughCursor;
-  workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
-  workStatusLabel.hidden = workStatus === undefined;
-  if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
-  for (const update of consumedVoiceProgressUpdates(
-    identity,
-    progressAfterCursor,
-    workStatusReceiptCursor,
-    deliveries,
-  ))
-    openAiTurnOrchestrator?.presentProgress({
-      voiceSessionId: update.voiceSessionId,
-      connectionEpoch: update.connectionEpoch,
-      taskId: update.taskId,
-      sourceSequence: update.sourceSequence,
-      phase: "execution",
-      activity: "working",
-      evidence: "verified_activity",
-    });
-  if (consumed.blocked && message.type === "client.delivery") await readWorkStatus();
-}
-
 async function readWorkStatus() {
-  if (!identity) throw new Error("Control session is not ready");
-  await sendDeliveryControl({
-    type: "client.delivery.read",
-    request: {
-      ...deliveryFence(identity),
-      afterCursor: workStatusReceiptCursor,
-    },
-  });
+  await deliveryController.read();
 }
 
 async function readGeminiStartupContext(session: OwningClientSession) {
@@ -516,7 +425,7 @@ async function readGeminiStartupContext(session: OwningClientSession) {
     await Native.sendControl({
       message: JSON.stringify({
         type: "client.delivery.read",
-        request: geminiDeliveryReadRequest(session, androidDeviceId, acknowledgedDeliveryCursor),
+        request: geminiDeliveryReadRequest(session, androidDeviceId, deliveryController.cursor()),
       }),
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -524,20 +433,121 @@ async function readGeminiStartupContext(session: OwningClientSession) {
 }
 
 async function requestLateOutcome(): Promise<boolean> {
-  if (!identity) throw new Error("Control session is not ready");
-  const requestId = crypto.randomUUID();
-  const response = new Promise<boolean>((resolve, reject) => {
-    pendingLateOutcomeRequests.set(requestId, { resolve, reject });
-  });
-  await sendDeliveryControl({
-    type: "client.late_outcome.retrieve",
-    request: { ...deliveryFence(identity), requestId },
-  }).catch((error) => {
-    pendingLateOutcomeRequests.delete(requestId);
-    throw error;
-  });
-  return response;
+  return deliveryController.requestLateOutcome();
 }
+
+const deliveryController = createOwningClientDeliveryController({
+  identity: () => identity,
+  send: sendDeliveryControl,
+  onStatus: (status) => {
+    workStatusLabel.textContent = voiceWorkStatusLabel(status);
+    workStatusLabel.hidden = status === undefined;
+  },
+  onProgress: (update) => {
+    openAiTurnOrchestrator?.presentProgress({
+      voiceSessionId: update.voiceSessionId,
+      connectionEpoch: update.connectionEpoch,
+      taskId: update.taskId,
+      sourceSequence: update.sourceSequence,
+      phase: "execution",
+      activity: "working",
+      evidence: "verified_activity",
+    });
+  },
+  onContextSnapshot: (delivery) => {
+    if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
+    if (
+      !identity ||
+      identity.provider !== "gemini" ||
+      !androidDeviceId ||
+      delivery.owner !== "android" ||
+      delivery.recipientId !== `android:${androidDeviceId}` ||
+      delivery.voiceSessionId !== identity.sessionId ||
+      delivery.connectionEpoch !== identity.connectionEpoch ||
+      delivery.cursor <= deliveryController.cursor()
+    )
+      return "defer";
+    const snapshot = delivery.payload.snapshot;
+    if (
+      snapshot.voiceSessionId !== delivery.voiceSessionId ||
+      snapshot.threadGeneration !== delivery.threadGeneration ||
+      snapshot.contextEpoch !== delivery.contextEpoch
+    )
+      return "defer";
+    try {
+      stagedGeminiSnapshot = {
+        delivery,
+        history: contextSnapshotToGeminiTurns(snapshot),
+      };
+      lastGeminiContextDelivery = delivery;
+      const pendingIdentity = pendingGeminiSessionIdentity;
+      return {
+        decision: "acknowledge" as const,
+        afterAcknowledgement: () => {
+          if (
+            pendingIdentity?.sessionId !== delivery.voiceSessionId ||
+            pendingIdentity.connectionEpoch !== delivery.connectionEpoch
+          )
+            return;
+          if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-ready");
+          sessionReadyResolve?.(pendingIdentity);
+          sessionReadyResolve = undefined;
+          sessionReadyReject = undefined;
+          pendingGeminiSessionIdentity = undefined;
+        },
+      };
+    } catch {
+      return "defer";
+    }
+  },
+  onReceipt: (receipt) => {
+    const delivery = lastGeminiContextDelivery;
+    if (
+      delivery &&
+      (receipt.voiceSessionId !== delivery.voiceSessionId ||
+        receipt.recipientId !== delivery.recipientId ||
+        receipt.owner !== delivery.owner ||
+        receipt.connectionEpoch !== delivery.connectionEpoch ||
+        receipt.expectedThreadGeneration !== delivery.threadGeneration ||
+        receipt.expectedContextEpoch !== delivery.contextEpoch ||
+        receipt.throughCursor < delivery.cursor)
+    )
+      throw new Error("Gemini context delivery receipt is stale or mismatched");
+  },
+  onPresentationError: showError,
+  onLateOutcome: (delivery) => {
+    const information = delivery.payload.outcome.information;
+    const storageKey = `overseer.lateOutcomeDelivery:${delivery.deliveryId}`;
+    const previouslySurfaced = localStorage.getItem(storageKey) !== null;
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        sessionId: delivery.voiceSessionId,
+        threadGeneration: delivery.threadGeneration,
+        contextEpoch: delivery.contextEpoch,
+        information,
+      }),
+    );
+    if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
+      renderedLateOutcomeDeliveries.add(delivery.deliveryId);
+      const automatic = delivery.payload.outcome.presentation === "automatic_reentry";
+      entry(
+        automatic ? "Continuing with completed result" : "Recovered result",
+        information,
+        "operator",
+      );
+    }
+    const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
+    const shouldSpeak = !spokenLateOutcomeDeliveries.has(delivery.deliveryId);
+    return {
+      requestId,
+      afterAcknowledgement: () => {
+        if (!shouldSpeak || !speakRecoveredOpenAiResult(information)) return;
+        spokenLateOutcomeDeliveries.add(delivery.deliveryId);
+      },
+    };
+  },
+});
 
 declare global {
   interface Window {
@@ -948,160 +958,13 @@ function handleEvent(event: EventEnvelope) {
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
-  if (message.type === "client.late_outcome.empty") {
-    const parsed = parseClientDeliveryControlServerMessage(message);
-    if (parsed.type !== "client.late_outcome.empty" || !identity) return;
-    assertOwningClientDeliveryFence(identity, parsed.result);
-    pendingLateOutcomeRequests.get(parsed.result.requestId)?.resolve(false);
-    pendingLateOutcomeRequests.delete(parsed.result.requestId);
-    return;
-  }
   if (
     message.type === "client.delivery" ||
     message.type === "client.delivery.batch" ||
-    message.type === "client.delivery.receipt"
+    message.type === "client.delivery.receipt" ||
+    message.type === "client.late_outcome.empty"
   ) {
-    const parsed = parseClientDeliveryControlServerMessage(message);
-    if (parsed.type === "client.delivery.receipt") {
-      const receipt = parsed.receipt;
-      const delivery = lastGeminiContextDelivery;
-      if (
-        delivery &&
-        (receipt.voiceSessionId !== delivery.voiceSessionId ||
-          receipt.recipientId !== delivery.recipientId ||
-          receipt.owner !== delivery.owner ||
-          receipt.connectionEpoch !== delivery.connectionEpoch ||
-          receipt.expectedThreadGeneration !== delivery.threadGeneration ||
-          receipt.expectedContextEpoch !== delivery.contextEpoch ||
-          receipt.throughCursor < delivery.cursor)
-      )
-        throw new Error("Gemini context delivery receipt is stale or mismatched");
-      await handleWorkStatusMessage(parsed);
-      return;
-    }
-    if (parsed.type === "client.late_outcome.empty") return;
-    const deliveries =
-      parsed.type === "client.delivery" ? [parsed.delivery] : parsed.batch.deliveries;
-    for (const delivery of deliveries) {
-      if (delivery.payload.kind === "late_outcome") {
-        if (!identity) continue;
-        const information = delivery.payload.outcome.information;
-        assertOwningClientDeliveryFence(identity, delivery);
-        if (delivery.cursor <= workStatusReceiptCursor) continue;
-        if (delivery.cursor !== workStatusReceiptCursor + 1) {
-          await readWorkStatus();
-          break;
-        }
-        const storageKey = `overseer.lateOutcomeDelivery:${delivery.deliveryId}`;
-        const previouslySurfaced = localStorage.getItem(storageKey) !== null;
-        localStorage.setItem(
-          storageKey,
-          JSON.stringify({
-            sessionId: delivery.voiceSessionId,
-            threadGeneration: delivery.threadGeneration,
-            contextEpoch: delivery.contextEpoch,
-            information: delivery.payload.outcome.information,
-          }),
-        );
-        const newlySurfaced =
-          !previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId);
-        if (newlySurfaced) {
-          renderedLateOutcomeDeliveries.add(delivery.deliveryId);
-          const automatic = delivery.payload.outcome.presentation === "automatic_reentry";
-          entry(
-            automatic ? "Continuing with completed result" : "Recovered result",
-            delivery.payload.outcome.information,
-            "operator",
-          );
-        }
-        const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
-        const shouldSpeak = !spokenLateOutcomeDeliveries.has(delivery.deliveryId);
-        try {
-          const recovered = await acknowledgeThenPresentRecoveredOpenAiResult(
-            delivery.cursor,
-            () => acknowledgeWorkStatus(delivery.cursor),
-            () => !shouldSpeak || speakRecoveredOpenAiResult(information),
-          );
-          if (shouldSpeak && recovered.presented)
-            spokenLateOutcomeDeliveries.add(delivery.deliveryId);
-          workStatusReceiptCursor = recovered.throughCursor;
-          acknowledgedDeliveryCursor = Math.max(
-            acknowledgedDeliveryCursor,
-            recovered.throughCursor,
-          );
-        } catch (error) {
-          const failure =
-            error instanceof Error ? error : new Error("Late result acknowledgement failed");
-          pendingLateOutcomeRequests.get(requestId)?.reject(failure);
-          pendingLateOutcomeRequests.delete(requestId);
-          throw error;
-        }
-        pendingLateOutcomeRequests.get(requestId)?.resolve(true);
-        pendingLateOutcomeRequests.delete(requestId);
-        continue;
-      }
-      if (delivery.payload.kind === "voice_update_batch") {
-        await handleWorkStatusMessage({ type: "client.delivery", delivery });
-        continue;
-      }
-      if (delivery.payload.kind !== "context_snapshot") break;
-      if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
-      if (
-        !identity ||
-        identity.provider !== "gemini" ||
-        !androidDeviceId ||
-        delivery.owner !== "android" ||
-        delivery.recipientId !== `android:${androidDeviceId}` ||
-        delivery.voiceSessionId !== identity.sessionId ||
-        delivery.connectionEpoch !== identity.connectionEpoch ||
-        delivery.cursor <= acknowledgedDeliveryCursor
-      )
-        continue;
-      try {
-        const snapshot = delivery.payload.snapshot;
-        if (
-          snapshot.voiceSessionId !== delivery.voiceSessionId ||
-          snapshot.threadGeneration !== delivery.threadGeneration ||
-          snapshot.contextEpoch !== delivery.contextEpoch
-        )
-          throw new Error("Gemini context snapshot fence is mismatched");
-        stagedGeminiSnapshot = {
-          delivery,
-          history: contextSnapshotToGeminiTurns(snapshot),
-        };
-        lastGeminiContextDelivery = delivery;
-        await Native.sendControl({
-          message: JSON.stringify({
-            type: "client.delivery.ack",
-            ack: {
-              voiceSessionId: delivery.voiceSessionId,
-              recipientId: delivery.recipientId,
-              owner: delivery.owner,
-              connectionEpoch: delivery.connectionEpoch,
-              expectedThreadGeneration: delivery.threadGeneration,
-              expectedContextEpoch: delivery.contextEpoch,
-              throughCursor: delivery.cursor,
-              receipt: "local_client",
-            },
-          }),
-        });
-        acknowledgedDeliveryCursor = delivery.cursor;
-        workStatusReceiptCursor = Math.max(workStatusReceiptCursor, delivery.cursor);
-        const pendingIdentity = pendingGeminiSessionIdentity;
-        if (
-          pendingIdentity?.sessionId === delivery.voiceSessionId &&
-          pendingIdentity.connectionEpoch === delivery.connectionEpoch
-        ) {
-          if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-ready");
-          sessionReadyResolve?.(pendingIdentity);
-          sessionReadyResolve = undefined;
-          sessionReadyReject = undefined;
-          pendingGeminiSessionIdentity = undefined;
-        }
-      } catch {
-        // Invalid or oversized snapshots fail closed and are never exposed to the UI.
-      }
-    }
+    await deliveryController.handle(message);
     return;
   }
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
@@ -1112,7 +975,6 @@ async function onControlMessage(raw: string) {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (next.owner !== "android") throw new Error("Control session owner is invalid");
-    acknowledgedDeliveryCursor = 0;
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
@@ -1804,7 +1666,7 @@ async function startVoice(
   if (!sessionId) throw new Error("Select a session to resume");
   selectedSessionId = sessionId;
   if (mode === "start") {
-    acknowledgedDeliveryCursor = 0;
+    deliveryController.reset();
     stagedGeminiSnapshot = undefined;
   }
   activeProvider =
@@ -1849,7 +1711,7 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
   stagedGeminiSnapshot = undefined;
   lastGeminiContextDelivery = undefined;
   pendingGeminiSessionIdentity = undefined;
-  acknowledgedDeliveryCursor = 0;
+  deliveryController.reset();
   await pendingMedia.cancel();
   const ending = identity;
   let endError: unknown;
@@ -1980,7 +1842,7 @@ async function withLifecycleControl<T>(item: SessionCatalogItem, operation: () =
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
-    acknowledgedDeliveryCursor = 0;
+    deliveryController.reset();
     activeProvider = "openai";
     lifecycleBusy = false;
     connection.textContent = "Offline";
@@ -2048,7 +1910,7 @@ async function resetSession(item: SessionCatalogItem) {
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
-    acknowledgedDeliveryCursor = 0;
+    deliveryController.reset();
   }
   clearWorkStatus();
   conversation.replaceChildren();

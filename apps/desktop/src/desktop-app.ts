@@ -9,14 +9,11 @@ import type {
   VoiceSettings,
 } from "@overseer/protocol";
 import {
-  assertOwningClientDeliveryFence,
-  applyVoiceWorkStatusDelivery,
-  consumedVoiceProgressUpdates,
+  createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
   MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
-  parseClientDeliveryControlServerMessage,
   sessionCatalogSchema,
   sessionDeletionStatusSchema,
   sessionSettingsRecordSchema,
@@ -31,7 +28,7 @@ import {
   voiceNativeCommand,
   voiceNativeDraftSchema,
 } from "@overseer/protocol";
-import type { OwningClientSession, VoiceWorkStatus } from "@overseer/protocol";
+import type { ClientDeliveryControlClientMessage, OwningClientSession } from "@overseer/protocol";
 import { ArrowDown, ArrowUp, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
@@ -134,8 +131,6 @@ const lifecycleDialogError = element<HTMLElement>("#lifecycle-dialog-error");
 const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-confirm");
 
 let identity: OwningClientSession | undefined;
-let workStatus: VoiceWorkStatus | undefined;
-let workStatusReceiptCursor = 0;
 let activeTaskId: string | undefined;
 let pendingSubmissionTaskId: string | undefined;
 type ComposerAttachment = {
@@ -213,6 +208,33 @@ const lateOutcomeClient = createLateOutcomeClient({
     );
   },
 });
+const deliveryController = createOwningClientDeliveryController({
+  identity: () => identity,
+  send: sendDeliveryControl,
+  onStatus: (status) => {
+    workStatusLabel.textContent = voiceWorkStatusLabel(status);
+    workStatusLabel.hidden = status === undefined;
+    void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
+  },
+  onProgress: (update) => {
+    if (!identity) return;
+    openAiTurnOrchestrator?.presentProgress({
+      voiceSessionId: update.voiceSessionId,
+      connectionEpoch: update.connectionEpoch,
+      taskId: update.taskId,
+      sourceSequence: update.sourceSequence,
+      phase: "execution",
+      activity: "working",
+      evidence: "verified_activity",
+    });
+  },
+  onContextSnapshot: () => "acknowledge",
+  onPresentationError: (error) => {
+    lateOutcomeClient.rejectAll(error);
+    showError(error);
+  },
+  onLateOutcome: (delivery) => ({ requestId: lateOutcomeClient.apply(delivery) }),
+});
 let deliveryMessageTask: Promise<void> = Promise.resolve();
 const latestTaskText = new Map<string, string>();
 const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
@@ -253,8 +275,7 @@ async function exitVoiceBubble(): Promise<void> {
 }
 
 function clearWorkStatus() {
-  workStatus = undefined;
-  workStatusReceiptCursor = 0;
+  deliveryController.reset();
   workStatusLabel.textContent = voiceWorkStatusLabel(undefined);
   workStatusLabel.hidden = true;
   void bubbleClient.resetText().catch(reportBubblePresentationError);
@@ -379,130 +400,21 @@ function handleVoiceNativeInput(text: string) {
   renderVoiceNativeDraft();
 }
 
-function deliveryFence(current: OwningClientSession) {
-  return {
-    voiceSessionId: current.sessionId,
-    recipientId: current.recipientId,
-    owner: current.owner,
-    connectionEpoch: current.connectionEpoch,
-    expectedThreadGeneration: current.threadGeneration,
-    expectedContextEpoch: current.contextEpoch,
-  };
-}
-
-async function sendDeliveryControl(message: unknown) {
-  const sent = await window.overseer.control.send(message);
+async function sendDeliveryControl(message: ClientDeliveryControlClientMessage) {
+  const normalized =
+    message.type === "client.late_outcome.retrieve"
+      ? { type: "client.late_outcome.retrieve" as const, request: message.request }
+      : message;
+  const sent = await window.overseer.control.send(normalized);
   if (!sent.sent) throw new Error(sent.reason ?? "Work status receipt was not sent");
 }
 
-async function acknowledgeWorkStatus(throughCursor: number) {
-  if (!identity) throw new Error("Control session is not ready");
-  await sendDeliveryControl({
-    type: "client.delivery.ack",
-    ack: {
-      ...deliveryFence(identity),
-      throughCursor,
-      receipt: "local_client",
-    },
-  });
-}
-
-async function handleWorkStatusMessage(input: unknown) {
-  if (!identity) throw new Error("Work status arrived before the control session identity");
-  const message = parseClientDeliveryControlServerMessage(input);
-  if (message.type === "client.delivery.receipt") {
-    assertOwningClientDeliveryFence(identity, message.receipt);
-    workStatusReceiptCursor = Math.max(workStatusReceiptCursor, message.receipt.throughCursor);
-    return;
-  }
-  if (message.type === "client.late_outcome.empty") {
-    lateOutcomeClient.resolveEmpty(message.result.requestId);
-    return;
-  }
-  if (message.type === "client.delivery.batch")
-    assertOwningClientDeliveryFence(identity, message.batch);
-  const deliveries =
-    message.type === "client.delivery" ? [message.delivery] : message.batch.deliveries;
-  const progressAfterCursor = workStatusReceiptCursor;
-  let blocked = false;
-  const recoveredRequestIds: string[] = [];
-  for (const delivery of deliveries) {
-    assertOwningClientDeliveryFence(identity, delivery);
-    if (delivery.cursor <= workStatusReceiptCursor) continue;
-    if (delivery.cursor !== workStatusReceiptCursor + 1) {
-      blocked = true;
-      break;
-    }
-    if (delivery.payload.kind === "context_snapshot") {
-      workStatusReceiptCursor = delivery.cursor;
-      continue;
-    }
-    if (delivery.payload.kind === "late_outcome") {
-      recoveredRequestIds.push(lateOutcomeClient.apply(delivery));
-      workStatusReceiptCursor = delivery.cursor;
-      continue;
-    }
-    const next = applyVoiceWorkStatusDelivery(workStatus, identity, delivery);
-    if (!next.applied) {
-      blocked = true;
-      break;
-    }
-    workStatus = next.status;
-    workStatusReceiptCursor = delivery.cursor;
-  }
-  workStatusLabel.textContent = voiceWorkStatusLabel(workStatus);
-  workStatusLabel.hidden = workStatus === undefined;
-  void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
-  try {
-    if (workStatusReceiptCursor > 0) await acknowledgeWorkStatus(workStatusReceiptCursor);
-  } catch (error) {
-    const failure =
-      error instanceof Error ? error : new Error("Late result acknowledgement failed");
-    lateOutcomeClient.reject(recoveredRequestIds, failure);
-    throw error;
-  }
-  for (const update of consumedVoiceProgressUpdates(
-    identity,
-    progressAfterCursor,
-    workStatusReceiptCursor,
-    deliveries,
-  ))
-    openAiTurnOrchestrator?.presentProgress({
-      voiceSessionId: update.voiceSessionId,
-      connectionEpoch: update.connectionEpoch,
-      taskId: update.taskId,
-      sourceSequence: update.sourceSequence,
-      phase: "execution",
-      activity: "working",
-      evidence: "verified_activity",
-    });
-  lateOutcomeClient.resolve(recoveredRequestIds);
-  if (blocked && message.type === "client.delivery") await readWorkStatus();
-}
-
 async function requestLateOutcome(): Promise<boolean> {
-  if (!identity) throw new Error("Control session is not ready");
-  const requestId = crypto.randomUUID();
-  const response = lateOutcomeClient.begin(requestId);
-  await sendDeliveryControl({
-    type: "client.late_outcome.retrieve",
-    request: { ...deliveryFence(identity), requestId },
-  }).catch((error) => {
-    lateOutcomeClient.cancel(requestId);
-    throw error;
-  });
-  return response;
+  return deliveryController.requestLateOutcome();
 }
 
 async function readWorkStatus() {
-  if (!identity) throw new Error("Control session is not ready");
-  await sendDeliveryControl({
-    type: "client.delivery.read",
-    request: {
-      ...deliveryFence(identity),
-      afterCursor: workStatusReceiptCursor,
-    },
-  });
+  await deliveryController.read();
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1275,21 +1187,18 @@ window.overseer.control.onMessage((raw) => {
     } else if (
       message.type === "client.delivery" ||
       message.type === "client.delivery.batch" ||
-      message.type === "client.delivery.receipt"
+      message.type === "client.delivery.receipt" ||
+      message.type === "client.late_outcome.empty"
     ) {
-      const operation = deliveryMessageTask.then(() => handleWorkStatusMessage(message));
+      const operation = deliveryMessageTask.then(() => deliveryController.handle(message));
       deliveryMessageTask = operation.catch(showError);
-    } else if (message.type === "client.late_outcome.empty") {
-      const parsed = parseClientDeliveryControlServerMessage(message);
-      if (parsed.type !== "client.late_outcome.empty" || !identity) return;
-      assertOwningClientDeliveryFence(identity, parsed.result);
-      lateOutcomeClient.resolveEmpty(parsed.result.requestId);
     } else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
       lateOutcomeClient.rejectAll(new Error(messageText));
+      deliveryController.rejectPending(new Error(messageText));
       if (!identity) {
         rejectControlReady?.(new Error(messageText));
         return;
@@ -1302,7 +1211,9 @@ window.overseer.control.onMessage((raw) => {
 });
 
 window.overseer.control.onStatus(() => {
-  lateOutcomeClient.rejectAll(new Error("Control disconnected before result recovery completed"));
+  deliveryController.rejectPending(
+    new Error("Control disconnected before result recovery completed"),
+  );
   void refreshServiceStatus();
   if (!running) return;
   setVoiceStatus("Control disconnected");
