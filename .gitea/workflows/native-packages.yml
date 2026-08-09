@@ -64,16 +64,16 @@ jobs:
           set -Eeuo pipefail
           rust_root=$(mktemp -d "${RUNNER_TEMP}/overseer-rust.XXXXXX")
           curl --fail --location --silent --show-error \
-            https://static.rust-lang.org/dist/2025-06-26/rust-1.88.0-x86_64-unknown-linux-gnu.tar.xz \
+            https://static.rust-lang.org/dist/2026-04-16/rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz \
             -o "$rust_root/rust.tar.xz"
           printf '%s  %s\n' \
-            7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca \
+            2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1 \
             "$rust_root/rust.tar.xz" | sha256sum -c -
           tar -xJf "$rust_root/rust.tar.xz" -C "$rust_root"
-          "$rust_root/rust-1.88.0-x86_64-unknown-linux-gnu/install.sh" \
+          "$rust_root/rust-1.95.0-x86_64-unknown-linux-gnu/install.sh" \
             --prefix="$rust_root/toolchain" --without=rust-docs --disable-ldconfig
-          test "$("$rust_root/toolchain/bin/rustc" --version)" = "rustc 1.88.0 (6b00bc388 2025-06-23)"
-          test "$("$rust_root/toolchain/bin/cargo" --version)" = "cargo 1.88.0 (873a06493 2025-05-10)"
+          test "$("$rust_root/toolchain/bin/rustc" --version)" = "rustc 1.95.0 (59807616e 2026-04-14)"
+          test "$("$rust_root/toolchain/bin/cargo" --version)" = "cargo 1.95.0 (f2d3ce0bd 2026-03-21)"
           echo "$rust_root/toolchain/bin" >> "$GITHUB_PATH"
 
       - name: Check out pinned private input-region source

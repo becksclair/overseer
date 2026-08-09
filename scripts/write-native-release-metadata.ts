@@ -78,8 +78,8 @@ export async function writeNativeReleaseMetadata(args: string[]): Promise<string
           payloadSha256: nativeManifest.payloadSha256,
           archBuildEnvironment,
           nativeDependencyBuildEnvironment: {
-            rustVersion: "1.88.0",
-            rustArchiveSha256: "7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca",
+            rustVersion: "1.95.0",
+            rustArchiveSha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
           },
         },
         internalParameters: {},
@@ -93,9 +93,9 @@ export async function writeNativeReleaseMetadata(args: string[]): Promise<string
             digest: { gitCommit: INPUT_REGION_DEPENDENCY_COMMIT },
           },
           {
-            uri: "https://static.rust-lang.org/dist/2025-06-26/rust-1.88.0-x86_64-unknown-linux-gnu.tar.xz",
+            uri: "https://static.rust-lang.org/dist/2026-04-16/rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
             digest: {
-              sha256: "7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca",
+              sha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
             },
           },
         ],

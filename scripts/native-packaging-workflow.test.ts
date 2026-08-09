@@ -62,8 +62,8 @@ describe("native package release workflow", () => {
     expect(workflow).not.toContain("bun.sh/install");
     expect(workflow).toContain("951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f");
     expect(workflow).not.toContain("rustup");
-    expect(workflow).toContain("rust-1.88.0-x86_64-unknown-linux-gnu.tar.xz");
-    expect(workflow).toContain("7b5437c1d18a174faae253a18eac22c32288dccfc09ff78d5ee99b7467e21bca");
+    expect(workflow).toContain("rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz");
+    expect(workflow).toContain("2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1");
     expect(workflow).not.toContain("repo-add");
     expect(workflow).not.toContain("publish-pacman-repo.sh");
     expect(workflow).not.toMatch(/gpg[^\n]*ARCH_PACKAGE/);
