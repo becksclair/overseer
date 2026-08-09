@@ -2,6 +2,13 @@ name: Saga artifact producer
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      source_commit:
+        required: true
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -27,17 +34,21 @@ jobs:
           bun run check
 
   publish:
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: saga-build
     timeout-minutes: 45
     permissions:
       contents: read
       actions: write
+    env:
+      DISPATCH_RELEASE_TAG: ${{ inputs.release_tag }}
+      DISPATCH_SOURCE_COMMIT: ${{ inputs.source_commit }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || github.ref }}
       - name: Install pinned Bun
         run: |
           curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
@@ -49,8 +60,12 @@ jobs:
         run: |
           set -euo pipefail
           source_commit=$(git rev-parse HEAD)
-          tag_name=${GITHUB_REF_NAME}
+          tag_name=${DISPATCH_RELEASE_TAG:-${GITHUB_REF_NAME}}
+          if [[ -n "$DISPATCH_SOURCE_COMMIT" ]]; then
+            [[ "$source_commit" == "$DISPATCH_SOURCE_COMMIT" ]] || { echo 'dispatched source commit mismatch' >&2; exit 1; }
+          fi
           [[ "$tag_name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'release tag must be strict vX.Y.Z' >&2; exit 1; }
+          [[ "$(git rev-list -n 1 "refs/tags/$tag_name")" == "$source_commit" ]] || { echo 'release tag/source commit mismatch' >&2; exit 1; }
           project_version=$(bun -e 'import packageJson from "./package.json"; process.stdout.write(packageJson.version)')
           [[ "${tag_name#v}" == "$project_version" ]] || { echo 'tag/project version mismatch' >&2; exit 1; }
           git fetch --no-tags origin main
@@ -148,7 +163,7 @@ jobs:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           set -euo pipefail
-          payload=$(printf '{"ref":"main","inputs":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s"}}' "$GITHUB_REF_NAME" "$SOURCE_COMMIT" "$ARCHIVE_SHA256")
+          payload=$(printf '{"ref":"main","inputs":{"release_tag":"%s","source_commit":"%s","archive_sha256":"%s"}}' "$RELEASE_TAG" "$SOURCE_COMMIT" "$ARCHIVE_SHA256")
           curl --fail-with-body --retry 3 --retry-all-errors -X POST \
             -H "Authorization: token $GITEA_TOKEN" -H 'Content-Type: application/json' \
             --data "$payload" "$GITHUB_SERVER_URL/api/v1/repos/${GITHUB_REPOSITORY}/actions/workflows/artifact-deploy.yml/dispatches"
