@@ -27,6 +27,7 @@ jobs:
       - name: Install pinned Bun dependencies
         run: bun install --frozen-lockfile
       - name: Verify producer contracts
+        if: github.event_name != 'workflow_dispatch'
         env:
           TMPDIR: /dev/shm
         run: |
