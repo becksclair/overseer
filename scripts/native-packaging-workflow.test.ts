@@ -11,10 +11,10 @@ describe("native package release workflow", () => {
     };
     const pkgbuild = await readFile(join("packaging/arch/PKGBUILD"), "utf8");
     const srcinfo = await readFile(join("packaging/arch/.SRCINFO"), "utf8");
-    expect(pkgbuild).toContain("pkgname=overseer");
-    expect(pkgbuild).toContain(`pkgver=${packageJson.version}`);
-    expect(srcinfo).toContain("pkgname = overseer");
-    expect(srcinfo).toContain(`pkgver = ${packageJson.version}`);
+    expect(pkgbuild.match(/^pkgname=(.+)$/m)?.[1]).toBe("overseer");
+    expect(pkgbuild.match(/^pkgver=(.+)$/gm)).toEqual([`pkgver=${packageJson.version}`]);
+    expect(srcinfo.match(/^pkgname = (.+)$/m)?.[1]).toBe("overseer");
+    expect(srcinfo.match(/^\tpkgver = (.+)$/gm)).toEqual([`\tpkgver = ${packageJson.version}`]);
     expect(pkgbuild).not.toContain(".service");
     expect(pkgbuild).not.toMatch(/^install=/m);
   });
