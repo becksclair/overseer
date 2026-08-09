@@ -65,7 +65,7 @@ jobs:
           repository: bex/electron-wayland-clickthrough
           ref: b3f34aa29b0cb2323c135792ccd2117b7405b86f
           path: .release-inputs/electron-wayland-clickthrough
-          token: ${{ secrets.PACKAGE_TOKEN }}
+          ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}
           persist-credentials: false
 
       - name: Build and inspect the pinned private native dependency

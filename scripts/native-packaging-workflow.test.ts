@@ -27,6 +27,13 @@ describe("native package release workflow", () => {
     expect(workflow).not.toContain("runs-on: privileged-build");
     expect(workflow).toContain("refs/remotes/origin/main");
     expect(workflow).not.toContain("git fetch --no-tags origin main");
+    const dependencyCheckout = workflow.slice(
+      workflow.indexOf("- name: Check out pinned private input-region source"),
+      workflow.indexOf("- name: Build and inspect the pinned private native dependency"),
+    );
+    expect(dependencyCheckout).toContain("ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}");
+    expect(dependencyCheckout).toContain("persist-credentials: false");
+    expect(dependencyCheckout).not.toMatch(/^\s+token:/m);
     expect(helper).toContain("pacman -U --noconfirm");
     expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
     expect(helper).toContain("typeof addon.bootstrapStatus");
