@@ -2,7 +2,7 @@
 
 ## Implemented boundary
 
-The first durable control layer consists of three deliberately small units:
+The durable control layer began as three units and retains those ownership boundaries as they have grown:
 
 - `packages/protocol` owns protocol version 1, runtime validation, and the complete first-slice command/event vocabulary.
 - `packages/session-core` owns the pure ordered-event reducer. Replaying the same committed events produces the same state; duplicates are harmless and gaps are rejected.
@@ -16,7 +16,7 @@ Task identity is similarly stable. `TaskAccepted` creates a task exactly once; a
 
 For a normal command, `overseerd` validates the envelope, checks the stable `commandId`, verifies the current connection epoch, allocates each per-session sequence, persists the events and content-free outcome, commits, and only then publishes. A retry with the same command body returns the stored outcome without invoking the decision again. Reusing the ID with a different validated body is rejected.
 
-The event ledger is also the finalized dialogue/task timeline for this slice. It accepts only the explicit protocol event allowlist; raw provider frames, audio, interim transcript deltas, and hidden reasoning never cross the persistence boundary. The reserved `consult` source remains rejected by the ledger as defense for a possible future protocol extension, but no consult runtime or second session exists in the first vertical. A rebuildable relational projection can be added later if real query requirements justify it.
+The event ledger is also the finalized dialogue/task timeline. It accepts only the explicit protocol event allowlist; raw provider frames, audio, interim transcript deltas, and hidden reasoning never cross the persistence boundary. The reserved `consult` source remains rejected by the ledger as defense for a possible future protocol extension, but no consult runtime or second session exists in the first vertical. Narrow relational projections now support demonstrated control-path queries. Session-owner lookup and pending-request lookup use bounded SQL in `apps/control/src/ledger-projections.ts`, backed by type/sequence and task-ID expression indexes; neither path reconstructs the full event history in application memory.
 
 Client acknowledgements are durable per `(clientId, sessionId)`, monotonic, and bounded by the session's highest committed sequence. Reconnect replay is an ordered query after the client's highest contiguous sequence.
 
@@ -44,7 +44,7 @@ SQLite uses rollback journaling, `synchronous=EXTRA`, foreign keys, secure delet
 
 SQLite can make local state changes and event publication deterministic, but it cannot provide exactly-once semantics across an external provider side effect and a local commit. The OpenCode adapter must therefore use provider idempotency when available, reconcile by correlation ID, or durably mark an interrupted dispatch as indeterminate. It must never blindly retry a possibly completed external action after restart.
 
-This phase does not yet implement network authentication, pairing, OpenCode dispatch, provider sidebands, or the desktop shell. Those build on this contract rather than changing its authority model.
+Network authentication, pairing, OpenCode dispatch, provider sidebands, and the desktop and Android shells now build on this contract without changing its authority model.
 
 ## Provider completion boundaries
 
