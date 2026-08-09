@@ -108,6 +108,13 @@ android {
         }
     }
     buildTypes {
+        debug {
+            applicationIdSuffix ".dev"
+            resValue "string", "app_name", "Overseer Dev"
+            resValue "string", "title_activity_main", "Overseer Dev"
+            resValue "string", "package_name", "com.heliasar.overseer.dev"
+            resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

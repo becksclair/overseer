@@ -1,6 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  ANDROID_DEBUG_APPLICATION_ID,
+  ANDROID_DEBUG_MAIN_ACTIVITY,
+} from "./android-acceptance-enrollment.ts";
 import { resolveVoiceFixtureService } from "./voice-fixture-service.ts";
 
 type CaptureCounts = {
@@ -114,10 +118,10 @@ try {
     ),
     speech("Now say goodbye in one short sentence.", "turn-three"),
   ]);
-  await adb("shell", "am", "force-stop", "com.heliasar.overseer");
-  await adb("shell", "am", "start", "-n", "com.heliasar.overseer/.MainActivity");
+  await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID);
+  await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await Bun.sleep(1_000);
-  const pid = (await adb("shell", "pidof", "com.heliasar.overseer")).text().trim();
+  const pid = (await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)).text().trim();
   if (!/^\d+$/.test(pid)) throw new Error("Android app is not running");
   await adb("forward", "tcp:9223", `localabstract:webview_devtools_remote_${pid}`);
   forwarded = true;
@@ -405,7 +409,7 @@ try {
   }
   socket?.close();
   if (!cleanupConfirmed)
-    await adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
+    await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
   if (forwarded) await adb("forward", "--remove", "tcp:9223").catch(() => undefined);
   await rm(temporary, { recursive: true, force: true });
 }

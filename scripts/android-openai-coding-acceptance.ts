@@ -2,6 +2,8 @@ import { open } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { prepareDesktopCodingAcceptance } from "../spikes/desktop-coding-acceptance.ts";
 import {
+  ANDROID_DEBUG_APPLICATION_ID,
+  ANDROID_DEBUG_MAIN_ACTIVITY,
   assertAndroidDeviceInteractiveUnlocked,
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
@@ -260,7 +262,7 @@ async function waitFor(expression: string, label: string, timeoutMs = 60_000) {
     } catch {}
     await Bun.sleep(100);
   }
-  const appRunning = await adb("shell", "pidof", "com.heliasar.overseer")
+  const appRunning = await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)
     .then((output) => /^\d+$/.test(output.text().trim()))
     .catch(() => false);
   const state = await evaluate(`(async () => ({
@@ -285,7 +287,7 @@ async function waitFor(expression: string, label: string, timeoutMs = 60_000) {
 }
 
 async function attach() {
-  const pid = (await adb("shell", "pidof", "com.heliasar.overseer")).text().trim();
+  const pid = (await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)).text().trim();
   if (!/^\d+$/.test(pid)) throw new Error("Android app is not running");
   devtoolsPort = (await adb("forward", "tcp:0", `localabstract:webview_devtools_remote_${pid}`))
     .text()
@@ -314,7 +316,7 @@ async function reattach() {
 }
 
 async function foreground() {
-  await adb("shell", "am", "start", "-W", "-n", "com.heliasar.overseer/.MainActivity");
+  await adb("shell", "am", "start", "-W", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await Bun.sleep(500);
 }
 
@@ -338,8 +340,14 @@ try {
     repositoryRoot,
     payload: disposable.enrollmentPayload,
   });
-  await adb("shell", "pm", "grant", "com.heliasar.overseer", "android.permission.RECORD_AUDIO");
-  await adb("shell", "am", "force-stop", "com.heliasar.overseer");
+  await adb(
+    "shell",
+    "pm",
+    "grant",
+    ANDROID_DEBUG_APPLICATION_ID,
+    "android.permission.RECORD_AUDIO",
+  );
+  await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID);
   if (emulatorAudioSocket) {
     await startEmulatorAudioInjector();
     stages.push("grpc-microphone-registered-before-webview");
@@ -575,7 +583,7 @@ try {
   socket?.close();
   await closeEmulatorAudioInjector();
   if (devtoolsPort) await adb("forward", "--remove", `tcp:${devtoolsPort}`).catch(() => undefined);
-  await adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
+  await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
   try {
     await runAcceptanceCleanup(cleanupEnrollment, cleanupDaemon, fixture.cleanup);
   } catch (error) {

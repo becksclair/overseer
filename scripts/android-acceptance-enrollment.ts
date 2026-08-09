@@ -1,5 +1,9 @@
 type Adb = (...args: string[]) => Promise<{ text(): string }>;
 
+export const ANDROID_DEBUG_APPLICATION_ID = "com.heliasar.overseer.dev";
+export const ANDROID_DEBUG_TEST_APPLICATION_ID = `${ANDROID_DEBUG_APPLICATION_ID}.test`;
+export const ANDROID_DEBUG_MAIN_ACTIVITY = `${ANDROID_DEBUG_APPLICATION_ID}/com.heliasar.overseer.MainActivity`;
+
 const ANDROID_COMMUNICATION_ROUTES = new Set([
   "earpiece",
   "speaker",
@@ -124,7 +128,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
     ]);
     await options.adb("reverse", reverse, reverse);
     reverseCreated = true;
-    await options.adb("shell", "pm", "clear", "com.heliasar.overseer");
+    await options.adb("shell", "pm", "clear", ANDROID_DEBUG_APPLICATION_ID);
     const instrumentation = Bun.spawn([
       "adb",
       "-s",
@@ -142,7 +146,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
       "-e",
       "payloadEndpoint",
       `http://127.0.0.1:${payloadServer.port}/enrollment`,
-      "com.heliasar.overseer.test/androidx.test.runner.AndroidJUnitRunner",
+      `${ANDROID_DEBUG_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner`,
     ]);
     const output = await new Response(instrumentation.stdout).text();
     if ((await instrumentation.exited) !== 0 || !output.includes("OK (1 test)"))
@@ -150,7 +154,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
     if (!payloadServer.consumed())
       throw new Error("Android did not consume the one-time enrollment artifact");
   } catch (error) {
-    await options.adb("shell", "pm", "clear", "com.heliasar.overseer").catch(() => undefined);
+    await options.adb("shell", "pm", "clear", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
     throw error;
   } finally {
     if (reverseCreated) await options.adb("reverse", "--remove", reverse).catch(() => undefined);
@@ -161,7 +165,9 @@ export async function seedAndroidAcceptanceEnrollment(options: {
   return async () => {
     if (cleaned) return;
     cleaned = true;
-    await options.adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
-    await options.adb("shell", "pm", "clear", "com.heliasar.overseer");
+    await options
+      .adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID)
+      .catch(() => undefined);
+    await options.adb("shell", "pm", "clear", ANDROID_DEBUG_APPLICATION_ID);
   };
 }

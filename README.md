@@ -255,8 +255,12 @@ All tasks run from the `mise.toml` project root:
 | `bun run test:integration:saga-production`             | Explicit live packaged-app/Saga lane. It stages and launches the standalone production artifact, verifies sanitized renderer health/session access and no local fallback, then removes its test-owned process and output.  |
 | `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
 | `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
-| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds once, then installs and launches `com.heliasar.overseer` on every connected device. Any unauthorized/offline device or per-device failure makes the task fail.  |
+| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds, installs, and launches the Debug app on every connected device. Any device failure makes the task fail.                                                        |
 | `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                    |
+
+Android Debug installs side by side as `com.heliasar.overseer.dev` with the launcher label
+**Overseer Dev**. Release remains `com.heliasar.overseer` / **Overseer** and retains its immutable
+versioning and protected signing gates.
 
 Desktop development keeps the production artifact path unchanged. Vite serves only the main and
 voice-bubble renderer pages in development: CSS updates through HMR, while imperative renderer

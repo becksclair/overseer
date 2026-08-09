@@ -90,4 +90,30 @@ describe("Android immutable release version", () => {
     expect(gradle).toContain("signingConfig signingConfigs.release");
     expect(gradle).toContain("validateAndroidReleaseSigning");
   });
+
+  test("keeps Debug side by side without changing the Release identity", async () => {
+    const [gradle, manifest, acceptance, mise] = await Promise.all([
+      readFile(join(import.meta.dir, "../apps/android/android/app/build.gradle"), "utf8"),
+      readFile(
+        join(import.meta.dir, "../apps/android/android/app/src/main/AndroidManifest.xml"),
+        "utf8",
+      ),
+      readFile(join(import.meta.dir, "./android-acceptance-enrollment.ts"), "utf8"),
+      readFile(join(import.meta.dir, "../mise.toml"), "utf8"),
+    ]);
+    expect(gradle).toContain('applicationId "com.heliasar.overseer"');
+    expect(gradle).toContain('applicationIdSuffix ".dev"');
+    expect(gradle).toContain('resValue "string", "app_name", "Overseer Dev"');
+    expect(gradle).toContain('resValue "string", "title_activity_main", "Overseer Dev"');
+    expect(gradle).toContain('resValue "string", "package_name", "com.heliasar.overseer.dev"');
+    expect(gradle).toContain('resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"');
+    expect(manifest).toContain('android:authorities="${applicationId}.fileprovider"');
+    expect(acceptance).toContain(
+      'export const ANDROID_DEBUG_APPLICATION_ID = "com.heliasar.overseer.dev"',
+    );
+    expect(acceptance).toContain(
+      "`${ANDROID_DEBUG_APPLICATION_ID}/com.heliasar.overseer.MainActivity`",
+    );
+    expect(mise).toContain("com.heliasar.overseer.dev/com.heliasar.overseer.MainActivity");
+  });
 });

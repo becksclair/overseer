@@ -155,7 +155,7 @@ for device in $devices; do
     continue
   fi
   echo "Launching Overseer on $device"
-  if ! adb -s "$device" shell am start -n com.heliasar.overseer/.MainActivity; then
+  if ! adb -s "$device" shell am start -n com.heliasar.overseer.dev/com.heliasar.overseer.MainActivity; then
     echo "launch failed on $device" >&2
     failed=1
   fi

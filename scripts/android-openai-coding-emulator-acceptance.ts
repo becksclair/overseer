@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { ANDROID_DEBUG_APPLICATION_ID } from "./android-acceptance-enrollment.ts";
 import { silentEmulatorWav } from "./emulator-wav-fixture.ts";
 
 const repositoryRoot = resolvePath(import.meta.dir, "..");
@@ -181,9 +182,15 @@ try {
     throw new Error("Android OpenAI coding emulator acceptance failed");
 } finally {
   if (serial) {
-    await command(["adb", "-s", serial, "shell", "pm", "clear", "com.heliasar.overseer"]).catch(
-      () => undefined,
-    );
+    await command([
+      "adb",
+      "-s",
+      serial,
+      "shell",
+      "pm",
+      "clear",
+      ANDROID_DEBUG_APPLICATION_ID,
+    ]).catch(() => undefined);
     await command(["adb", "-s", serial, "emu", "kill"]).catch(() => undefined);
   } else if (virtualDevice) virtualDevice.kill("SIGTERM");
   if (virtualDevice) {

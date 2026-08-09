@@ -1,4 +1,6 @@
 import {
+  ANDROID_DEBUG_APPLICATION_ID,
+  ANDROID_DEBUG_MAIN_ACTIVITY,
   assertAndroidDeviceInteractiveUnlocked,
   readAndroidCommunicationRoute,
   runAcceptanceCleanup,
@@ -105,7 +107,7 @@ async function waitFor(expression: string, label: string, timeoutMs = 45_000) {
 }
 
 async function attach() {
-  const pid = (await adb("shell", "pidof", "com.heliasar.overseer")).text().trim();
+  const pid = (await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)).text().trim();
   if (!/^\d+$/.test(pid)) throw new Error("Android app is not running");
   devtoolsPort = (await adb("forward", "tcp:0", `localabstract:webview_devtools_remote_${pid}`))
     .text()
@@ -226,7 +228,13 @@ try {
     repositoryRoot,
     payload: disposable.enrollmentPayload,
   });
-  await adb("shell", "pm", "grant", "com.heliasar.overseer", "android.permission.RECORD_AUDIO");
+  await adb(
+    "shell",
+    "pm",
+    "grant",
+    ANDROID_DEBUG_APPLICATION_ID,
+    "android.permission.RECORD_AUDIO",
+  );
   const volume = (
     await adb("shell", "cmd", "media_session", "volume", "--get", "--stream", "3")
   ).text();
@@ -234,13 +242,13 @@ try {
   if (originalMediaVolume < 1) throw new Error("Android media volume is muted");
   if (originalMediaVolume < 10)
     await adb("shell", "cmd", "media_session", "volume", "--set", "10", "--stream", "3");
-  await adb("shell", "am", "force-stop", "com.heliasar.overseer");
+  await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID);
   if (process.env.OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV) {
     await adb("shell", "input", "keyevent", "KEYCODE_WAKEUP");
     await adb("shell", "wm", "dismiss-keyguard");
     await adb("shell", "input", "keyevent", "82");
   }
-  await adb("shell", "am", "start", "-W", "-n", "com.heliasar.overseer/.MainActivity");
+  await adb("shell", "am", "start", "-W", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await Bun.sleep(1_000);
   await attach();
   await waitFor(
@@ -321,7 +329,7 @@ try {
     "Background voice teardown",
     15_000,
   );
-  await adb("shell", "am", "start", "-n", "com.heliasar.overseer/.MainActivity");
+  await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await waitFor('document.querySelector("#connection")?.textContent === "Offline"', "Foreground");
   await waitFor(
     `(() => {
@@ -411,7 +419,7 @@ try {
   }
   socket?.close();
   if (!cleanupConfirmed)
-    await adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
+    await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
   if (devtoolsPort) await adb("forward", "--remove", `tcp:${devtoolsPort}`).catch(() => undefined);
   if (originalMediaVolume !== undefined)
     await adb(

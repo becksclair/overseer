@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ANDROID_DEBUG_APPLICATION_ID } from "./android-acceptance-enrollment.ts";
 import { silentEmulatorWav } from "./emulator-wav-fixture.ts";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
@@ -135,9 +136,15 @@ try {
   if ((await acceptance.exited) !== 0) throw new Error("Android Gemini emulator acceptance failed");
 } finally {
   if (serial) {
-    await command(["adb", "-s", serial, "shell", "pm", "clear", "com.heliasar.overseer"]).catch(
-      () => undefined,
-    );
+    await command([
+      "adb",
+      "-s",
+      serial,
+      "shell",
+      "pm",
+      "clear",
+      ANDROID_DEBUG_APPLICATION_ID,
+    ]).catch(() => undefined);
     await command(["adb", "-s", serial, "emu", "kill"]).catch(() => undefined);
   } else virtualDevice.kill("SIGTERM");
   await Promise.race([virtualDevice.exited, Bun.sleep(10_000)]);

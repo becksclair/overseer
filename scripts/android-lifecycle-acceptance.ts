@@ -1,6 +1,11 @@
 import { DEFAULT_VOICE_SETTINGS } from "../packages/protocol/src/index.ts";
 import { Ledger, type OperatorBinding } from "../apps/control/src/ledger.ts";
 import { createControlService } from "../apps/control/src/service.ts";
+import {
+  ANDROID_DEBUG_APPLICATION_ID,
+  ANDROID_DEBUG_MAIN_ACTIVITY,
+  ANDROID_DEBUG_TEST_APPLICATION_ID,
+} from "./android-acceptance-enrollment.ts";
 
 const device = process.env.OVERSEER_ANDROID_DEVICE;
 if (process.env.OVERSEER_ANDROID_LIFECYCLE_ACCEPTANCE !== "1" || !device)
@@ -265,7 +270,7 @@ try {
   );
   await adb("reverse", `tcp:${service.port}`, `tcp:${service.port}`);
   forwarded = true;
-  await adb("shell", "pm", "clear", "com.heliasar.overseer");
+  await adb("shell", "pm", "clear", ANDROID_DEBUG_APPLICATION_ID);
   const instrumentation = Bun.spawn([
     "adb",
     "-s",
@@ -292,15 +297,15 @@ try {
     "-e",
     "credential",
     credential,
-    "com.heliasar.overseer.test/androidx.test.runner.AndroidJUnitRunner",
+    `${ANDROID_DEBUG_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner`,
   ]);
   const instrumentationOutput = await new Response(instrumentation.stdout).text();
   if ((await instrumentation.exited) !== 0 || !instrumentationOutput.includes("OK (1 test)"))
     throw new Error("Acceptance enrollment instrumentation failed");
 
-  await adb("shell", "am", "start", "-n", "com.heliasar.overseer/.MainActivity");
+  await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await Bun.sleep(1_000);
-  const pid = (await adb("shell", "pidof", "com.heliasar.overseer")).text().trim();
+  const pid = (await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)).text().trim();
   if (!/^\d+$/.test(pid)) throw new Error("Android app is not running");
   devtoolsForwardPort = (
     await adb("forward", "tcp:0", `localabstract:webview_devtools_remote_${pid}`)
@@ -447,12 +452,12 @@ try {
   };
 } finally {
   socket?.close();
-  await adb("shell", "am", "force-stop", "com.heliasar.overseer").catch(() => undefined);
+  await adb("shell", "am", "force-stop", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
   if (devtoolsForwardPort)
     await adb("forward", "--remove", `tcp:${devtoolsForwardPort}`).catch(() => undefined);
   if (forwarded) await adb("reverse", "--remove", `tcp:${service.port}`).catch(() => undefined);
-  await adb("shell", "pm", "clear", "com.heliasar.overseer").catch(() => undefined);
-  await adb("shell", "pm", "clear", "com.heliasar.overseer.test").catch(() => undefined);
+  await adb("shell", "pm", "clear", ANDROID_DEBUG_APPLICATION_ID).catch(() => undefined);
+  await adb("shell", "pm", "clear", ANDROID_DEBUG_TEST_APPLICATION_ID).catch(() => undefined);
   await service.close();
   ledger.close();
 }
