@@ -83,6 +83,9 @@ describe("native package release workflow", () => {
     expect(promotion).toContain('tags: ["v*"]');
     expect(promotion).toContain("candidate-release.json");
     expect(promotion).toContain("release:candidate:verify");
+    expect(promotion).toContain("--no-same-owner --no-same-permissions");
+    expect(promotion).toContain('test -f "$sandbox" && test ! -L "$sandbox"');
+    expect(promotion).toContain('chmod 4755 "$sandbox"');
     expect(promotion).toContain("candidate artifact list is empty");
     expect(promotion).not.toContain("done < <(bun run release:candidate:list");
     expect(promotion.match(/--env-identity/g)).toHaveLength(3);
@@ -103,6 +106,9 @@ describe("native package release workflow", () => {
     expect(promotion).not.toMatch(/gpg[^\n]*--detach-sign[^\n]*ARCH_PACKAGE/);
     expect(tagGate).toContain("workflow_dispatch:");
     expect(tagGate).toContain("release:candidate:verify");
+    expect(tagGate).toContain("--no-same-owner --no-same-permissions");
+    expect(tagGate).toContain('test -f "$sandbox" && test ! -L "$sandbox"');
+    expect(tagGate).toContain('chmod 4755 "$sandbox"');
     expect(tagGate).toContain("candidate artifact list is empty");
     expect(tagGate).not.toContain("done < <(bun run release:candidate:list");
     expect(tagGate.match(/--env-identity/g)).toHaveLength(3);

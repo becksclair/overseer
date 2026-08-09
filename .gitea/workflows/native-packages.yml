@@ -85,6 +85,9 @@ jobs:
           root_name="overseer-native-root-${SOURCE_COMMIT}.tar.gz"
           tar --no-same-owner --no-same-permissions -C dist/candidate/native-root \
             -xzf "dist/candidate/artifacts/$root_name"
+          sandbox=dist/candidate/native-root/electron/chrome-sandbox
+          test -f "$sandbox" && test ! -L "$sandbox"
+          chmod 4755 "$sandbox"
           arch_image=$(bun -e 'import input from "./packaging/arch/build-environment.json"; process.stdout.write(input.image)')
           bun run release:candidate:verify \
             --candidate dist/candidate/candidate-release.json \
