@@ -216,10 +216,6 @@ describe("native package contract", () => {
           buildDefinition: {
             externalParameters: {
               archBuildEnvironment: { image: string };
-              nativeDependencyBuildEnvironment: {
-                rustVersion: string;
-                rustArchiveSha256: string;
-              };
             };
             resolvedDependencies: Array<{
               uri: string;
@@ -238,30 +234,26 @@ describe("native package contract", () => {
         ),
       ).toContain("b3f34aa29b0cb2323c135792ccd2117b7405b86f");
       expect(provenance.predicate.buildDefinition.resolvedDependencies).toContainEqual({
-        uri: "https://static.rust-lang.org/dist/2026-04-16/rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+        uri: "https://git.heliasar.com/api/packages/bex/generic/electron-wayland-clickthrough-native/b3f34aa29b0cb2323c135792ccd2117b7405b86f/electron-wayland-clickthrough.linux-x64-gnu.node",
         digest: {
-          sha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
+          sha256: "520bf96e60c9f711e477b4c58880d453b3e3dbf4fc2125c4ff9f7e093aa05fbb",
         },
       });
       expect(
         provenance.predicate.buildDefinition.externalParameters.archBuildEnvironment.image,
       ).toMatch(/^archlinux@sha256:[0-9a-f]{64}$/);
-      expect(
-        provenance.predicate.buildDefinition.externalParameters.nativeDependencyBuildEnvironment,
-      ).toEqual({
-        rustVersion: "1.95.0",
-        rustArchiveSha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
-      });
-      const nativeDependencyBuildEnvironment =
-        provenance.predicate.buildDefinition.externalParameters.nativeDependencyBuildEnvironment;
       const releaseWorkflow = await readFile(
         resolve(projectRoot, ".gitea/workflows/native-packages.yml"),
         "utf8",
       );
-      expect(releaseWorkflow).toContain(
-        `rust-${nativeDependencyBuildEnvironment.rustVersion}-x86_64-unknown-linux-gnu.tar.xz`,
+      const inputArtifact = provenance.predicate.buildDefinition.resolvedDependencies.find(
+        ({ digest }) =>
+          digest.sha256 === "520bf96e60c9f711e477b4c58880d453b3e3dbf4fc2125c4ff9f7e093aa05fbb",
       );
-      expect(releaseWorkflow).toContain(nativeDependencyBuildEnvironment.rustArchiveSha256);
+      expect(inputArtifact?.uri).toContain("electron-wayland-clickthrough-native/");
+      expect(inputArtifact?.uri).toEndWith("/electron-wayland-clickthrough.linux-x64-gnu.node");
+      expect(releaseWorkflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
+      expect(releaseWorkflow).toContain("input-region-release-attestation.json");
     } finally {
       if (previousEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
       else process.env.SOURCE_DATE_EPOCH = previousEpoch;

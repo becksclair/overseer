@@ -9,8 +9,9 @@ Installing or updating the desktop therefore never starts, restarts, or enables 
 
 The tag workflow accepts only a strict `vX.Y.Z` tag whose version matches `package.json` and the
 Arch `PKGBUILD`, and whose commit is on `main`. It checks out the private input-region dependency at
-the commit pinned by the consumer snapshot, builds and inspects that dependency, and stages the
-canonical `linux-package-root` twice. The payload manifest binds the tag, full source commit,
+the commit pinned by the consumer snapshot, downloads the immutable consumer-validated binary
+published under that full dependency commit, verifies its attested SHA-256, and inspects it before
+staging the canonical `linux-package-root` twice. The payload manifest binds the tag, full source commit,
 package release, and payload digest. Native publication also requires that dependency to explicitly
 claim Electron 42.3.0 compatibility and match the committed consumer attestation by dependency
 commit, artifact SHA-256, observed glibc requirement, and package baseline. The producer's

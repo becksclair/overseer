@@ -77,10 +77,6 @@ export async function writeNativeReleaseMetadata(args: string[]): Promise<string
           ...identity,
           payloadSha256: nativeManifest.payloadSha256,
           archBuildEnvironment,
-          nativeDependencyBuildEnvironment: {
-            rustVersion: "1.95.0",
-            rustArchiveSha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
-          },
         },
         internalParameters: {},
         resolvedDependencies: [
@@ -93,9 +89,9 @@ export async function writeNativeReleaseMetadata(args: string[]): Promise<string
             digest: { gitCommit: INPUT_REGION_DEPENDENCY_COMMIT },
           },
           {
-            uri: "https://static.rust-lang.org/dist/2026-04-16/rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+            uri: `https://git.heliasar.com/api/packages/bex/generic/electron-wayland-clickthrough-native/${INPUT_REGION_DEPENDENCY_COMMIT}/electron-wayland-clickthrough.linux-x64-gnu.node`,
             digest: {
-              sha256: "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
+              sha256: "520bf96e60c9f711e477b4c58880d453b3e3dbf4fc2125c4ff9f7e093aa05fbb",
             },
           },
         ],

@@ -29,7 +29,7 @@ describe("native package release workflow", () => {
     expect(workflow).not.toContain("git fetch --no-tags origin main");
     const dependencyCheckout = workflow.slice(
       workflow.indexOf("- name: Check out pinned private input-region source"),
-      workflow.indexOf("- name: Build and inspect the pinned private native dependency"),
+      workflow.indexOf("- name: Download the pinned private native dependency artifact"),
     );
     expect(dependencyCheckout).toContain("ssh-key: ${{ secrets.PRIVATE_DEPENDENCY_SSH_KEY }}");
     expect(dependencyCheckout).toContain(
@@ -37,6 +37,15 @@ describe("native package release workflow", () => {
     );
     expect(dependencyCheckout).toContain("persist-credentials: false");
     expect(dependencyCheckout).not.toMatch(/^\s+token:/m);
+    const credentialFreeInspection = workflow.slice(
+      workflow.indexOf(
+        "- name: Inspect the pinned private native dependency artifact without credentials",
+      ),
+      workflow.indexOf("- name: Build and validate the canonical native payload twice"),
+    );
+    expect(credentialFreeInspection).not.toContain("PACKAGE_TOKEN");
+    expect(credentialFreeInspection).toContain('sha256sum "$artifact"');
+    expect(credentialFreeInspection).toContain('bun run --cwd "$dependency" inspect:native');
     expect(helper).toContain("pacman -U --noconfirm");
     expect(helper).toContain("ELECTRON_RUN_AS_NODE=1 OVERSEER_CONTROL_TOKEN=package-validation");
     expect(helper).toContain("typeof addon.bootstrapStatus");
@@ -62,8 +71,12 @@ describe("native package release workflow", () => {
     expect(workflow).not.toContain("bun.sh/install");
     expect(workflow).toContain("951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f");
     expect(workflow).not.toContain("rustup");
-    expect(workflow).toContain("rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz");
-    expect(workflow).toContain("2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1");
+    expect(workflow).not.toContain("build:native");
+    expect(workflow).not.toContain("static.rust-lang.org");
+    expect(workflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
+    expect(workflow).toContain("electron-wayland-clickthrough.linux-x64-gnu.node");
+    expect(workflow).toContain("attestation.artifactSha256");
+    expect(workflow).toContain('sha256sum "$artifact"');
     expect(workflow).not.toContain("repo-add");
     expect(workflow).not.toContain("publish-pacman-repo.sh");
     expect(workflow).not.toMatch(/gpg[^\n]*ARCH_PACKAGE/);
