@@ -9,7 +9,7 @@ The KDE/Linux client keeps the Gemini trust and media boundaries inside Electron
 
 `OVERSEER_VOICE_PROVIDER` defaults to `openai`. Selecting `gemini` requires a main-process `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`); missing credentials fail before a provider socket is created and never silently fall back. The first host slice pins `models/gemini-3.1-flash-live-preview`; broader provider/model settings remain a separate capability-backed settings change.
 
-All Electron implementation sources are TypeScript. Bun emits `dist/main.cjs` and `dist/preload.cjs` only because Electron's packaged entry boundary is CommonJS. Development, spike, and release staging invoke the same checked `scripts/build-desktop.ts` build graph. The artifact test builds from a clean temporary directory and proves the audio role is present before the generated entry first loads Electron.
+All Electron implementation sources are TypeScript. Bun emits `dist/main.cjs` and `dist/preload.cjs` only because Electron's packaged entry boundary is CommonJS. Development, spikes, and direct application builds invoke the same checked `scripts/build-desktop.ts` build graph. The artifact test builds from a clean temporary directory and proves the audio role is present before the generated entry first loads Electron.
 
 ## Linux audio-focus contract
 

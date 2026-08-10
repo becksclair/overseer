@@ -37,39 +37,12 @@ The controlled 2026-07-29 run used the selected unlocked physical Android device
 
 Revocation returned the app to its enrollment screen and changed the original device record to `revoked`. A fresh one-time QR created a separate active device credential while preserving the old revoked record; the replacement was then revoked as well. The Tailnet mapping, daemon/listener, temporary media and database state, Android process, and exact disposable OpenCode session were all removed, with no ADB reverse left behind.
 
-## OpenAI coding acceptance
+## Closed emulator coding experiment
 
-The preferred autonomous coding gate runs privately on a read-only Android emulator:
+The historical 2026-07-31 QEMU-WAV run completed the older coding sequence, but it does not establish the current production microphone path. The final 2026-08-10 `Pixel_9a` API 36 experiment restored boot-time QEMU WAV injection and reached authenticated control readiness, an OpenAI `sendrecv` peer, a live unmuted Android `AudioRecord`, and outbound RTP. The production WebView track still received no material source energy, provider VAD heard no speech, and no task was created.
 
-```sh
-OVERSEER_ANDROID_OPENAI_CODING_EMULATOR_ACCEPTANCE=1 \
-  bun run spike:android-openai-coding-emulator
-```
-
-It reuses the desktop disposable coding fixture, the standard one-use Android enrollment exchange, and the ordinary authenticated OpenAI/OpenCode authority path. The read-only `Pixel_9a` API 36 emulator starts with QEMU's WAV audio backend and a fixed 44.1 kHz PCM16 mono input prepared before boot. The acceptance core resamples the generated PCM16 mono instruction to 44.1 kHz, rewrites that harness-owned file in place, calls `adb -s <emulator> emu avd rewindaudio`, then restores silence through the same path. Injection occurs below Android's audio HAL; production capture remains `getUserMedia()` into the direct `RTCPeerConnection`, with no synthetic WebAudio track or JavaScript device selection.
-
-`voice.heliasar.com` supplies the temporary fixed spoken instruction; provider playback remains in the temporary emulator audio backend. The read-only emulator has no ambient input. The gate requires analyser peak above `0.01`, WebRTC `totalAudioEnergy` above `0.0001`, outbound RTP, a new GPT Realtime speech-stopped event, and exactly one authoritative task. It also requires one safe approval, one tool action, the targeted test, background teardown, same-session resume under a new connection epoch, explicit exactly-once terminal recovery, spoken semantic confirmation naming both fixture artifacts and the passing test, and Reset to a verified empty next generation. The input, output, enrollment state, and emulator data remain inside the temporary cleanup fence.
-
-The accepted 2026-07-31 run completed that full sequence with OpenAI GPT Realtime. It changed only `acceptance-target.ts`, ran only `acceptance-target.test.ts`, and spoke that the targeted test passed after explicit recovery on the resumed call. That historical run used the earlier pre-handoff oracle. The current gate uses purpose-tagged response events rather than phrase matching: it requires exactly one non-empty acknowledgement audio item, confirmed local playback completion, and only then an execution response. It fails if any transcript exposes backend, operator, or handoff terminology. It also requires one correlated approval, background provider/control teardown, a new connection epoch for the same voice session with no acknowledgement replay, no terminal speech before explicit recovery, no second recovery delivery, and a verified-empty generation 2 after Reset. The deterministic stale/cross-owner/device fences remain part of the full workspace suite.
-
-Two earlier reruns failed safely because the first reviewed oracle expected an input-transcription event that the configured Realtime call does not request. Closed-vocabulary stage diagnostics showed that the controlled audio still produced a Realtime speech turn and exactly one authoritative task. The final gate therefore proves spoken-input causality at the emulator media boundary without enabling or retaining a second transcription stream.
-
-### Emulator microphone behavior and proof boundary
-
-The accepted 2026-07-31 run used QEMU's rewindable WAV input and completed the older full coding sequence. The current harness restores that proven boot-time input shape while retaining the newer acknowledgement and media-energy gates.
-
-The proven capture boundary is QEMU's boot-time WAV backend. The fixed-length 44.1 kHz PCM16 mono file is opened by QEMU before Android/WebView capture begins, and each controlled turn is replayed with the emulator's `rewindaudio` command. This keeps the source below Android's audio HAL while production `getUserMedia()` and the direct `RTCPeerConnection` remain the exercised path.
-
-The capture-order contract is explicit: QEMU owns the WAV source at boot, before WebView opens capture, and the harness never swaps the WebRTC track or selects a JavaScript `deviceId`. There is no separate synthetic media path to select.
-
-The current Android OpenAI gate is the read-only QEMU WAV path described above. It retains the four media/causality checks—outbound packets, material `totalAudioEnergy`, analyser peak above `0.01`, and a new provider speech-stopped event—plus exactly one correlated accepted, approval-required, and completed task with no failed or cancelled task. The gate remains fail-closed if any source-energy, production-capture, or task condition is absent.
-
-The current gate is **blocked and not accepted**. The final 2026-08-10 `Pixel_9a` API 36 run reached authenticated control session readiness, an OpenAI `sendrecv` peer, a live unmuted Android `AudioRecord`, and 3,848 outbound RTP packets. Replaying the resampled QEMU WAV still yielded analyser amplitude `0`, `totalAudioEnergy` approximately `2.15e-9`, no provider speech-stopped event, and no task. Cleanup removed the disposable emulator, Tailnet route, ledger, credential, and OpenCode session. This confirms the remaining blocker is the emulator WAV-to-production-capture boundary, not OpenCode bootstrap, enrollment, routing, or WebRTC signaling.
-
-Do not spend further acceptance effort on this emulator audio boundary without new emulator/QEMU evidence that materially changes the capture mechanism. Desktop loopback, direct protocol injection, and synthetic WebAudio tracks remain invalid substitutes because they would not prove production Android capture causality.
-
-Only closed-vocabulary event kinds, counts, media counters, and pass/fail booleans are retained. A successful gate removes the generated input, provider output, transcripts, enrollment artifact, device credential, daemon token, ledger, OpenCode threads, emulator data, ADB routes, and temporary WAV files in `finally`. If OpenCode thread deletion fails, the disposable ledger is deliberately retained so cleanup can be retried; the gate fails and reports that cleanup blocker. The acceptance hook exists only when `VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO=1`; production microphone, enrollment, dispatch, question/approval, and lifecycle behavior are unchanged.
+That emulator lane is closed and unaccepted. It is not an active acceptance command, default regression path, or remaining project gate. Android OpenAI confidence comes from the physical-device evidence above and deterministic/provider-free coverage of the remaining contracts. No further emulator microphone work is planned.
 
 ## Deferred scope
 
-Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. Background voice, wake/push behavior, offline queues, packaged release acceptance, desktop refactoring, worker transport, and automatic late-result relevance selection remain out of scope.
+Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. Background voice, wake/push behavior, offline queues, desktop refactoring, worker transport, and automatic late-result relevance selection remain out of scope.

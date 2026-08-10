@@ -20,7 +20,9 @@ The first release checkpoint is deliberately narrow:
 
 The first slice does not include additional consult sessions, generic worker swarms, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, offline action queues, or automatic provider failover. Possible future delegation to OpenClaw Hermes is explicitly deferred and does not shape this vertical.
 
-The KDE desktop now includes a transparent foreground voice bubble backed by the reviewed private Electron Wayland input-regions snapshot. Only its explicit Hide and End rectangles accept pointer input; transparent gaps remain click-through. Release staging requires the exact dependency commit, a clean dependency checkout, compatible native inspection metadata, and a byte-bound artifact hash. Overseer retains app-specific DOM hit-region discovery, while broader compositor support and KWin policy hardening remain separate concerns.
+The KDE desktop now includes a transparent foreground voice bubble backed by the reviewed private Electron Wayland input-regions snapshot. Only its explicit Hide and End rectangles accept pointer input; transparent gaps remain click-through. Overseer retains app-specific DOM hit-region discovery, while broader compositor support and KWin policy hardening remain separate concerns.
+
+Project delivery uses one direct build/install path plus proof through the real consumer. Release candidates, staging generations, provenance inventories, completion attestations, promotion machinery, and rollback frameworks are not part of the project plan and must not be reintroduced without an explicit request for a concrete external release operation.
 
 The runtime now admits one bounded coordinator-originated child coding/project task at a time. Every child is joined to its parent delegation and coordinator thread generation/context, and may return only semantically sanitized, capability- and principal-authorized status, completion, blocker, and decision reports. Durable report admission/recovery feeds the bounded projection back to the same OpenCode coordinator thread; only that coordinator can emit user-facing progress, structured questions, or the parent terminal result. This introduces neither a consult runtime nor a generic worker swarm.
 
@@ -166,8 +168,8 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 8. ~~Add silent role-preserving reconstruction for a fresh Gemini call from one frozen `ContextSnapshot`.~~ KDE and foreground Android consume the owning-client delivery locally, send only bounded finalized dialogue as chronological native Gemini roles through `historyConfig.initialHistoryInClientContent`, and retain no raw acceptance content. This is silent reconstruction, never exact provider-confirmed resume: the Developer API has no history-consumed acknowledgement. Same-call checkpoint reconnect remains exact with no replay; ambiguous fresh-call admission fails closed and a later fresh call uses a newly delivered frozen snapshot.
 9. ~~Complete direct voice-guided coding acceptance with the OpenCode backend on both clients.~~ The completed feature uses only OpenAI GPT Realtime for media acceptance and reuses the existing session-exclusive OpenCode authority, owning-client delivery, bounded projection, approval, enrollment, and privacy boundaries. It adds no Gemini acceptance, validation, or Gemini-specific behavior.
    - ~~**Part 1 — desktop end-to-end acceptance.**~~ A bounded spoken instruction drives one disposable workspace mutation and targeted test through the authoritative OpenCode task path. The gate proves bounded acknowledgement, explicit approval, verified terminal speech naming the changed artifact and test, call teardown, same-session reconnect, exactly-once late-result recovery, Reset, stale/cross-owner rejection, and complete cleanup.
-   - ~~**Part 2 — Android end-to-end acceptance.**~~ The private read-only emulator gate proves the same flow through an authenticated enrolled foreground Android client. A controlled GPT Realtime speech turn causes exactly one task, the existing approval UI authorizes one mutation/test action, background teardown fences the original call, exact resume uses a new connection epoch, explicit recovery speaks the verified result once, and Reset publishes an empty generation 2. Stale/cross-device/cross-owner rejection remains covered deterministically, and all owned credentials, routes, media, ledger state, emulator data, and OpenCode threads are removed.
-10. ~~Run failure, security, reconnect, cancellation, deletion, and full acceptance scenarios.~~ Deterministic failure/security/reconnect/cancellation/deletion coverage and the retained bounded live desktop/Android acceptance evidence close the first workable slice. Release-specific hardware and packaged-runtime checks remain a separate phase.
+   - **Part 2 — Android end-to-end acceptance.** The former read-only emulator proof is not accepted for the current production microphone path. The Pixel 9a API 36 experiment restored boot-time QEMU WAV injection, but the WebView production track received no material source energy. This lane is closed; physical-device OpenAI evidence and deterministic/provider-free contracts remain the Android proof boundary.
+10. ~~Run failure, security, reconnect, cancellation, deletion, and full acceptance scenarios.~~ Deterministic failure/security/reconnect/cancellation/deletion coverage and the retained bounded live desktop evidence, physical Android evidence, and provider-free Android coverage close the first workable slice. The Pixel 9a emulator microphone experiment is closed without acceptance because its production track received no material injected WAV energy.
 11. ~~Make the application voice-first and add the optional text workflow.~~ Desktop and Android center the enlarged orb and one start/stop control; the transcript/composer moves into a draggable bottom drawer with stable pinned scrolling. Desktop adds the auto-growing composer and bounded attachment delivery while Android remains text-only in the drawer.
 12. ~~Complete headless and desktop device enrollment management.~~ The daemon CLI and desktop use the bundled JavaScript QR renderer. Voice settings opens an admin device panel with automatic five-minute QR issuance, active-device refresh, and confirmed revocation; Android retains its dedicated authenticated self-revocation path.
 
@@ -179,7 +181,7 @@ Every coherent implementation slice closes before the next slice begins or the c
 
 The current checkpoint passes the full workspace check, every package build, the Java 21 Android build, the live per-session binding harness, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, active-steering, approval, and operator-question scenarios. The production sideband gate forces a connected daemon socket to close after dispatch, observes same-call reconnection, and requires one persisted delegation plus exactly one `sent` terminal callback with provider correlation present; its latest run completed one ordered task loop, transcribed the spoken `BUN` result, and left zero disposable OpenCode sessions. The lifecycle gate proves that transient control loss preserves the call, stale and duplicate end requests fail closed or become no-ops, explicit end cancels sideband reconnect, and accepted OpenCode work still reaches a durable terminal event without output to the closed call. A real casual Kate-in-the-middle run also preserved its bounded pre-subscribed `speaking → listening` transition evidence, matched the captured transcript, reported no renderer errors, and waited for explicit teardown before success. The active-steering gate sends a second synthesized utterance during one long operator episode and requires one accepted/completed task, one durable completed steer, one original delegation and terminal callback, a final operator result matching `OVERSEER_STEERED`, matching transcribed speech, and disposable-session cleanup. The binding gate creates two voice sessions with distinct disposable Terra/low threads, proves ordered task loops on each, restarts the runtime, resumes the exact recorded thread, rejects duplicate/unknown/missing bindings, and verifies zero disposable leftovers. The deterministic ContextSnapshot core persists and restores the exact bounded same-session/current-epoch projection across restart, rejects stale/duplicate-mismatched identities, hard-fences pre-Reset state, and conservatively fences upgraded Reset generations without inferring missing history. Its OpenAI startup consumer now withholds SDP release until chronological native role history is acknowledged, keeps bounded task background in tagged initial instructions, rejects stale/cross-session context, and never replays on a ready same-call reconnect. Gemini silent fresh-call reconstruction now delivers one fenced frozen snapshot to the authenticated KDE or Android owner and sends only its bounded finalized dialogue as chronological native `user`/`model` history; empty snapshots emit no history frame, stale/Reset/cross-session records fail closed, and daemon/client restart recaptures current eligible context. It is never provider-confirmed exact resume because the Developer API has no history-consumed acknowledgement; only same-call checkpoint reconnect is exact and replay-free. The normalized voice-update core atomically derives an eleven-row maximum payload-free projection per delegation, proves exact latest-eight progress coalescing over 10,000 events, retains only the latest waiting marker and first terminal marker, restores across restart/reconnect, fences Reset and mismatched identities, performs no pre-cutover inference, and is consumed silently by desktop and Android. Explicit late-result recovery now atomically claims the newest hidden result for the selected current-generation session, durably delivers only its normalized materialization to the authenticated owner, and rebinds an unacknowledged delivery across daemon/client reconnect without another surface. The bounded TaskSteer transcript-tail core atomically materializes only finalized same-session/current-Reset dialogue, proves strict item/UTF-8 budgets, structural exclusions, empty/legacy no-inference states, restart immutability, runtime propagation, and deterministic escaped OpenCode rendering; UI/provider request wiring and native history-role enforcement are not claimed. The Gemini provider gates prove the exact first setup frame and readiness barrier, provider-native content/audio envelopes, ID/name-correlated tool responses, deliberate `turnComplete`-before-transcript reordering with explicit release, newest-handle resumption, and fail-closed absent/nonresumable/invalid checkpoints plus ambiguous sends. The normalized integration gate additionally proves provider selection, setup-gated start, same-call generation advance with unresolved-call re-announcement, stale-generation fencing, durable OpenCode delegation, control reconnect, and one correlated terminal response. The desktop host gate proves TypeScript-only Electron sources, packaging-only CommonJS artifacts, pre-Electron `Assistant` audio-role setup, local-window media permission, deterministic 16 kHz capture conversion and 24 kHz playback scheduling, bounded normalized-control buffering, checkpoint-only reconnect, explicit-close fencing, a real local 48 kHz microphone/speaker context, and a sanitized credentialed two-utterance loop with per-turn settled release. Its deterministic production-host fixtures now cover Gemini silent fresh-call reconstruction, while the earlier credentialed KDE run did not exercise that path; recovery of an already-live call across daemon restart, audio replay, and target-policy ducking remain unclaimed. The settings gate used a real OpenAI call to apply and acknowledge both semantic and server VAD configurations, proved a fresh `gpt-realtime-2.1-mini` session created its exclusive Terra thread with `xhigh` effort, and round-tripped the same capability-driven defaults through the physical Android debug client. Test credentials, ADB forwards, temporary state, and disposable OpenCode threads were removed afterward. The approval and question gates retain their explicit correlated UI-only authority; voice has neither an approval nor a question-response tool.
 
-The desktop and Android voice-guided coding gates are now both accepted against OpenAI GPT Realtime and OpenCode `1.18.10`. The Android gate's final 2026-07-31 run used only a harness-owned emulator microphone WAV, observed a new Realtime speech turn followed by one authoritative task, exercised the existing approval path, changed `acceptance-target.ts`, ran only `acceptance-target.test.ts`, recovered and spoke the verified result exactly once after foreground interruption and exact-session reconnect, verified an empty Reset generation 2, and completed with no retained audio or owned resources. The full workspace check passed 374 tests after that run.
+The desktop voice-guided coding gate is accepted against OpenAI GPT Realtime and OpenCode `1.18.10`. A July 31 Android emulator WAV run remains historical evidence only; it does not establish the current production microphone path. The later Pixel 9a API 36 gate restored boot-time QEMU WAV injection but the WebView production track received no material source energy, so that emulator lane is closed and unaccepted. Android confidence instead comes from the physical-device OpenAI gate and deterministic/provider-free coverage of the remaining contracts.
 
 The provider-free KDE session-library gate creates distinct A/B bindings, restarts the runtime, exact-resumes and resets A while retaining its audit boundary, exercises a failed then successful coupled deletion of B, verifies durable outstanding-work controls, and removes every disposable artifact without retaining content or provider material.
 
@@ -217,7 +219,6 @@ bun run spike:desktop-gemini
 bun run spike:desktop-session-library
 bun run spike:android-gemini
 bun run spike:android-openai-coding
-bun run spike:android-openai-coding-emulator
 bun run android:build
 bun run android:install
 ```
@@ -236,33 +237,26 @@ Codex worktree setup is a one-way contract: [`.codex/environments/environment.to
 
 All tasks run from the `mise.toml` project root:
 
-| Task                                                   | Prerequisites and effect                                                                                                                                                                                                   |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bootstrap`                                   | Git and GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.                                        |
-| `mise run env:verify`                                  | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                           |
-| `mise run check`                                       | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                              |
-| `mise run test`                                        | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                 |
-| `mise run format:check`                                | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                        |
-| `mise run build`                                       | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                               |
-| `mise run release:build -- --version <SemVer>`         | Stages the unsigned Linux package-root payload below `dist/release/`; it never installs, enables services, signs, or publishes. See the [desktop packaging foundation](docs/architecture/desktop-packaging-foundation.md). |
-| `mise run release:native:validate -- <identity args>`  | Validates the native payload layout, modes, inactive-daemon contract, immutable identity, and payload digest. See [native Linux packages](docs/native-linux-packages.md).                                                  |
-| `mise run package:arch:build -- <package args>`        | Builds an unsigned Arch package and directly installs/validates it inside a disposable Arch container; local execution does not publish it.                                                                                |
-| `mise run package:debian:build -- <package args>`      | Builds the deterministic standalone Debian package below `dist/native/debian/`; local execution does not install, sign, or publish it.                                                                                     |
-| `bun run release:saga:build`                           | Builds and validates the deterministic `linux/amd64` native-service archive for the root `package.json` version. Output is local only; publication is tag-workflow owned.                                                  |
-| `bun run release:saga:validate -- <archive> --smoke`   | Verifies the immutable archive layout, manifest, personas, ELF target, daemon version, loopback health, and authenticated control boundary.                                                                                |
-| `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable production Flatpak below `dist/flatpak/`; packaged clients target the canonical Saga service and require a control token at launch. It does not install, sign, or publish.                  |
-| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                    |
-| `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win.  |
-| `bun run test:integration:saga`                        | Explicit read-only local-app/Saga lane. It fails unless the exact opt-in flag, WSS endpoint, and separate control token below are present; the normal test gate skips it.                                                  |
-| `bun run test:integration:saga-production`             | Explicit live packaged-app/Saga lane. It stages and launches the standalone production artifact, verifies sanitized renderer health/session access and no local fallback, then removes its test-owned process and output.  |
-| `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                      |
-| `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                         |
-| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds, installs, and launches the Debug app on every connected device. Any device failure makes the task fail.                                                        |
-| `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                    |
+| Task                                                   | Prerequisites and effect                                                                                                                                                                                                  |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bootstrap`                                   | Git and GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.                                       |
+| `mise run env:verify`                                  | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
+| `mise run check`                                       | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
+| `mise run test`                                        | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                |
+| `mise run format:check`                                | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                       |
+| `mise run build`                                       | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                              |
+| `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable Flatpak below `dist/flatpak/`; install it directly and prove the real consumer flow. See [desktop build and installation](docs/architecture/desktop-packaging-foundation.md).              |
+| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                   |
+| `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win. |
+| `bun run test:integration:saga`                        | Explicit read-only local-app/Saga lane. It fails unless the exact opt-in flag, WSS endpoint, and separate control token below are present; the normal test gate skips it.                                                 |
+| `bun run test:integration:saga-production`             | Explicit live packaged-app/Saga lane. It stages and launches the standalone production artifact, verifies sanitized renderer health/session access and no local fallback, then removes its test-owned process and output. |
+| `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                     |
+| `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                        |
+| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds, installs, and launches the Debug app on every connected device. Any device failure makes the task fail.                                                       |
+| `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                   |
 
 Android Debug installs side by side as `com.heliasar.overseer.dev` with the launcher label
-**Overseer Dev**. Release remains `com.heliasar.overseer` / **Overseer** and retains its immutable
-versioning and protected signing gates.
+**Overseer Dev**. The normal application identity remains `com.heliasar.overseer` / **Overseer**.
 
 Desktop development keeps the production artifact path unchanged. Vite serves only the main and
 voice-bubble renderer pages in development: CSS updates through HMR, while imperative renderer
@@ -300,8 +294,7 @@ bun run test:integration:saga
 
 Missing or malformed opt-in, endpoint, or authentication configuration fails before any network
 request. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services
-plus their explicitly supplied credentials. Native package recipes, signing, publishing,
-private-remote updates, and public distribution remain absent.
+plus their explicitly supplied credentials. Distribution is not part of the current project plan.
 
 The stronger packaged-app lane exercises the actual staged renderer, preload, Electron main
 process, and canonical production route. It never discovers or copies a Saga credential: the
@@ -317,55 +310,9 @@ EWC_NATIVE_ARTIFACT=/absolute/path/to/electron-wayland-clickthrough.linux-x64-gn
 bun run test:integration:saga-production
 ```
 
-`EWC_NATIVE_ARTIFACT` must belong to the clean dependency checkout at the exact commit pinned by
-Overseer; the existing release builder verifies its metadata, commit, bytes, and Electron 42.3
-contract. `OVERSEER_CONTROL_URL` must remain unset because packaged production always selects the
-canonical Saga endpoint. Missing confirmation, token, artifact, or a supplied URL override fails
-before any network request.
-
-### Android release identity and signing configuration
-
-Android Debug remains `versionCode=1`, `versionName=1.0`, and uses the normal Android debug
-signing behavior. An explicit Release build instead requires the repository's immutable producer
-identity: a strict `vX.Y.Z` tag matching `package.json` and the exact clean 40-character source
-commit resolved by that tag. The release-only Gradle contract derives `versionName=X.Y.Z` and a
-monotonic, collision-free Android `versionCode`; callers cannot supply either value independently.
-It also records the full tag and source commit in generated release `BuildConfig` metadata.
-
-Release signing is read only from the owner-protected properties file named by
-`OVERSEER_ANDROID_SIGNING_PROPERTIES`. Both that file and its PKCS12 keystore must be outside the
-repository with owner-only permissions, and the fixed key alias is `heliasar-overseer-release`.
-No password or keystore is accepted from source or normal build output. The identity and signing
-configuration can be checked without producing an APK or AAB:
-
-```sh
-OVERSEER_ANDROID_SIGNING_PROPERTIES=/protected/path/signing.properties \
-./apps/android/android/gradlew -p apps/android/android \
-  :app:validateAndroidReleaseIdentity :app:validateAndroidReleaseSigning \
-  -PoverseerReleaseTag=vX.Y.Z \
-  -PoverseerReleaseSourceCommit=<40-lowercase-hex-commit> \
-  --console=plain
-```
-
-Missing or malformed inputs fail closed. Signing files inside the repository or with permissive
-access are rejected, as are dirty or mismatched source identities and a release tag reused for a
-different commit. Release artifact production, installation, publication, and store integration
-remain separate work.
-
-## Saga native-service canary
-
-Overseer owns its Saga artifact and installed-acceptance contracts. A strict `vX.Y.Z` tag whose
-version matches the root package and whose commit is on `main` builds the archive twice, requires
-identical SHA-256 digests, publishes it once to the generic package registry, reads the bytes and
-sidecar back, and dispatches the digest-bound scoped deployment workflow. The workflow accepts no
-mutable branch or package alias.
-
-The scoped path validates the downloaded artifact again, invokes the central locked installer, runs
-the producer-owned installed acceptance, and then invokes the separately guarded central activation
-controller. Activation rechecks the installed identities and process before proving loopback health;
-without both explicit Saga approval gates it stops before any systemd mutation. Planned public ingress is
-`https://overseer.heliasar.com` to loopback origin `http://127.0.0.1:8787`, but ingress convergence is
-separately authorized only after installed acceptance and an exact plan digest exist.
+`EWC_NATIVE_ARTIFACT` must satisfy the Electron 42.3 native contract. `OVERSEER_CONTROL_URL` must
+remain unset because packaged production always selects the canonical Saga endpoint. Missing
+confirmation, token, artifact, or a supplied URL override fails before any network request.
 
 ## Documentation
 
@@ -377,7 +324,7 @@ Canonical project notes live in the HeliasMind Obsidian vault:
 30 Areas/Projects/BexOS/overseer/overseer.md
 ```
 
-The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Native packaging, installation, and publication commands will be added only in the dedicated packaging slice.
+The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Current direct build/install guidance and consumer-proof requirements are recorded in [`docs/native-linux-packages.md`](docs/native-linux-packages.md) and [`docs/architecture/desktop-packaging-foundation.md`](docs/architecture/desktop-packaging-foundation.md).
 
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
