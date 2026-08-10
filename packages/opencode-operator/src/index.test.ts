@@ -155,8 +155,17 @@ describe("OpenCode operator", () => {
   test("creates, verifies, and discards a dedicated voice-session operator", async () => {
     const client = fakeClient();
     let createInput: unknown;
+    let switchCalls = 0;
     let deletedSession: string | undefined;
     let deleted = false;
+    client.v2.session.switchAgent = async () => {
+      switchCalls += 1;
+      throw new Error("switchAgent must not be called after session.create");
+    };
+    client.v2.session.switchModel = async () => {
+      switchCalls += 1;
+      throw new Error("switchModel must not be called after session.create");
+    };
     client.session.create = async (input: unknown) => {
       createInput = input;
       return {
@@ -195,8 +204,15 @@ describe("OpenCode operator", () => {
     expect(operator.target.sessionID).toBe("voice-opencode-1");
     expect(createInput).toMatchObject({
       directory: "/project",
+      agent: OPERATOR_AGENT,
+      model: {
+        providerID: OPERATOR_MODEL.providerID,
+        id: OPERATOR_MODEL.modelID,
+        variant: OPERATOR_MODEL.variant,
+      },
       metadata: { purpose: "overseer-voice-operator", voiceSessionId: "voice-1" },
     });
+    expect(switchCalls).toBe(0);
     await manager.discard(operator);
     expect(deletedSession).toBe("voice-opencode-1");
     await expect(
@@ -338,9 +354,20 @@ describe("OpenCode operator", () => {
     });
   });
 
-  test("preserves preparation and cleanup failures when a new thread cannot be verified", async () => {
+  test("preserves preparation and cleanup failures when persisted identity cannot be verified", async () => {
     const client = fakeClient();
-    client.v2.session.switchModel = async () => ({ error: "model rejected" });
+    client.session.get = async () => ({
+      data: {
+        id: "s1",
+        directory: "/project",
+        agent: "wrong-agent",
+        model: {
+          providerID: OPERATOR_MODEL.providerID,
+          id: OPERATOR_MODEL.modelID,
+          variant: OPERATOR_MODEL.variant,
+        },
+      },
+    });
     client.session.delete = async () => ({ error: "delete rejected" });
     const manager = new OpenCodeOperatorManager(client, "/project", "development");
     try {
@@ -350,9 +377,38 @@ describe("OpenCode operator", () => {
       expect(error).toBeInstanceOf(AggregateError);
       const aggregate = error as AggregateError;
       expect(aggregate.cause).toBe(aggregate.errors[0]);
-      expect(String(aggregate.errors[0])).toContain("session.switchModel");
+      expect(String(aggregate.errors[0])).toContain(
+        "configured OpenCode session agent/model identity",
+      );
       expect(String(aggregate.errors[1])).toContain("session.delete after preparation failure");
     }
+  });
+
+  test("deletes a newly created operator whose persisted identity mismatches", async () => {
+    const client = fakeClient();
+    let deleted = false;
+    client.session.get = async () => ({
+      data: {
+        id: "s1",
+        directory: "/project",
+        agent: "wrong-agent",
+        model: {
+          providerID: OPERATOR_MODEL.providerID,
+          id: OPERATOR_MODEL.modelID,
+          variant: OPERATOR_MODEL.variant,
+        },
+      },
+    });
+    client.session.delete = async ({ sessionID }: { sessionID: string }) => {
+      expect(sessionID).toBe("s1");
+      deleted = true;
+      return { data: true };
+    };
+    const manager = new OpenCodeOperatorManager(client, "/project", "development");
+    await expect(manager.create("voice-1", 2, undefined, TEST_PERSONA)).rejects.toThrow(
+      "configured OpenCode session agent/model identity does not match target",
+    );
+    expect(deleted).toBeTrue();
   });
 
   test("rejects and removes a newly created operator thread that is not empty", async () => {

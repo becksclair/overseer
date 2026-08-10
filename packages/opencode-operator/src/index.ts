@@ -701,24 +701,6 @@ export class OpenCodeOperatorManager implements OpenCodeOperatorManagerContract 
     );
     const target = stableOperatorTarget(this.directory, created.id, this.profile, thinkingEffort);
     try {
-      dataOrThrow(
-        await this.client.v2.session.switchAgent({
-          sessionID: target.sessionID,
-          agent: target.agent,
-        }),
-        "session.switchAgent",
-      );
-      dataOrThrow(
-        await this.client.v2.session.switchModel({
-          sessionID: target.sessionID,
-          model: {
-            providerID: target.model.providerID,
-            id: target.model.modelID,
-            variant: target.model.variant,
-          },
-        }),
-        "session.switchModel",
-      );
       return await OpenCodeOperator.bind(this.client, target, persona, { requireEmpty: true });
     } catch (error) {
       try {
