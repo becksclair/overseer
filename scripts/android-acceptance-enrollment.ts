@@ -113,6 +113,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
         cwd: `${options.repositoryRoot}/apps/android/android`,
         env: {
           ...process.env,
+          ANDROID_SERIAL: options.device,
           MISE_TRUSTED_CONFIG_PATHS: `${options.repositoryRoot}/mise.toml`,
         },
         stdout: "pipe",

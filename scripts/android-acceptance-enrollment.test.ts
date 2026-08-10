@@ -51,6 +51,7 @@ test("keeps tickets and generated credentials out of instrumentation arguments",
   ]);
   expect(host).not.toContain('"-e",\n      "ticket"');
   expect(host).not.toContain('"-e",\n      "credential"');
+  expect(host).toContain("ANDROID_SERIAL: options.device");
   expect(host).toContain('"payloadEndpoint"');
   expect(native).toContain("EnrollmentPayload.parse");
   expect(native).toContain('body.put("ticket", enrollment.ticket())');

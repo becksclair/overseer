@@ -39,6 +39,10 @@ import {
   type AndroidControlIdentity,
 } from "./control.ts";
 import { openAiRecoveredResultEvents, openAiTerminalResultWasSpoken } from "./openai-recovery.ts";
+import {
+  AcceptanceTaskEventProjection,
+  type AcceptanceTaskEvent,
+} from "./acceptance-task-events.ts";
 import "@fontsource-variable/inter";
 import "./style.css";
 import "./ambient-app.css";
@@ -214,6 +218,7 @@ const geminiControlQueue: string[] = [];
 let flushingGeminiControl = false;
 const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
+const acceptanceTaskEvents = new AcceptanceTaskEventProjection();
 const acceptanceStartupEvents: string[] = [];
 const acceptanceOpenAiOracle = {
   acknowledgementAudioNonEmpty: false,
@@ -592,6 +597,7 @@ declare global {
     overseerAndroidOpenAiAcceptance?: {
       providerEvents: string[];
       durableEvents: string[];
+      taskEvents(): AcceptanceTaskEvent[];
       spokenOracle(): typeof acceptanceOpenAiOracle;
       mediaStats(): Promise<{
         connectionState: RTCPeerConnectionState;
@@ -899,11 +905,10 @@ function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>)
 }
 
 function handleEvent(event: EventEnvelope) {
-  if (
-    import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
-    acceptanceDurableEvents.length < 128
-  )
-    acceptanceDurableEvents.push(event.type);
+  if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+    acceptanceTaskEvents.record(event);
+    if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
+  }
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   switch (event.type) {
@@ -1304,6 +1309,7 @@ async function startMedia(
       window.overseerAndroidOpenAiAcceptance = {
         providerEvents: acceptanceProviderEvents,
         durableEvents: acceptanceDurableEvents,
+        taskEvents: () => acceptanceTaskEvents.snapshot(),
         spokenOracle: () => ({ ...acceptanceOpenAiOracle }),
         mediaStages: () => acceptanceMediaStages.map((stage) => Object.assign({}, stage)),
         async mediaStats() {
@@ -1667,6 +1673,8 @@ async function startVoice(
   selectedSessionId = sessionId;
   if (mode === "start") {
     deliveryController.reset();
+    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
+      acceptanceTaskEvents.clearForNewVoiceSession();
     stagedGeminiSnapshot = undefined;
   }
   activeProvider =

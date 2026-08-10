@@ -1,5 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { ANDROID_DEBUG_APPLICATION_ID } from "./android-acceptance-enrollment.ts";
@@ -45,55 +44,17 @@ async function emulatorSerials() {
   );
 }
 
-async function availablePort() {
-  const server = createServer();
-  await new Promise<void>((accept, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", accept);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Could not reserve a gRPC port");
-  await new Promise<void>((accept, reject) =>
-    server.close((error) => (error ? reject(error) : accept())),
-  );
-  return address.port;
-}
-
-async function emulatorGrpcToken(pid: number) {
-  const runtime = process.env.XDG_RUNTIME_DIR;
-  if (!runtime) throw new Error("XDG_RUNTIME_DIR is unavailable for emulator discovery");
-  const discoveryPaths = [
-    join(runtime, "avd/running", `pid_${pid}.ini`),
-    join(runtime, "avd/running", `pid_${pid}_info.ini`),
-  ];
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    for (const discovery of discoveryPaths) {
-      const contents = await readFile(discovery, "utf8").catch(() => "");
-      const token = contents
-        .split(/\r?\n/)
-        .find((line) => line.startsWith("grpc.token="))
-        ?.slice("grpc.token=".length);
-      if (token) return token;
-    }
-    await Bun.sleep(100);
-  }
-  throw new Error("Android Emulator gRPC token was not published");
-}
-
 const temporary = await mkdtemp(join(tmpdir(), "overseer-android-openai-emulator-"));
 const input = join(temporary, "qemu_in.wav");
 const output = join(temporary, "qemu_out.wav");
-const audioSocket = join(temporary, "microphone.sock");
-const grpcPort = await availablePort();
 let serial: string | undefined;
 let stderrTail = "";
 let virtualDevice: ReturnType<typeof Bun.spawn> | undefined;
 
 try {
-  // The headless emulator still needs a functioning audio backend before the
-  // gRPC microphone can replace its input stream. Its default Pulse backend is
-  // not available in the acceptance environment.
+  // QEMU's rewindable WAV backend is the production capture source. The fixed
+  // length input is rewritten by the acceptance core after boot and replayed
+  // with `emu avd rewindaudio` for the controlled turn.
   await writeFile(input, silentEmulatorWav(45), { mode: 0o600 });
   const existing = await emulatorSerials();
   virtualDevice = Bun.spawn(
@@ -105,9 +66,6 @@ try {
       "-no-snapshot",
       "-read-only",
       "-no-window",
-      "-grpc",
-      String(grpcPort),
-      "-grpc-use-token",
     ],
     {
       cwd: temporary,
@@ -144,8 +102,6 @@ try {
     await Bun.sleep(500);
   }
   if (!serial) throw new Error("Android emulator did not finish booting");
-  if (!virtualDevice.pid) throw new Error("Android emulator process ID is unavailable");
-  const grpcToken = await emulatorGrpcToken(virtualDevice.pid);
   await command(["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
   await command(["adb", "-s", serial, "shell", "wm", "dismiss-keyguard"]);
   await command(["adb", "-s", serial, "shell", "input", "keyevent", "82"]);
@@ -170,9 +126,7 @@ try {
     env: {
       ...process.env,
       OVERSEER_ANDROID_OPENAI_CODING_ACCEPTANCE: "1",
-      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_GRPC: `127.0.0.1:${grpcPort}`,
-      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_AUDIO_SOCKET: audioSocket,
-      OVERSEER_EMULATOR_GRPC_TOKEN: grpcToken,
+      OVERSEER_ANDROID_ACCEPTANCE_EMULATOR_WAV: input,
       OVERSEER_ANDROID_DEVICE: serial,
     },
     stdout: "inherit",

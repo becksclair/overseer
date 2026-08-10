@@ -42,6 +42,7 @@ async function run(command: string[]) {
         stderr: stderr.slice(-500),
       })})`,
     );
+  return stdout;
 }
 
 export async function cleanupDisposableAcceptanceResources(options: {
@@ -125,6 +126,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
       OVERSEER_DATABASE: database,
       OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
       OVERSEER_OPERATOR_PROFILE: "development",
+      OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
       ...(options.acceptanceDelegationInstruction
         ? {
             OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION: options.acceptanceDelegationInstruction,
@@ -150,7 +152,18 @@ export async function startDisposableAndroidAcceptanceDaemon(
       async removeRoute() {
         if (!routeCreated) return;
         await run(["tailscale", "serve", "--yes", `--https=${httpsPort}`, "off"]);
-        routeCreated = false;
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const routeStatus = JSON.parse(await run(["tailscale", "serve", "status", "--json"])) as {
+            TCP?: Record<string, unknown>;
+          };
+          if (!(String(httpsPort) in (routeStatus.TCP ?? {}))) {
+            routeCreated = false;
+            return;
+          }
+          await Bun.sleep(100);
+        }
+        throw new Error("Disposable Tailnet route remained after cleanup");
       },
       async stopDaemon() {
         if (daemon.exitCode === null) daemon.kill("SIGTERM");

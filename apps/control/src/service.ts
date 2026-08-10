@@ -265,6 +265,13 @@ function bootstrap(input: unknown): SessionBootstrap {
 }
 
 export function createControlService(options: ControlServiceOptions = {}) {
+  const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
+  let traceBudget = 64;
+  const trace = (stage: string, elapsedMs = 0) => {
+    if (!traceControl || traceBudget <= 0) return;
+    traceBudget -= 1;
+    console.log(`overseerd acceptance control ${stage} ${Math.max(0, Math.round(elapsedMs))}ms`);
+  };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   const temporaryAttachmentRoot =
@@ -839,17 +846,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       async message(socket, raw) {
         if (closed) return;
+        const messageStartedAt = performance.now();
+        const mark = (stage: string) => trace(stage, performance.now() - messageStartedAt);
+        mark("message-received");
         let commandId: string | undefined;
         try {
           const value = JSON.parse(String(raw));
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
             const prepared = options.prepareSession
-              ? await options.prepareSession(init)
+              ? await (mark("session-prepare-start"), options.prepareSession(init))
               : undefined;
+            mark("session-prepare-done");
             if (data.principal.kind === "device" && !prepared)
               throw new Error("Android session preparation is unavailable");
             let epoch: number;
@@ -875,8 +887,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                         data.principal.kind === "device" ? data.principal.deviceId : undefined,
                       );
                 await prepared.commit();
+                mark("session-commit-done");
               } else {
                 epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+                mark("session-commit-done");
               }
             } catch (error) {
               await prepared?.rollback();
@@ -958,6 +972,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const batch = ledger.latestVoiceUpdateProjection(init.sessionId, epoch);
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
+            mark("session-ready-sent");
             return;
           }
           if (
@@ -1077,6 +1092,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.onError?.(error),
             );
         } catch (error) {
+          mark("message-rejected");
           socket.send(
             JSON.stringify({
               type: "error",
