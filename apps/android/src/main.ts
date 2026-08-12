@@ -5,7 +5,9 @@ import {
   deletionPreviewResponseSchema,
   owningClientSessionSchema,
   parseEventEnvelope,
-  sessionCatalogSchema,
+  sessionCatalogItemSchema,
+  sessionCatalogPageSchema,
+  sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
   settingsCapabilitiesSchema,
   voiceWorkStatusLabel,
@@ -21,8 +23,9 @@ import {
   type DeletionPreviewResponse,
   type EventEnvelope,
   type OwningClientSession,
-  type SessionCatalog,
   type SessionCatalogItem,
+  type SessionCatalogPage,
+  type SessionCatalogStatus,
   type SessionDeletionStatus,
   type SettingsCapabilities,
   type VoiceSettings,
@@ -38,6 +41,24 @@ import {
   writeSessionCursor,
   type AndroidControlIdentity,
 } from "./control.ts";
+import {
+  appendSessionCatalogPage,
+  beginSessionCatalogLoadMore,
+  beginSessionCatalogLookup,
+  beginSessionCatalogRefresh,
+  clearSessionCatalogLoadMore,
+  createSessionCatalogRequestFence,
+  globalDeleteAllDecision,
+  loadMoreVisible,
+  resetSessionCatalog,
+  SESSION_CATALOG_PAGE_LIMIT,
+  sessionCatalogLoadMoreIsCurrent,
+  sessionCatalogLookupIsCurrent,
+  sessionCatalogRefreshIsCurrent,
+  selectedSessionNeedsLookup,
+  setSelectedSessionRecord,
+  type AndroidSessionCatalogState,
+} from "./session-catalog.ts";
 import { openAiRecoveredResultEvents, openAiTerminalResultWasSpoken } from "./openai-recovery.ts";
 import {
   AcceptanceTaskEventProjection,
@@ -70,7 +91,9 @@ type NativeBridge = {
   scanEnrollment(): Promise<EnrollmentStatus>;
   status(): Promise<EnrollmentStatus>;
   revoke(): Promise<{ revoked: boolean }>;
-  getSessions(): Promise<SessionCatalog>;
+  getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<SessionCatalogPage>;
+  getSessionCatalogStatus(): Promise<SessionCatalogStatus>;
+  getSessionCatalogItem(options: { sessionId: string }): Promise<SessionCatalogItem>;
   previewHistoryDeletion(options: {
     scope: { kind: "session"; sessionId: string } | { kind: "all" };
   }): Promise<DeletionPreviewResponse>;
@@ -142,6 +165,7 @@ const settingsPanel = $("#settings-panel");
 const sessionsRoot = $("#sessions");
 const sessionLifecycleStatus = $("#session-lifecycle-status");
 const deleteAllSessionsButton = $("#delete-all-sessions") as HTMLButtonElement;
+const loadMoreSessionsButton = $("#load-more-sessions") as HTMLButtonElement;
 const revokeButton = $("#revoke") as HTMLButtonElement;
 const conversation = $("#conversation");
 const connection = $("#connection");
@@ -172,7 +196,13 @@ const providerChoice = $("#provider-choice");
 const newProvider = $("#new-provider") as HTMLSelectElement;
 enhanceNativeSelects(document);
 
-let catalog: SessionCatalog = { sessions: [] };
+let catalog: SessionCatalogItem[] = [];
+let catalogStatus: SessionCatalogStatus | undefined;
+let catalogNextCursor: string | null = null;
+let catalogHasMore = false;
+let catalogLoadingMore = false;
+let selectedCatalogRecord: SessionCatalogItem | undefined;
+let catalogRequestFence = createSessionCatalogRequestFence();
 let identity: OwningClientSession | undefined;
 let androidDeviceId: string | undefined;
 let stagedGeminiSnapshot:
@@ -183,7 +213,8 @@ let stagedGeminiSnapshot:
   | undefined;
 let lastGeminiContextDelivery: ClientDelivery | undefined;
 let pendingGeminiSessionIdentity: OwningClientSession | undefined;
-let selectedSessionId: string | undefined;
+let selectedSessionId: string | undefined =
+  localStorage.getItem("overseer:android:selected-session") ?? undefined;
 let running = false;
 let connecting = false;
 let lifecycleBusy = false;
@@ -678,7 +709,7 @@ function sessionLifecycleLabel(item: SessionCatalogItem): string {
 
 function renderCatalog() {
   sessionsRoot.replaceChildren();
-  for (const item of catalog.sessions) {
+  for (const item of catalog) {
     const row = document.createElement("article");
     row.className = "session-item";
     row.dataset.sessionId = item.sessionId;
@@ -693,10 +724,12 @@ function renderCatalog() {
     state.textContent = `${item.persona.displayName} r${item.persona.revision} · ${sessionLifecycleLabel(item)}`;
     resume.append(title, state);
     resume.disabled = running || connecting || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener(
-      "click",
-      () => void startVoice("resume", item.sessionId, item.provider).catch(showError),
-    );
+    resume.addEventListener("click", () => {
+      selectedSessionId = item.sessionId;
+      selectedCatalogRecord = undefined;
+      localStorage.setItem("overseer:android:selected-session", item.sessionId);
+      void startVoice("resume", item.sessionId, item.provider).catch(showError);
+    });
     const actions = document.createElement("div");
     actions.className = "session-actions";
     const checkResults = document.createElement("button");
@@ -747,33 +780,170 @@ function renderCatalog() {
     row.append(resume, actions);
     sessionsRoot.append(row);
   }
-  if (!catalog.sessions.length) sessionsRoot.textContent = "No previous voice sessions.";
-  if (
-    selectedSessionId &&
-    !running &&
-    !connecting &&
-    !lifecycleBusy &&
-    !catalog.sessions.some(({ sessionId }) => sessionId === selectedSessionId)
-  )
-    selectedSessionId = undefined;
-  const allRetry = catalog.sessions
+  if (!catalog.length)
+    sessionsRoot.textContent = selectedCatalogRecord
+      ? "The selected session is outside the loaded page."
+      : "No previous voice sessions.";
+  const loadedAllRetry = catalog
     .map((item) => retryableDeletion(item))
     .find((deletion) => deletion?.scope.kind === "all");
-  deleteAllSessionsButton.textContent = allRetry ? "Retry delete all" : "Delete all";
-  deleteAllSessionsButton.disabled =
-    running ||
-    connecting ||
-    lifecycleBusy ||
-    catalog.sessions.length === 0 ||
-    catalog.sessions.some((item) => item.hasOutstandingWork) ||
-    (catalog.sessions.some((item) => item.deletion !== undefined) && !allRetry);
+  const allDecision = globalDeleteAllDecision(catalogStatus, loadedAllRetry);
+  deleteAllSessionsButton.textContent = allDecision.retry ? "Retry delete all" : "Delete all";
+  deleteAllSessionsButton.disabled = running || connecting || lifecycleBusy || !allDecision.enabled;
+  deleteAllSessionsButton.title = allDecision.blocker ?? "Delete all saved voice sessions";
+  const state: AndroidSessionCatalogState = {
+    sessions: catalog,
+    nextCursor: catalogNextCursor,
+    hasMore: catalogHasMore,
+    loadingMore: catalogLoadingMore,
+    selectedRecord: selectedCatalogRecord,
+  };
+  loadMoreSessionsButton.hidden = !loadMoreVisible(state);
+  loadMoreSessionsButton.disabled = catalogLoadingMore || !loadMoreVisible(state);
   revokeButton.disabled = lifecycleBusy;
   $("#new-session").toggleAttribute("disabled", running || connecting || lifecycleBusy);
 }
 
 async function refreshCatalog() {
-  catalog = sessionCatalogSchema.parse(await Native.getSessions());
+  const begun = beginSessionCatalogRefresh(catalogRequestFence);
+  catalogRequestFence = begun.fence;
+  const request = begun.request;
+  const loadingState = clearSessionCatalogLoadMore({
+    sessions: catalog,
+    nextCursor: catalogNextCursor,
+    hasMore: catalogHasMore,
+    loadingMore: catalogLoadingMore,
+    selectedRecord: selectedCatalogRecord,
+  });
+  catalogLoadingMore = loadingState.loadingMore;
   renderCatalog();
+  try {
+    const [pageResult, statusResult] = await Promise.all([
+      Native.getSessionCatalogPage({ limit: SESSION_CATALOG_PAGE_LIMIT }),
+      Native.getSessionCatalogStatus(),
+    ]);
+    if (!sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) return;
+    const page = sessionCatalogPageSchema.parse(pageResult);
+    catalogStatus = sessionCatalogStatusSchema.parse(statusResult);
+    const state = resetSessionCatalog(page);
+    catalog = state.sessions;
+    catalogNextCursor = state.nextCursor;
+    catalogHasMore = state.hasMore;
+    catalogLoadingMore = false;
+    selectedCatalogRecord = undefined;
+    if (selectedSessionNeedsLookup(catalog, selectedSessionId)) {
+      const selectedId = selectedSessionId;
+      const lookup = beginSessionCatalogLookup(catalogRequestFence);
+      catalogRequestFence = lookup.fence;
+      try {
+        const selectedResult = await Native.getSessionCatalogItem({ sessionId: selectedId });
+        if (
+          !sessionCatalogRefreshIsCurrent(catalogRequestFence, request) ||
+          !sessionCatalogLookupIsCurrent(catalogRequestFence, lookup.request) ||
+          selectedSessionId !== selectedId
+        )
+          return;
+        const selected = sessionCatalogItemSchema.parse(selectedResult);
+        const reconciled = setSelectedSessionRecord(
+          {
+            sessions: catalog,
+            nextCursor: catalogNextCursor,
+            hasMore: catalogHasMore,
+            loadingMore: catalogLoadingMore,
+            selectedRecord: undefined,
+          },
+          selected,
+        );
+        selectedCatalogRecord = reconciled.selectedRecord;
+      } catch (error) {
+        if (
+          !sessionCatalogRefreshIsCurrent(catalogRequestFence, request) ||
+          !sessionCatalogLookupIsCurrent(catalogRequestFence, lookup.request) ||
+          selectedSessionId !== selectedId
+        )
+          return;
+        if (isNotFoundError(error)) {
+          selectedSessionId = undefined;
+          selectedCatalogRecord = undefined;
+          localStorage.removeItem("overseer:android:selected-session");
+        } else throw error;
+      }
+    }
+    if (!sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) return;
+    renderCatalog();
+    const deleteAll = globalDeleteAllDecision(catalogStatus, loadedDeleteAllRetry());
+    if (!deleteAll.enabled && deleteAll.blocker)
+      sessionLifecycleStatus.textContent = deleteAll.blocker;
+  } catch (error) {
+    if (sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) throw error;
+  }
+}
+
+function loadedDeleteAllRetry(): SessionDeletionStatus | undefined {
+  return catalog
+    .map((item) => retryableDeletion(item))
+    .find((deletion) => deletion?.scope.kind === "all");
+}
+
+async function loadMoreCatalog() {
+  if (catalogLoadingMore || !catalogHasMore || catalogNextCursor === null) return;
+  const generation = catalogRequestFence.generation;
+  const cursor = catalogNextCursor;
+  const begun = beginSessionCatalogLoadMore(catalogRequestFence);
+  catalogRequestFence = begun.fence;
+  const request = begun.request;
+  catalogLoadingMore = true;
+  renderCatalog();
+  try {
+    const pageResult = await Native.getSessionCatalogPage({
+      limit: SESSION_CATALOG_PAGE_LIMIT,
+      cursor,
+    });
+    if (
+      !sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) ||
+      catalogRequestFence.generation !== generation ||
+      catalogNextCursor !== cursor
+    )
+      return;
+    const page = sessionCatalogPageSchema.parse(pageResult);
+    const state = appendSessionCatalogPage(
+      {
+        sessions: catalog,
+        nextCursor: cursor,
+        hasMore: catalogHasMore,
+        loadingMore: true,
+        selectedRecord: selectedCatalogRecord,
+      },
+      page,
+    );
+    catalog = state.sessions;
+    catalogNextCursor = state.nextCursor;
+    catalogHasMore = state.hasMore;
+    selectedCatalogRecord = state.selectedRecord;
+  } catch (error) {
+    if (
+      sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) &&
+      catalogRequestFence.generation === generation
+    )
+      throw error;
+  } finally {
+    if (
+      sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) &&
+      catalogRequestFence.generation === generation
+    ) {
+      catalogLoadingMore = false;
+      renderCatalog();
+    }
+  }
+}
+
+function isNotFoundError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    String((error as { code?: unknown }).code) === "HTTP_404"
+  );
 }
 
 async function sendCommandNow(
@@ -944,16 +1114,19 @@ function handleEvent(event: EventEnvelope) {
       if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Completed", event.payload.summary ?? "Done", "operator");
       clearTask(event.taskId);
+      void refreshCatalog().catch(() => undefined);
       break;
     case "TaskFailed":
       if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Failed", event.payload.message, "error");
       clearTask(event.taskId);
+      void refreshCatalog().catch(() => undefined);
       break;
     case "TaskCancelled":
       if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
       clearTask(event.taskId);
+      void refreshCatalog().catch(() => undefined);
       break;
     case "SessionError":
       entry("Session", event.payload.message, "error");
@@ -1671,6 +1844,8 @@ async function startVoice(
   const sessionId = mode === "start" ? crypto.randomUUID() : requestedSessionId;
   if (!sessionId) throw new Error("Select a session to resume");
   selectedSessionId = sessionId;
+  selectedCatalogRecord = undefined;
+  localStorage.setItem("overseer:android:selected-session", sessionId);
   if (mode === "start") {
     deliveryController.reset();
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
@@ -1831,6 +2006,7 @@ async function withLifecycleControl<T>(item: SessionCatalogItem, operation: () =
     throw new Error("Finish or cancel outstanding work before Reset or deletion");
   lifecycleBusy = true;
   selectedSessionId = item.sessionId;
+  selectedCatalogRecord = undefined;
   activeProvider = item.provider;
   connection.textContent = "Connecting";
   renderCatalog();
@@ -1905,7 +2081,7 @@ async function resetSession(item: SessionCatalogItem) {
     ),
   );
   await refreshCatalog();
-  const current = catalog.sessions.find(({ sessionId }) => sessionId === item.sessionId);
+  const current = catalog.find(({ sessionId }) => sessionId === item.sessionId);
   if (
     !current ||
     current.threadGeneration !== reset.threadGeneration ||
@@ -1927,11 +2103,17 @@ async function resetSession(item: SessionCatalogItem) {
 
 function finishLocalDeletion(scope: HistoryScope) {
   if (scope.kind === "all") {
-    for (const item of catalog.sessions) clearSessionCursor(localStorage, item.sessionId);
+    for (const item of catalog) clearSessionCursor(localStorage, item.sessionId);
     selectedSessionId = undefined;
+    selectedCatalogRecord = undefined;
+    localStorage.removeItem("overseer:android:selected-session");
   } else {
     clearSessionCursor(localStorage, scope.sessionId);
-    if (selectedSessionId === scope.sessionId) selectedSessionId = undefined;
+    if (selectedSessionId === scope.sessionId) {
+      selectedSessionId = undefined;
+      selectedCatalogRecord = undefined;
+      localStorage.removeItem("overseer:android:selected-session");
+    }
   }
   clearWorkStatus();
   conversation.replaceChildren();
@@ -1940,10 +2122,18 @@ function finishLocalDeletion(scope: HistoryScope) {
 
 async function verifyLocalDeletion(scope: HistoryScope) {
   await refreshCatalog();
-  const remaining =
-    scope.kind === "all"
-      ? catalog.sessions.length > 0
-      : catalog.sessions.some(({ sessionId }) => sessionId === scope.sessionId);
+  let remaining: boolean;
+  if (scope.kind === "all") {
+    remaining = catalogStatus?.hasSessions !== false;
+  } else {
+    try {
+      await Native.getSessionCatalogItem({ sessionId: scope.sessionId });
+      remaining = true;
+    } catch (error) {
+      if (!isNotFoundError(error)) throw error;
+      remaining = false;
+    }
+  }
   if (remaining) throw new Error("Deletion finalized but local session removal did not complete");
   sessionLifecycleStatus.textContent =
     scope.kind === "all"
@@ -1998,34 +2188,56 @@ function parseDeletionStatus(input: unknown): SessionDeletionStatus {
 }
 
 async function deleteHistory(scope: HistoryScope) {
-  const retry = catalog.sessions
-    .map((item) => retryableDeletion(item))
-    .find(
-      (deletion) =>
-        deletion?.scope.kind === scope.kind &&
-        (scope.kind === "all" ||
-          (deletion?.scope.kind === "session" && deletion.scope.sessionId === scope.sessionId)),
-    );
+  const allRetryCandidate =
+    scope.kind === "all"
+      ? catalog
+          .map((item) => retryableDeletion(item))
+          .find((deletion) => deletion?.scope.kind === "all")
+      : undefined;
+  const allDecision = globalDeleteAllDecision(catalogStatus, allRetryCandidate);
+  if (scope.kind === "all" && !allDecision.enabled)
+    throw new Error(allDecision.blocker ?? "Delete all is currently blocked");
+  const retry =
+    scope.kind === "all"
+      ? allDecision.retry
+      : catalog
+          .map((item) => retryableDeletion(item))
+          .find(
+            (deletion) =>
+              deletion?.scope.kind === scope.kind &&
+              deletion.scope.kind === "session" &&
+              deletion.scope.sessionId === scope.sessionId,
+          );
   if (retry) {
     await retryDeletion(retry);
     return;
   }
   const affected =
     scope.kind === "all"
-      ? catalog.sessions
-      : catalog.sessions.filter(({ sessionId }) => sessionId === scope.sessionId);
+      ? catalog
+      : catalog
+          .filter(({ sessionId }) => sessionId === scope.sessionId)
+          .concat(
+            selectedCatalogRecord?.sessionId === scope.sessionId ? [selectedCatalogRecord] : [],
+          );
   if (!affected.length) throw new Error("Select a saved session first");
   if (affected.some((item) => item.hasOutstandingWork))
     throw new Error("Finish or cancel outstanding work before Reset or deletion");
-  const preview = deletionPreviewResponseSchema.parse(
-    await Native.previewHistoryDeletion({ scope }),
-  );
+  let preview: DeletionPreviewResponse;
+  try {
+    preview = deletionPreviewResponseSchema.parse(await Native.previewHistoryDeletion({ scope }));
+  } catch (error) {
+    await refreshCatalog().catch(() => undefined);
+    throw error;
+  }
   if (
     !confirm(
       `${scope.kind === "all" ? "Delete all history owned by this phone" : "Delete this session"}? This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound operator generation${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
     )
-  )
+  ) {
+    await refreshCatalog();
     return;
+  }
   const anchor = affected[0]!;
   sessionLifecycleStatus.textContent = "Deleting Overseer and operator history…";
   const deletion = await withLifecycleControl(anchor, async () => {
@@ -2159,6 +2371,10 @@ $("#new-session").addEventListener("click", () => void startVoice("start").catch
 deleteAllSessionsButton.addEventListener(
   "click",
   () => void deleteHistory({ kind: "all" }).catch(showLifecycleError),
+);
+loadMoreSessionsButton.addEventListener(
+  "click",
+  () => void loadMoreCatalog().catch(showLifecycleError),
 );
 voiceToggle.addEventListener("click", () => {
   if (connecting) return;

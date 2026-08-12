@@ -24,7 +24,9 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
 import com.google.mlkit.vision.barcode.common.Barcode;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
 import java.security.KeyStore;
@@ -42,6 +44,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import org.json.JSONArray;
@@ -53,6 +56,8 @@ public class SecureCredentialPlugin extends Plugin {
     private static final String VALUE = "encrypted-device-config";
     private static final String STORE = "overseer-secure-credentials";
     private static final int MAX_CONTROL_BYTES = 256 * 1024;
+    private static final int MAX_OPENAI_SDP_CHARS = 1_000_000;
+    private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "QuestionRespond",
@@ -177,6 +182,10 @@ public class SecureCredentialPlugin extends Plugin {
         return config.origin().replaceAll("/$", "") + path;
     }
 
+    static String encodePathComponent(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
     private boolean claimActiveCall(String sessionId, Integer epoch) {
         return callbackState.claimActiveCall(sessionId, epoch);
     }
@@ -230,6 +239,16 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private JSONObject execute(DeviceConfig config, String path, String method, JSONObject body) throws Exception {
+        return execute(config, path, method, body, null);
+    }
+
+    private JSONObject execute(
+        DeviceConfig config,
+        String path,
+        String method,
+        JSONObject body,
+        Integer maxResponseBytes
+    ) throws Exception {
         if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
         Request.Builder request = new Request.Builder()
             .url(endpoint(config, path))
@@ -238,10 +257,45 @@ public class SecureCredentialPlugin extends Plugin {
         if (body == null) request.method(method, null);
         else request.method(method, RequestBody.create(body.toString(), JSON));
         try (Response response = http.newCall(request.build()).execute()) {
-            String responseBody = response.body() == null ? "{}" : response.body().string();
             if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
+            ResponseBody responseBodyValue = response.body();
+            String responseBody = responseBodyValue == null
+                ? "{}"
+                : maxResponseBytes == null
+                    ? responseBodyValue.string()
+                    : readBoundedResponse(
+                        responseBodyValue.byteStream(),
+                        responseBodyValue.contentLength(),
+                        maxResponseBytes
+                    );
             return responseBody.isEmpty() ? new JSONObject() : new JSONObject(responseBody);
         }
+    }
+
+    /** Reads a response incrementally, rejecting a declared or observed body over the limit. */
+    static String readBoundedResponse(InputStream input, long declaredLength, int maxBytes)
+        throws IOException {
+        if (maxBytes < 0) throw new IllegalArgumentException("maxBytes must not be negative");
+        if (declaredLength > maxBytes) {
+            input.close();
+            throw new IOException("Response too large");
+        }
+        try (InputStream source = input) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(maxBytes, 16 * 1024));
+            byte[] buffer = new byte[8 * 1024];
+            int total = 0;
+            int count;
+            while ((count = source.read(buffer)) != -1) {
+                if (count > maxBytes - total) throw new IOException("Response too large");
+                output.write(buffer, 0, count);
+                total += count;
+            }
+            return new String(output.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    static boolean isValidOpenAiSdp(String sdp) {
+        return sdp != null && sdp.startsWith("v=0") && sdp.length() <= MAX_OPENAI_SDP_CHARS;
     }
 
     private void runHttp(PluginCall call, String path, String method, JSONObject body) {
@@ -359,7 +413,34 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    @PluginMethod public void getSessions(PluginCall call) { runHttp(call, "/v1/sessions", "GET", null); }
+    @PluginMethod
+    public void getSessionCatalogPage(PluginCall call) {
+        Integer limit = call.getInt("limit");
+        String cursor = call.getString("cursor");
+        if (limit == null) limit = 50;
+        if (limit < 1 || limit > 100 || (cursor != null && cursor.isBlank())) {
+            call.reject("Invalid session catalog page", "INVALID_ARGUMENT");
+            return;
+        }
+        String path = "/v1/sessions?limit=" + limit;
+        if (cursor != null) path += "&cursor=" + encodePathComponent(cursor);
+        runHttp(call, path, "GET", null);
+    }
+
+    @PluginMethod
+    public void getSessionCatalogStatus(PluginCall call) {
+        runHttp(call, "/v1/sessions/status", "GET", null);
+    }
+
+    @PluginMethod
+    public void getSessionCatalogItem(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        if (sessionId == null || sessionId.isBlank()) {
+            call.reject("Session ID is required", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, "/v1/sessions/" + encodePathComponent(sessionId), "GET", null);
+    }
     @PluginMethod
     public void previewHistoryDeletion(PluginCall call) {
         JSObject scope = call.getObject("scope");
@@ -413,7 +494,7 @@ public class SecureCredentialPlugin extends Plugin {
         String sessionId = call.getString("sessionId");
         Integer epoch = call.getInt("connectionEpoch");
         String sdp = call.getString("sdp");
-        if (sessionId == null || epoch == null || epoch < 1 || sdp == null || !sdp.startsWith("v=0")) {
+        if (sessionId == null || epoch == null || epoch < 1 || !isValidOpenAiSdp(sdp)) {
             call.reject("Invalid OpenAI call", "INVALID_ARGUMENT");
             return;
         }
@@ -428,7 +509,13 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("connectionEpoch", epoch);
                 body.put("sdp", sdp);
                 DeviceConfig value = config();
-                JSONObject response = execute(value, "/v1/openai/calls", "POST", body);
+                JSONObject response = execute(
+                    value,
+                    "/v1/openai/calls",
+                    "POST",
+                    body,
+                    MAX_OPENAI_CALL_RESPONSE_BYTES
+                );
                 if (!foreground || !isActiveCall(sessionId, epoch)) {
                     deleteCall(value, sessionId, epoch);
                     clearActiveCall(sessionId, epoch);

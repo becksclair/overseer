@@ -1,0 +1,36 @@
+import { describe, expect, test } from "bun:test";
+
+const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+const content = html.match(
+  /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"\s*\/>/,
+)?.[1];
+
+function directives(value: string) {
+  const entries = value.split(";").map((directive) => {
+    const [name, ...sources] = directive.trim().split(/\s+/);
+    return [name, sources] as const;
+  });
+  expect(new Set(entries.map(([name]) => name)).size).toBe(entries.length);
+  return Object.fromEntries(entries);
+}
+
+describe("Android renderer CSP", () => {
+  test("restricts scripts and allows only the direct Gemini WebSocket", () => {
+    expect(content).toBeDefined();
+    const policy = directives(content!);
+    expect(policy["default-src"]).toEqual(["'self'"]);
+    expect(policy["script-src"]).toEqual(["'self'"]);
+    expect(policy["connect-src"]).toEqual([
+      "'self'",
+      "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
+    ]);
+    expect(content).not.toContain("https://");
+    expect(content).not.toContain("*");
+  });
+
+  test("disables object embedding and inline base URL changes", () => {
+    const policy = directives(content!);
+    expect(policy["object-src"]).toEqual(["'none'"]);
+    expect(policy["base-uri"]).toEqual(["'none'"]);
+  });
+});

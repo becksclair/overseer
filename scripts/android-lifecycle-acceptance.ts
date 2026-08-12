@@ -71,7 +71,7 @@ for (const sessionId of [sessionA, sessionB, blockedSession]) {
   );
 }
 const blockedEpoch = ledger
-  .sessionCatalog(deviceId)
+  .sessionCatalogPage(deviceId, { limit: 50 })
   .sessions.find(({ sessionId }) => sessionId === blockedSession)!.contextEpoch;
 ledger.commitCommand({
   protocolVersion: 1,
@@ -229,7 +229,11 @@ async function waitFor(expression: string, description: string, timeoutMs = 20_0
     ui = "unavailable";
   }
   throw new Error(
-    `Timed out waiting for ${description} (${JSON.stringify({ ui, catalog: ledger.sessionCatalog(deviceId) })})`,
+    `Timed out waiting for ${description} (${JSON.stringify({
+      ui,
+      catalog: ledger.sessionCatalogPage(deviceId, { limit: 50 }),
+      status: ledger.sessionCatalogStatus(deviceId),
+    })})`,
   );
 }
 
@@ -424,7 +428,7 @@ try {
     "document.querySelectorAll('.session-item').length === 0 && document.querySelector('#session-lifecycle-status')?.textContent?.includes('owned by this phone was deleted')",
     "delete-all backend and local finalization",
   );
-  const deleteAllFinalized = ledger.sessionCatalog(deviceId).sessions.length === 0;
+  const deleteAllFinalized = !ledger.sessionCatalogStatus(deviceId).hasSessions;
 
   await evaluate("document.querySelector('#revoke').click()");
   await waitFor(

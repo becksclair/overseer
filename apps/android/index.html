@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#f5f2f8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
+    />
     <title>Overseer voice</title>
   </head>
   <body>
@@ -60,6 +64,9 @@
           </div>
         </div>
         <div id="sessions" class="session-list" role="list"></div>
+        <button id="load-more-sessions" class="button" type="button" hidden>
+          Load more sessions
+        </button>
         <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
