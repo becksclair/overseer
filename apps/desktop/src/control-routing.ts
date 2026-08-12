@@ -7,6 +7,56 @@ export type DesktopControlRoute = Readonly<{
   token?: string;
 }>;
 
+export class BoundedResponseTooLargeError extends Error {
+  constructor() {
+    super("response body is too large");
+    this.name = "BoundedResponseTooLargeError";
+  }
+}
+
+/** Read a response body incrementally while enforcing its raw UTF-8 byte limit. */
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    throw new RangeError("maxBytes must be a non-negative safe integer");
+
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new BoundedResponseTooLargeError();
+  }
+  if (!response.body) return "";
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const textChunks: string[] = [];
+  let totalBytes = 0;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (value.byteLength > maxBytes - totalBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => {});
+        throw new BoundedResponseTooLargeError();
+      }
+      totalBytes += value.byteLength;
+      textChunks.push(decoder.decode(value, { stream: true }));
+    }
+    textChunks.push(decoder.decode());
+    return textChunks.join("");
+  } catch (error) {
+    if (!cancelled) await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function canonicalControlUrl(value: string, label: string): string {
   let url: URL;
   try {

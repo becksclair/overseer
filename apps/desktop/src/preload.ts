@@ -58,7 +58,10 @@ contextBridge.exposeInMainWorld("overseer", {
     revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
   },
   history: {
-    catalog: () => ipcRenderer.invoke("history-catalog"),
+    page: (options?: { limit?: number; cursor?: string }) =>
+      ipcRenderer.invoke("history-catalog-page", options),
+    status: () => ipcRenderer.invoke("history-catalog-status"),
+    item: (sessionId: string) => ipcRenderer.invoke("history-catalog-item", sessionId),
     preview: (clientId: string, scope: unknown) =>
       ipcRenderer.invoke("history-deletion-preview", clientId, scope),
     retry: (clientId: string, deletionOperationId: string) =>

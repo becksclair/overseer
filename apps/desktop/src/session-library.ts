@@ -5,6 +5,9 @@ export type SessionSelection =
   | { mode: "resume"; sessionId: string };
 
 export type CursorStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+export type SessionSelectionStore = Pick<Storage, "setItem" | "removeItem">;
+
+const selectedSessionStorageKey = "overseer.desktop.selectedSessionId";
 
 export function createNewSessionSelection(
   randomId: () => string = () => crypto.randomUUID(),
@@ -15,6 +18,17 @@ export function createNewSessionSelection(
 export function resumeSessionSelection(sessionId: string): SessionSelection {
   if (!sessionId) throw new Error("A session ID is required for explicit resume");
   return { mode: "resume", sessionId };
+}
+
+export function persistSessionSelection(
+  store: SessionSelectionStore,
+  selection: SessionSelection,
+): void {
+  if (selection.mode === "resume") {
+    store.setItem(selectedSessionStorageKey, selection.sessionId);
+    return;
+  }
+  store.removeItem(selectedSessionStorageKey);
 }
 
 export function sessionCursorKey(sessionId: string): string {

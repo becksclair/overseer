@@ -11,6 +11,7 @@ import type {
   OperatorTarget,
   OperatorThinkingEffort,
 } from "@overseer/opencode-operator";
+import { OPERATOR_PROFILES } from "../packages/opencode-operator/src/index.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
 import { resolveCurrentKdeSessionEnvironment } from "./kde-session-environment.ts";
 
@@ -26,7 +27,7 @@ class HarnessOperator implements OpenCodeOperatorInterface {
       directory: "/disposable/session-library-harness",
       sessionID,
       agent: "overseer",
-      model: { providerID: "openai", modelID: "gpt-5.6-terra", variant: "low" },
+      model: OPERATOR_PROFILES.development,
     };
   }
 
@@ -370,6 +371,7 @@ async function main() {
       [
         process.env.ELECTRON_EXECUTABLE ?? join(root, "apps/desktop/node_modules/.bin/electron"),
         join(root, "apps/desktop"),
+        `--user-data-dir=${join(temporary, "electron-user-data")}`,
         `--remote-debugging-port=${cdpPort}`,
         "--remote-allow-origins=*",
       ],
@@ -405,9 +407,35 @@ async function main() {
       available?: boolean;
       timeout?: boolean;
       reason?: string;
+      catalogEnvelopeValid?: boolean;
+      catalogBodyKeys?: string[];
     }>(
       `Promise.race([
-        window.overseer.history.catalog(),
+        window.overseer.history.page({ limit: 50 }).then((result) => {
+          const body =
+            result.available === true && result.body && typeof result.body === "object"
+              ? result.body
+              : null;
+          const catalogBodyKeys = body ? Object.keys(body).sort() : [];
+          const hasMore = body?.hasMore;
+          const nextCursor = body?.nextCursor;
+          const nextCursorValid =
+            nextCursor === null || (typeof nextCursor === "string" && nextCursor.length > 0);
+          return {
+            available: result.available,
+            reason: result.available ? undefined : result.reason,
+            catalogBodyKeys,
+            catalogEnvelopeValid:
+              catalogBodyKeys.length === 3 &&
+              catalogBodyKeys[0] === "hasMore" &&
+              catalogBodyKeys[1] === "nextCursor" &&
+              catalogBodyKeys[2] === "sessions" &&
+              Array.isArray(body?.sessions) &&
+              typeof hasMore === "boolean" &&
+              nextCursorValid &&
+              hasMore === (nextCursor !== null),
+          };
+        }),
         new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2_000)),
       ])`,
     );
@@ -422,6 +450,12 @@ async function main() {
     }
     if (!ipcProbe.available)
       throw new Error(`desktop history catalog IPC failed: ${ipcProbe.reason ?? "unknown"}`);
+    if (
+      !ipcProbe.catalogEnvelopeValid ||
+      JSON.stringify(ipcProbe.catalogBodyKeys) !==
+        JSON.stringify(["hasMore", "nextCursor", "sessions"])
+    )
+      throw new Error("desktop history page returned an invalid catalog envelope");
     await page.waitFor(
       `document.querySelectorAll("#session-list .session-card").length === 3 ||
        !document.querySelector("#session-library-status")?.textContent?.includes("Loading sessions")`,
@@ -437,6 +471,10 @@ async function main() {
       throw new Error(`desktop catalog bootstrap failed: ${catalogBootstrap.status}`);
 
     const select = async (sessionId: string) => {
+      await page!.evaluate(
+        'document.querySelector("[aria-label=\\"Open session history\\"]").click()',
+      );
+      await page!.waitFor('document.documentElement.dataset.panel === "sessions"', "session panel");
       const selector = `.session-card[data-session-id=${JSON.stringify(sessionId)}]`;
       if (
         !(await page!.evaluate<boolean>(
@@ -504,10 +542,27 @@ async function main() {
     )
       throw new Error("Reset confirmation did not contain keyboard focus");
     await page.evaluate('document.querySelector("#lifecycle-dialog-confirm").click()');
-    await waitFor(
-      () => runtime.ledger.operatorBinding(sessions.a)?.threadGeneration === 2,
-      "A reset generation",
-    );
+    try {
+      await waitFor(
+        () => runtime.ledger.operatorBinding(sessions.a)?.threadGeneration === 2,
+        "A reset generation",
+      );
+    } catch (error) {
+      const resetUi = await page.evaluate(`({
+        status: document.querySelector("#session-library-status")?.textContent?.trim() ?? "",
+        resetDisabled: document.querySelector("#reset-session")?.disabled,
+        dialogOpen: document.querySelector("#lifecycle-dialog")?.open,
+        dialogText: document.querySelector("#lifecycle-dialog")?.textContent?.trim() ?? "",
+        lastError: Array.from(document.querySelectorAll('.entry[data-kind="error"] .entry__text')).at(-1)?.textContent?.trim() ?? "",
+      })`);
+      throw new Error(
+        `A reset generation did not advance: ${JSON.stringify({
+          ...resetUi,
+          binding: runtime.ledger.operatorBinding(sessions.a),
+        })}`,
+        { cause: error },
+      );
+    }
     const resetA = runtime.ledger.operatorBinding(sessions.a)!;
     if (resetA.opencodeSessionId === aBinding.opencodeSessionId)
       throw new Error("Reset reused the old thread");
@@ -518,6 +573,10 @@ async function main() {
 
     manager.deletionResults.set(bBinding.opencodeSessionId, ["failed", "verified-absent"]);
     await select(sessions.b);
+    await page.waitFor(
+      'document.querySelector("#session-library-status")?.textContent.startsWith("History loaded") === true',
+      "B history replay",
+    );
     await page.evaluate(
       `localStorage.setItem(${JSON.stringify(`overseer.desktop.cursor.${sessions.b}`)}, "1")`,
     );
@@ -545,9 +604,8 @@ async function main() {
         `recoverable deletion failure was not visible: ${JSON.stringify({
           ...deletionUi,
           deleteAttempts: manager.deleted.length,
-          catalogDeletionState: runtime.ledger
-            .sessionCatalog()
-            .sessions.find(({ sessionId }) => sessionId === sessions.b)?.deletion?.state,
+          catalogDeletionState: runtime.ledger.sessionCatalogSession(undefined, sessions.b)
+            ?.deletion?.state,
         })}`,
       );
     await page.evaluate("location.reload()");
@@ -601,14 +659,7 @@ async function main() {
       "catalog reload with outstanding work",
     );
     await select(sessions.blocked);
-    await page.waitFor(
-      `document.querySelector("#reset-session").disabled === true &&
-       document.querySelector("#delete-session").disabled === true &&
-       document.querySelector("#delete-all-sessions").disabled === true &&
-       /work/i.test(document.querySelector("#session-library-status").textContent)`,
-      "visible outstanding-work lifecycle block",
-    );
-    const blockedUi = await page.evaluate<{
+    let blockedUi = await page.evaluate<{
       resetDisabled: boolean;
       deleteDisabled: boolean;
       deleteAllDisabled: boolean;
@@ -619,13 +670,35 @@ async function main() {
       deleteAllDisabled: document.querySelector("#delete-all-sessions").disabled,
       status: document.querySelector("#session-library-status").textContent.trim(),
     })`);
+    const blockedDeadline = Date.now() + TIMEOUT_MS;
+    while (
+      (!blockedUi.resetDisabled ||
+        !blockedUi.deleteDisabled ||
+        !blockedUi.deleteAllDisabled ||
+        !/work/i.test(blockedUi.status)) &&
+      Date.now() < blockedDeadline
+    ) {
+      await Bun.sleep(50);
+      blockedUi = await page.evaluate(`({
+        resetDisabled: document.querySelector("#reset-session").disabled,
+        deleteDisabled: document.querySelector("#delete-session").disabled,
+        deleteAllDisabled: document.querySelector("#delete-all-sessions").disabled,
+        status: document.querySelector("#session-library-status").textContent.trim(),
+      })`);
+    }
     if (
       !blockedUi.resetDisabled ||
       !blockedUi.deleteDisabled ||
       !blockedUi.deleteAllDisabled ||
       !/work/i.test(blockedUi.status)
     )
-      throw new Error("outstanding-work lifecycle blocking was not visible and complete");
+      throw new Error(
+        `outstanding-work lifecycle blocking was not visible and complete: ${JSON.stringify({
+          ...blockedUi,
+          catalogItem: runtime.ledger.sessionCatalogSession(undefined, sessions.blocked),
+          catalogStatus: runtime.ledger.sessionCatalogStatus(undefined),
+        })}`,
+      );
     if (runtime.ledger.operatorBinding(sessions.blocked)?.threadGeneration !== 1)
       throw new Error("blocked Reset changed the generation");
 

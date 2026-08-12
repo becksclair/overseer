@@ -328,15 +328,16 @@ function exactDeletionTransport(
       );
     },
     async sessionExists(sessionId) {
-      const catalog = await controlResponseBody(
-        await fetch(new URL("/v1/sessions", baseUrl), {
+      const response = await fetch(
+        new URL(`/v1/sessions/${encodeURIComponent(sessionId)}`, baseUrl),
+        {
           headers: { Authorization: `Bearer ${controlToken}` },
           signal: AbortSignal.timeout(10_000),
-        }),
+        },
       );
-      return Array.isArray(catalog.sessions)
-        ? catalog.sessions.some((session: any) => session?.sessionId === sessionId)
-        : true;
+      if (response.status === 404) return false;
+      await controlResponseBody(response);
+      return true;
     },
   };
 }

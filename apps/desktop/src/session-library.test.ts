@@ -3,6 +3,7 @@ import type { SessionCatalogItem } from "@overseer/protocol";
 import {
   clearSessionCursor,
   createNewSessionSelection,
+  persistSessionSelection,
   readSessionCursor,
   resumeSessionSelection,
   sessionCursorKey,
@@ -46,6 +47,21 @@ describe("desktop session library", () => {
     });
     expect(resumeSessionSelection("voice-1")).toEqual({ mode: "resume", sessionId: "voice-1" });
     expect(() => resumeSessionSelection("")).toThrow("required");
+  });
+
+  test("persists exact resume IDs and clears the selection for new sessions", () => {
+    const store = new MemoryStore();
+    const key = "overseer.desktop.selectedSessionId";
+    store.setItem(key, "stale-session");
+
+    persistSessionSelection(store, resumeSessionSelection("voice-1"));
+    expect(store.getItem(key)).toBe("voice-1");
+
+    persistSessionSelection(
+      store,
+      createNewSessionSelection(() => "new-id"),
+    );
+    expect(store.getItem(key)).toBeNull();
   });
 
   test("stores independent bounded cursors per session", () => {

@@ -27,7 +27,7 @@ interface ObservedRendererProof {
   healthOnline: boolean;
   catalogAvailable: boolean;
   catalogBodyKeys: string[];
-  sessionsArray: boolean;
+  catalogEnvelopeValid: boolean;
   sessionCount: number | null;
 }
 
@@ -39,7 +39,7 @@ interface ProductionArtifactProof {
   artifactRenderer: true;
   healthOnline: true;
   authenticatedSessionCatalog: true;
-  catalogBodyKeys: ["sessions"];
+  catalogBodyKeys: ["hasMore", "nextCursor", "sessions"];
   sessionCount: number;
   localFallback: {
     before: LocalFallbackState;
@@ -351,20 +351,33 @@ if (!decodeURIComponent(new URL(renderer.url()).pathname).startsWith(process.env
 }
 const observed = await renderer.evaluate(async () => {
   const health = await window.overseer.service.health();
-  const catalog = await window.overseer.history.catalog();
+  const catalog = await window.overseer.history.page({ limit: 50 });
   const body =
     catalog?.available === true && catalog.body && typeof catalog.body === "object"
       ? catalog.body
       : null;
+  const catalogBodyKeys = body ? Object.keys(body).toSorted() : [];
   const sessions = body && Array.isArray(body.sessions) ? body.sessions : null;
+  const hasMore = body?.hasMore;
+  const nextCursor = body?.nextCursor;
+  const nextCursorValid =
+    nextCursor === null || (typeof nextCursor === "string" && nextCursor.length > 0);
   return {
     artifactRenderer: location.pathname.endsWith(
       "/usr/lib/overseer/electron/resources/app/renderer.html",
     ),
     healthOnline: health?.online === true,
     catalogAvailable: catalog?.available === true,
-    catalogBodyKeys: body ? Object.keys(body).toSorted() : [],
-    sessionsArray: Array.isArray(sessions),
+    catalogBodyKeys,
+    catalogEnvelopeValid:
+      catalogBodyKeys.length === 3 &&
+      catalogBodyKeys[0] === "hasMore" &&
+      catalogBodyKeys[1] === "nextCursor" &&
+      catalogBodyKeys[2] === "sessions" &&
+      Array.isArray(sessions) &&
+      typeof hasMore === "boolean" &&
+      nextCursorValid &&
+      hasMore === (nextCursor !== null),
     sessionCount: sessions?.length ?? null,
   };
 });
@@ -406,10 +419,12 @@ export function sanitizedProductionProof(
     observed.artifactRenderer !== true ||
     observed.healthOnline !== true ||
     observed.catalogAvailable !== true ||
-    observed.sessionsArray !== true ||
+    observed.catalogEnvelopeValid !== true ||
     observed.sessionCount === null ||
-    observed.catalogBodyKeys.length !== 1 ||
-    observed.catalogBodyKeys[0] !== "sessions"
+    observed.catalogBodyKeys.length !== 3 ||
+    observed.catalogBodyKeys[0] !== "hasMore" ||
+    observed.catalogBodyKeys[1] !== "nextCursor" ||
+    observed.catalogBodyKeys[2] !== "sessions"
   ) {
     throw new Error("production renderer did not return the required read-only Saga proof");
   }
@@ -424,7 +439,7 @@ export function sanitizedProductionProof(
     artifactRenderer: true,
     healthOnline: true,
     authenticatedSessionCatalog: true,
-    catalogBodyKeys: ["sessions"],
+    catalogBodyKeys: ["hasMore", "nextCursor", "sessions"],
     sessionCount: observed.sessionCount,
     localFallback,
   };

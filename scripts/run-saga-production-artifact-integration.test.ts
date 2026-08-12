@@ -111,8 +111,8 @@ describe("Saga production artifact integration", () => {
         artifactRenderer: true,
         healthOnline: true,
         catalogAvailable: true,
-        catalogBodyKeys: ["sessions"],
-        sessionsArray: true,
+        catalogBodyKeys: ["hasMore", "nextCursor", "sessions"],
+        catalogEnvelopeValid: true,
         sessionCount: 3,
         token: "must-not-survive",
         sessions: [{ private: "must-not-survive" }],
@@ -127,11 +127,24 @@ describe("Saga production artifact integration", () => {
       artifactRenderer: true,
       healthOnline: true,
       authenticatedSessionCatalog: true,
-      catalogBodyKeys: ["sessions"],
+      catalogBodyKeys: ["hasMore", "nextCursor", "sessions"],
       sessionCount: 3,
       localFallback: { before: zero, during: zero, after: zero },
     });
     expect(JSON.stringify(proof)).not.toContain("must-not-survive");
+  });
+
+  test("uses the strict paged history envelope without the removed catalog IPC", async () => {
+    const [integrationSource, spikeSource] = await Promise.all([
+      readFile(join(import.meta.dir, "run-saga-production-artifact-integration.ts"), "utf8"),
+      readFile(join(import.meta.dir, "../spikes/desktop-session-library.ts"), "utf8"),
+    ]);
+    for (const source of [integrationSource, spikeSource]) {
+      expect(source).not.toMatch(/history\.catalog\s*\(/);
+      expect(source).toContain("history.page({ limit: 50 })");
+    }
+    expect(integrationSource).toContain("catalogEnvelopeValid");
+    expect(spikeSource).toContain("catalogEnvelopeValid");
   });
 
   test("contains no token discovery or Saga credential-file access", async () => {

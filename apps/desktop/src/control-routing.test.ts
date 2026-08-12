@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BoundedResponseTooLargeError,
   controlHttpBaseUrl,
+  readBoundedResponseText,
   resolveDesktopControlRoute,
   SAGA_INTEGRATION_OPT_IN,
   SAGA_PRODUCTION_CONTROL_URL,
@@ -102,5 +104,72 @@ describe("desktop control routing", () => {
         OVERSEER_SAGA_INTEGRATION_CONTROL_TOKEN: "integration-secret",
       }),
     ).toThrow("only available to a local app");
+  });
+
+  test("cancels a declared oversized response before reading its body", async () => {
+    let bodyReads = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        bodyReads += 1;
+        controller.enqueue(new Uint8Array([1]));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(body, {
+      headers: { "content-length": "11" },
+    });
+
+    await expect(readBoundedResponseText(response, 10)).rejects.toBeInstanceOf(
+      BoundedResponseTooLargeError,
+    );
+    expect(bodyReads).toBe(0);
+    expect(cancelled).toBeTrue();
+  });
+
+  test.each([
+    ["chunked", undefined],
+    ["misleading", "3"],
+  ])("cancels observed oversized %s response", async (_label, contentLength) => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(body, {
+      headers: contentLength === undefined ? undefined : { "content-length": contentLength },
+    });
+
+    await expect(readBoundedResponseText(response, 3)).rejects.toBeInstanceOf(
+      BoundedResponseTooLargeError,
+    );
+    expect(cancelled).toBeTrue();
+    expect(response.body?.locked).toBeFalse();
+  });
+
+  test("counts missing content length bytes and decodes exact valid UTF-8 JSON", async () => {
+    const value = JSON.stringify({ answerSdp: "v=0-✓" });
+    const bytes = new TextEncoder().encode(value);
+    const utf8PrefixLength = new TextEncoder().encode(
+      value.slice(0, value.indexOf("✓")),
+    ).byteLength;
+    const chunks = [bytes.slice(0, utf8PrefixLength + 1), bytes.slice(utf8PrefixLength + 1)];
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+    );
+
+    await expect(readBoundedResponseText(response, bytes.byteLength)).resolves.toBe(value);
+    expect(response.body?.locked).toBeFalse();
   });
 });

@@ -11,3 +11,17 @@ export function desktopDeliveryRoute(delivery: ClientDelivery): DesktopDeliveryR
       return "context";
   }
 }
+
+export function forwardStagedDesktopDelivery(options: {
+  deliveryRaw: string;
+  contextStaged: boolean;
+  pendingGeminiSessionRaw?: string;
+  send(raw: string): void;
+  clearPendingGeminiSession(): void;
+}): void {
+  if (options.contextStaged && options.pendingGeminiSessionRaw) {
+    options.send(options.pendingGeminiSessionRaw);
+    options.clearPendingGeminiSession();
+  }
+  options.send(options.deliveryRaw);
+}

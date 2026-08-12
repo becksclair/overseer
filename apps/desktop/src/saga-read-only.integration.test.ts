@@ -18,11 +18,30 @@ sagaTest("local desktop configuration reaches Saga through read-only endpoints",
   expect(health.status).toBe(200);
   expect(await health.json()).toEqual({ ok: true });
 
-  const sessions = await fetch(new URL("/v1/sessions", base), {
+  const sessions = await fetch(new URL("/v1/sessions?limit=50", base), {
     headers: { Authorization: `Bearer ${route.token}` },
     signal: AbortSignal.timeout(5_000),
   });
   expect(sessions.status).toBe(200);
-  const catalog = (await sessions.json()) as { sessions?: unknown };
-  expect(Array.isArray(catalog.sessions)).toBe(true);
+  const page = (await sessions.json()) as {
+    sessions?: unknown;
+    nextCursor?: unknown;
+    hasMore?: unknown;
+  };
+  expect(Array.isArray(page.sessions)).toBe(true);
+  expect(typeof page.hasMore).toBe("boolean");
+  expect(page.nextCursor === null || typeof page.nextCursor === "string").toBe(true);
+
+  const status = await fetch(new URL("/v1/sessions/status", base), {
+    headers: { Authorization: `Bearer ${route.token}` },
+    signal: AbortSignal.timeout(5_000),
+  });
+  expect(status.status).toBe(200);
+  expect(await status.json()).toMatchObject({
+    hasSessions: expect.any(Boolean),
+    hasOutstandingWork: expect.any(Boolean),
+    hasNonFinalizedDeletions: expect.any(Boolean),
+    deleteAllEligible: expect.any(Boolean),
+    deleteAllBlockers: expect.any(Array),
+  });
 });

@@ -11,7 +11,7 @@ import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
 import { DesktopGeminiCoordinator, GeminiContextSnapshotStage } from "./gemini-main-coordinator.ts";
 import { isCurrentControlRecord, permitsDesktopMedia } from "./desktop-host-policy.ts";
 import { installVoiceBubble } from "./voice-bubble-main.ts";
-import { desktopDeliveryRoute } from "./desktop-delivery-router.ts";
+import { desktopDeliveryRoute, forwardStagedDesktopDelivery } from "./desktop-delivery-router.ts";
 import {
   developmentRendererPage,
   permitsDevelopmentNavigation,
@@ -20,6 +20,8 @@ import { installCloseToTray } from "./desktop-window-lifecycle.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
+  BoundedResponseTooLargeError,
+  readBoundedResponseText,
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
 import {
@@ -1392,11 +1394,23 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         const identity = record.identity;
         if (!identity)
           throw new Error("Gemini context delivery arrived before control authentication");
+        let contextStaged = false;
         for (const delivery of deliveries) {
-          if (desktopDeliveryRoute(delivery) === "context")
+          if (desktopDeliveryRoute(delivery) === "context") {
             geminiContextStage.stage(event.sender.id, delivery, identity, record.clientId);
+            contextStaged = true;
+          }
         }
-        if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
+        if (!event.sender.isDestroyed())
+          forwardStagedDesktopDelivery({
+            deliveryRaw: raw,
+            contextStaged,
+            pendingGeminiSessionRaw: record.pendingGeminiSessionRaw,
+            send: (outgoingRaw) => event.sender.send("control-message", outgoingRaw),
+            clearPendingGeminiSession: () => {
+              record.pendingGeminiSessionRaw = undefined;
+            },
+          });
         return;
       }
       if (deliveryMessage.type === "client.delivery.receipt") {
@@ -1409,18 +1423,12 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           receipt.connectionEpoch !== record.identity.connectionEpoch
         )
           throw new Error("Gemini context delivery receipt is stale or mismatched");
-        let acknowledgedContext = false;
         try {
           geminiContextStage.validateReceipt(event.sender.id, receipt);
-          acknowledgedContext = true;
         } catch {
           // A receipt may acknowledge renderer-owned work-status delivery without a context snapshot.
         }
         if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
-        if (acknowledgedContext && record.pendingGeminiSessionRaw && !event.sender.isDestroyed()) {
-          event.sender.send("control-message", record.pendingGeminiSessionRaw);
-          record.pendingGeminiSessionRaw = undefined;
-        }
         return;
       }
     } catch (error) {
@@ -1750,7 +1758,33 @@ ipcMain.handle("devices-revoke", (_event, deviceId) => {
   });
 });
 
-ipcMain.handle("history-catalog", () => controlHttpRequest("/v1/sessions"));
+function sessionCatalogQuery(options: unknown): string {
+  if (options === undefined) return "?limit=50";
+  if (!options || typeof options !== "object") throw new Error("invalid session catalog options");
+  const value = options as { limit?: unknown; cursor?: unknown };
+  const limit = value.limit === undefined ? 50 : value.limit;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+    throw new Error("invalid session catalog limit");
+  if (value.cursor !== undefined && (typeof value.cursor !== "string" || !value.cursor))
+    throw new Error("invalid session catalog cursor");
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (value.cursor !== undefined) query.set("cursor", value.cursor);
+  return `?${query.toString()}`;
+}
+
+ipcMain.handle("history-catalog-page", (_event, options) => {
+  try {
+    return controlHttpRequest(`/v1/sessions${sessionCatalogQuery(options)}`);
+  } catch (error) {
+    return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
+  }
+});
+ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status"));
+ipcMain.handle("history-catalog-item", (_event, sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+});
 ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
   if (typeof clientId !== "string" || !clientId)
     return { available: false, reason: "invalid client id" };
@@ -1818,10 +1852,18 @@ ipcMain.handle("openai-create-call", async (event, sdp) => {
       reason: error instanceof Error ? error.message : "call creation failed",
     };
   }
-  const contentLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(contentLength) && contentLength > 1_000_000)
-    return { available: false, reason: "call response is too large" };
-  const text = await response.text();
+  let text;
+  try {
+    text = await readBoundedResponseText(response, 1_000_000);
+  } catch (error) {
+    return {
+      available: false,
+      reason:
+        error instanceof BoundedResponseTooLargeError
+          ? "call response is too large"
+          : "call response could not be read",
+    };
+  }
   if (!response.ok || text.length > 1_000_000)
     return {
       available: false,
