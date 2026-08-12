@@ -8,7 +8,7 @@ let generatedSelectId = 0;
 type SelectOption = { value: string; label: string; disabled: boolean };
 type SelectState = { value?: string; disabled: boolean; options: SelectOption[] };
 
-function readSelect(select: HTMLSelectElement): SelectState {
+export function readNativeSelectState(select: HTMLSelectElement): SelectState {
   return {
     value: select.value || undefined,
     disabled: select.disabled,
@@ -27,27 +27,32 @@ function selectLabel(select: HTMLSelectElement): string {
   return label?.textContent?.trim() || select.getAttribute("aria-label") || select.id || "Select";
 }
 
+export function observeNativeSelect(
+  source: HTMLSelectElement,
+  onState: (state: SelectState) => void,
+): () => void {
+  const refresh = () => onState(readNativeSelectState(source));
+  const observer = new MutationObserver(refresh);
+  observer.observe(source, {
+    attributes: true,
+    childList: true,
+    subtree: true,
+    attributeFilter: ["disabled", "label", "value"],
+  });
+  source.addEventListener("change", refresh);
+  source.addEventListener(REFRESH_EVENT, refresh);
+  return () => {
+    observer.disconnect();
+    source.removeEventListener("change", refresh);
+    source.removeEventListener(REFRESH_EVENT, refresh);
+  };
+}
+
 function EnhancedSelect({ source, triggerId }: { source: HTMLSelectElement; triggerId: string }) {
-  const [state, setState] = useState(() => readSelect(source));
+  const [state, setState] = useState(() => readNativeSelectState(source));
   const selectedValue = source.value || state.value;
 
-  useEffect(() => {
-    const refresh = () => setState(readSelect(source));
-    const observer = new MutationObserver(refresh);
-    observer.observe(source, {
-      attributes: true,
-      childList: true,
-      subtree: true,
-      attributeFilter: ["disabled", "label", "value"],
-    });
-    source.addEventListener("change", refresh);
-    source.addEventListener(REFRESH_EVENT, refresh);
-    return () => {
-      observer.disconnect();
-      source.removeEventListener("change", refresh);
-      source.removeEventListener(REFRESH_EVENT, refresh);
-    };
-  }, [source]);
+  useEffect(() => observeNativeSelect(source, setState), [source]);
 
   return (
     <Select
