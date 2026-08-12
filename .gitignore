@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.env
 .overseer/
 apps/android/android/.gradle/
 apps/android/android/app/build/

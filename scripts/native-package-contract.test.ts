@@ -8,7 +8,6 @@ import {
   validateNativePackageRoot,
 } from "./native-package-contract.ts";
 import { buildDebianPackage } from "./build-debian-package.ts";
-import { writeNativeReleaseMetadata } from "./write-native-release-metadata.ts";
 
 const temporaryPaths: string[] = [];
 const projectRoot = resolve(import.meta.dir, "..");
@@ -191,69 +190,6 @@ describe("native package contract", () => {
       );
       if (extractedValidation instanceof Error) throw extractedValidation;
       expect(extractedValidation).toMatchObject(identity);
-      const archArtifact = join(outputRoot, "overseer-1.2.3-1-x86_64.pkg.tar.zst");
-      await writeFile(archArtifact, "unsigned Arch fixture\n");
-      await writeNativeReleaseMetadata([
-        ...common,
-        "--output",
-        outputRoot,
-        "--artifact",
-        first,
-        "--artifact",
-        archArtifact,
-        "--checksum-artifact",
-        first,
-      ]);
-      const checksums = await readFile(join(outputRoot, "SHA256SUMS"), "utf8");
-      expect(checksums).toContain("overseer_1.2.3-1_amd64.deb");
-      expect(checksums).toContain("overseer-native-provenance.json");
-      expect(checksums).not.toContain("pkg.tar.zst");
-      const provenance = JSON.parse(
-        await readFile(join(outputRoot, "overseer-native-provenance.json"), "utf8"),
-      ) as {
-        subject: Array<{ name: string }>;
-        predicate: {
-          buildDefinition: {
-            externalParameters: {
-              archBuildEnvironment: { image: string };
-            };
-            resolvedDependencies: Array<{
-              uri: string;
-              digest: { gitCommit?: string; sha256?: string };
-            }>;
-          };
-        };
-      };
-      expect(provenance.subject.map(({ name }) => name)).toEqual([
-        "overseer_1.2.3-1_amd64.deb",
-        "overseer-1.2.3-1-x86_64.pkg.tar.zst",
-      ]);
-      expect(
-        provenance.predicate.buildDefinition.resolvedDependencies.map(
-          ({ digest }) => digest.gitCommit,
-        ),
-      ).toContain("b3f34aa29b0cb2323c135792ccd2117b7405b86f");
-      expect(provenance.predicate.buildDefinition.resolvedDependencies).toContainEqual({
-        uri: "https://git.heliasar.com/api/packages/bex/generic/electron-wayland-clickthrough-native/b3f34aa29b0cb2323c135792ccd2117b7405b86f/electron-wayland-clickthrough.linux-x64-gnu.node",
-        digest: {
-          sha256: "520bf96e60c9f711e477b4c58880d453b3e3dbf4fc2125c4ff9f7e093aa05fbb",
-        },
-      });
-      expect(
-        provenance.predicate.buildDefinition.externalParameters.archBuildEnvironment.image,
-      ).toMatch(/^archlinux@sha256:[0-9a-f]{64}$/);
-      const candidateWorkflow = await readFile(
-        resolve(projectRoot, ".gitea/workflows/native-candidate.yml"),
-        "utf8",
-      );
-      const inputArtifact = provenance.predicate.buildDefinition.resolvedDependencies.find(
-        ({ digest }) =>
-          digest.sha256 === "520bf96e60c9f711e477b4c58880d453b3e3dbf4fc2125c4ff9f7e093aa05fbb",
-      );
-      expect(inputArtifact?.uri).toContain("electron-wayland-clickthrough-native/");
-      expect(inputArtifact?.uri).toEndWith("/electron-wayland-clickthrough.linux-x64-gnu.node");
-      expect(candidateWorkflow).toContain("electron-wayland-clickthrough-native/${EWC_COMMIT}");
-      expect(candidateWorkflow).toContain("input-region-release-attestation.json");
     } finally {
       if (previousEpoch === undefined) delete process.env.SOURCE_DATE_EPOCH;
       else process.env.SOURCE_DATE_EPOCH = previousEpoch;

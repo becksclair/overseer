@@ -19,8 +19,8 @@
     "@overseer/ui": "workspace:*",
     "electron-wayland-clickthrough": "workspace:*",
     "qrcode": "1.5.4",
-    "react": "latest",
-    "react-dom": "latest",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
     "ws": "8.21.1"
   },
   "devDependencies": {
