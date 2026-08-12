@@ -12,7 +12,9 @@ import {
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   selectableVoiceSettingsSchema,
-  sessionCatalogSchema,
+  sessionCatalogPageSchema,
+  sessionCatalogCursorSchema,
+  sessionCatalogStatusSchema,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   taskSteerTranscriptTailSchema,
   voiceUpdateBatchSchema,
@@ -313,8 +315,60 @@ describe("owning-client delivery contract", () => {
 });
 
 describe("session catalog contract", () => {
+  test("strictly validates versioned cursors and status blockers", () => {
+    const oversizedSessionId = `session-${"x".repeat(1_500)}`;
+    const oversizedCursor = {
+      v: 1,
+      updatedAt: "2026-07-29T00:01:00.000Z",
+      sessionId: oversizedSessionId,
+    } as const;
+    const encodedOversizedCursor = Buffer.from(JSON.stringify(oversizedCursor)).toString(
+      "base64url",
+    );
+    expect(sessionCatalogCursorSchema.parse(oversizedCursor)).toEqual(oversizedCursor);
+    expect(
+      sessionCatalogPageSchema.parse({
+        sessions: [],
+        nextCursor: encodedOversizedCursor,
+        hasMore: true,
+      }),
+    ).toMatchObject({ nextCursor: encodedOversizedCursor, hasMore: true });
+    expect(
+      sessionCatalogCursorSchema.parse({
+        v: 1,
+        updatedAt: "2026-07-29T00:01:00.000Z",
+        sessionId: "voice-1",
+      }),
+    ).toEqual({ v: 1, updatedAt: "2026-07-29T00:01:00.000Z", sessionId: "voice-1" });
+    for (const cursor of [
+      { v: 2, updatedAt: "2026-07-29T00:01:00.000Z", sessionId: "voice-1" },
+      { v: 1, updatedAt: "2026-07-29T01:01:00+01:00", sessionId: "voice-1" },
+      { v: 1, updatedAt: "2026-07-29T00:01:00.000Z", sessionId: "" },
+      { v: 1, updatedAt: "2026-07-29T00:01:00.000Z", sessionId: "voice-1", deviceId: "secret" },
+    ])
+      expect(() => sessionCatalogCursorSchema.parse(cursor)).toThrow();
+    expect(
+      sessionCatalogStatusSchema.parse({
+        hasSessions: false,
+        hasOutstandingWork: false,
+        hasNonFinalizedDeletions: false,
+        deleteAllEligible: false,
+        deleteAllBlockers: ["empty_catalog"],
+      }),
+    ).toMatchObject({ deleteAllEligible: false });
+    expect(() =>
+      sessionCatalogStatusSchema.parse({
+        hasSessions: true,
+        hasOutstandingWork: false,
+        hasNonFinalizedDeletions: false,
+        deleteAllEligible: false,
+        deleteAllBlockers: ["empty_catalog"],
+      }),
+    ).toThrow();
+  });
+
   test("accepts only bounded lifecycle metadata without provider or thread secrets", () => {
-    const value = sessionCatalogSchema.parse({
+    const value = sessionCatalogPageSchema.parse({
       sessions: [
         {
           sessionId: "voice-1",
@@ -337,16 +391,22 @@ describe("session catalog contract", () => {
           },
         },
       ],
+      nextCursor: null,
+      hasMore: false,
     });
-    expect(sessionCatalogSchema.parse(value)).toEqual(value);
+    expect(sessionCatalogPageSchema.parse(value)).toEqual(value);
     expect(() =>
-      sessionCatalogSchema.parse({
+      sessionCatalogPageSchema.parse({
         sessions: [{ ...value.sessions[0], opencodeSessionId: "must-not-cross" }],
+        nextCursor: null,
+        hasMore: false,
       }),
     ).toThrow();
     expect(() =>
-      sessionCatalogSchema.parse({
+      sessionCatalogPageSchema.parse({
         sessions: [{ ...value.sessions[0], providerFrame: { raw: true } }],
+        nextCursor: null,
+        hasMore: false,
       }),
     ).toThrow();
   });

@@ -29,6 +29,11 @@ import {
   androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
   androidDeviceListResponseSchema,
+  SESSION_CATALOG_DEFAULT_LIMIT,
+  SESSION_CATALOG_MAX_LIMIT,
+  sessionCatalogCursorSchema,
+  sessionCatalogPageSchema,
+  sessionCatalogStatusSchema,
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
@@ -161,6 +166,91 @@ const errorCode = (error: unknown) =>
   typeof error === "object" && error !== null && "code" in error
     ? String((error as { code: unknown }).code)
     : "invalid_request";
+
+const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
+class RequestBodyTooLarge extends Error {}
+
+async function readBoundedRequestBody(request: Request, maxBytes: number): Promise<string> {
+  const declaredLength = request.headers.get("content-length");
+  if (declaredLength !== null && Number(declaredLength) > maxBytes) {
+    await request.body?.cancel().catch(() => {});
+    throw new RequestBodyTooLarge("Request body is too large");
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel("Request body is too large");
+        } catch {
+          /* release the lock below even if cancellation races the producer */
+        }
+        throw new RequestBodyTooLarge("Request body is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function sessionCatalogLimit(url: URL): number {
+  const values = url.searchParams.getAll("limit");
+  if (values.length > 1) throw new Error("limit must be specified at most once");
+  const value = values[0];
+  if (value === undefined) return SESSION_CATALOG_DEFAULT_LIMIT;
+  if (!/^[1-9][0-9]*$/.test(value)) throw new Error("limit must be a strict positive integer");
+  const limit = Number(value);
+  if (!Number.isSafeInteger(limit) || limit > SESSION_CATALOG_MAX_LIMIT)
+    throw new Error(`limit must be between 1 and ${SESSION_CATALOG_MAX_LIMIT}`);
+  return limit;
+}
+
+function decodeSessionCatalogCursor(
+  value: string | null,
+): ReturnType<typeof sessionCatalogCursorSchema.parse> | null {
+  if (value === null) return null;
+  if (
+    value.length === 0 ||
+    !/^[A-Za-z0-9_-]+$/.test(value) ||
+    Buffer.from(value, "base64url").toString("base64url") !== value
+  )
+    throw new Error("cursor is malformed");
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(value, "base64url"));
+  } catch {
+    throw new Error("cursor is malformed");
+  }
+  try {
+    const candidate = JSON.parse(decoded) as unknown;
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Object.keys(candidate).join(",") !== "v,updatedAt,sessionId"
+    )
+      throw new Error("cursor fields are not canonical");
+    const parsed = sessionCatalogCursorSchema.parse(candidate);
+    if (JSON.stringify(parsed) !== decoded) throw new Error("cursor is not canonical");
+    return parsed;
+  } catch {
+    throw new Error("cursor is malformed");
+  }
+}
 
 function principal(value: boolean | AuthPrincipal): AuthPrincipal | undefined {
   if (value === true) return { kind: "admin" };
@@ -514,12 +604,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Administrator authorization required", 403);
         return revokeAndroidDevice(deviceId);
       }
-      if (url.pathname === "/v1/sessions" && request.method === "GET")
-        return json(
-          ledger.sessionCatalog(
-            authenticated.kind === "device" ? authenticated.deviceId : undefined,
-          ),
-        );
+      const catalogDeviceId = authenticated.kind === "device" ? authenticated.deviceId : undefined;
+      if (url.pathname === "/v1/sessions/status" && request.method === "GET")
+        return json(sessionCatalogStatusSchema.parse(ledger.sessionCatalogStatus(catalogDeviceId)));
+      if (url.pathname === "/v1/sessions" && request.method === "GET") {
+        try {
+          const limit = sessionCatalogLimit(url);
+          const cursors = url.searchParams.getAll("cursor");
+          if (cursors.length > 1) throw new Error("cursor must be specified at most once");
+          const after = decodeSessionCatalogCursor(cursors[0] ?? null);
+          return json(
+            sessionCatalogPageSchema.parse(
+              ledger.sessionCatalogPage(catalogDeviceId, { limit, after }),
+            ),
+          );
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      const catalogSessionMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)$/);
+      if (catalogSessionMatch && request.method === "GET") {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(catalogSessionMatch[1] ?? "");
+        } catch {
+          return errorResponse("not_found", "Session not found", 404);
+        }
+        const session = ledger.sessionCatalogSession(catalogDeviceId, sessionId);
+        return session ? json(session) : errorResponse("not_found", "Session not found", 404);
+      }
       if (url.pathname === "/v1/acceptance/production-coding-leases") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Administrator authorization required", 403);
@@ -730,11 +843,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (url.pathname === "/v1/openai/calls" && request.method === "POST") {
         if (!options.createOpenAiCall)
           return errorResponse("unavailable", "OpenAI signaling is unavailable", 503);
-        const declaredLength = Number(request.headers.get("content-length") ?? "0");
-        if (declaredLength > 1_100_000)
-          return errorResponse("invalid_request", "OpenAI call request is too large", 413);
         try {
-          const body = (await request.json()) as Record<string, unknown>;
+          const body = JSON.parse(
+            await readBoundedRequestBody(request, OPENAI_CALL_BODY_MAX_BYTES),
+          ) as Record<string, unknown>;
           if (
             typeof body.sessionId !== "string" ||
             !body.sessionId ||
@@ -764,6 +876,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }),
           );
         } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", "OpenAI call request is too large", 413);
           return errorResponse("invalid_request", safeMessage(error));
         }
       }

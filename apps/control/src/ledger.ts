@@ -10,8 +10,6 @@ import {
 import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
   DEFAULT_VOICE_SETTINGS,
-  ANDROID_ENROLLMENT_TTL_MS,
-  ANDROID_ENROLLMENT_VERSION,
   CLIENT_DELIVERY_LIMITS,
   CLIENT_DELIVERY_SCHEMA_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
@@ -39,7 +37,11 @@ import {
   deletionPreviewRequestSchema,
   deletionPreviewResponseSchema,
   deletionOperationSchema,
-  sessionCatalogSchema,
+  SESSION_CATALOG_DEFAULT_LIMIT,
+  SESSION_CATALOG_MAX_LIMIT,
+  sessionCatalogCursorSchema,
+  sessionCatalogPageSchema,
+  sessionCatalogStatusSchema,
   lateOutcomeCandidateCreateSchema,
   lateOutcomeCandidateSchema,
   lateOutcomeExplicitRetrievalRequestSchema,
@@ -84,7 +86,10 @@ import {
   type EventEnvelope,
   type Provider,
   type SessionOwner,
-  type SessionCatalog,
+  type SessionCatalogCursor,
+  type SessionCatalogItem,
+  type SessionCatalogPage,
+  type SessionCatalogStatus,
   type WorkerReportSubmission,
   type AndroidEnrollmentExchange,
   type AndroidEnrollmentTicketRequest,
@@ -95,8 +100,9 @@ import {
   latestSessionOwner,
   pendingTaskRequest as projectPendingTaskRequest,
 } from "./ledger-projections.ts";
+import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 23;
+const SCHEMA_VERSION = 24;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -107,6 +113,9 @@ const LATE_OUTCOME_DECISION_REASONS = [
   "unlinked",
   "relevance_not_direct",
 ] as const satisfies readonly LateOutcomeDecisionReason[];
+
+const encodeSessionCatalogCursor = (cursor: SessionCatalogCursor): string =>
+  Buffer.from(JSON.stringify(sessionCatalogCursorSchema.parse(cursor))).toString("base64url");
 
 export type { DefaultSettingsRecord, SessionSettingsRecord, SettingsApplyState };
 
@@ -304,14 +313,6 @@ type SessionCatalogDeletionRow = {
   verified_count: number;
   failed_count: number;
   indeterminate_count: number;
-};
-
-type AndroidDeviceRow = {
-  device_id: string;
-  display_name: string;
-  status: "active" | "revoked";
-  created_at: string;
-  revoked_at: string | null;
 };
 
 export type OperatorBinding = {
@@ -720,20 +721,6 @@ function verifierMatches(expected: string, actual: string): boolean {
   );
 }
 
-function androidCredentialVerifier(value: string): string {
-  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
-}
-
-function androidDevice(row: AndroidDeviceRow): EnrolledAndroidDevice {
-  return {
-    deviceId: row.device_id,
-    displayName: row.display_name,
-    status: row.status,
-    createdAt: row.created_at,
-    ...(row.revoked_at ? { revokedAt: row.revoked_at } : {}),
-  };
-}
-
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
@@ -751,6 +738,7 @@ export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
   readonly #personas: PersonaRegistry;
+  readonly #androidEnrollment: AndroidEnrollmentLedger;
 
   constructor(
     path: string,
@@ -762,6 +750,9 @@ export class Ledger {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.database = new Database(path, { create: true, strict: true });
     if (path !== ":memory:") chmodSync(path, 0o600);
+    this.#androidEnrollment = new AndroidEnrollmentLedger(this.database, (operation) =>
+      this.transaction(operation),
+    );
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -883,7 +874,7 @@ export class Ledger {
     if (version < 12) this.migrateCoordinatorReports();
     if (version < 13) this.migrateLateOutcomes();
     if (version < 14) this.migrateConfirmedDeletion();
-    if (version < 15) this.migrateAndroidEnrollment();
+    if (version < 15) this.#androidEnrollment.migrateAndroidEnrollment();
     if (version < 16) this.migrateAndroidSessionOwnership();
     if (version < 17) this.migrateClientDelivery();
     if (version < 18) this.migrateCoordinatorReportDeliveryAttempts();
@@ -892,6 +883,17 @@ export class Ledger {
     if (version < 21) this.migrateAttachments();
     if (version < 22) this.migratePersonas();
     if (version < 23) this.migrateLedgerProjections();
+    if (version < 24) this.migrateSessionCatalogIndex();
+  }
+
+  private migrateSessionCatalogIndex(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE INDEX IF NOT EXISTS sessions_android_device_updated_session
+          ON sessions(android_device_id, updated_at DESC, session_id DESC);
+        PRAGMA user_version = 24;
+      `);
+    });
   }
 
   private migrateLedgerProjections(): void {
@@ -1163,32 +1165,6 @@ export class Ledger {
         CREATE INDEX IF NOT EXISTS sessions_android_device_id
           ON sessions(android_device_id, updated_at DESC);
         PRAGMA user_version = 16;
-      `);
-    });
-  }
-
-  private migrateAndroidEnrollment(): void {
-    this.transaction(() => {
-      this.database.exec(`
-        CREATE TABLE IF NOT EXISTS android_enrollment_tickets (
-          ticket_hash TEXT PRIMARY KEY,
-          origin TEXT NOT NULL,
-          display_name TEXT NOT NULL,
-          expires_at INTEGER NOT NULL,
-          consumed_at TEXT,
-          created_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS android_devices (
-          device_id TEXT PRIMARY KEY,
-          display_name TEXT NOT NULL,
-          credential_hash TEXT NOT NULL UNIQUE,
-          status TEXT NOT NULL CHECK (status IN ('active','revoked')),
-          created_at TEXT NOT NULL,
-          revoked_at TEXT
-        ) STRICT;
-        CREATE INDEX IF NOT EXISTS android_devices_status
-          ON android_devices(status, device_id);
-        PRAGMA user_version = 15;
       `);
     });
   }
@@ -1735,123 +1711,23 @@ export class Ledger {
     request: AndroidEnrollmentTicketRequest,
     now = Date.now(),
   ): { payload: string; expiresAt: string } {
-    const ticket = randomBytes(32).toString("base64url");
-    const expiresAtMs = now + ANDROID_ENROLLMENT_TTL_MS;
-    const expiresAt = new Date(expiresAtMs).toISOString();
-    const createdAt = new Date(now).toISOString();
-    this.database
-      .query(`
-        INSERT INTO android_enrollment_tickets (
-          ticket_hash, origin, display_name, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?)
-      `)
-      .run(
-        androidCredentialVerifier(ticket),
-        request.origin,
-        request.displayName,
-        expiresAtMs,
-        createdAt,
-      );
-    return {
-      payload: JSON.stringify({
-        version: ANDROID_ENROLLMENT_VERSION,
-        origin: request.origin,
-        displayName: request.displayName,
-        ticket,
-        expiresAt,
-      }),
-      expiresAt,
-    };
+    return this.#androidEnrollment.createAndroidEnrollmentTicket(request, now);
   }
 
   enrollAndroidDevice(request: AndroidEnrollmentExchange, now = Date.now()): EnrolledAndroidDevice {
-    return this.transaction(() => {
-      const ticketHash = androidCredentialVerifier(request.ticket);
-      const ticket = this.database
-        .query<{ display_name: string; expires_at: number; consumed_at: string | null }, [string]>(`
-          SELECT display_name, expires_at, consumed_at
-          FROM android_enrollment_tickets
-          WHERE ticket_hash = ?
-        `)
-        .get(ticketHash);
-      if (!ticket || ticket.consumed_at !== null || ticket.expires_at < now)
-        throw new Error("Enrollment ticket is invalid, expired, or already used");
-      if (ticket.display_name !== request.displayName)
-        throw new Error("Enrollment display name does not match the ticket");
-      const createdAt = new Date(now).toISOString();
-      this.database
-        .query(`
-          INSERT INTO android_devices (
-            device_id, display_name, credential_hash, status, created_at
-          ) VALUES (?, ?, ?, 'active', ?)
-        `)
-        .run(
-          request.deviceId,
-          request.displayName,
-          androidCredentialVerifier(request.credential),
-          createdAt,
-        );
-      const consumed = this.database
-        .query(`
-          UPDATE android_enrollment_tickets
-          SET consumed_at = ?
-          WHERE ticket_hash = ? AND consumed_at IS NULL AND expires_at >= ?
-        `)
-        .run(createdAt, ticketHash, now);
-      if (consumed.changes !== 1) throw new Error("Enrollment ticket was consumed concurrently");
-      return {
-        deviceId: request.deviceId,
-        displayName: request.displayName,
-        status: "active",
-        createdAt,
-      };
-    });
+    return this.#androidEnrollment.enrollAndroidDevice(request, now);
   }
 
   authenticateAndroidDevice(credential: string): EnrolledAndroidDevice | undefined {
-    if (!credential) return undefined;
-    const row = this.database
-      .query<AndroidDeviceRow, [string]>(`
-        SELECT device_id, display_name, status, created_at, revoked_at
-        FROM android_devices
-        WHERE credential_hash = ? AND status = 'active'
-      `)
-      .get(androidCredentialVerifier(credential));
-    return row ? androidDevice(row) : undefined;
+    return this.#androidEnrollment.authenticateAndroidDevice(credential);
   }
 
   androidDevices(): EnrolledAndroidDevice[] {
-    return this.database
-      .query<AndroidDeviceRow, []>(`
-        SELECT device_id, display_name, status, created_at, revoked_at
-        FROM android_devices
-        ORDER BY created_at DESC, device_id DESC
-      `)
-      .all()
-      .map(androidDevice);
+    return this.#androidEnrollment.androidDevices();
   }
 
   revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
-    const revokedAt = new Date(now).toISOString();
-    const changed = this.database
-      .query(`
-        UPDATE android_devices
-        SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?)
-        WHERE device_id = ? AND status = 'active'
-      `)
-      .run(revokedAt, deviceId);
-    const row = this.database
-      .query<AndroidDeviceRow, [string]>(`
-        SELECT device_id, display_name, status, created_at, revoked_at
-        FROM android_devices WHERE device_id = ?
-      `)
-      .get(deviceId);
-    if (!row) throw new Error(`Unknown Android device ${deviceId}`);
-    if (changed.changes === 0 && row.status !== "revoked")
-      throw new Error(`Unable to revoke Android device ${deviceId}`);
-    return androidDevice(
-      row.status === "revoked" ? row : { ...row, status: "revoked", revoked_at: revokedAt },
-    );
+    return this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
   }
 
   operatorSettling(): boolean {
@@ -2139,9 +2015,25 @@ export class Ledger {
     );
   }
 
-  sessionCatalog(androidDeviceId?: string): SessionCatalog {
+  sessionCatalogPage(
+    androidDeviceId: string | undefined,
+    options: { limit?: number; after?: SessionCatalogCursor | null },
+  ): SessionCatalogPage {
+    const limit = options.limit ?? SESSION_CATALOG_DEFAULT_LIMIT;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > SESSION_CATALOG_MAX_LIMIT)
+      throw new Error(
+        `Session catalog limit must be an integer between 1 and ${SESSION_CATALOG_MAX_LIMIT}`,
+      );
+    const after = options.after === undefined ? null : options.after;
+    if (after !== null) sessionCatalogCursorSchema.parse(after);
+    const scope =
+      androidDeviceId === undefined ? "s.android_device_id IS NULL" : "s.android_device_id = ?";
+    const params: Array<string | number> = androidDeviceId === undefined ? [] : [androidDeviceId];
+    const afterClause = after === null ? "" : " AND (s.updated_at, s.session_id) < (?, ?)";
+    if (after !== null) params.push(after.updatedAt, after.sessionId);
+    params.push(limit + 1);
     const rows = this.database
-      .query<SessionCatalogRow, [string | null, string | null]>(`
+      .query<SessionCatalogRow, Array<string | number>>(`
         SELECT s.session_id, s.provider, s.created_at, s.updated_at,
                s.last_event_sequence, b.thread_generation, b.context_epoch,
                b.context_start_sequence, p.persona_id, p.persona_revision,
@@ -2150,29 +2042,76 @@ export class Ledger {
         JOIN operator_thread_bindings b
           ON b.voice_session_id = s.session_id AND b.status = 'active'
         JOIN session_persona_snapshots p ON p.session_id = s.session_id
-        WHERE (? IS NULL AND s.android_device_id IS NULL)
-           OR s.android_device_id = ?
+        WHERE ${scope}${afterClause}
         ORDER BY s.updated_at DESC, s.session_id DESC
+        LIMIT ?
       `)
-      .all(androidDeviceId ?? null, androidDeviceId ?? null);
-    const deletionRows = this.database
-      .query<SessionCatalogDeletionRow, []>(`
-          SELECT s.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
-                 d.state, d.session_count, d.target_count, d.verified_count,
-                 d.failed_count, d.indeterminate_count
-          FROM deletion_operation_sessions s
-          JOIN deletion_operations d
-            ON d.deletion_operation_id = s.deletion_operation_id
-          WHERE d.state <> 'finalized'
-          ORDER BY d.updated_at DESC, d.deletion_operation_id DESC
+      .all(...params);
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const sessions = this.decorateSessionCatalogRows(pageRows);
+    const last = pageRows.at(-1);
+    return sessionCatalogPageSchema.parse({
+      sessions,
+      nextCursor:
+        hasMore && last
+          ? encodeSessionCatalogCursor({
+              v: 1,
+              updatedAt: last.updated_at,
+              sessionId: last.session_id,
+            })
+          : null,
+      hasMore,
+    });
+  }
+
+  sessionCatalogSession(
+    androidDeviceId: string | undefined,
+    sessionId: string,
+  ): SessionCatalogItem | null {
+    const scope =
+      androidDeviceId === undefined ? "s.android_device_id IS NULL" : "s.android_device_id = ?";
+    const params: Array<string> =
+      androidDeviceId === undefined ? [sessionId] : [androidDeviceId, sessionId];
+    const row = this.database
+      .query<SessionCatalogRow, Array<string>>(`
+        SELECT s.session_id, s.provider, s.created_at, s.updated_at,
+               s.last_event_sequence, b.thread_generation, b.context_epoch,
+               b.context_start_sequence, p.persona_id, p.persona_revision,
+               json_extract(p.snapshot_json, '$.displayName') AS persona_display_name
+        FROM sessions s
+        JOIN operator_thread_bindings b
+          ON b.voice_session_id = s.session_id AND b.status = 'active'
+        JOIN session_persona_snapshots p ON p.session_id = s.session_id
+        WHERE ${scope} AND s.session_id = ?
+        LIMIT 1
       `)
-      .all();
-    const deletions = new Map<string, SessionCatalogDeletionRow>();
-    for (const row of deletionRows)
-      if (!deletions.has(row.session_id)) deletions.set(row.session_id, row);
-    const blocked = new Set(
+      .get(...params);
+    return row ? (this.decorateSessionCatalogRows([row])[0] ?? null) : null;
+  }
+
+  sessionCatalogStatus(androidDeviceId: string | undefined): SessionCatalogStatus {
+    const scope =
+      androidDeviceId === undefined ? "s.android_device_id IS NULL" : "s.android_device_id = ?";
+    const scopeParams: Array<string> = androidDeviceId === undefined ? [] : [androidDeviceId];
+    const visibleCte = `
+      WITH visible(session_id) AS (
+        SELECT s.session_id
+        FROM sessions s
+        JOIN operator_thread_bindings b
+          ON b.voice_session_id = s.session_id AND b.status = 'active'
+        JOIN session_persona_snapshots p ON p.session_id = s.session_id
+        WHERE ${scope}
+      )`;
+    const hasSessions =
       this.database
-        .query<{ session_id: string }, []>(`
+        .query<{ found: number }, Array<string>>(`${visibleCte}
+        SELECT 1 AS found FROM visible LIMIT 1`)
+        .get(...scopeParams) !== null;
+    let hasOutstandingWork =
+      this.database
+        .query<{ found: number }, Array<string>>(`${visibleCte}
+        SELECT 1 AS found FROM (
           SELECT session_id FROM task_dispatches
             WHERE state IN ('pending','dispatching','active','indeterminate')
           UNION SELECT session_id FROM operator_actions
@@ -2194,35 +2133,126 @@ export class Ledger {
             LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
             WHERE r.delivery_state = 'pending' AND d.report_id IS NULL
           UNION SELECT session_id FROM voice_session_settings WHERE apply_state = 'pending'
+        ) outstanding JOIN visible USING (session_id) LIMIT 1`)
+        .get(...scopeParams) !== null;
+    if (this.operatorSettling()) {
+      const settlingSessionId = this.operatorSettlingSessionId();
+      hasOutstandingWork = settlingSessionId
+        ? hasOutstandingWork || this.sessionExists(androidDeviceId, settlingSessionId)
+        : hasOutstandingWork || hasSessions;
+    }
+    const hasNonFinalizedDeletions =
+      this.database
+        .query<{ found: number }, Array<string>>(`${visibleCte}
+        SELECT 1 AS found
+        FROM deletion_operation_sessions ds
+        JOIN deletion_operations d ON d.deletion_operation_id = ds.deletion_operation_id
+        JOIN visible USING (session_id)
+        WHERE d.state <> 'finalized' LIMIT 1`)
+        .get(...scopeParams) !== null;
+    const deleteAllBlockers = [
+      ...(!hasSessions ? (["empty_catalog"] as const) : []),
+      ...(hasOutstandingWork ? (["outstanding_work"] as const) : []),
+      ...(hasNonFinalizedDeletions ? (["non_finalized_deletion"] as const) : []),
+    ];
+    return sessionCatalogStatusSchema.parse({
+      hasSessions,
+      hasOutstandingWork,
+      hasNonFinalizedDeletions,
+      deleteAllEligible: deleteAllBlockers.length === 0,
+      deleteAllBlockers,
+    });
+  }
+
+  sessionExists(androidDeviceId: string | undefined, sessionId: string): boolean {
+    const row =
+      androidDeviceId === undefined
+        ? this.database
+            .query<{ found: number }, [string]>(
+              "SELECT 1 AS found FROM sessions WHERE android_device_id IS NULL AND session_id = ? LIMIT 1",
+            )
+            .get(sessionId)
+        : this.database
+            .query<{ found: number }, [string, string]>(
+              "SELECT 1 AS found FROM sessions WHERE android_device_id = ? AND session_id = ? LIMIT 1",
+            )
+            .get(androidDeviceId, sessionId);
+    return row !== null;
+  }
+
+  private decorateSessionCatalogRows(rows: SessionCatalogRow[]): SessionCatalogItem[] {
+    if (rows.length === 0) return [];
+    const ids = rows.map((row) => row.session_id);
+    const placeholders = ids.map(() => "?").join(",");
+    const deletionRows = this.database
+      .query<SessionCatalogDeletionRow, string[]>(`
+        SELECT ds.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
+               d.state, d.session_count, d.target_count, d.verified_count,
+               d.failed_count, d.indeterminate_count
+        FROM deletion_operation_sessions ds
+        JOIN deletion_operations d ON d.deletion_operation_id = ds.deletion_operation_id
+        WHERE d.state <> 'finalized' AND ds.session_id IN (${placeholders})
+        ORDER BY d.updated_at DESC, d.deletion_operation_id DESC
+      `)
+      .all(...ids);
+    const deletions = new Map<string, SessionCatalogDeletionRow>();
+    for (const row of deletionRows)
+      if (!deletions.has(row.session_id)) deletions.set(row.session_id, row);
+    const blocked = new Set(
+      this.database
+        .query<{ session_id: string }, string[]>(`
+          SELECT session_id FROM task_dispatches
+            WHERE state IN ('pending','dispatching','active','indeterminate') AND session_id IN (${placeholders})
+          UNION SELECT session_id FROM operator_actions
+            WHERE state IN ('pending','dispatching','indeterminate') AND session_id IN (${placeholders})
+          UNION SELECT session_id FROM delegation_steers
+            WHERE state IN ('pending','dispatching','indeterminate') AND session_id IN (${placeholders})
+          UNION SELECT session_id FROM delegations d
+            WHERE d.session_id IN (${placeholders}) AND (
+              d.callback_state IN ('waiting_terminal','sending','indeterminate')
+              OR (d.callback_state = 'eligible' AND NOT EXISTS (
+                SELECT 1 FROM late_outcome_candidates c
+                WHERE c.session_id = d.session_id
+                  AND c.delegation_id = d.delegation_id
+                  AND c.task_id = d.task_id
+              ))
+            )
+          UNION SELECT session_id FROM coordinator_worker_tasks
+            WHERE state = 'active' AND session_id IN (${placeholders})
+          UNION SELECT t.session_id
+            FROM coordinator_worker_reports r
+            JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+            LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+            WHERE r.delivery_state = 'pending' AND d.report_id IS NULL AND t.session_id IN (${placeholders})
+          UNION SELECT session_id FROM voice_session_settings
+            WHERE apply_state = 'pending' AND session_id IN (${placeholders})
         `)
-        .all()
+        .all(...Array.from({ length: 7 }, () => ids).flat())
         .map((row) => row.session_id),
     );
     if (this.operatorSettling()) {
       const settlingSessionId = this.operatorSettlingSessionId();
-      if (settlingSessionId) blocked.add(settlingSessionId);
-      else for (const row of rows) blocked.add(row.session_id);
+      if (settlingSessionId && ids.includes(settlingSessionId)) blocked.add(settlingSessionId);
+      else if (!settlingSessionId) for (const id of ids) blocked.add(id);
     }
-    const sessions = rows.map((row) => {
+    return rows.map((row) => {
       const deletion = deletions.get(row.session_id);
-      return Object.assign(
-        {
-          sessionId: row.session_id,
-          provider: row.provider,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-          lastSequence: row.last_event_sequence,
-          threadGeneration: row.thread_generation,
-          contextEpoch: row.context_epoch,
-          contextStartSequence: row.context_start_sequence,
-          hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
-          persona: {
-            id: row.persona_id,
-            revision: row.persona_revision,
-            displayName: row.persona_display_name,
-          },
+      return {
+        sessionId: row.session_id,
+        provider: row.provider,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        lastSequence: row.last_event_sequence,
+        threadGeneration: row.thread_generation,
+        contextEpoch: row.context_epoch,
+        contextStartSequence: row.context_start_sequence,
+        hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+        persona: {
+          id: row.persona_id,
+          revision: row.persona_revision,
+          displayName: row.persona_display_name,
         },
-        deletion
+        ...(deletion
           ? {
               deletion: {
                 deletionOperationId: deletion.deletion_operation_id,
@@ -2245,10 +2275,9 @@ export class Ledger {
                 },
               },
             }
-          : {},
-      );
+          : {}),
+      };
     });
-    return sessionCatalogSchema.parse({ sessions });
   }
 
   createDeletionPreview(

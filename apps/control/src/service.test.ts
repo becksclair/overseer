@@ -326,6 +326,36 @@ describe("control service", () => {
       expect(end.status).toBe(200);
       expect(await end.json()).toEqual({ closed: true });
       expect(ended).toEqual([{ sessionId: "session-1", connectionEpoch: 2 }]);
+
+      const oversizedJson = JSON.stringify({
+        sessionId: "session-1",
+        connectionEpoch: 2,
+        sdp: `v=0\r\n${"x".repeat(1_100_000)}`,
+      });
+      const streamedBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const bytes = new TextEncoder().encode(oversizedJson);
+          controller.enqueue(bytes.subarray(0, 32));
+          controller.enqueue(bytes.subarray(32));
+          controller.close();
+        },
+      });
+      const streamed = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: streamedBody,
+        // Bun's fetch requires the explicit streaming opt-in for a ReadableStream body.
+        duplex: "half",
+      } as RequestInit & { duplex: "half" });
+      expect(streamed.status).toBe(413);
+      expect(requests).toHaveLength(1);
+
+      const malformed = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+        body: "{not-json",
+      });
+      expect(malformed.status).toBe(400);
     } finally {
       await service.close();
     }
@@ -555,7 +585,7 @@ describe("control service", () => {
       const catalogAfter = await fetch(`http://127.0.0.1:${service.port}/v1/sessions`, {
         headers,
       });
-      expect(await catalogAfter.json()).toEqual({ sessions: [] });
+      expect(await catalogAfter.json()).toEqual({ sessions: [], nextCursor: null, hasMore: false });
       inbox.socket.close();
     } finally {
       await service.close();
@@ -641,7 +671,7 @@ describe("control service", () => {
         await (
           await fetch(`${base}/sessions`, { headers: { Authorization: "Bearer test" } })
         ).json(),
-      ).toEqual({ sessions: [] });
+      ).toEqual({ sessions: [], nextCursor: null, hasMore: false });
     } finally {
       await service.close();
       ledger.close();
@@ -738,7 +768,7 @@ describe("control service", () => {
             headers: { authorization: "Bearer device-a" },
           })
         ).json(),
-      ).toEqual({ sessions: [] });
+      ).toEqual({ sessions: [], nextCursor: null, hasMore: false });
     } finally {
       await service.close();
       ledger.close();
@@ -1800,6 +1830,8 @@ describe("control service", () => {
       });
       expect(await (await fetch(`${base}/v1/sessions`, { headers })).json()).toEqual({
         sessions: [],
+        nextCursor: null,
+        hasMore: false,
       });
       const otherCatalog = await fetch(`${base}/v1/sessions`, {
         headers: { authorization: "Bearer device-b" },
@@ -1883,6 +1915,188 @@ describe("control service", () => {
         outcome: { status: "succeeded", reset: { openCodeSessionId: "opencode-2" } },
       });
       inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("serves bounded keyset pages, strict cursor errors, status, and scoped exact lookup", async () => {
+    const ledger = new Ledger(":memory:");
+    for (const sessionId of ["tie-a", "tie-b", "tie-c"])
+      ledger.startSessionConnection(sessionId, "openai", "desktop", sessionBinding(sessionId));
+    ledger.startSessionConnection(
+      "owned-a",
+      "openai",
+      "android",
+      sessionBinding("owned-a"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-a",
+    );
+    ledger.startSessionConnection(
+      "owned-b",
+      "openai",
+      "android",
+      sessionBinding("owned-b"),
+      DEFAULT_VOICE_SETTINGS,
+      "device-b",
+    );
+    ledger.database
+      .query("UPDATE sessions SET updated_at = ? WHERE session_id IN ('tie-a','tie-b','tie-c')")
+      .run("2026-08-12T00:00:00.000Z");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === "Bearer device-a") return { kind: "device", deviceId: "device-a" };
+        if (token === "Bearer device-b") return { kind: "device", deviceId: "device-b" };
+        if (token === "Bearer admin") return { kind: "admin" };
+        return false;
+      },
+    });
+    try {
+      const base = `http://127.0.0.1:${service.port}`;
+      const first = await fetch(`${base}/v1/sessions?limit=1`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(first.status).toBe(200);
+      const firstPage = (await first.json()) as {
+        sessions: Array<{ sessionId: string }>;
+        nextCursor: string | null;
+        hasMore: boolean;
+      };
+      expect(firstPage.sessions.map(({ sessionId }) => sessionId)).toEqual(["tie-c"]);
+      expect(firstPage.hasMore).toBeTrue();
+      const middle = await fetch(`${base}/v1/sessions?limit=1&cursor=${firstPage.nextCursor}`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(
+        (await middle.json()).sessions.map(({ sessionId }: { sessionId: string }) => sessionId),
+      ).toEqual(["tie-b"]);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions?limit=101`, {
+            headers: { authorization: "Bearer admin" },
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions?limit=01`, {
+            headers: { authorization: "Bearer admin" },
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions?cursor=not-a-cursor`, {
+            headers: { authorization: "Bearer admin" },
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (await fetch(`${base}/v1/sessions/tie-a`, { headers: { authorization: "Bearer admin" } }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${base}/v1/sessions/owned-a`, { headers: { authorization: "Bearer admin" } }))
+          .status,
+      ).toBe(404);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions/owned-a`, {
+            headers: { authorization: "Bearer device-a" },
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions/owned-a`, {
+            headers: { authorization: "Bearer device-b" },
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await fetch(`${base}/v1/sessions/status`, { headers: { authorization: "Bearer admin" } })
+        ).json(),
+      ).resolves.toMatchObject({
+        hasSessions: true,
+        hasOutstandingWork: false,
+        hasNonFinalizedDeletions: false,
+        deleteAllEligible: true,
+        deleteAllBlockers: [],
+      });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("accepts canonical cursors for long persisted session IDs", async () => {
+    const ledger = new Ledger(":memory:");
+    const oversizedSessionId = `session-${"x".repeat(1_500)}`;
+    ledger.startSessionConnection(
+      oversizedSessionId,
+      "openai",
+      "desktop",
+      sessionBinding(oversizedSessionId),
+    );
+    ledger.startSessionConnection(
+      "next-session",
+      "openai",
+      "desktop",
+      sessionBinding("next-session"),
+    );
+    ledger.database
+      .query("UPDATE sessions SET updated_at = ? WHERE session_id IN (?, ?)")
+      .run("2026-08-12T00:00:00.000Z", oversizedSessionId, "next-session");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin" ? { kind: "admin" } : false,
+    });
+    try {
+      const base = `http://127.0.0.1:${service.port}`;
+      const first = await fetch(`${base}/v1/sessions?limit=1`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(first.status).toBe(200);
+      const firstPage = (await first.json()) as {
+        sessions: Array<{ sessionId: string }>;
+        nextCursor: string | null;
+      };
+      expect(firstPage.sessions.map(({ sessionId }) => sessionId)).toEqual([oversizedSessionId]);
+      expect(firstPage.nextCursor?.length).toBeGreaterThan(1_024);
+
+      const second = await fetch(
+        `${base}/v1/sessions?limit=1&cursor=${encodeURIComponent(firstPage.nextCursor ?? "")}`,
+        { headers: { authorization: "Bearer admin" } },
+      );
+      expect(second.status).toBe(200);
+      const secondPage = (await second.json()) as { sessions: Array<{ sessionId: string }> };
+      expect(secondPage.sessions).toHaveLength(1);
+      expect(secondPage.sessions[0]?.sessionId).toBe("next-session");
+
+      const malformed = await fetch(`${base}/v1/sessions?cursor=not-a-cursor`, {
+        headers: { authorization: "Bearer admin" },
+      });
+      expect(malformed.status).toBe(400);
+      const decoded = JSON.parse(
+        Buffer.from(firstPage.nextCursor ?? "", "base64url").toString("utf8"),
+      ) as { v: number; updatedAt: string; sessionId: string };
+      const noncanonical = Buffer.from(
+        JSON.stringify({
+          sessionId: decoded.sessionId,
+          v: decoded.v,
+          updatedAt: decoded.updatedAt,
+        }),
+      ).toString("base64url");
+      const rejectedNoncanonical = await fetch(
+        `${base}/v1/sessions?cursor=${encodeURIComponent(noncanonical)}`,
+        { headers: { authorization: "Bearer admin" } },
+      );
+      expect(rejectedNoncanonical.status).toBe(400);
     } finally {
       await service.close();
       ledger.close();

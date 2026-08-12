@@ -667,7 +667,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(23);
+    ).toBe(24);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1272,7 +1272,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(23);
+    ).toBe(24);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1627,7 +1627,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(23);
+    ).toBe(24);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2052,7 +2052,7 @@ describe("SQLite ledger", () => {
       () => [accepted("voice-3-task-accepted")],
     );
 
-    const catalog = ledger.sessionCatalog();
+    const catalog = ledger.sessionCatalogPage(undefined, { limit: 50 });
     expect(catalog.sessions).toHaveLength(3);
     expect(catalog.sessions.find(({ sessionId }) => sessionId === "voice-1")).toMatchObject({
       threadGeneration: 2,
@@ -2080,6 +2080,52 @@ describe("SQLite ledger", () => {
     expect(() =>
       ledger.deletionOperationForRetry(prepared.operation.deletionOperationId, "other-client"),
     ).toThrow("actor changed");
+    ledger.close();
+  });
+
+  test("uses the composite device/order index for strict keyset catalog pages", () => {
+    const ledger = new Ledger(":memory:");
+    const plan = ledger.database
+      .query<{ detail: string }, [string, string, string, number]>(`
+        EXPLAIN QUERY PLAN
+        SELECT session_id FROM sessions
+        WHERE android_device_id = ?
+          AND (updated_at, session_id) < (?, ?)
+        ORDER BY updated_at DESC, session_id DESC
+        LIMIT ?
+      `)
+      .all("device-a", "2026-08-12T00:00:00.000Z", "cursor", 51)
+      .map(({ detail }) => detail)
+      .join(" ");
+    expect(plan).toContain("sessions_android_device_updated_session");
+    ledger.close();
+  });
+
+  test("pages through a persisted session ID longer than the cursor boundary", () => {
+    const ledger = new Ledger(":memory:");
+    const oversizedSessionId = `session-${"x".repeat(1_500)}`;
+    ledger.startSessionConnection(
+      oversizedSessionId,
+      "openai",
+      "desktop",
+      operatorBinding(oversizedSessionId, `opencode-${oversizedSessionId}`),
+    );
+    ledger.startSessionConnection(
+      "next-session",
+      "openai",
+      "desktop",
+      operatorBinding("next-session", "opencode-next-session"),
+    );
+    ledger.database
+      .query("UPDATE sessions SET updated_at = ? WHERE session_id IN (?, ?)")
+      .run("2026-08-12T00:00:00.000Z", oversizedSessionId, "next-session");
+
+    const first = ledger.sessionCatalogPage(undefined, { limit: 1 });
+    expect(first.sessions.map(({ sessionId }) => sessionId)).toEqual([oversizedSessionId]);
+    expect(first.nextCursor?.length).toBeGreaterThan(1_024);
+    const after = JSON.parse(Buffer.from(first.nextCursor ?? "", "base64url").toString("utf8"));
+    const second = ledger.sessionCatalogPage(undefined, { limit: 1, after });
+    expect(second.sessions.map(({ sessionId }) => sessionId)).toEqual(["next-session"]);
     ledger.close();
   });
 
@@ -2645,7 +2691,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(23);
+    ).toBe(24);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -2818,7 +2864,7 @@ describe("SQLite ledger", () => {
       state: "indeterminate",
       error: "verification timed out",
     });
-    expect(ledger.sessionCatalog("device-a").sessions).toEqual(
+    expect(ledger.sessionCatalogPage("device-a", { limit: 50 }).sessions).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ deletion: expect.objectContaining({ state: "indeterminate" }) }),
       ]),
@@ -2837,9 +2883,11 @@ describe("SQLite ledger", () => {
         "device-a",
       ).deletionOperationId,
     ).toBe(prepared.operation.deletionOperationId);
-    expect(ledger.sessionCatalog("device-b").sessions.map(({ sessionId }) => sessionId)).toEqual([
-      "android-b",
-    ]);
+    expect(
+      ledger
+        .sessionCatalogPage("device-b", { limit: 50 })
+        .sessions.map(({ sessionId }) => sessionId),
+    ).toEqual(["android-b"]);
     expect(ledger.resumeSessionConnection("desktop", "openai", "desktop")).toBe(2);
     expect(ledger.resumeSessionConnection("android-b", "openai", "android", "device-b")).toBe(2);
     ledger.recordDeletionTargetResult(prepared.operation.deletionOperationId, "opencode-a-1", {
@@ -2851,11 +2899,17 @@ describe("SQLite ledger", () => {
     expect(ledger.finalizeDeletion(prepared.operation.deletionOperationId).outcome.status).toBe(
       "succeeded",
     );
-    expect(ledger.sessionCatalog("device-a").sessions).toEqual([]);
-    expect(ledger.sessionCatalog("device-b").sessions.map(({ sessionId }) => sessionId)).toEqual([
-      "android-b",
-    ]);
-    expect(ledger.sessionCatalog().sessions.map(({ sessionId }) => sessionId)).toEqual(["desktop"]);
+    expect(ledger.sessionCatalogPage("device-a", { limit: 50 }).sessions).toEqual([]);
+    expect(
+      ledger
+        .sessionCatalogPage("device-b", { limit: 50 })
+        .sessions.map(({ sessionId }) => sessionId),
+    ).toEqual(["android-b"]);
+    expect(
+      ledger
+        .sessionCatalogPage(undefined, { limit: 50 })
+        .sessions.map(({ sessionId }) => sessionId),
+    ).toEqual(["desktop"]);
     expect(
       ledger.database
         .query<{ history_generation: number }, []>(
@@ -2892,7 +2946,9 @@ describe("SQLite ledger", () => {
         source: "android",
       }),
     );
-    expect(ledger.sessionCatalog("device-a").sessions[0]?.hasOutstandingWork).toBeTrue();
+    expect(
+      ledger.sessionCatalogPage("device-a", { limit: 50 }).sessions[0]?.hasOutstandingWork,
+    ).toBeTrue();
     expect(() =>
       ledger.createDeletionPreview(
         "android:device-a",

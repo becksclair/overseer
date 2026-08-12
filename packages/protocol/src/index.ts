@@ -791,13 +791,71 @@ export const sessionCatalogItemSchema = z
     deletion: sessionDeletionStatusSchema.optional(),
   })
   .strict();
-export const sessionCatalogSchema = z
+export const SESSION_CATALOG_DEFAULT_LIMIT = 50;
+export const SESSION_CATALOG_MAX_LIMIT = 100;
+
+const canonicalCatalogCursorDate = z
+  .string()
+  .datetime()
+  .refine((value) => new Date(value).toISOString() === value, "Cursor datetime must be canonical");
+
+export const sessionCatalogCursorSchema = z
   .object({
-    sessions: z.array(sessionCatalogItemSchema),
+    v: z.literal(PROTOCOL_VERSION),
+    updatedAt: canonicalCatalogCursorDate,
+    sessionId: z.string().min(1),
   })
   .strict();
+
+export const sessionCatalogPageSchema = z
+  .object({
+    sessions: z.array(sessionCatalogItemSchema),
+    nextCursor: z.string().min(1).nullable(),
+    hasMore: z.boolean(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.hasMore !== (value.nextCursor !== null))
+      context.addIssue({
+        code: "custom",
+        message: "hasMore must match nextCursor presence",
+        path: ["hasMore"],
+      });
+  });
+
+export const sessionCatalogStatusBlockerSchema = z.enum([
+  "empty_catalog",
+  "outstanding_work",
+  "non_finalized_deletion",
+]);
+export const sessionCatalogStatusSchema = z
+  .object({
+    hasSessions: z.boolean(),
+    hasOutstandingWork: z.boolean(),
+    hasNonFinalizedDeletions: z.boolean(),
+    deleteAllEligible: z.boolean(),
+    deleteAllBlockers: z.array(sessionCatalogStatusBlockerSchema),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const expected: string[] = [];
+    if (!value.hasSessions) expected.push("empty_catalog");
+    if (value.hasOutstandingWork) expected.push("outstanding_work");
+    if (value.hasNonFinalizedDeletions) expected.push("non_finalized_deletion");
+    if (
+      value.deleteAllEligible !== (expected.length === 0) ||
+      value.deleteAllBlockers.join(",") !== expected.join(",")
+    )
+      context.addIssue({
+        code: "custom",
+        message: "delete-all eligibility must match catalog blockers",
+        path: ["deleteAllBlockers"],
+      });
+  });
 export type SessionCatalogItem = z.infer<typeof sessionCatalogItemSchema>;
-export type SessionCatalog = z.infer<typeof sessionCatalogSchema>;
+export type SessionCatalogCursor = z.infer<typeof sessionCatalogCursorSchema>;
+export type SessionCatalogPage = z.infer<typeof sessionCatalogPageSchema>;
+export type SessionCatalogStatus = z.infer<typeof sessionCatalogStatusSchema>;
 export type SessionDeletionStatus = z.infer<typeof sessionDeletionStatusSchema>;
 
 export const MAX_ATTACHMENT_FILES = 5;

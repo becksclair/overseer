@@ -152,7 +152,7 @@ export async function main(): Promise<void> {
           ledger.hasFinalizedExactSessionDeletion(voiceSessionId) &&
           ledger.operatorBinding(voiceSessionId) === undefined &&
           ledger.operatorBindingOwner(opencodeSessionId) === undefined &&
-          !ledger.sessionCatalog().sessions.some((session) => session.sessionId === voiceSessionId),
+          !ledger.sessionExists(undefined, voiceSessionId),
       );
       return {
         runId: recovered.runId,
@@ -178,9 +178,7 @@ export async function main(): Promise<void> {
               ? "Production coding session must be deleted before fixture release"
               : "Production coding lease OpenCode identity changed",
           );
-        if (
-          ledger.sessionCatalog().sessions.some((session) => session.sessionId === voiceSessionId)
-        )
+        if (ledger.sessionExists(undefined, voiceSessionId))
           throw new Error("Production coding session history still exists");
       }),
     createGeminiEphemeralToken,
