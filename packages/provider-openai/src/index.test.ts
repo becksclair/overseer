@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_VOICE_SETTINGS, type ContextSnapshot } from "@overseer/protocol";
 import {
   createBargeInController,
+  MAX_OPENAI_CALL_RESPONSE_BYTES,
+  MAX_OPENAI_SDP_CHARS,
   MAX_STEER_INSTRUCTION_CHARS,
   OpenAiRealtimeGateway,
   parseRealtimeEvent,
@@ -111,6 +113,116 @@ describe("OpenAI realtime transport", () => {
         },
       },
     });
+  });
+
+  test("rejects an oversized SDP offer before constructing the provider request", async () => {
+    let fetchCalls = 0;
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error("must not fetch");
+      },
+    });
+
+    await expect(
+      gateway.createCall({
+        persona: TEST_PERSONA,
+        voiceSessionId: "oversized-offer",
+        sdp: `v=0${"x".repeat(MAX_OPENAI_SDP_CHARS - 2)}`,
+      }),
+    ).rejects.toThrow("Invalid SDP offer");
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("rejects a declared oversized call response before reading its body", async () => {
+    let bodyReads = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        bodyReads += 1;
+        controller.enqueue(new TextEncoder().encode("v=0"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () =>
+        new Response(body, {
+          status: 201,
+          headers: {
+            location: "/calls/oversized-declared",
+            "content-length": String(MAX_OPENAI_CALL_RESPONSE_BYTES + 1),
+          },
+        }),
+    });
+    await expect(
+      gateway.createCall({
+        persona: TEST_PERSONA,
+        voiceSessionId: "oversized-declared",
+        sdp: "v=0",
+      }),
+    ).rejects.toThrow("response is too large");
+    expect(cancelled).toBeTrue();
+    expect(bodyReads).toBeLessThanOrEqual(1);
+  });
+
+  test("rejects a chunked call response after counting bytes rather than trusting headers", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(MAX_OPENAI_CALL_RESPONSE_BYTES + 1));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () =>
+        new Response(body, {
+          status: 201,
+          headers: { location: "/calls/oversized-chunked" },
+        }),
+    });
+    await expect(
+      gateway.createCall({
+        persona: TEST_PERSONA,
+        voiceSessionId: "oversized-chunked",
+        sdp: "v=0",
+      }),
+    ).rejects.toThrow("response is too large");
+    expect(cancelled).toBeTrue();
+  });
+
+  test("rejects an observed oversized call response with a misleading small length", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(MAX_OPENAI_CALL_RESPONSE_BYTES + 1));
+      },
+    });
+    const gateway = new OpenAiRealtimeGateway({
+      apiKey: "sk-test",
+      onFunctionCall: () => {},
+      fetch: async () =>
+        new Response(body, {
+          status: 201,
+          headers: { location: "/calls/oversized-misleading", "content-length": "3" },
+        }),
+    });
+
+    await expect(
+      gateway.createCall({
+        persona: TEST_PERSONA,
+        voiceSessionId: "oversized-misleading",
+        sdp: "v=0",
+      }),
+    ).rejects.toThrow("response is too large");
   });
 
   test("owns call creation and normalizes deduplicated function calls", async () => {

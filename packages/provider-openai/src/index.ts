@@ -78,6 +78,46 @@ export async function mintClientSecret(
 /** Maximum model-visible text accepted for an in-flight delegation steer. */
 export const MAX_STEER_INSTRUCTION_CHARS = 2_000;
 
+/** Maximum characters accepted in a browser-generated SDP offer. */
+export const MAX_OPENAI_SDP_CHARS = 1_000_000;
+
+/** Maximum bytes buffered from OpenAI's realtime call-creation response. */
+export const MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("OpenAI call response is too large");
+  }
+  if (!response.body) return "";
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const textChunks: string[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value as Uint8Array;
+      if (chunk.byteLength > maxBytes - totalBytes) {
+        await reader.cancel("OpenAI call response is too large").catch(() => {});
+        throw new Error("OpenAI call response is too large");
+      }
+      totalBytes += chunk.byteLength;
+      textChunks.push(decoder.decode(chunk, { stream: true }));
+    }
+    textChunks.push(decoder.decode());
+    return textChunks.join("");
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export const REALTIME_TOOLS = [
   {
     type: "function",
@@ -233,7 +273,11 @@ export class OpenAiRealtimeGateway {
   }): Promise<{ answerSdp: string; providerSessionId: string }> {
     if (!input.voiceSessionId || typeof input.voiceSessionId !== "string")
       throw new Error("Invalid voice session ID");
-    if (typeof input.sdp !== "string" || !input.sdp.startsWith("v=0"))
+    if (
+      typeof input.sdp !== "string" ||
+      !input.sdp.startsWith("v=0") ||
+      input.sdp.length > MAX_OPENAI_SDP_CHARS
+    )
       throw new Error("Invalid SDP offer");
     if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId))
       throw new Error("voice session already has an active call");
@@ -295,9 +339,15 @@ export class OpenAiRealtimeGateway {
         this.creating.delete(input.voiceSessionId);
       throw error;
     }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (this.creating.get(input.voiceSessionId) === creation)
+        this.creating.delete(input.voiceSessionId);
+      throw new Error(`call creation HTTP ${response.status}`);
+    }
     let answerSdp: string;
     try {
-      answerSdp = await response.text();
+      answerSdp = await readBoundedResponseText(response, MAX_OPENAI_CALL_RESPONSE_BYTES);
     } catch (error) {
       if (this.creating.get(input.voiceSessionId) === creation)
         this.creating.delete(input.voiceSessionId);
@@ -305,7 +355,7 @@ export class OpenAiRealtimeGateway {
     }
     const location = response.headers.get("location") ?? "";
     const providerSessionId = location.split("/").pop() ?? "";
-    if (!response.ok || !idPattern.test(providerSessionId) || !answerSdp.startsWith("v=0")) {
+    if (!idPattern.test(providerSessionId) || !answerSdp.startsWith("v=0")) {
       if (this.creating.get(input.voiceSessionId) === creation)
         this.creating.delete(input.voiceSessionId);
       throw new Error(`call creation HTTP ${response.status}`);
