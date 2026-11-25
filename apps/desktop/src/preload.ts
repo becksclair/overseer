@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("overseer", {
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),
+    microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
   },
   service: {
     health: () => ipcRenderer.invoke("service-health"),

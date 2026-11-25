@@ -1,8 +1,9 @@
 // The inherited live harness is deliberately data-driven; new production seams live in checked
 // TypeScript modules and this runtime is still emitted only from TypeScript source.
 // @ts-nocheck
-import { app, BrowserWindow, dialog, ipcMain, session } from "electron";
-import { createReadStream } from "node:fs";
+import { app, BrowserWindow, dialog, ipcMain, session, systemPreferences } from "electron";
+import { createReadStream, readFileSync } from "node:fs";
+import os from "node:os";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import WebSocketClient from "ws";
@@ -17,6 +18,7 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray } from "./desktop-window-lifecycle.ts";
+import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
@@ -48,14 +50,6 @@ const voiceHarnessEnabled = process.argv.includes("--voice-harness");
 const voiceHarnessScenario = process.argv
   .find((argument) => argument.startsWith("--voice-scenario="))
   ?.slice(17);
-const productionCodingLease = process.env.OVERSEER_PRODUCTION_CODING_LEASE;
-if (
-  productionCodingLease &&
-  (!voiceHarnessEnabled ||
-    voiceHarnessScenario !== "coding-acceptance" ||
-    process.env.OVERSEER_RUNTIME_ENVIRONMENT !== "production")
-)
-  throw new Error("OVERSEER_PRODUCTION_CODING_LEASE requires the production coding voice harness");
 const QUESTION_HARNESS_OPERATOR_INSTRUCTION =
   "Use the question tool exactly once. Ask `Which target should the harness select?` with header `Target` and exactly two options: `Desktop` described as `KDE desktop app`, and `Android` described as `Mobile app`. Do not answer the question yourself. After the explicit answer arrives, immediately answer exactly OVERSEER_QUESTION_ANSWERED.";
 
@@ -612,31 +606,12 @@ async function runVoiceHarness(window) {
       const fixturePath = process.argv
         .find((argument) => argument.startsWith("--coding-fixture="))
         ?.slice(17);
-      const productionStatus = productionCodingLease
-        ? await controlHttpRequest("/v1/acceptance/production-coding-leases/current", {
-            headers: { "X-Overseer-Production-Coding-Lease": productionCodingLease },
-          })
-        : undefined;
-      if (productionStatus && !productionStatus.available) throw new Error(productionStatus.reason);
-      const targetText =
-        !productionCodingLease && fixturePath
-          ? await readFile(path.join(fixturePath, "acceptance-target.ts"), "utf8")
-          : "";
+      const targetText = fixturePath
+        ? await readFile(path.join(fixturePath, "acceptance-target.ts"), "utf8")
+        : "";
       codingResult = {
         displayedPrompt,
-        artifactChanged: productionCodingLease
-          ? productionStatus?.body?.fixture?.artifactChanged === true
-          : targetText.includes('"after"') && !targetText.includes('"before"'),
-        ...(productionCodingLease
-          ? {
-              productionLeaseBound:
-                typeof productionStatus?.body?.voiceSessionId === "string" &&
-                typeof productionStatus?.body?.opencodeSessionId === "string",
-              productionFixtureExact:
-                JSON.stringify(productionStatus?.body?.fixture?.files) ===
-                JSON.stringify(["acceptance-target.test.ts", "acceptance-target.ts"]),
-            }
-          : {}),
+        artifactChanged: targetText.includes('"after"') && !targetText.includes('"before"'),
       };
     }
     if (scenario === "question-delegation") {
@@ -942,12 +917,10 @@ async function runVoiceHarness(window) {
           finalText.includes("acceptance-target.test.ts"),
         approvalRunsTargetedTest:
           codingResult.displayedPrompt.includes("bun test") &&
-          (productionCodingLease
-            ? codingResult.displayedPrompt.includes("acceptance-target.test.ts")
-            : typeof fixturePath === "string" &&
-              codingResult.displayedPrompt.includes(
-                path.join(fixturePath, "acceptance-target.test.ts"),
-              )),
+          typeof fixturePath === "string" &&
+          codingResult.displayedPrompt.includes(
+            path.join(fixturePath, "acceptance-target.test.ts"),
+          ),
         spokenAfterDurable:
           Number.isFinite(spokenAt) &&
           typeof terminal?.receivedAt === "number" &&
@@ -960,8 +933,6 @@ async function runVoiceHarness(window) {
         codingResult.progress >= 1 &&
         codingResult.approvals === 1 &&
         codingResult.completed === 1 &&
-        (!productionCodingLease || codingResult.productionLeaseBound === true) &&
-        (!productionCodingLease || codingResult.productionFixtureExact === true) &&
         codingResult.correlated &&
         codingResult.artifactChanged &&
         codingResult.targetedTestPassed &&
@@ -1163,7 +1134,16 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
 });
 
 function controlRoute() {
-  return resolveDesktopControlRoute(app.isPackaged, process.env);
+  return resolveDesktopControlRoute(process.env, readControlTokenFile);
+}
+
+/** The daemon's owner-only control token, shared with this app for a Finder launch. */
+function readControlTokenFile(): string | undefined {
+  try {
+    return readFileSync(path.join(os.homedir(), ".overseer", "control-token"), "utf8").trim();
+  } catch {
+    return undefined;
+  }
 }
 
 function controlUrl() {
@@ -1201,7 +1181,11 @@ async function controlHealth() {
 
 async function controlHttpRequest(endpointPath, options = {}) {
   const token = controlToken();
-  if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
+  if (!token)
+    return {
+      available: false,
+      reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
+    };
   let response;
   try {
     const url = new URL(endpointPath, controlHttpBaseUrl());
@@ -1331,7 +1315,11 @@ function createWindow() {
 
 ipcMain.handle("control-connect", async (event, bootstrap) => {
   const token = controlToken();
-  if (!token) return { available: false, reason: "OVERSEER_CONTROL_TOKEN is absent" };
+  if (!token)
+    return {
+      available: false,
+      reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
+    };
   if (
     !bootstrap ||
     typeof bootstrap !== "object" ||
@@ -1532,7 +1520,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           provider: bootstrap.provider,
           owner: "desktop",
           afterSequence: bootstrap.afterSequence,
-          ...(productionCodingLease && bootstrap.mode === "start" ? { productionCodingLease } : {}),
         }),
       );
       resolve({ available: true });
@@ -1604,6 +1591,12 @@ ipcMain.handle("control-disconnect", (event) => {
   return { disconnected: true };
 });
 
+ipcMain.handle("microphone-access", () =>
+  // Fake-media harness runs capture a synthetic device and must not wait on the OS prompt.
+  process.argv.includes("--fake-media")
+    ? { granted: true }
+    : resolveMicrophoneAccess(process.platform, systemPreferences),
+);
 ipcMain.handle("voice-provider", () => {
   return geminiCoordinator.publicConfiguration();
 });

@@ -38,7 +38,10 @@ interface Window {
       sdp: string,
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
-    voice: { provider(): Promise<VoiceProvider> };
+    voice: {
+      provider(): Promise<VoiceProvider>;
+      microphoneAccess(): Promise<{ granted: true } | { granted: false; reason: string }>;
+    };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {
       enter(epoch: number): Promise<Availability>;

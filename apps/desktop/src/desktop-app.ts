@@ -20,7 +20,9 @@ import {
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
   sessionSettingsRecordSchema,
+  operatorReasoningChoice,
   settingsCapabilitiesSchema,
+  withOperatorOption,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -209,6 +211,8 @@ let voiceNativeCancelTimer: ReturnType<typeof setTimeout> | undefined;
 let voiceNativePendingPlaybackText: string | undefined;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
+/** The selected operator model's reasoning option id, when T3 describes one. */
+let reasoningOptionId: string | undefined;
 let sessionRevision = 0;
 let sessionAudio: VoiceAudioSettings | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
@@ -497,8 +501,11 @@ async function loadSettings() {
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
+  const reasoning = operatorReasoningChoice(defaults.settings.operator, capabilities.operator);
+  reasoningOptionId = reasoning?.id;
   effortSelect.replaceChildren();
-  for (const effort of capabilities.operator.thinking_effort) option(effortSelect, effort);
+  for (const effort of reasoning?.values ?? []) option(effortSelect, effort);
+  effortSelect.disabled = !reasoning;
   defaultsNoiseSelect.replaceChildren();
   option(defaultsNoiseSelect, "off", "Off (null)");
   for (const value of capabilities.realtime.input_noise_reduction.filter(Boolean) as string[])
@@ -521,7 +528,7 @@ async function loadSettings() {
     option(eagernessSelect, value);
   modelSelect.value = defaults.settings.realtime.model;
   personaSelect.value = defaults.settings.persona_id;
-  effortSelect.value = defaults.settings.operator.thinking_effort;
+  if (reasoning) effortSelect.value = reasoning.value;
   const defaultInput = defaults.settings.realtime.audio.input;
   defaultsNoiseSelect.value = defaultInput.noise_reduction?.type ?? "off";
   defaultsTurnTypeSelect.value = defaultInput.turn_detection.type;
@@ -1310,7 +1317,7 @@ function handleControlEvent(event: EventEnvelope) {
         entry("You", event.payload.submission.text, "voice");
       }
       updateComposerAvailability();
-      entry("Task accepted", "OpenCode accepted the task", "operator");
+      entry("Task accepted", "The operator accepted the task", "operator");
       break;
     case "TaskProgress":
       entry("Progress", event.payload.message, "operator");
@@ -1638,7 +1645,7 @@ async function resetSelectedSession() {
     eyebrow: "Reset session",
     title: "Start with an empty operator thread?",
     message:
-      "This keeps the session and its earlier history for audit, but all new work uses a brand-new empty OpenCode thread.",
+      "This keeps the session and its earlier history for audit, but all new work uses a brand-new empty operator thread in T3 Code.",
     confirmLabel: "Reset session",
   });
   if (!confirmed) return;
@@ -1717,7 +1724,7 @@ async function deleteHistory(scope: { kind: "session"; sessionId: string } | { k
   const confirmed = await confirmLifecycle({
     eyebrow: scope.kind === "all" ? "Delete all history" : "Delete session",
     title: scope.kind === "all" ? "Delete every voice session?" : "Delete this voice session?",
-    message: `This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound OpenCode thread${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
+    message: `This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and archives ${preview.targetCount} operator thread${preview.targetCount === 1 ? "" : "s"} in T3 Code. It cannot be undone.`,
     confirmLabel: scope.kind === "all" ? "Delete all" : "Delete session",
   });
   if (!confirmed) {
@@ -1729,7 +1736,7 @@ async function deleteHistory(scope: { kind: "session"; sessionId: string } | { k
     if (!anchor) return;
     setSessionSelection(resumeSessionSelection(anchor.sessionId));
   }
-  sessionLibraryStatus.textContent = "Deleting Overseer and OpenCode history…";
+  sessionLibraryStatus.textContent = "Deleting Overseer history…";
   let deletionState: string | undefined;
   await withLifecycleControl(async () => {
     const result = await sendCommand(
@@ -1791,17 +1798,24 @@ function playGeminiAudio(mimeType: string, data: string) {
   source.start(reservation.startAt);
 }
 
-async function startGeminiMedia(
-  currentIdentity: ControlIdentity & Pick<OwningClientSession, "livePersona">,
-) {
-  const captureGeneration = geminiAudioGate.rotate();
-  microphone = await navigator.mediaDevices.getUserMedia({
+/** Capture the microphone, asking the OS for access first where it gates it (macOS). */
+async function openMicrophone(): Promise<MediaStream> {
+  const access = await window.overseer.voice.microphoneAccess();
+  if (!access.granted) throw new Error(access.reason);
+  return navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
     },
   });
+}
+
+async function startGeminiMedia(
+  currentIdentity: ControlIdentity & Pick<OwningClientSession, "livePersona">,
+) {
+  const captureGeneration = geminiAudioGate.rotate();
+  microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
   const workletUrl =
@@ -1852,13 +1866,7 @@ async function startGeminiMedia(
 
 async function startMedia() {
   if (!identity) throw new Error("Control session is not ready");
-  microphone = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
+  microphone = await openMicrophone();
   audioContext = new AudioContext();
   await audioContext.resume();
   micAnalyser = audioContext.createAnalyser();
@@ -2262,9 +2270,9 @@ defaultsForm.addEventListener("submit", (event) => {
         },
       },
     },
-    operator: {
-      thinking_effort: effortSelect.value as VoiceSettings["operator"]["thinking_effort"],
-    },
+    operator: reasoningOptionId
+      ? withOperatorOption(defaultsSettings.operator, reasoningOptionId, effortSelect.value)
+      : defaultsSettings.operator,
   };
   settingsStatus.textContent = "Saving…";
   void window.overseer.settings
