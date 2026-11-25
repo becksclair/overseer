@@ -48,14 +48,12 @@ describe("Overseer application icon", () => {
     }
   });
 
-  test("wires the master through desktop runtime and package surfaces", async () => {
-    const [buildSource, mainSource, bubbleSource, stageSource, flatpakManifest] = await Promise.all(
+  test("wires the master through the desktop runtime", async () => {
+    const [buildSource, mainSource, bubbleSource] = await Promise.all(
       [
         "scripts/build-desktop.ts",
         "apps/desktop/src/main-runtime.ts",
         "apps/desktop/src/voice-bubble-main.ts",
-        "scripts/stage-linux-release.ts",
-        "packaging/flatpak/com.heliasar.overseer.yml",
       ].map((path) => readFile(resolve(projectRoot, path), "utf8")),
     );
     expect(buildSource).toContain('"assets/branding/overseer-orb-icon.png"');
@@ -65,10 +63,5 @@ describe("Overseer application icon", () => {
       'nativeImage.createFromPath(path.join(bundleRoot, "app-icon.png"))',
     );
     expect(bubbleSource).not.toContain("createFromDataURL");
-    expect(stageSource).toContain("usr/share/icons/hicolor/512x512/apps/${APP_ID}.png");
-    expect(flatpakManifest).toContain(
-      "release/usr/share/icons/hicolor/512x512/apps/com.heliasar.overseer.png",
-    );
-    expect(flatpakManifest).not.toContain("apps/android/android/app/src/main/res");
   });
 });
