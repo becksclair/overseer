@@ -5,6 +5,7 @@ export const OPENAI_RESPONSE_PURPOSE = {
   direct: "direct_answer",
   progress: "verified_progress",
   terminal: "verified_terminal_result",
+  greeting: "call_greeting",
 } as const;
 
 type SendRealtimeEvent = (event: Record<string, unknown>) => boolean;
@@ -141,10 +142,13 @@ const dispatchInstructions =
   "Call the one available function immediately with the prepared faithful instruction. Produce no speech, preamble, status claim, or other output.";
 
 const progressInstructions =
-  "The input is trusted structured progress state. Give one brief, natural update in your conversational voice. State only what this verified state supports. Do not invent completion, evidence, details, or timing. Never mention a backend, operator, handoff, delegation, tool, component, agent, or internal role.";
+  "The input is trusted structured progress state. You already acknowledged this request, so this is a quick check-in, not a recap: one short sentence of a few words in your conversational voice. Do not restate the request, describe steps, or repeat your acknowledgement. State only what this verified state supports. Do not invent completion, evidence, details, or timing. Never mention a backend, operator, handoff, delegation, tool, component, agent, or internal role.";
+
+const greetingInstructions =
+  "The call just connected. Greet the user warmly and briefly in your own voice, the way you would answer a call from someone you know: a few words, then let them speak. Do not list what you can do or ask how you can help in a stock way.";
 
 const terminalInstructions =
-  "The input is a trusted verified result, not a user request. Report it briefly and naturally in the first person. Preserve material outcomes, artifact names, and verification status. Do not add facts or mention a backend, operator, handoff, delegation, tool, component, agent, or internal role.";
+  "The input is a trusted verified result, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Keep material outcomes and artifact names. Mention checks only when the result reports them, and never announce a status label such as 'task completed' or 'verification passed'. Do not add facts or mention a backend, operator, handoff, delegation, tool, component, agent, or internal role.";
 
 export function openAiTerminalPresentationEvent(input: {
   information: string;
@@ -203,7 +207,10 @@ export class OpenAiTurnOrchestrator {
   readonly #speechSettleMs: number;
   readonly #dispatchSuppressMs: number;
   readonly #spokenProgress = new Set<string>();
-  readonly #progressEligibleTasks = new Set<string>();
+  /** Tasks that may get a spoken check-in, with when each started. */
+  readonly #progressEligibleTasks = new Map<string, number>();
+  readonly #progressQuietMs: number;
+  readonly #now: () => number;
   #classification?: PendingClassification;
   #pending?: PendingAcknowledgement;
   #dispatch?: PendingDispatch;
@@ -220,6 +227,9 @@ export class OpenAiTurnOrchestrator {
     onTransition?: (transition: OpenAiTurnTransition) => void;
     speechSettleMs?: number;
     dispatchSuppressMs?: number;
+    /** Quick tasks finish without a check-in; only work running this long gets one. */
+    progressQuietMs?: number;
+    now?: () => number;
   }) {
     this.#voiceSessionId = input.voiceSessionId;
     this.#connectionEpoch = input.connectionEpoch;
@@ -228,6 +238,8 @@ export class OpenAiTurnOrchestrator {
     this.#onTransition = input.onTransition;
     this.#speechSettleMs = input.speechSettleMs ?? 1_500;
     this.#dispatchSuppressMs = input.dispatchSuppressMs ?? 2_500;
+    this.#progressQuietMs = input.progressQuietMs ?? 10_000;
+    this.#now = input.now ?? Date.now;
   }
 
   noteSpeechStarted(): void {
@@ -340,7 +352,8 @@ export class OpenAiTurnOrchestrator {
       this.#closed ||
       this.#classification ||
       this.#pending ||
-      !this.#progressEligibleTasks.has(input.taskId) ||
+      this.#now() - (this.#progressEligibleTasks.get(input.taskId) ?? Infinity) <
+        this.#progressQuietMs ||
       input.voiceSessionId !== this.#voiceSessionId ||
       input.connectionEpoch !== this.#connectionEpoch
     )
@@ -388,6 +401,31 @@ export class OpenAiTurnOrchestrator {
     return true;
   }
 
+  /** Open a new call with a short spoken greeting. */
+  greet(): boolean {
+    if (this.#closed) return false;
+    return this.#send({
+      type: "response.create",
+      response: {
+        tools: [],
+        tool_choice: "none",
+        output_modalities: ["audio"],
+        metadata: {
+          overseer_purpose: OPENAI_RESPONSE_PURPOSE.greeting,
+          voice_session_id: this.#voiceSessionId,
+          connection_epoch: String(this.#connectionEpoch),
+        },
+        input: [
+          {
+            type: "message",
+            role: "system",
+            content: [{ type: "input_text", text: greetingInstructions }],
+          },
+        ],
+      },
+    });
+  }
+
   close(): void {
     this.#closed = true;
     if (this.#speechSettleTimer) clearTimeout(this.#speechSettleTimer);
@@ -404,7 +442,8 @@ export class OpenAiTurnOrchestrator {
     if (!this.#closed && taskId) {
       this.#awaitingTaskStart = false;
       this.#dispatch = undefined;
-      this.#progressEligibleTasks.add(taskId);
+      if (!this.#progressEligibleTasks.has(taskId))
+        this.#progressEligibleTasks.set(taskId, this.#now());
     }
   }
 

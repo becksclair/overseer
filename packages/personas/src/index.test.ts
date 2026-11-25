@@ -39,7 +39,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
-  test("loads only the selectable Base and Sky revision 3 packages with distinct hashes", () => {
+  test("loads only the selectable Base and Sky revision 4 packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry
@@ -47,8 +47,8 @@ describe("persona packages", () => {
         .map(({ id, revision }) => ({ id, revision }))
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
-      { id: "base", revision: 3 },
-      { id: "sky", revision: 3 },
+      { id: "base", revision: 4 },
+      { id: "sky", revision: 4 },
     ]);
     const base = registry.get("base");
     const sky = registry.get("sky");

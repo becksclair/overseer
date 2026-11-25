@@ -872,10 +872,17 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 const DEFAULT_OPERATOR_INSTRUCTIONS = `# Overseer operator
 
-This project hosts Overseer voice-session backend threads. Requests arrive from a realtime voice assistant acting for Bex.
+This project hosts Overseer voice-session backend threads. Requests arrive from a realtime voice assistant acting for Bex, and your final reply is spoken aloud.
 
-- Keep replies short and speakable. Lead with the answer.
-- If a request is ambiguous or missing what you need, ask one short clarifying question instead of guessing.
+## Where the work is
+- This folder is only a home for these threads; it is never the project a request is about.
+- Bex's repositories are checked out under \`~/projects/<name>\`. Resolve a named project there.
+- When a request says "this branch", "the repo" or similar without naming one, use the checkout under \`~/projects\` with the most recent Git activity, and say which one you used.
+- Ask one short clarifying question only when two candidates are equally plausible or the request is missing what you need.
+
+## Replies
+- Reply once, when the work is done. Do not post interim commentary about what you are about to do.
+- Keep the reply short and speakable: lead with the answer, no Markdown, code, or long paths unless asked.
 `;
 
 export type T3OperatorManagerOptions = {

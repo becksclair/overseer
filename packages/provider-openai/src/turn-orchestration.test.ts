@@ -3,6 +3,7 @@ import { OpenAiTurnOrchestrator, OPENAI_RESPONSE_PURPOSE } from "./turn-orchestr
 
 function harness(activeTask = false) {
   const sent: any[] = [];
+  const clock = { now: 0 };
   const transitions: string[] = [];
   const coordinator = new OpenAiTurnOrchestrator({
     voiceSessionId: "voice-1",
@@ -15,8 +16,10 @@ function harness(activeTask = false) {
     onTransition: (transition) => transitions.push(transition),
     speechSettleMs: 10,
     dispatchSuppressMs: 0,
+    progressQuietMs: 10_000,
+    now: () => clock.now,
   });
-  return { coordinator, sent, transitions };
+  return { coordinator, sent, transitions, clock };
 }
 
 function classify(
@@ -255,7 +258,7 @@ describe("OpenAI execution turn orchestration", () => {
   });
 
   test("renders one bounded progress update only from matching live structured state", () => {
-    const { coordinator, sent } = harness();
+    const { coordinator, sent, clock } = harness();
     const update = {
       voiceSessionId: "voice-1",
       connectionEpoch: 3,
@@ -266,6 +269,7 @@ describe("OpenAI execution turn orchestration", () => {
       evidence: "verified_activity" as const,
     };
     coordinator.noteTaskStarted("task-1");
+    clock.now += 10_000;
     expect(coordinator.presentProgress(update)).toBeTrue();
     expect(coordinator.presentProgress({ ...update, sourceSequence: 9 })).toBeFalse();
     expect(
@@ -286,6 +290,45 @@ describe("OpenAI execution turn orchestration", () => {
     );
     coordinator.noteTaskEnded("task-1");
     coordinator.noteTaskStarted("task-1");
+    clock.now += 10_000;
     expect(coordinator.presentProgress(update)).toBeTrue();
+  });
+
+  test("greets a new call with a short spoken response outside the turn flow", () => {
+    const { coordinator, sent } = harness();
+    expect(coordinator.greet()).toBeTrue();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      type: "response.create",
+      response: {
+        tools: [],
+        tool_choice: "none",
+        metadata: { overseer_purpose: OPENAI_RESPONSE_PURPOSE.greeting },
+      },
+    });
+    expect(sent[0].response.instructions).toBeUndefined();
+    coordinator.close();
+    expect(coordinator.greet()).toBeFalse();
+  });
+
+  test("keeps quick work quiet and checks in only once it has run a while", () => {
+    const { coordinator, sent, clock } = harness();
+    const update = {
+      voiceSessionId: "voice-1",
+      connectionEpoch: 3,
+      taskId: "task-1",
+      sourceSequence: 8,
+      phase: "execution" as const,
+      activity: "working" as const,
+      evidence: "verified_activity" as const,
+    };
+    coordinator.noteTaskStarted("task-1");
+    clock.now += 9_999;
+    expect(coordinator.presentProgress(update)).toBeFalse();
+    // A repeated start notice does not restart the quiet period.
+    coordinator.noteTaskStarted("task-1");
+    clock.now += 1;
+    expect(coordinator.presentProgress({ ...update, sourceSequence: 9 })).toBeTrue();
+    expect(sent).toHaveLength(1);
   });
 });
