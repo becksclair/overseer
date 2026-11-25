@@ -5,17 +5,14 @@ import {
   OPERATOR_AGENT,
   OPERATOR_MODEL,
   OPERATOR_PROFILES,
+  OPERATOR_THINKING_EFFORTS,
   coordinatorWorkerReportMessageId,
   renderCoordinatorWorkerReport,
   renderTaskSteerTranscriptTail,
   stableOperatorTarget,
   type OperatorEvent,
 } from "./index.ts";
-import {
-  OPERATOR_THINKING_EFFORTS,
-  type CoordinatorWorkerReport,
-  type TaskSteerTranscriptTail,
-} from "@overseer/protocol";
+import { type CoordinatorWorkerReport, type TaskSteerTranscriptTail } from "@overseer/protocol";
 import opencodeConfig from "../../../opencode.json";
 
 const TEST_PERSONA = {

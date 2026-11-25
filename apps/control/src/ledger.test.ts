@@ -667,7 +667,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(24);
+    ).toBe(25);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -715,7 +715,10 @@ describe("SQLite ledger", () => {
         ...DEFAULT_VOICE_SETTINGS.realtime,
         model: "gpt-realtime-2.1-mini",
       },
-      operator: { thinking_effort: "medium" },
+      operator: {
+        ...DEFAULT_VOICE_SETTINGS.operator,
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      },
     });
     expect(updatedDefaults.revision).toBe(2);
     expect(() => ledger.updateDefaultSettings(1, DEFAULT_VOICE_SETTINGS)).toThrow(
@@ -751,7 +754,7 @@ describe("SQLite ledger", () => {
       appliedRevision: 1,
       state: "pending",
     });
-    expect(staged.desired.operator.thinking_effort).toBe("medium");
+    expect(staged.desired.operator.options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
     expect(() =>
       ledger.stageSessionAudioSettings(
         "voice-settings",
@@ -790,8 +793,53 @@ describe("SQLite ledger", () => {
       state: "applied",
       desired: {
         realtime: { model: "gpt-realtime" },
-        operator: { thinking_effort: "low" },
+        operator: DEFAULT_VOICE_SETTINGS.operator,
       },
+    });
+    ledger.close();
+  });
+
+  test("migrates v2 OpenCode thinking-effort settings to the T3 operator selection", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.startSessionConnection(
+      "v2-voice",
+      "openai",
+      "desktop",
+      operatorBinding("v2-voice", "v2-opencode"),
+    );
+    const { operator: _operator, ...rest } = DEFAULT_VOICE_SETTINGS;
+    const v2 = JSON.stringify({
+      ...rest,
+      schema_version: 2,
+      operator: { thinking_effort: "high" },
+    });
+    ledger.database
+      .query("UPDATE voice_settings_defaults SET schema_version = 2, settings_json = ?")
+      .run(v2);
+    ledger.database
+      .query(
+        "UPDATE voice_session_settings SET schema_version = 2, desired_json = ?, applied_json = ?",
+      )
+      .run(v2, v2);
+    ledger.database.exec("PRAGMA user_version = 24");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    const expected = {
+      ...DEFAULT_VOICE_SETTINGS.operator,
+      options: [
+        { id: "reasoningEffort", value: "high" },
+        { id: "serviceTier", value: "priority" },
+      ],
+    };
+    expect(ledger.defaultSettings().settings).toMatchObject({
+      schema_version: 3,
+      operator: expected,
+    });
+    expect(ledger.sessionSettings("v2-voice")).toMatchObject({
+      desired: { schema_version: 3, operator: expected },
+      applied: { schema_version: 3, operator: expected },
     });
     ledger.close();
   });
@@ -1272,7 +1320,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(24);
+    ).toBe(25);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1627,7 +1675,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(24);
+    ).toBe(25);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2691,7 +2739,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(24);
+    ).toBe(25);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -3747,7 +3795,7 @@ describe("SQLite ledger", () => {
     ledger = new Ledger(path);
     expect(ledger.defaultSettings()).toMatchObject({
       revision: 6,
-      settings: { persona_id: "sky", schema_version: 2 },
+      settings: { persona_id: "sky", schema_version: 3 },
     });
     expect(ledger.sessionSettings("legacy-persona").desired.persona_id).toBe("base");
     expect(ledger.personaSnapshot("legacy-persona")).toMatchObject({

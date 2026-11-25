@@ -2,19 +2,23 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  OPERATOR_PROFILES,
-  type OpenCodeOperatorManagerContract,
-  type OpenCodeOperatorInterface,
-  type OperatorAction,
-  type OperatorEvent,
-  type OperatorPersona,
-  type OperatorResult,
-  type OperatorTarget,
-  type OperatorThinkingEffort,
-} from "@overseer/opencode-operator";
+import type {
+  OperatorAction,
+  OperatorCatalog,
+  OperatorContract,
+  OperatorEvent,
+  OperatorManagerContract,
+  OperatorModelSelection,
+  OperatorResult,
+  OperatorRuntimeMode,
+  OperatorTarget,
+} from "@overseer/t3-operator";
 import { loadBundledPersonas } from "@overseer/personas";
-import type { ContextSnapshot, VoiceSettings } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  type ContextSnapshot,
+  type VoiceSettings,
+} from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -25,119 +29,33 @@ afterEach(() => {
     rmSync(path, { recursive: true, force: true });
 });
 
-describe("production coding lease runtime binding", () => {
-  test("claims the actual bootstrap session and binds the internally created OpenCode identity", async () => {
-    const manager = managerFor(new FakeOperator("opencode-owned"));
-    const calls: string[] = [];
-    const runtime = await createOperatorRuntime({
-      operators: manager,
-      productionCodingLeases: {
-        async claim(credential, voiceSessionId) {
-          calls.push(`claim:${credential}:${voiceSessionId}`);
-        },
-        async bind(credential, voiceSessionId, opencodeSessionId) {
-          calls.push(`bind:${credential}:${voiceSessionId}:${opencodeSessionId}`);
-        },
-        async rollback(credential, voiceSessionId, opencodeSessionId) {
-          calls.push(`rollback:${credential}:${voiceSessionId}:${opencodeSessionId ?? "none"}`);
-        },
-      },
-    });
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-    try {
-      const credential = "lease-credential-with-at-least-thirty-two-characters";
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-owned",
-          provider: "openai",
-          owner: "desktop",
-          afterSequence: 0,
-          productionCodingLease: credential,
-        }),
-      );
-      expect(await inbox.type("session")).toMatchObject({ sessionId: "voice-owned" });
-      expect(calls).toEqual([
-        `claim:${credential}:voice-owned`,
-        `bind:${credential}:voice-owned:opencode-owned`,
-      ]);
-      expect(runtime.ledger.operatorBinding("voice-owned")?.opencodeSessionId).toBe(
-        "opencode-owned",
-      );
-    } finally {
-      inbox.socket.close();
-      await runtime.close();
-    }
-  });
-
-  test("rolls back the exact claim and discards the provider session when binding fails", async () => {
-    const manager = managerFor(new FakeOperator("opencode-failed"));
-    const rollbacks: unknown[] = [];
-    const runtime = await createOperatorRuntime({
-      operators: manager,
-      productionCodingLeases: {
-        async claim() {},
-        async bind() {
-          throw new Error("identity fence rejected");
-        },
-        async rollback(credential, voiceSessionId, opencodeSessionId) {
-          rollbacks.push({ credential, voiceSessionId, opencodeSessionId });
-        },
-      },
-    });
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-    try {
-      const credential = "lease-credential-with-at-least-thirty-two-characters";
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-failed",
-          provider: "openai",
-          owner: "desktop",
-          afterSequence: 0,
-          productionCodingLease: credential,
-        }),
-      );
-      expect(await inbox.type("error")).toMatchObject({
-        error: { message: "identity fence rejected" },
-      });
-      expect(rollbacks).toEqual([
-        {
-          credential,
-          voiceSessionId: "voice-failed",
-          opencodeSessionId: "opencode-failed",
-        },
-      ]);
-      expect(manager.discarded).toEqual(["opencode-failed"]);
-      expect(runtime.ledger.operatorBinding("voice-failed")).toBeUndefined();
-    } finally {
-      inbox.socket.close();
-      await runtime.close();
-    }
-  });
-});
-
 function runtimeDatabasePath(): string {
   const directory = mkdtempSync(join(tmpdir(), "overseer-runtime-"));
   runtimeTemporaryDirectories.push(directory);
   return join(directory, "overseer.sqlite");
 }
 
-class FakeOperator {
+const OPERATOR_MODEL: OperatorModelSelection = {
+  instanceId: DEFAULT_VOICE_SETTINGS.operator.provider_instance_id,
+  model: DEFAULT_VOICE_SETTINGS.operator.model,
+  options: DEFAULT_VOICE_SETTINGS.operator.options,
+};
+/** The ledger's binding columns as the runtime records them for a T3 thread. */
+const OPERATOR_BINDING_COLUMNS = {
+  providerId: OPERATOR_MODEL.instanceId,
+  modelId: OPERATOR_MODEL.model,
+  variant: JSON.stringify(OPERATOR_MODEL.options),
+} as const;
+
+class FakeOperator implements OperatorContract {
   readonly target: OperatorTarget;
-  readonly client = {} as OpenCodeOperatorInterface["client"];
   readonly actions: OperatorAction[] = [];
   readonly reconciliations = new Map<string, OperatorResult>();
   readonly #events: OperatorEvent[] = [];
   #wake: (() => void) | undefined;
 
-  constructor(sessionID = "operator-session") {
-    this.target = {
-      directory: "/project",
-      sessionID,
-      agent: "overseer",
-      model: OPERATOR_PROFILES.development,
-    };
+  constructor(threadId = "operator-session") {
+    this.target = { projectId: "/project", threadId, model: OPERATOR_MODEL };
   }
 
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
@@ -176,20 +94,19 @@ class FakeOperator {
   }
 }
 
-class FakeOperatorManager implements OpenCodeOperatorManagerContract {
-  readonly directory = "/project";
-  readonly profile = "development" as const;
+class FakeOperatorManager implements OperatorManagerContract {
+  readonly projectId = "/project";
   readonly operators = new Map<string, FakeOperator>();
   readonly discarded: string[] = [];
   readonly deleted: string[] = [];
+  readonly settled: string[] = [];
   readonly deletionKinds = new Map<string, Array<"verified-absent" | "failed" | "indeterminate">>();
   readonly created: Array<{
     voiceSessionId: string;
     threadGeneration: number;
-    thinkingEffort: string | undefined;
+    model: OperatorModelSelection;
+    runtimeMode: OperatorRuntimeMode;
   }> = [];
-  readonly createdPersonas: OperatorPersona[] = [];
-  readonly boundPersonas: OperatorPersona[] = [];
   readonly #primary: FakeOperator;
 
   constructor(primary: FakeOperator) {
@@ -199,12 +116,10 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
   async create(
     voiceSessionId: string,
     threadGeneration: number,
-    thinkingEffort?: OperatorThinkingEffort,
-    persona?: OperatorPersona,
-  ): Promise<OpenCodeOperatorInterface> {
-    this.created.push({ voiceSessionId, threadGeneration, thinkingEffort });
-    if (!persona) throw new Error("missing operator persona");
-    this.createdPersonas.push(persona);
+    model: OperatorModelSelection,
+    runtimeMode: OperatorRuntimeMode,
+  ): Promise<OperatorContract> {
+    this.created.push({ voiceSessionId, threadGeneration, model, runtimeMode });
     const operator =
       this.operators.size === 0
         ? this.#primary
@@ -213,38 +128,26 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
               ? `operator-session-${voiceSessionId}`
               : `operator-session-${voiceSessionId}-g${threadGeneration}`,
           );
-    this.operators.set(operator.target.sessionID, operator);
+    this.operators.set(operator.target.threadId, operator);
     return operator;
   }
 
-  async bind(
-    target: OperatorTarget,
-    persona?: OperatorPersona,
-  ): Promise<OpenCodeOperatorInterface> {
-    if (!persona) throw new Error("missing operator persona");
-    this.boundPersonas.push(persona);
-    if (
-      target.directory !== this.directory ||
-      target.agent !== "overseer" ||
-      target.model.providerID !== OPERATOR_PROFILES.development.providerID ||
-      target.model.modelID !== OPERATOR_PROFILES.development.modelID ||
-      target.model.variant !== OPERATOR_PROFILES.development.variant
-    )
-      throw new Error("binding mismatch");
+  async bind(target: OperatorTarget): Promise<OperatorContract> {
+    if (target.projectId !== this.projectId) throw new Error("binding mismatch");
     const operator =
-      this.operators.get(target.sessionID) ??
-      (this.operators.size === 0 && this.#primary.target.sessionID === target.sessionID
+      this.operators.get(target.threadId) ??
+      (this.operators.size === 0 && this.#primary.target.threadId === target.threadId
         ? this.#primary
-        : new FakeOperator(target.sessionID));
-    this.operators.set(target.sessionID, operator);
+        : new FakeOperator(target.threadId));
+    this.operators.set(target.threadId, operator);
     return operator;
   }
 
   async deleteTarget(target: OperatorTarget) {
-    this.deleted.push(target.sessionID);
-    const kind = this.deletionKinds.get(target.sessionID)?.shift() ?? "verified-absent";
+    this.deleted.push(target.threadId);
+    const kind = this.deletionKinds.get(target.threadId)?.shift() ?? "verified-absent";
     if (kind === "verified-absent") {
-      this.operators.delete(target.sessionID);
+      this.operators.delete(target.threadId);
       return { kind, target };
     }
     if (kind === "failed")
@@ -252,9 +155,25 @@ class FakeOperatorManager implements OpenCodeOperatorManagerContract {
     return { kind, target, phase: "verify" as const, reason: "absence verification timed out" };
   }
 
-  async discard(operator: OpenCodeOperatorInterface): Promise<void> {
-    this.discarded.push(operator.target.sessionID);
-    this.operators.delete(operator.target.sessionID);
+  async discard(operator: OperatorContract): Promise<void> {
+    this.discarded.push(operator.target.threadId);
+    this.operators.delete(operator.target.threadId);
+  }
+
+  settleWhenIdle(target: OperatorTarget): void {
+    this.settled.push(target.threadId);
+  }
+
+  async catalog(): Promise<OperatorCatalog> {
+    return {
+      providers: [
+        {
+          instanceId: "codex",
+          displayName: "Codex",
+          models: [{ id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] }],
+        },
+      ],
+    };
   }
 }
 
@@ -373,7 +292,7 @@ class StaleOnAbortOperator extends FakeOperator {
         this.emit({
           kind: "cancelled",
           eventId: "stale-cancelled-during-switch",
-          sessionID: target.sessionID,
+          threadId: target.threadId,
         }),
       { once: true },
     );
@@ -632,9 +551,7 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
     opencodeSessionId,
     directory: "/project",
     agent: "overseer",
-    providerId: OPERATOR_PROFILES.development.providerID,
-    modelId: OPERATOR_PROFILES.development.modelID,
-    variant: OPERATOR_PROFILES.development.variant,
+    ...OPERATOR_BINDING_COLUMNS,
   } as const;
 }
 
@@ -658,12 +575,12 @@ describe("operator runtime", () => {
       );
       const session = await inbox.type("session");
       const sky = loadBundledPersonas().get("sky");
-      expect(manager.createdPersonas).toEqual([
+      expect(manager.created).toEqual([
         {
-          id: "sky",
-          revision: 3,
-          operatorPromptHash: sky.hashes.effectiveOperator,
-          effectiveOperatorPrompt: sky.effective.operator,
+          voiceSessionId: "voice-1",
+          threadGeneration: 1,
+          model: OPERATOR_MODEL,
+          runtimeMode: "full-access",
         },
       ]);
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -969,7 +886,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "between-calls-text",
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
         messageID: "between-calls-message",
         text: "New context",
         finalized: true,
@@ -977,7 +894,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "between-calls-idle",
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
       });
       await until(
         () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCompleted",
@@ -1000,8 +917,9 @@ describe("operator runtime", () => {
 
   test("explicitly ends a call while its control transport is disconnected", async () => {
     const openAiRealtime = new FakeOpenAiRealtime();
+    const manager = managerFor(new FakeOperator());
     const runtime = await createOperatorRuntime({
-      operators: managerFor(new FakeOperator()),
+      operators: manager,
       openAiRealtime,
     });
     try {
@@ -1038,6 +956,8 @@ describe("operator runtime", () => {
       expect(await ended.json()).toEqual({ closed: true });
       expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
       expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+      // Hanging up settles the session's operator thread (settle_on_hangup defaults on).
+      expect(manager.settled).toEqual(["operator-session"]);
     } finally {
       await runtime.close();
     }
@@ -1082,7 +1002,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "progress",
         eventId: "coding-progress",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         text: "Editing the bounded target and running its targeted test",
       });
       await until(() =>
@@ -1104,12 +1024,12 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "late-answer",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-late",
         text: "Changed acceptance-target.ts; bun test acceptance-target.test.ts passed.",
         finalized: true,
       });
-      operator.emit({ kind: "completed", eventId: "late-idle", sessionID: "operator-session" });
+      operator.emit({ kind: "completed", eventId: "late-idle", threadId: "operator-session" });
       await until(
         () =>
           runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState ===
@@ -1289,13 +1209,13 @@ describe("operator runtime", () => {
       firstOperator.emit({
         kind: "progress",
         eventId: "coordinator-bounded-update",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         text: "Reviewing the child report",
       });
       firstOperator.emit({
         kind: "question",
         eventId: "coordinator-question",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         requestId: "coordinator-question-1",
         prompt: "Which target should the coordinator use?",
         questions: [
@@ -1339,7 +1259,7 @@ describe("operator runtime", () => {
       firstOperator.emit({
         kind: "assistant-text",
         eventId: "coordinator-final",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "coordinator-final-message",
         text: "The coordinator verified the child result",
         finalized: true,
@@ -1347,7 +1267,7 @@ describe("operator runtime", () => {
       firstOperator.emit({
         kind: "completed",
         eventId: "coordinator-idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () =>
@@ -1396,7 +1316,7 @@ describe("operator runtime", () => {
       recoveredOperator.emit({
         kind: "assistant-text",
         eventId: "coordinator-authoritative-synthesis",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "coordinator-authoritative-synthesis-message",
         text: "The coordinator verified the consumed child result",
         finalized: true,
@@ -1689,7 +1609,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "answer",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "Everything is ready",
         finalized: true,
@@ -1697,7 +1617,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () =>
@@ -1785,6 +1705,7 @@ describe("operator runtime", () => {
         kind: "prompt",
         text: steerCall.instruction,
         commandId: expect.any(String),
+        delivery: "steer",
       });
       expect(operator.actions[1]).not.toHaveProperty("taskId");
       expect(operator.actions[1]).not.toHaveProperty("delegationId");
@@ -1820,12 +1741,12 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "answer",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "The project uses Bun",
         finalized: true,
       });
-      operator.emit({ kind: "completed", eventId: "idle", sessionID: "operator-session" });
+      operator.emit({ kind: "completed", eventId: "idle", threadId: "operator-session" });
       await until(() => openAiRealtime.outputs.length === 2);
       expect(openAiRealtime.outputs[1]).toMatchObject({
         providerCallId: "delegate-call",
@@ -1861,6 +1782,50 @@ describe("operator runtime", () => {
       expect(operator.actions).toEqual([]);
       operator.releaseSubscription();
       await until(() => operator.actions.length === 1);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("ignores operator events it already recorded, as a recovery replay repeats them", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => operator.actions.length === 1);
+      const text = {
+        kind: "assistant-text",
+        eventId: "item-1:text",
+        threadId: "operator-session",
+        messageID: "item-1",
+        text: "Ready.",
+        finalized: true,
+      } as const;
+      operator.emit(text);
+      operator.emit(text);
+      operator.emit({
+        kind: "completed",
+        eventId: "run-1:completed",
+        threadId: "operator-session",
+      });
+      await until(() =>
+        runtime.ledger.replay("voice-1", 0).events.some((event) => event.type === "TaskCompleted"),
+      );
+      const finals = runtime.ledger
+        .replay("voice-1", 0)
+        .events.filter((event) => event.type === "AssistantTurnFinal");
+      expect(finals).toHaveLength(1);
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -1936,14 +1901,14 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "progress",
         eventId: "operator-progress",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "running",
       });
       operator.emit({
         kind: "assistant-text",
         eventId: "operator-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "Ready",
         finalized: true,
@@ -1951,7 +1916,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "operator-idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(() => runtime.ledger.replay("voice-1", 0).events.length === 5);
       const events = runtime.ledger.replay("voice-1", 0).events;
@@ -2043,7 +2008,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: `${messageId}-text`,
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
         messageID: messageId,
         text,
         finalized: true,
@@ -2051,7 +2016,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: `${messageId}-idle`,
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
       });
       await until(() => ledger.replay(voiceSessionId, 0).events.at(-1)?.type === "TaskCompleted");
     };
@@ -2203,8 +2168,18 @@ describe("operator runtime", () => {
       resetBindingId = reset.outcome.reset.openCodeSessionId;
       expect(resetBindingId).toBe("operator-session-voice-1-g2");
       expect(manager.created).toEqual([
-        { voiceSessionId: "voice-1", threadGeneration: 1, thinkingEffort: "low" },
-        { voiceSessionId: "voice-1", threadGeneration: 2, thinkingEffort: "low" },
+        {
+          voiceSessionId: "voice-1",
+          threadGeneration: 1,
+          model: OPERATOR_MODEL,
+          runtimeMode: "full-access",
+        },
+        {
+          voiceSessionId: "voice-1",
+          threadGeneration: 2,
+          model: OPERATOR_MODEL,
+          runtimeMode: "full-access",
+        },
       ]);
       expect(ledger.operatorBindingHistory("voice-1").map(({ status }) => status)).toEqual([
         "superseded",
@@ -2301,7 +2276,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: `${marker}-text`,
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
         messageID: `${marker}-message`,
         text: marker,
         finalized: true,
@@ -2309,7 +2284,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: `${marker}-idle`,
-        sessionID: operator.target.sessionID,
+        threadId: operator.target.threadId,
       });
       await until(
         () => runtime.ledger.replay(voiceSessionId, 0).events.at(-1)?.type === "TaskCompleted",
@@ -2599,12 +2574,12 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "late-a-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-a",
         text: "Late result from task A",
         finalized: true,
       });
-      operator.emit({ kind: "completed", eventId: "idle-a", sessionID: "operator-session" });
+      operator.emit({ kind: "completed", eventId: "idle-a", threadId: "operator-session" });
       await Bun.sleep(10);
       inbox.socket.send(
         JSON.stringify({
@@ -2623,6 +2598,45 @@ describe("operator runtime", () => {
               event.payload.text === "Late result from task A",
           ),
       ).toBeFalse();
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a settled operator failure does not fence the next task", async () => {
+    // The T3 adapter reports a failure only once the thread is idle, with no later idle event.
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "task-a")));
+      await until(() => operator.actions.length === 1);
+      operator.emit({
+        kind: "failed",
+        eventId: "run-1:no-reply",
+        threadId: "operator-session",
+        message: "The operator finished without a reply",
+      });
+      await until(() => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskFailed");
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "task-b"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => operator.actions.length === 2);
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", commandId: "task-b" });
+      expect(runtime.ledger.operatorSettling()).toBeFalse();
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -2691,7 +2705,7 @@ describe("operator runtime", () => {
       secondOperator.emit({
         kind: "assistant-text",
         eventId: "restart-late-a-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-a",
         text: "Late result after restart",
         finalized: true,
@@ -2699,7 +2713,7 @@ describe("operator runtime", () => {
       secondOperator.emit({
         kind: "completed",
         eventId: "restart-idle-a",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(() => !ledger.operatorSettling());
       secondInbox.socket.send(
@@ -2761,7 +2775,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "operator-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "Finished before cancellation returned",
         finalized: true,
@@ -2769,7 +2783,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "operator-idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCompleted",
@@ -2818,7 +2832,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "failed",
         eventId: "abort-failure",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         message: "Request aborted",
       });
       await Bun.sleep(10);
@@ -2863,7 +2877,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "stale-idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await Bun.sleep(10);
       expect(runtime.ledger.replay("voice-1", 0).events.map((event) => event.type)).toEqual([
@@ -2875,7 +2889,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "current-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "message-1",
         text: "Ready",
         finalized: true,
@@ -2883,7 +2897,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "current-idle",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCompleted",
@@ -2909,9 +2923,7 @@ describe("operator runtime", () => {
       opencodeSessionId: "operator-g1",
       directory: "/project",
       agent: "overseer",
-      providerId: OPERATOR_PROFILES.development.providerID,
-      modelId: OPERATOR_PROFILES.development.modelID,
-      variant: OPERATOR_PROFILES.development.variant,
+      ...OPERATOR_BINDING_COLUMNS,
     });
     ledger.commitSessionReset(
       {
@@ -2934,9 +2946,7 @@ describe("operator runtime", () => {
         opencodeSessionId: "operator-g2",
         directory: "/project",
         agent: "overseer",
-        providerId: OPERATOR_PROFILES.development.providerID,
-        modelId: OPERATOR_PROFILES.development.modelID,
-        variant: OPERATOR_PROFILES.development.variant,
+        ...OPERATOR_BINDING_COLUMNS,
       },
     );
     const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
@@ -3017,9 +3027,7 @@ describe("operator runtime", () => {
       opencodeSessionId: "operator-g1",
       directory: "/project",
       agent: "overseer",
-      providerId: OPERATOR_PROFILES.development.providerID,
-      modelId: OPERATOR_PROFILES.development.modelID,
-      variant: OPERATOR_PROFILES.development.variant,
+      ...OPERATOR_BINDING_COLUMNS,
     });
     ledger.commitSessionReset(
       {
@@ -3042,14 +3050,12 @@ describe("operator runtime", () => {
         opencodeSessionId: "operator-g2",
         directory: "/project",
         agent: "overseer",
-        providerId: OPERATOR_PROFILES.development.providerID,
-        modelId: OPERATOR_PROFILES.development.modelID,
-        variant: OPERATOR_PROFILES.development.variant,
+        ...OPERATOR_BINDING_COLUMNS,
       },
     );
     ledger.database
       .query(`
-        UPDATE operator_thread_bindings SET agent = 'incompatible-agent'
+        UPDATE operator_thread_bindings SET variant = 'low'
         WHERE voice_session_id = 'session-1' AND thread_generation = 1
       `)
       .run();
@@ -3320,7 +3326,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "gemini-text",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "gemini-message",
         text: "The project is ready.",
         finalized: true,
@@ -3328,7 +3334,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "gemini-complete",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () =>
@@ -3368,7 +3374,8 @@ describe("operator runtime", () => {
 
   test("anchors a closed Gemini late outcome at close before finalized dialogue", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const manager = managerFor(operator);
+    const runtime = await createOperatorRuntime({ operators: manager });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     try {
       inbox.socket.send(
@@ -3412,6 +3419,8 @@ describe("operator runtime", () => {
         }),
       );
       await Bun.sleep(10);
+      // A terminal Gemini close is a hang-up, so the session's operator thread is settled.
+      expect(manager.settled).toEqual(["operator-session"]);
       const closeSequence = runtime.ledger.sessionEventSequence("gemini-closed");
       runtime.appendEvent("gemini-closed", session.connectionEpoch, {
         eventId: "late-user",
@@ -3430,7 +3439,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "closed-answer",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "closed-message",
         text: "Closed result",
         finalized: true,
@@ -3438,7 +3447,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "closed-complete",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () =>
@@ -3528,7 +3537,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "assistant-text",
         eventId: "reconnect-answer",
-        sessionID: "operator-session",
+        threadId: "operator-session",
         messageID: "reconnect-message",
         text: "Reconnect result",
         finalized: true,
@@ -3536,7 +3545,7 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "completed",
         eventId: "reconnect-complete",
-        sessionID: "operator-session",
+        threadId: "operator-session",
       });
       await until(
         () =>

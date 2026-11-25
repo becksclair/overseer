@@ -9,7 +9,9 @@ import {
 } from "@overseer/personas";
 import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
+  DEFAULT_OPERATOR_SETTINGS,
   DEFAULT_VOICE_SETTINGS,
+  SETTINGS_SCHEMA_VERSION,
   CLIENT_DELIVERY_LIMITS,
   CLIENT_DELIVERY_SCHEMA_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
@@ -102,7 +104,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 24;
+const SCHEMA_VERSION = 25;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -678,6 +680,20 @@ type VoiceProjectionUpdateRow = {
   terminal: number;
 };
 
+/** Map a legacy OpenCode thinking effort onto the default T3 operator's reasoning effort. */
+function operatorSettingsFromLegacyEffort(effort: unknown): VoiceSettings["operator"] {
+  const reasoningEffort =
+    typeof effort === "string" && ["low", "medium", "high", "xhigh", "max"].includes(effort)
+      ? effort
+      : "low";
+  return {
+    ...DEFAULT_OPERATOR_SETTINGS,
+    options: DEFAULT_OPERATOR_SETTINGS.options.map((option) =>
+      option.id === "reasoningEffort" ? { id: option.id, value: reasoningEffort } : option,
+    ),
+  };
+}
+
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
@@ -884,6 +900,58 @@ export class Ledger {
     if (version < 22) this.migratePersonas();
     if (version < 23) this.migrateLedgerProjections();
     if (version < 24) this.migrateSessionCatalogIndex();
+    if (version < 25) this.migrateT3OperatorSettings();
+  }
+
+  /** Settings v2 named an OpenCode thinking effort; v3 selects a T3 provider instance and model. */
+  private migrateT3OperatorSettings(): void {
+    this.transaction(() => {
+      const upgrade = (json: string): VoiceSettings | undefined => {
+        const stored = JSON.parse(json) as { schema_version?: number; operator?: unknown };
+        if (stored.schema_version === SETTINGS_SCHEMA_VERSION) return undefined;
+        const effort = (stored.operator as { thinking_effort?: unknown } | undefined)
+          ?.thinking_effort;
+        return voiceSettingsSchema.parse({
+          ...stored,
+          schema_version: SETTINGS_SCHEMA_VERSION,
+          operator: operatorSettingsFromLegacyEffort(effort),
+        });
+      };
+      const defaults = this.database
+        .query<{ settings_json: string }, []>(
+          "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
+        )
+        .get();
+      const upgradedDefaults = defaults ? upgrade(defaults.settings_json) : undefined;
+      if (upgradedDefaults)
+        this.database
+          .query(
+            "UPDATE voice_settings_defaults SET schema_version = ?, settings_json = ? WHERE singleton = 1",
+          )
+          .run(SETTINGS_SCHEMA_VERSION, JSON.stringify(upgradedDefaults));
+      const sessions = this.database
+        .query<{ session_id: string; desired_json: string; applied_json: string }, []>(
+          "SELECT session_id, desired_json, applied_json FROM voice_session_settings",
+        )
+        .all();
+      for (const row of sessions) {
+        const desired = upgrade(row.desired_json);
+        const applied = upgrade(row.applied_json);
+        if (!desired && !applied) continue;
+        this.database
+          .query(
+            `UPDATE voice_session_settings
+             SET schema_version = ?, desired_json = ?, applied_json = ? WHERE session_id = ?`,
+          )
+          .run(
+            SETTINGS_SCHEMA_VERSION,
+            desired ? JSON.stringify(desired) : row.desired_json,
+            applied ? JSON.stringify(applied) : row.applied_json,
+            row.session_id,
+          );
+      }
+      this.database.exec("PRAGMA user_version = 25");
+    });
   }
 
   private migrateSessionCatalogIndex(): void {
@@ -1529,7 +1597,7 @@ export class Ledger {
         const settings = voiceSettingsSchema.parse({
           ...this.#initialSettings,
           realtime: { ...this.#initialSettings.realtime, model: "gpt-realtime" },
-          operator: { thinking_effort: row.variant },
+          operator: operatorSettingsFromLegacyEffort(row.variant),
         });
         this.database
           .query(`
@@ -1771,6 +1839,17 @@ export class Ledger {
 
   sessionEventSequence(sessionId: string): number {
     return this.session(sessionId).last_event_sequence;
+  }
+
+  /** Whether an event with this id is already recorded (event ids are globally unique). */
+  hasEvent(eventId: string): boolean {
+    return (
+      this.database
+        .query<{ found: number }, [string]>(
+          "SELECT 1 AS found FROM session_events WHERE event_id = ?",
+        )
+        .get(eventId) !== null
+    );
   }
 
   private transaction<T>(operation: () => T): T {
@@ -3297,7 +3376,7 @@ export class Ledger {
             taskId: dispatch.taskId,
             type: "TaskProgress",
             payload: {
-              message: "OpenCode dispatch is indeterminate and requires reconciliation",
+              message: "Operator dispatch is indeterminate and requires reconciliation",
             },
           },
           dispatch.commandId,

@@ -1,0 +1,13 @@
+{
+  "name": "@overseer/t3-operator",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "../../node_modules/@typescript/native/bin/tsc -b",
+    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
+  },
+  "dependencies": {
+    "@overseer/protocol": "workspace:*"
+  }
+}

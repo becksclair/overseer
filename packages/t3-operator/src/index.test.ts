@@ -1,0 +1,724 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  T3McpClient,
+  T3OperatorManager,
+  type OperatorEvent,
+  type OperatorTarget,
+} from "./index.ts";
+
+type Item = {
+  position: number;
+  itemId: string;
+  runId: string | null;
+  type: string;
+  status: string;
+  text?: string;
+  messageId?: string;
+};
+type Thread = {
+  threadId: string;
+  projectId: string;
+  status: string;
+  latestRunId: string | null;
+  activeRunId: string | null;
+  runCount: number;
+  pendingRequestCount: number;
+  pendingBackgroundTasks: unknown[];
+  blockedOnThreadWait: boolean;
+  archived: boolean;
+  settled: boolean;
+};
+type Call = { tool: string; args: Record<string, any> };
+type Reply = Record<string, unknown> | { error: string; code?: string } | { httpStatus: number };
+type Override = (args: Record<string, any>) => Reply | Promise<Reply> | undefined;
+
+const PROJECT = "project-1";
+const unavailable = () => ({ httpStatus: 503 });
+const MODEL = { instanceId: "codex", model: "gpt-6.1-terra", options: [] };
+
+function fakeT3() {
+  const thread: Thread = {
+    threadId: "thread-1",
+    projectId: PROJECT,
+    status: "idle",
+    latestRunId: null,
+    activeRunId: null,
+    runCount: 0,
+    pendingRequestCount: 0,
+    pendingBackgroundTasks: [],
+    blockedOnThreadWait: false,
+    archived: false,
+    settled: false,
+  };
+  const items: Item[] = [];
+  const questions = new Map<string, unknown[]>();
+  const calls: Call[] = [];
+  const overrides = new Map<string, Override[]>();
+  let position = 0;
+
+  const handle = async (tool: string, args: Record<string, any>): Promise<Reply> => {
+    const override = overrides.get(tool)?.shift();
+    const overridden = await override?.(args);
+    if (overridden) return overridden;
+    switch (tool) {
+      case "t3_thread_launch":
+        return { threadId: thread.threadId, projectId: thread.projectId };
+      case "t3_thread_read": {
+        if (args.view !== "activity") return { thread, items: [] };
+        if (args.itemId) return { thread, items: [] };
+        if (args.afterPosition === undefined) {
+          const older =
+            args.beforePosition === undefined
+              ? items
+              : items.filter((item) => item.position < args.beforePosition);
+          const page = older.slice(-(args.limit ?? 50));
+          return {
+            thread,
+            items: page.toReversed(),
+            nextPosition: items.at(-1)?.position ?? null,
+            earlierPosition: page.length < older.length ? (page[0]?.position ?? null) : null,
+          };
+        }
+        const after = items.filter((item) => item.position > args.afterPosition);
+        return {
+          thread,
+          items: after,
+          nextPosition: after.at(-1)?.position ?? null,
+          hasMore: false,
+        };
+      }
+      case "t3_thread_send":
+        return { messageId: `message:${args.clientRequestId}`, delivery: "started" };
+      case "t3_thread_interrupt":
+        return thread.activeRunId
+          ? { status: "interrupt_requested", runId: thread.activeRunId }
+          : { status: "no_active_run", runId: null };
+      case "t3_pending_request":
+        if (args.action === "list") return { requestIds: [...questions.keys()] };
+        if (args.action === "read")
+          return { requestId: args.requestId, questions: questions.get(args.requestId) ?? [] };
+        questions.delete(args.requestId);
+        thread.pendingRequestCount = questions.size;
+        return { sequence: 1 };
+      case "t3_thread_organize":
+        if (args.action === "archive") thread.archived = true;
+        if (args.action === "unarchive") thread.archived = false;
+        if (args.action === "settle") thread.settled = true;
+        return { sequence: 1 };
+      case "orchestrator_capabilities":
+        return {
+          providers: [
+            {
+              providerInstanceId: "codex",
+              displayName: "Codex",
+              models: [
+                { id: "gpt-6.1-terra", options: [{ id: "reasoningEffort", values: ["low"] }] },
+              ],
+              constraints: [],
+            },
+            {
+              providerInstanceId: "grok",
+              displayName: "Grok",
+              models: [{ id: "grok-build" }],
+              constraints: ["Provider instance is disabled."],
+            },
+          ],
+        };
+      default:
+        return { error: `unknown tool ${tool}` };
+    }
+  };
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const message = (await request.json()) as {
+        id?: number;
+        method: string;
+        params?: { name: string; arguments: Record<string, any> };
+      };
+      const headers = { "content-type": "application/json", "mcp-session-id": "session-1" };
+      if (message.id === undefined) return new Response(null, { status: 202, headers });
+      if (message.method !== "tools/call")
+        return Response.json({ jsonrpc: "2.0", id: message.id, result: {} }, { headers });
+      const { name, arguments: args } = message.params!;
+      calls.push({ tool: name, args });
+      const reply = await handle(name, args);
+      if ("httpStatus" in reply) return new Response("boom", { status: Number(reply.httpStatus) });
+      const result =
+        "error" in reply
+          ? {
+              isError: true,
+              content: [
+                { type: "text", text: JSON.stringify({ code: reply.code, message: reply.error }) },
+              ],
+            }
+          : { structuredContent: reply };
+      return Response.json({ jsonrpc: "2.0", id: message.id, result }, { headers });
+    },
+  });
+
+  return {
+    thread,
+    calls,
+    questions,
+    stop: () => server.stop(true),
+    override(tool: string, ...replies: Override[]) {
+      overrides.set(tool, [...(overrides.get(tool) ?? []), ...replies]);
+    },
+    item(runId: string | null, type: string, status: string, text?: string): Item {
+      const item = { position: ++position, itemId: `item-${position}`, runId, type, status, text };
+      items.push(item);
+      return item;
+    },
+    startRun(runId: string) {
+      thread.latestRunId = runId;
+      thread.activeRunId = runId;
+      thread.status = "running";
+      thread.runCount += 1;
+    },
+    finishRun(status = "completed") {
+      thread.activeRunId = null;
+      thread.status = status;
+    },
+    manager() {
+      const client = new T3McpClient({
+        origin: `http://127.0.0.1:${server.port}`,
+        accessToken: () => "token",
+      });
+      return new T3OperatorManager({
+        client,
+        projectId: PROJECT,
+        busyPollMs: 5,
+        idlePollMs: 5,
+        settlePollMs: 5,
+      });
+    },
+  };
+}
+
+let current: ReturnType<typeof fakeT3> | undefined;
+afterEach(() => {
+  current?.stop();
+  current = undefined;
+});
+const setup = () => (current = fakeT3());
+const target: OperatorTarget = { projectId: PROJECT, threadId: "thread-1", model: MODEL };
+
+async function collect(
+  events: AsyncIterable<OperatorEvent>,
+  until: (seen: OperatorEvent[]) => boolean,
+  timeoutMs = 2_000,
+): Promise<OperatorEvent[]> {
+  const seen: OperatorEvent[] = [];
+  const iterator = events[Symbol.asyncIterator]();
+  const deadline = Date.now() + timeoutMs;
+  while (!until(seen)) {
+    const next = await Promise.race([
+      iterator.next(),
+      Bun.sleep(Math.max(0, deadline - Date.now())).then(() => "timeout" as const),
+    ]);
+    if (next === "timeout") throw new Error(`timed out; saw ${JSON.stringify(seen)}`);
+    if (next.done) break;
+    seen.push(next.value);
+  }
+  return seen;
+}
+
+describe("T3OperatorManager", () => {
+  test("creates an empty full-access thread with a deterministic launch key", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().create("voice-1", 2, MODEL, "full-access");
+    expect(operator.target).toEqual(target);
+    const launch = t3.calls.find((call) => call.tool === "t3_thread_launch")!;
+    expect(launch.args.clientRequestId).toMatch(/^overseer:voice-1:2:[0-9a-f]{16}$/);
+    expect(launch.args.runtimeMode).toBe("full-access");
+    expect(launch.args.message).toBeUndefined();
+  });
+
+  test("unarchives the thread a retried create gets back after a rollback", async () => {
+    const t3 = setup();
+    t3.thread.archived = true;
+    await t3.manager().create("voice-1", 1, MODEL, "full-access");
+    expect(t3.thread.archived).toBe(false);
+  });
+
+  test("launches threads in the configured runtime mode, under a key that covers it", async () => {
+    const t3 = setup();
+    const manager = t3.manager();
+    await manager.create("voice-1", 1, MODEL, "auto-accept-edits");
+    await manager.create("voice-1", 1, MODEL, "full-access");
+    const launches = t3.calls.filter((call) => call.tool === "t3_thread_launch");
+    expect(launches[0]!.args.runtimeMode).toBe("auto-accept-edits");
+    // A retry with other permissions never reuses the first thread.
+    expect(launches[0]!.args.clientRequestId).not.toBe(launches[1]!.args.clientRequestId);
+  });
+
+  test("refuses a launched thread that already has work", async () => {
+    const t3 = setup();
+    t3.thread.runCount = 1;
+    await expect(t3.manager().create("voice-1", 1, MODEL, "full-access")).rejects.toThrow(
+      "not empty",
+    );
+  });
+
+  test("binds by project and thread only", async () => {
+    const t3 = setup();
+    const manager = t3.manager();
+    await expect(
+      manager.bind({ ...target, model: { ...MODEL, model: "other" } }),
+    ).resolves.toBeDefined();
+    await expect(manager.bind({ ...target, projectId: "elsewhere" })).rejects.toThrow("different");
+  });
+
+  test("deletion archives and verifies", async () => {
+    const t3 = setup();
+    const result = await t3.manager().deleteTarget(target);
+    expect(result.kind).toBe("verified-absent");
+    expect(t3.thread.archived).toBe(true);
+  });
+
+  test("a missing thread counts as deleted", async () => {
+    const t3 = setup();
+    t3.override("t3_thread_organize", () => ({ error: "Thread not found", code: "not_found" }));
+    t3.override("t3_thread_read", () => ({ error: "Thread not found", code: "not_found" }));
+    expect((await t3.manager().deleteTarget(target)).kind).toBe("verified-absent");
+  });
+
+  test("settles only once the thread has stopped working", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.manager().settleWhenIdle(target);
+    await Bun.sleep(30);
+    expect(t3.thread.settled).toBe(false);
+    t3.finishRun();
+    await Bun.sleep(30);
+    expect(t3.thread.settled).toBe(true);
+  });
+
+  test("catalog drops disabled providers", async () => {
+    const t3 = setup();
+    const catalog = await t3.manager().catalog();
+    expect(catalog.providers.map((provider) => provider.instanceId)).toEqual(["codex"]);
+    expect(catalog.providers[0]!.models[0]).toEqual({
+      id: "gpt-6.1-terra",
+      label: "gpt-6.1-terra",
+      options: [{ id: "reasoningEffort", values: ["low"] }],
+    });
+  });
+});
+
+describe("T3Operator.dispatch", () => {
+  test("queues new tasks, steers steering prompts, and caches by command id", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const first = await operator.dispatch({ kind: "prompt", text: "do it", commandId: "c1" });
+    expect(first).toEqual({ kind: "accepted", commandId: "c1", providerMessageId: "message:c1" });
+    await operator.dispatch({ kind: "prompt", text: "do it", commandId: "c1" });
+    await operator.dispatch({ kind: "prompt", text: "also", commandId: "c2", delivery: "steer" });
+    const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(sends.map((call) => [call.args.clientRequestId, call.args.mode])).toEqual([
+      ["c1", "queue"],
+      ["c2", "auto"],
+    ]);
+  });
+
+  test("retries ambiguous sends with the same key, then reports indeterminate", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.override("t3_thread_send", unavailable, unavailable, unavailable);
+    const result = await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" });
+    expect(result.kind).toBe("indeterminate");
+    const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(sends).toHaveLength(3);
+    expect(new Set(sends.map((call) => call.args.clientRequestId))).toEqual(new Set(["c1"]));
+    // Reconciliation re-sends under the same key; T3 deduplicates.
+    expect(
+      (await operator.reconcile("c1", { kind: "prompt", text: "x", commandId: "c1" }))?.kind,
+    ).toBe("accepted");
+  });
+
+  test("definite failures are rejections", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.override("t3_thread_send", () => ({ error: "Thread is archived", code: "invalid_request" }));
+    expect((await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" })).kind).toBe(
+      "rejected",
+    );
+    expect(
+      (
+        await operator.dispatch({
+          kind: "permission",
+          requestId: "r",
+          reply: "once",
+          commandId: "p",
+        })
+      ).kind,
+    ).toBe("rejected");
+  });
+
+  test("answers questions keyed by T3 question id", async () => {
+    const t3 = setup();
+    t3.questions.set("req-1", [
+      { id: "drink", header: "Drink", question: "Tea or coffee?", options: [] },
+      { id: "snacks", header: "Snacks", question: "Which?", options: [], multiSelect: true },
+    ]);
+    t3.thread.pendingRequestCount = 1;
+    const operator = await t3.manager().bind(target);
+    const result = await operator.dispatch({
+      kind: "question",
+      requestId: "req-1",
+      answers: [["Tea"], ["Biscuits", "Cake"]],
+      commandId: "q1",
+    });
+    expect(result.kind).toBe("accepted");
+    const respond = t3.calls.find(
+      (call) => call.tool === "t3_pending_request" && call.args.action === "respond",
+    )!;
+    expect(respond.args.answers).toEqual({ drink: "Tea", snacks: ["Biscuits", "Cake"] });
+  });
+});
+
+describe("T3Operator.events", () => {
+  test("streams only work after subscription, text before completion, once each", async () => {
+    const t3 = setup();
+    t3.startRun("run-0");
+    t3.item("run-0", "assistant_message", "completed", "old answer");
+    t3.finishRun();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run-1");
+    t3.item("run-1", "user_message", "completed", "go");
+    t3.item("run-1", "command_execution", "running");
+    const reply = t3.item("run-1", "assistant_message", "running", "partial");
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "progress"));
+    reply.status = "completed";
+    reply.text = "final answer";
+    t3.finishRun();
+    seen.push(...(await collect(events, (all) => all.some((event) => event.kind === "completed"))));
+    abort.abort();
+    expect(seen.map((event) => event.kind)).toEqual(["progress", "assistant-text", "completed"]);
+    const text = seen.find((event) => event.kind === "assistant-text");
+    expect(text && "text" in text ? text.text : undefined).toBe("final answer");
+    expect(new Set(seen.map((event) => event.eventId)).size).toBe(seen.length);
+  });
+
+  test("does not complete while background work is pending", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-1");
+    t3.item("run-1", "assistant_message", "completed", "started in background");
+    t3.finishRun();
+    t3.thread.status = "waiting";
+    t3.thread.pendingBackgroundTasks = [{ id: "task" }];
+    const early = await collect(events, (all) => all.length >= 1);
+    expect(early.map((event) => event.kind)).toEqual(["assistant-text"]);
+    await Bun.sleep(40);
+    t3.thread.pendingBackgroundTasks = [];
+    t3.startRun("run-2");
+    t3.item("run-2", "assistant_message", "completed", "done");
+    t3.finishRun();
+    const rest = await collect(events, (all) => all.some((event) => event.kind === "completed"));
+    abort.abort();
+    expect(rest.map((event) => event.kind)).toEqual(["assistant-text", "completed"]);
+    expect(rest[1]!.eventId).toBe("run-2:completed");
+  });
+
+  test("a completed run without a reply fails instead of hanging", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run-1");
+    t3.finishRun();
+    const seen = await collect(events, (all) => all.length >= 1);
+    abort.abort();
+    expect(seen[0]).toMatchObject({
+      kind: "failed",
+      eventId: expect.stringMatching(/^run-1:no-reply:/u),
+    });
+  });
+
+  test("a dispatch that lands during a poll does not end the turn before it starts", async () => {
+    const t3 = setup();
+    t3.startRun("run-0");
+    t3.item("run-0", "assistant_message", "completed", "old answer");
+    t3.finishRun();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    // Hold the next poll's read: it observes the idle thread but answers after the send.
+    const gate = Promise.withResolvers<void>();
+    const observed = Promise.withResolvers<void>();
+    t3.override("t3_thread_read", async () => {
+      const stale = { thread: structuredClone(t3.thread), items: [], hasMore: false };
+      observed.resolve();
+      await gate.promise;
+      return stale;
+    });
+    const seen = collect(events, (all) =>
+      all.some((event) => event.kind === "completed" || event.kind === "failed"),
+    );
+    await observed.promise;
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run-1");
+    gate.resolve();
+    await Bun.sleep(30);
+    t3.item("run-1", "assistant_message", "completed", "answer");
+    t3.finishRun();
+    const result = await seen;
+    abort.abort();
+    expect(result.map((event) => event.kind)).toEqual(["assistant-text", "completed"]);
+    expect(result.at(-1)!.eventId).toBe("run-1:completed");
+  });
+
+  test("every abort ends in a terminal event", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    // Idle thread: T3 reports no active run, so the adapter supplies the terminal event.
+    expect((await operator.dispatch({ kind: "abort", commandId: "a1" })).kind).toBe("accepted");
+    const idle = await collect(events, (all) => all.length >= 1);
+    expect(idle[0]).toMatchObject({ kind: "cancelled", eventId: "a1:no-active-run" });
+    // Running thread: the interrupted run is the terminal event.
+    t3.startRun("run-1");
+    await Bun.sleep(20);
+    await operator.dispatch({ kind: "abort", commandId: "a2" });
+    t3.finishRun("interrupted");
+    const running = await collect(events, (all) => all.length >= 1);
+    expect(running[0]).toMatchObject({ kind: "cancelled", eventId: "run-1:cancelled" });
+    // A provider that fails the interrupted run still ends the turn as a cancellation.
+    t3.startRun("run-2");
+    await Bun.sleep(20);
+    await operator.dispatch({ kind: "abort", commandId: "a3" });
+    t3.finishRun("failed");
+    const failed = await collect(events, (all) => all.length >= 1);
+    abort.abort();
+    expect(failed[0]).toMatchObject({ kind: "cancelled", eventId: "run-2:cancelled" });
+  });
+
+  test("reports a permission prompt waiting in T3", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-1");
+    // T3 surfaces a permission prompt as an approval_request item and a pending request.
+    const prompt = t3.item("run-1", "approval_request", "running");
+    t3.thread.pendingRequestCount = 1;
+    const seen = await collect(events, (all) => all.length >= 1);
+    await Bun.sleep(30);
+    prompt.status = "completed";
+    t3.thread.pendingRequestCount = 0;
+    t3.item("run-1", "assistant_message", "completed", "done");
+    t3.finishRun();
+    seen.push(...(await collect(events, (all) => all.some((event) => event.kind === "completed"))));
+    abort.abort();
+    expect(seen.map((event) => event.kind)).toEqual(["progress", "assistant-text", "completed"]);
+    expect(seen[0]).toMatchObject({ text: "Waiting for approval in T3 Code" });
+  });
+
+  test("a send's run that T3 has not projected yet does not end the turn", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.override("t3_thread_send", () => ({ messageId: "m1", runId: "run-1", delivery: "queued" }));
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    // Poll while several reads still show the idle thread without run-1.
+    const seen = collect(events, (all) => all.some((event) => event.kind !== "assistant-text"));
+    await Bun.sleep(60);
+    t3.startRun("run-1");
+    t3.item("run-1", "assistant_message", "completed", "done");
+    t3.finishRun();
+    const kinds = (await seen).map((event) => event.kind);
+    abort.abort();
+    expect(kinds).toEqual(["assistant-text", "completed"]);
+  });
+
+  test("recovery replays the latest run so work finished during downtime ends", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.item("run-1", "user_message", "completed", "go");
+    t3.item("run-1", "assistant_message", "completed", "finished while down");
+    t3.finishRun();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "completed"));
+    abort.abort();
+    expect(seen.map((event) => event.kind)).toEqual(["assistant-text", "completed"]);
+    expect(seen[1]!.eventId).toBe("run-1:completed");
+  });
+
+  test("recovery ends an interrupted run as a cancellation", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.finishRun("interrupted");
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.length >= 1);
+    abort.abort();
+    expect(seen[0]).toMatchObject({ kind: "cancelled", eventId: "run-1:cancelled" });
+  });
+
+  test("recovery re-delivers a question raised while the daemon was down", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.thread.status = "waiting";
+    t3.questions.set("req-1", [{ id: "q", question: "Which one?", options: [] }]);
+    t3.thread.pendingRequestCount = 1;
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.length >= 1);
+    abort.abort();
+    expect(seen[0]).toMatchObject({ kind: "question", requestId: "req-1" });
+  });
+
+  test("recovery on a thread that never ran still ends the outstanding turn", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.length >= 1);
+    abort.abort();
+    expect(seen[0]).toMatchObject({
+      kind: "failed",
+      eventId: expect.stringMatching(/^thread:no-reply:/u),
+    });
+  });
+
+  test("recovery pages back to the start of a long run", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.item("run-1", "assistant_message", "completed", "the answer");
+    for (let index = 0; index < 150; index += 1) t3.item("run-1", "command_execution", "completed");
+    t3.finishRun();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "completed"));
+    abort.abort();
+    expect(seen.filter((event) => event.kind === "assistant-text")).toHaveLength(1);
+    expect(seen.at(-1)).toMatchObject({ kind: "completed" });
+  });
+
+  test("recovery pages past items that belong to no run", async () => {
+    const t3 = setup();
+    t3.startRun("run-1");
+    t3.item("run-1", "assistant_message", "completed", "the answer");
+    for (let index = 0; index < 150; index += 1)
+      t3.item(index === 140 ? null : "run-1", "command_execution", "completed");
+    t3.finishRun();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal, { resume: true });
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "completed"));
+    abort.abort();
+    expect(seen.filter((event) => event.kind === "assistant-text")).toHaveLength(1);
+  });
+
+  test("an abandoned unfinished reply does not pin the read position", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-1");
+    const stuck = t3.item("run-1", "assistant_message", "running", "partial");
+    t3.finishRun("interrupted");
+    const iterator = events[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ kind: "cancelled" });
+    void iterator.next();
+    await Bun.sleep(40);
+    abort.abort();
+    const reads = t3.calls.filter(
+      (call) => call.tool === "t3_thread_read" && call.args.afterPosition !== undefined,
+    );
+    expect(reads.at(-1)!.args.afterPosition).toBeGreaterThanOrEqual(stuck.position);
+  });
+
+  test("a run already superseded by a newer one does not hold the turn", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.override("t3_thread_send", () => ({ messageId: "m1", runId: "run:t:ordinal:1" }));
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run:t:ordinal:2");
+    t3.item("run:t:ordinal:2", "assistant_message", "completed", "done");
+    t3.finishRun();
+    const started = Date.now();
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "completed"));
+    abort.abort();
+    expect(seen.at(-1)).toMatchObject({ kind: "completed" });
+    // Holding for 40 polls at 5 ms would take well over 200 ms.
+    expect(Date.now() - started).toBeLessThan(200);
+  });
+
+  test("an interrupt whose end went unobserved does not cancel a later turn", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.startRun("run-1");
+    // Accepted while nothing is subscribed, so its terminal transition is never seen.
+    await operator.dispatch({ kind: "abort", commandId: "a1" });
+    t3.finishRun("interrupted");
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    await operator.dispatch({ kind: "prompt", text: "next", commandId: "c2" });
+    t3.startRun("run-2");
+    t3.item("run-2", "assistant_message", "completed", "done");
+    t3.finishRun("completed");
+    const seen = await collect(events, (all) =>
+      all.some((event) => event.kind !== "assistant-text"),
+    );
+    abort.abort();
+    expect(seen.at(-1)).toMatchObject({ kind: "completed", eventId: "run-2:completed" });
+  });
+
+  test("a question whose first read fails is still delivered", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.override("t3_pending_request", () => undefined, unavailable);
+    t3.startRun("run-1");
+    t3.questions.set("req-1", [{ id: "q", question: "Which branch?", options: [] }]);
+    t3.thread.pendingRequestCount = 1;
+    const seen = await collect(events, (all) => all.length >= 1, 5_000);
+    abort.abort();
+    expect(seen[0]).toMatchObject({ kind: "question", requestId: "req-1" });
+  });
+
+  test("emits each new question once and ignores questions pending before subscription", async () => {
+    const t3 = setup();
+    t3.questions.set("old", [{ id: "q", question: "Old?", options: [] }]);
+    t3.thread.pendingRequestCount = 1;
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-1");
+    t3.questions.set("new", [
+      { id: "drink", header: "Drink", question: "Tea or coffee?", options: [{ label: "Tea" }] },
+    ]);
+    t3.thread.pendingRequestCount = 2;
+    const seen = await collect(events, (all) => all.length >= 1);
+    await Bun.sleep(30);
+    abort.abort();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      kind: "question",
+      requestId: "new",
+      eventId: "new:question",
+      questions: [{ header: "Drink", question: "Tea or coffee?", options: [{ label: "Tea" }] }],
+    });
+  });
+});

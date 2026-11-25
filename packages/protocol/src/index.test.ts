@@ -4,6 +4,7 @@ import {
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
   DEFAULT_VOICE_SETTINGS,
+  operatorReasoningChoice,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
   defaultSettingsRecordSchema,
@@ -1360,7 +1361,25 @@ describe("voice settings contract", () => {
       },
       {
         ...DEFAULT_VOICE_SETTINGS,
-        operator: { thinking_effort: "ultra" },
+        operator: { thinking_effort: "low" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: { ...DEFAULT_VOICE_SETTINGS.operator, provider_instance_id: "has spaces" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: { ...DEFAULT_VOICE_SETTINGS.operator, runtime_mode: "approval-required" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: {
+          ...DEFAULT_VOICE_SETTINGS.operator,
+          options: [
+            { id: "reasoningEffort", value: "low" },
+            { id: "reasoningEffort", value: "high" },
+          ],
+        },
       },
       {
         ...DEFAULT_VOICE_SETTINGS,
@@ -1412,5 +1431,35 @@ describe("voice settings contract", () => {
         settings: DEFAULT_VOICE_SETTINGS,
       }),
     ).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
+  });
+});
+
+describe("operator reasoning choice", () => {
+  test("keeps a saved effort selectable when the catalog no longer offers it", () => {
+    const choice = operatorReasoningChoice(
+      { ...DEFAULT_VOICE_SETTINGS.operator, options: [{ id: "reasoningEffort", value: "max" }] },
+      {
+        runtime_modes: ["full-access", "auto-accept-edits"],
+        available: true,
+        providers: [
+          {
+            instance_id: "codex",
+            display_name: "Codex",
+            models: [
+              {
+                id: "gpt-6.1-terra",
+                label: "Terra",
+                options: [{ id: "reasoningEffort", values: ["low", "medium"] }],
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(choice).toEqual({
+      id: "reasoningEffort",
+      values: ["max", "low", "medium"],
+      value: "max",
+    });
   });
 });

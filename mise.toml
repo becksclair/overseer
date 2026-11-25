@@ -71,25 +71,9 @@ run = "bun run typecheck"
 description = "Build all unpackaged production bundles"
 run = "bun run build"
 
-[tasks."release:build"]
-description = "Stage an unsigned Linux package-root payload; pass --version <SemVer>"
-run = "bun run release:build"
-
-[tasks."release:native:validate"]
-description = "Validate native Linux payload layout, modes, and immutable identity"
-run = "bun run release:native:validate"
-
-[tasks."package:arch:build"]
-description = "Build and disposable-install the unsigned Arch package"
-run = "bun run package:arch:build"
-
-[tasks."package:debian:build"]
-description = "Build the deterministic standalone Debian package"
-run = "bun run package:debian:build"
-
-[tasks."package:flatpak:build"]
-description = "Build a private local Flatpak bundle; pass --version <SemVer>"
-run = "bun run package:flatpak:build"
+[tasks."release:mac"]
+description = "Build and sign Overseer.app (keychain code-signing identity if present, else ad-hoc)"
+run = "bun run release:mac"
 
 [tasks."daemon:dev"]
 description = "Run overseerd with checkout-isolated development defaults"

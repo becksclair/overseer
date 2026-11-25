@@ -37,12 +37,12 @@
     "apps/control": {
       "name": "@overseer/control",
       "dependencies": {
-        "@overseer/opencode-operator": "workspace:*",
         "@overseer/personas": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
         "@overseer/session-core": "workspace:*",
+        "@overseer/t3-operator": "workspace:*",
         "qrcode": "1.5.4",
       },
       "devDependencies": {
@@ -74,6 +74,7 @@
       "dependencies": {
         "@opencode-ai/sdk": "1.18.10",
         "@overseer/protocol": "workspace:*",
+        "zod": "4.4.3",
       },
     },
     "packages/personas": {
@@ -100,6 +101,12 @@
     },
     "packages/session-core": {
       "name": "@overseer/session-core",
+      "dependencies": {
+        "@overseer/protocol": "workspace:*",
+      },
+    },
+    "packages/t3-operator": {
+      "name": "@overseer/t3-operator",
       "dependencies": {
         "@overseer/protocol": "workspace:*",
       },
@@ -192,6 +199,8 @@
     "@overseer/provider-openai": ["@overseer/provider-openai@workspace:packages/provider-openai"],
 
     "@overseer/session-core": ["@overseer/session-core@workspace:packages/session-core"],
+
+    "@overseer/t3-operator": ["@overseer/t3-operator@workspace:packages/t3-operator"],
 
     "@overseer/ui": ["@overseer/ui@workspace:packages/ui"],
 

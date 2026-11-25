@@ -12,12 +12,12 @@
     "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
   },
   "dependencies": {
-    "@overseer/opencode-operator": "workspace:*",
     "@overseer/personas": "workspace:*",
     "@overseer/protocol": "workspace:*",
     "@overseer/provider-gemini": "workspace:*",
     "@overseer/provider-openai": "workspace:*",
     "@overseer/session-core": "workspace:*",
+    "@overseer/t3-operator": "workspace:*",
     "qrcode": "1.5.4"
   },
   "devDependencies": {

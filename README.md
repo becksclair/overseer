@@ -74,20 +74,28 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 
 ## Operator configuration
 
-Development and acceptance testing use the low operator variant:
+The operator backend is T3 Code, running on the same Mac as `overseerd`. Each voice session gets its own thread in a dedicated T3 project, **Overseer**, rooted at `~/.overseer/operator`. The project's `AGENTS.md` holds the operator's standing instructions. The thread inherits the global agent configuration (persona, skills, MCP servers). `operator.runtime_mode` sets its T3 permission mode: `full-access` (the default) asks for nothing, and `auto-accept-edits` accepts file edits but holds other steps (for example network commands) for approval. Overseer cannot answer those prompts: approve them in T3 Code, while Overseer shows the task as waiting for approval. Structured questions still flow through Overseer.
 
-```yaml
-operator:
-  backend: opencode
-  model: opencode/deepseek-v4-flash-free
-  variant: low
+`overseerd` talks to T3 as an approved MCP client. To sign it in once, run this and approve **Overseer** in T3 Code with Full access:
+
+```sh
+bun run t3:sign-in
 ```
 
-The release profile uses the same `opencode/deepseek-v4-flash-free` model with variant `medium`. Switching profiles is explicit and requires the pinned operator thread identity to match; Overseer never silently substitutes a model or variant.
+The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issues 30-day sessions with no refresh. If the credential is missing, expired or revoked, or T3 is not running, `overseerd` refuses to start and prints one line naming the problem and the fix.
 
-`overseerd` selects `development` by default. A release launch must set `OVERSEER_OPERATOR_PROFILE=release` and use a pinned thread whose recorded model identity matches that profile.
+The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
 
-The active thread for a voice session is created or verified from that session's durable exclusive binding; it is never inferred from title, recency, current UI focus, or global configuration. `overseerd` reuses the existing OpenCode `1.18.10` service on the machine's tailnet address at port `9595`; Overseer clients never receive or call that endpoint directly.
+Optional environment overrides:
+
+| Variable                 | Default                                                  |
+| ------------------------ | -------------------------------------------------------- |
+| `OVERSEER_T3_ORIGIN`     | the origin recorded at sign-in (`http://127.0.0.1:3773`) |
+| `OVERSEER_T3_CREDENTIAL` | `~/.overseer/t3-mcp-client.json`                         |
+| `OVERSEER_T3_WORKSPACE`  | `~/.overseer/operator`                                   |
+| `OVERSEER_T3_PROJECT_ID` | resolved from the workspace root, created if missing     |
+
+Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](docs/spikes/t3-operator-2026-11-25.md).
 
 ## Technology stack
 
@@ -199,13 +207,8 @@ The workspace pins Bun `1.3.14`, Java `21.0.2`, OpenCode SDK `1.18.10`, and Capa
 bun install
 bun run check
 bun run spike:environment
-bun run spike:opencode
-bun run spike:opencode-control
-bun run spike:opencode-binding
-bun run spike:opencode-question
 bun run spike:realtime
 bun run spike:openai-webrtc
-bun run spike:control-opencode
 bun run spike:desktop-openai
 bun run spike:desktop-voice-loopback
 bun run spike:desktop-delegation
@@ -223,11 +226,7 @@ bun run android:build
 bun run android:install
 ```
 
-`spike:opencode-control` must run against an OpenCode server that loaded this repository's `opencode.json`. A long-running server needs a restart after that file is first added. The spike harness never prints provider credentials or ephemeral tokens.
-
-Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero. The OpenCode contract spike is bounded by a 30-second deadline. Workspace package scripts invoke the pinned native TypeScript 7 compiler explicitly; TypeScript 6 remains installed only for Capacitor's compiler-API compatibility boundary.
-
-`spike:control-opencode` expects a running `overseerd` plus `OVERSEER_CONTROL_TOKEN`. It sends one bounded no-tool task through the authenticated WebSocket and requires ordered `TaskAccepted`, finalized assistant text, and `TaskCompleted` events.
+Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero. Workspace package scripts invoke the pinned native TypeScript 7 compiler explicitly; TypeScript 6 remains installed only for Capacitor's compiler-API compatibility boundary.
 
 The coordinator-owned child fixture proves one child issue, bounded status/blocker/decision/completed reporting, semantic rejection of raw/private worker content, coordinator-authored structured-question routing, owning-client status recovery after control reconnect, exact-message report reconciliation after daemon/ledger restart, one-time durable consumption, parent-authority fencing, and explicit late-result retrieval after the provider call expires. The runtime seam is intentionally not a generic worker launcher: the owning coordinator integration supplies the bounded child execution and receives the opaque report capability as control metadata, never prompt prose.
 
@@ -237,23 +236,20 @@ Codex worktree setup is a one-way contract: [`.codex/environments/environment.to
 
 All tasks run from the `mise.toml` project root:
 
-| Task                                                   | Prerequisites and effect                                                                                                                                                                                                  |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bootstrap`                                   | Git and GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.                                       |
-| `mise run env:verify`                                  | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
-| `mise run check`                                       | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
-| `mise run test`                                        | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                |
-| `mise run format:check`                                | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                       |
-| `mise run build`                                       | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                              |
-| `mise run package:flatpak:build -- --version <SemVer>` | Builds the private installable Flatpak below `dist/flatpak/`; install it directly and prove the real consumer flow. See [desktop build and installation](docs/architecture/desktop-packaging-foundation.md).              |
-| `mise run daemon:dev`                                  | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                   |
-| `mise run desktop:dev`                                 | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win. |
-| `bun run test:integration:saga`                        | Explicit read-only local-app/Saga lane. It fails unless the exact opt-in flag, WSS endpoint, and separate control token below are present; the normal test gate skips it.                                                 |
-| `bun run test:integration:saga-production`             | Explicit live packaged-app/Saga lane. It stages and launches the standalone production artifact, verifies sanitized renderer health/session access and no local fallback, then removes its test-owned process and output. |
-| `mise run android:build`                               | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                     |
-| `mise run android:test`                                | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                        |
-| `mise run android:run`                                 | Requires at least one authorized online ADB device; builds, installs, and launches the Debug app on every connected device. Any device failure makes the task fail.                                                       |
-| `mise run cleanup`                                     | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                   |
+| Task                     | Prerequisites and effect                                                                                                                                                                                                  |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise run bootstrap`     | Git and GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.                                       |
+| `mise run env:verify`    | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
+| `mise run check`         | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
+| `mise run test`          | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                |
+| `mise run format:check`  | Read-only oxfmt check. `lint` and `typecheck` expose the corresponding repository gates separately.                                                                                                                       |
+| `mise run build`         | Builds the unpackaged production bundles into ignored worktree-local output; it does not build, install, sign, or publish a desktop package.                                                                              |
+| `mise run daemon:dev`    | Requires `OPENAI_API_KEY`; derives matching checkout-specific port, token, URL, and `.overseer` database defaults, then restarts the local daemon on source changes. Remote URL overrides are rejected.                   |
+| `mise run desktop:dev`   | Runs a checkout-specific Vite renderer with CSS/module reload and watched main/preload builds that restart Electron automatically. The profile and development ports remain worktree-local; explicit overrides still win. |
+| `mise run android:build` | Syncs Capacitor and assembles the debug APK with Java 21; mutates ignored worktree build output only.                                                                                                                     |
+| `mise run android:test`  | Syncs assets and runs host-side debug JVM tests, including the native encrypted-credential envelope contract. `android:test:device` additionally requires one unlocked ADB device.                                        |
+| `mise run android:run`   | Requires at least one authorized online ADB device; builds, installs, and launches the Debug app on every connected device. Any device failure makes the task fail.                                                       |
+| `mise run cleanup`       | Refuses to run outside `CODEX_WORKTREE_PATH`; removes only the enumerated copied dependencies and generated build directories, preserving source, credentials, and `.overseer` history.                                   |
 
 Android Debug installs side by side as `com.heliasar.overseer.dev` with the launcher label
 **Overseer Dev**. The normal application identity remains `com.heliasar.overseer` / **Overseer**.
@@ -273,46 +269,13 @@ A left click on the Overseer tray icon restores and focuses the main window. The
 voice-bubble controls separate and provides explicit **Show Overseer** and **Quit Overseer**
 actions; only explicit application quit tears down the desktop process.
 
-Use a distinct loopback daemon port and control URL per checkout. Ordinary development and tests
-reject remote control URLs. Packaged desktop clients always select
-`wss://overseer.heliasar.com/v1/control`; they do not start or fall back to a local daemon, and
-`OVERSEER_CONTROL_URL` overrides are rejected. `OVERSEER_CONTROL_TOKEN` remains Electron-main-only
-and must be supplied by the production launch environment. Both package launchers set the explicit
-internal `OVERSEER_RUNTIME_ENVIRONMENT=production` marker before Electron starts. Android retains its explicit,
-Keystore-protected enrollment origin; production enrollment must use the Saga-issued QR.
-
-The only local-app/Saga test lane is read-only: it calls `/health` and authenticated
-`GET /v1/sessions`, and never creates, updates, or deletes Saga state. It is disabled in the normal
-test suite. Run it only with all three explicit inputs (values intentionally omitted):
-
-```sh
-OVERSEER_SAGA_INTEGRATION_READ_ONLY=I_UNDERSTAND_THIS_TARGETS_SAGA_READ_ONLY \
-OVERSEER_SAGA_INTEGRATION_CONTROL_URL=wss://overseer.heliasar.com/v1/control \
-OVERSEER_SAGA_INTEGRATION_CONTROL_TOKEN=... \
-bun run test:integration:saga
-```
-
-Missing or malformed opt-in, endpoint, or authentication configuration fails before any network
-request. The live voice scenarios additionally require healthy OpenCode and `codex-voice` services
-plus their explicitly supplied credentials. Distribution is not part of the current project plan.
-
-The stronger packaged-app lane exercises the actual staged renderer, preload, Electron main
-process, and canonical production route. It never discovers or copies a Saga credential: the
-caller must provide the protected production token and the inspected native EWC artifact. It also
-fails before launch if a local `overseerd` process or port 8787 listener already exists, checks the
-same invariant while the artifact is connected and after exact process-group cleanup, and emits
-only booleans, fixed keys, counts, and cleanup state. The normal test suite never runs this lane.
-
-```sh
-OVERSEER_SAGA_PRODUCTION_ARTIFACT_READ_ONLY=I_UNDERSTAND_THIS_LAUNCHES_THE_PRODUCTION_APP_AGAINST_SAGA_READ_ONLY \
-OVERSEER_CONTROL_TOKEN=... \
-EWC_NATIVE_ARTIFACT=/absolute/path/to/electron-wayland-clickthrough.linux-x64-gnu.node \
-bun run test:integration:saga-production
-```
-
-`EWC_NATIVE_ARTIFACT` must satisfy the Electron 42.3 native contract. `OVERSEER_CONTROL_URL` must
-remain unset because packaged production always selects the canonical Saga endpoint. Missing
-confirmation, token, artifact, or a supplied URL override fails before any network request.
+The desktop app, packaged or not, talks only to the `overseerd` on the same machine
+(`ws://127.0.0.1:8787/v1/control` by default; `OVERSEER_CONTROL_URL` may name another loopback
+port, and remote URLs are rejected). The admin token comes from `OVERSEER_CONTROL_TOKEN`, or else
+from the owner-only `~/.overseer/control-token` that `overseerd` creates on first start, so a
+Finder-launched app pairs with the local daemon without configuration. Use a distinct loopback
+port per checkout during development. Android retains its explicit, Keystore-protected enrollment
+origin.
 
 ## Documentation
 
@@ -324,13 +287,12 @@ Canonical project notes live in the HeliasMind Obsidian vault:
 30 Areas/Projects/BexOS/overseer/overseer.md
 ```
 
-The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist. Current direct build/install guidance and consumer-proof requirements are recorded in [`docs/native-linux-packages.md`](docs/native-linux-packages.md) and [`docs/architecture/desktop-packaging-foundation.md`](docs/architecture/desktop-packaging-foundation.md).
+The architecture note is the behavioral specification. The implementation plan is the spike-first delivery sequence and acceptance checklist.
 
 The implemented protocol and persistence contract is recorded in [`docs/architecture/phase-2-foundation.md`](docs/architecture/phase-2-foundation.md).
 The runnable daemon/operator boundary and crash-recovery state machine are recorded in [`docs/architecture/operator-control-runtime.md`](docs/architecture/operator-control-runtime.md).
 The implemented settings ownership, persistence, application, and client contract is recorded in [`docs/architecture/settings-control.md`](docs/architecture/settings-control.md).
 The persona package, immutable snapshot, prompt projection, and unified spoken-execution contract is recorded in [`docs/architecture/persona-packages.md`](docs/architecture/persona-packages.md).
-The unsigned Linux package-root contract is recorded in [`docs/architecture/desktop-packaging-foundation.md`](docs/architecture/desktop-packaging-foundation.md).
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The evidence-only OpenCode dispatch probe and its no-auto-replay limit are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
 The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).

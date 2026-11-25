@@ -1,8 +1,6 @@
 import type { FunctionCall } from "@overseer/provider-openai";
 import {
-  DEFAULT_VOICE_SETTINGS,
   GEMINI_CONTROL_LIMITS,
-  operatorThinkingEffortSchema,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
   type ContextSnapshot,
@@ -13,15 +11,14 @@ import {
   type VoiceSettings,
 } from "@overseer/protocol";
 import type {
-  OpenCodeOperatorManagerContract,
-  OpenCodeOperatorInterface,
   OperatorAction,
+  OperatorContract,
   OperatorEvent,
+  OperatorManagerContract,
+  OperatorModelSelection,
   OperatorResult,
-  OperatorPersona,
-} from "@overseer/opencode-operator";
-import { stableOperatorTarget } from "@overseer/opencode-operator";
-import type { PersonaSnapshot } from "@overseer/personas";
+  OperatorTarget,
+} from "@overseer/t3-operator";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -71,7 +68,7 @@ export type OperatorRuntimeOptions = Omit<
   "afterCommit" | "decide" | "executeDeletion" | "ledger" | "onSession"
 > & {
   ledger?: Ledger;
-  operators: OpenCodeOperatorManagerContract;
+  operators: OperatorManagerContract;
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
@@ -100,40 +97,33 @@ export type OperatorRuntimeOptions = Omit<
     closeCall(voiceSessionId: string): void;
     closeAll(): void;
   };
-  productionCodingLeases?: {
-    claim(credential: string, voiceSessionId: string): Promise<void>;
-    bind(credential: string, voiceSessionId: string, opencodeSessionId: string): Promise<void>;
-    rollback(credential: string, voiceSessionId: string, opencodeSessionId?: string): Promise<void>;
-  };
 };
 
-const operatorPersona = (snapshot: PersonaSnapshot): OperatorPersona => ({
-  id: snapshot.id,
-  revision: snapshot.revision,
-  operatorPromptHash: snapshot.hashes.effectiveOperator,
-  effectiveOperatorPrompt: snapshot.effective.operator,
-});
-
-function targetFromBinding(binding: OperatorBinding, operators: OpenCodeOperatorManagerContract) {
-  const target = stableOperatorTarget(
-    binding.directory,
-    binding.opencodeSessionId,
-    operators.profile,
-    operatorThinkingEffortSchema.parse(binding.variant),
-  );
-  if (
-    binding.agent !== target.agent ||
-    binding.providerId !== target.model.providerID ||
-    binding.modelId !== target.model.modelID ||
-    binding.variant !== target.model.variant
-  )
-    throw new Error(`Recorded OpenCode binding for ${binding.voiceSessionId} is incompatible`);
-  return target;
+/**
+ * The ledger keeps its original binding columns; for T3 they record the project, the thread and
+ * the model selection the thread was created with. Identity is project and thread only: the model
+ * may change in T3 or in settings without breaking resume, Reset, or deletion.
+ */
+function targetFromBinding(binding: OperatorBinding): OperatorTarget {
+  let options: OperatorModelSelection["options"];
+  try {
+    options = JSON.parse(binding.variant) as OperatorModelSelection["options"];
+    if (!Array.isArray(options)) throw new Error("not an option list");
+  } catch {
+    throw new Error(
+      `Voice session ${binding.voiceSessionId} predates the T3 operator and cannot be resumed`,
+    );
+  }
+  return {
+    projectId: binding.directory,
+    threadId: binding.opencodeSessionId,
+    model: { instanceId: binding.providerId, model: binding.modelId, options },
+  };
 }
 
 function bindingFromOperator(
   voiceSessionId: string,
-  operator: OpenCodeOperatorInterface,
+  operator: OperatorContract,
   threadGeneration = 1,
   contextEpoch = 1,
 ): OperatorBinding {
@@ -141,12 +131,20 @@ function bindingFromOperator(
     voiceSessionId,
     threadGeneration,
     contextEpoch,
-    opencodeSessionId: operator.target.sessionID,
-    directory: operator.target.directory,
-    agent: operator.target.agent,
-    providerId: operator.target.model.providerID,
-    modelId: operator.target.model.modelID,
-    variant: operator.target.model.variant,
+    opencodeSessionId: operator.target.threadId,
+    directory: operator.target.projectId,
+    agent: "t3",
+    providerId: operator.target.model.instanceId,
+    modelId: operator.target.model.model,
+    variant: JSON.stringify(operator.target.model.options),
+  };
+}
+
+function operatorModel(settings: VoiceSettings): OperatorModelSelection {
+  return {
+    instanceId: settings.operator.provider_instance_id,
+    model: settings.operator.model,
+    options: settings.operator.options,
   };
 }
 
@@ -261,13 +259,14 @@ function steerAction(steer: DurableDelegationSteer): OperatorAction {
     kind: "prompt",
     text: steer.instruction,
     commandId: steer.steerId,
+    delivery: "steer",
   };
 }
 
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   return result.kind === "indeterminate"
-    ? "OpenCode dispatch is indeterminate and requires reconciliation"
-    : "OpenCode rejected the operator dispatch";
+    ? "Operator dispatch is indeterminate and requires reconciliation"
+    : "The operator rejected the dispatch";
 }
 
 function normalizedTerminalOutput(event: EventEnvelope): GeminiTerminalResult {
@@ -316,17 +315,7 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
 
 export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const ownsLedger = options.ledger === undefined;
-  const ledger =
-    options.ledger ??
-    new Ledger(options.ledgerPath ?? ":memory:", {
-      ...DEFAULT_VOICE_SETTINGS,
-      operator: {
-        thinking_effort:
-          options.operators.profile === "release"
-            ? "medium"
-            : DEFAULT_VOICE_SETTINGS.operator.thinking_effort,
-      },
-    });
+  const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
   let recovered: TaskDispatch[];
   let recoveredActions: DurableOperatorAction[];
   let recoveredSteers: DurableDelegationSteer[];
@@ -373,7 +362,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         event: {
           kind: "completed",
           eventId: recoveredCoordinatorCompletion.eventId,
-          sessionID: recoveredCoordinatorCompletion.operatorSessionId,
+          threadId: recoveredCoordinatorCompletion.operatorSessionId,
         },
         operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
       }
@@ -383,8 +372,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     string,
     { event: OperatorEvent; operatorSessionId: string }
   >();
-  const sessionOperators = new Map<string, OpenCodeOperatorInterface>();
-  let subscribedOperator: OpenCodeOperatorInterface | undefined;
+  const sessionOperators = new Map<string, OperatorContract>();
+  let subscribedOperator: OperatorContract | undefined;
   let eventAbort: AbortController | undefined;
   let eventTask: Promise<void> | undefined;
   let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
@@ -394,15 +383,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       const binding = ledger.operatorBinding(subscriptionSessionId);
       if (!binding)
-        throw new Error(`Recovered session ${subscriptionSessionId} has no OpenCode binding`);
-      const operator = await options.operators.bind(
-        targetFromBinding(binding, options.operators),
-        operatorPersona(ledger.personaSnapshot(subscriptionSessionId)),
-      );
+        throw new Error(`Recovered session ${subscriptionSessionId} has no operator binding`);
+      const operator = await options.operators.bind(targetFromBinding(binding));
       sessionOperators.set(subscriptionSessionId, operator);
       subscribedOperator = operator;
       eventAbort = new AbortController();
-      recoveredOperatorEvents = await operator.events(eventAbort.signal);
+      // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
+      recoveredOperatorEvents = await operator.events(eventAbort.signal, {
+        // Only work already handed to T3 (or a cancellation still settling) is replayed; a task
+        // that was never dispatched must not inherit the previous run's events.
+        resume: recoveredTask?.state === "active" || operatorSettling,
+      });
     } catch (error) {
       if (ownsLedger) ledger.close();
       throw error;
@@ -606,48 +597,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     if (session.mode === "start") {
-      const leaseCredential = session.productionCodingLease;
-      let operator: OpenCodeOperatorInterface | undefined;
+      let operator: OperatorContract | undefined;
       let binding: OperatorBinding | undefined;
-      let leaseClaimed = false;
       try {
-        if (leaseCredential) {
-          if (!options.productionCodingLeases)
-            throw new Error("Production coding acceptance is unavailable");
-          await options.productionCodingLeases.claim(leaseCredential, session.sessionId);
-          leaseClaimed = true;
-        }
         const settings = ledger.defaultSettings().settings;
-        const persona = ledger.personaPackage(settings.persona_id);
         operator = await options.operators.create(
           session.sessionId,
           1,
-          settings.operator.thinking_effort,
-          operatorPersona(persona),
+          operatorModel(settings),
+          settings.operator.runtime_mode,
         );
-        const expected = stableOperatorTarget(
-          options.operators.directory,
-          operator.target.sessionID,
-          options.operators.profile,
-          settings.operator.thinking_effort,
-        );
-        if (
-          operator.target.directory !== expected.directory ||
-          operator.target.agent !== expected.agent ||
-          operator.target.model.providerID !== expected.model.providerID ||
-          operator.target.model.modelID !== expected.model.modelID ||
-          operator.target.model.variant !== expected.model.variant
-        ) {
-          await options.operators.discard(operator);
-          throw new Error("Created OpenCode operator does not match the selected settings");
-        }
         binding = bindingFromOperator(session.sessionId, operator);
-        if (leaseCredential)
-          await options.productionCodingLeases!.bind(
-            leaseCredential,
-            session.sessionId,
-            binding.opencodeSessionId,
-          );
         const committedOperator = operator;
         let committed = false;
         return {
@@ -658,23 +618,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             committed = true;
           },
           async rollback() {
-            if (leaseCredential)
-              await options.productionCodingLeases!.rollback(
-                leaseCredential,
-                session.sessionId,
-                binding!.opencodeSessionId,
-              );
             if (!committed && ledger.operatorBindingOwner(binding!.opencodeSessionId) === undefined)
               await options.operators.discard(committedOperator);
           },
         };
       } catch (error) {
-        if (leaseCredential && leaseClaimed)
-          await options.productionCodingLeases!.rollback(
-            leaseCredential,
-            session.sessionId,
-            binding?.opencodeSessionId,
-          );
         if (
           operator &&
           (!binding || ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
@@ -687,14 +635,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!binding) throw new Error(`Unknown session ${session.sessionId}`);
     const settings = ledger.sessionSettings(session.sessionId);
     const persona = ledger.personaSnapshot(session.sessionId);
-    if (settings.desired.operator.thinking_effort !== binding.variant)
-      throw new Error(`Recorded settings and OpenCode binding disagree for ${session.sessionId}`);
     if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
       throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
-    const operator = await options.operators.bind(
-      targetFromBinding(binding, options.operators),
-      operatorPersona(persona),
-    );
+    const operator = await options.operators.bind(targetFromBinding(binding));
     return {
       commit() {
         sessionOperators.set(session.sessionId, operator);
@@ -708,31 +651,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const prepareReset = async (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => {
     const current = ledger.assertSessionResetAllowed(command);
     const settings = ledger.sessionSettings(command.sessionId).desired;
-    const persona = ledger.personaSnapshot(command.sessionId);
     const threadGeneration = current.threadGeneration + 1;
     const contextEpoch = current.contextEpoch + 1;
     const operator = await options.operators.create(
       command.sessionId,
       threadGeneration,
-      settings.operator.thinking_effort,
-      operatorPersona(persona),
+      operatorModel(settings),
+      settings.operator.runtime_mode,
     );
-    const expected = stableOperatorTarget(
-      options.operators.directory,
-      operator.target.sessionID,
-      options.operators.profile,
-      settings.operator.thinking_effort,
-    );
-    if (
-      operator.target.directory !== expected.directory ||
-      operator.target.agent !== expected.agent ||
-      operator.target.model.providerID !== expected.model.providerID ||
-      operator.target.model.modelID !== expected.model.modelID ||
-      operator.target.model.variant !== expected.model.variant
-    ) {
-      await options.operators.discard(operator);
-      throw new Error("Created Reset operator does not match the selected settings");
-    }
     const binding = bindingFromOperator(
       command.sessionId,
       operator,
@@ -754,7 +680,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   function startEventLoop(
-    operator: OpenCodeOperatorInterface,
+    operator: OperatorContract,
     events: AsyncIterable<OperatorEvent>,
     abort: AbortController,
   ): void {
@@ -763,8 +689,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     eventTask = (async () => {
       try {
         for await (const event of events) {
-          if (event.sessionID === operator.target.sessionID)
-            handleOperatorEvent(event, operator.target.sessionID);
+          if (event.threadId === operator.target.threadId)
+            handleOperatorEvent(event, operator.target.threadId);
         }
       } catch (error) {
         if (!abort.signal.aborted) options.onError?.(error);
@@ -794,15 +720,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (
       subscribedOperator &&
       operation.targets.some(
-        ({ opencodeSessionId }) => opencodeSessionId === subscribedOperator?.target.sessionID,
+        ({ opencodeSessionId }) => opencodeSessionId === subscribedOperator?.target.threadId,
       )
     )
       await stopEventLoop();
     for (const binding of operation.targets) {
       if (binding.state === "verified-absent") continue;
-      let target: ReturnType<typeof targetFromBinding>;
+      let target: OperatorTarget;
       try {
-        target = targetFromBinding(binding, options.operators);
+        target = targetFromBinding(binding);
       } catch (error) {
         operation = ledger.recordDeletionTargetResult(
           operation.deletionOperationId,
@@ -812,12 +738,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             error:
               error instanceof Error
                 ? error.message
-                : "Recorded OpenCode deletion target is incompatible",
+                : "Recorded operator deletion target is incompatible",
           },
         );
         continue;
       }
-      let result: Awaited<ReturnType<OpenCodeOperatorManagerContract["deleteTarget"]>>;
+      let result: Awaited<ReturnType<OperatorManagerContract["deleteTarget"]>>;
       try {
         result = await options.operators.deleteTarget(target);
       } catch (error) {
@@ -825,7 +751,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           kind: "indeterminate",
           target,
           phase: "delete",
-          reason: error instanceof Error ? error.message : "OpenCode deletion threw",
+          reason: error instanceof Error ? error.message : "Operator deletion threw",
         };
       }
       operation = ledger.recordDeletionTargetResult(
@@ -870,25 +796,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       true,
     );
 
-  const operatorForSession = async (sessionId: string): Promise<OpenCodeOperatorInterface> => {
+  const operatorForSession = async (sessionId: string): Promise<OperatorContract> => {
     const binding = ledger.operatorBinding(sessionId);
-    if (!binding) throw new Error(`Session ${sessionId} has no active OpenCode binding`);
-    if (subscribedOperator?.target.sessionID === binding.opencodeSessionId)
+    if (!binding) throw new Error(`Session ${sessionId} has no active operator binding`);
+    if (subscribedOperator?.target.threadId === binding.opencodeSessionId)
       return subscribedOperator;
     const cached = sessionOperators.get(sessionId);
     const operator =
-      cached?.target.sessionID === binding.opencodeSessionId
+      cached?.target.threadId === binding.opencodeSessionId
         ? cached
-        : await options.operators.bind(
-            targetFromBinding(binding, options.operators),
-            operatorPersona(ledger.personaSnapshot(sessionId)),
-          );
+        : await options.operators.bind(targetFromBinding(binding));
     if (cached !== operator) sessionOperators.set(sessionId, operator);
     await stopEventLoop();
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
     startEventLoop(operator, events, abort);
     return operator;
+  };
+
+  /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
+  const settleOnHangup = (sessionId: string) => {
+    try {
+      if (!ledger.sessionSettings(sessionId).desired.operator.settle_on_hangup) return;
+      const binding = ledger.operatorBinding(sessionId);
+      if (binding) options.operators.settleWhenIdle(targetFromBinding(binding));
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
 
   const consumeCoordinatorReport = async (report: CoordinatorWorkerReport): Promise<void> => {
@@ -902,7 +836,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return;
     const operator = await operatorForSession(report.voiceSessionId);
-    if (operator.target.sessionID !== report.coordinatorOpenCodeSessionId) {
+    if (operator.target.threadId !== report.coordinatorOpenCodeSessionId) {
       ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "binding_superseded");
       replayDeferredCoordinatorCompletion();
       return;
@@ -986,7 +920,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       result = {
         kind: "indeterminate",
         commandId: claimed.commandId,
-        reason: "OpenCode dispatch threw after the attempt began",
+        reason: "Operator dispatch threw after the attempt began",
       };
     }
     if (!result) throw new Error("Operator dispatch produced no result");
@@ -1047,7 +981,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       result = {
         kind: "indeterminate",
         commandId: claimed.commandId,
-        reason: "OpenCode control dispatch threw",
+        reason: "Operator control dispatch threw",
       };
     }
     if (claimed.kind === "abort") abortsInFlight.delete(task.taskId);
@@ -1170,7 +1104,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       result = {
         kind: "indeterminate",
         commandId: claimed.steerId,
-        reason: "OpenCode steer dispatch threw after the attempt began",
+        reason: "Operator steer dispatch threw after the attempt began",
       };
     }
     if (result.kind === "indeterminate") {
@@ -1292,6 +1226,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // Capture the causal anchor exactly once at terminal close. Control reconnects
         // must not move this origin into a later session-event tail.
         current.closedAtEventSequence = ledger.sessionEventSequence(input.sessionId);
+        settleOnHangup(input.sessionId);
         const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
         if (eligible?.terminalEventSequence) {
           const terminal = ledger
@@ -1490,6 +1425,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       prepareReset,
       executeDeletion,
       retryDeletion,
+      operatorCatalog: async () =>
+        (await options.operators.catalog()).providers.map((provider) => ({
+          instance_id: provider.instanceId,
+          display_name: provider.displayName,
+          models: provider.models,
+        })),
       handleGeminiMessage: handleGeminiControl,
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       createOpenAiCall: options.openAiRealtime
@@ -1497,7 +1438,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
             const binding = ledger.operatorBinding(sessionId);
             if (!binding)
-              throw new Error(`Voice session ${sessionId} has no active OpenCode binding`);
+              throw new Error(`Voice session ${sessionId} has no active operator binding`);
             const snapshotRequest = {
               snapshotId: `openai-startup:${crypto.randomUUID()}`,
               voiceSessionId: sessionId,
@@ -1549,6 +1490,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               originEventSequence: ledger.sessionEventSequence(sessionId),
             });
             options.openAiRealtime!.closeCall(sessionId);
+            settleOnHangup(sessionId);
             const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
             if (eligible?.terminalEventSequence) {
               const terminal = ledger
@@ -1622,7 +1564,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           const binding = ledger.operatorBinding(session.sessionId);
           if (!binding)
-            throw new Error(`Voice session ${session.sessionId} has no active OpenCode binding`);
+            throw new Error(`Voice session ${session.sessionId} has no active operator binding`);
           const snapshotRequest = {
             snapshotId: `gemini-reconstruction:${crypto.randomUUID()}`,
             voiceSessionId: session.sessionId,
@@ -1644,6 +1586,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       afterCommit: async (command, commit) => {
         if (commit.duplicate) return;
+        if (command.type === "SessionRelease") {
+          settleOnHangup(command.sessionId);
+          return;
+        }
         if (command.type === "TaskSteer") {
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
@@ -1667,7 +1613,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
     const task = active;
     if (!task) {
-      if (event.kind === "completed" || event.kind === "cancelled") {
+      // Any terminal event ends the turn an accepted cancellation was waiting on.
+      if (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed") {
         ledger.setOperatorSettling(false);
         operatorSettling = false;
       }
@@ -1675,8 +1622,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
     if (task.state === "indeterminate") return;
+    const eventId = `t3:${event.eventId}:${event.kind}`;
+    // A recovery replay can repeat events recorded before the restart; the ledger rejects those.
+    if (ledger.hasEvent(eventId)) return;
     const base = {
-      eventId: `opencode:${event.eventId}:${event.kind}`,
+      eventId,
       source: "operator" as const,
       ingestionPolicy: "eligible" as const,
     };
@@ -1692,17 +1642,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             questionId: event.requestId,
             prompt: event.prompt,
             questions: event.questions,
-          },
-        });
-        break;
-      case "approval":
-        append(task, {
-          ...base,
-          type: "TaskApprovalRequired",
-          payload: {
-            approvalId: event.requestId,
-            prompt: event.prompt,
-            choices: ["approve", "deny"],
           },
         });
         break;
@@ -1729,7 +1668,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             event: {
               kind: "completed",
               eventId: deferred.eventId,
-              sessionID: deferred.operatorSessionId,
+              threadId: deferred.operatorSessionId,
             },
             operatorSessionId: deferred.operatorSessionId,
           };
@@ -1753,8 +1692,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           failuresDuringAbort.set(task.taskId, { event, operatorSessionId });
           return;
         }
-        ledger.setOperatorSettling(true);
-        operatorSettling = true;
         append(
           task,
           {
@@ -1762,7 +1699,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             type: "TaskFailed",
             payload: {
               code: "operator_failed",
-              message: "OpenCode operator failed",
+              message: "The operator failed",
               retryable: false,
             },
           },
@@ -1770,6 +1707,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
         active = undefined;
         deferredCoordinatorCompletion = undefined;
+        ledger.setOperatorSettling(false);
+        operatorSettling = false;
         break;
       case "cancelled":
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");

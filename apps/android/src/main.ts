@@ -9,7 +9,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  operatorReasoningChoice,
   settingsCapabilitiesSchema,
+  withOperatorOption,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -2299,16 +2301,11 @@ async function loadSettings() {
         ),
       );
     const effort = document.createElement("select");
-    capabilities.operator.thinking_effort.forEach((item) =>
-      effort.add(
-        new Option(
-          item,
-          item,
-          item === defaults.settings.operator.thinking_effort,
-          item === defaults.settings.operator.thinking_effort,
-        ),
-      ),
+    const reasoning = operatorReasoningChoice(defaults.settings.operator, capabilities.operator);
+    reasoning?.values.forEach((item) =>
+      effort.add(new Option(item, item, item === reasoning.value, item === reasoning.value)),
     );
+    effort.disabled = !reasoning;
     form.append(
       labelled("Persona", persona),
       labelled("Realtime model", model),
@@ -2330,9 +2327,9 @@ async function loadSettings() {
               ...defaults.settings.realtime,
               model: model.value as VoiceSettings["realtime"]["model"],
             },
-            operator: {
-              thinking_effort: effort.value as VoiceSettings["operator"]["thinking_effort"],
-            },
+            operator: reasoning
+              ? withOperatorOption(defaults.settings.operator, reasoning.id, effort.value)
+              : defaults.settings.operator,
           },
         }),
       );

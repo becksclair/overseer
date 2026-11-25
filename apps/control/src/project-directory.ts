@@ -1,4 +1,4 @@
-import { stat, mkdir, realpath } from "node:fs/promises";
+import { stat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -16,8 +16,4 @@ export async function overseerProjectDirectory(
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   return directory;
-}
-
-export async function opencodeProjectDirectory(projectDirectory: string): Promise<string> {
-  return await realpath(projectDirectory);
 }

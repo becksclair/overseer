@@ -406,17 +406,37 @@ export type VoiceUpdateProjectionRequest = z.infer<typeof voiceUpdateProjectionR
 export type VoiceUpdate = z.infer<typeof voiceUpdateSchema>;
 export type VoiceUpdateBatch = z.infer<typeof voiceUpdateBatchSchema>;
 
-export const SETTINGS_SCHEMA_VERSION = 2 as const;
+export const SETTINGS_SCHEMA_VERSION = 3 as const;
 export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;
 export const LEGACY_OPENAI_REALTIME_MODELS = ["gpt-realtime"] as const;
-export const OPERATOR_THINKING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
 
 export const openAiRealtimeModelSchema = z.enum([
   ...OPENAI_REALTIME_MODELS,
   ...LEGACY_OPENAI_REALTIME_MODELS,
 ]);
 export const selectableOpenAiRealtimeModelSchema = z.enum(OPENAI_REALTIME_MODELS);
-export const operatorThinkingEffortSchema = z.enum(OPERATOR_THINKING_EFFORTS);
+const operatorOptionValueSchema = z.union([z.string().min(1).max(256), z.number(), z.boolean()]);
+export const OPERATOR_RUNTIME_MODES = ["full-access", "auto-accept-edits"] as const;
+/** A model on a T3 Code provider instance, with that model's options (for example effort). */
+export const operatorSettingsSchema = z
+  .object({
+    provider_instance_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/),
+    model: z.string().min(1).max(256),
+    options: z
+      .array(
+        z.object({ id: z.string().min(1).max(128), value: operatorOptionValueSchema }).strict(),
+      )
+      .max(16)
+      .refine((options) => new Set(options.map((option) => option.id)).size === options.length, {
+        message: "Operator option ids must be unique",
+      }),
+    /** T3 permission mode for new operator threads; edits-only mode leaves approvals to T3. */
+    runtime_mode: z.enum(OPERATOR_RUNTIME_MODES),
+    /** Settle the T3 thread once its work finishes after the voice session hangs up. */
+    settle_on_hangup: z.boolean(),
+  })
+  .strict();
+export type OperatorSettings = z.infer<typeof operatorSettingsSchema>;
 export const openAiNoiseReductionSchema = z.union([
   z.null(),
   z.object({ type: z.enum(["near_field", "far_field"]) }).strict(),
@@ -456,7 +476,7 @@ export const voiceSettingsSchema = z
           .strict(),
       })
       .strict(),
-    operator: z.object({ thinking_effort: operatorThinkingEffortSchema }).strict(),
+    operator: operatorSettingsSchema,
   })
   .strict();
 
@@ -468,6 +488,17 @@ export const selectableVoiceSettingsSchema = voiceSettingsSchema.refine(
 export const voiceAudioSettingsSchema = voiceSettingsSchema.shape.realtime.shape.audio;
 export type VoiceSettings = z.infer<typeof voiceSettingsSchema>;
 export type VoiceAudioSettings = z.infer<typeof voiceAudioSettingsSchema>;
+
+export const DEFAULT_OPERATOR_SETTINGS: OperatorSettings = {
+  provider_instance_id: "codex",
+  model: "gpt-6.1-terra",
+  options: [
+    { id: "reasoningEffort", value: "low" },
+    { id: "serviceTier", value: "priority" },
+  ],
+  runtime_mode: "full-access",
+  settle_on_hangup: true,
+};
 
 export const DEFAULT_VOICE_SETTINGS = {
   schema_version: SETTINGS_SCHEMA_VERSION,
@@ -482,7 +513,7 @@ export const DEFAULT_VOICE_SETTINGS = {
       },
     },
   },
-  operator: { thinking_effort: "low" },
+  operator: DEFAULT_OPERATOR_SETTINGS,
 } as const satisfies VoiceSettings;
 
 export const SETTINGS_CAPABILITIES_BASE = {
@@ -509,10 +540,18 @@ export const SETTINGS_CAPABILITIES_BASE = {
       semantic_vad: { eagerness: ["low", "medium", "high", "auto"] },
     },
   },
-  operator: { thinking_effort: OPERATOR_THINKING_EFFORTS },
   application: {
     live: ["realtime.audio.input.noise_reduction", "realtime.audio.input.turn_detection"],
-    new_session: ["persona_id", "realtime.provider", "realtime.model", "operator.thinking_effort"],
+    new_session: [
+      "persona_id",
+      "realtime.provider",
+      "realtime.model",
+      "operator.provider_instance_id",
+      "operator.model",
+      "operator.options",
+      "operator.runtime_mode",
+      "operator.settle_on_hangup",
+    ],
   },
 } as const;
 export const settingsCapabilitiesSchema = z
@@ -572,16 +611,42 @@ export const settingsCapabilitiesSchema = z
           .strict(),
       })
       .strict(),
+    /** Live T3 Code catalog; `available` is false when T3 could not be reached. */
     operator: z
       .object({
-        thinking_effort: z.tuple([
-          z.literal("none"),
-          z.literal("low"),
-          z.literal("medium"),
-          z.literal("high"),
-          z.literal("xhigh"),
-          z.literal("max"),
-        ]),
+        runtime_modes: z.tuple([z.literal("full-access"), z.literal("auto-accept-edits")]),
+        available: z.boolean(),
+        providers: z
+          .array(
+            z
+              .object({
+                instance_id: z.string().min(1).max(128),
+                display_name: z.string().min(1).max(128),
+                models: z
+                  .array(
+                    z
+                      .object({
+                        id: z.string().min(1).max(256),
+                        label: z.string().min(1).max(256),
+                        options: z
+                          .array(
+                            z
+                              .object({
+                                id: z.string().min(1).max(128),
+                                values: z.array(operatorOptionValueSchema).max(32),
+                                default: operatorOptionValueSchema.optional(),
+                              })
+                              .strict(),
+                          )
+                          .max(16),
+                      })
+                      .strict(),
+                  )
+                  .max(256),
+              })
+              .strict(),
+          )
+          .max(32),
       })
       .strict(),
     application: z
@@ -593,6 +658,48 @@ export const settingsCapabilitiesSchema = z
   })
   .strict();
 export type SettingsCapabilities = z.infer<typeof settingsCapabilitiesSchema>;
+
+/** Model option ids T3 providers use for reasoning effort (Codex, Claude, Antigravity, others). */
+const OPERATOR_REASONING_OPTION_IDS = new Set([
+  "reasoningEffort",
+  "effort",
+  "thought_level",
+  "reasoning_effort",
+  "variant",
+]);
+
+/** The selected operator model's reasoning-effort option, as the settings screens offer it. */
+export function operatorReasoningChoice(
+  operator: OperatorSettings,
+  catalog: SettingsCapabilities["operator"],
+): { id: string; values: string[]; value: string } | undefined {
+  const model = catalog.providers
+    .find((provider) => provider.instance_id === operator.provider_instance_id)
+    ?.models.find((entry) => entry.id === operator.model);
+  const described = model?.options.find((option) => OPERATOR_REASONING_OPTION_IDS.has(option.id));
+  const id =
+    described?.id ??
+    operator.options.find((option) => OPERATOR_REASONING_OPTION_IDS.has(option.id))?.id;
+  if (!id) return undefined;
+  const current = operator.options.find((option) => option.id === id)?.value ?? described?.default;
+  const values = (described?.values ?? []).map(String);
+  const value = current === undefined ? values[0] : String(current);
+  // Keep the saved value selectable even if the catalog no longer offers it.
+  if (value !== undefined && !values.includes(value)) values.unshift(value);
+  return value === undefined ? undefined : { id, values, value };
+}
+
+/** Set one model option on an operator selection, keeping the others. */
+export function withOperatorOption(
+  operator: OperatorSettings,
+  id: string,
+  value: string,
+): OperatorSettings {
+  const options = operator.options.some((option) => option.id === id)
+    ? operator.options.map((option) => (option.id === id ? { id, value } : option))
+    : [...operator.options, { id, value }];
+  return { ...operator, options };
+}
 
 export const personaSummarySchema = z
   .object({

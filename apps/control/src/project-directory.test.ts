@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { opencodeProjectDirectory, overseerProjectDirectory } from "./project-directory.ts";
+import { overseerProjectDirectory } from "./project-directory.ts";
 
 describe("Overseer project directory", () => {
   test("derives and creates only the project subtree below an existing home", async () => {
@@ -46,22 +46,6 @@ describe("Overseer project directory", () => {
         explicit,
       );
       expect((await stat(explicit)).isDirectory()).toBe(true);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  test("uses the canonical identity of the home-derived project for OpenCode", async () => {
-    const root = await mkdtemp(join(tmpdir(), "overseer-project-directory-"));
-    const home = join(root, "home");
-    const pool = join(root, "pool");
-    await mkdir(home);
-    await mkdir(pool);
-    await symlink(pool, join(home, "projects"));
-    try {
-      const projectDirectory = await overseerProjectDirectory({}, home);
-      expect(projectDirectory).toBe(join(home, "projects", "overseer"));
-      expect(await opencodeProjectDirectory(projectDirectory)).toBe(join(pool, "overseer"));
     } finally {
       await rm(root, { recursive: true, force: true });
     }
