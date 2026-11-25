@@ -40,7 +40,9 @@ interface Window {
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     voice: {
       provider(): Promise<VoiceProvider>;
-      microphoneAccess(): Promise<{ granted: true } | { granted: false; reason: string }>;
+      microphoneAccess(): Promise<
+        { granted: true; synthetic?: boolean } | { granted: false; reason: string }
+      >;
     };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {

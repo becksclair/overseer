@@ -1592,10 +1592,13 @@ ipcMain.handle("control-disconnect", (event) => {
 });
 
 ipcMain.handle("microphone-access", () =>
-  // Fake-media harness runs capture a synthetic device and must not wait on the OS prompt.
-  process.argv.includes("--fake-media")
-    ? { granted: true }
-    : resolveMicrophoneAccess(process.platform, systemPreferences),
+  // Scripted runs feed audio clips (--synthetic-mic) or a fake device (--fake-media); neither
+  // may wait on the OS prompt.
+  process.argv.includes("--synthetic-mic")
+    ? { granted: true, synthetic: true }
+    : process.argv.includes("--fake-media")
+      ? { granted: true }
+      : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
 ipcMain.handle("voice-provider", () => {
   return geminiCoordinator.publicConfiguration();

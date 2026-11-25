@@ -45,6 +45,7 @@ import {
 } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
+import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
   decodedBase64ByteLength,
@@ -1478,6 +1479,7 @@ function handleRealtime(raw: string) {
     return;
   }
   const type = typeof event.type === "string" ? event.type : "";
+  syntheticMicrophone?.record(event);
   openAiTurnOrchestrator?.handle(event);
   if (type === "input_audio_buffer.speech_started") openAiTurnOrchestrator?.noteSpeechStarted();
   if (type === "input_audio_buffer.speech_stopped") openAiTurnOrchestrator?.noteSpeechStopped();
@@ -1798,10 +1800,19 @@ function playGeminiAudio(mimeType: string, data: string) {
   source.start(reservation.startAt);
 }
 
+let syntheticMicrophone: SyntheticMicrophone | undefined;
+
 /** Capture the microphone, asking the OS for access first where it gates it (macOS). */
 async function openMicrophone(): Promise<MediaStream> {
   const access = await window.overseer.voice.microphoneAccess();
   if (!access.granted) throw new Error(access.reason);
+  if (access.synthetic) {
+    // Scripted runs speak through this instead of a device (see scripts/voice-selftest.ts).
+    syntheticMicrophone = createSyntheticMicrophone();
+    (window as Window & { overseerSyntheticMic?: SyntheticMicrophone }).overseerSyntheticMic =
+      syntheticMicrophone;
+    return syntheticMicrophone.stream;
+  }
   return navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,
@@ -1911,6 +1922,7 @@ async function startMedia() {
   currentChannel.addEventListener("open", () => {
     setVoiceStatus("Voice connected");
     setActivity("listening");
+    openAiTurnOrchestrator?.greet();
   });
   currentChannel.addEventListener("close", () => {
     if (running) setVoiceStatus("Voice disconnected");

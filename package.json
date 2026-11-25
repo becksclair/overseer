@@ -18,6 +18,7 @@
     "lint:fix": "oxlint -c .oxlintrc.json --fix .",
     "typecheck": "node_modules/@typescript/native/bin/tsc -b",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
+    "voice:selftest": "bun run scripts/voice-selftest.ts",
     "spike:environment": "bun run spikes/environment.ts",
     "spike:realtime": "bun run spikes/realtime-contracts.ts",
     "spike:openai-webrtc": "bun run spikes/openai-webrtc.ts",
