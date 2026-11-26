@@ -4249,50 +4249,51 @@ const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run
 const operatorFinish = (operator: FakeOperator, eventId: string) =>
   operator.emit({ kind: "completed", eventId, threadId: "operator-session" });
 
+/** A voice session with one delegated task running on the fake operator. */
+async function voiceTask(
+  operator: FakeOperator,
+  options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
+) {
+  const openAiRealtime = new FakeOpenAiRealtime();
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(operator),
+    openAiRealtime,
+    ...options,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  inbox.socket.send(
+    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "voice-1",
+      connectionEpoch: session.connectionEpoch,
+      sdp: "v=0\r\n",
+    }),
+  });
+  const voiceCall = {
+    voiceSessionId: "voice-1",
+    providerSessionId: "rtc_voice_1",
+    providerCallId: "delegate-call",
+  };
+  await runtime.handleOpenAiFunctionCall({
+    ...voiceCall,
+    name: "delegate_to_operator",
+    instruction: "Count the files and name the branch",
+  });
+  await until(() => operator.actions.length === 1);
+  const types = () => runtime.ledger.replay("voice-1", 0).events.map(({ type }) => type);
+  const close = async () => {
+    inbox.socket.close();
+    await runtime.close();
+  };
+  return { runtime, openAiRealtime, voiceCall, types, close, inbox, session };
+}
+
 describe("sending work back to the operator", () => {
-  /** A voice session with one delegated task running on the fake operator. */
-  async function voiceTask(
-    operator: FakeOperator,
-    options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
-  ) {
-    const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
-      operators: managerFor(operator),
-      openAiRealtime,
-      ...options,
-    });
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-    inbox.socket.send(
-      JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
-    );
-    const session = await inbox.type("session");
-    await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sessionId: "voice-1",
-        connectionEpoch: session.connectionEpoch,
-        sdp: "v=0\r\n",
-      }),
-    });
-    const voiceCall = {
-      voiceSessionId: "voice-1",
-      providerSessionId: "rtc_voice_1",
-      providerCallId: "delegate-call",
-    };
-    await runtime.handleOpenAiFunctionCall({
-      ...voiceCall,
-      name: "delegate_to_operator",
-      instruction: "Count the files and name the branch",
-    });
-    await until(() => operator.actions.length === 1);
-    const types = () => runtime.ledger.replay("voice-1", 0).events.map(({ type }) => type);
-    const close = async () => {
-      inbox.socket.close();
-      await runtime.close();
-    };
-    return { runtime, openAiRealtime, voiceCall, types, close, inbox, session };
-  }
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, types, close } = await voiceTask(operator);

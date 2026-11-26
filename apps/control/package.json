@@ -7,9 +7,9 @@
     "./ledger": "./src/ledger.ts"
   },
   "scripts": {
-    "build": "../../node_modules/@typescript/native/bin/tsc -b",
+    "build": "tsc -b",
     "start": "bun run src/main.ts",
-    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
+    "typecheck": "tsc -b"
   },
   "dependencies": {
     "@overseer/personas": "workspace:*",

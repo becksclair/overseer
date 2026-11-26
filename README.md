@@ -36,7 +36,7 @@ flowchart LR
     OA["OpenAI Realtime<br/>WebRTC"]
     GL["Gemini Live<br/>WebSocket"]
     OVR["overseerd<br/>control and history"]
-    OC["OpenCode 1.18.10<br/>dedicated operator thread"]
+    OC["OpenCode<br/>dedicated operator thread"]
     T["Tools and workspace"]
 
     U <--> D
@@ -109,7 +109,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model t
 - **Persona.** The voice persona (`packages/personas/personas/sky`, shown as **Kate**) sets identity, mood and how she sounds. `OPENAI_LIVE_CALL_RULES` in `packages/personas/src/index.ts` adds the rules of a Live call to whichever persona is selected: backchannels, interruptions, when to hand work off, and how to speak results. (Gemini calls keep the tool-based `LIVE_RUNTIME_CONTRACT`.)
 - **Background look-ups.** When she mentions something worth knowing more about (a birthday, a plan, a message) without asking, a second operator thread per call quietly checks her calendar, notes, mail and messages, and the facts it finds reach the voice model as background, fenced as untrusted data. Because that thread reads what other people write, it should run on a Codex that can only read; see [Read-only look-ups](#read-only-look-ups-codexo).
 
-Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron enables the Chromium trials for DTLS 1.3, DTLS during the ICE handshake (SPED), and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
+Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron 45 negotiates DTLS 1.3 by default with a compatible peer. Overseer enables the Chromium trials for DTLS during the ICE handshake (SPED) and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
 
 Turn detection and noise reduction are not configurable on Live, so Overseer has no such settings.
 
@@ -148,14 +148,14 @@ Setting it up:
 | ---------------------- | -------------------------------------------------------------------------------------------- |
 | Repository and runtime | Bun workspaces with exact dependency pins                                                    |
 | Language               | Strict TypeScript; Java only at the current Android-native boundary                          |
-| Quality toolchain      | Oxlint, Oxfmt, and native TypeScript 7; TypeScript 6 API only for Capacitor tooling          |
+| Quality toolchain      | Oxlint, Oxfmt, and native TypeScript 7                                                       |
 | Client UI              | Typed DOM application surfaces with shared React/shadcn-style primitives and DOM bridges     |
-| Desktop                | Electron                                                                                     |
+| Desktop                | Electron 45 on macOS 13 or later                                                             |
 | Android                | Capacitor 8 with focused native plugins where WebView behavior is insufficient               |
 | Control service        | Bun HTTP/WebSocket service                                                                   |
 | Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions          |
 | Protocol validation    | Zod discriminated unions                                                                     |
-| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.18.10` behind an adapter                                  |
+| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.19.6` behind an adapter                                   |
 | Tests                  | Bun tests, Kate-in-the-middle synthetic voice acceptance, and focused physical-device checks |
 
 Plain SQLite is an accepted first-slice tradeoff: app-level history encryption is deferred, but the storage boundary must permit migration later.
@@ -234,7 +234,7 @@ Every coherent implementation slice closes before the next slice begins or the c
 
 The current checkpoint passes the full workspace check, every package build, the Java 21 Android build, the live per-session binding harness, and the live Kate-in-the-middle delegation, barge-in, backend-cancellation, active-steering, approval, and operator-question scenarios. The production sideband gate forces a connected daemon socket to close after dispatch, observes same-call reconnection, and requires one persisted delegation plus exactly one `sent` terminal callback with provider correlation present; its latest run completed one ordered task loop, transcribed the spoken `BUN` result, and left zero disposable OpenCode sessions. The lifecycle gate proves that transient control loss preserves the call, stale and duplicate end requests fail closed or become no-ops, explicit end cancels sideband reconnect, and accepted OpenCode work still reaches a durable terminal event without output to the closed call. A real casual Kate-in-the-middle run also preserved its bounded pre-subscribed `speaking → listening` transition evidence, matched the captured transcript, reported no renderer errors, and waited for explicit teardown before success. The active-steering gate sends a second synthesized utterance during one long operator episode and requires one accepted/completed task, one durable completed steer, one original delegation and terminal callback, a final operator result matching `OVERSEER_STEERED`, matching transcribed speech, and disposable-session cleanup. The binding gate creates two voice sessions with distinct disposable Terra/low threads, proves ordered task loops on each, restarts the runtime, resumes the exact recorded thread, rejects duplicate/unknown/missing bindings, and verifies zero disposable leftovers. The deterministic ContextSnapshot core persists and restores the exact bounded same-session/current-epoch projection across restart, rejects stale/duplicate-mismatched identities, hard-fences pre-Reset state, and conservatively fences upgraded Reset generations without inferring missing history. Its OpenAI startup consumer now withholds SDP release until chronological native role history is acknowledged, keeps bounded task background in tagged initial instructions, rejects stale/cross-session context, and never replays on a ready same-call reconnect. Gemini silent fresh-call reconstruction now delivers one fenced frozen snapshot to the authenticated KDE or Android owner and sends only its bounded finalized dialogue as chronological native `user`/`model` history; empty snapshots emit no history frame, stale/Reset/cross-session records fail closed, and daemon/client restart recaptures current eligible context. It is never provider-confirmed exact resume because the Developer API has no history-consumed acknowledgement; only same-call checkpoint reconnect is exact and replay-free. The normalized voice-update core atomically derives an eleven-row maximum payload-free projection per delegation, proves exact latest-eight progress coalescing over 10,000 events, retains only the latest waiting marker and first terminal marker, restores across restart/reconnect, fences Reset and mismatched identities, performs no pre-cutover inference, and is consumed silently by desktop and Android. Explicit late-result recovery now atomically claims the newest hidden result for the selected current-generation session, durably delivers only its normalized materialization to the authenticated owner, and rebinds an unacknowledged delivery across daemon/client reconnect without another surface. The bounded TaskSteer transcript-tail core atomically materializes only finalized same-session/current-Reset dialogue, proves strict item/UTF-8 budgets, structural exclusions, empty/legacy no-inference states, restart immutability, runtime propagation, and deterministic escaped OpenCode rendering; UI/provider request wiring and native history-role enforcement are not claimed. The Gemini provider gates prove the exact first setup frame and readiness barrier, provider-native content/audio envelopes, ID/name-correlated tool responses, deliberate `turnComplete`-before-transcript reordering with explicit release, newest-handle resumption, and fail-closed absent/nonresumable/invalid checkpoints plus ambiguous sends. The normalized integration gate additionally proves provider selection, setup-gated start, same-call generation advance with unresolved-call re-announcement, stale-generation fencing, durable OpenCode delegation, control reconnect, and one correlated terminal response. The desktop host gate proves TypeScript-only Electron sources, packaging-only CommonJS artifacts, pre-Electron `Assistant` audio-role setup, local-window media permission, deterministic 16 kHz capture conversion and 24 kHz playback scheduling, bounded normalized-control buffering, checkpoint-only reconnect, explicit-close fencing, a real local 48 kHz microphone/speaker context, and a sanitized credentialed two-utterance loop with per-turn settled release. Its deterministic production-host fixtures now cover Gemini silent fresh-call reconstruction, while the earlier credentialed KDE run did not exercise that path; recovery of an already-live call across daemon restart, audio replay, and target-policy ducking remain unclaimed. The settings gate used a real OpenAI call to apply and acknowledge both semantic and server VAD configurations, proved a fresh `gpt-realtime-2.1-mini` session created its exclusive Terra thread with `xhigh` effort, and round-tripped the same capability-driven defaults through the physical Android debug client. Test credentials, ADB forwards, temporary state, and disposable OpenCode threads were removed afterward. The approval and question gates retain their explicit correlated UI-only authority; voice has neither an approval nor a question-response tool.
 
-The desktop voice-guided coding gate is accepted against OpenAI GPT Realtime and OpenCode `1.18.10`. A July 31 Android emulator WAV run remains historical evidence only; it does not establish the current production microphone path. The later Pixel 9a API 36 gate restored boot-time QEMU WAV injection but the WebView production track received no material source energy, so that emulator lane is closed and unaccepted. The current GPT-Live/T3 voice demo uses a separate two-way emulator audio path on macOS.
+The desktop voice-guided coding gate passed against OpenAI GPT Realtime and OpenCode `1.18.10`. A July 31 Android emulator WAV run remains historical evidence only; it does not establish the current production microphone path. The later Pixel 9a API 36 gate restored boot-time QEMU WAV injection but the WebView production track received no material source energy, so that emulator lane is closed and unaccepted. The current GPT-Live/T3 voice demo uses a separate two-way emulator audio path on macOS.
 
 The provider-free KDE session-library gate creates distinct A/B bindings, restarts the runtime, exact-resumes and resets A while retaining its audit boundary, exercises a failed then successful coupled deletion of B, verifies durable outstanding-work controls, and removes every disposable artifact without retaining content or provider material.
 
@@ -246,7 +246,7 @@ For ongoing Android Gemini live-audio regression testing, the private emulator m
 
 ## Spike commands
 
-The workspace pins Bun `1.3.14`, Java `21.0.2`, OpenCode SDK `1.18.10`, and Capacitor `8.4.2`.
+The workspace pins Bun `1.4.5`, Java `21.0.13.1`, OpenCode SDK `1.19.6`, and Capacitor `8.6.2`.
 
 ```bash
 bun install
@@ -257,7 +257,7 @@ bun run android:build
 bun run android:install
 ```
 
-Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero. Workspace package scripts invoke the pinned native TypeScript 7 compiler explicitly; TypeScript 6 remains installed only for Capacitor's compiler-API compatibility boundary.
+Live spike commands are strict gates: missing required provider access or a failed live assertion exits non-zero.
 
 The coordinator-owned child fixture proves one child issue, bounded status/blocker/decision/completed reporting, semantic rejection of raw/private worker content, coordinator-authored structured-question routing, owning-client status recovery after control reconnect, exact-message report reconciliation after daemon/ledger restart, one-time durable consumption, parent-authority fencing, and explicit late-result retrieval after the provider call expires. The runtime seam is intentionally not a generic worker launcher: the owning coordinator integration supplies the bounded child execution and receives the opaque report capability as control metadata, never prompt prose.
 
@@ -268,12 +268,14 @@ Install mise and the Android SDK command-line tools through Android Studio. With
 ```bash
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;35.0.0'
+sdkmanager 'platform-tools' 'platforms;android-37.0' 'platforms;android-37.2' 'build-tools;36.0.0'
 mise install
 mise exec -- bun install --frozen-lockfile
 mise run android:build
 mise run android:test
 ```
+
+The app compiles against Android 37.2 and targets API 36. Capacitor uses the base 37.0 SDK. Capacitor bridge logging is disabled because plugin calls carry live session data.
 
 The APK is `apps/android/android/app/build/outputs/apk/debug/app-debug.apk`. The build and JVM tests use the workspace Java 21 pin even when Android Studio or the shell uses another JDK.
 
@@ -285,7 +287,7 @@ All tasks run from the `mise.toml` project root:
 
 | Task                     | Prerequisites and effect                                                                                                                                                                                                  |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise run bootstrap`     | Git and macOS or GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.3.14, Java 21, Electron, media tools, ADB, and Android SDK 36.                              |
+| `mise run bootstrap`     | Git and macOS or GNU `cp`; seeds only an absent worktree `node_modules`, performs the locked Bun install, and validates Bun 1.4.5, Java 21, Electron, media tools, ADB, and Android SDK platforms 37.0 and 37.2.          |
 | `mise run env:verify`    | Read-only prerequisite validation; reports the first missing project-local or system dependency.                                                                                                                          |
 | `mise run check`         | Full format, lint, typecheck, and deterministic test gate; no external service or credential.                                                                                                                             |
 | `mise run test`          | Full Bun test suite. `mise run test:focused -- <paths-or-filters>` runs a selected subset.                                                                                                                                |

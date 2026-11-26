@@ -9,6 +9,10 @@ import {
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
+function versionCode(version: string): number {
+  return resolveAndroidReleaseIdentity(`v${version}`, COMMIT, version).versionCode;
+}
+
 describe("Android immutable release version", () => {
   test("derives stable artifact metadata from the strict repository version", () => {
     expect(resolveAndroidReleaseIdentity("v0.1.8", COMMIT, "0.1.8")).toEqual({
@@ -23,13 +27,13 @@ describe("Android immutable release version", () => {
   });
 
   test("keeps version codes injective and ordered at component boundaries", () => {
-    const code = (version: string) =>
-      resolveAndroidReleaseIdentity(`v${version}`, COMMIT, version).versionCode;
-    expect(code("0.0.0")).toBe(1);
-    expect(code("0.0.999")).toBeLessThan(code("0.1.0"));
-    expect(code("0.999.999")).toBeLessThan(code("1.0.0"));
-    expect(code("2099.999.999")).toBe(2_100_000_000);
-    expect(new Set([code("0.1.8"), code("0.1.9"), code("0.2.0")]).size).toBe(3);
+    expect(versionCode("0.0.0")).toBe(1);
+    expect(versionCode("0.0.999")).toBeLessThan(versionCode("0.1.0"));
+    expect(versionCode("0.999.999")).toBeLessThan(versionCode("1.0.0"));
+    expect(versionCode("2099.999.999")).toBe(2_100_000_000);
+    expect(new Set([versionCode("0.1.8"), versionCode("0.1.9"), versionCode("0.2.0")]).size).toBe(
+      3,
+    );
   });
 
   test("rejects missing, malformed, mismatched, and colliding identities", () => {

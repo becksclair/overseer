@@ -77,12 +77,17 @@ def releaseSigning = releaseTaskRequested && signingPropertiesPath
 
 android {
     namespace = "com.heliasar.overseer"
-    compileSdk = rootProject.ext.compileSdkVersion
+    compileSdk {
+        version = release(rootProject.ext.compileSdkVersion) {
+            minorApiLevel = rootProject.ext.compileSdkMinorVersion
+        }
+    }
     compileOptions {
         coreLibraryDesugaringEnabled true
     }
     buildFeatures {
         buildConfig = true
+        resValues = true
     }
     defaultConfig {
         applicationId "com.heliasar.overseer"
@@ -125,7 +130,7 @@ android {
         }
         release {
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
     }
@@ -190,10 +195,10 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
     implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
-    implementation 'com.squareup.okhttp3:okhttp:5.3.0'
+    implementation 'com.squareup.okhttp3:okhttp:5.5.1'
     implementation 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.09'
     testImplementation "junit:junit:$junitVersion"
-    testImplementation 'org.json:json:20251224'
+    testImplementation 'org.json:json:20260814'
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')

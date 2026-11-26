@@ -4,12 +4,12 @@
   "type": "module",
   "exports": "./src/index.ts",
   "scripts": {
-    "build": "../../node_modules/@typescript/native/bin/tsc -b",
-    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b",
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
     "test": "bun test"
   },
   "dependencies": {
     "@overseer/protocol": "workspace:*",
-    "ws": "8.21.1"
+    "ws": "8.23.0"
   }
 }

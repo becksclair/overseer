@@ -1067,20 +1067,21 @@ const base = {
   createdAt: "2026-07-27T10:00:00.000Z",
 } as const;
 
+const attachmentCommand = (attachmentIds: string[]) => ({
+  ...base,
+  commandId: "attachment-command",
+  taskId: "attachment-task",
+  type: "TaskSteer",
+  payload: { instruction: "Inspect these", attachmentIds },
+});
+
 describe("protocol envelopes", () => {
   test("accepts ordered attachment IDs and rejects duplicates or overflow", () => {
-    const make = (attachmentIds: string[]) => ({
-      ...base,
-      commandId: "attachment-command",
-      taskId: "attachment-task",
-      type: "TaskSteer",
-      payload: { instruction: "Inspect these", attachmentIds },
-    });
-    expect(parseCommandEnvelope(make(["one", "two"]))).toMatchObject({
+    expect(parseCommandEnvelope(attachmentCommand(["one", "two"]))).toMatchObject({
       payload: { attachmentIds: ["one", "two"] },
     });
-    expect(() => parseCommandEnvelope(make(["one", "one"]))).toThrow("unique");
-    expect(() => parseCommandEnvelope(make(["1", "2", "3", "4", "5", "6"]))).toThrow();
+    expect(() => parseCommandEnvelope(attachmentCommand(["one", "one"]))).toThrow("unique");
+    expect(() => parseCommandEnvelope(attachmentCommand(["1", "2", "3", "4", "5", "6"]))).toThrow();
   });
 
   test("accepts bounded durable submission metadata and rejects unsupported MIME", () => {

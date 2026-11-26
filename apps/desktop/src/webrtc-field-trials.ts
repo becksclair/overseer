@@ -1,4 +1,4 @@
-const warpTrials = ["WebRTC-ForceDtls13", "WebRTC-IceHandshakeDtls", "WebRTC-Sctp-Snap"];
+const warpTrials = ["WebRTC-IceHandshakeDtls", "WebRTC-Sctp-Snap"];
 
 /** Chromium encodes field trials as name/group/ pairs. Preserve explicit choices, including Disabled. */
 export function withWebRtcWarpTrials(existing: string): string {
