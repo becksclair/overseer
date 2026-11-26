@@ -104,6 +104,8 @@ export type LiveTurn = {
 
 const DEFAULT_TIMING = {
   startupMs: 8_000,
+  /** After successful headers, give an abandoned JSON answer time to identify the session to close. */
+  answerDrainMs: 2_000,
   /**
    * Quiet after the user's last transcribed word that ends her turn. Transcript deltas arrive in
    * chunks up to a second or so apart, and people pause mid-sentence, so this is generous.
@@ -300,6 +302,41 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+async function postLiveOffer(
+  fetcher: Fetcher,
+  apiKey: string,
+  body: string,
+  signal: AbortSignal,
+  drainMs: number,
+) {
+  signal.throwIfAborted();
+  const transport = new AbortController();
+  let readingAnswer = false;
+  let drainTimeout: Timer | undefined;
+  const abort = () => {
+    if (readingAnswer) drainTimeout = setTimeout(() => transport.abort(signal.reason), drainMs);
+    else transport.abort(signal.reason);
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const response = await fetcher("https://api.openai.com/v1/live/sessions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body,
+      signal: transport.signal,
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(`Live session creation HTTP ${response.status}: ${detail.slice(0, 300)}`);
+    }
+    readingAnswer = true;
+    return (await response.json()) as { session?: { id?: unknown }; transport?: { sdp?: unknown } };
+  } finally {
+    clearTimeout(drainTimeout);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 function sendProviderHangup(socket: Socket | undefined) {
   // ws can silently drop sends outside the WebSocket OPEN state (1).
   if (!socket || (socket.readyState !== undefined && socket.readyState !== 1))
@@ -419,14 +456,10 @@ export class OpenAiLiveGateway {
       }
     };
     const requestAnswer = async () => {
-      const response = await (this.opts.fetch ?? fetch)("https://api.openai.com/v1/live/sessions", {
-        method: "POST",
-        signal,
-        headers: {
-          Authorization: `Bearer ${this.opts.apiKey}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
+      const created = await postLiveOffer(
+        this.opts.fetch ?? fetch,
+        this.opts.apiKey,
+        JSON.stringify({
           session: {
             model: OPENAI_LIVE_MODEL,
             instructions,
@@ -460,15 +493,9 @@ export class OpenAiLiveGateway {
             ...(input.dcid !== undefined ? { dcid: input.dcid } : {}),
           },
         }),
-      });
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "");
-        throw new Error(`Live session creation HTTP ${response.status}: ${detail.slice(0, 300)}`);
-      }
-      const created = (await response.json()) as {
-        session?: { id?: unknown };
-        transport?: { sdp?: unknown };
-      };
+        signal,
+        this.timing.answerDrainMs,
+      );
       const id = created.session?.id;
       if (typeof id !== "string" || !idPattern.test(id))
         throw new Error("Live session creation returned no session or answer");

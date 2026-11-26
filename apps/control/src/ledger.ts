@@ -4725,6 +4725,32 @@ export class Ledger {
     });
   }
 
+  hiddenLateOutcomeReentries(sessionId: string) {
+    type Reentry = Pick<
+      LateOutcomeCandidate,
+      | "candidateId"
+      | "delegationId"
+      | "taskId"
+      | "terminalEventSequence"
+      | "expectedThreadGeneration"
+      | "expectedContextEpoch"
+    > & { providerSessionId: string; recoveringCommandId: string };
+    return this.database
+      .query<Reentry, [string]>(`
+      SELECT c.candidate_id AS candidateId, c.delegation_id AS delegationId, c.task_id AS taskId,
+             c.terminal_event_sequence AS terminalEventSequence, c.thread_generation AS expectedThreadGeneration,
+             c.context_epoch AS expectedContextEpoch, d.provider_session_id AS providerSessionId,
+             d.command_id AS recoveringCommandId
+      FROM late_outcome_candidates c
+      JOIN delegations d ON d.delegation_id = c.delegation_id AND d.session_id = c.session_id
+      JOIN operator_thread_bindings b ON b.voice_session_id = c.session_id AND b.status = 'active'
+         AND b.thread_generation = c.thread_generation AND b.context_epoch = c.context_epoch
+      WHERE c.session_id = ? AND c.state = 'hidden'
+      ORDER BY c.terminal_event_sequence
+    `)
+      .all(sessionId);
+  }
+
   lateOutcomeCandidate(candidateId: string): LateOutcomeCandidate | null {
     const row = this.lateOutcomeCandidateRow(candidateId);
     return row ? this.mapLateOutcomeCandidate(row) : null;

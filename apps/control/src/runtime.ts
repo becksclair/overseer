@@ -559,6 +559,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return connection;
   };
 
+  const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
+    try {
+      service.tryAutomaticLateOutcomeReentry(input);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
@@ -600,21 +608,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       !recoveryIntent.ended &&
       androidCallIntents.get(event.sessionId) === recoveryIntent;
     if (recipientEpoch !== undefined) {
-      try {
-        service.tryAutomaticLateOutcomeReentry({
-          voiceSessionId: event.sessionId,
-          recoveringCommandId: sameCallRecovery ? delegation.commandId : undefined,
-          connectionEpoch: recipientEpoch,
-          candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
-          delegationId: delegation.delegationId,
-          taskId: delegation.taskId,
-          terminalEventSequence: delegation.terminalEventSequence,
-          expectedThreadGeneration: binding.threadGeneration,
-          expectedContextEpoch: binding.contextEpoch,
-        });
-      } catch (error) {
-        options.onError?.(error);
-      }
+      tryReentry({
+        voiceSessionId: event.sessionId,
+        recoveringCommandId: sameCallRecovery ? delegation.commandId : undefined,
+        connectionEpoch: recipientEpoch,
+        candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+        delegationId: delegation.delegationId,
+        taskId: delegation.taskId,
+        terminalEventSequence: delegation.terminalEventSequence,
+        expectedThreadGeneration: binding.threadGeneration,
+        expectedContextEpoch: binding.contextEpoch,
+      });
     }
   };
 
@@ -1000,13 +1004,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     connection.state = "closed";
     const intent = androidCallIntents.get(sessionId);
-    closedOpenAiCalls.set(connection.providerSessionId, {
+    const closed = {
       connectionEpoch: connection.connectionEpoch,
       originEventSequence: ledger.sessionEventSequence(sessionId),
       recoveryIntent:
         recovering && intent?.voiceCallId === connection.voiceCallId ? intent : undefined,
-    });
+    };
+    closedOpenAiCalls.set(connection.providerSessionId, closed);
     options.openAiRealtime!.closeCall(sessionId);
+    // Buffered words flushed by closeCall still belong to the peer being replaced.
+    if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
     connection.pendingMediaReplacement = recovering;
     if (!recovering) settleOnHangup(sessionId);
     const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
@@ -1832,7 +1839,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               connectionEpoch: session.connectionEpoch,
               ended: false,
             });
-          else if (!intent.ended) intent.connectionEpoch = session.connectionEpoch;
+          else if (!intent.ended) {
+            intent.connectionEpoch = session.connectionEpoch;
+            // A result can become durable while control is offline, before there is a delivery to replay.
+            for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
+              session.sessionId,
+            )) {
+              if (closedOpenAiCalls.get(providerSessionId)?.recoveryIntent === intent)
+                tryReentry({
+                  ...candidate,
+                  voiceSessionId: session.sessionId,
+                  connectionEpoch: session.connectionEpoch,
+                });
+            }
+          }
           const connection = openAiConnections.get(session.sessionId);
           if (
             connection?.voiceCallId &&

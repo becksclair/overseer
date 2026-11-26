@@ -577,6 +577,10 @@ async function androidVoiceFixture(
       deviceId: request.headers.get("authorization") ?? "phone",
     }),
   });
+  return { ...androidCallTransport(runtime), runtime, gateway, operator, manager };
+}
+
+function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorRuntime>>) {
   let socket: Inbox | undefined;
   const control = async (type: "start" | "resume", voiceCallId?: string) => {
     socket?.socket.close();
@@ -612,10 +616,15 @@ async function androidVoiceFixture(
   return {
     control,
     call,
-    runtime,
-    gateway,
-    operator,
-    manager,
+    nextDelivery: () => socket!.type("client.delivery"),
+    async dropControl() {
+      const live = socket!.socket;
+      const closed = new Promise<void>((resolve) =>
+        live.addEventListener("close", () => resolve(), { once: true }),
+      );
+      live.close();
+      await closed;
+    },
     async close() {
       socket?.socket.close();
       await runtime.close();
@@ -1124,17 +1133,52 @@ describe("operator runtime", () => {
   test.each([
     "recovering",
     "replaced twice",
+    "buffered voice",
+    "offline same",
+    "offline silent",
+    "offline different",
+    "offline ended",
+    "offline new dialogue",
     "silent",
     "different call",
     "hung up",
     "superseded dialogue",
   ])("automatic late results remain fenced across a device handoff (%s)", async (scenario) => {
-    const { control, call, runtime, gateway, operator, close } = await androidVoiceFixture();
-    const create = gateway.createCall.bind(gateway);
-    gateway.createCall = async (input) => ({
-      ...(await create(input)),
-      providerSessionId: `rtc_voice_${gateway.created.length}`,
+    const operator = new FakeOperator();
+    let providerIds = 0;
+    let bufferedVoice: (() => void) | undefined;
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      onTurn: (turn) => runtime.recordVoiceTurn(turn),
+      onFunctionCall() {},
+      fetch: async () =>
+        Response.json({
+          session: { id: `rtc_voice_${++providerIds}` },
+          transport: { sdp: "v=0\r\nanswer" },
+        }),
+      socketFactory: async () => ({
+        on(kind, handler) {
+          if (kind === "open") queueMicrotask(handler);
+          if (kind === "message")
+            bufferedVoice = () =>
+              handler({
+                data: JSON.stringify({
+                  type: "session.input_transcript.delta",
+                  delta: "Please do the work",
+                  start_ms: 12,
+                }),
+              });
+        },
+        close() {},
+        send() {},
+      }),
     });
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "device", deviceId: "phone" }),
+    });
+    const { control, call, close, dropControl, nextDelivery } = androidCallTransport(runtime);
     try {
       const id = crypto.randomUUID();
       const epoch = await control("start", id);
@@ -1146,14 +1190,18 @@ describe("operator runtime", () => {
         name: "delegate_to_operator",
         instruction: "Report the result",
       });
-      const origin = runtime.ledger.sessionEventSequence("voice-1");
+      if (scenario === "buffered voice") bufferedVoice!();
       expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
+      if (scenario === "buffered voice")
+        expect(runtime.ledger.hasEvent("voice:rtc_voice_1:user:12")).toBeTrue();
+      const origin = runtime.ledger.sessionEventSequence("voice-1");
       if (scenario === "replaced twice") {
         expect((await call("POST", epoch, id)).ok).toBeTrue();
         expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
         expect((await call("POST", epoch, id)).ok).toBeTrue();
       }
-      if (scenario === "hung up") expect((await call("DELETE", epoch, id)).ok).toBeTrue();
+      if (scenario === "hung up" || scenario === "offline ended")
+        expect((await call("DELETE", epoch, id)).ok).toBeTrue();
       if (scenario === "superseded dialogue")
         runtime.appendEvent("voice-1", epoch, {
           eventId: "late-turn",
@@ -1163,12 +1211,15 @@ describe("operator runtime", () => {
           payload: { turnId: "late-turn", text: "New topic." },
         });
       const resumeId =
-        scenario === "silent"
+        scenario === "silent" || scenario === "offline silent"
           ? undefined
-          : scenario === "different call"
+          : scenario === "different call" || scenario === "offline different"
             ? crypto.randomUUID()
             : id;
-      const resumed = await control("resume", resumeId);
+      const offline = scenario.startsWith("offline ");
+      let resumed;
+      if (offline) await dropControl();
+      else resumed = await control("resume", resumeId);
       operator.emit({
         kind: "assistant-text",
         eventId: "words",
@@ -1184,11 +1235,35 @@ describe("operator runtime", () => {
           .query("SELECT state, origin_event_sequence FROM late_outcome_candidates")
           .get();
       await until(() => !!candidate());
-      const presented = scenario === "recovering" || scenario === "replaced twice";
+      if (offline) {
+        expect(candidate()).toEqual({ state: "hidden", origin_event_sequence: origin });
+        if (scenario === "offline new dialogue")
+          runtime.appendEvent("voice-1", epoch, {
+            eventId: "later-topic",
+            type: "UserTurnFinal",
+            source: "openai",
+            ingestionPolicy: "eligible",
+            payload: { turnId: "later-topic", text: "Another subject" },
+          });
+        resumed = await control("resume", resumeId);
+      }
+      const presented = ["recovering", "replaced twice", "offline same", "buffered voice"].includes(
+        scenario,
+      );
       expect(candidate()).toEqual({
         state: presented ? "presented" : "hidden",
         origin_event_sequence: origin,
       });
+      // The next resume can move the unacknowledged delivery, but cannot create a second one.
+      if (scenario === "offline same") {
+        const frame = await nextDelivery();
+        expect(frame.delivery).toMatchObject({
+          connectionEpoch: resumed,
+          payload: { kind: "late_outcome" },
+        });
+        resumed = await control("resume", id);
+        expect((await nextDelivery()).delivery.deliveryId).toBe(frame.delivery.deliveryId);
+      }
       expect(
         runtime.ledger.database
           .query(

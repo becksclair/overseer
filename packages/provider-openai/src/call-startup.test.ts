@@ -8,7 +8,7 @@ const input = {
 };
 const answer = (id: string) => ({ session: { id }, transport: { sdp: "v=0\r\nanswer" } });
 
-for (const stage of ["POST", "body", "socket factory", "socket handshake"] as const) {
+for (const stage of ["POST", "socket factory", "socket handshake"] as const) {
   test(`a stalled ${stage} expires and its late result cannot affect a redial`, async () => {
     const late = Promise.withResolvers<void>();
     const entered = Promise.withResolvers<void>();
@@ -28,18 +28,6 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
         if (stage === "POST") {
           entered.resolve();
           await late.promise; // Deliberately ignore cancellation and eventually return an ID.
-        }
-        if (stage === "body") {
-          return new Response(
-            new ReadableStream({
-              async start(stream) {
-                entered.resolve();
-                await late.promise;
-                stream.enqueue(new TextEncoder().encode(JSON.stringify(answer("old"))));
-                stream.close();
-              },
-            }),
-          );
         }
         return Response.json(answer("old"));
       },
@@ -73,7 +61,7 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
       const first = gateway.createCall(input);
       await entered.promise;
       await expect(first).rejects.toThrow("startup timed out");
-      expect(postSignal?.aborted).toBeTrue();
+      if (stage === "POST") expect(postSignal?.aborted).toBeTrue();
       if (stage === "socket handshake") await firstSocketClosed.promise;
       const next = await gateway.createCall(input);
       expect(next.providerSessionId).toBe("new");
@@ -88,6 +76,68 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
     } finally {
       late.resolve();
       gateway.closeAll();
+    }
+  });
+}
+
+for (const completeBody of [true, false]) {
+  test(`after startup timeout a real HTTP answer ${completeBody ? "yields its late ID for hangup" : "is cancelled when its drain grace expires"}`, async () => {
+    const disconnected = Promise.withResolvers<void>();
+    const hungUp = Promise.withResolvers<string>();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let requestSignal: AbortSignal | null | undefined;
+    const encoder = new TextEncoder();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              stream.enqueue(encoder.encode('{"session":'));
+            },
+            cancel() {
+              disconnected.resolve();
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      onFunctionCall() {},
+      timing: { startupMs: 120, answerDrainMs: completeBody ? 1_000 : 20 },
+      fetch: (_url, init) => {
+        requestSignal = init?.signal;
+        return fetch(server.url, init);
+      },
+      socketFactory: async (url) => ({
+        on(kind, handler) {
+          if (kind === "open") queueMicrotask(handler);
+        },
+        send(data) {
+          if (JSON.parse(data).type === "session.close")
+            hungUp.resolve(new URL(url).pathname.split("/").at(-2)!);
+        },
+        close() {},
+      }),
+    });
+    try {
+      await expect(gateway.createCall(input)).rejects.toThrow("startup timed out");
+      expect(requestSignal?.aborted).toBeFalse();
+      if (completeBody) {
+        stream.enqueue(encoder.encode('{"id":"late-real"},"transport":{"sdp":"v=0"}}'));
+        stream.close();
+        expect(await hungUp.promise).toBe("late-real");
+      } else {
+        await disconnected.promise;
+        expect(requestSignal?.aborted).toBeTrue();
+      }
+    } finally {
+      gateway.closeAll();
+      await server.stop(true);
     }
   });
 }
