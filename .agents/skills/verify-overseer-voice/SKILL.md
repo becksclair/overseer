@@ -150,7 +150,8 @@ recording for her.
    "Caller" lines are what she heard: her own transcription, which can mishear a name. When a
    name or beat looks wrong, compare the tester's own words in the `partner.session.output_transcript.delta`
    events of `report.json`. Times are when the words arrived, which trails the speech; judge
-   silences by the response delays and the recording.
+   silences by the response delays and the recording. Lines are grouped by pauses, so in a fast
+   exchange her reply can join her previous line; the recording has the true order.
 
    The background look-up thread is not in `report.json` (`operatorThreads` holds only the
    operator). It exists only once a look-up fired, on `OVERSEER_BACKGROUND_INSTANCE` when that

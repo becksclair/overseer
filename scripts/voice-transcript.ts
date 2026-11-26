@@ -42,7 +42,13 @@ const MARKERS: Record<string, string> = {
   "session.instructions.appended": "a standing instruction (background facts or a register switch)",
 };
 
-/** A gap in one speaker's words longer than this starts a new line. */
+/**
+ * A gap in one speaker's words longer than this starts a new line. The run records only when each
+ * piece arrived, not where an utterance ends, so a reply she starts within this gap of her last
+ * words joins that line even if the caller spoke in between; check a fast exchange against the
+ * recording. Closing a line whenever the other side speaks would cut her lines at every
+ * backchannel instead.
+ */
 const PAUSE_MS = 2_500;
 
 /**
