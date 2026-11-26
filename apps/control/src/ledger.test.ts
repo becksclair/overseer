@@ -667,7 +667,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(25);
+    ).toBe(27);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -713,7 +713,7 @@ describe("SQLite ledger", () => {
       ...DEFAULT_VOICE_SETTINGS,
       realtime: {
         ...DEFAULT_VOICE_SETTINGS.realtime,
-        model: "gpt-realtime-2.1-mini",
+        model: "gpt-live-1.1",
       },
       operator: {
         ...DEFAULT_VOICE_SETTINGS.operator,
@@ -731,7 +731,7 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow();
 
-    const epoch = ledger.startSessionConnection(
+    ledger.startSessionConnection(
       "voice-settings",
       "openai",
       "desktop",
@@ -745,33 +745,11 @@ describe("SQLite ledger", () => {
       state: "applied",
       desired: updatedDefaults.settings,
     });
-    const staged = ledger.stageSessionAudioSettings("voice-settings", epoch, 1, {
-      noise_reduction: { type: "far_field" },
-      turn_detection: { type: "semantic_vad", eagerness: "low" },
-    });
-    expect(staged).toMatchObject({
-      desiredRevision: 2,
-      appliedRevision: 1,
-      state: "pending",
-    });
-    expect(staged.desired.operator.options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
-    expect(() =>
-      ledger.stageSessionAudioSettings(
-        "voice-settings",
-        epoch,
-        1,
-        staged.desired.realtime.audio.input,
-      ),
-    ).toThrow("Settings revision is 2");
-    expect(ledger.completeSessionSettingsApply("voice-settings", 2)).toMatchObject({
-      desiredRevision: 2,
-      appliedRevision: 2,
-      state: "applied",
-    });
+    expect(initial.desired.operator.options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
     ledger.close();
   });
 
-  test("migrates v7 sessions to explicit legacy snapshots without making the old model selectable", () => {
+  test("migrates v7 sessions to explicit snapshots on the current voice model", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
     ledger.startSessionConnection(
@@ -788,14 +766,124 @@ describe("SQLite ledger", () => {
     ledger.close();
 
     ledger = new Ledger(path);
-    expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-realtime-2.1");
+    expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-live-1.1");
     expect(ledger.sessionSettings("legacy-voice")).toMatchObject({
       state: "applied",
       desired: {
-        realtime: { model: "gpt-realtime" },
+        realtime: { model: "gpt-live-1.1" },
         operator: DEFAULT_VOICE_SETTINGS.operator,
       },
     });
+    ledger.close();
+  });
+
+  test("moves stored Realtime voice models to GPT-Live", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.startSessionConnection(
+      "realtime-voice",
+      "openai",
+      "desktop",
+      operatorBinding("realtime-voice", "realtime-thread"),
+    );
+    const stored = JSON.stringify({
+      ...DEFAULT_VOICE_SETTINGS,
+      realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, model: "gpt-realtime-2.1-mini" },
+    });
+    ledger.database
+      .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
+      .run(stored);
+    ledger.database
+      .query("UPDATE voice_session_settings SET desired_json = ?, applied_json = ?")
+      .run(stored, stored);
+    ledger.database.exec("PRAGMA user_version = 25");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
+    expect(ledger.sessionSettings("realtime-voice")).toMatchObject({
+      desired: DEFAULT_VOICE_SETTINGS,
+      applied: DEFAULT_VOICE_SETTINGS,
+    });
+    ledger.close();
+  });
+
+  test("opens a v26 ledger whose stored settings carry the removed Realtime audio settings", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    ledger.startSessionConnection(
+      "v26-voice",
+      "openai",
+      "desktop",
+      operatorBinding("v26-voice", "v26-thread"),
+    );
+    const operator = {
+      provider_instance_id: "codex",
+      model: "gpt-6.1-terra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+      runtime_mode: "auto-accept-edits",
+      settle_on_hangup: false,
+    };
+    const stored = (input: object) =>
+      JSON.stringify({
+        schema_version: 3,
+        persona_id: "sky",
+        realtime: { provider: "openai", model: "gpt-live-1.1", audio: { input } },
+        operator,
+      });
+    const applied = stored({
+      noise_reduction: null,
+      turn_detection: { type: "server_vad", threshold: 0.5 },
+    });
+    // A live audio change that was staged but never applied.
+    const desired = stored({
+      noise_reduction: { type: "far_field" },
+      turn_detection: { type: "semantic_vad", eagerness: "low" },
+    });
+    ledger.database
+      .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
+      .run(desired);
+    ledger.database
+      .query(
+        `UPDATE voice_session_settings
+         SET desired_revision = 2, applied_revision = 1, apply_state = 'pending',
+             desired_json = ?, applied_json = ?`,
+      )
+      .run(desired, applied);
+    ledger.database.exec("PRAGMA user_version = 26");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    const expected = {
+      schema_version: 3,
+      persona_id: "sky",
+      realtime: { provider: "openai", model: "gpt-live-1.1" },
+      operator,
+    };
+    expect(ledger.defaultSettings().settings).toEqual(expected as never);
+    expect(ledger.sessionSettings("v26-voice")).toMatchObject({
+      desiredRevision: 2,
+      appliedRevision: 2,
+      state: "applied",
+      desired: expected,
+      applied: expected,
+    });
+    const columns = [
+      ...ledger.database
+        .query<{ json: string }, []>("SELECT settings_json AS json FROM voice_settings_defaults")
+        .all(),
+      ...ledger.database
+        .query<{ json: string }, []>(
+          "SELECT desired_json AS json FROM voice_session_settings UNION ALL SELECT applied_json FROM voice_session_settings",
+        )
+        .all(),
+    ];
+    expect(columns).toHaveLength(3);
+    for (const { json } of columns) {
+      expect(json).not.toContain("audio");
+      expect(json).not.toContain("turn_detection");
+      expect(json).not.toContain("noise_reduction");
+    }
     ledger.close();
   });
 
@@ -812,6 +900,13 @@ describe("SQLite ledger", () => {
     const v2 = JSON.stringify({
       ...rest,
       schema_version: 2,
+      // Settings of this era also carried the Realtime-only audio input settings.
+      realtime: {
+        ...rest.realtime,
+        audio: {
+          input: { noise_reduction: null, turn_detection: { type: "server_vad", threshold: 0.5 } },
+        },
+      },
       operator: { thinking_effort: "high" },
     });
     ledger.database
@@ -1320,7 +1415,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(25);
+    ).toBe(27);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1675,7 +1770,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(25);
+    ).toBe(27);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2285,12 +2380,11 @@ describe("SQLite ledger", () => {
     }
     {
       const { ledger, epoch } = createLedger();
-      ledger.stageSessionAudioSettings(
-        "voice-1",
-        epoch,
-        1,
-        DEFAULT_VOICE_SETTINGS.realtime.audio.input,
-      );
+      ledger.database
+        .query(
+          "UPDATE voice_session_settings SET desired_revision = 2, apply_state = 'pending' WHERE session_id = ?",
+        )
+        .run("voice-1");
       expect(() =>
         ledger.commitSessionReset(
           resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
@@ -2739,7 +2833,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(25);
+    ).toBe(27);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -3808,7 +3902,7 @@ describe("SQLite ledger", () => {
     });
     expect(ledger.personaCatalog()).toEqual([
       expect.objectContaining({ id: "base", revision: 4 }),
-      expect.objectContaining({ id: "sky", revision: 4 }),
+      expect.objectContaining({ id: "sky", revision: 6 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(

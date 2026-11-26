@@ -10,6 +10,14 @@ export interface SyntheticMicrophone {
   /** Voice-provider events seen during the run (type, time, and any transcript), newest last. */
   trace: Array<{ at: number; type: string; transcript?: string }>;
   record(event: Record<string, unknown>): void;
+  /** Listen to the other side of the call, so a driver can tell when she stops speaking. */
+  hear(stream: MediaStream): void;
+  /** When the other side was last heard speaking (epoch milliseconds); 0 before that. */
+  heardAt: number;
+  /** The other side of the call, once heard: what a scripted call partner listens to. */
+  heard?: MediaStream;
+  /** Mix a live voice into the microphone (a scripted call partner) until the call ends. */
+  join(stream: MediaStream): void;
 }
 
 export function createSyntheticMicrophone(): SyntheticMicrophone {
@@ -27,16 +35,41 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
   room.connect(destination);
   room.start();
   const trace: SyntheticMicrophone["trace"] = [];
+  let listening: ReturnType<typeof setInterval> | undefined;
   return {
     stream: destination.stream,
     trace,
+    heardAt: 0,
+    hear(stream) {
+      this.heard = stream;
+      clearInterval(listening);
+      const analyser = context.createAnalyser();
+      context.createMediaStreamSource(stream).connect(analyser);
+      const window = new Float32Array(analyser.fftSize);
+      listening = setInterval(() => {
+        analyser.getFloatTimeDomainData(window);
+        let energy = 0;
+        for (const sample of window) energy += sample * sample;
+        // About -40 dBFS, as in the recording analysis: speech, not line noise.
+        if (Math.sqrt(energy / window.length) > 0.01) this.heardAt = Date.now();
+      }, 50);
+    },
+    join(stream) {
+      // Chrome delivers a remote WebRTC stream to Web Audio only while a media element plays it.
+      const element = new Audio();
+      element.srcObject = stream;
+      element.muted = true;
+      void element.play().catch(() => {});
+      context.createMediaStreamSource(stream).connect(destination);
+    },
     record(event) {
-      if (typeof event.type !== "string" || event.type.endsWith(".delta")) return;
+      if (typeof event.type !== "string") return;
       if (trace.length >= 5_000) trace.shift();
       trace.push({
         at: Date.now(),
         type: event.type,
-        ...(typeof event.transcript === "string" ? { transcript: event.transcript } : {}),
+        // Transcript events carry their words in `delta`.
+        ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
       });
     },
     async speak(wavBase64) {

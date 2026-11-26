@@ -6,7 +6,6 @@ import type {
   EventEnvelope,
   SessionCatalogStatus,
   SessionCatalogItem,
-  VoiceAudioSettings,
   VoiceSettings,
 } from "@overseer/protocol";
 import {
@@ -19,7 +18,6 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
-  sessionSettingsRecordSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
   withOperatorOption,
@@ -27,7 +25,6 @@ import {
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
   emptyVoiceNativeState,
-  markVoiceNativePlaybackEnded,
   markVoiceNativeSpeechEpoch,
   receiveVoiceNativePending,
   voiceNativeCommand,
@@ -38,11 +35,7 @@ import { ArrowDown, ArrowUp, FileText, LoaderCircle, Plus, X } from "@overseer/u
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import {
-  activityForRealtimeEvent,
-  createDesktopCommand,
-  type ControlIdentity,
-} from "./desktop-state.ts";
+import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
@@ -55,7 +48,7 @@ import {
   PcmPlaybackTimeline,
   pcm16ToFloat,
 } from "./gemini-media.ts";
-import { OpenAiTurnOrchestrator, openAiTerminalPresentationEvent } from "@overseer/provider-openai";
+import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -124,25 +117,11 @@ const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
 );
 orb.setState({ phase: "active", activity: "idle" });
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
-const sessionSettingsForm = element<HTMLFormElement>("#session-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
-const defaultsNoiseSelect = element<HTMLSelectElement>("#defaults-settings-noise");
-const defaultsTurnTypeSelect = element<HTMLSelectElement>("#defaults-settings-turn-type");
-const defaultsThresholdField = element<HTMLElement>("#defaults-settings-threshold-field");
-const defaultsThresholdInput = element<HTMLInputElement>("#defaults-settings-threshold");
-const defaultsEagernessField = element<HTMLElement>("#defaults-settings-eagerness-field");
-const defaultsEagernessSelect = element<HTMLSelectElement>("#defaults-settings-eagerness");
-const noiseSelect = element<HTMLSelectElement>("#settings-noise");
-const turnTypeSelect = element<HTMLSelectElement>("#settings-turn-type");
-const thresholdField = element<HTMLElement>("#settings-threshold-field");
-const thresholdInput = element<HTMLInputElement>("#settings-threshold");
-const eagernessField = element<HTMLElement>("#settings-eagerness-field");
-const eagernessSelect = element<HTMLSelectElement>("#settings-eagerness");
 enhanceNativeSelects(document);
-const settingsApplyState = element<HTMLElement>("#settings-apply-state");
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
 const newSessionButton = element<HTMLButtonElement>("#new-session");
@@ -201,27 +180,17 @@ let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
-let operatorResultSpeechPending = false;
-let openAiTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
+let liveSpeaking: LiveSpeakingState | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
-let voiceNativePlaybackActive = false;
-let voiceNativePlaybackResponseId: string | undefined;
-let voiceNativeAwaitingCancel = false;
-let voiceNativeCancelTimer: ReturnType<typeof setTimeout> | undefined;
-let voiceNativePendingPlaybackText: string | undefined;
 let defaultsRevision = 0;
 let defaultsSettings: VoiceSettings | undefined;
 /** The selected operator model's reasoning option id, when T3 describes one. */
 let reasoningOptionId: string | undefined;
-let sessionRevision = 0;
-let sessionAudio: VoiceAudioSettings | undefined;
 const desktopClientId = localStorage.getItem("overseer.desktop.clientId") ?? crypto.randomUUID();
 localStorage.setItem("overseer.desktop.clientId", desktopClientId);
-const persistedSessionId = localStorage.getItem("overseer.desktop.selectedSessionId");
-let sessionSelection: SessionSelection = persistedSessionId
-  ? resumeSessionSelection(persistedSessionId)
-  : createNewSessionSelection();
+// Each launch starts on a new session; an earlier one is resumed by picking it from history.
+let sessionSelection: SessionSelection = createNewSessionSelection();
 let sessionCatalog: SessionCatalogItem[] = [];
 let sessionCatalogStatus: SessionCatalogStatus | undefined;
 let sessionCatalogNextCursor: string | null = null;
@@ -236,15 +205,7 @@ const lateOutcomeClient = createLateOutcomeClient({
   reenter: (information) => {
     if (voiceProvider !== "openai" || !identity || !channel || channel.readyState !== "open")
       return;
-    channel.send(
-      JSON.stringify(
-        openAiTerminalPresentationEvent({
-          information,
-          voiceSessionId: identity.sessionId,
-          connectionEpoch: identity.connectionEpoch,
-        }),
-      ),
-    );
+    channel.send(JSON.stringify(liveAppendEvent("commentary", information)));
   },
 });
 const deliveryController = createOwningClientDeliveryController({
@@ -255,18 +216,8 @@ const deliveryController = createOwningClientDeliveryController({
     workStatusLabel.hidden = status === undefined;
     void bubbleClient.setText(workStatusLabel.textContent).catch(reportBubblePresentationError);
   },
-  onProgress: (update) => {
-    if (!identity) return;
-    openAiTurnOrchestrator?.presentProgress({
-      voiceSessionId: update.voiceSessionId,
-      connectionEpoch: update.connectionEpoch,
-      taskId: update.taskId,
-      sourceSequence: update.sourceSequence,
-      phase: "execution",
-      activity: "working",
-      evidence: "verified_activity",
-    });
-  },
+  // The daemon keeps the voice model aware of long-running work; nothing to say from here.
+  onProgress: () => {},
   onContextSnapshot: () => "acknowledge",
   onPresentationError: (error) => {
     lateOutcomeClient.rejectAll(error);
@@ -323,11 +274,6 @@ function clearWorkStatus() {
 function clearVoiceNative() {
   voiceNativeState = clearVoiceNativeState();
   voiceNativeSpeechEpoch = 0;
-  voiceNativePlaybackActive = false;
-  voiceNativePlaybackResponseId = undefined;
-  voiceNativeAwaitingCancel = false;
-  voiceNativePendingPlaybackText = undefined;
-  if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
   voiceNativeDraft.hidden = true;
   voiceNativeDraft.textContent = "";
 }
@@ -384,40 +330,6 @@ function receiveVoiceNativeDraft(input: unknown) {
   if (localTaskId !== parsed.fence.taskId || localRequestId !== parsed.fence.requestId) return;
   voiceNativeState = receiveVoiceNativePending(voiceNativeState, parsed);
   renderVoiceNativeDraft();
-  voiceNativePlaybackActive = true;
-  voiceNativePlaybackResponseId = undefined;
-  if (voiceProvider === "openai" && channel?.readyState === "open") {
-    // Serialize draft playback into an owned provider slot: cancel and clear any
-    // prior response before creating the draft response, so the next response.created
-    // is attributable to this exact request.
-    channel.send(JSON.stringify({ type: "response.cancel" }));
-    channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
-    voiceNativeAwaitingCancel = true;
-    voiceNativePendingPlaybackText = voiceNativeDraft.textContent ?? "";
-    voiceNativeCancelTimer = setTimeout(() => clearVoiceNative(), 8_000);
-    return;
-  }
-  if (voiceProvider === "openai") return;
-}
-
-function startVoiceNativeOpenAiPlayback(text: string) {
-  if (!channel || channel.readyState !== "open") return;
-  channel.send(
-    JSON.stringify({
-      type: "conversation.item.create",
-      item: {
-        type: "message",
-        role: "user",
-        content: [{ type: "input_text", text }],
-      },
-    }),
-  );
-  channel.send(
-    JSON.stringify({
-      type: "response.create",
-      response: { output_modalities: ["audio"] },
-    }),
-  );
 }
 
 function handleVoiceNativeInput(text: string) {
@@ -475,16 +387,6 @@ function option(select: HTMLSelectElement, value: string, label = pretty(value))
   item.textContent = label;
   select.append(item);
 }
-function renderTurnFields() {
-  const server = turnTypeSelect.value === "server_vad";
-  thresholdField.hidden = !server;
-  eagernessField.hidden = server;
-}
-function renderDefaultTurnFields() {
-  const server = defaultsTurnTypeSelect.value === "server_vad";
-  defaultsThresholdField.hidden = !server;
-  defaultsEagernessField.hidden = server;
-}
 async function loadSettings() {
   const [capabilitiesResult, defaultsResult] = await Promise.all([
     window.overseer.settings.capabilities(),
@@ -507,84 +409,13 @@ async function loadSettings() {
   effortSelect.replaceChildren();
   for (const effort of reasoning?.values ?? []) option(effortSelect, effort);
   effortSelect.disabled = !reasoning;
-  defaultsNoiseSelect.replaceChildren();
-  option(defaultsNoiseSelect, "off", "Off (null)");
-  for (const value of capabilities.realtime.input_noise_reduction.filter(Boolean) as string[])
-    option(defaultsNoiseSelect, value);
-  defaultsTurnTypeSelect.replaceChildren();
-  option(defaultsTurnTypeSelect, "server_vad", "Server VAD (server_vad)");
-  option(defaultsTurnTypeSelect, "semantic_vad", "Semantic VAD (semantic_vad)");
-  defaultsEagernessSelect.replaceChildren();
-  for (const value of capabilities.realtime.turn_detection.semantic_vad.eagerness)
-    option(defaultsEagernessSelect, value);
-  noiseSelect.replaceChildren();
-  option(noiseSelect, "off", "Off (null)");
-  for (const value of capabilities.realtime.input_noise_reduction.filter(Boolean) as string[])
-    option(noiseSelect, value);
-  turnTypeSelect.replaceChildren();
-  option(turnTypeSelect, "server_vad", "Server VAD (server_vad)");
-  option(turnTypeSelect, "semantic_vad", "Semantic VAD (semantic_vad)");
-  eagernessSelect.replaceChildren();
-  for (const value of capabilities.realtime.turn_detection.semantic_vad.eagerness)
-    option(eagernessSelect, value);
   modelSelect.value = defaults.settings.realtime.model;
   personaSelect.value = defaults.settings.persona_id;
   if (reasoning) effortSelect.value = reasoning.value;
-  const defaultInput = defaults.settings.realtime.audio.input;
-  defaultsNoiseSelect.value = defaultInput.noise_reduction?.type ?? "off";
-  defaultsTurnTypeSelect.value = defaultInput.turn_detection.type;
-  defaultsThresholdInput.value =
-    defaultInput.turn_detection.type === "server_vad"
-      ? String(defaultInput.turn_detection.threshold)
-      : "0.5";
-  defaultsEagernessSelect.value =
-    defaultInput.turn_detection.type === "semantic_vad"
-      ? defaultInput.turn_detection.eagerness
-      : "auto";
-  for (const select of [
-    personaSelect,
-    modelSelect,
-    effortSelect,
-    defaultsNoiseSelect,
-    defaultsTurnTypeSelect,
-    defaultsEagernessSelect,
-    noiseSelect,
-    turnTypeSelect,
-    eagernessSelect,
-  ])
-    refreshEnhancedSelect(select);
-  renderDefaultTurnFields();
+  for (const select of [personaSelect, modelSelect, effortSelect]) refreshEnhancedSelect(select);
   defaultsForm.hidden = false;
   settingsStatus.textContent = `Revision ${defaultsRevision}`;
 }
-function setSessionAudio(audio: VoiceAudioSettings, revision: number) {
-  sessionAudio = audio;
-  sessionRevision = revision;
-  const input = audio.input;
-  noiseSelect.value = input.noise_reduction?.type ?? "off";
-  turnTypeSelect.value = input.turn_detection.type;
-  thresholdInput.value =
-    input.turn_detection.type === "server_vad" ? String(input.turn_detection.threshold) : "0.5";
-  eagernessSelect.value =
-    input.turn_detection.type === "semantic_vad" ? input.turn_detection.eagerness : "auto";
-  for (const select of [noiseSelect, turnTypeSelect, eagernessSelect])
-    refreshEnhancedSelect(select);
-  renderTurnFields();
-}
-async function loadSessionSettings() {
-  if (!identity) return;
-  const result = await window.overseer.settings.session(identity.sessionId);
-  if (!result.available) {
-    sessionSettingsForm.hidden = true;
-    return;
-  }
-  const record = sessionSettingsRecordSchema.parse(result.body);
-  setSessionAudio(record.desired.realtime.audio, record.desiredRevision);
-  settingsApplyState.textContent = `Current session: ${record.state} · revision ${record.appliedRevision}`;
-  settingsApplyState.dataset.state = record.state === "failed" ? "error" : record.state;
-  sessionSettingsForm.hidden = false;
-}
-
 function setServiceStatus(online: boolean) {
   statusLabel.textContent = online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
@@ -1297,13 +1128,19 @@ function handleControlEvent(event: EventEnvelope) {
   switch (event.type) {
     case "UserTurnFinal":
       entry("You", event.payload.text);
+      // A spoken turn may confirm or change a pending voice draft.
+      if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
       break;
     case "AssistantTurnFinal":
+      // Spoken turns come from the voice call; the rest are the operator's replies.
+      if (event.source === "openai") {
+        entry("Voice", event.payload.text);
+        break;
+      }
       if (event.taskId) latestTaskText.set(event.taskId, event.payload.text);
       entry("Operator", event.payload.text, "operator");
       break;
     case "TaskAccepted":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskStarted(event.taskId);
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
@@ -1347,25 +1184,19 @@ function handleControlEvent(event: EventEnvelope) {
       }
       break;
     case "TaskCompleted":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       if (!event.taskId || event.payload.summary !== latestTaskText.get(event.taskId))
         entry("Completed", event.payload.summary ?? "Task completed", "operator");
       else entry("Completed", "Task completed", "operator");
-      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       void refreshSessionCatalog().catch(() => {});
       break;
     case "TaskFailed":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Task failed", event.payload.message, "error");
-      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       void refreshSessionCatalog().catch(() => {});
       break;
     case "TaskCancelled":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Cancelled", event.payload.reason ?? "Task cancelled", "operator");
-      operatorResultSpeechPending = true;
       clearTaskState(event.taskId);
       void refreshSessionCatalog().catch(() => {});
       break;
@@ -1383,7 +1214,6 @@ window.overseer.control.onMessage((raw) => {
       clearVoiceNative();
       clearWorkStatus();
       updateComposerAvailability();
-      void loadSessionSettings().catch(showError);
       void readWorkStatus().catch(showError);
       resolveControlReady?.();
       resolveControlReady = undefined;
@@ -1478,87 +1308,18 @@ function handleRealtime(raw: string) {
   } catch {
     return;
   }
-  const type = typeof event.type === "string" ? event.type : "";
   syntheticMicrophone?.record(event);
-  openAiTurnOrchestrator?.handle(event);
-  if (type === "input_audio_buffer.speech_started") openAiTurnOrchestrator?.noteSpeechStarted();
-  if (type === "input_audio_buffer.speech_stopped") openAiTurnOrchestrator?.noteSpeechStopped();
-  if (type === "error") {
-    const realtimeError = event.error as { message?: unknown } | undefined;
+  // The transcript arrives through the control session; here only the speaking state matters.
+  liveSpeaking?.handle(event);
+  if (event.type === "error") {
+    const liveError = event.error as { message?: unknown } | undefined;
     entry(
-      "Realtime error",
-      typeof realtimeError?.message === "string"
-        ? realtimeError.message
-        : "Realtime request failed",
+      "Voice error",
+      typeof liveError?.message === "string"
+        ? liveError.message
+        : "The voice call reported an error",
       "error",
     );
-    voiceNativePlaybackActive = false;
-    voiceNativePlaybackResponseId = undefined;
-    voiceNativeState = clearVoiceNativeState();
-    renderVoiceNativeDraft();
-  }
-  if (type === "input_audio_buffer.speech_started") {
-    voiceNativeSpeechEpoch += 1;
-    voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
-    document.documentElement.dataset.harnessSpeechStarted = String(performance.now());
-    document.documentElement.dataset.harnessSpeechStartedEpoch = String(Date.now());
-  }
-  if (type === "output_audio_buffer.cleared")
-    document.documentElement.dataset.harnessAudioCleared = String(performance.now());
-  if (type === "response.created") {
-    const response = event.response as { id?: unknown } | undefined;
-    if (voiceNativePlaybackActive)
-      voiceNativePlaybackResponseId = typeof response?.id === "string" ? response.id : undefined;
-  }
-  if (type === "response.done") {
-    const response = event.response as { status?: unknown } | undefined;
-    if (
-      voiceNativeAwaitingCancel &&
-      (response?.status === "cancelled" || response?.status === "failed")
-    ) {
-      voiceNativeAwaitingCancel = false;
-      if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
-      const text = voiceNativePendingPlaybackText;
-      voiceNativePendingPlaybackText = undefined;
-      if (text) startVoiceNativeOpenAiPlayback(text);
-      return;
-    }
-    if (typeof response?.status === "string")
-      document.documentElement.dataset.harnessResponseStatus = response.status;
-    const responseId =
-      event.response && typeof event.response === "object"
-        ? (event.response as { id?: unknown }).id
-        : undefined;
-    if (
-      voiceNativePlaybackActive &&
-      typeof responseId === "string" &&
-      responseId === voiceNativePlaybackResponseId &&
-      response?.status === "completed"
-    ) {
-      voiceNativePlaybackActive = false;
-      voiceNativePlaybackResponseId = undefined;
-      voiceNativeState = markVoiceNativePlaybackEnded(voiceNativeState, ++voiceNativeSpeechEpoch);
-      renderVoiceNativeDraft();
-    }
-  }
-  const next = activityForRealtimeEvent(type, activity);
-  if (next !== activity) {
-    if (activity === "speaking" && type === "input_audio_buffer.speech_started") interruptSpeech();
-    setActivity(next);
-  }
-  if (
-    type === "conversation.item.input_audio_transcription.completed" &&
-    typeof event.transcript === "string"
-  ) {
-    entry("You", event.transcript);
-    handleVoiceNativeInput(event.transcript);
-  }
-  if (type === "response.output_audio_transcript.done" && typeof event.transcript === "string")
-    entry("Voice", event.transcript);
-  if (type === "response.output_audio_transcript.done" && operatorResultSpeechPending) {
-    document.documentElement.dataset.operatorResultSpoken = "true";
-    document.documentElement.dataset.operatorResultSpokenAt = String(Date.now());
-    operatorResultSpeechPending = false;
   }
 }
 
@@ -1569,8 +1330,8 @@ function interruptSpeech() {
     return;
   }
   if (!channel || channel.readyState !== "open") return;
-  channel.send(JSON.stringify({ type: "response.cancel" }));
-  channel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
+  // A Live call has no stop command; an appended instruction cuts the speech short.
+  channel.send(JSON.stringify(liveAppendEvent("instructions", "Stop speaking now and listen.")));
   setActivity("listening");
 }
 
@@ -1622,7 +1383,6 @@ async function withLifecycleControl<T>(
     await deliveryMessageTask;
     await window.overseer.control.disconnect();
     identity = undefined;
-    sessionSettingsForm.hidden = true;
     taskInput.disabled = true;
     voiceProvider = "openai";
   }
@@ -1892,37 +1652,13 @@ async function startMedia() {
   const currentChannel = currentPeer.createDataChannel("oai-events");
   peer = currentPeer;
   channel = currentChannel;
-  openAiTurnOrchestrator = new OpenAiTurnOrchestrator({
-    voiceSessionId: identity.sessionId,
-    connectionEpoch: identity.connectionEpoch,
-    send: (event) => {
-      if (currentChannel.readyState !== "open") return false;
-      currentChannel.send(JSON.stringify(event));
-      return true;
-    },
-    activeTask: () => activeTaskId !== undefined,
-    onTransition: (transition) => {
-      if (transition === "acknowledgement_requested") {
-        const count = Number(document.documentElement.dataset.acknowledgementRequested ?? "0") + 1;
-        document.documentElement.dataset.acknowledgementRequested = String(count);
-      } else if (transition === "acknowledgement_audio_nonempty") {
-        const count = Number(document.documentElement.dataset.acknowledgementCount ?? "0") + 1;
-        document.documentElement.dataset.acknowledgementCount = String(count);
-        document.documentElement.dataset.acknowledgementAudioNonEmpty = "true";
-      } else if (transition === "acknowledgement_playback_completed") {
-        document.documentElement.dataset.acknowledgementPlaybackCompletedAt = String(Date.now());
-      } else if (transition === "execution_response_requested") {
-        document.documentElement.dataset.executionResponseRequestedAt = String(Date.now());
-      } else if (transition === "acknowledgement_failed") {
-        document.documentElement.dataset.acknowledgementFailed = "true";
-      }
-    },
-  });
+  liveSpeaking = new LiveSpeakingState((speaking) =>
+    setActivity(speaking ? "speaking" : "listening"),
+  );
   currentChannel.addEventListener("message", (event) => handleRealtime(String(event.data)));
   currentChannel.addEventListener("open", () => {
     setVoiceStatus("Voice connected");
     setActivity("listening");
-    openAiTurnOrchestrator?.greet();
   });
   currentChannel.addEventListener("close", () => {
     if (running) setVoiceStatus("Voice disconnected");
@@ -1934,6 +1670,7 @@ async function startMedia() {
     remoteAudio = document.createElement("audio");
     remoteAudio.autoplay = true;
     remoteAudio.srcObject = stream;
+    syntheticMicrophone?.hear(stream);
     outputAnalyser = audioContext.createAnalyser();
     outputAnalyser.fftSize = 512;
     const source = audioContext.createMediaElementSource(remoteAudio);
@@ -1956,8 +1693,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
-  openAiTurnOrchestrator?.close();
-  openAiTurnOrchestrator = undefined;
+  liveSpeaking?.close();
+  liveSpeaking = undefined;
   try {
     await exitVoiceBubble();
   } catch (error) {
@@ -1991,12 +1728,8 @@ async function stopSession() {
     if (!result.available) endCallError = new Error(result.reason);
   }
   await window.overseer.control.disconnect();
-  delete document.documentElement.dataset.operatorResultSpoken;
-  delete document.documentElement.dataset.operatorResultSpokenAt;
-  operatorResultSpeechPending = false;
   identity = undefined;
   voiceProvider = "openai";
-  sessionSettingsForm.hidden = true;
   taskInput.disabled = true;
   startButton.textContent = "Start voice";
   interruptButton.disabled = true;
@@ -2021,12 +1754,6 @@ async function toggleSession() {
     return;
   }
   running = true;
-  delete document.documentElement.dataset.acknowledgementCount;
-  delete document.documentElement.dataset.acknowledgementRequested;
-  delete document.documentElement.dataset.acknowledgementAudioNonEmpty;
-  delete document.documentElement.dataset.acknowledgementPlaybackCompletedAt;
-  delete document.documentElement.dataset.executionResponseRequestedAt;
-  delete document.documentElement.dataset.acknowledgementFailed;
   renderSessionCatalog();
   startButton.textContent = "End voice";
   interruptButton.disabled = false;
@@ -2250,8 +1977,6 @@ questionForm.addEventListener("submit", (event) => {
   void answerQuestion().catch(showError);
 });
 
-turnTypeSelect.addEventListener("change", renderTurnFields);
-defaultsTurnTypeSelect.addEventListener("change", renderDefaultTurnFields);
 defaultsForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!defaultsSettings) return;
@@ -2261,26 +1986,6 @@ defaultsForm.addEventListener("submit", (event) => {
     realtime: {
       ...defaultsSettings.realtime,
       model: modelSelect.value as VoiceSettings["realtime"]["model"],
-      audio: {
-        input: {
-          noise_reduction:
-            defaultsNoiseSelect.value === "off"
-              ? null
-              : {
-                  type: defaultsNoiseSelect.value as "near_field" | "far_field",
-                },
-          turn_detection:
-            defaultsTurnTypeSelect.value === "server_vad"
-              ? {
-                  type: "server_vad",
-                  threshold: Number(defaultsThresholdInput.value),
-                }
-              : {
-                  type: "semantic_vad",
-                  eagerness: defaultsEagernessSelect.value as "low" | "medium" | "high" | "auto",
-                },
-        },
-      },
     },
     operator: reasoningOptionId
       ? withOperatorOption(defaultsSettings.operator, reasoningOptionId, effortSelect.value)
@@ -2305,88 +2010,12 @@ defaultsForm.addEventListener("submit", (event) => {
       showError(error);
     });
 });
-sessionSettingsForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!identity || !sessionAudio) return;
-  const audio: VoiceAudioSettings = {
-    input: {
-      noise_reduction:
-        noiseSelect.value === "off"
-          ? null
-          : { type: noiseSelect.value as "near_field" | "far_field" },
-      turn_detection:
-        turnTypeSelect.value === "server_vad"
-          ? { type: "server_vad", threshold: Number(thresholdInput.value) }
-          : {
-              type: "semantic_vad",
-              eagerness: eagernessSelect.value as "low" | "medium" | "high" | "auto",
-            },
-    },
-  };
-  settingsApplyState.textContent = "Applying…";
-  settingsApplyState.dataset.state = "pending";
-  void window.overseer.settings
-    .updateSession(identity.sessionId, {
-      connectionEpoch: identity.connectionEpoch,
-      expectedRevision: sessionRevision,
-      audio,
-    })
-    .then((result) => {
-      if (!result.available) {
-        settingsApplyState.textContent =
-          result.code === "revision_conflict"
-            ? "Conflict: settings changed elsewhere"
-            : `Error: ${result.reason}`;
-        settingsApplyState.dataset.state = "error";
-        return;
-      }
-      const body = sessionSettingsRecordSchema.parse(result.body);
-      setSessionAudio(body.desired.realtime.audio, body.desiredRevision);
-      settingsApplyState.textContent = `Applied · revision ${body.appliedRevision}`;
-      settingsApplyState.dataset.state = body.state;
-    })
-    .catch((error) => {
-      settingsApplyState.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
-      settingsApplyState.dataset.state = "error";
-      showError(error);
-    });
-});
 void loadSettings().catch((error) => {
   settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;
 });
 void refreshSessionCatalog().catch((error) => {
   sessionLibraryStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "session catalog request failed"}`;
 });
-
-type VoiceHarnessWindow = Window & {
-  overseerInjectHarnessAudio?: (encodedWav: string) => Promise<void>;
-};
-
-(window as VoiceHarnessWindow).overseerInjectHarnessAudio = async (encodedWav) => {
-  if (!audioContext || !peer || !microphone) throw new Error("Voice media is not active");
-  const bytes = Uint8Array.from(atob(encodedWav), (character) => character.charCodeAt(0));
-  const buffer = await audioContext.decodeAudioData(bytes.buffer);
-  const sender = peer.getSenders().find((candidate) => candidate.track?.kind === "audio");
-  const originalTrack = microphone.getAudioTracks()[0];
-  if (!sender || !originalTrack) throw new Error("Outgoing voice track is unavailable");
-  const destination = audioContext.createMediaStreamDestination();
-  const source = audioContext.createBufferSource();
-  source.buffer = buffer;
-  source.connect(destination);
-  const injectedTrack = destination.stream.getAudioTracks()[0];
-  if (!injectedTrack) throw new Error("Synthetic voice track is unavailable");
-  await sender.replaceTrack(injectedTrack);
-  try {
-    await new Promise<void>((resolve) => {
-      source.addEventListener("ended", () => resolve(), { once: true });
-      source.start();
-    });
-  } finally {
-    await sender.replaceTrack(originalTrack);
-    injectedTrack.stop();
-    source.disconnect();
-  }
-};
 
 setActivity("idle");
 attachmentList.hidden = true;

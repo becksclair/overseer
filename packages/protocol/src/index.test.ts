@@ -4,6 +4,7 @@ import {
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
   DEFAULT_VOICE_SETTINGS,
+  geminiEnabled,
   operatorReasoningChoice,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
@@ -413,7 +414,14 @@ describe("session catalog contract", () => {
   });
 });
 
-describe("Gemini normalized control contract", () => {
+test("turns Gemini on only for OVERSEER_ENABLE_GEMINI=1", () => {
+  expect(geminiEnabled({})).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "0" })).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "true" })).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "1" })).toBe(true);
+});
+
+describe.skipIf(!geminiEnabled(process.env))("Gemini normalized control contract", () => {
   test("accepts bounded lifecycle/tool messages and rejects provider payload leakage", () => {
     expect(
       parseGeminiControlClientMessage({
@@ -1327,30 +1335,13 @@ describe("confirmed deletion protocol", () => {
 });
 
 describe("voice settings contract", () => {
-  test("accepts the provider-native default and both turn-detection shapes", () => {
+  test("accepts the provider-native default", () => {
     expect(selectableVoiceSettingsSchema.parse(DEFAULT_VOICE_SETTINGS)).toEqual(
       DEFAULT_VOICE_SETTINGS,
     );
-    expect(
-      selectableVoiceSettingsSchema.parse({
-        ...DEFAULT_VOICE_SETTINGS,
-        realtime: {
-          ...DEFAULT_VOICE_SETTINGS.realtime,
-          audio: {
-            input: {
-              noise_reduction: { type: "far_field" },
-              turn_detection: { type: "semantic_vad", eagerness: "high" },
-            },
-          },
-        },
-      }).realtime.audio.input,
-    ).toEqual({
-      noise_reduction: { type: "far_field" },
-      turn_detection: { type: "semantic_vad", eagerness: "high" },
-    });
   });
 
-  test("rejects crossed VAD fields, out-of-range thresholds, and arbitrary identifiers", () => {
+  test("rejects arbitrary identifiers and the removed Realtime audio settings", () => {
     for (const settings of [
       {
         ...DEFAULT_VOICE_SETTINGS,
@@ -1388,23 +1379,7 @@ describe("voice settings contract", () => {
           audio: {
             input: {
               noise_reduction: null,
-              turn_detection: { type: "server_vad", threshold: 1.1 },
-            },
-          },
-        },
-      },
-      {
-        ...DEFAULT_VOICE_SETTINGS,
-        realtime: {
-          ...DEFAULT_VOICE_SETTINGS.realtime,
-          audio: {
-            input: {
-              noise_reduction: null,
-              turn_detection: {
-                type: "semantic_vad",
-                eagerness: "low",
-                threshold: 0.5,
-              },
+              turn_detection: { type: "server_vad", threshold: 0.5 },
             },
           },
         },

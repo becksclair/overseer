@@ -13,6 +13,7 @@ type Item = {
   type: string;
   status: string;
   text?: string;
+  title?: string;
   messageId?: string;
 };
 type Thread = {
@@ -442,6 +443,46 @@ describe("T3Operator.events", () => {
     expect(seen[0]).toMatchObject({
       kind: "failed",
       eventId: expect.stringMatching(/^run-1:no-reply:/u),
+    });
+  });
+
+  test("a failed run reports the provider's reason", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run-1");
+    const error = t3.item("run-1", "error", "failed", "Claude API is overloaded (529).");
+    error.title = "Provider error";
+    t3.finishRun("failed");
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "failed"));
+    abort.abort();
+    expect(seen.at(-1)).toMatchObject({
+      kind: "failed",
+      eventId: "run-1:failed",
+      message: "Claude API is overloaded (529).",
+    });
+  });
+
+  test("a failed run does not report an earlier run's error as its reason", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    await operator.dispatch({ kind: "prompt", text: "go", commandId: "c1" });
+    t3.startRun("run-1");
+    t3.item("run-1", "error", "failed", "Claude API is overloaded (529).");
+    await collect(events, (all) => all.some((event) => event.kind === "progress"));
+    // A queued message starts the next run before the thread goes idle.
+    t3.startRun("run-2");
+    t3.finishRun("failed");
+    const seen = await collect(events, (all) => all.some((event) => event.kind === "failed"));
+    abort.abort();
+    expect(seen.at(-1)).toMatchObject({
+      kind: "failed",
+      eventId: "run-2:failed",
+      message: "T3 run failed",
     });
   });
 

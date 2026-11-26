@@ -1,9 +1,4 @@
-import {
-  Ledger,
-  type EventDraft,
-  type OperatorBinding,
-  type SessionSettingsRecord,
-} from "./ledger.ts";
+import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -12,7 +7,6 @@ import type {
   GeminiControlServerMessage,
   Provider,
   SessionOwner,
-  VoiceAudioSettings,
   VoiceSettings,
 } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
@@ -118,12 +112,8 @@ export type ControlServiceOptions = {
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
-  applySessionAudioSettings?: (request: {
-    sessionId: string;
-    connectionEpoch: number;
-    expectedRevision: number;
-    audio: VoiceAudioSettings;
-  }) => Promise<SessionSettingsRecord>;
+  /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
+  geminiEnabled?: boolean;
   onSession?: (session: {
     sessionId: string;
     provider: Provider;
@@ -149,6 +139,7 @@ export type ControlServiceOptions = {
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
 const settingsErrorResponse = (code: string, message: string, status: number, current?: unknown) =>
@@ -690,7 +681,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           } catch (error) {
             options.onError?.(error);
           }
-        return json({ ...SETTINGS_CAPABILITIES_BASE, personas: ledger.personaCatalog(), operator });
+        return json({
+          ...SETTINGS_CAPABILITIES_BASE,
+          realtime: {
+            ...SETTINGS_CAPABILITIES_BASE.realtime,
+            providers: options.geminiEnabled ? ["openai", "gemini"] : ["openai"],
+          },
+          personas: ledger.personaCatalog(),
+          operator,
+        });
       }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
         return json(ledger.defaultSettings());
@@ -730,48 +729,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(ledger.sessionSettings(sessionId));
           } catch (error) {
             return errorResponse("not_found", safeMessage(error), 404);
-          }
-        }
-        if (request.method === "PATCH") {
-          if (!options.applySessionAudioSettings)
-            return errorResponse("unavailable", "Live settings application is unavailable", 503);
-          try {
-            const body = (await request.json()) as Record<string, unknown>;
-            if (
-              !Number.isInteger(body.connectionEpoch) ||
-              !Number.isInteger(body.expectedRevision) ||
-              !body.audio
-            )
-              throw new Error(
-                "Connection epoch, expected revision, and audio settings are required",
-              );
-            return json(
-              await options.applySessionAudioSettings({
-                sessionId,
-                connectionEpoch: Number(body.connectionEpoch),
-                expectedRevision: Number(body.expectedRevision),
-                audio: body.audio as VoiceAudioSettings,
-              }),
-            );
-          } catch (error) {
-            const code = errorCode(error);
-            const status =
-              code === "revision_conflict" || code === "apply_pending"
-                ? 409
-                : code === "unavailable"
-                  ? 503
-                  : code === "provider_rejected"
-                    ? 422
-                    : code === "timeout" || code === "apply_failed"
-                      ? 502
-                      : 400;
-            let current: SessionSettingsRecord | undefined;
-            try {
-              current = ledger.sessionSettings(sessionId);
-            } catch {
-              current = undefined;
-            }
-            return settingsErrorResponse(code, safeMessage(error), status, current);
           }
         }
       }
@@ -842,6 +799,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname === "/v1/gemini/ephemeral-token" && request.method === "POST") {
+        if (!options.geminiEnabled)
+          return errorResponse("gemini_disabled", GEMINI_DISABLED_MESSAGE, 503);
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Gemini device tokens require an enrolled device", 403);
         if (!options.createGeminiEphemeralToken)
@@ -904,6 +863,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            if (init.provider === "gemini" && !options.geminiEnabled)
+              throw new Error(GEMINI_DISABLED_MESSAGE);
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
@@ -1040,6 +1001,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof (value as { type?: unknown }).type === "string" &&
             (value as { type: string }).type.startsWith("gemini.")
           ) {
+            if (!options.geminiEnabled) throw new Error(GEMINI_DISABLED_MESSAGE);
             if (!data.epoch || !data.owner) throw new Error("Control session is incomplete");
             if (!options.handleGeminiMessage) throw new Error("Gemini control is unavailable");
             const message = parseGeminiControlClientMessage(value);

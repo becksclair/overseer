@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
-import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  geminiEnabled,
+  settingsCapabilitiesSchema,
+} from "@overseer/protocol";
+
+/** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
+const GEMINI = geminiEnabled(process.env);
+const geminiTest = test.skipIf(!GEMINI);
 
 type Message = Record<string, any>;
 
@@ -112,93 +120,204 @@ function enrollTestDevice(
 }
 
 describe("control service", () => {
-  test("issues Gemini tokens only to the owning device's current Gemini session", async () => {
+  test("turns Gemini off unless the daemon enables it", async () => {
     const ledger = new Ledger(":memory:");
-    const deviceA = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
-    const deviceB = "2e3c936d-73b1-4f76-9570-6a807a0b983f";
-    const credentialA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const credentialB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    enrollTestDevice(ledger, deviceA, credentialA, "Device A");
-    enrollTestDevice(ledger, deviceB, credentialB, "Device B");
-    const epoch = ledger.startSessionConnection(
-      "gemini-android",
-      "gemini",
-      "android",
-      sessionBinding("gemini-android"),
-      undefined,
-      deviceA,
-    );
-    const requests: unknown[] = [];
-    let mintGate: Promise<void> | undefined;
-    let announceMint: (() => void) | undefined;
+    const deviceId = "0f6f2a8e-5d1c-4f3b-9a7e-2c4d6b8a1e3f";
+    const credential = "ccccccccccccccccccccccccccccccccccccccccccc";
+    enrollTestDevice(ledger, deviceId, credential, "Device C");
+    const minted: unknown[] = [];
+    const prepared: unknown[] = [];
+    const geminiMessages: unknown[] = [];
     const service = createControlService({
       ledger,
-      authenticate: (request) => {
-        const value = request.headers.get("authorization");
-        if (value === `Bearer ${credentialA}`) return { kind: "device", deviceId: deviceA };
-        if (value === `Bearer ${credentialB}`) return { kind: "device", deviceId: deviceB };
-        if (value === "Bearer admin") return { kind: "admin" };
-        return false;
-      },
+      authenticate: (request) =>
+        request.headers.get("authorization") === `Bearer ${credential}`
+          ? { kind: "device", deviceId }
+          : { kind: "admin" },
       createGeminiEphemeralToken: async (request) => {
-        requests.push(request);
-        announceMint?.();
-        await mintGate;
-        return { token: "ephemeral-token-value", model: "models/gemini-test", expiresAt: "later" };
+        minted.push(request);
+        return { token: "ephemeral-token-value" };
+      },
+      handleGeminiMessage: (input) => {
+        geminiMessages.push(input);
+      },
+      prepareSession: async (session) => {
+        prepared.push(session.provider);
+        return { binding: sessionBinding(session.sessionId), commit() {}, rollback() {} };
       },
     });
-    const url = `http://127.0.0.1:${service.port}/v1/gemini/ephemeral-token`;
-    const invoke = (credential: string, connectionEpoch = epoch) =>
-      fetch(url, {
+    const base = `127.0.0.1:${service.port}`;
+    try {
+      const capabilities = await fetch(`http://${base}/v1/settings/capabilities`);
+      const body = settingsCapabilitiesSchema.parse(await capabilities.json());
+      expect(body.realtime.providers).toEqual(["openai"]);
+
+      const token = await fetch(`http://${base}/v1/gemini/ephemeral-token`, {
         method: "POST",
         headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "gemini-android", connectionEpoch }),
+        body: JSON.stringify({ sessionId: "gemini-off", connectionEpoch: 1 }),
       });
-    try {
-      expect((await invoke(credentialA)).status).toBe(200);
-      expect(requests).toEqual([{ sessionId: "gemini-android", connectionEpoch: epoch }]);
-      expect((await invoke(credentialB)).status).toBe(400);
-      expect((await invoke("admin")).status).toBe(403);
-      expect((await invoke(credentialA, epoch + 1)).status).toBe(400);
-      expect(requests).toHaveLength(1);
+      expect(token.status).toBe(503);
+      expect(await token.json()).toEqual({
+        error: { code: "gemini_disabled", message: "Gemini voice is turned off on overseerd" },
+      });
+      expect(minted).toEqual([]);
 
-      let resolveMint!: () => void;
-      mintGate = new Promise<void>((resolve) => {
-        resolveMint = resolve;
-      });
-      const mintStarted = new Promise<void>((resolve) => {
-        announceMint = resolve;
-      });
-      const staleEpochResponse = invoke(credentialA);
-      await mintStarted;
-      const nextEpoch = ledger.beginConnection("gemini-android", "gemini", "android");
-      resolveMint();
-      const stale = await staleEpochResponse;
-      expect(stale.status).toBe(400);
-      expect(await stale.text()).not.toContain("ephemeral-token-value");
+      for (const type of ["start", "resume"]) {
+        const refused = await SocketInbox.open(`ws://${base}/v1/control`);
+        try {
+          refused.socket.send(
+            JSON.stringify({ type, sessionId: "gemini-off", provider: "gemini", owner: "desktop" }),
+          );
+          expect(await refused.next()).toMatchObject({
+            type: "error",
+            error: { message: "Gemini voice is turned off on overseerd" },
+          });
+        } finally {
+          refused.socket.close();
+        }
+      }
 
-      mintGate = new Promise<void>((resolve) => {
-        resolveMint = resolve;
-      });
-      const revokedMintStarted = new Promise<void>((resolve) => {
-        announceMint = resolve;
-      });
-      const revokedResponse = invoke(credentialA, nextEpoch);
-      await revokedMintStarted;
-      ledger.revokeAndroidDevice(deviceA);
-      resolveMint();
-      const revoked = await revokedResponse;
-      expect(revoked.status).toBe(400);
-      expect(await revoked.text()).not.toContain("ephemeral-token-value");
+      const inbox = await SocketInbox.open(`ws://${base}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "openai-on",
+            provider: "openai",
+            owner: "desktop",
+          }),
+        );
+        await inbox.next("session");
+        inbox.socket.send(
+          JSON.stringify({
+            schemaVersion: 1,
+            type: "gemini.transport.started",
+            logicalCallId: "gemini-live-1",
+            generation: 1,
+          }),
+        );
+        expect(await inbox.next("error")).toMatchObject({
+          error: { message: "Gemini voice is turned off on overseerd" },
+        });
+        expect(geminiMessages).toEqual([]);
+      } finally {
+        inbox.socket.close();
+      }
+      // Refused before preparation, so no operator thread or session was created for Gemini.
+      expect(prepared).toEqual(["openai"]);
     } finally {
       await service.close();
       ledger.close();
     }
   });
 
+  test("lists Gemini as a realtime provider when the daemon enables it", async () => {
+    const service = createControlService({ authenticate: () => true, geminiEnabled: true });
+    try {
+      const capabilities = await fetch(`http://127.0.0.1:${service.port}/v1/settings/capabilities`);
+      const body = settingsCapabilitiesSchema.parse(await capabilities.json());
+      expect(body.realtime.providers).toEqual(["openai", "gemini"]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  geminiTest(
+    "issues Gemini tokens only to the owning device's current Gemini session",
+    async () => {
+      const ledger = new Ledger(":memory:");
+      const deviceA = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
+      const deviceB = "2e3c936d-73b1-4f76-9570-6a807a0b983f";
+      const credentialA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const credentialB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      enrollTestDevice(ledger, deviceA, credentialA, "Device A");
+      enrollTestDevice(ledger, deviceB, credentialB, "Device B");
+      const epoch = ledger.startSessionConnection(
+        "gemini-android",
+        "gemini",
+        "android",
+        sessionBinding("gemini-android"),
+        undefined,
+        deviceA,
+      );
+      const requests: unknown[] = [];
+      let mintGate: Promise<void> | undefined;
+      let announceMint: (() => void) | undefined;
+      const service = createControlService({
+        ledger,
+        authenticate: (request) => {
+          const value = request.headers.get("authorization");
+          if (value === `Bearer ${credentialA}`) return { kind: "device", deviceId: deviceA };
+          if (value === `Bearer ${credentialB}`) return { kind: "device", deviceId: deviceB };
+          if (value === "Bearer admin") return { kind: "admin" };
+          return false;
+        },
+        createGeminiEphemeralToken: async (request) => {
+          requests.push(request);
+          announceMint?.();
+          await mintGate;
+          return {
+            token: "ephemeral-token-value",
+            model: "models/gemini-test",
+            expiresAt: "later",
+          };
+        },
+        geminiEnabled: true,
+      });
+      const url = `http://127.0.0.1:${service.port}/v1/gemini/ephemeral-token`;
+      const invoke = (credential: string, connectionEpoch = epoch) =>
+        fetch(url, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: "gemini-android", connectionEpoch }),
+        });
+      try {
+        expect((await invoke(credentialA)).status).toBe(200);
+        expect(requests).toEqual([{ sessionId: "gemini-android", connectionEpoch: epoch }]);
+        expect((await invoke(credentialB)).status).toBe(400);
+        expect((await invoke("admin")).status).toBe(403);
+        expect((await invoke(credentialA, epoch + 1)).status).toBe(400);
+        expect(requests).toHaveLength(1);
+
+        let resolveMint!: () => void;
+        mintGate = new Promise<void>((resolve) => {
+          resolveMint = resolve;
+        });
+        const mintStarted = new Promise<void>((resolve) => {
+          announceMint = resolve;
+        });
+        const staleEpochResponse = invoke(credentialA);
+        await mintStarted;
+        const nextEpoch = ledger.beginConnection("gemini-android", "gemini", "android");
+        resolveMint();
+        const stale = await staleEpochResponse;
+        expect(stale.status).toBe(400);
+        expect(await stale.text()).not.toContain("ephemeral-token-value");
+
+        mintGate = new Promise<void>((resolve) => {
+          resolveMint = resolve;
+        });
+        const revokedMintStarted = new Promise<void>((resolve) => {
+          announceMint = resolve;
+        });
+        const revokedResponse = invoke(credentialA, nextEpoch);
+        await revokedMintStarted;
+        ledger.revokeAndroidDevice(deviceA);
+        resolveMint();
+        const revoked = await revokedResponse;
+        expect(revoked.status).toBe(400);
+        expect(await revoked.text()).not.toContain("ephemeral-token-value");
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
+
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection("settings-session", "openai", "desktop", {
+    ledger.startSessionConnection("settings-session", "openai", "desktop", {
       voiceSessionId: "settings-session",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -212,15 +331,6 @@ describe("control service", () => {
     const service = createControlService({
       ledger,
       authenticate: (request) => request.headers.get("authorization") === "Bearer test",
-      applySessionAudioSettings: async (request) => {
-        const staged = ledger.stageSessionAudioSettings(
-          request.sessionId,
-          request.connectionEpoch,
-          request.expectedRevision,
-          request.audio.input,
-        );
-        return ledger.completeSessionSettingsApply(request.sessionId, staged.desiredRevision);
-      },
     });
     const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
     try {
@@ -228,13 +338,12 @@ describe("control service", () => {
       const capabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect(capabilities.status).toBe(200);
       expect((await capabilities.json()).realtime.models.map((model: any) => model.id)).toEqual([
-        "gpt-realtime-2.1",
-        "gpt-realtime-2.1-mini",
+        "gpt-live-1.1",
       ]);
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 4 }),
-        expect.objectContaining({ id: "sky", revision: 4 }),
+        expect.objectContaining({ id: "sky", revision: 6 }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
       expect(await defaults.json()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
@@ -245,25 +354,13 @@ describe("control service", () => {
       });
       expect(conflict.status).toBe(409);
       expect(await conflict.json()).toMatchObject({ error: { code: "revision_conflict" } });
-      const applied = await fetch(`${base}/sessions/settings-session/settings`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({
-          connectionEpoch: epoch,
-          expectedRevision: 1,
-          audio: {
-            input: {
-              noise_reduction: { type: "near_field" },
-              turn_detection: { type: "server_vad", threshold: 0.65 },
-            },
-          },
-        }),
-      });
-      expect(applied.status).toBe(200);
-      expect(await applied.json()).toMatchObject({
-        desiredRevision: 2,
-        appliedRevision: 2,
+      const session = await fetch(`${base}/sessions/settings-session/settings`, { headers });
+      expect(session.status).toBe(200);
+      expect(await session.json()).toMatchObject({
+        desiredRevision: 1,
+        appliedRevision: 1,
         state: "applied",
+        desired: DEFAULT_VOICE_SETTINGS,
       });
     } finally {
       await service.close();
@@ -1085,7 +1182,7 @@ describe("control service", () => {
   });
 
   test("delivers bounded work status to desktop/OpenAI and Android/Gemini owners", async () => {
-    for (const scenario of [
+    const scenarios = [
       {
         provider: "openai" as const,
         owner: "desktop" as const,
@@ -1100,7 +1197,9 @@ describe("control service", () => {
         deviceId: "status-device",
         credential: "status-device-credential-that-is-long-enough-for-tests",
       },
-    ]) {
+    ];
+    // The Android/Gemini owner runs only with OVERSEER_ENABLE_GEMINI=1.
+    for (const scenario of scenarios.filter((entry) => GEMINI || entry.provider !== "gemini")) {
       const ledger = new Ledger(":memory:");
       if (scenario.deviceId && scenario.credential)
         enrollTestDevice(ledger, scenario.deviceId, scenario.credential, "Status device");
@@ -1125,6 +1224,7 @@ describe("control service", () => {
           rollback() {},
         }),
         onError: (error) => errors.push(error),
+        geminiEnabled: true,
       });
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
         "x-client-id": scenario.clientId,
@@ -1148,7 +1248,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 4, displayName: "Sky" },
+          persona: { id: "sky", revision: 6, displayName: "Kate" },
         });
         if (scenario.provider === "gemini")
           expect(session.livePersona).toEqual({

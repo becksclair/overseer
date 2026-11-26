@@ -4,7 +4,6 @@ import {
   type OwningClientSession,
   type Provider,
 } from "@overseer/protocol";
-import type { VoiceOrbActivity } from "@overseer/ui";
 
 export type ControlIdentity = Pick<OwningClientSession, "sessionId" | "connectionEpoch">;
 
@@ -29,19 +28,4 @@ export function createDesktopCommand(
     type,
     payload,
   } as CommandEnvelope;
-}
-
-export function activityForRealtimeEvent(
-  type: string,
-  current: VoiceOrbActivity,
-): VoiceOrbActivity {
-  if (type === "output_audio_buffer.started") return "speaking";
-  if (
-    type === "output_audio_buffer.stopped" ||
-    type === "response.done" ||
-    type === "input_audio_buffer.speech_started"
-  )
-    return "listening";
-  if (type === "response.created" || type === "response.output_item.added") return "thinking";
-  return current;
 }

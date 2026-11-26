@@ -347,6 +347,8 @@ type Subscription = {
   emitted: Set<string>;
   /** Unfinished assistant replies by item id, with their positions. */
   pendingReplies: Map<string, number>;
+  /** What the last error item said, and its run, for the failure that run ends in. */
+  lastError?: { runId: string | null | undefined; text: string };
 };
 
 /** Yield an event once per subscription; the ledger rejects duplicate event ids. */
@@ -747,6 +749,8 @@ export class T3Operator implements OperatorContract {
           finalized: true,
         });
       } else {
+        const errorText = item.type === "error" ? (item.text || item.title)?.trim() : undefined;
+        if (errorText) state.lastError = { runId: item.runId, text: errorText };
         yield* once(state, {
           kind: "progress",
           eventId: `${item.itemId}:progress`,
@@ -817,6 +821,11 @@ export class T3Operator implements OperatorContract {
     state.cursor = Math.max(state.cursor, page.items.at(-1)?.position ?? state.cursor);
     const runId = thread.latestRunId ?? "thread";
     const interrupted = this.#interruptedRunId !== undefined && this.#interruptedRunId === runId;
+    // An error item from an earlier run in this busy period is not this run's reason.
+    const lastError =
+      state.lastError?.runId == null || state.lastError.runId === thread.latestRunId
+        ? state.lastError?.text
+        : undefined;
     this.#interruptedRunId = undefined;
     if (interrupted || thread.status === "interrupted" || thread.status === "cancelled")
       yield* once(state, { kind: "cancelled", eventId: `${runId}:cancelled`, threadId });
@@ -825,7 +834,8 @@ export class T3Operator implements OperatorContract {
         kind: "failed",
         eventId: `${runId}:failed`,
         threadId,
-        message: `T3 run ${thread.status}`,
+        // The provider's own reason ("Claude API is overloaded"), when the run recorded one.
+        message: lastError ?? `T3 run ${thread.status}`,
       });
     else if (!state.sawText)
       yield* once(state, {
@@ -837,6 +847,7 @@ export class T3Operator implements OperatorContract {
       });
     else yield* once(state, { kind: "completed", eventId: `${runId}:completed`, threadId });
     state.sawText = false;
+    state.lastError = undefined;
   }
 
   async #readAfter(cursor: number): Promise<{ thread: ThreadShell; items: ThreadItem[] }> {
@@ -881,8 +892,15 @@ This project hosts Overseer voice-session backend threads. Requests arrive from 
 - Ask one short clarifying question only when two candidates are equally plausible or the request is missing what you need.
 
 ## Replies
-- Reply once, when the work is done. Do not post interim commentary about what you are about to do.
+- Do not post commentary about what you are about to do.
+- When a request has separate parts, or a part will take a while (research, builds, test runs, anything slow), hand each such part to its own child thread and keep going. As soon as a part is done, reply with that part straight away, and say in a few words what is still running. Reply with each later part as it finishes.
+- A quick request on its own gets one reply, when it is done.
+- More may be asked while you work. Your reply must answer everything asked since your last reply, not only the latest message. If you could not find part of it, say which part.
 - Keep the reply short and speakable: lead with the answer, no Markdown, code, or long paths unless asked.
+- If part of the request failed or could not be answered, say what you tried and why it did not work.
+- Anything that leaves this machine or changes what other people see needs her yes first: sending or replying to a message or email, posting, creating, moving or answering calendar invitations, sharing or publishing files. Prepare it as a draft (drafting needs no permission), then reply with the exact draft and where it would go, and ask whether to send it. Act only after she says yes, and if she changes the draft, show her the new one before sending.
+- When what you find suggests something she might want to do (a message waiting for a reply, a free evening for the dinner she was invited to), say so and offer to draft it.
+- End with the next step when there is a real one: offer the fix for what you found, name what is worth checking next, or ask for the one decision you need. One short sentence, and never a generic offer of more help.
 `;
 
 export type T3OperatorManagerOptions = {

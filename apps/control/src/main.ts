@@ -1,9 +1,16 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import { androidEnrollmentQrSchema } from "@overseer/protocol";
-import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-openai";
+import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
+import {
+  createAnswerPicker,
+  createBackgroundJudge,
+  createNarrationJudge,
+  createRegisterJudge,
+  createReplyJudge,
+  OpenAiLiveGateway,
+} from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -61,38 +68,64 @@ export async function main(): Promise<void> {
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
-  const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
-  const acceptanceDelegationInstruction = process.env.OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION;
-  let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
-  let dropSidebandAfterDispatch =
-    process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH === "1";
-  const openAiRealtime = new OpenAiRealtimeGateway({
-    apiKey: required("OPENAI_API_KEY"),
+  // The gateway and the runtime need each other; the runtime is bound once it exists.
+  let voice:
+    | Pick<
+        Awaited<ReturnType<typeof createOperatorRuntime>>,
+        "handleOpenAiFunctionCall" | "activeTaskInstruction" | "recordVoiceTurn"
+      >
+    | undefined;
+  const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
+  const openAiApiKey = required("OPENAI_API_KEY");
+  const decisions = {
+    apiKey: openAiApiKey,
+    onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
+  };
+  const openAiRealtime = new OpenAiLiveGateway({
+    apiKey: openAiApiKey,
     async onFunctionCall(call) {
-      if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
-      await handleOpenAiFunctionCall(
-        acceptanceDelegationInstruction && call.name === "delegate_to_operator"
-          ? { ...call, instruction: acceptanceDelegationInstruction }
-          : call,
-      );
-      if (traceSteering && call.name === "steer_operator")
-        console.log("overseerd acceptance steer handled");
-      if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {
-        dropSidebandAfterDispatch = false;
-        if (!openAiRealtime.forceTransportDropForTest(call.voiceSessionId))
-          throw new Error("Acceptance sideband transport was not connected for the forced drop");
-        console.log("overseerd acceptance sideband transport drop performed");
+      if (!voice) throw new Error("Operator runtime is not ready");
+      await voice.handleOpenAiFunctionCall(call);
+    },
+    activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
+    // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
+    ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
+      ? {}
+      : { judgeRegister: createRegisterJudge(decisions) }),
+    // On unless OVERSEER_BACKGROUND_CHECKS=0: quietly looks into what she mentions.
+    ...(process.env.OVERSEER_BACKGROUND_CHECKS === "0"
+      ? {}
+      : { judgeBackground: createBackgroundJudge(decisions) }),
+    onRegister: ({ userTurn, register, confidence, latencyMs, switched }) =>
+      console.log(
+        `Register after user turn ${userTurn}: ${register} (${confidence.toFixed(2)}, ${latencyMs} ms)${switched ? ", switched" : ""}`,
+      ),
+    onTurn(turn) {
+      try {
+        voice?.recordVoiceTurn(turn);
+      } catch (error) {
+        console.error("Voice turn could not be recorded", errorMessage(error));
       }
     },
-    onError: (error) =>
-      console.error(
-        "OpenAI realtime sideband operation failed",
-        traceSteering && error instanceof Error ? error.message : "",
-      ),
+    // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
+    recordCalls: recordingsDirectory !== undefined,
+    onRecording({ voiceSessionId, wav }) {
+      const path = join(recordingsDirectory!, `${voiceSessionId}-${Date.now()}.wav`);
+      void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(path, wav, { mode: 0o600 }))
+        .then(() => console.log(`Call recording saved to ${path}`))
+        .catch((error: unknown) =>
+          console.error("Call recording could not be saved", errorMessage(error)),
+        );
+    },
+    onError: (error) => console.error("OpenAI Live call operation failed", errorMessage(error)),
   });
-  const createGeminiEphemeralToken = process.env.GEMINI_API_KEY
-    ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
-    : undefined;
+  // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
+  const gemini = geminiEnabled(process.env);
+  const createGeminiEphemeralToken =
+    gemini && process.env.GEMINI_API_KEY
+      ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
+      : undefined;
   const { hostname, port } = controlListener(process.env);
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
@@ -116,6 +149,9 @@ export async function main(): Promise<void> {
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
+    judgeReply: createReplyJudge(decisions),
+    judgeNarration: createNarrationJudge(decisions),
+    pickAnswers: createAnswerPicker(decisions),
     ledger,
     hostname,
     port,
@@ -131,9 +167,10 @@ export async function main(): Promise<void> {
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     createGeminiEphemeralToken,
+    geminiEnabled: gemini,
     onError: () => console.error("overseerd background operation failed"),
   });
-  handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;
+  voice = runtime;
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
