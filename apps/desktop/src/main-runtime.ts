@@ -373,6 +373,7 @@ function createWindow() {
   const appPath = app.getAppPath();
   const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
   const bundleRoot = path.join(sourceRoot, "dist");
+  if (!app.isPackaged) app.dock?.setIcon(path.join(bundleRoot, "dock-icon.png"));
   const developmentUrl = developmentRendererPage("renderer.html");
   const window = new BrowserWindow({
     width: 520,

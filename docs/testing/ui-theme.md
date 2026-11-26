@@ -4,14 +4,15 @@ Overseer’s desktop and Android renderers use the same semantic light-theme voc
 
 The current ambient layout is deliberately voice-first: the centered orb and one start/stop action are primary, secondary configuration lives behind Browse, and text chat occupies a draggable bottom drawer only when needed. The composer is bottom-pinned inside that drawer, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main and Android orbs are 260 px; the floating surface remains intentionally 240 px.
 
-All three clients mount the same Codex-derived animated orb. Its contour is flush to the live shader/fallback geometry rather than a padded wrapper, and the shared lower shadow is a restrained 3–4 px blurred band rather than an elevated halo. The same orb rendering is also the canonical application identity asset for desktop runtime/tray/package surfaces and Android launcher resources. Detailed visual evidence and resolved mismatches are recorded in [`design-qa.md`](../../design-qa.md).
+All three clients mount the same Codex-derived animated orb. Its contour is flush to the live shader/fallback geometry rather than a padded wrapper, and the shared lower shadow is a restrained 3–4 px blurred band rather than an elevated halo. Detailed visual evidence and resolved mismatches are recorded in [`design-qa.md`](../../design-qa.md).
+
+The shared orb also anchors the desktop window, Linux tray, and Android launcher artwork. On macOS, both the packaged app and the development launch use an indigo Dock tile with the orb inset. The menu bar uses a separate monochrome circled waveform template at 1× and 2× so macOS can tint it for the current appearance.
 
 The desktop header status has one meaning: `Online` means the background `overseerd` health endpoint is available. It does not report whether a voice session or control WebSocket is active. Only confirmed health receives the filled accent badge; voice connection and activity copy remains in the central activity surface.
 
-The desktop close button follows tray application semantics: it hides the main window without
-ending Electron, and a tray left-click restores and focuses that window. The tray menu exposes
-**Show Overseer**, the separate voice-bubble actions, and **Quit Overseer** so hiding and explicit
-shutdown remain unambiguous.
+Closing the desktop window hides it and leaves Electron running. On macOS, clicking the Dock icon or
+choosing **Show Overseer** from the menu bar restores the window. On Linux, left-clicking the tray
+icon restores it. The menu also offers voice-bubble controls and **Quit Overseer**.
 
 Inter Variable is bundled by both applications and weight 500 is the default for application text, menus, dialogs, buttons, and selects. Shared React/shadcn-style primitives provide buttons, dropdown menus, Radix Select, and Radix AlertDialog. Existing imperative forms retain native selects as their value/event compatibility surface and use the shared enhancer to render the visible Radix control; wrapping labels target that visible trigger.
 
@@ -41,6 +42,7 @@ The theme tests snapshot the semantic tokens and assert the responsive layout ga
 - the Devices panel keeps its QR clear, its list scrollable, and destructive confirmation keyboard- and touch-operable at 520 × 720 and 420 × 600;
 - desktop, floating-window, and Android orb border/shadow treatments remain visually identical;
 - the Online badge appears only for confirmed daemon health and uses the accent treatment;
-- closing the main window leaves the tray process alive, tray left-click restores it, and explicit Quit remains available.
+- closing the main window leaves the app running, the platform's tray or Dock restores it, and explicit Quit remains available;
+- on macOS, the Dock tile appears in both the packaged and development launches and remains present when the voice bubble floats over another fullscreen app. The menu-bar waveform is legible in light and dark appearances.
 
 Screenshot evidence belongs in `output/playwright/` and is not a shipped asset.
