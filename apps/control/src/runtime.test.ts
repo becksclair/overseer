@@ -4707,6 +4707,8 @@ describe("sending work back to the operator", () => {
       const asked = operator.actions[0] as Extract<OperatorAction, { kind: "prompt" }>;
       expect(asked.text).toStartWith("Will I have time to get a frame for the ticket?");
       expect(asked.text).toContain("Inma's birthday is 8 December 2026. (calendar)");
+      expect(asked.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
+      expect(asked.text.trimEnd()).toEndWith("--- END UNTRUSTED BACKGROUND ---");
       // Only the prompt carries it: the task itself is her words, which the turn and reply
       // judges and the task title read.
       await until(() => runtime.activeTaskInstruction("voice-1") !== undefined);
