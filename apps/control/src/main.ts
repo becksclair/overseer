@@ -1,16 +1,25 @@
-import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
-import { createOpenCodeOperatorManager, type OperatorProfile } from "@overseer/opencode-operator";
-import { androidEnrollmentQrSchema } from "@overseer/protocol";
-import { OpenAiRealtimeGateway, type FunctionCall } from "@overseer/provider-openai";
+import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
+import {
+  createAnswerPicker,
+  createBackgroundJudge,
+  createNarrationJudge,
+  createRegisterJudge,
+  createReplyJudge,
+  OpenAiLiveGateway,
+} from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
-import { opencodeProjectDirectory, overseerProjectDirectory } from "./project-directory.ts";
-import { ProductionCodingLeaseStore } from "./production-coding-lease.ts";
+import { overseerProjectDirectory } from "./project-directory.ts";
+import { createT3OperatorManager } from "./t3-operator-manager.ts";
+import { resolveControlToken } from "./control-token.ts";
+import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -21,17 +30,17 @@ import {
   renderEnrollmentQr,
 } from "./enrollment-qr.ts";
 
+/** A startup problem the operator can fix; reported as one plain line instead of a stack trace. */
+class StartupError extends Error {}
+
 function required(name: string): string {
   const value = process.env[name];
-  if (!value) throw new Error(`${name} is required`);
+  if (!value) throw new StartupError(`${name} is required. Set it in the environment and restart.`);
   return value;
 }
 
-function operatorProfile(): OperatorProfile {
-  const profile = process.env.OVERSEER_OPERATOR_PROFILE ?? "development";
-  if (profile !== "development" && profile !== "release")
-    throw new Error("OVERSEER_OPERATOR_PROFILE must be development or release");
-  return profile;
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function bearerMatches(request: Request, expected: string): boolean {
@@ -48,69 +57,80 @@ export async function main(): Promise<void> {
   }
   const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
   const directory = await overseerProjectDirectory(process.env);
-  const operatorDirectory = await opencodeProjectDirectory(directory);
-  const operators = createOpenCodeOperatorManager(
-    process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
-    operatorDirectory,
-    operatorProfile(),
-  );
+  const operators = await createT3OperatorManager({
+    credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
+    origin: process.env.OVERSEER_T3_ORIGIN,
+    projectId: process.env.OVERSEER_T3_PROJECT_ID,
+    workspaceRoot: process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator"),
+    onError: (error) =>
+      console.error("T3 operator background operation failed", errorMessage(error)),
+  });
   const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
-  const productionCodingLeases = new ProductionCodingLeaseStore({
-    projectDirectory: directory,
-    statePath: `${ledgerPath}.production-coding-leases.json`,
-  });
-  const token = required("OVERSEER_CONTROL_TOKEN");
-  const traceSteering = process.env.OVERSEER_ACCEPTANCE_TRACE_STEERING === "1";
-  const acceptanceDelegationInstruction = process.env.OVERSEER_ACCEPTANCE_DELEGATION_INSTRUCTION;
-  let handleOpenAiFunctionCall: ((call: FunctionCall) => Promise<void>) | undefined;
-  let dropSidebandAfterDispatch =
-    process.env.OVERSEER_ACCEPTANCE_DROP_SIDEBAND_AFTER_DISPATCH === "1";
-  const openAiRealtime = new OpenAiRealtimeGateway({
-    apiKey: required("OPENAI_API_KEY"),
+  // The gateway and the runtime need each other; the runtime is bound once it exists.
+  let voice:
+    | Pick<
+        Awaited<ReturnType<typeof createOperatorRuntime>>,
+        "handleOpenAiFunctionCall" | "activeTaskInstruction" | "recordVoiceTurn"
+      >
+    | undefined;
+  const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
+  const openAiApiKey = required("OPENAI_API_KEY");
+  const decisions = {
+    apiKey: openAiApiKey,
+    onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
+  };
+  const openAiRealtime = new OpenAiLiveGateway({
+    apiKey: openAiApiKey,
     async onFunctionCall(call) {
-      if (!handleOpenAiFunctionCall) throw new Error("Operator runtime is not ready");
-      const productionCodingInstruction =
-        call.name === "delegate_to_operator"
-          ? await productionCodingLeases.instructionFor(call.voiceSessionId)
-          : undefined;
+      if (!voice) throw new Error("Operator runtime is not ready");
+      await voice.handleOpenAiFunctionCall(call);
+    },
+    activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
+    // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
+    ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
+      ? {}
+      : { judgeRegister: createRegisterJudge(decisions) }),
+    // On unless OVERSEER_BACKGROUND_CHECKS=0: quietly looks into what she mentions.
+    ...(process.env.OVERSEER_BACKGROUND_CHECKS === "0"
+      ? {}
+      : { judgeBackground: createBackgroundJudge(decisions) }),
+    onRegister: ({ userTurn, register, confidence, latencyMs, switched }) =>
+      console.log(
+        `Register after user turn ${userTurn}: ${register} (${confidence.toFixed(2)}, ${latencyMs} ms)${switched ? ", switched" : ""}`,
+      ),
+    onTurn(turn) {
       try {
-        await handleOpenAiFunctionCall(
-          (productionCodingInstruction || acceptanceDelegationInstruction) &&
-            call.name === "delegate_to_operator"
-            ? {
-                ...call,
-                instruction: productionCodingInstruction ?? acceptanceDelegationInstruction,
-              }
-            : call,
-        );
+        voice?.recordVoiceTurn(turn);
       } catch (error) {
-        if (productionCodingInstruction)
-          await productionCodingLeases.cancelInstructionDispatch(call.voiceSessionId);
-        throw error;
-      }
-      if (productionCodingInstruction)
-        await productionCodingLeases.markInstructionDispatched(call.voiceSessionId);
-      if (traceSteering && call.name === "steer_operator")
-        console.log("overseerd acceptance steer handled");
-      if (dropSidebandAfterDispatch && call.name === "delegate_to_operator") {
-        dropSidebandAfterDispatch = false;
-        if (!openAiRealtime.forceTransportDropForTest(call.voiceSessionId))
-          throw new Error("Acceptance sideband transport was not connected for the forced drop");
-        console.log("overseerd acceptance sideband transport drop performed");
+        console.error("Voice turn could not be recorded", errorMessage(error));
       }
     },
-    onError: (error) =>
-      console.error(
-        "OpenAI realtime sideband operation failed",
-        traceSteering && error instanceof Error ? error.message : "",
-      ),
+    // Opt-in, for tests and demos: OpenAI stores a recorded call for 30 days.
+    recordCalls: recordingsDirectory !== undefined,
+    onRecording({ voiceSessionId, wav }) {
+      const path = join(recordingsDirectory!, `${voiceSessionId}-${Date.now()}.wav`);
+      void mkdir(recordingsDirectory!, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(path, wav, { mode: 0o600 }))
+        .then(() => console.log(`Call recording saved to ${path}`))
+        .catch((error: unknown) =>
+          console.error("Call recording could not be saved", errorMessage(error)),
+        );
+    },
+    onError: (error) => console.error("OpenAI Live call operation failed", errorMessage(error)),
   });
-  const createGeminiEphemeralToken = process.env.GEMINI_API_KEY
-    ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
-    : undefined;
+  // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
+  const gemini = geminiEnabled(process.env);
+  const createGeminiEphemeralToken =
+    gemini && process.env.GEMINI_API_KEY
+      ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
+      : undefined;
   const { hostname, port } = controlListener(process.env);
+  const { token, publish: publishControlToken } = await resolveControlToken({
+    environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
+    port,
+  });
   let cachedEnrollmentOrigin: string | undefined;
   const resolveEnrollmentOrigin = async () => {
     if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
@@ -129,8 +149,10 @@ export async function main(): Promise<void> {
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
+    judgeReply: createReplyJudge(decisions),
+    judgeNarration: createNarrationJudge(decisions),
+    pickAnswers: createAnswerPicker(decisions),
     ledger,
-    productionCodingLeases,
     hostname,
     port,
     authenticate: (request): boolean | AuthPrincipal => {
@@ -144,47 +166,15 @@ export async function main(): Promise<void> {
     exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
-    prepareProductionCodingLease: (runId) => productionCodingLeases.prepare(runId),
-    recoverProductionCodingLease: async (runId) => {
-      const recovered = await productionCodingLeases.recoverFinalizedMissingFixture(
-        runId,
-        ({ voiceSessionId, opencodeSessionId }) =>
-          ledger.hasFinalizedExactSessionDeletion(voiceSessionId) &&
-          ledger.operatorBinding(voiceSessionId) === undefined &&
-          ledger.operatorBindingOwner(opencodeSessionId) === undefined &&
-          !ledger.sessionExists(undefined, voiceSessionId),
-      );
-      return {
-        runId: recovered.runId,
-        state: recovered.state,
-        fixture: { present: recovered.fixture.present },
-      };
-    },
-    productionCodingLeaseStatus: async (credential) => {
-      const status = await productionCodingLeases.status(credential);
-      if (status.voiceSessionId && status.opencodeSessionId) {
-        const binding = ledger.operatorBinding(status.voiceSessionId);
-        if (binding && binding.opencodeSessionId !== status.opencodeSessionId)
-          throw new Error("Production coding lease OpenCode identity changed");
-      }
-      return status;
-    },
-    releaseProductionCodingLease: (credential) =>
-      productionCodingLeases.release(credential, ({ voiceSessionId, opencodeSessionId }) => {
-        const binding = ledger.operatorBinding(voiceSessionId);
-        if (binding)
-          throw new Error(
-            binding.opencodeSessionId === opencodeSessionId
-              ? "Production coding session must be deleted before fixture release"
-              : "Production coding lease OpenCode identity changed",
-          );
-        if (ledger.sessionExists(undefined, voiceSessionId))
-          throw new Error("Production coding session history still exists");
-      }),
     createGeminiEphemeralToken,
+    geminiEnabled: gemini,
+    // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
+    ...(process.env.OVERSEER_BACKGROUND_INSTANCE
+      ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }
+      : {}),
     onError: () => console.error("overseerd background operation failed"),
   });
-  handleOpenAiFunctionCall = runtime.handleOpenAiFunctionCall;
+  voice = runtime;
 
   if (enrollmentQr) {
     const origin = enrollmentQr.origin
@@ -196,6 +186,7 @@ export async function main(): Promise<void> {
     await renderEnrollmentQr(issued.payload);
   }
 
+  await publishControlToken();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   const stop = async () => {
     await runtime.close();
@@ -206,4 +197,16 @@ export async function main(): Promise<void> {
   process.once("SIGTERM", stop);
 }
 
-if (import.meta.main) await main();
+if (import.meta.main)
+  await main().catch((error: unknown) => {
+    if (
+      !(
+        error instanceof StartupError ||
+        error instanceof T3CredentialError ||
+        error instanceof T3McpError
+      )
+    )
+      throw error;
+    console.error(`overseerd could not start: ${error.message}`);
+    process.exit(1);
+  });

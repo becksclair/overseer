@@ -1,0 +1,476 @@
+/**
+ * Judges what a spoken user turn asks for, using OpenAI's Decisions API (`POST /v1/decisions`).
+ *
+ * The voice model raises a delegation for most work requests, but it raises nothing when the user
+ * cancels running work, and sometimes answers by itself when it should not. The gateway asks
+ * here for a typed verdict instead of trusting what the voice model says it is doing.
+ */
+
+export type TurnIntent =
+  /** Needs work on the user's computer. */
+  | "delegate"
+  /** Adds to or changes the work that is running. */
+  | "steer"
+  /** Stops the work that is running. */
+  | "cancel"
+  /** Mentions something the assistant could do on the computer, without asking for it. */
+  | "offer"
+  /** Conversation only, including what the assistant can answer from what it knows. */
+  | "none"
+  /** No confident verdict, or the request failed. */
+  | "unsure";
+
+export type TurnIntentRequest = {
+  /** Recent turns, oldest first, ending with the turn being judged. */
+  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
+  /** The instruction of the task running for this call, if one is. */
+  activeTask?: string;
+};
+
+export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
+
+const DECISIONS_MODEL = "gpt-6-luna";
+/** Below this confidence the verdict is "unsure". */
+const MIN_CONFIDENCE = 0.75;
+
+const ACTIVE_CHOICES = [
+  { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
+  {
+    value: "steer",
+    description:
+      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer",
+  },
+  {
+    value: "none",
+    description:
+      "Small talk, a backchannel, or a question the assistant can answer without the computer",
+  },
+];
+const IDLE_CHOICES = [
+  {
+    value: "delegate",
+    description:
+      "Asks for work to be done, or asks about the current state of anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar, the web, the weather, the news. Or answers a question the assistant asked about such work, or accepts the assistant's offer to do it",
+  },
+  {
+    value: "offer",
+    description:
+      "Mentions a problem, plan, chore, person or upcoming event that the assistant could help with or look into on her computer (her calendar, notes, mail, messages, the web), but does not ask for anything",
+  },
+  {
+    value: "none",
+    description:
+      "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
+  },
+];
+
+type DecisionsOptions = {
+  apiKey: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+  onError?: (error: unknown) => void;
+};
+type Choice = { value: string; description: string };
+type Message = { role: "developer" | "user" | "assistant"; text: string };
+
+type Question = { name: string; instructions: string; choices: readonly Choice[] };
+
+/**
+ * Ask one or more multiple-choice questions about the same input. Each answer is the offered
+ * choice the model named, with its confidence, or undefined. Throws when the request fails.
+ */
+async function decideWithConfidence(
+  options: DecisionsOptions,
+  input: readonly Message[],
+  questions: readonly Question[],
+): Promise<
+  Array<{ choice: string; confidence: number; probabilities: Record<string, number> } | undefined>
+> {
+  const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/decisions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${options.apiKey}`,
+      "content-type": "application/json",
+    },
+    signal: AbortSignal.timeout(options.timeoutMs ?? 4_000),
+    body: JSON.stringify({
+      model: DECISIONS_MODEL,
+      input: input.map(({ role, text }) =>
+        role === "developer"
+          ? { type: "message", role, content: text }
+          : {
+              type: "message",
+              role,
+              content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+            },
+      ),
+      questions: questions.map((question) => ({ type: "choice", ...question })),
+    }),
+  });
+  if (!response.ok) throw new Error(`Decisions API responded with HTTP ${response.status}`);
+  const answers =
+    (
+      (await response.json()) as {
+        answers?: Array<{
+          choice?: unknown;
+          confidence?: unknown;
+          probabilities?: Array<{ value?: unknown; probability?: unknown }>;
+        }>;
+      }
+    ).answers ?? [];
+  return questions.map((question, index) => {
+    const answer = answers[index];
+    return typeof answer?.choice === "string" &&
+      question.choices.some((choice) => choice.value === answer.choice) &&
+      typeof answer.confidence === "number"
+      ? {
+          choice: answer.choice,
+          confidence: answer.confidence,
+          probabilities: Object.fromEntries(
+            (answer.probabilities ?? []).flatMap(({ value, probability }) =>
+              typeof value === "string" && typeof probability === "number"
+                ? [[value, probability]]
+                : [],
+            ),
+          ),
+        }
+      : undefined;
+  });
+}
+
+/** Each answer's choice, or undefined when the model was not confident or named no offered one. */
+async function decide(
+  options: DecisionsOptions,
+  input: readonly Message[],
+  questions: readonly Question[],
+): Promise<Array<string | undefined>> {
+  return (await decideWithConfidence(options, input, questions)).map((answer) =>
+    answer && answer.confidence >= MIN_CONFIDENCE ? answer.choice : undefined,
+  );
+}
+
+/** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
+export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
+  return async ({ dialogue, activeTask }) => {
+    try {
+      const [answer] = await decideWithConfidence(
+        options,
+        [
+          {
+            role: "developer",
+            text: activeTask
+              ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
+              : "A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.",
+          },
+          ...dialogue,
+        ],
+        [
+          {
+            name: "intent",
+            instructions: activeTask
+              ? "What does the user's last turn ask for, relative to the work that is running?"
+              : "What does the user's last turn ask for?",
+            choices: activeTask ? ACTIVE_CHOICES : IDLE_CHOICES,
+          },
+        ],
+      );
+      if (!answer) return "unsure";
+      if (answer.confidence >= MIN_CONFIDENCE) return answer.choice as TurnIntent;
+      // Sure it is not work, but split between offering and talking: either way nothing starts.
+      const { delegate = 1, offer = 0, none = 0 } = answer.probabilities;
+      if (!activeTask && 1 - delegate >= MIN_CONFIDENCE) return offer >= none ? "offer" : "none";
+      return "unsure";
+    } catch (error) {
+      options.onError?.(error);
+      return "unsure";
+    }
+  };
+}
+
+/** Whether a reply covers what was asked. */
+export type ReplyJudge = (input: {
+  /** The request, then anything added to it while it ran. */
+  asked: readonly string[];
+  reply: string;
+}) => Promise<"complete" | "partial">;
+
+const REPLY_CHOICES = [
+  {
+    value: "complete",
+    description:
+      "The reply gives every result the user wanted. A result counts as given when the reply states it, says it could not be done or found, or asks the user something it needs first",
+  },
+  {
+    value: "partial",
+    description:
+      "The user wanted a distinct piece of information or a distinct action that the reply neither gives nor mentions",
+  },
+];
+
+/**
+ * A reply judge backed by the Decisions API. Anything short of a confident "partial", including
+ * a failed request, resolves to "complete", so a reply is never held back by the judge itself.
+ */
+export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
+  return async ({ asked, reply }) => {
+    try {
+      const [verdict] = await decide(
+        options,
+        [
+          {
+            role: "developer",
+            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (asking her first, waiting, an order of steps) is not a result, and neither is small talk.",
+          },
+          ...asked.map((text) => ({ role: "user" as const, text })),
+          { role: "assistant", text: reply },
+        ],
+        [
+          {
+            name: "coverage",
+            instructions: "Does the assistant's reply give every result the user wanted?",
+            choices: REPLY_CHOICES,
+          },
+        ],
+      );
+      return verdict === "partial" ? "partial" : "complete";
+    } catch (error) {
+      options.onError?.(error);
+      return "complete";
+    }
+  };
+}
+
+/** A question put to the user, with the choices offered for it, if any. */
+export type OfferedQuestion = { question: string; options: readonly string[] };
+/**
+ * Matches what the user said to the choices offered for each question. An entry is the label of
+ * the choice she picked, or undefined when she picked none of them.
+ */
+export type AnswerPicker = (input: {
+  questions: readonly OfferedQuestion[];
+  said: string;
+}) => Promise<Array<string | undefined>>;
+
+const NO_CHOICE = "none_of_these";
+
+/** An answer picker backed by the Decisions API. Any failure resolves to no picks. */
+export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
+  return async ({ questions, said }) => {
+    const none = questions.map(() => undefined);
+    const offered = questions
+      .map((question, index) => ({ question, index }))
+      .filter(({ question }) => question.options.length > 0);
+    if (offered.length === 0) return none;
+    try {
+      // The questions are shown as asked: with the choices only in the answer slots, a
+      // described or half-named choice ("the overseer one") is not matched with confidence.
+      const picks = await decide(
+        options,
+        [
+          {
+            role: "developer",
+            text: "An assistant asked a user some multiple-choice questions aloud, and she answered aloud in one go.",
+          },
+          {
+            role: "assistant",
+            text: offered
+              .map(
+                ({ question }, position) =>
+                  `Question ${position + 1}: ${question.question} Choices: ${question.options
+                    .map((label, option) => `${option + 1}) ${label}`)
+                    .join(", ")}.`,
+              )
+              .join("\n"),
+          },
+          { role: "user", text: said },
+        ],
+        offered.map(({ question, index }, position) => ({
+          name: `q${index}`,
+          instructions: `Which choice does her answer give for question ${position + 1} (${question.question})? She may name it, describe it, or refer to it by position.`,
+          choices: [
+            ...question.options.map((label, option) => ({
+              value: `choice_${option}`,
+              description: `Choice ${option + 1}: ${label}`,
+            })),
+            {
+              value: NO_CHOICE,
+              description: "Her answer gives none of the choices for this question",
+            },
+          ],
+        })),
+      );
+      const result: Array<string | undefined> = [...none];
+      offered.forEach(({ question, index }, position) => {
+        const match = /^choice_(\d+)$/.exec(picks[position] ?? "");
+        if (match) result[index] = question.options[Number(match[1])];
+      });
+      return result;
+    } catch (error) {
+      options.onError?.(error);
+      return none;
+    }
+  };
+}
+
+/** The register of a conversation: what the other person is doing in it right now. */
+export type Register = "flirting" | "friendly" | "task" | "upset";
+
+/** Judges the register of a conversation from its last turns. */
+export type RegisterJudge = (
+  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+) => Promise<{ register: Register; confidence: number } | undefined>;
+
+const REGISTER_CHOICES: ReadonlyArray<{ value: Register; description: string }> = [
+  {
+    value: "flirting",
+    description:
+      "Flirting, or bringing romantic or sexual heat: a compliment with a charge, innuendo or a double meaning, suggestive teasing, or flirting back at the assistant",
+  },
+  {
+    value: "friendly",
+    description:
+      "Friendly, playful conversation: chat, jokes, teasing and banter without romantic or sexual heat",
+  },
+  {
+    value: "task",
+    description: "Getting something done: asking for work, facts, or a decision, in earnest",
+  },
+  {
+    value: "upset",
+    description: "Upset, stressed, sad, hurt, or angry, and needing care rather than jokes",
+  },
+];
+
+/**
+ * A register judge backed by the Decisions API, reading mostly the user's last turn in the
+ * light of the ones before it. Any failure resolves to undefined.
+ */
+export function createRegisterJudge(options: DecisionsOptions): RegisterJudge {
+  return async (dialogue) => {
+    try {
+      const [answer] = await decideWithConfidence(
+        options,
+        [
+          {
+            role: "developer",
+            text: "A voice call between a user and her assistant, who has a warm, teasing personality.",
+          },
+          ...dialogue,
+        ],
+        [
+          {
+            name: "register",
+            instructions:
+              "What is the user doing in this conversation right now? Judge mainly by their last turn, read in the light of the turns before it.",
+            choices: REGISTER_CHOICES,
+          },
+        ],
+      );
+      return answer
+        ? { register: answer.choice as Register, confidence: answer.confidence }
+        : undefined;
+    } catch (error) {
+      options.onError?.(error);
+      return undefined;
+    }
+  };
+}
+
+/** Whether an operator reply is only narration: what it is about to do, with no result in it. */
+export type NarrationJudge = (reply: string) => Promise<boolean>;
+
+const REPLY_KIND_CHOICES = [
+  {
+    value: "result",
+    description:
+      "States something found, done, decided or that failed, answers a question, offers a next step, or asks the user something",
+  },
+  {
+    value: "narration",
+    description:
+      "Only says what the assistant is about to do or is doing right now, with no result in it",
+  },
+];
+
+/** A narration judge backed by the Decisions API. Anything short of a confident verdict keeps the reply. */
+export function createNarrationJudge(options: DecisionsOptions): NarrationJudge {
+  return async (reply) => {
+    try {
+      const [kind] = await decide(
+        options,
+        [
+          {
+            role: "developer",
+            text: "A message the assistant posted while doing work on the user's computer.",
+          },
+          { role: "assistant", text: reply },
+        ],
+        [
+          {
+            name: "kind",
+            instructions: "Is this message a result, or only narration of what it is doing?",
+            choices: REPLY_KIND_CHOICES,
+          },
+        ],
+      );
+      return kind === "narration";
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+}
+
+/** Whether a background check on what she just said would help the conversation. */
+export type BackgroundJudge = (
+  dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+) => Promise<boolean>;
+
+const BACKGROUND_CHOICES = [
+  {
+    value: "look_up",
+    description:
+      "Her last turn itself refers to something of hers that her calendar, notes, mail or messages could know about: a named person, an appointment or upcoming event, a plan, a purchase, a gift, an order or delivery, or a thing she has to get or do",
+  },
+  {
+    value: "no",
+    description:
+      "Her last turn is small talk, a question about the assistant, a feeling, a joke, an opinion, or a general topic, even if something personal came up earlier",
+  },
+];
+
+/** How likely a look-up must be judged to help before one runs. */
+const BACKGROUND_THRESHOLD = 0.5;
+
+/**
+ * A background judge backed by the Decisions API: a look-up runs when it is judged at least as
+ * likely to help as not (BACKGROUND_THRESHOLD). Any failure means no look-up.
+ */
+export function createBackgroundJudge(options: DecisionsOptions): BackgroundJudge {
+  return async (dialogue) => {
+    try {
+      const [verdict] = await decideWithConfidence(
+        options,
+        [
+          {
+            role: "developer",
+            text: "A voice call between a user and her assistant, who can quietly look things up in her calendar, notes, mail and messages to be a better informed friend.",
+          },
+          ...dialogue,
+        ],
+        [
+          {
+            name: "background",
+            instructions:
+              "Judge only her last turn. Does it refer to something of hers worth quietly looking up?",
+            choices: BACKGROUND_CHOICES,
+          },
+        ],
+      );
+      return (verdict?.probabilities.look_up ?? 0) >= BACKGROUND_THRESHOLD;
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+}

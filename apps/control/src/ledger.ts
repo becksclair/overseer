@@ -9,7 +9,9 @@ import {
 } from "@overseer/personas";
 import { legacyBaseV1Snapshot } from "@overseer/personas/migration";
 import {
+  DEFAULT_OPERATOR_SETTINGS,
   DEFAULT_VOICE_SETTINGS,
+  SETTINGS_SCHEMA_VERSION,
   CLIENT_DELIVERY_LIMITS,
   CLIENT_DELIVERY_SCHEMA_VERSION,
   COORDINATOR_REPORT_POLICY_VERSION,
@@ -102,7 +104,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 24;
+const SCHEMA_VERSION = 27;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -678,6 +680,28 @@ type VoiceProjectionUpdateRow = {
   terminal: number;
 };
 
+/** Map a legacy OpenCode thinking effort onto the default T3 operator's reasoning effort. */
+function operatorSettingsFromLegacyEffort(effort: unknown): VoiceSettings["operator"] {
+  const reasoningEffort =
+    typeof effort === "string" && ["low", "medium", "high", "xhigh", "max"].includes(effort)
+      ? effort
+      : "low";
+  return {
+    ...DEFAULT_OPERATOR_SETTINGS,
+    options: DEFAULT_OPERATOR_SETTINGS.options.map((option) =>
+      option.id === "reasoningEffort" ? { id: option.id, value: reasoningEffort } : option,
+    ),
+  };
+}
+
+/** Stored settings without the Realtime input audio settings that GPT-Live has no use for. */
+function withoutRealtimeAudio<T extends object>(stored: T): T {
+  const realtime = (stored as { realtime?: unknown }).realtime;
+  if (!realtime || typeof realtime !== "object" || !("audio" in realtime)) return stored;
+  const { audio: _audio, ...rest } = realtime as Record<string, unknown>;
+  return { ...stored, realtime: rest };
+}
+
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
@@ -884,6 +908,142 @@ export class Ledger {
     if (version < 22) this.migratePersonas();
     if (version < 23) this.migrateLedgerProjections();
     if (version < 24) this.migrateSessionCatalogIndex();
+    if (version < 25) this.migrateT3OperatorSettings();
+    if (version < 26) this.migrateLiveVoiceModel();
+    if (version < 27) this.migrateRemovedRealtimeAudio();
+  }
+
+  /**
+   * Settings stored before GPT-Live carried Realtime input audio settings (noise reduction and
+   * turn detection) that a Live session has no use for. Strip them; a session whose only
+   * unapplied change was an audio change is then applied.
+   */
+  private migrateRemovedRealtimeAudio(): void {
+    this.transaction(() => {
+      const strip = (json: string): string => {
+        const stored = JSON.parse(json) as Record<string, unknown>;
+        const stripped = withoutRealtimeAudio(stored);
+        return stripped === stored ? json : JSON.stringify(stripped);
+      };
+      const defaults = this.database
+        .query<{ settings_json: string }, []>(
+          "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
+        )
+        .get();
+      if (defaults)
+        this.database
+          .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
+          .run(strip(defaults.settings_json));
+      const sessions = this.database
+        .query<
+          { session_id: string; apply_state: string; desired_json: string; applied_json: string },
+          []
+        >("SELECT session_id, apply_state, desired_json, applied_json FROM voice_session_settings")
+        .all();
+      for (const row of sessions) {
+        const desired = strip(row.desired_json);
+        const applied = strip(row.applied_json);
+        this.database
+          .query(
+            "UPDATE voice_session_settings SET desired_json = ?, applied_json = ? WHERE session_id = ?",
+          )
+          .run(desired, applied, row.session_id);
+        if (row.apply_state !== "applied" && desired === applied)
+          this.database
+            .query(
+              `UPDATE voice_session_settings
+               SET applied_revision = desired_revision, apply_state = 'applied', error_code = NULL,
+                   error_message = NULL, error_retryable = NULL
+               WHERE session_id = ?`,
+            )
+            .run(row.session_id);
+      }
+      this.database.exec("PRAGMA user_version = 27");
+    });
+  }
+
+  /** Voice moved from the Realtime API to GPT-Live; stored settings name the model to use. */
+  private migrateLiveVoiceModel(): void {
+    this.transaction(() => {
+      const model = DEFAULT_VOICE_SETTINGS.realtime.model;
+      const upgrade = (json: string): string => {
+        const stored = JSON.parse(json) as { realtime?: { model?: unknown } };
+        if (!stored.realtime || stored.realtime.model === model) return json;
+        return JSON.stringify({ ...stored, realtime: { ...stored.realtime, model } });
+      };
+      const defaults = this.database
+        .query<{ settings_json: string }, []>(
+          "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
+        )
+        .get();
+      if (defaults)
+        this.database
+          .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
+          .run(upgrade(defaults.settings_json));
+      const sessions = this.database
+        .query<{ session_id: string; desired_json: string; applied_json: string }, []>(
+          "SELECT session_id, desired_json, applied_json FROM voice_session_settings",
+        )
+        .all();
+      for (const row of sessions)
+        this.database
+          .query(
+            "UPDATE voice_session_settings SET desired_json = ?, applied_json = ? WHERE session_id = ?",
+          )
+          .run(upgrade(row.desired_json), upgrade(row.applied_json), row.session_id);
+      this.database.exec("PRAGMA user_version = 26");
+    });
+  }
+
+  /** Settings v2 named an OpenCode thinking effort; v3 selects a T3 provider instance and model. */
+  private migrateT3OperatorSettings(): void {
+    this.transaction(() => {
+      const upgrade = (json: string): VoiceSettings | undefined => {
+        const stored = JSON.parse(json) as { schema_version?: number; operator?: unknown };
+        if (stored.schema_version === SETTINGS_SCHEMA_VERSION) return undefined;
+        const effort = (stored.operator as { thinking_effort?: unknown } | undefined)
+          ?.thinking_effort;
+        return voiceSettingsSchema.parse({
+          ...withoutRealtimeAudio(stored),
+          schema_version: SETTINGS_SCHEMA_VERSION,
+          operator: operatorSettingsFromLegacyEffort(effort),
+        });
+      };
+      const defaults = this.database
+        .query<{ settings_json: string }, []>(
+          "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
+        )
+        .get();
+      const upgradedDefaults = defaults ? upgrade(defaults.settings_json) : undefined;
+      if (upgradedDefaults)
+        this.database
+          .query(
+            "UPDATE voice_settings_defaults SET schema_version = ?, settings_json = ? WHERE singleton = 1",
+          )
+          .run(SETTINGS_SCHEMA_VERSION, JSON.stringify(upgradedDefaults));
+      const sessions = this.database
+        .query<{ session_id: string; desired_json: string; applied_json: string }, []>(
+          "SELECT session_id, desired_json, applied_json FROM voice_session_settings",
+        )
+        .all();
+      for (const row of sessions) {
+        const desired = upgrade(row.desired_json);
+        const applied = upgrade(row.applied_json);
+        if (!desired && !applied) continue;
+        this.database
+          .query(
+            `UPDATE voice_session_settings
+             SET schema_version = ?, desired_json = ?, applied_json = ? WHERE session_id = ?`,
+          )
+          .run(
+            SETTINGS_SCHEMA_VERSION,
+            desired ? JSON.stringify(desired) : row.desired_json,
+            applied ? JSON.stringify(applied) : row.applied_json,
+            row.session_id,
+          );
+      }
+      this.database.exec("PRAGMA user_version = 25");
+    });
   }
 
   private migrateSessionCatalogIndex(): void {
@@ -1529,7 +1689,7 @@ export class Ledger {
         const settings = voiceSettingsSchema.parse({
           ...this.#initialSettings,
           realtime: { ...this.#initialSettings.realtime, model: "gpt-realtime" },
-          operator: { thinking_effort: row.variant },
+          operator: operatorSettingsFromLegacyEffort(row.variant),
         });
         this.database
           .query(`
@@ -1773,6 +1933,17 @@ export class Ledger {
     return this.session(sessionId).last_event_sequence;
   }
 
+  /** Whether an event with this id is already recorded (event ids are globally unique). */
+  hasEvent(eventId: string): boolean {
+    return (
+      this.database
+        .query<{ found: number }, [string]>(
+          "SELECT 1 AS found FROM session_events WHERE event_id = ?",
+        )
+        .get(eventId) !== null
+    );
+  }
+
   private transaction<T>(operation: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try {
@@ -1861,52 +2032,6 @@ export class Ledger {
     };
   }
 
-  stageSessionAudioSettings(
-    sessionId: string,
-    connectionEpoch: number,
-    expectedRevision: number,
-    audioInput: unknown,
-  ): SessionSettingsRecord {
-    const audio = voiceSettingsSchema.shape.realtime.shape.audio.shape.input.parse(audioInput);
-    return this.transaction(() => {
-      this.assertSessionNotFrozenInside(sessionId);
-      this.assertCurrentConnection(sessionId, "openai", connectionEpoch);
-      const current = this.sessionSettings(sessionId);
-      if (current.desiredRevision !== expectedRevision)
-        throw Object.assign(
-          new Error(`Settings revision is ${current.desiredRevision}, not ${expectedRevision}`),
-          { code: "revision_conflict" },
-        );
-      if (current.state === "pending")
-        throw Object.assign(new Error("A settings update is already pending"), {
-          code: "apply_pending",
-        });
-      const desired: VoiceSettings = {
-        ...current.desired,
-        realtime: {
-          ...current.desired.realtime,
-          audio: { input: audio },
-        },
-      };
-      const revision = current.desiredRevision + 1;
-      this.database
-        .query(`
-          UPDATE voice_session_settings
-          SET desired_revision = ?, apply_state = 'pending', desired_json = ?,
-              error_code = NULL, error_message = NULL, error_retryable = NULL, updated_at = ?
-          WHERE session_id = ? AND desired_revision = ?
-        `)
-        .run(
-          revision,
-          JSON.stringify(desired),
-          new Date().toISOString(),
-          sessionId,
-          expectedRevision,
-        );
-      return this.sessionSettings(sessionId);
-    });
-  }
-
   completeSessionSettingsApply(sessionId: string, revision: number): SessionSettingsRecord {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(sessionId);
@@ -1926,30 +2051,6 @@ export class Ledger {
         .run(new Date().toISOString(), sessionId, revision);
       return this.sessionSettings(sessionId);
     });
-  }
-
-  failSessionSettingsApply(
-    sessionId: string,
-    revision: number,
-    error: { code: string; message: string; retryable: boolean },
-  ): SessionSettingsRecord {
-    this.assertSessionNotFrozenInside(sessionId);
-    this.database
-      .query(`
-        UPDATE voice_session_settings
-        SET apply_state = 'failed', error_code = ?, error_message = ?, error_retryable = ?,
-            updated_at = ?
-        WHERE session_id = ? AND desired_revision = ? AND apply_state = 'pending'
-      `)
-      .run(
-        error.code,
-        error.message.slice(0, 200),
-        error.retryable ? 1 : 0,
-        new Date().toISOString(),
-        sessionId,
-        revision,
-      );
-    return this.sessionSettings(sessionId);
   }
 
   operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
@@ -2977,6 +3078,8 @@ export class Ledger {
 
       const eventDrafts = decide(command).map((draft) => {
         if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
+        // A request spoken in an OpenAI call is already in the session as her turn.
+        if (command.source === "openai") return draft;
         return Object.assign({}, draft, {
           payload: Object.assign({}, draft.payload, {
             submission: {
@@ -3297,7 +3400,7 @@ export class Ledger {
             taskId: dispatch.taskId,
             type: "TaskProgress",
             payload: {
-              message: "OpenCode dispatch is indeterminate and requires reconciliation",
+              message: "Operator dispatch is indeterminate and requires reconciliation",
             },
           },
           dispatch.commandId,
@@ -6463,7 +6566,7 @@ export class Ledger {
     const action = this.database
       .query<{ command_id: string }, [string, string, string]>(`
         SELECT command_id FROM operator_actions
-        WHERE session_id = ? AND task_id = ? AND request_id = ? LIMIT 1
+        WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
       `)
       .get(sessionId, taskId, request.requestId);
     if (action) return null;

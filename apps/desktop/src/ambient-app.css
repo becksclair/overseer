@@ -889,8 +889,7 @@ select {
 .api-term {
   display: none;
 }
-.settings-note,
-.settings-apply {
+.settings-note {
   color: rgb(var(--ui-muted-foreground));
   font-size: 0.75rem;
 }

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 
-describe("Android Gemini PCM codec", () => {
+describe.skipIf(!geminiEnabled(process.env))("Android Gemini PCM codec", () => {
   test("downsamples float audio to 16 kHz PCM and decodes little-endian PCM", () => {
     const source = new Float32Array(48_000);
     source.fill(0.5);

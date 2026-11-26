@@ -1,9 +1,4 @@
-import {
-  Ledger,
-  type EventDraft,
-  type OperatorBinding,
-  type SessionSettingsRecord,
-} from "./ledger.ts";
+import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -12,18 +7,12 @@ import type {
   GeminiControlServerMessage,
   Provider,
   SessionOwner,
-  VoiceAudioSettings,
   VoiceSettings,
 } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
-import {
-  PRODUCTION_CODING_CONFIRMATION,
-  PRODUCTION_CODING_RECOVERY_CONFIRMATION,
-  PRODUCTION_CODING_LEASE_HEADER,
-} from "./production-coding-lease.ts";
 import {
   androidEnrollmentExchangeSchema,
   androidEnrollmentQrResponseSchema,
@@ -39,7 +28,10 @@ import {
   parseClientDeliveryControlServerMessage,
   parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
+  OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
+  settingsCapabilitiesSchema,
+  type SettingsCapabilities,
 } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
 
@@ -61,7 +53,6 @@ export type SessionBootstrap = {
   provider: Provider;
   owner: SessionOwner;
   afterSequence: number;
-  productionCodingLease?: string;
 };
 export type PreparedSession = {
   binding?: OperatorBinding;
@@ -102,6 +93,8 @@ export type ControlServiceOptions = {
     result: ReturnType<Ledger["commitCommand"]>,
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
+  /** Live operator model catalog for the settings capabilities response. */
+  operatorCatalog?: () => Promise<SettingsCapabilities["operator"]["providers"]>;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   prepareReset?: (
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
@@ -119,12 +112,8 @@ export type ControlServiceOptions = {
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
   endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
-  applySessionAudioSettings?: (request: {
-    sessionId: string;
-    connectionEpoch: number;
-    expectedRevision: number;
-    audio: VoiceAudioSettings;
-  }) => Promise<SessionSettingsRecord>;
+  /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
+  geminiEnabled?: boolean;
   onSession?: (session: {
     sessionId: string;
     provider: Provider;
@@ -146,14 +135,11 @@ export type ControlServiceOptions = {
   createAndroidEnrollmentQr?: () => unknown | Promise<unknown>;
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
-  prepareProductionCodingLease?: (runId: string) => Promise<unknown>;
-  recoverProductionCodingLease?: (runId: string) => Promise<unknown>;
-  productionCodingLeaseStatus?: (credential: string) => Promise<unknown>;
-  releaseProductionCodingLease?: (credential: string) => Promise<unknown>;
   attachmentRoot?: string;
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
+const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
 const settingsErrorResponse = (code: string, message: string, status: number, current?: unknown) =>
@@ -334,23 +320,12 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
-  const productionCodingLease = value.productionCodingLease;
-  if (
-    productionCodingLease !== undefined &&
-    (mode !== "start" ||
-      owner !== "desktop" ||
-      typeof productionCodingLease !== "string" ||
-      productionCodingLease.length < 32 ||
-      productionCodingLease.length > 256)
-  )
-    throw new Error("Invalid production coding lease bootstrap");
   return {
     mode,
     sessionId: value.sessionId,
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
-    ...(typeof productionCodingLease === "string" ? { productionCodingLease } : {}),
   };
 }
 
@@ -633,74 +608,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const session = ledger.sessionCatalogSession(catalogDeviceId, sessionId);
         return session ? json(session) : errorResponse("not_found", "Session not found", 404);
       }
-      if (url.pathname === "/v1/acceptance/production-coding-leases") {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Administrator authorization required", 403);
-        if (request.method === "POST") {
-          if (!options.prepareProductionCodingLease)
-            return errorResponse("unavailable", "Production coding acceptance is unavailable", 503);
-          try {
-            const body = (await request.json()) as Record<string, unknown>;
-            if (
-              Object.keys(body).toSorted().join(",") !== "confirmation,runId" ||
-              body.confirmation !== PRODUCTION_CODING_CONFIRMATION ||
-              typeof body.runId !== "string"
-            )
-              throw new Error("Exact production coding confirmation and runId are required");
-            return json(await options.prepareProductionCodingLease(body.runId), 201);
-          } catch (error) {
-            return errorResponse("invalid_request", safeMessage(error));
-          }
-        }
-      }
-      if (url.pathname === "/v1/acceptance/production-coding-leases/current") {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Administrator authorization required", 403);
-        const credential = request.headers.get(PRODUCTION_CODING_LEASE_HEADER) ?? "";
-        try {
-          if (request.method === "GET") {
-            if (!options.productionCodingLeaseStatus)
-              return errorResponse(
-                "unavailable",
-                "Production coding acceptance is unavailable",
-                503,
-              );
-            return json(await options.productionCodingLeaseStatus(credential));
-          }
-          if (request.method === "DELETE") {
-            if (!options.releaseProductionCodingLease)
-              return errorResponse(
-                "unavailable",
-                "Production coding acceptance is unavailable",
-                503,
-              );
-            return json(await options.releaseProductionCodingLease(credential));
-          }
-        } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
-        }
-      }
-      if (
-        url.pathname === "/v1/acceptance/production-coding-leases/recovery" &&
-        request.method === "POST"
-      ) {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Administrator authorization required", 403);
-        if (!options.recoverProductionCodingLease)
-          return errorResponse("unavailable", "Production coding recovery is unavailable", 503);
-        try {
-          const body = (await request.json()) as Record<string, unknown>;
-          if (
-            Object.keys(body).toSorted().join(",") !== "confirmation,runId" ||
-            body.confirmation !== PRODUCTION_CODING_RECOVERY_CONFIRMATION ||
-            typeof body.runId !== "string"
-          )
-            throw new Error("Exact production coding recovery confirmation and runId are required");
-          return json(await options.recoverProductionCodingLease(body.runId));
-        } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
-        }
-      }
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
         const actorId =
           authenticated.kind === "device"
@@ -755,8 +662,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", safeMessage(error));
         }
       }
-      if (url.pathname === "/v1/settings/capabilities" && request.method === "GET")
-        return json({ ...SETTINGS_CAPABILITIES_BASE, personas: ledger.personaCatalog() });
+      if (url.pathname === "/v1/settings/capabilities" && request.method === "GET") {
+        let operator: SettingsCapabilities["operator"] = {
+          runtime_modes: [...OPERATOR_RUNTIME_MODES],
+          available: false,
+          providers: [],
+        };
+        if (options.operatorCatalog)
+          try {
+            const live = settingsCapabilitiesSchema.shape.operator.safeParse({
+              runtime_modes: [...OPERATOR_RUNTIME_MODES],
+              available: true,
+              providers: await options.operatorCatalog(),
+            });
+            if (live.success) operator = live.data;
+            else
+              options.onError?.(new Error("T3 operator catalog is outside the settings contract"));
+          } catch (error) {
+            options.onError?.(error);
+          }
+        return json({
+          ...SETTINGS_CAPABILITIES_BASE,
+          realtime: {
+            ...SETTINGS_CAPABILITIES_BASE.realtime,
+            providers: options.geminiEnabled ? ["openai", "gemini"] : ["openai"],
+          },
+          personas: ledger.personaCatalog(),
+          operator,
+        });
+      }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
         return json(ledger.defaultSettings());
       if (url.pathname === "/v1/settings/defaults" && request.method === "PATCH") {
@@ -795,48 +729,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json(ledger.sessionSettings(sessionId));
           } catch (error) {
             return errorResponse("not_found", safeMessage(error), 404);
-          }
-        }
-        if (request.method === "PATCH") {
-          if (!options.applySessionAudioSettings)
-            return errorResponse("unavailable", "Live settings application is unavailable", 503);
-          try {
-            const body = (await request.json()) as Record<string, unknown>;
-            if (
-              !Number.isInteger(body.connectionEpoch) ||
-              !Number.isInteger(body.expectedRevision) ||
-              !body.audio
-            )
-              throw new Error(
-                "Connection epoch, expected revision, and audio settings are required",
-              );
-            return json(
-              await options.applySessionAudioSettings({
-                sessionId,
-                connectionEpoch: Number(body.connectionEpoch),
-                expectedRevision: Number(body.expectedRevision),
-                audio: body.audio as VoiceAudioSettings,
-              }),
-            );
-          } catch (error) {
-            const code = errorCode(error);
-            const status =
-              code === "revision_conflict" || code === "apply_pending"
-                ? 409
-                : code === "unavailable"
-                  ? 503
-                  : code === "provider_rejected"
-                    ? 422
-                    : code === "timeout" || code === "apply_failed"
-                      ? 502
-                      : 400;
-            let current: SessionSettingsRecord | undefined;
-            try {
-              current = ledger.sessionSettings(sessionId);
-            } catch {
-              current = undefined;
-            }
-            return settingsErrorResponse(code, safeMessage(error), status, current);
           }
         }
       }
@@ -907,6 +799,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname === "/v1/gemini/ephemeral-token" && request.method === "POST") {
+        if (!options.geminiEnabled)
+          return errorResponse("gemini_disabled", GEMINI_DISABLED_MESSAGE, 503);
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Gemini device tokens require an enrolled device", 403);
         if (!options.createGeminiEphemeralToken)
@@ -969,6 +863,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            if (init.provider === "gemini" && !options.geminiEnabled)
+              throw new Error(GEMINI_DISABLED_MESSAGE);
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
@@ -1105,6 +1001,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof (value as { type?: unknown }).type === "string" &&
             (value as { type: string }).type.startsWith("gemini.")
           ) {
+            if (!options.geminiEnabled) throw new Error(GEMINI_DISABLED_MESSAGE);
             if (!data.epoch || !data.owner) throw new Error("Control session is incomplete");
             if (!options.handleGeminiMessage) throw new Error("Gemini control is unavailable");
             const message = parseGeminiControlClientMessage(value);

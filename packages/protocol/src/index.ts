@@ -22,6 +22,12 @@ export type {
 } from "./voice-native.ts";
 
 export const PROTOCOL_VERSION = 1 as const;
+
+/** Gemini Live is off unless the daemon's environment sets `OVERSEER_ENABLE_GEMINI=1`. */
+export const GEMINI_ENABLE_VARIABLE = "OVERSEER_ENABLE_GEMINI";
+export function geminiEnabled(environment: Record<string, string | undefined>): boolean {
+  return environment[GEMINI_ENABLE_VARIABLE] === "1";
+}
 export const ANDROID_ENROLLMENT_VERSION = 1 as const;
 export const ANDROID_ENROLLMENT_TTL_MS = 5 * 60_000;
 
@@ -406,36 +412,43 @@ export type VoiceUpdateProjectionRequest = z.infer<typeof voiceUpdateProjectionR
 export type VoiceUpdate = z.infer<typeof voiceUpdateSchema>;
 export type VoiceUpdateBatch = z.infer<typeof voiceUpdateBatchSchema>;
 
-export const SETTINGS_SCHEMA_VERSION = 2 as const;
-export const OPENAI_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"] as const;
-export const LEGACY_OPENAI_REALTIME_MODELS = ["gpt-realtime"] as const;
-export const OPERATOR_THINKING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+export const SETTINGS_SCHEMA_VERSION = 3 as const;
+/** The voice model runs on OpenAI's GPT-Live API; the Realtime models are kept only so stored
+ *  settings from before the move still parse. */
+export const OPENAI_REALTIME_MODELS = ["gpt-live-1.1"] as const;
+export const LEGACY_OPENAI_REALTIME_MODELS = [
+  "gpt-realtime-2.1",
+  "gpt-realtime-2.1-mini",
+  "gpt-realtime",
+] as const;
 
 export const openAiRealtimeModelSchema = z.enum([
   ...OPENAI_REALTIME_MODELS,
   ...LEGACY_OPENAI_REALTIME_MODELS,
 ]);
 export const selectableOpenAiRealtimeModelSchema = z.enum(OPENAI_REALTIME_MODELS);
-export const operatorThinkingEffortSchema = z.enum(OPERATOR_THINKING_EFFORTS);
-export const openAiNoiseReductionSchema = z.union([
-  z.null(),
-  z.object({ type: z.enum(["near_field", "far_field"]) }).strict(),
-]);
-export const openAiTurnDetectionSchema = z.discriminatedUnion("type", [
-  z
-    .object({
-      type: z.literal("server_vad"),
-      threshold: z.number().min(0).max(1),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("semantic_vad"),
-      eagerness: z.enum(["low", "medium", "high", "auto"]),
-    })
-    .strict(),
-]);
-
+const operatorOptionValueSchema = z.union([z.string().min(1).max(256), z.number(), z.boolean()]);
+export const OPERATOR_RUNTIME_MODES = ["full-access", "auto-accept-edits"] as const;
+/** A model on a T3 Code provider instance, with that model's options (for example effort). */
+export const operatorSettingsSchema = z
+  .object({
+    provider_instance_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/),
+    model: z.string().min(1).max(256),
+    options: z
+      .array(
+        z.object({ id: z.string().min(1).max(128), value: operatorOptionValueSchema }).strict(),
+      )
+      .max(16)
+      .refine((options) => new Set(options.map((option) => option.id)).size === options.length, {
+        message: "Operator option ids must be unique",
+      }),
+    /** T3 permission mode for new operator threads; edits-only mode leaves approvals to T3. */
+    runtime_mode: z.enum(OPERATOR_RUNTIME_MODES),
+    /** Settle the T3 thread once its work finishes after the voice session hangs up. */
+    settle_on_hangup: z.boolean(),
+  })
+  .strict();
+export type OperatorSettings = z.infer<typeof operatorSettingsSchema>;
 export const voiceSettingsSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
@@ -444,19 +457,9 @@ export const voiceSettingsSchema = z
       .object({
         provider: z.literal("openai"),
         model: openAiRealtimeModelSchema,
-        audio: z
-          .object({
-            input: z
-              .object({
-                noise_reduction: openAiNoiseReductionSchema,
-                turn_detection: openAiTurnDetectionSchema,
-              })
-              .strict(),
-          })
-          .strict(),
       })
       .strict(),
-    operator: z.object({ thinking_effort: operatorThinkingEffortSchema }).strict(),
+    operator: operatorSettingsSchema,
   })
   .strict();
 
@@ -465,24 +468,27 @@ export const selectableVoiceSettingsSchema = voiceSettingsSchema.refine(
   { message: "Realtime model is not selectable", path: ["realtime", "model"] },
 );
 
-export const voiceAudioSettingsSchema = voiceSettingsSchema.shape.realtime.shape.audio;
 export type VoiceSettings = z.infer<typeof voiceSettingsSchema>;
-export type VoiceAudioSettings = z.infer<typeof voiceAudioSettingsSchema>;
+
+export const DEFAULT_OPERATOR_SETTINGS: OperatorSettings = {
+  provider_instance_id: "codex",
+  model: "gpt-6.1-terra",
+  options: [
+    { id: "reasoningEffort", value: "low" },
+    { id: "serviceTier", value: "priority" },
+  ],
+  runtime_mode: "full-access",
+  settle_on_hangup: true,
+};
 
 export const DEFAULT_VOICE_SETTINGS = {
   schema_version: SETTINGS_SCHEMA_VERSION,
   persona_id: "sky",
   realtime: {
     provider: "openai",
-    model: "gpt-realtime-2.1",
-    audio: {
-      input: {
-        noise_reduction: null,
-        turn_detection: { type: "server_vad", threshold: 0.5 },
-      },
-    },
+    model: "gpt-live-1.1",
   },
-  operator: { thinking_effort: "low" },
+  operator: DEFAULT_OPERATOR_SETTINGS,
 } as const satisfies VoiceSettings;
 
 export const SETTINGS_CAPABILITIES_BASE = {
@@ -491,28 +497,25 @@ export const SETTINGS_CAPABILITIES_BASE = {
     providers: ["openai"],
     models: [
       {
-        id: "gpt-realtime-2.1",
-        label: "GPT Realtime 2.1",
-        description: "Highest-quality supported realtime voice model.",
-        selectable: true,
-      },
-      {
-        id: "gpt-realtime-2.1-mini",
-        label: "GPT Realtime 2.1 mini",
-        description: "Faster, lower-cost supported realtime voice model.",
+        id: "gpt-live-1.1",
+        label: "GPT-Live 1.1",
+        description: "Full-duplex voice model that listens while it speaks.",
         selectable: true,
       },
     ],
-    input_noise_reduction: [null, "near_field", "far_field"],
-    turn_detection: {
-      server_vad: { threshold: { minimum: 0, maximum: 1, default: 0.5 } },
-      semantic_vad: { eagerness: ["low", "medium", "high", "auto"] },
-    },
   },
-  operator: { thinking_effort: OPERATOR_THINKING_EFFORTS },
   application: {
-    live: ["realtime.audio.input.noise_reduction", "realtime.audio.input.turn_detection"],
-    new_session: ["persona_id", "realtime.provider", "realtime.model", "operator.thinking_effort"],
+    live: [],
+    new_session: [
+      "persona_id",
+      "realtime.provider",
+      "realtime.model",
+      "operator.provider_instance_id",
+      "operator.model",
+      "operator.options",
+      "operator.runtime_mode",
+      "operator.settle_on_hangup",
+    ],
   },
 } as const;
 export const settingsCapabilitiesSchema = z
@@ -533,7 +536,11 @@ export const settingsCapabilitiesSchema = z
       .max(32),
     realtime: z
       .object({
-        providers: z.tuple([z.literal("openai")]),
+        /** Realtime providers the daemon accepts; Gemini only when it is turned on. */
+        providers: z.union([
+          z.tuple([z.literal("openai")]),
+          z.tuple([z.literal("openai"), z.literal("gemini")]),
+        ]),
         models: z.array(
           z
             .object({
@@ -544,44 +551,44 @@ export const settingsCapabilitiesSchema = z
             })
             .strict(),
         ),
-        input_noise_reduction: z.tuple([z.null(), z.literal("near_field"), z.literal("far_field")]),
-        turn_detection: z
-          .object({
-            server_vad: z
-              .object({
-                threshold: z
-                  .object({
-                    minimum: z.literal(0),
-                    maximum: z.literal(1),
-                    default: z.literal(0.5),
-                  })
-                  .strict(),
-              })
-              .strict(),
-            semantic_vad: z
-              .object({
-                eagerness: z.tuple([
-                  z.literal("low"),
-                  z.literal("medium"),
-                  z.literal("high"),
-                  z.literal("auto"),
-                ]),
-              })
-              .strict(),
-          })
-          .strict(),
       })
       .strict(),
+    /** Live T3 Code catalog; `available` is false when T3 could not be reached. */
     operator: z
       .object({
-        thinking_effort: z.tuple([
-          z.literal("none"),
-          z.literal("low"),
-          z.literal("medium"),
-          z.literal("high"),
-          z.literal("xhigh"),
-          z.literal("max"),
-        ]),
+        runtime_modes: z.tuple([z.literal("full-access"), z.literal("auto-accept-edits")]),
+        available: z.boolean(),
+        providers: z
+          .array(
+            z
+              .object({
+                instance_id: z.string().min(1).max(128),
+                display_name: z.string().min(1).max(128),
+                models: z
+                  .array(
+                    z
+                      .object({
+                        id: z.string().min(1).max(256),
+                        label: z.string().min(1).max(256),
+                        options: z
+                          .array(
+                            z
+                              .object({
+                                id: z.string().min(1).max(128),
+                                values: z.array(operatorOptionValueSchema).max(32),
+                                default: operatorOptionValueSchema.optional(),
+                              })
+                              .strict(),
+                          )
+                          .max(16),
+                      })
+                      .strict(),
+                  )
+                  .max(256),
+              })
+              .strict(),
+          )
+          .max(32),
       })
       .strict(),
     application: z
@@ -593,6 +600,48 @@ export const settingsCapabilitiesSchema = z
   })
   .strict();
 export type SettingsCapabilities = z.infer<typeof settingsCapabilitiesSchema>;
+
+/** Model option ids T3 providers use for reasoning effort (Codex, Claude, Antigravity, others). */
+const OPERATOR_REASONING_OPTION_IDS = new Set([
+  "reasoningEffort",
+  "effort",
+  "thought_level",
+  "reasoning_effort",
+  "variant",
+]);
+
+/** The selected operator model's reasoning-effort option, as the settings screens offer it. */
+export function operatorReasoningChoice(
+  operator: OperatorSettings,
+  catalog: SettingsCapabilities["operator"],
+): { id: string; values: string[]; value: string } | undefined {
+  const model = catalog.providers
+    .find((provider) => provider.instance_id === operator.provider_instance_id)
+    ?.models.find((entry) => entry.id === operator.model);
+  const described = model?.options.find((option) => OPERATOR_REASONING_OPTION_IDS.has(option.id));
+  const id =
+    described?.id ??
+    operator.options.find((option) => OPERATOR_REASONING_OPTION_IDS.has(option.id))?.id;
+  if (!id) return undefined;
+  const current = operator.options.find((option) => option.id === id)?.value ?? described?.default;
+  const values = (described?.values ?? []).map(String);
+  const value = current === undefined ? values[0] : String(current);
+  // Keep the saved value selectable even if the catalog no longer offers it.
+  if (value !== undefined && !values.includes(value)) values.unshift(value);
+  return value === undefined ? undefined : { id, values, value };
+}
+
+/** Set one model option on an operator selection, keeping the others. */
+export function withOperatorOption(
+  operator: OperatorSettings,
+  id: string,
+  value: string,
+): OperatorSettings {
+  const options = operator.options.some((option) => option.id === id)
+    ? operator.options.map((option) => (option.id === id ? { id, value } : option))
+    : [...operator.options, { id, value }];
+  return { ...operator, options };
+}
 
 export const personaSummarySchema = z
   .object({

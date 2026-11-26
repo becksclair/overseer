@@ -8,8 +8,6 @@ The current settings document is:
 
 - `persona_id`: one ID from the daemon-advertised persona catalog;
 - OpenAI Realtime provider and model;
-- `audio.input.noise_reduction`: `null`, `near_field`, or `far_field`;
-- `audio.input.turn_detection`: either `server_vad` with threshold `0..1`, or `semantic_vad` with `low`, `medium`, `high`, or `auto` eagerness;
 - OpenCode operator thinking effort: `none`, `low`, `medium`, `high`, `xhigh`, or `max`.
 
 The selectable realtime models are `gpt-realtime-2.1` and `gpt-realtime-2.1-mini`. Persisted pre-settings sessions migrate with readable `gpt-realtime` snapshots, but that legacy model cannot be selected for new defaults. The strict allowlist is deliberate: the provider models endpoint proves account availability but does not publish the per-model audio capability metadata needed to validate arbitrary identifiers.
@@ -26,28 +24,25 @@ The provider contract was rechecked on 2026-07-28 against OpenAI's [Realtime cli
 
 Daemon defaults are a template for future voice sessions. Creating a session validates the current defaults and stores the complete snapshot in the same SQLite transaction as the new session and its exclusive OpenCode binding. Later default changes never mutate an existing session.
 
-Each stored document has a schema version and monotonically increasing revision. PATCH requests carry the expected revision and the complete resulting document; stale writers receive `revision_conflict` plus the current record. Arbitrary provider/model/effort identifiers, crossed VAD fields, and out-of-range thresholds are rejected rather than ignored or coerced.
+Each stored document has a schema version and monotonically increasing revision. PATCH requests carry the expected revision and the complete resulting document; stale writers receive `revision_conflict` plus the current record. Arbitrary provider/model/effort identifiers and unknown fields are rejected rather than ignored or coerced.
 
 Application semantics are fixed:
 
 - persona package, provider voices, realtime model, and operator effort are pinned when a new session and OpenCode thread are created;
 - explicit resume uses the exact recorded session snapshot and binding;
-- noise reduction and turn detection may change on the active OpenAI call through an absolute `session.update`;
-- the desired revision advances before the provider call, while the applied revision advances only after a matching `session.updated` acknowledgement;
-- a sideband reconnect resends the one pending absolute update to the same still-valid provider call;
-- rejection, timeout, stale connection epoch, mismatched call, or duplicate pending update fails closed and preserves desired/applied divergence plus a bounded structured error.
+- no setting changes on an active call. The GPT-Live voice model decides turn-taking itself and a Live session takes no noise-reduction, turn-detection or transcription setting, so the Realtime-era `audio.input.noise_reduction` and `audio.input.turn_detection` settings were removed; ledger schema 27 strips them from stored defaults and session snapshots.
 
 No setting is model-visible prompt content. Credentials, configuration content, and provider frames are not logged.
 
 ## Client behavior
 
-The desktop exposes all provider-native defaults and, while a call is active, a separate current-session audio form. It shows revision, pending, applied, conflict, and error state. Every select is presented through the shared Radix/shadcn-style control while retaining the existing native value/event bridge. The same settings surface includes a **Manage devices** row that opens the separate admin device panel; device enrollment/revocation does not become part of the versioned voice-settings document. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings and device-management responses.
+The desktop exposes the defaults and shows their revision, conflict, and error state. Every select is presented through the shared Radix/shadcn-style control while retaining the existing native value/event bridge. The same settings surface includes a **Manage devices** row that opens the separate admin device panel; device enrollment/revocation does not become part of the versioned voice-settings document. The control token stays in Electron's main process; the sandboxed renderer receives only parsed settings and device-management responses.
 
 The foreground Android client exposes the same four default controls from the shared capability contract over its authenticated Tailnet HTTPS connection. Its native bridge injects the Keystore-protected per-device credential without returning it to WebView JavaScript, parses structured daemon responses, and restricts commands to typed allowlisted operations. The same authenticated native boundary owns the control WebSocket and OpenAI signaling while the WebView owns foreground WebRTC media and the rendered controls.
 
 ## Acceptance evidence
 
-Deterministic coverage proves schema rejection, SQLite migration, atomic snapshot creation, optimistic concurrency, failure-state truth, exact model/audio mapping, all operator effort values, reconnect resend, and matching provider acknowledgement.
+Deterministic coverage proves schema rejection, SQLite migration, atomic snapshot creation, optimistic concurrency, exact model mapping, and all operator effort values.
 
 The retained 2026-07-28 live run additionally proved:
 
@@ -57,7 +52,7 @@ The retained 2026-07-28 live run additionally proved:
 4. the plugged Android debug client loaded the identical capabilities and round-tripped `gpt-realtime-2.1`, `medium`, near-field, and server VAD `0.6` through its UI;
 5. the Keystore credential, ADB forwards, temporary daemon/database/media/profile state, and both disposable OpenCode sessions were removed.
 
-The desktop portion is reproducible as `bun run spike:desktop-settings`. It builds the current desktop bundle before launching Electron, runs the embedded control and observation drivers against one temporary daemon/ledger, requires exact provider acknowledgement and persisted two-session/two-thread evidence, and removes both disposable OpenCode threads. Production Android settings are covered by the foreground Android hardware lane described in `docs/testing/android-openai-voice.md`.
+The desktop driver for that run was the in-app voice harness, since removed with the Realtime audio settings it exercised. Production Android settings are covered by the foreground Android hardware lane described in `docs/testing/android-openai-voice.md`.
 
 ## Deferred scope
 

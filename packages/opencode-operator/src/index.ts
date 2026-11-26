@@ -1,12 +1,15 @@
+/**
+ * Legacy OpenCode operator adapter. overseerd now uses `@overseer/t3-operator`; this package remains
+ * only for the OpenCode-era acceptance harnesses until they are ported or retired.
+ */
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 import {
   coordinatorWorkerReportSchema,
-  operatorThinkingEffortSchema,
   taskSteerTranscriptTailSchema,
   type CoordinatorWorkerReport,
   type TaskSteerTranscriptTail,
-  type VoiceSettings,
 } from "@overseer/protocol";
 
 export const OPERATOR_AGENT = "overseer" as const;
@@ -23,7 +26,9 @@ export const OPERATOR_PROFILES = {
   },
 } as const;
 export type OperatorProfile = keyof typeof OPERATOR_PROFILES;
-export type OperatorThinkingEffort = VoiceSettings["operator"]["thinking_effort"];
+export const OPERATOR_THINKING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+export type OperatorThinkingEffort = (typeof OPERATOR_THINKING_EFFORTS)[number];
+const operatorThinkingEffortSchema = z.enum(OPERATOR_THINKING_EFFORTS);
 export type OperatorModel = {
   providerID: (typeof OPERATOR_PROFILES)[OperatorProfile]["providerID"];
   modelID: (typeof OPERATOR_PROFILES)[OperatorProfile]["modelID"];

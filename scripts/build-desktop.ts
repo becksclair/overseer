@@ -25,6 +25,12 @@ export async function buildDesktopMainArtifacts(outputRootInput: string): Promis
     resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),
     resolve(outputRoot, "app-icon.png"),
   );
+  // macOS menu-bar glyph; Electron picks the @2x file and treats "Template" names as templates.
+  for (const suffix of ["", "@2x"])
+    await copyFile(
+      resolve(projectRoot, `assets/branding/overseer-trayTemplate${suffix}.png`),
+      resolve(outputRoot, `trayTemplate${suffix}.png`),
+    );
   run([
     "bun",
     "build",
@@ -65,7 +71,6 @@ export async function buildDesktopRendererArtifacts(
     "apps/desktop/src/desktop-app.ts",
     "apps/desktop/src/desktop-shell.tsx",
     "apps/desktop/src/bubble-app.ts",
-    "apps/desktop/src/spike-runner.ts",
     "apps/desktop/src/gemini-audio-worklet.ts",
     "--target=browser",
     `--outdir=${rendererOutputRoot}`,

@@ -10,6 +10,7 @@ import {
 } from "electron";
 import path from "node:path";
 import { createInputRegionController } from "electron-wayland-clickthrough";
+import { createMacInputRegionController } from "./macos-input-regions.ts";
 import { createVoiceBubbleHost } from "./voice-bubble-host.ts";
 import {
   parseVoiceBubblePresentation,
@@ -38,6 +39,8 @@ export function installVoiceBubble(options: {
     skipTaskbar: true,
     alwaysOnTop: true,
     focusable: false,
+    // A transparent macOS window would otherwise draw a shadow around its invisible bounds.
+    hasShadow: process.platform !== "darwin",
     icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "bubble-preload.cjs"),
@@ -47,6 +50,11 @@ export function installVoiceBubble(options: {
     },
   });
   bubbleWindow.setAlwaysOnTop(true, "floating");
+  if (process.platform === "darwin")
+    bubbleWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // On macOS the input-region controller owns mouse handling. Showing an already-visible window
+  // emits no "show" for it to re-apply on, so a show must not reset click-through behind its back.
+  const resetMouseOnShow = process.platform !== "darwin";
   const host = createVoiceBubbleHost(
     {
       hide: () => {
@@ -58,18 +66,22 @@ export function installVoiceBubble(options: {
       setBounds: (bounds) => bubbleWindow.setBounds(bounds),
       setFocusable: (focusable) => bubbleWindow.setFocusable(focusable),
       show: () => {
-        bubbleWindow.setIgnoreMouseEvents(false);
+        if (resetMouseOnShow) bubbleWindow.setIgnoreMouseEvents(false);
         bubbleWindow.setOpacity(1);
         bubbleWindow.show();
         bubbleWindow.focus();
       },
       showInactive: () => {
-        bubbleWindow.setIgnoreMouseEvents(false);
+        if (resetMouseOnShow) bubbleWindow.setIgnoreMouseEvents(false);
         bubbleWindow.setOpacity(1);
         bubbleWindow.showInactive();
       },
     },
-    createInputRegionController(bubbleWindow),
+    process.platform === "darwin"
+      ? createMacInputRegionController(bubbleWindow, {
+          cursor: () => screen.getCursorScreenPoint(),
+        })
+      : createInputRegionController(bubbleWindow),
   );
   let presentationEpoch = 0;
   let presentation: Omit<VoiceBubblePresentation, "epoch"> = {
@@ -92,7 +104,13 @@ export function installVoiceBubble(options: {
 
   const trayIcon = nativeImage.createFromPath(path.join(bundleRoot, "app-icon.png"));
   if (trayIcon.isEmpty()) throw new Error("Overseer tray icon is unavailable");
-  const tray = new Tray(trayIcon.resize({ width: 22, height: 22 }));
+  // macOS menu-bar icons are monochrome template images (ring glyph, 18 pt with @2x).
+  const menuBarIcon =
+    process.platform === "darwin"
+      ? nativeImage.createFromPath(path.join(bundleRoot, "trayTemplate.png"))
+      : trayIcon.resize({ width: 22, height: 22 });
+  if (menuBarIcon.isEmpty()) throw new Error("Overseer menu-bar icon is unavailable");
+  const tray = new Tray(menuBarIcon);
   tray.setToolTip("Overseer voice");
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -131,6 +149,8 @@ export function installVoiceBubble(options: {
     ]),
   );
   tray.on("click", () => showDesktopWindow(desktopWindow));
+  // Clicking the Dock icon reopens a window that was closed to the menu bar.
+  app.on("activate", () => showDesktopWindow(desktopWindow));
 
   let blurTimer: ReturnType<typeof setTimeout> | undefined;
   const syncFocus = (focused: boolean) => {
@@ -236,10 +256,8 @@ export function installVoiceBubble(options: {
     bubbleWindow.setOpacity(0);
     bubbleWindow.setIgnoreMouseEvents(true);
     bubbleWindow.showInactive();
-    if (!process.argv.includes("--spike") && !process.argv.includes("--voice-harness")) {
-      desktopWindow.show();
-      desktopWindow.focus();
-    }
+    desktopWindow.show();
+    desktopWindow.focus();
     sendPresentation();
   });
   if (options.developmentUrl) void bubbleWindow.loadURL(options.developmentUrl);

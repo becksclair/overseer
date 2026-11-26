@@ -1,0 +1,136 @@
+/**
+ * Build and sign Overseer.app for macOS.
+ *
+ * Assembles the app from Electron's own macOS bundle plus the built desktop payload, sets its
+ * identity (name, bundle id, version, icon, microphone usage text), and signs it. Signing uses
+ * OVERSEER_MAC_SIGNING_IDENTITY when set, else the keychain's first "Developer ID Application" or,
+ * failing that, "Apple Development" (free account) identity, else an ad-hoc signature. A real
+ * identity keeps macOS privacy grants such as microphone access across rebuilds; ad-hoc does not.
+ *
+ * Usage: bun run release:mac [--output dist/mac]
+ */
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { buildDesktopArtifacts } from "./build-desktop.ts";
+
+const projectRoot = resolve(import.meta.dir, "..");
+const BUNDLE_ID = "com.heliasar.overseer";
+const MICROPHONE_USAGE = "Overseer listens to you while a voice session is running.";
+
+function run(command: string[], options: { quiet?: boolean } = {}): string {
+  const result = Bun.spawnSync(command, {
+    cwd: projectRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (!result.success)
+    throw new Error(
+      `${command.join(" ")} failed (${result.exitCode}): ${result.stderr.toString().trim()}`,
+    );
+  const output = result.stdout.toString();
+  if (!options.quiet && output.trim()) console.log(output.trim());
+  return output;
+}
+
+/** Pick the signing identity: explicit, else a keychain code-signing identity, else ad-hoc. */
+export function chooseSigningIdentity(
+  explicit: string | undefined,
+  identities: string,
+): { identity: string; label: string } {
+  if (explicit) return { identity: explicit, label: explicit };
+  for (const kind of ["Developer ID Application", "Apple Development"]) {
+    // Sign by fingerprint, so a renewed certificate with the same name is never ambiguous.
+    const match = identities.match(new RegExp(`\\b([0-9A-F]{40}) "(${kind}: [^"]+)"`));
+    if (match?.[1] && match[2]) return { identity: match[1], label: match[2] };
+  }
+  return { identity: "-", label: "ad-hoc (no code-signing identity in the keychain)" };
+}
+
+async function electronApp(): Promise<string> {
+  const electron = (await import(
+    resolve(projectRoot, "apps/desktop/node_modules/electron/index.js")
+  )) as { default: string };
+  // index.js resolves to .../Electron.app/Contents/MacOS/Electron and downloads it if missing.
+  return resolve(electron.default, "../../..");
+}
+
+async function writeIcon(appRoot: string): Promise<void> {
+  const iconset = join(appRoot, "..", "Overseer.iconset");
+  await rm(iconset, { recursive: true, force: true });
+  await mkdir(iconset);
+  const source = resolve(projectRoot, "assets/branding/overseer-orb-icon.png");
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const pixels = size * scale;
+      const name = scale === 1 ? `icon_${size}x${size}.png` : `icon_${size}x${size}@2x.png`;
+      run(["sips", "-z", String(pixels), String(pixels), source, "--out", join(iconset, name)], {
+        quiet: true,
+      });
+    }
+  }
+  run(["iconutil", "-c", "icns", iconset, "-o", join(appRoot, "Contents/Resources/overseer.icns")]);
+  await rm(iconset, { recursive: true, force: true });
+}
+
+export async function buildMacApp(outputRoot: string): Promise<string> {
+  if (process.platform !== "darwin") throw new Error("Overseer.app can only be built on macOS");
+  const version = (
+    JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8")) as {
+      version: string;
+    }
+  ).version;
+  const appRoot = join(outputRoot, "Overseer.app");
+  await rm(appRoot, { recursive: true, force: true });
+  await mkdir(outputRoot, { recursive: true });
+  // ditto keeps the framework symlinks and extended attributes intact.
+  run(["ditto", await electronApp(), appRoot]);
+
+  // Desktop payload, laid out like apps/desktop: package.json, the two pages, and dist/.
+  const payload = join(appRoot, "Contents/Resources/app");
+  await mkdir(payload, { recursive: true });
+  await buildDesktopArtifacts({ outputRoot: join(payload, "dist") });
+  for (const page of ["renderer.html", "bubble.html"])
+    await cp(join(projectRoot, "apps/desktop", page), join(payload, page));
+  await writeFile(
+    join(payload, "package.json"),
+    `${JSON.stringify({ name: "overseer", productName: "Overseer", version, main: "dist/main.cjs" }, null, 2)}\n`,
+  );
+
+  // Identity: rename the executable and set what macOS shows and asks permission for.
+  const contents = join(appRoot, "Contents");
+  run(["mv", join(contents, "MacOS/Electron"), join(contents, "MacOS/Overseer")]);
+  await writeIcon(appRoot);
+  const plist = join(contents, "Info.plist");
+  for (const [key, value] of [
+    ["CFBundleExecutable", "Overseer"],
+    ["CFBundleName", "Overseer"],
+    ["CFBundleDisplayName", "Overseer"],
+    ["CFBundleIdentifier", BUNDLE_ID],
+    ["CFBundleShortVersionString", version],
+    ["CFBundleVersion", version],
+    ["CFBundleIconFile", "overseer.icns"],
+    ["NSMicrophoneUsageDescription", MICROPHONE_USAGE],
+  ] as const)
+    run(["plutil", "-replace", key, "-string", value, plist], { quiet: true });
+  await rm(join(contents, "Resources/electron.icns"), { force: true });
+
+  const { identity, label } = chooseSigningIdentity(
+    process.env.OVERSEER_MAC_SIGNING_IDENTITY,
+    run(["security", "find-identity", "-v", "-p", "codesigning"], { quiet: true }),
+  );
+  console.log(`Signing with ${label}`);
+  run(["codesign", "--force", "--deep", "--sign", identity, appRoot], { quiet: true });
+  run(["codesign", "--verify", "--deep", "--strict", appRoot], { quiet: true });
+
+  const archive = join(outputRoot, `Overseer-${version}-mac-${process.arch}.zip`);
+  await rm(archive, { force: true });
+  run(["ditto", "-c", "-k", "--keepParent", appRoot, archive]);
+  console.log(`Built ${appRoot}\nArchived ${archive}`);
+  return appRoot;
+}
+
+if (import.meta.main) {
+  const index = process.argv.indexOf("--output");
+  const output = index >= 0 ? process.argv[index + 1] : undefined;
+  await buildMacApp(resolve(projectRoot, output ?? "dist/mac"));
+}

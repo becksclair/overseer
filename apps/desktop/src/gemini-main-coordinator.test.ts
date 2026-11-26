@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import type {
   GeminiLiveSocket,
   GeminiSocketCloseEvent,
@@ -130,7 +131,7 @@ async function start(value: ReturnType<typeof fixture>) {
   return socket as FakeSocket;
 }
 
-describe("DesktopGeminiCoordinator", () => {
+describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiCoordinator", () => {
   test("stages, deduplicates, consumes, and fences context delivery", () => {
     const stage = new GeminiContextSnapshotStage();
     const identity = { sessionId: "voice", connectionEpoch: 1 };

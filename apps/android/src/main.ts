@@ -9,7 +9,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  operatorReasoningChoice,
   settingsCapabilitiesSchema,
+  withOperatorOption,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -59,7 +61,6 @@ import {
   setSelectedSessionRecord,
   type AndroidSessionCatalogState,
 } from "./session-catalog.ts";
-import { openAiRecoveredResultEvents, openAiTerminalResultWasSpoken } from "./openai-recovery.ts";
 import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
@@ -75,7 +76,7 @@ import {
 } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
-import { OpenAiTurnOrchestrator } from "@overseer/provider-openai";
+import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import { VoiceOrb, type VoiceOrbActivity } from "@overseer/ui";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
@@ -259,7 +260,7 @@ const acceptanceOpenAiOracle = {
   internalArchitectureLeaked: false,
   terminalResultSpoken: false,
 };
-let openAiTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
+let liveSpeaking: LiveSpeakingState | undefined;
 let acceptanceOpenAiMaxAmplitude = 0;
 let activeTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
@@ -267,16 +268,11 @@ let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefine
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let voiceNativePlaybackActive = false;
-let voiceNativePlaybackResponseId: string | undefined;
-let voiceNativeAwaitingCancel = false;
-let voiceNativeCancelTimer: ReturnType<typeof setTimeout> | undefined;
-let voiceNativePendingPlaybackText: string | undefined;
 let voiceNativePlaybackTurn: string | undefined;
 let sessionReadyResolve: ((identity: OwningClientSession) => void) | undefined;
 let sessionReadyReject: ((error: Error) => void) | undefined;
 let controlSerial: Promise<unknown> = Promise.resolve();
 const commandReceipts = new AndroidCommandReceipts();
-let heardUtterances = 0;
 const voiceStartup = new VoiceStartupFence();
 const pendingMedia = new PendingCleanup();
 const renderedLateOutcomeDeliveries = new Set<string>();
@@ -295,10 +291,6 @@ function clearVoiceNative() {
   voiceNativeState = clearVoiceNativeState();
   voiceNativeSpeechEpoch = 0;
   voiceNativePlaybackActive = false;
-  voiceNativePlaybackResponseId = undefined;
-  voiceNativeAwaitingCancel = false;
-  voiceNativePendingPlaybackText = undefined;
-  if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
   voiceNativePlaybackTurn = undefined;
   voiceNativeDraft.hidden = true;
   voiceNativeDraftQuestion.hidden = true;
@@ -364,7 +356,6 @@ function receiveVoiceNativeDraft(input: unknown) {
   voiceNativeState = receiveVoiceNativePending(voiceNativeState, parsed);
   renderVoiceNativeDraft();
   voiceNativePlaybackActive = true;
-  voiceNativePlaybackResponseId = undefined;
   voiceNativePlaybackTurn = undefined;
   const draft = voiceNativeState.pending?.draft;
   const spoken =
@@ -375,46 +366,16 @@ function receiveVoiceNativeDraft(input: unknown) {
     voiceNativePlaybackTurn = geminiHost?.sendText(
       `Draft: ${spoken}. Say confirm ${parsed.kind === "question" ? "answer" : "approval"}, change answer, or cancel.`,
     );
-  else if (realtime?.readyState === "open") {
-    // Serialize draft playback into an owned provider slot before requesting its
-    // response; any subsequent response.created is for this draft request.
-    realtime.send(JSON.stringify({ type: "response.cancel" }));
-    realtime.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
-    voiceNativeAwaitingCancel = true;
-    voiceNativePendingPlaybackText = `Read this draft aloud: ${spoken}`;
-    voiceNativeCancelTimer = setTimeout(() => clearVoiceNative(), 8_000);
-    return;
-  }
-}
-
-function startVoiceNativeOpenAiPlayback(text: string) {
-  if (!realtime || realtime.readyState !== "open") return;
-  realtime.send(
-    JSON.stringify({
-      type: "conversation.item.create",
-      item: {
-        type: "message",
-        role: "user",
-        content: [{ type: "input_text", text }],
-      },
-    }),
-  );
-  realtime.send(
-    JSON.stringify({
-      type: "response.create",
-      response: { output_modalities: ["audio"] },
-    }),
-  );
+  else if (realtime?.readyState === "open")
+    realtime.send(
+      JSON.stringify(liveAppendEvent("commentary", `Read this draft aloud: ${spoken}`)),
+    );
 }
 
 function speakRecoveredOpenAiResult(information: string) {
   if (activeProvider !== "openai" || !identity || !realtime || realtime.readyState !== "open")
     return false;
-  for (const event of openAiRecoveredResultEvents(information, {
-    voiceSessionId: identity.sessionId,
-    connectionEpoch: identity.connectionEpoch,
-  }))
-    realtime.send(JSON.stringify(event));
+  realtime.send(JSON.stringify(liveAppendEvent("commentary", information)));
   return true;
 }
 
@@ -479,17 +440,8 @@ const deliveryController = createOwningClientDeliveryController({
     workStatusLabel.textContent = voiceWorkStatusLabel(status);
     workStatusLabel.hidden = status === undefined;
   },
-  onProgress: (update) => {
-    openAiTurnOrchestrator?.presentProgress({
-      voiceSessionId: update.voiceSessionId,
-      connectionEpoch: update.connectionEpoch,
-      taskId: update.taskId,
-      sourceSequence: update.sourceSequence,
-      phase: "execution",
-      activity: "working",
-      evidence: "verified_activity",
-    });
-  },
+  // The daemon keeps the voice model aware of long-running work; nothing to say from here.
+  onProgress: () => {},
   onContextSnapshot: (delivery) => {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
     if (
@@ -1084,12 +1036,13 @@ function handleEvent(event: EventEnvelope) {
   switch (event.type) {
     case "UserTurnFinal":
       entry("You", event.payload.text);
+      // A spoken turn may confirm or change a pending voice draft.
+      if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
       break;
     case "AssistantTurnFinal":
       entry("Overseer", event.payload.text, "assistant");
       break;
     case "TaskAccepted":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskStarted(event.taskId);
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
       entry("Operator", event.payload.title ?? "Working on it", "operator");
@@ -1111,19 +1064,16 @@ function handleEvent(event: EventEnvelope) {
       approval.hidden = false;
       break;
     case "TaskCompleted":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Completed", event.payload.summary ?? "Done", "operator");
       clearTask(event.taskId);
       void refreshCatalog().catch(() => undefined);
       break;
     case "TaskFailed":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Failed", event.payload.message, "error");
       clearTask(event.taskId);
       void refreshCatalog().catch(() => undefined);
       break;
     case "TaskCancelled":
-      if (event.taskId) openAiTurnOrchestrator?.noteTaskEnded(event.taskId);
       entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
       clearTask(event.taskId);
       void refreshCatalog().catch(() => undefined);
@@ -1190,6 +1140,8 @@ async function onControlMessage(raw: string) {
       typeof recoveryError?.message === "string" ? recoveryError.message : "Control request failed",
     );
     rejectPendingLateOutcomeRequests(failure.message);
+    // An error before the session frame is the daemon refusing the start or resume itself.
+    if (!identity) sessionReadyReject?.(failure);
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
     if (
@@ -1253,7 +1205,7 @@ async function startMedia(
   let nextPeer: RTCPeerConnection | undefined;
   let nextRealtime: RTCDataChannel | undefined;
   let nextRemoteAudio: HTMLAudioElement | undefined;
-  let nextTurnOrchestrator: OpenAiTurnOrchestrator | undefined;
+  let nextSpeaking: LiveSpeakingState | undefined;
   const acceptanceSendOnly =
     import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1";
   const acceptanceMediaStages: Array<{
@@ -1279,9 +1231,8 @@ async function startMedia(
     });
   };
   const cleanup = async () => {
-    if (openAiTurnOrchestrator === nextTurnOrchestrator) openAiTurnOrchestrator = undefined;
-    nextTurnOrchestrator?.close();
-    nextTurnOrchestrator = undefined;
+    nextSpeaking?.close();
+    if (liveSpeaking === nextSpeaking) liveSpeaking = undefined;
     nextRealtime?.close();
     nextRealtime = undefined;
     nextPeer?.close();
@@ -1326,29 +1277,10 @@ async function startMedia(
     nextAudioContext.createMediaStreamSource(nextMicrophone).connect(nextAnalyser);
     nextPeer = new RTCPeerConnection();
     nextRealtime = nextPeer.createDataChannel("oai-events");
-    nextTurnOrchestrator = new OpenAiTurnOrchestrator({
-      voiceSessionId: current.sessionId,
-      connectionEpoch: current.connectionEpoch,
-      send: (event) => {
-        if (nextRealtime?.readyState !== "open") return false;
-        nextRealtime.send(JSON.stringify(event));
-        return true;
-      },
-      activeTask: () => activeTaskId !== undefined,
-      onTransition: (transition) => {
-        if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO !== "1") return;
-        if (transition === "acknowledgement_audio_nonempty") {
-          acceptanceOpenAiOracle.acknowledgementAudioNonEmpty = true;
-          acceptanceOpenAiOracle.acknowledgementCount += 1;
-        } else if (transition === "acknowledgement_playback_completed") {
-          acceptanceOpenAiOracle.acknowledgementPlaybackCompleted = true;
-        } else if (transition === "execution_response_requested") {
-          acceptanceOpenAiOracle.executionRequestedAfterPlayback =
-            acceptanceOpenAiOracle.acknowledgementPlaybackCompleted;
-        }
-      },
-    });
-    openAiTurnOrchestrator = nextTurnOrchestrator;
+    nextSpeaking = new LiveSpeakingState((speaking) =>
+      setActivity(speaking ? "speaking" : "listening"),
+    );
+    liveSpeaking = nextSpeaking;
     recordAcceptanceMediaStage("peer-created");
     nextRealtime.addEventListener("open", () => {
       connection.textContent = "Connected";
@@ -1356,86 +1288,15 @@ async function startMedia(
     });
     nextRealtime.addEventListener("message", (event) => {
       try {
-        const value = JSON.parse(String(event.data)) as {
-          type?: string;
-          transcript?: unknown;
-          response?: unknown;
-        };
+        const value = JSON.parse(String(event.data)) as Record<string, unknown>;
         if (
           import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
           typeof value.type === "string" &&
           acceptanceProviderEvents.length < 256
         )
           acceptanceProviderEvents.push(value.type);
-        if (
-          import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
-          value.type === "response.output_audio_transcript.done" &&
-          typeof value.transcript === "string"
-        ) {
-          const normalized = value.transcript.toLowerCase();
-          if (/\b(?:backend|operator|handoff)\b/.test(normalized))
-            acceptanceOpenAiOracle.internalArchitectureLeaked = true;
-          if (openAiTerminalResultWasSpoken(value.transcript))
-            acceptanceOpenAiOracle.terminalResultSpoken = true;
-        }
-        if (value.type === "input_audio_buffer.speech_started") setActivity("listening");
-        else if (value.type === "input_audio_buffer.speech_stopped") {
-          heardUtterances += 1;
-          connection.textContent = `Connected · ${heardUtterances} heard`;
-        } else if (value.type === "response.created") {
-          setActivity("thinking");
-          const response = value.response as { id?: unknown } | undefined;
-          voiceNativePlaybackResponseId =
-            typeof response?.id === "string" ? response.id : undefined;
-        } else if (value.type?.includes("audio.delta")) setActivity("speaking");
-        else if (value.type === "response.done") setActivity("listening");
-        if (value.type === "input_audio_buffer.speech_started") {
-          voiceNativeSpeechEpoch += 1;
-          voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
-        }
-        nextTurnOrchestrator?.handle(value);
-        if (value.type === "input_audio_buffer.speech_started")
-          nextTurnOrchestrator?.noteSpeechStarted();
-        if (value.type === "input_audio_buffer.speech_stopped")
-          nextTurnOrchestrator?.noteSpeechStopped();
-        if (
-          value.type === "conversation.item.input_audio_transcription.completed" &&
-          typeof value.transcript === "string"
-        )
-          handleVoiceNativeInput(value.transcript);
-        const doneResponse = value.response as { id?: unknown; status?: unknown } | undefined;
-        if (
-          value.type === "response.done" &&
-          voiceNativeAwaitingCancel &&
-          (doneResponse?.status === "cancelled" || doneResponse?.status === "failed")
-        ) {
-          voiceNativeAwaitingCancel = false;
-          if (voiceNativeCancelTimer) clearTimeout(voiceNativeCancelTimer);
-          const text = voiceNativePendingPlaybackText;
-          voiceNativePendingPlaybackText = undefined;
-          if (text) startVoiceNativeOpenAiPlayback(text);
-          return;
-        }
-        if (
-          value.type === "response.done" &&
-          voiceNativePlaybackActive &&
-          typeof doneResponse?.id === "string" &&
-          doneResponse.id === voiceNativePlaybackResponseId &&
-          doneResponse.status === "completed"
-        ) {
-          voiceNativePlaybackActive = false;
-          voiceNativeState = markVoiceNativePlaybackEnded(
-            voiceNativeState,
-            ++voiceNativeSpeechEpoch,
-          );
-          renderVoiceNativeDraft();
-        }
-        if (value.type === "error") {
-          voiceNativePlaybackActive = false;
-          voiceNativePlaybackResponseId = undefined;
-          voiceNativeState = clearVoiceNativeState();
-          renderVoiceNativeDraft();
-        }
+        // The transcript arrives through the control session; here only speaking state matters.
+        nextSpeaking?.handle(value);
       } catch {
         /* provider diagnostics stay outside the UI */
       }
@@ -1857,7 +1718,6 @@ async function startVoice(
   if (activeProvider !== "openai" && activeProvider !== "gemini")
     throw new Error("Invalid provider");
   providerChoice.hidden = true;
-  heardUtterances = 0;
   try {
     const ready = waitForSession();
     await Native.connectControl({
@@ -2266,8 +2126,20 @@ function showError(error: unknown) {
   setResult(code ? `${message} (${code})` : message);
 }
 
+/** Offers Gemini Live for new sessions only when overseerd lists it as a realtime provider. */
+function offerProviders(providers: SettingsCapabilities["realtime"]["providers"]) {
+  const gemini = newProvider.querySelector('option[value="gemini"]');
+  if (providers.some((name) => name === "gemini")) {
+    if (!gemini) newProvider.add(new Option("Gemini Live", "gemini"));
+  } else {
+    gemini?.remove();
+    newProvider.value = "openai";
+  }
+}
+
 async function loadSettings() {
   const capabilities = settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities());
+  offerProviders(capabilities.realtime.providers);
   let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
   const root = $("#settings");
   const render = () => {
@@ -2299,16 +2171,11 @@ async function loadSettings() {
         ),
       );
     const effort = document.createElement("select");
-    capabilities.operator.thinking_effort.forEach((item) =>
-      effort.add(
-        new Option(
-          item,
-          item,
-          item === defaults.settings.operator.thinking_effort,
-          item === defaults.settings.operator.thinking_effort,
-        ),
-      ),
+    const reasoning = operatorReasoningChoice(defaults.settings.operator, capabilities.operator);
+    reasoning?.values.forEach((item) =>
+      effort.add(new Option(item, item, item === reasoning.value, item === reasoning.value)),
     );
+    effort.disabled = !reasoning;
     form.append(
       labelled("Persona", persona),
       labelled("Realtime model", model),
@@ -2330,9 +2197,9 @@ async function loadSettings() {
               ...defaults.settings.realtime,
               model: model.value as VoiceSettings["realtime"]["model"],
             },
-            operator: {
-              thinking_effort: effort.value as VoiceSettings["operator"]["thinking_effort"],
-            },
+            operator: reasoning
+              ? withOperatorOption(defaults.settings.operator, reasoning.id, effort.value)
+              : defaults.settings.operator,
           },
         }),
       );
@@ -2434,7 +2301,8 @@ chatDrawerToggle.addEventListener("click", (event) => {
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else if (realtime?.readyState === "open")
-    realtime.send(JSON.stringify({ type: "response.cancel" }));
+    // A Live call has no stop command; an appended instruction cuts the speech short.
+    realtime.send(JSON.stringify(liveAppendEvent("instructions", "Stop speaking now and listen.")));
 });
 cancelButton.addEventListener("click", () => {
   if (activeTaskId)

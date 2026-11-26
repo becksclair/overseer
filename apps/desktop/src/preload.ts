@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("overseer", {
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),
+    microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
   },
   service: {
     health: () => ipcRenderer.invoke("service-health"),
@@ -48,9 +49,6 @@ contextBridge.exposeInMainWorld("overseer", {
     capabilities: () => ipcRenderer.invoke("settings-capabilities"),
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),
     updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
-    session: (sessionId: string) => ipcRenderer.invoke("settings-session-get", sessionId),
-    updateSession: (sessionId: string, body: unknown) =>
-      ipcRenderer.invoke("settings-session-patch", sessionId, body),
   },
   devices: {
     issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),

@@ -21,8 +21,6 @@ describe("Electron TypeScript artifact boundary", () => {
       expect(
         (await readFile(join(temporary, "bubble-preload.cjs"), "utf8")).length,
       ).toBeGreaterThan(0);
-      const emittedMain = await readFile(mainArtifact, "utf8");
-      expect(emittedMain).toContain('productionCodingLease && bootstrap.mode === "start"');
 
       const modules = join(temporary, "modules");
       const electron = join(modules, "electron");

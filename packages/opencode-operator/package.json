@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@opencode-ai/sdk": "1.18.10",
-    "@overseer/protocol": "workspace:*"
+    "@overseer/protocol": "workspace:*",
+    "zod": "4.4.3"
   }
 }

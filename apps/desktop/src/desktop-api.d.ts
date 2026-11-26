@@ -38,7 +38,12 @@ interface Window {
       sdp: string,
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
-    voice: { provider(): Promise<VoiceProvider> };
+    voice: {
+      provider(): Promise<VoiceProvider>;
+      microphoneAccess(): Promise<
+        { granted: true; synthetic?: boolean } | { granted: false; reason: string }
+      >;
+    };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {
       enter(epoch: number): Promise<Availability>;
@@ -74,8 +79,6 @@ interface Window {
       capabilities(): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
-      session(sessionId: string): Promise<SettingsResponse>;
-      updateSession(sessionId: string, body: unknown): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;
@@ -112,5 +115,4 @@ interface Window {
       onStatus(listener: (message: string) => void): () => void;
     };
   };
-  runSpike(): Promise<unknown>;
 }

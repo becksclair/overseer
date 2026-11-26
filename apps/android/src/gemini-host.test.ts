@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import type { GeminiLiveSocket } from "@overseer/provider-gemini";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 
@@ -82,7 +83,7 @@ const audioFrame = (data: string) => ({
   },
 });
 
-describe("AndroidGeminiHost", () => {
+describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
   test("starts fresh without client history", async () => {
     const value = fixtureWithHistory([]);
     const promise = value.host.start();

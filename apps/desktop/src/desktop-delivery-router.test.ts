@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type { ClientDelivery } from "@overseer/protocol";
+import { geminiEnabled, type ClientDelivery } from "@overseer/protocol";
 import { desktopDeliveryRoute, forwardStagedDesktopDelivery } from "./desktop-delivery-router.ts";
+
+/** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
+const geminiTest = test.skipIf(!geminiEnabled(process.env));
 
 function delivery(kind: ClientDelivery["payload"]["kind"]): ClientDelivery {
   return { payload: { kind } } as ClientDelivery;
@@ -13,7 +16,7 @@ describe("desktop owning-client delivery router", () => {
     expect(desktopDeliveryRoute(delivery("context_snapshot"))).toBe("context");
   });
 
-  test("releases a staged Gemini session before its context delivery exactly once", () => {
+  geminiTest("releases a staged Gemini session before its context delivery exactly once", () => {
     const sent: string[] = [];
     let pendingGeminiSessionRaw: string | undefined = "session";
     forwardStagedDesktopDelivery({
@@ -40,7 +43,7 @@ describe("desktop owning-client delivery router", () => {
     expect(sent).toEqual(["session", "context", "receipt"]);
   });
 
-  test("does not release a pending Gemini session without staged context", () => {
+  geminiTest("does not release a pending Gemini session without staged context", () => {
     const sent: string[] = [];
     let cleared = false;
     forwardStagedDesktopDelivery({
@@ -56,24 +59,27 @@ describe("desktop owning-client delivery router", () => {
     expect(cleared).toBeFalse();
   });
 
-  test("preserves the pending session and withholds delivery when session forwarding fails", () => {
-    const sent: string[] = [];
-    let cleared = false;
-    expect(() =>
-      forwardStagedDesktopDelivery({
-        deliveryRaw: "context",
-        contextStaged: true,
-        pendingGeminiSessionRaw: "session",
-        send: (raw) => {
-          sent.push(raw);
-          if (raw === "session") throw new Error("renderer unavailable");
-        },
-        clearPendingGeminiSession: () => {
-          cleared = true;
-        },
-      }),
-    ).toThrow("renderer unavailable");
-    expect(sent).toEqual(["session"]);
-    expect(cleared).toBeFalse();
-  });
+  geminiTest(
+    "preserves the pending session and withholds delivery when session forwarding fails",
+    () => {
+      const sent: string[] = [];
+      let cleared = false;
+      expect(() =>
+        forwardStagedDesktopDelivery({
+          deliveryRaw: "context",
+          contextStaged: true,
+          pendingGeminiSessionRaw: "session",
+          send: (raw) => {
+            sent.push(raw);
+            if (raw === "session") throw new Error("renderer unavailable");
+          },
+          clearPendingGeminiSession: () => {
+            cleared = true;
+          },
+        }),
+      ).toThrow("renderer unavailable");
+      expect(sent).toEqual(["session"]);
+      expect(cleared).toBeFalse();
+    },
+  );
 });

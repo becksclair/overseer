@@ -4,6 +4,8 @@ import {
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
   DEFAULT_VOICE_SETTINGS,
+  geminiEnabled,
+  operatorReasoningChoice,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
   defaultSettingsRecordSchema,
@@ -412,7 +414,14 @@ describe("session catalog contract", () => {
   });
 });
 
-describe("Gemini normalized control contract", () => {
+test("turns Gemini on only for OVERSEER_ENABLE_GEMINI=1", () => {
+  expect(geminiEnabled({})).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "0" })).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "true" })).toBe(false);
+  expect(geminiEnabled({ OVERSEER_ENABLE_GEMINI: "1" })).toBe(true);
+});
+
+describe.skipIf(!geminiEnabled(process.env))("Gemini normalized control contract", () => {
   test("accepts bounded lifecycle/tool messages and rejects provider payload leakage", () => {
     expect(
       parseGeminiControlClientMessage({
@@ -1326,30 +1335,13 @@ describe("confirmed deletion protocol", () => {
 });
 
 describe("voice settings contract", () => {
-  test("accepts the provider-native default and both turn-detection shapes", () => {
+  test("accepts the provider-native default", () => {
     expect(selectableVoiceSettingsSchema.parse(DEFAULT_VOICE_SETTINGS)).toEqual(
       DEFAULT_VOICE_SETTINGS,
     );
-    expect(
-      selectableVoiceSettingsSchema.parse({
-        ...DEFAULT_VOICE_SETTINGS,
-        realtime: {
-          ...DEFAULT_VOICE_SETTINGS.realtime,
-          audio: {
-            input: {
-              noise_reduction: { type: "far_field" },
-              turn_detection: { type: "semantic_vad", eagerness: "high" },
-            },
-          },
-        },
-      }).realtime.audio.input,
-    ).toEqual({
-      noise_reduction: { type: "far_field" },
-      turn_detection: { type: "semantic_vad", eagerness: "high" },
-    });
   });
 
-  test("rejects crossed VAD fields, out-of-range thresholds, and arbitrary identifiers", () => {
+  test("rejects arbitrary identifiers and the removed Realtime audio settings", () => {
     for (const settings of [
       {
         ...DEFAULT_VOICE_SETTINGS,
@@ -1360,18 +1352,24 @@ describe("voice settings contract", () => {
       },
       {
         ...DEFAULT_VOICE_SETTINGS,
-        operator: { thinking_effort: "ultra" },
+        operator: { thinking_effort: "low" },
       },
       {
         ...DEFAULT_VOICE_SETTINGS,
-        realtime: {
-          ...DEFAULT_VOICE_SETTINGS.realtime,
-          audio: {
-            input: {
-              noise_reduction: null,
-              turn_detection: { type: "server_vad", threshold: 1.1 },
-            },
-          },
+        operator: { ...DEFAULT_VOICE_SETTINGS.operator, provider_instance_id: "has spaces" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: { ...DEFAULT_VOICE_SETTINGS.operator, runtime_mode: "approval-required" },
+      },
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        operator: {
+          ...DEFAULT_VOICE_SETTINGS.operator,
+          options: [
+            { id: "reasoningEffort", value: "low" },
+            { id: "reasoningEffort", value: "high" },
+          ],
         },
       },
       {
@@ -1381,11 +1379,7 @@ describe("voice settings contract", () => {
           audio: {
             input: {
               noise_reduction: null,
-              turn_detection: {
-                type: "semantic_vad",
-                eagerness: "low",
-                threshold: 0.5,
-              },
+              turn_detection: { type: "server_vad", threshold: 0.5 },
             },
           },
         },
@@ -1412,5 +1406,35 @@ describe("voice settings contract", () => {
         settings: DEFAULT_VOICE_SETTINGS,
       }),
     ).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
+  });
+});
+
+describe("operator reasoning choice", () => {
+  test("keeps a saved effort selectable when the catalog no longer offers it", () => {
+    const choice = operatorReasoningChoice(
+      { ...DEFAULT_VOICE_SETTINGS.operator, options: [{ id: "reasoningEffort", value: "max" }] },
+      {
+        runtime_modes: ["full-access", "auto-accept-edits"],
+        available: true,
+        providers: [
+          {
+            instance_id: "codex",
+            display_name: "Codex",
+            models: [
+              {
+                id: "gpt-6.1-terra",
+                label: "Terra",
+                options: [{ id: "reasoningEffort", values: ["low", "medium"] }],
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(choice).toEqual({
+      id: "reasoningEffort",
+      values: ["max", "low", "medium"],
+      value: "max",
+    });
   });
 });
