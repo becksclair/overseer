@@ -79,8 +79,6 @@ interface Window {
       capabilities(): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
-      session(sessionId: string): Promise<SettingsResponse>;
-      updateSession(sessionId: string, body: unknown): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;
@@ -117,5 +115,4 @@ interface Window {
       onStatus(listener: (message: string) => void): () => void;
     };
   };
-  runSpike(): Promise<unknown>;
 }

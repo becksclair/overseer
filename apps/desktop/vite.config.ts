@@ -25,8 +25,7 @@ function desktopHtmlEntries(webSocketSource: string): Plugin {
           .replace(/\s*<link rel="stylesheet" href="\.\/dist\/desktop-shell\.css" \/>/, "")
           .replace(/\s*<link rel="stylesheet" href="\.\/dist\/desktop-app\.css" \/>/, "")
           .replace("./dist/desktop-shell.js", "/src/desktop-shell.tsx")
-          .replace("./dist/desktop-app.js", "/src/desktop-app.ts")
-          .replace("./dist/spike-runner.js", "/src/spike-runner.ts");
+          .replace("./dist/desktop-app.js", "/src/desktop-app.ts");
       },
     },
   };

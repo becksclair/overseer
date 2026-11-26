@@ -256,10 +256,8 @@ export function installVoiceBubble(options: {
     bubbleWindow.setOpacity(0);
     bubbleWindow.setIgnoreMouseEvents(true);
     bubbleWindow.showInactive();
-    if (!process.argv.includes("--spike") && !process.argv.includes("--voice-harness")) {
-      desktopWindow.show();
-      desktopWindow.focus();
-    }
+    desktopWindow.show();
+    desktopWindow.focus();
     sendPresentation();
   });
   if (options.developmentUrl) void bubbleWindow.loadURL(options.developmentUrl);

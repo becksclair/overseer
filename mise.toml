@@ -34,11 +34,9 @@ java -version 2>&1 | grep -q 'version "21\.' || { echo "Java 21 is required" >&2
 test -d node_modules || { echo "missing project dependencies: run mise run bootstrap" >&2; exit 1; }
 test -x apps/desktop/node_modules/.bin/electron || { echo "missing Electron dependency: run mise run bootstrap" >&2; exit 1; }
 test -x apps/android/android/gradlew || { echo "missing Android Gradle wrapper" >&2; exit 1; }
-for command in ffmpeg pactl adb; do
+for command in ffmpeg adb; do
   command -v "$command" >/dev/null 2>&1 || { echo "missing system prerequisite: $command" >&2; exit 1; }
 done
-electron_path="${ELECTRON_EXECUTABLE:-/usr/bin/electron}"
-test -x "$electron_path" || { echo "missing live-harness Electron runtime: $electron_path" >&2; exit 1; }
 : "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK containing platform 36}"
 test -d "$ANDROID_HOME/platforms/android-36" || { echo "missing Android SDK platform 36" >&2; exit 1; }
 '''

@@ -71,7 +71,6 @@ export async function buildDesktopRendererArtifacts(
     "apps/desktop/src/desktop-app.ts",
     "apps/desktop/src/desktop-shell.tsx",
     "apps/desktop/src/bubble-app.ts",
-    "apps/desktop/src/spike-runner.ts",
     "apps/desktop/src/gemini-audio-worklet.ts",
     "--target=browser",
     `--outdir=${rendererOutputRoot}`,

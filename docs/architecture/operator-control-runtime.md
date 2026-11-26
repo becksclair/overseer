@@ -28,7 +28,7 @@ A sanitized credentialed KDE acceptance run proved two bounded synthesized utter
 
 Gemini logical-call lifecycle state remains process-local in this slice. Provider/control transport reconnect is proven while `overseerd` remains alive, but daemon-restart recovery of an already-live Gemini call and durable replay fencing for non-delegation tool receipts are not claimed. Adding that guarantee requires an explicit lifecycle-persistence design rather than inferring provider state from durable task rows.
 
-The API-backed settings plane is also implemented. New sessions atomically snapshot daemon-owned defaults and a complete persona package with their exclusive thread binding; persona prompts, voices, realtime model, and operator effort are pinned to that snapshot, while provider-native noise reduction and turn detection can update a connected OpenAI call only through revision- and epoch-fenced acknowledgement. Every initial delegation, active steer, and coordinator report supplies the stored effective operator prompt through OpenCode's `system` field, and binding metadata must match the ledger persona ID, revision, and prompt hash after restart. The complete contracts and acceptance evidence live in [settings-control.md](settings-control.md) and [persona-packages.md](persona-packages.md).
+The API-backed settings plane is also implemented. New sessions atomically snapshot daemon-owned defaults and a complete persona package with their exclusive thread binding; persona prompts, voices, realtime model, and operator effort are pinned to that snapshot; no setting changes on a connected call. Every initial delegation, active steer, and coordinator report supplies the stored effective operator prompt through OpenCode's `system` field, and binding metadata must match the ledger persona ID, revision, and prompt hash after restart. The complete contracts and acceptance evidence live in [settings-control.md](settings-control.md) and [persona-packages.md](persona-packages.md).
 
 An explicit desktop `End voice` closes local media and then asks `overseerd` to close the matching provider call before dropping control. The authenticated teardown is fenced by voice-session ID and the current connection epoch, is idempotent after the call is gone, cancels sideband reconnect, and does not cancel already accepted OpenCode work. A transient control WebSocket or provider-sideband transport loss does not invoke teardown: the still-valid call remains available for resume/reconnect and is rebound only to that voice session's newer control epoch.
 
@@ -208,7 +208,6 @@ Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden rea
 OPENAI_API_KEY=... OVERSEER_CONTROL_TOKEN=... bun run --cwd apps/control start
 OVERSEER_CONTROL_TOKEN=... bun run spike:control-opencode
 bun run spike:opencode-question
-bun run spike:desktop-steering
 ```
 
 For local Android pairing, the daemon can mint and render one standard enrollment QR from its existing ledger while it starts serving:
