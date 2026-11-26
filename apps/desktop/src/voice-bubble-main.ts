@@ -39,6 +39,8 @@ export function installVoiceBubble(options: {
     skipTaskbar: true,
     alwaysOnTop: true,
     focusable: false,
+    // The panel can join other Spaces without turning Overseer into a Dock-less accessory app.
+    type: process.platform === "darwin" ? "panel" : undefined,
     // A transparent macOS window would otherwise draw a shadow around its invisible bounds.
     hasShadow: process.platform !== "darwin",
     icon: path.join(bundleRoot, "app-icon.png"),
@@ -50,8 +52,12 @@ export function installVoiceBubble(options: {
     },
   });
   bubbleWindow.setAlwaysOnTop(true, "floating");
-  if (process.platform === "darwin")
-    bubbleWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  if (process.platform === "darwin") {
+    bubbleWindow.setVisibleOnAllWorkspaces(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true,
+    });
+  }
   // On macOS the input-region controller owns mouse handling. Showing an already-visible window
   // emits no "show" for it to re-apply on, so a show must not reset click-through behind its back.
   const resetMouseOnShow = process.platform !== "darwin";
@@ -104,7 +110,7 @@ export function installVoiceBubble(options: {
 
   const trayIcon = nativeImage.createFromPath(path.join(bundleRoot, "app-icon.png"));
   if (trayIcon.isEmpty()) throw new Error("Overseer tray icon is unavailable");
-  // macOS menu-bar icons are monochrome template images (ring glyph, 18 pt with @2x).
+  // macOS menu-bar icons are monochrome template images (18 pt with @2x).
   const menuBarIcon =
     process.platform === "darwin"
       ? nativeImage.createFromPath(path.join(bundleRoot, "trayTemplate.png"))

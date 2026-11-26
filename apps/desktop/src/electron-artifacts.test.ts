@@ -7,10 +7,11 @@ describe("Electron TypeScript artifact boundary", () => {
   test("emits packaging-only CommonJS and sets the audio role before Electron loads", async () => {
     const temporary = await mkdtemp(join(tmpdir(), "overseer-electron-artifact-"));
     try {
+      const projectRoot = join(import.meta.dir, "../../..");
       const mainArtifact = join(temporary, "main.cjs");
       const preloadArtifact = join(temporary, "preload.cjs");
       const build = Bun.spawnSync(["bun", "run", "scripts/build-desktop.ts", temporary], {
-        cwd: join(import.meta.dir, "../../.."),
+        cwd: projectRoot,
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -21,6 +22,14 @@ describe("Electron TypeScript artifact boundary", () => {
       expect(
         (await readFile(join(temporary, "bubble-preload.cjs"), "utf8")).length,
       ).toBeGreaterThan(0);
+      for (const [source, artifact] of [
+        ["overseer-mac-icon.png", "dock-icon.png"],
+        ["overseer-trayTemplate.png", "trayTemplate.png"],
+        ["overseer-trayTemplate@2x.png", "trayTemplate@2x.png"],
+      ] as const) {
+        const expected = await readFile(join(projectRoot, "assets/branding", source));
+        expect(await readFile(join(temporary, artifact))).toEqual(expected);
+      }
 
       const modules = join(temporary, "modules");
       const electron = join(modules, "electron");

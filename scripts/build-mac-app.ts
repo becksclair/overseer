@@ -58,7 +58,7 @@ async function writeIcon(appRoot: string): Promise<void> {
   const iconset = join(appRoot, "..", "Overseer.iconset");
   await rm(iconset, { recursive: true, force: true });
   await mkdir(iconset);
-  const source = resolve(projectRoot, "assets/branding/overseer-orb-icon.png");
+  const source = join(appRoot, "Contents/Resources/app/dist/dock-icon.png");
   for (const size of [16, 32, 128, 256, 512]) {
     for (const scale of [1, 2]) {
       const pixels = size * scale;

@@ -21,6 +21,21 @@ describe("Overseer application icon", () => {
     ).toEqual({ width: 512, height: 512, colorType: 6 });
   });
 
+  test("provides a macOS Dock master and both menu-bar scales", async () => {
+    const brandingRoot = resolve(projectRoot, "assets/branding");
+    for (const [file, size] of [
+      ["overseer-mac-icon.png", 1024],
+      ["overseer-trayTemplate.png", 18],
+      ["overseer-trayTemplate@2x.png", 36],
+    ] as const) {
+      expect(await pngMetadata(resolve(brandingRoot, file))).toEqual({
+        width: size,
+        height: size,
+        colorType: 6,
+      });
+    }
+  });
+
   test("provides complete legacy and adaptive Android density sets", async () => {
     for (const [density, launcher, foreground] of [
       ["mdpi", 48, 108],

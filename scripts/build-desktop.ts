@@ -25,6 +25,10 @@ export async function buildDesktopMainArtifacts(outputRootInput: string): Promis
     resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),
     resolve(outputRoot, "app-icon.png"),
   );
+  await copyFile(
+    resolve(projectRoot, "assets/branding/overseer-mac-icon.png"),
+    resolve(outputRoot, "dock-icon.png"),
+  );
   // macOS menu-bar glyph; Electron picks the @2x file and treats "Template" names as templates.
   for (const suffix of ["", "@2x"])
     await copyFile(
