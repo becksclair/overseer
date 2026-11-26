@@ -11,7 +11,7 @@ The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electro
 The first release checkpoint is deliberately narrow:
 
 - KDE desktop and foreground Android clients; iOS and background voice are deferred.
-- OpenAI Realtime and Gemini Live, selected when a session starts with no mid-call failover.
+- OpenAI GPT-Live and Gemini Live, selected when a session starts with no mid-call failover.
 - Provider-native direct media: OpenAI uses client WebRTC plus a daemon sideband; Gemini uses a client WebSocket and forwards normalized tool events through `overseerd`.
 - Every newly created voice session receives a brand-new durable OpenCode thread rooted in this project; that thread provides both authoritative task execution and any deeper consultation needed for delegated work. Selecting a listed prior session resumes only that session and its recorded thread/history.
 - A deterministic `overseerd` control service for authentication, ordering, replay, persistence, approvals, and task correlation.
@@ -96,6 +96,27 @@ Optional environment overrides:
 | `OVERSEER_T3_PROJECT_ID` | resolved from the workspace root, created if missing     |
 
 Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](docs/spikes/t3-operator-2026-11-25.md).
+
+## Voice configuration
+
+OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
+
+- **Transcript.** Live sends transcripts of both sides unasked. The daemon groups them into turns and stores each as a `UserTurnFinal` or `AssistantTurnFinal` event (source `openai`) in the session ledger. That is what the clients show, and what a resumed session is seeded with.
+- **Delegation.** A Live session has no tools. The voice model raises a delegation with no text, so the request is the user's spoken turn; the daemon starts an operator task with it and the recent conversation. The operator's reply goes back as commentary, which the voice model says in its own words.
+- **Judging turns.** The voice model raises nothing when the user cancels, and sometimes answers by itself what needed the computer. Each finished user turn is therefore also judged with OpenAI's Decisions API (`gpt-6-luna`): while work runs, it is a cancel, an addition, or just conversation; when nothing is running and no delegation came, it either needed the computer or did not. A cancel interrupts the operator; an addition steers it.
+- **Sending work back.** A failed operator attempt is retried once on the same thread, with a message that asks it to check what is already done rather than repeating the request; a second failure is final. A reply is judged with the Decisions API too: one that leaves out part of what was asked is sent back once for the rest, and both replies make up the result. The voice model is told silently either way, so it keeps sounding busy instead of reporting a failure that was not final.
+- **Operator questions.** When the operator asks a question, the voice model asks it aloud. What the user says next is her answer: the Decisions API matches it to the choices offered, her own words stand in where she named none, and the operator carries on.
+- **Persona.** The voice persona (`packages/personas/personas/sky`, shown as **Kate**) sets identity, mood and how she sounds. `OPENAI_LIVE_CALL_RULES` in `packages/personas/src/index.ts` adds the rules of a Live call to whichever persona is selected: backchannels, interruptions, when to hand work off, and how to speak results. (Gemini calls keep the tool-based `LIVE_RUNTIME_CONTRACT`.)
+
+Turn detection and noise reduction are not configurable on Live, so Overseer has no such settings.
+
+| Variable                    | Effect                                                                                                                                                                                                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_RECORD_CALLS_DIR` | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                          |
+| `OVERSEER_REGISTER_ROUTING` | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                     |
+| `OVERSEER_ENABLE_GEMINI`    | Set to `1` on `overseerd` to turn Gemini Live on. Off by default: the daemon creates no Gemini token issuer, refuses Gemini sessions, tokens and control messages, and lists only OpenAI as a realtime provider, so desktop and Android do not offer Gemini. Gemini tests are skipped unless it is set. |
+
+`bun run voice:selftest --say "..."` places a real call with scripted speech and no microphone, and writes the transcript, timings and a recording under `.overseer/voice-selftest/`; `--converse <port>` keeps the call up for a live, turn-by-turn conversation instead. See the `verify-overseer-voice` skill. Contract findings for the Live API are in [docs/spikes/gpt-live-2026-11-25.md](docs/spikes/gpt-live-2026-11-25.md).
 
 ## Technology stack
 
@@ -206,20 +227,6 @@ The workspace pins Bun `1.3.14`, Java `21.0.2`, OpenCode SDK `1.18.10`, and Capa
 ```bash
 bun install
 bun run check
-bun run spike:environment
-bun run spike:realtime
-bun run spike:openai-webrtc
-bun run spike:desktop-openai
-bun run spike:desktop-voice-loopback
-bun run spike:desktop-delegation
-bun run spike:desktop-barge-in
-bun run spike:desktop-cancellation
-bun run spike:desktop-approval
-bun run spike:desktop-question
-bun run spike:desktop-steering
-bun run spike:desktop-settings
-bun run spike:desktop-gemini
-bun run spike:desktop-session-library
 bun run spike:android-gemini
 bun run spike:android-openai-coding
 bun run android:build
@@ -295,7 +302,6 @@ The implemented settings ownership, persistence, application, and client contrac
 The persona package, immutable snapshot, prompt projection, and unified spoken-execution contract is recorded in [`docs/architecture/persona-packages.md`](docs/architecture/persona-packages.md).
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The evidence-only OpenCode dispatch probe and its no-auto-replay limit are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
-The codex-voice synthetic caller/listener harness is recorded in [`docs/testing/desktop-voice-loopback.md`](docs/testing/desktop-voice-loopback.md).
 The desktop session-library lifecycle gate is recorded in [`docs/testing/desktop-session-library.md`](docs/testing/desktop-session-library.md).
 The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).
 The current voice-first interaction, attachment, QR, and device-management contracts are recorded in [`docs/architecture/desktop-interaction-and-enrollment.md`](docs/architecture/desktop-interaction-and-enrollment.md).
