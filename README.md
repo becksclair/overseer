@@ -107,7 +107,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model t
 - **Sending work back.** A failed operator attempt is retried once on the same thread, with a message that asks it to check what is already done rather than repeating the request; a second failure is final. A reply is judged with the Decisions API too: one that leaves out part of what was asked is sent back once for the rest, and both replies make up the result. The voice model is told silently either way, so it keeps sounding busy instead of reporting a failure that was not final.
 - **Operator questions.** When the operator asks a question, the voice model asks it aloud. What the user says next is her answer: the Decisions API matches it to the choices offered, her own words stand in where she named none, and the operator carries on.
 - **Persona.** The voice persona (`packages/personas/personas/sky`, shown as **Kate**) sets identity, mood and how she sounds. `OPENAI_LIVE_CALL_RULES` in `packages/personas/src/index.ts` adds the rules of a Live call to whichever persona is selected: backchannels, interruptions, when to hand work off, and how to speak results. (Gemini calls keep the tool-based `LIVE_RUNTIME_CONTRACT`.)
-- **Background look-ups.** When she mentions something worth knowing more about (a birthday, a plan, a message) without asking, a second operator thread per call quietly checks her calendar, notes, mail and messages, and the facts it finds reach the voice model as background, fenced as untrusted data. Because that thread reads what other people write, it should run on a Codex that can only read: `bun run codex:lookup-wrapper` writes `~/.local/bin/codexo`, which starts Codex with only the read-only tools of the look-up apps (everything else, including other MCP servers, plugins and web search, off) and strips the MCP servers T3 adds to each thread. Add it in T3 as a Codex provider instance with that binary path (for example `codexo`), set `OVERSEER_BACKGROUND_INSTANCE` to the instance id, and rerun the script after connecting or updating an app. Those threads run in approval-required mode, and a look-up that stops for approval (a shell command or file edit) is cancelled.
+- **Background look-ups.** When she mentions something worth knowing more about (a birthday, a plan, a message) without asking, a second operator thread per call quietly checks her calendar, notes, mail and messages, and the facts it finds reach the voice model as background, fenced as untrusted data. Because that thread reads what other people write, it should run on a Codex that can only read; see [Read-only look-ups](#read-only-look-ups-codexo).
 
 Turn detection and noise reduction are not configurable on Live, so Overseer has no such settings.
 
@@ -117,9 +117,26 @@ Turn detection and noise reduction are not configurable on Live, so Overseer has
 | `OVERSEER_REGISTER_ROUTING`    | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                     |
 | `OVERSEER_ENABLE_GEMINI`       | Set to `1` on `overseerd` to turn Gemini Live on. Off by default: the daemon creates no Gemini token issuer, refuses Gemini sessions, tokens and control messages, and lists only OpenAI as a realtime provider, so desktop and Android do not offer Gemini. Gemini tests are skipped unless it is set. |
 | `OVERSEER_BACKGROUND_CHECKS`   | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                              |
-| `OVERSEER_BACKGROUND_INSTANCE` | The T3 provider instance background look-ups run on, such as `codexo` (see above). Without it they run on the operator's instance and mode.                                                                                                                                                             |
+| `OVERSEER_BACKGROUND_INSTANCE` | The T3 provider instance background look-ups run on, such as `codexo` (see [Read-only look-ups](#read-only-look-ups-codexo)). Without it they run on the operator's instance and mode.                                                                                                                  |
 
 `bun run voice:selftest --say "..."` places a real call with scripted speech and no microphone, and writes the transcript, timings and a recording under `.overseer/voice-selftest/`; `--converse <port>` keeps the call up for a live, turn-by-turn conversation instead. See the `verify-overseer-voice` skill. Contract findings for the Live API are in [docs/spikes/gpt-live-2026-11-25.md](docs/spikes/gpt-live-2026-11-25.md).
+
+### Read-only look-ups (codexo)
+
+Background look-ups read mail and messages other people write, so a prompt injected there must not be able to act. T3's approval-required mode does not stop Codex app tools (a Gmail draft goes through), so the look-up thread runs on its own Codex, `codexo`, that only has read tools:
+
+- every app is off except the read-only tools (by the app's own `readOnlyHint`) of Gmail, Google Calendar, Google Contacts, Google Drive, Fastmail, Obsidian and WhatsApp;
+- every MCP server from the Codex config, every plugin except those behind those apps, and web search are off;
+- the MCP servers T3 adds to each thread (through which a thread could hand work to another, unrestricted provider) are removed from the thread's config before Codex sees it;
+- the threads run in approval-required mode, and a look-up that stops for approval (a shell command or a file edit) is cancelled.
+
+Setting it up:
+
+1. `bun run codex:lookup-wrapper` writes `~/.local/bin/codexo` (`--out` and `--codex` change where it goes and which `codex` it wraps). It refuses to write a launcher it cannot make safe.
+2. In T3, add a Codex provider instance (for example `codexo`) with that binary path.
+3. Set `OVERSEER_BACKGROUND_INSTANCE` to the instance id and restart `overseerd`. Look-ups use the operator's model on that instance, so the operator must be on a Codex model.
+
+**Keep it current.** The allowlist is taken from Codex's cached app tool list when the script runs, so `codexo` does not see later changes. Rerun `bun run codex:lookup-wrapper` after you connect, update or remove a Codex app or plugin, or upgrade Codex, then restart the running `codexo` app server (quit T3 Code, or stop the `codex app-server` process with `apps._default.enabled=false` in its arguments; T3 starts a fresh one for the next thread). Until then, a new app's tools stay off, but a newly installed bundled plugin can stay on (bundled plugins ignore the default-off switch), so rerun it promptly after installing one. The script fails if one of the look-up apps is missing from the cache.
 
 ## Technology stack
 
