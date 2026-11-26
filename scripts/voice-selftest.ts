@@ -473,7 +473,8 @@ const heardSince = (since: number) => `(() => {
 
 async function main() {
   const selected = options(process.argv.slice(2));
-  const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
+  // Runs started together get their own folders; the time comes first, so folders sort by it.
+  const stamp = `${new Date().toISOString().replace(/[:.]/gu, "-")}-${crypto.randomUUID().slice(0, 8)}`;
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
