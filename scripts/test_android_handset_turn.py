@@ -2,7 +2,10 @@ import argparse
 import datetime
 import io
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
@@ -35,6 +38,14 @@ class HandsetTurnTest(unittest.TestCase):
         self.feed(turn, 20420, 21800, 0)
         self.assertEqual(turn.state(21800, final_ms=20100), "finished")
 
+    def test_quiet_requires_recorded_frames_through_the_threshold(self):
+        turn = HandsetTurn(0, 0.01)
+        self.feed(turn, 0, 40, 0.1)
+        self.feed(turn, 60, 1240, 0)
+        self.assertEqual(turn.state(1360, final_ms=100), "waiting")
+        self.feed(turn, 1260, 1360, 0)
+        self.assertEqual(turn.state(1360, final_ms=100), "finished")
+
     def test_no_greeting(self):
         turn = HandsetTurn(0, 0.01)
         self.feed(turn, 0, 24200, 0)
@@ -55,6 +66,38 @@ class HandsetTurnTest(unittest.TestCase):
         self.assertEqual(turn.state(2600, final_ms=300), "waiting")
         self.feed(turn, 2700, 3200, 0)
         self.assertEqual(turn.state(3200, final_ms=300), "waiting")
+
+
+class RecordingTest(unittest.TestCase):
+    def test_stalled_partial_frame_obeys_duration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ffmpeg = Path(folder) / "ffmpeg"
+            ffmpeg.write_text(
+                f"#!{sys.executable}\nimport os, time\nos.write(1, bytes(320))\ntime.sleep(5)\n"
+            )
+            ffmpeg.chmod(0o700)
+            levels = Path(folder) / "levels.tsv"
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    Path(__file__).with_name("android_handset_turn.py"),
+                    "meter",
+                    "--device",
+                    ":0",
+                    "--levels",
+                    levels,
+                    "--duration-seconds",
+                    "0.15",
+                ],
+                env={**os.environ, "PATH": folder + os.pathsep + os.environ["PATH"]},
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn("Microphone stream stalled", process.stderr)
+            self.assertEqual(levels.read_text(), "")
 
 
 class SessionScopeTest(unittest.TestCase):

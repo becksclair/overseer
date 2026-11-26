@@ -27,7 +27,7 @@ public class NativeCallbackStateTest {
         state.authorizeReplacement(owner);
         state.authorizeReplacement(owner);
         assertNull(state.claimActiveCall("thread", 2, "service"));
-        assertEquals(new NativeCallbackState.ActiveCall("thread", 2), state.detachActiveCall());
+        assertEquals(new NativeCallbackState.ActiveCall("thread", 2, "service"), state.detachActiveCall());
         assertNotNull(state.claimActiveCall("thread", 2, "new"));
         assertNull(state.claimReplacement("thread", 2, "service"));
     }
@@ -38,7 +38,7 @@ public class NativeCallbackStateTest {
         NativeCallbackState.Owner posting = state.claimActiveCall("thread", 7, "service");
         state.advanceActiveCallEpoch("thread", 8);
         assertSame(posting, state.ownedCall("thread", 7, "service"));
-        assertEquals(new NativeCallbackState.ActiveCall("thread", 8), state.current(posting));
+        assertEquals(new NativeCallbackState.ActiveCall("thread", 8, "service"), state.current(posting));
         state.releaseActiveCall(posting);
         NativeCallbackState.Owner next = state.claimActiveCall("thread", 8, "next-service");
         assertNotNull("failed signaling must release its rebased claim", next);
@@ -85,7 +85,7 @@ public class NativeCallbackStateTest {
         assertNotNull(state.claimActiveCall("session-a", 1, null));
         state.advanceActiveCallEpoch("session-a", 4);
         assertEquals(
-            new NativeCallbackState.ActiveCall("session-a", 4),
+            new NativeCallbackState.ActiveCall("session-a", 4, null),
             state.detachActiveCall()
         );
         assertNull(state.detachActiveCall());

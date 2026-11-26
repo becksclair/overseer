@@ -50,10 +50,15 @@ public class ControlResumeTest {
         assertFalse(call.ownsMedia("elsewhere", 1, "service", true));
         assertFalse(call.ownsMedia("thread", 1, "service", false));
         call.beginAttempt();
+        assertFalse(call.acceptsCommands());
+        assertTrue(call.ownsEstablishedMedia("thread", "service", true));
+        assertFalse(call.ownsEstablishedMedia("thread", "later-service", true));
+        assertFalse(call.ownsEstablishedMedia("thread", "service", false));
         call.ready("thread", 1, false);
         assertFalse(call.ownsMedia("thread", 1, "service", true));
         assertFalse(call.session("thread", "android", "openai", 1));
         assertTrue(call.session("thread", "android", "openai", 2));
+        assertTrue(call.acceptsCommands());
         call.ready("thread", 2, false);
         call.acknowledge("thread", 1, 20);
         assertEquals(14, call.sequence);

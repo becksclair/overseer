@@ -71,6 +71,7 @@ export type PreparedReset = {
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
+  voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
   owner?: Extract<SessionOwner, "desktop" | "android">;
@@ -78,6 +79,7 @@ export type OpenAiCallRequest = {
   dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
 };
 export type OpenAiCallEndRequest = {
+  voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
   reason?: "media-recovery";
@@ -121,6 +123,7 @@ export type ControlServiceOptions = {
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
   onSession?: (session: {
+    voiceCallId?: string;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -290,6 +293,18 @@ function handleClientDeliveryMessage(
                 });
           })();
   socket.send(JSON.stringify(response));
+}
+
+// Only device-authenticated calls can bind a logical call to an Android call service.
+function androidVoiceCallId(value: unknown, authenticated: AuthPrincipal): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    authenticated.kind !== "device" ||
+    typeof value !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+  )
+    throw new Error("Invalid Android voice call ID");
+  return value;
 }
 
 function bootstrap(input: unknown): SessionBootstrap {
@@ -760,6 +775,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             throw new Error("Invalid OpenAI call request");
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
+          const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
           try {
             owner = ledger.sessionOwner(body.sessionId);
@@ -772,6 +788,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
+              ...(voiceCallId ? { voiceCallId } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
             }),
@@ -798,8 +815,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             throw new Error("Invalid OpenAI call teardown request");
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
+          const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           return json(
             options.endOpenAiCall({
+              ...(voiceCallId ? { voiceCallId } : {}),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
@@ -880,6 +899,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            const voiceCallId = androidVoiceCallId(value.voiceCallId, data.principal);
             if (init.provider === "gemini" && !options.geminiEnabled)
               throw new Error(GEMINI_DISABLED_MESSAGE);
             mark("start-frame-accepted");
@@ -982,6 +1002,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ),
                 );
             options.onSession?.({
+              ...(voiceCallId && init.mode === "resume" ? { voiceCallId } : {}),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,

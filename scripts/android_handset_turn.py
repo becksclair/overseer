@@ -11,6 +11,8 @@ import array
 import datetime
 import json
 import math
+import os
+import select
 import sqlite3
 import subprocess
 import time
@@ -63,7 +65,10 @@ class HandsetTurn:
             or playback_active
         ):
             return "waiting"
-        if self.quiet_since_ms is None or now_ms - self.quiet_since_ms < self.quiet_ms:
+        if (
+            self.quiet_since_ms is None
+            or self.previous_ms - self.quiet_since_ms < self.quiet_ms
+        ):
             return "waiting"
         if (
             self.onset_ms is not None
@@ -102,18 +107,37 @@ def record(device: str, levels: Path, duration: float) -> None:
         levels.open("x", buffering=1) as output,
         subprocess.Popen(command, stdout=subprocess.PIPE) as microphone,
     ):
+        fd = microphone.stdout.fileno()
+        frame = bytearray()
+        last_frame = None
         try:
-            while time.monotonic() < deadline:
-                frame = microphone.stdout.read(640)
-                if len(frame) != 640:
+            while (remaining := deadline - time.monotonic()) > 0:
+                readable, _, _ = select.select([fd], [], [], remaining)
+                if not readable:
+                    break
+                chunk = os.read(fd, 640 - len(frame))
+                if not chunk:
                     raise RuntimeError(
                         "Microphone stream ended before recording completed"
                     )
+                frame.extend(chunk)
+                if len(frame) < 640:
+                    continue
                 samples = array.array("h", frame)
                 rms = math.sqrt(sum(x * x for x in samples) / len(samples)) / 32768
                 output.write(f"{time.time_ns() / 1e6:.2f}\t{rms:.8f}\n")
+                last_frame = time.monotonic()
+                frame.clear()
+            if last_frame is None or deadline - last_frame > 0.22:
+                raise RuntimeError(
+                    "Microphone stream stalled before recording completed"
+                )
         finally:
             microphone.terminate()
+            try:
+                microphone.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                microphone.kill()
 
 
 def latest_final(
@@ -189,8 +213,8 @@ def wait(args: argparse.Namespace) -> int:
                 "assistantFinalMs": final,
                 "lastVoicedMs": turn.last_voice_ms,
                 "decisionMs": now,
-                "continuousQuietMs": now - turn.quiet_since_ms
-                if turn.quiet_since_ms
+                "continuousQuietMs": turn.previous_ms - turn.quiet_since_ms
+                if turn.quiet_since_ms is not None
                 else None,
             }
         )

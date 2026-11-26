@@ -41,6 +41,10 @@ final class ControlResume {
         attempts = 0;
     }
 
+    boolean acceptsCommands() {
+        return hasSessionFrame;
+    }
+
     void acknowledge(String id, int frameEpoch, int throughSequence) {
         if (sessionId.equals(id) && epoch > 0 && frameEpoch == epoch)
             sequence = Math.max(sequence, throughSequence);
@@ -51,8 +55,12 @@ final class ControlResume {
     }
 
     boolean ownsMedia(String id, int frameEpoch, String serviceId, boolean ownsService) {
-        return ready && ownsService && "openai".equals(provider) && sessionId.equals(id) &&
-            frameEpoch == epoch && voiceCallId != null && voiceCallId.equals(serviceId);
+        return ready && frameEpoch == epoch && ownsEstablishedMedia(id, serviceId, ownsService);
+    }
+
+    boolean ownsEstablishedMedia(String id, String serviceId, boolean ownsService) {
+        return established && ownsService && "openai".equals(provider) && sessionId.equals(id) &&
+            voiceCallId != null && voiceCallId.equals(serviceId);
     }
 
     boolean acceptsBootstrapRetry(String code) {

@@ -27,7 +27,7 @@ CHALLENGES = [
     ("Which Greek god carries a trident", "Poseidon"),
     ("What material does a potter put on the wheel", "clay"),
     ("What tool shows direction using a magnetic needle", "compass"),
-    ("Which red spice is made from dried peppers", "paprika"),
+    ("Which chemical element has the symbol Au", "gold"),
     ("Which metal forms the filament in traditional light bulbs", "tungsten"),
     ("Which large desert lies across northern Africa", "Sahara"),
     ("Which giant mammal has a long trunk", "elephant"),

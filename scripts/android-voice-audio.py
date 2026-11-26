@@ -444,8 +444,8 @@ def run(args):
                     before_turn = last_assistant_sequence()
                     print(f"Speaking: {line}", flush=True)
                     start = time.monotonic()
-                    audio.inject(samples)
                     baseline = audio.loud_seconds
+                    audio.inject(samples)
                     audio.wait(
                         lambda baseline=baseline, before_turn=before_turn: (
                             audio.loud_seconds - baseline >= 0.15
@@ -462,7 +462,7 @@ def run(args):
                         {
                             "said": line,
                             "startSeconds": round(start - audio.start, 2),
-                            "speakerSecondsAfterInjection": round(
+                            "speakerSecondsSincePromptStart": round(
                                 audio.loud_seconds - baseline, 2
                             ),
                         }

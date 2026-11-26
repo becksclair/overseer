@@ -2,17 +2,15 @@ package com.heliasar.overseer;
 
 /** Pure state seam for fencing asynchronous native callbacks without Android runtime dependencies. */
 final class NativeCallbackState<T> {
-    record ActiveCall(String sessionId, int connectionEpoch) {}
+    record ActiveCall(String sessionId, int connectionEpoch, String voiceCallId) {}
 
     /** A new object per logical call, stable across control epochs and media replacement. */
     static final class Owner {
-        private final String serviceId;
         private ActiveCall fence;
         private boolean replacementAllowed;
 
         Owner(String sessionId, int epoch, String serviceId) {
-            this.serviceId = serviceId;
-            fence = new ActiveCall(sessionId, epoch);
+            fence = new ActiveCall(sessionId, epoch, serviceId);
         }
     }
 
@@ -29,8 +27,8 @@ final class NativeCallbackState<T> {
     synchronized Owner ownedCall(String sessionId, int epoch, String serviceId) {
         if (owner == null || !owner.fence.sessionId().equals(sessionId)) return null;
         // Legacy callers have no foreground-service identity and must supply the exact epoch.
-        if (serviceId == null) return owner.serviceId == null && owner.fence.connectionEpoch() == epoch ? owner : null;
-        return serviceId.equals(owner.serviceId) ? owner : null;
+        if (serviceId == null) return owner.fence.voiceCallId() == null && owner.fence.connectionEpoch() == epoch ? owner : null;
+        return serviceId.equals(owner.fence.voiceCallId()) ? owner : null;
     }
 
     synchronized ActiveCall current(Owner candidate) {
@@ -39,7 +37,7 @@ final class NativeCallbackState<T> {
 
     synchronized void advanceActiveCallEpoch(String sessionId, int epoch) {
         if (owner != null && owner.fence.sessionId().equals(sessionId) && epoch > owner.fence.connectionEpoch())
-            owner.fence = new ActiveCall(sessionId, epoch);
+            owner.fence = new ActiveCall(sessionId, epoch, owner.fence.voiceCallId());
     }
 
     synchronized void authorizeReplacement(Owner candidate) {

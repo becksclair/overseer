@@ -314,7 +314,15 @@ try {
   const initialCommunicationRoute = await readAndroidCommunicationRoute(adb);
 
   await adb("shell", "input", "keyevent", "KEYCODE_HOME");
-  await Bun.sleep(1_500);
+  await waitFor("document.hidden", "Background activity", 15_000);
+  const backgroundFrames = await evaluate(
+    "window.overseerAndroidAcceptance.captureCounts().microphoneForwarded",
+  );
+  await waitFor(
+    `document.hidden && window.overseerAndroidAcceptance?.captureCounts().microphoneForwarded > ${backgroundFrames}`,
+    "Microphone capture while backgrounded",
+    15_000,
+  );
   await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await waitFor(
     'window.overseerAndroidAcceptance && document.querySelector("#voice-toggle")?.textContent === "End voice"',

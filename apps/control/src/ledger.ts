@@ -2297,6 +2297,7 @@ export class Ledger {
           session_id: string;
           title: string | null;
           state: Summary["state"] | null;
+          rejected_task: string | null;
         },
         string[]
       >(`
@@ -2306,7 +2307,7 @@ export class Ledger {
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
          ORDER BY e.sequence LIMIT 1) AS title,
-        (SELECT CASE
+        CASE
            WHEN e.event_type IN ('TaskQuestion','TaskApprovalRequired') AND EXISTS (
              SELECT 1 FROM operator_actions a WHERE a.session_id = e.session_id
                AND a.task_id = json_extract(e.envelope_json, '$.taskId')
@@ -2318,19 +2319,29 @@ export class Ledger {
            WHEN e.event_type = 'TaskCompleted' THEN 'completed'
            WHEN e.event_type = 'TaskFailed' THEN 'failed'
            WHEN e.event_type = 'TaskCancelled' THEN 'cancelled'
-           ELSE 'working' END
-         FROM session_events e WHERE e.session_id = b.voice_session_id
-           AND e.sequence > b.context_start_sequence AND e.event_type IN
-           ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
-         ORDER BY e.sequence DESC LIMIT 1) AS state
-      FROM operator_thread_bindings b WHERE b.status = 'active'
+           WHEN e.event_type IS NOT NULL THEN 'working' END AS state,
+        CASE WHEN e.event_type = 'TaskProgress' AND e.event_id GLOB 'control-failed:*'
+          THEN json_extract(e.envelope_json, '$.taskId') END AS rejected_task
+      FROM operator_thread_bindings b
+      LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
+        SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
+          AND s.sequence > b.context_start_sequence AND s.event_type IN
+          ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
+        ORDER BY s.sequence DESC LIMIT 1)
+      WHERE b.status = 'active'
         AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
     `)
       .all(...ids);
     const summaries = new Map<string, Summary>();
     for (const row of rows) {
       const title = truncateUtf8(row.title?.replace(/\s+/gu, " ").trim() ?? "", 120);
-      summaries.set(row.session_id, { ...(title ? { title } : {}), state: row.state ?? "ready" });
+      const pending = row.rejected_task
+        ? this.pendingTaskRequest(row.session_id, row.rejected_task)
+        : null;
+      summaries.set(row.session_id, {
+        ...(title ? { title } : {}),
+        state: pending?.kind ?? row.state ?? "ready",
+      });
     }
     return summaries;
   }
@@ -6056,11 +6067,16 @@ export class Ledger {
     });
   }
 
-  restoreContextSnapshot(input: unknown): ContextSnapshot {
+  restoreContextSnapshot(input: unknown, resumedConnectionEpoch?: number): ContextSnapshot {
     const request = contextSnapshotRequestSchema.parse(input);
     const hash = snapshotRequestHash(request);
     return this.transaction(() => {
-      this.assertContextSnapshotRequest(request);
+      // A device can resume its in-flight voice call. Verify the current binding and epoch
+      // while preserving the hash of the snapshot originally supplied to the provider.
+      this.assertContextSnapshotRequest({
+        ...request,
+        connectionEpoch: resumedConnectionEpoch ?? request.connectionEpoch,
+      });
       const row = this.database
         .query<ContextSnapshotRow, [string]>(`
           SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?

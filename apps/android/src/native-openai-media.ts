@@ -67,7 +67,7 @@ type Hooks = {
   stage?(stage: string, stats: NativeMediaStats): void;
 };
 
-/** SDP requires the authorizing epoch. The established peer survives a same-session control resume. */
+/** The POST uses the authorizing epoch. Its accepted answer follows the same logical call across a resume. */
 export class AndroidOpenAiMedia {
   #open = false;
   #started = false;
@@ -129,7 +129,7 @@ export class AndroidOpenAiMedia {
     return (
       !this.#closed &&
       this.hooks.current() &&
-      (this.#negotiated || this.hooks.controlSession() === this.session)
+      (this.signalingStarted || this.hooks.controlSession() === this.session)
     );
   }
 
@@ -142,7 +142,7 @@ export class AndroidOpenAiMedia {
   }
 
   get survivesControlDisconnect() {
-    return this.#negotiated && this.current();
+    return this.signalingStarted && this.current();
   }
 
   get negotiated() {
@@ -191,6 +191,19 @@ export class AndroidOpenAiMedia {
       this.assertCurrent();
     }
     this.#negotiated = true;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      this.#closed = true;
+      this.#resolveReady();
+    }, 15_000);
+    try {
+      await this.#ready;
+      if (timedOut) throw new Error("OpenAI voice session start timed out");
+      this.assertCurrent();
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async send(event: unknown) {

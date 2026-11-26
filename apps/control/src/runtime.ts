@@ -523,6 +523,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toldEarlier.delete(event.taskId!);
     return { status: "completed", summary: rest.join("\n\n"), earlierPartsTold: true };
   };
+  // Keep the slot until a cancelled POST has obtained and closed its own provider call.
+  const creatingOpenAiCalls = new Map<
+    string,
+    { connectionEpoch: number; voiceCallId?: string; ended: boolean }
+  >();
   const openAiConnections = new Map<
     string,
     {
@@ -531,6 +536,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       owner: "desktop" | "android";
       state: "ready" | "closed";
       pendingMediaReplacement?: boolean;
+      voiceCallId?: string;
     }
   >();
   const closedOpenAiCalls = new Map<
@@ -1598,8 +1604,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       createOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, sdp, dcid }) => {
+        ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            if (creatingOpenAiCalls.has(sessionId))
+              throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorBinding(sessionId);
             if (!binding)
               throw new Error(`Voice session ${sessionId} has no active operator binding`);
@@ -1613,43 +1621,68 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
-            const call = await options.openAiRealtime!.createCall({
-              voiceSessionId: sessionId,
-              sdp,
-              ...(dcid !== undefined ? { dcid } : {}),
-              settings: settings.desired,
-              persona: {
-                // The persona's own text is frozen with the session. The call rules belong to
-                // the voice API: a Live session has no tools, so it gets the Live rules, not the
-                // tool contract the persona snapshot carries for other providers.
-                effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
-                voice: persona.voices.openai,
-              },
-              contextSnapshot: initialContext,
-            });
+            const creation = { connectionEpoch, voiceCallId, ended: false };
+            creatingOpenAiCalls.set(sessionId, creation);
             try {
-              ledger.restoreContextSnapshot(snapshotRequest);
-            } catch (error) {
-              options.openAiRealtime!.closeCall(sessionId);
-              throw error;
+              const call = await options.openAiRealtime!.createCall({
+                voiceSessionId: sessionId,
+                sdp,
+                ...(dcid !== undefined ? { dcid } : {}),
+                settings: settings.desired,
+                persona: {
+                  // The persona's own text is frozen with the session. The call rules belong to
+                  // the voice API: a Live session has no tools, so it gets the Live rules, not the
+                  // tool contract the persona snapshot carries for other providers.
+                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
+                  voice: persona.voices.openai,
+                },
+                contextSnapshot: initialContext,
+              });
+              try {
+                if (creation.ended) throw new Error("Voice call ended during signaling");
+                ledger.restoreContextSnapshot(snapshotRequest, creation.connectionEpoch);
+              } catch (error) {
+                options.openAiRealtime!.closeCall(sessionId);
+                throw error;
+              }
+              openAiConnections.set(sessionId, {
+                connectionEpoch: creation.connectionEpoch,
+                providerSessionId: call.providerSessionId,
+                voiceCallId,
+                owner: ledger.sessionOwner(sessionId),
+                state: "ready",
+              });
+              if (settings.state !== "applied")
+                ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
+              return { answerSdp: call.answerSdp };
+            } finally {
+              creatingOpenAiCalls.delete(sessionId);
             }
-            openAiConnections.set(sessionId, {
-              connectionEpoch,
-              providerSessionId: call.providerSessionId,
-              owner: ledger.sessionOwner(sessionId),
-              state: "ready",
-            });
-            if (settings.state !== "applied")
-              ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
-            return { answerSdp: call.answerSdp };
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? ({ sessionId, connectionEpoch, reason }) => {
-            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+        ? ({ sessionId, connectionEpoch, reason, voiceCallId }) => {
+            const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
+            const target = creation ?? connection;
+            if (voiceCallId !== undefined && target && voiceCallId !== target.voiceCallId)
+              throw new Error("OpenAI hangup does not match the Android voice call");
+            // A device may hang up its own exact call from before a socket resume.
+            const epoch =
+              voiceCallId && !reason && target && connectionEpoch < target.connectionEpoch
+                ? target.connectionEpoch
+                : connectionEpoch;
+            ledger.assertCurrentConnection(sessionId, "openai", epoch);
+            if (creation && !reason) {
+              if (!creation.ended) {
+                creation.ended = true;
+                if (connection) connection.pendingMediaReplacement = false;
+                settleOnHangup(sessionId);
+              }
+              return { closed: false };
+            }
             if (!connection) return { closed: false };
-            if (connection.connectionEpoch !== connectionEpoch)
+            if (connection.connectionEpoch !== epoch)
               throw new Error("OpenAI call does not match the current control connection");
             if (connection.state === "closed") {
               if (connection.pendingMediaReplacement && !reason) {
@@ -1660,7 +1693,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             }
             connection.state = "closed";
             closedOpenAiCalls.set(connection.providerSessionId, {
-              connectionEpoch,
+              connectionEpoch: epoch,
               originEventSequence: ledger.sessionEventSequence(sessionId),
             });
             options.openAiRealtime!.closeCall(sessionId);
@@ -1679,6 +1712,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       decide: (command) => decision(command, active, operatorSettling),
       onSession: (session) => {
         if (session.provider === "openai") {
+          const creation = creatingOpenAiCalls.get(session.sessionId);
+          if (
+            creation?.voiceCallId &&
+            creation.voiceCallId === session.voiceCallId &&
+            creation.connectionEpoch + 1 === session.connectionEpoch
+          )
+            creation.connectionEpoch = session.connectionEpoch;
           const connection = openAiConnections.get(session.sessionId);
           if (connection) connection.connectionEpoch = session.connectionEpoch;
         }

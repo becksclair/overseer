@@ -243,6 +243,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     private JSONObject deleteCall(DeviceConfig config, NativeCallbackState.ActiveCall fence, boolean replacing) throws Exception {
         JSONObject body = new JSONObject().put("sessionId", fence.sessionId()).put("connectionEpoch", fence.connectionEpoch());
+        if (fence.voiceCallId() != null) body.put("voiceCallId", fence.voiceCallId());
         if (replacing) body.put("reason", "media-recovery");
         return executeRequest(http, config, "/v1/openai/calls", "DELETE", body, null);
     }
@@ -584,13 +585,14 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("sessionId", sessionId);
                 body.put("connectionEpoch", epoch);
                 body.put("sdp", sdp);
+                if (voiceCallId != null) body.put("voiceCallId", voiceCallId);
                 if (dcid != null) body.put("dcid", dcid);
                 DeviceConfig value = config();
-                if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId, replacing))
+                if (!mayStartSignaling(owner, sessionId, epoch, voiceCallId, replacing))
                     throw new IllegalStateException("Voice call ended before provider signaling");
                 posted = true;
                 JSONObject response = executeRequest(http, value, "/v1/openai/calls", "POST", body, MAX_OPENAI_CALL_RESPONSE_BYTES);
-                if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId, replacing))
+                if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId))
                     throw new IllegalStateException("Voice call ended during provider signaling");
                 call.resolve(JSObject.fromJSONObject(response));
             } catch (Exception error) {
@@ -610,11 +612,20 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private synchronized boolean mayFinishSignaling(NativeCallbackState.Owner owner, String sessionId, int epoch,
-                                                    String voiceCallId, boolean replacing) {
+    private synchronized boolean mayStartSignaling(NativeCallbackState.Owner owner, String sessionId, int epoch,
+                                                   String voiceCallId, boolean replacing) {
         NativeCallbackState.ActiveCall fence = callbackState.current(owner);
         return fence != null && fence.connectionEpoch() == epoch &&
             (voiceCallId == null ? foreground : ownsMedia(sessionId, epoch, voiceCallId) && (foreground || replacing));
+    }
+
+    // An accepted provider answer belongs to the call even while its control socket resumes.
+    private synchronized boolean mayFinishSignaling(NativeCallbackState.Owner owner, String sessionId, int epoch,
+                                                   String voiceCallId) {
+        NativeCallbackState.ActiveCall fence = callbackState.current(owner);
+        if (fence == null) return false;
+        if (voiceCallId == null) return foreground && fence.connectionEpoch() == epoch;
+        return resume != null && resume.ownsEstablishedMedia(sessionId, voiceCallId, CallAudioPlugin.ownsCall(voiceCallId));
     }
 
     @PluginMethod
@@ -851,7 +862,11 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
             bootstrap.put("afterSequence", target.sequence);
+            if ("openai".equals(target.provider) && target.voiceCallId != null)
+                bootstrap.put("voiceCallId", target.voiceCallId);
             WebSocket opened = controlHttp.newWebSocket(controlRequest, new WebSocketListener() {
+                private boolean retryingBootstrap;
+
                 @Override public void onOpen(@NonNull WebSocket socket, @NonNull Response response) {
                     synchronized (SecureCredentialPlugin.this) {
                         if (!claimCurrentControl(socket, generation)) {
@@ -893,11 +908,13 @@ public class SecureCredentialPlugin extends Plugin {
                             } else if ("error".equals(type) && !target.ready) {
                                 JSONObject error = value.optJSONObject("error");
                                 if (target.acceptsBootstrapRetry(error == null ? null : error.optString("code"))) {
-                                    socket.cancel(); // onFailure schedules a backoff for this established session.
-                                } else {
-                                    target.established = false;
-                                    socket.close(1008, "Session refused");
+                                    // Retry this handshake without terminating pending work in the renderer.
+                                    retryingBootstrap = true;
+                                    socket.cancel();
+                                    return;
                                 }
+                                target.established = false;
+                                socket.close(1008, "Session refused");
                             }
                         } catch (Exception ignored) {
                             // The renderer owns full protocol validation.
@@ -925,10 +942,12 @@ public class SecureCredentialPlugin extends Plugin {
                         PluginCall pending = takePendingControl(generation);
                         if (pending != null) pending.reject("Control handshake failed", "CONTROL_UNAVAILABLE",
                             new IOException("Control handshake failed", error));
-                        JSObject status = new JSObject();
-                        status.put("state", state);
-                        status.put("code", code);
-                        notifyListeners("controlStatus", status);
+                        if (!retryingBootstrap || !retryable) {
+                            JSObject status = new JSObject();
+                            status.put("state", state);
+                            status.put("code", code);
+                            notifyListeners("controlStatus", status);
+                        }
                         if (retryable) scheduleResume(false);
                         else {
                             resume = null;
@@ -956,7 +975,8 @@ public class SecureCredentialPlugin extends Plugin {
     public synchronized void sendControl(PluginCall call) {
         String message = call.getString("message");
         WebSocket socket = controlSocket;
-        if (socket == null || message == null || message.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+        if (socket == null || resume == null || !resume.acceptsCommands() || message == null ||
+            message.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
             call.reject("Control is unavailable", "CONTROL_UNAVAILABLE");
             return;
         }
@@ -965,13 +985,14 @@ public class SecureCredentialPlugin extends Plugin {
             String type = value.getString("type");
             if (!COMMAND_TYPES.contains(type))
                 throw new IllegalArgumentException("Unsupported Android command");
-            if ("ClientAck".equals(type) && resume != null) {
+            boolean sent = socket.send(message);
+            if (sent && "ClientAck".equals(type)) {
                 JSONObject payload = value.optJSONObject("payload");
                 if (payload != null)
                     resume.acknowledge(value.optString("sessionId"), value.optInt("connectionEpoch"), payload.optInt("throughSequence"));
             }
             JSObject result = new JSObject();
-            result.put("sent", socket.send(message));
+            result.put("sent", sent);
             call.resolve(result);
         } catch (Exception error) {
             call.reject("Invalid control command", "INVALID_COMMAND", error);

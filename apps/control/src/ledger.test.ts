@@ -2270,6 +2270,58 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test.each(["failed", "indeterminate"] as const)(
+    "Android library matches the pending request after an approval reply marked %s",
+    (outcome) => {
+      const ledger = new Ledger(":memory:");
+      try {
+        const epoch = ledger.startSessionConnection(
+          "session-1",
+          "openai",
+          "android",
+          operatorBinding("session-1", "thread"),
+          DEFAULT_VOICE_SETTINGS,
+          "device",
+        );
+        ledger.commitCommand(command(epoch), () => [accepted("accepted")]);
+        ledger.appendEvent("session-1", epoch, {
+          eventId: "approval",
+          type: "TaskApprovalRequired",
+          taskId: "task-1",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          payload: { approvalId: "request", prompt: "Continue?" },
+        });
+        ledger.commitCommand(
+          command(epoch, {
+            eventId: "reply-event",
+            commandId: "reply",
+            type: "ApprovalRespond",
+            payload: { approvalId: "request", decision: "approve" },
+          }),
+          () => [],
+        );
+        ledger.claimOperatorAction("reply");
+        ledger.transitionOperatorAction("reply", "dispatching", outcome, "Reply unavailable");
+        ledger.appendEvent("session-1", epoch, {
+          eventId: `control-${outcome}:reply`,
+          type: "TaskProgress",
+          taskId: "task-1",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          payload: { message: "Reply unavailable" },
+        });
+        const expected = outcome === "failed" ? "approval" : "working";
+        expect(ledger.pendingTaskRequest("session-1", "task-1")?.kind ?? "working").toBe(expected);
+        expect(
+          ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
+        ).toBe(expected);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
+
   test("uses the composite device/order index for strict keyset catalog pages", () => {
     const ledger = new Ledger(":memory:");
     const plan = ledger.database

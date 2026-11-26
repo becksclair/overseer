@@ -1,10 +1,11 @@
-import { expect, mock, test } from "bun:test";
+import { expect, jest, mock, test } from "bun:test";
 import { AndroidOpenAiMedia, type NativeOpenAiBridge } from "./native-openai-media.ts";
 
 function harness(dcid?: 4, serviceId?: string) {
   let state!: (event: { id: string; state: "open" | "closed" | "failed" }) => void;
   let event!: (value: { id: string; message: string }) => void;
   const removed = mock(async () => {});
+  const answered = Promise.withResolvers<void>();
   const native = {
     addListener: async (kind: "event" | "state", callback: typeof event | typeof state) => {
       if (kind === "event") event = callback as typeof event;
@@ -12,7 +13,7 @@ function harness(dcid?: 4, serviceId?: string) {
       return { remove: removed };
     },
     offer: mock(async () => ({ sdp: "offer" })),
-    answer: mock(async () => {}),
+    answer: mock(async () => answered.resolve()),
     send: mock(async () => {}),
     close: mock(async () => {}),
     setAudio: mock(async () => {}),
@@ -35,12 +36,18 @@ function harness(dcid?: 4, serviceId?: string) {
     controlSession: () => control.session,
   };
   const media = new AndroidOpenAiMedia("call", session, hooks, native, serviceId);
-  return { media, native, hooks, removed, event, state, control, session };
+  async function connectReady(sendOnly: boolean, inputEnabled = true) {
+    const connecting = media.connect(sendOnly, inputEnabled);
+    await answered.promise;
+    event({ id: "call", message: '{"type":"session.started"}' });
+    await connecting;
+  }
+  return { media, native, hooks, removed, event, state, control, session, answered, connectReady };
 }
 
 test("a replacement peer starts muted under the original service and closes only its own peer", async () => {
-  const { media, native, state, hooks } = harness(4, "ongoing-service");
-  await media.connect(false, false);
+  const { media, native, state, hooks, connectReady } = harness(4, "ongoing-service");
+  await connectReady(false, false);
   expect(native.offer).toHaveBeenCalledWith({
     id: "call",
     callId: "ongoing-service",
@@ -57,9 +64,9 @@ test("a replacement peer starts muted under the original service and closes only
 
 for (const dcid of [undefined, 4] as const) {
   test(`native peer and signaling share the session's ${dcid ?? "legacy"} channel`, async () => {
-    const { media, native, hooks } = harness(dcid);
+    const { media, native, hooks, connectReady } = harness(dcid);
     const expected = dcid === undefined ? {} : { dcid };
-    await media.connect(false);
+    await connectReady(false);
     expect(native.offer).toHaveBeenCalledWith({ id: "call", sendOnly: false, ...expected });
     expect(hooks.signal).toHaveBeenCalledWith({
       sessionId: "thread",
@@ -80,8 +87,9 @@ for (const dcid of [undefined, 4] as const) {
 }
 
 test("session.started releases pending sends and callbacks from another call have no effect", async () => {
-  const { media, native, hooks, event, state, removed } = harness(4);
-  await media.connect(true);
+  const { media, native, hooks, event, state, removed, answered } = harness(4);
+  const connecting = media.connect(true);
+  await answered.promise;
   expect(native.offer).toHaveBeenCalledWith({ id: "call", sendOnly: true, dcid: 4 });
   expect(await media.send({ type: "first" })).toBe(false);
   state({ id: "call", state: "open" });
@@ -95,6 +103,7 @@ test("session.started releases pending sends and callbacks from another call hav
   event({ id: "call", message: '{"type":"session.started"}' });
   expect(media.sessionStarted).toBe(true);
   expect(await sent).toBe(true);
+  await connecting;
   expect(native.send).toHaveBeenCalledWith({ id: "call", message: '{"type":"second"}' });
   const closing = media.close();
   await Promise.all([closing, media.close()]);
@@ -122,8 +131,8 @@ test("a late signaling answer cannot attach to a closed peer", async () => {
   expect(native.answer).not.toHaveBeenCalled();
 });
 
-test("resuming control during provider POST keeps the latest teardown epoch and rejects the stale answer", async () => {
-  const { media, native, hooks, control, session } = harness(4);
+test("a provider answer accepted during a same-session control resume survives at the latest teardown epoch", async () => {
+  const { media, native, hooks, control, session, event, answered } = harness(4);
   const answer = Promise.withResolvers<{ answerSdp: string }>();
   const posted = Promise.withResolvers<void>();
   hooks.signal.mockImplementation(() => {
@@ -132,11 +141,15 @@ test("resuming control during provider POST keeps the latest teardown epoch and 
   });
   const connecting = media.connect(false);
   await posted.promise;
+  control.session = undefined;
+  expect(media.survivesControlDisconnect).toBeTrue();
   control.session = { ...session, connectionEpoch: 8 };
   media.resumeControl(control.session);
-  answer.resolve({ answerSdp: "stale" });
-  await expect(connecting).rejects.toThrow("cancelled");
-  expect(native.answer).not.toHaveBeenCalled();
+  answer.resolve({ answerSdp: "accepted" });
+  await answered.promise;
+  event({ id: "call", message: '{"type":"session.started"}' });
+  await connecting;
+  expect(native.answer).toHaveBeenCalledWith({ id: "call", sdp: "accepted" });
   expect(media.signalingIdentity.connectionEpoch).toBe(8);
   await media.close();
 });
@@ -166,12 +179,14 @@ test("a replaced control epoch invalidates pending native operations and callbac
 });
 
 test("terminal native state cancels queued messages and native release failures propagate", async () => {
-  const { media, native, hooks, state, removed } = harness(4);
-  await media.connect(false);
+  const { media, native, hooks, state, removed, answered } = harness(4);
+  const connecting = media.connect(false);
+  await answered.promise;
   state({ id: "call", state: "open" });
   const pending = media.send({ type: "queued" });
   state({ id: "call", state: "failed" });
   expect(await pending).toBe(false);
+  await expect(connecting).rejects.toThrow("cancelled");
   expect(hooks.disconnected).toHaveBeenCalledTimes(1);
   expect(native.send).not.toHaveBeenCalled();
   native.close.mockRejectedValue(new Error("native release failed"));
@@ -180,9 +195,8 @@ test("terminal native state cancels queued messages and native release failures 
 });
 
 test("established media carries events and interrupts through control loss and follows the resumed hangup epoch", async () => {
-  const { media, native, hooks, event, control, session } = harness(4);
-  await media.connect(false);
-  event({ id: "call", message: '{"type":"session.started"}' });
+  const { media, native, hooks, event, control, session, connectReady } = harness(4);
+  await connectReady(false);
   control.session = undefined;
   expect(media.survivesControlDisconnect).toBe(true);
   expect(media.sessionStarted).toBe(true);
@@ -206,4 +220,23 @@ test("established media carries events and interrupts through control loss and f
   event({ id: "call", message: '{"type":"stale"}' });
   expect(hooks.event).not.toHaveBeenCalledWith({ type: "stale" });
   await media.close();
+});
+
+test("transport negotiation without session.started times out and releases a queued send", async () => {
+  jest.useFakeTimers();
+  const { media, state, answered, native } = harness(4);
+  try {
+    const connecting = media.connect(false);
+    await answered.promise;
+    await Promise.resolve();
+    state({ id: "call", state: "open" });
+    const sending = media.send({ type: "queued" });
+    jest.advanceTimersByTime(20_000);
+    await expect(connecting).rejects.toThrow("session start timed out");
+    expect(await sending).toBe(false);
+    expect(native.send).not.toHaveBeenCalled();
+  } finally {
+    await media.close();
+    jest.useRealTimers();
+  }
 });

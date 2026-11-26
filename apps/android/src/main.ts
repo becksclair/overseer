@@ -334,6 +334,7 @@ const callAudio = createCallAudioControls({
 const renderedLateOutcomeDeliveries = new Set<string>();
 const spokenLateOutcomeDeliveries = new Set<string>();
 const pendingOutcomeSpeech = new Map<string, string>();
+let outcomeSpeechDrain = Promise.resolve();
 function rejectPendingLateOutcomeRequests(message: string): void {
   deliveryController.rejectPending(new Error(message));
 }
@@ -430,19 +431,20 @@ async function sendOpenAiAppend(kind: "commentary" | "instructions", content: st
   return openAiMedia?.send(liveAppendEvent(kind, content)) ?? false;
 }
 
-async function speakPendingOpenAiResults() {
-  if (!thread.ready || !openAiMedia?.sessionStarted) return;
-  for (const [id, information] of pendingOutcomeSpeech) {
-    pendingOutcomeSpeech.delete(id);
-    if (spokenLateOutcomeDeliveries.has(id)) continue;
-    const media = openAiMedia;
-    if (await media.send(liveAppendEvent("commentary", information))) {
-      spokenLateOutcomeDeliveries.add(id);
-    } else if (mediaRecovery && mediaRecovery.sessionId === thread.target?.sessionId) {
-      pendingOutcomeSpeech.set(id, information);
-      return;
+function speakPendingOpenAiResults() {
+  const drain = outcomeSpeechDrain.then(async () => {
+    for (const [id, information] of pendingOutcomeSpeech) {
+      if (!thread.ready || !openAiMedia?.sessionStarted) return;
+      if (!spokenLateOutcomeDeliveries.has(id)) {
+        if (!(await openAiMedia.send(liveAppendEvent("commentary", information)))) return;
+        spokenLateOutcomeDeliveries.add(id);
+      }
+      pendingOutcomeSpeech.delete(id);
     }
-  }
+  });
+  // The caller reports a failed send. A later ready peer can drain the same delivery.
+  outcomeSpeechDrain = drain.catch(() => {});
+  return drain;
 }
 
 function handleVoiceNativeInput(text: string) {
@@ -1482,6 +1484,7 @@ async function startOpenAiMedia(
       };
     }
     startOpenAiMeter(media);
+    return media;
   } catch (error) {
     await cleanup();
     throw error;
@@ -1519,8 +1522,10 @@ async function recoverOpenAiMedia() {
       reason: "media-recovery",
     });
     if (repair !== mediaRecovery || thread.identity !== session) return;
-    await startOpenAiMedia(session, repair.generation, repair.callId, true);
-    if (repair === mediaRecovery) mediaRecovery = undefined;
+    const replacement = await startOpenAiMedia(session, repair.generation, repair.callId, true);
+    if (repair !== mediaRecovery) return;
+    if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
+    mediaRecovery = undefined;
   } catch (error) {
     if (repair !== mediaRecovery || thread.identity !== session) return;
     if (repair.attempts < 3) {
@@ -2761,7 +2766,10 @@ void Native.addListener("foregroundReady", () => {
   suspended = false;
   // The active service owns this socket even across an Activity resume.
   if (voiceCall.phase === "active") return;
-  void (voiceCall.ending ?? Promise.resolve()).then(reconnectThread).catch(showError);
+  void (voiceCall.ending ?? Promise.resolve())
+    .catch(showError)
+    .then(reconnectThread)
+    .catch(showError);
 });
 
 if (!Capacitor.isNativePlatform()) enrollment.textContent = "Install the Android app to enroll.";
