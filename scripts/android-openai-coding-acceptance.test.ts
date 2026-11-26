@@ -34,7 +34,6 @@ test("Android OpenAI coding acceptance reuses bounded fixture and disposable aut
   expect(uiReady).toBeLessThan(click);
   expect(click).toBeLessThan(connected);
   expect(source).not.toContain("grpc");
-  expect(source).not.toContain("emulator-grpc-audio.py");
   expect(source).toContain('querySelector("#voice-toggle")');
   expect(source).not.toContain('querySelector("#end")');
   expect(source).not.toContain('querySelector("#orb")');
