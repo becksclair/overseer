@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   LIVE_RUNTIME_CONTRACT,
+  OPENAI_LIVE_CALL_RULES,
   MAX_PERSONA_PROMPT_BYTES,
   OPERATOR_RUNTIME_CONTRACT,
   PersonaRegistry,
@@ -39,7 +40,7 @@ function fixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("persona packages", () => {
-  test("loads only the selectable Base and Sky revision 4 packages with distinct hashes", () => {
+  test("loads only the selectable Base and Kate packages with distinct hashes", () => {
     const registry = loadBundledPersonas();
     expect(
       registry
@@ -48,7 +49,7 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 4 },
-      { id: "sky", revision: 4 },
+      { id: "sky", revision: 6 },
     ]);
     const base = registry.get("base");
     const sky = registry.get("sky");
@@ -119,43 +120,44 @@ describe("persona packages", () => {
     );
   });
 
-  test("adapts the shared operating model while keeping Base neutral and Sky personal", () => {
+  test("keeps the tool contract for every persona, with Base neutral and Kate personal", () => {
     const registry = loadBundledPersonas();
     const base = registry.get("base");
-    const sky = registry.get("sky");
-    for (const persona of [base, sky]) {
-      expect(`${persona.raw.live}\n${persona.raw.operator}`).not.toMatch(/\bKate\b/i);
-      expect(persona.raw.live).toMatch(/Lead with the useful answer/i);
-      expect(persona.raw.live).toMatch(/resourceful/i);
+    const kate = registry.get("sky");
+    for (const persona of [base, kate]) {
+      expect(persona.raw.live).toMatch(/Lead with the (useful )?answer/i);
       expect(persona.raw.live).toMatch(/truth/i);
       expect(persona.raw.live).toMatch(/natural/i);
+      // Providers with tools (Gemini) get the tool contract with the persona.
       expect(persona.effective.live).toEndWith(LIVE_RUNTIME_CONTRACT);
       expect(persona.effective.operator).toEndWith(OPERATOR_RUNTIME_CONTRACT);
-      expect(persona.effective.live).toContain("delegate_to_operator");
-      expect(persona.effective.live).toContain("steer_operator");
-      expect(persona.effective.live).toContain("cancel_operator_task");
-      expect(persona.effective.live).toContain(
-        "never mention a backend, operator, handoff, delegation, internal agent",
-      );
-      expect(persona.effective.live).toContain(
-        "one brief, non-empty, request-specific spoken acknowledgement",
-      );
-      expect(persona.effective.live).toContain("Never use a mandatory stock phrase");
-      expect(persona.effective.live).toContain(
-        "Do not name or describe the tool, who performs the work, or the internal execution path",
-      );
-      expect(persona.effective.live).toContain(
-        "Never attribute the result to a tool, person, component, or internal role",
-      );
+      for (const tool of ["delegate_to_operator", "steer_operator", "cancel_operator_task"])
+        expect(persona.effective.live).toContain(tool);
     }
-    expect(base.raw.live).not.toMatch(/\bBex\b|intimat|profan|filthy/i);
+    expect(base.raw.live).not.toMatch(/\bBex\b|\bKate\b|intimat|profan|filthy/i);
     expect(base.raw.operator).not.toMatch(/\bBex\b|impersonat/i);
-    expect(sky.raw.live).toMatch(/\bBex\b/);
-    expect(sky.raw.live).toMatch(/protective/i);
-    expect(sky.raw.live).toMatch(/teasing/i);
-    expect(sky.raw.live).toMatch(/profanity/i);
-    expect(sky.raw.live).toMatch(/filthy/i);
-    expect(sky.raw.operator).toMatch(/without impersonating Sky/i);
+    expect(kate.displayName).toBe("Kate");
+    expect(kate.raw.live).toStartWith("You are Kate.");
+    for (const trait of [/\bBex\b/, /protective/i, /teasing/i, /profanity/i, /cheerful/i, /laugh/i])
+      expect(kate.raw.live).toMatch(trait);
+  });
+
+  test("gives an OpenAI Live call rules that name no tools", () => {
+    for (const rule of [
+      "Never mention a backend, operator, handoff, delegation",
+      "Backchannel policy:",
+      "Interruption policy:",
+      "Delegation policy:",
+      "Delegate to the backend when:",
+      "Do not delegate when:",
+      "Earlier results describe the past",
+      "Do not guess the result while waiting",
+      "leading with the answer itself",
+    ])
+      expect(OPENAI_LIVE_CALL_RULES).toContain(rule);
+    expect(OPENAI_LIVE_CALL_RULES).not.toMatch(
+      /delegate_to_operator|steer_operator|cancel_operator_task/,
+    );
   });
 
   test("rejects traversal, invalid IDs and voices, missing files, and reserved delimiters", () => {
