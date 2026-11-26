@@ -994,6 +994,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection: OpenAiConnection,
     recovering: boolean,
+    transcriptEpoch = connection.connectionEpoch,
   ) => {
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
@@ -1011,6 +1012,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         recovering && intent?.voiceCallId === connection.voiceCallId ? intent : undefined,
     };
     closedOpenAiCalls.set(connection.providerSessionId, closed);
+    // Keep the original epoch for result delivery, and flush speech on the current control epoch.
+    connection.connectionEpoch = transcriptEpoch;
     options.openAiRealtime!.closeCall(sessionId);
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
@@ -1859,7 +1862,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             session.voiceCallId &&
             connection.voiceCallId !== session.voiceCallId
           )
-            closeOpenAiConnection(session.sessionId, connection, false);
+            closeOpenAiConnection(session.sessionId, connection, false, session.connectionEpoch);
           else if (connection) connection.connectionEpoch = session.connectionEpoch;
         }
         if (session.provider === "gemini") {

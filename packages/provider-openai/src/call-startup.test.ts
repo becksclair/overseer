@@ -301,3 +301,30 @@ test("closeAll reports a failed hangup it queued only once", async () => {
     errors: ["Error: attach refused"],
   });
 });
+
+test("a late answer after shutdown gets one final cleanup attempt", async () => {
+  const body = Promise.withResolvers<void>();
+  const failed = Promise.withResolvers<void>();
+  let attempts = 0;
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    timing: { reconnectMinMs: 1, reconnectMaxMs: 1 },
+    fetch: async () => {
+      await body.promise;
+      return Response.json(answer("late"));
+    },
+    socketFactory: async () => {
+      attempts++;
+      throw new Error("offline");
+    },
+    onError: () => failed.resolve(),
+  });
+  const creation = gateway.createCall(input);
+  gateway.closeAll();
+  await expect(creation).rejects.toThrow("cancelled");
+  body.resolve();
+  await failed.promise;
+  await Bun.sleep(25);
+  expect(attempts).toBe(1);
+});

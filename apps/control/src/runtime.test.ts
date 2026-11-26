@@ -1087,16 +1087,28 @@ describe("operator runtime", () => {
   });
 
   test("a new Android call intent retires a previous call whose hangup was lost", async () => {
-    const { control, call, gateway, manager, close } = await androidVoiceFixture();
+    const { control, call, gateway, manager, runtime, close } = await androidVoiceFixture();
     try {
       const first = crypto.randomUUID();
       const epoch = await control("start", first);
       expect((await call("POST", epoch, first)).ok).toBeTrue();
       await control("resume", first);
       expect(gateway.closedCalls).toHaveLength(0);
+      const closeProvider = gateway.closeCall.bind(gateway);
+      gateway.closeCall = (voiceSessionId) => {
+        runtime.recordVoiceTurn({
+          voiceSessionId,
+          providerSessionId: "rtc_voice_1",
+          role: "user",
+          text: "Final words from the previous call",
+          startMs: 12,
+        });
+        closeProvider(voiceSessionId);
+      };
       const next = crypto.randomUUID();
       const nextEpoch = await control("resume", next);
       expect((await call("POST", nextEpoch, next)).ok).toBeTrue();
+      expect(runtime.ledger.hasEvent("voice:rtc_voice_1:user:12")).toBeTrue();
       expect(gateway.closedCalls).toEqual(["voice-1"]);
       expect(manager.settled).toEqual(["operator-session"]);
       expect((await call("DELETE", epoch, first)).ok).toBeFalse();

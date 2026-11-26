@@ -363,6 +363,7 @@ export class OpenAiLiveGateway {
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
 
+  private shutdownGeneration = 0;
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -423,6 +424,7 @@ export class OpenAiLiveGateway {
     const dialogue: Dialogue = (snapshot?.dialogue ?? [])
       .toReversed()
       .map(({ role, text }) => ({ role, text }));
+    const generation = this.shutdownGeneration;
     const creation = new AbortController();
     const signal = input.signal
       ? AbortSignal.any([creation.signal, input.signal])
@@ -501,7 +503,11 @@ export class OpenAiLiveGateway {
         throw new Error("Live session creation returned no session or answer");
       providerId = id;
       // An aborted POST may still deliver a provider ID after the slot has been released.
-      if (abandoned) this.queueProviderHangup(input.voiceSessionId, id);
+      if (abandoned) {
+        if (generation === this.shutdownGeneration)
+          this.queueProviderHangup(input.voiceSessionId, id);
+        else void this.closeProviderSession(id).catch((error) => this.opts.onError?.(error));
+      }
       signal.throwIfAborted();
       const answerSdp = created.transport?.sdp;
       if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
@@ -1318,6 +1324,7 @@ export class OpenAiLiveGateway {
   }
 
   closeAll(): void {
+    this.shutdownGeneration++;
     // closeCall starts its own attempt for any hangup it queues.
     const queued = [...this.pendingHangups.values()];
     for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
