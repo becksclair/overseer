@@ -19,6 +19,7 @@
     "typecheck": "node_modules/@typescript/native/bin/tsc -b",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
+    "voice:transcript": "bun run scripts/voice-transcript.ts",
     "codex:lookup-wrapper": "bun run scripts/codex-lookup-wrapper.ts",
     "spike:control-security": "bun run spikes/control-security.ts",
     "android:sync": "bun run --cwd apps/android sync",
