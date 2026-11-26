@@ -20,5 +20,6 @@ Proof: `turns[0].heard` is a single `Voice` entry, and `events` has no `TaskAcce
 
 ## Gotchas
 
-- If the turn is delegated anyway, check `voiceEvents` for a `response.function_call_arguments.done`
-  shortly after `input_audio_buffer.speech_stopped`: that is the turn classifier's decision.
+- If the turn is delegated anyway, look in `voiceEvents` for `session.delegation.created`
+  after the user's words: present means the voice model asked for the work; absent means the
+  daemon's Decisions check started it (see `packages/provider-openai/src/intent.ts`).

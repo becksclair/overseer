@@ -5,12 +5,12 @@ A request that needs tools or the user's files is acknowledged aloud, handed to 
 
 ## Sub-features
 
-- One short spoken acknowledgement before the work starts.
+- One short spoken acknowledgement, in her own words, within about a second or two.
+- While the work runs she may hum or murmur briefly; she must not invent progress.
 - The operator runs in the T3 "Overseer" project and resolves repositories under `~/projects`.
-- A spoken check-in only if the task runs longer than about ten seconds.
-- The result should be spoken naturally, leading with the answer, with no status labels.
-  Known failing on the Realtime path as of 2026-11-25: runs produced "It's done: ..." and
-  "I completed ...". Check the final `Voice` entry's wording, not only that it exists.
+- The result is spoken naturally, leading with the answer, with no status labels. Check the
+  final `Voice` entry's wording, not only that it exists.
+- Asking the same thing again starts a new task; she does not answer from the earlier result.
 - The operator thread is settled in T3 on hang-up.
 
 ## How to get to it (user POV)
@@ -34,6 +34,23 @@ Proof for the turn:
 
 ## Gotchas
 
-- The `You` entry on a delegated turn is the instruction the voice model wrote for the
-  operator, not a transcript of what was said.
+- The operator's instruction is the user's own words; the daemon adds the recent conversation
+  as a transcript tail. Read the T3 thread to see exactly what the operator received.
+- `say` pauses at commas, which can split one sentence into two turns. The second half then
+  reaches the operator as an addition. Keep scripted lines free of mid-sentence commas when
+  testing something else.
 - The operator has full access. Use read-only requests.
+
+## An operator question, and work that is sent back
+
+Use `--converse` for these; a scripted line cannot answer her.
+
+- **Question.** Ask for something and tell her to ask you first, for example "count the lines
+  in one package, but first ask me which with a multiple choice question: apps control or
+  packages personas". `events` then has `TaskQuestion`; she asks it aloud; your `/say` answer
+  is followed by more `TaskProgress` and the result, with no second `TaskAccepted`.
+- **Sent back.** A `TaskProgress` of "The first attempt did not finish; trying again" or "The
+  reply covered only part of the request; asking for the rest" marks a quiet second round.
+  She must not have announced it, and `TaskCompleted.summary` carries both replies. Neither
+  can be forced from a call; the unit tests in `apps/control/src/runtime.test.ts` ("sending
+  work back to the operator") cover the paths.

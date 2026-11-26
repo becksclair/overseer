@@ -7,10 +7,36 @@
  * `.overseer/voice-selftest/<timestamp>/report.json`.
  *
  * Usage: bun run voice:selftest --say "First thing to say" [--say "Second"] [options]
- *   --voice <name>         macOS voice for `say` (default: system voice)
+ *   --say "+4:Text"        speak this 4 seconds after the previous line ended, without waiting
+ *                          for that turn to settle (to add to or cancel work in progress)
+ *   --converse <port>      instead of scripted lines, hold a live conversation: the call stays
+ *                          up and each line is given as it is needed, so it can answer her.
+ *                            curl -d "Hi, it's me" http://127.0.0.1:<port>/say    speaks the line
+ *                              and returns what she said back, once she has stopped speaking
+ *                            curl -X POST http://127.0.0.1:<port>/listen          what she says next
+ *                            curl -d /path/to/sound.wav http://127.0.0.1:<port>/play  plays an audio
+ *                              file into the call instead (a bang, a yawn) and returns her reaction
+ *                            curl -X POST http://127.0.0.1:<port>/hangup          ends the call
+ *                          Also saves recording-tight.m4a, with the pauses between turns cut
+ *                          short: the driver takes seconds to decide what to say next.
+ *   --reply-quiet-ms <n>   in a conversation, her turn is over after this long silent (default 1400)
+ *   --partner <scene.md>   instead of scripted lines, a second GPT-Live session plays the other
+ *                          side of the call, briefed by the scene file, and talks with her at
+ *                          natural speed until --partner-s seconds have passed (default 180)
+ *   --partner-voice <v>    the partner's gpt-live voice (default willow)
+ *   --partner-name <name>  the partner's name in the scene (default: none given)
+ *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
+ *                          voices `say` cannot select, such as Siri voices
+ *                          (`com.apple.siri.natural.en-US-G`; list them in Swift with
+ *                          AVSpeechSynthesisVoice.speechVoices()); or a pocket-tts voice:
+ *                          `male` / `female` (TTS_VOICE_MALE / TTS_VOICE_FEMALE, with
+ *                          POCKET_TTS_API_KEY, from env or .env) or `pocket:<name>`.
+ *                          Default: the system voice.
  *   --turn-timeout-s <n>   give up on a turn after n seconds (default 120)
  *   --quiet-ms <n>         a turn is over after this long idle (default 4000)
  *   --no-build             reuse apps/desktop/dist instead of rebuilding it
+ *   --no-record            do not record the call (by default OpenAI stores the call for 30
+ *                          days and its audio is saved next to the report as recording.m4a)
  *
  * Needs T3 Code running and signed in (`bun run t3:sign-in`) and OPENAI_API_KEY (env or .env).
  * The operator runs with full access: keep prompts read-only.
@@ -32,13 +58,18 @@ function options(argv: string[]) {
   const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
-    if (argument === "--no-build") flags.add(argument);
+    if (argument === "--no-build" || argument === "--no-record") flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
     else if (argument.startsWith("--")) values.set(argument, argv[++index] ?? "");
     else throw new Error(`Unexpected argument: ${argument}`);
   }
-  if (says.length === 0 || says.some((line) => !line.trim()))
-    throw new Error('Give at least one --say "<what to say>"');
+  const converse = values.has("--converse");
+  const partner = values.get("--partner");
+  if (
+    [converse, partner !== undefined, says.length > 0].filter(Boolean).length !== 1 ||
+    says.some((line) => !line.trim())
+  )
+    throw new Error('Give --say "<what to say>" lines, or --converse <port>, or --partner <scene>');
   // A NaN timeout would disable every deadline in `until` and hang the run.
   const numeric = (name: string, fallback: number) => {
     const value = Number(values.get(name) ?? fallback);
@@ -50,7 +81,18 @@ function options(argv: string[]) {
     voice: values.get("--voice"),
     turnTimeoutMs: numeric("--turn-timeout-s", 120) * 1_000,
     quietMs: numeric("--quiet-ms", 4_000),
+    conversePort: converse ? numeric("--converse", 0) : undefined,
+    replyQuietMs: numeric("--reply-quiet-ms", 1_400),
+    partner: partner
+      ? {
+          scene: partner,
+          voice: values.get("--partner-voice") ?? "willow",
+          name: values.get("--partner-name"),
+          seconds: numeric("--partner-s", 180),
+        }
+      : undefined,
     build: !flags.has("--no-build"),
+    record: !flags.has("--no-record"),
   };
 }
 
@@ -71,30 +113,194 @@ async function until<T>(
   what: string,
   timeoutMs: number,
   probe: () => Promise<T | undefined> | T | undefined,
+  everyMs = 300,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await probe();
     if (value !== undefined) return value;
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-    await Bun.sleep(300);
+    await Bun.sleep(everyMs);
   }
 }
 
-/** Speak a line with macOS `say` into a WAV file and return it as base64. */
+/**
+ * The pocket-tts voice for `--voice`: `male` and `female` name the voices in `TTS_VOICE_MALE` and
+ * `TTS_VOICE_FEMALE`, and `pocket:<name>` any other; undefined for every other voice.
+ */
+export function pocketVoice(voice: string | undefined, env = process.env): string | undefined {
+  if (voice === "male" || voice === "female") {
+    const name = env[voice === "male" ? "TTS_VOICE_MALE" : "TTS_VOICE_FEMALE"];
+    if (!name)
+      throw new Error(`--voice ${voice} needs TTS_VOICE_${voice.toUpperCase()} (env or .env)`);
+    if (!env.POCKET_TTS_API_KEY)
+      throw new Error(`--voice ${voice} needs POCKET_TTS_API_KEY (env or .env)`);
+    return name;
+  }
+  return voice?.startsWith("pocket:") ? voice.slice("pocket:".length) : undefined;
+}
+
+/**
+ * Speak a line into a WAV file and return it as base64: with macOS `say`, or, for a voice given
+ * by identifier (it contains a dot, e.g. `com.apple.siri.natural.en-US-G`), with the system
+ * speech synthesizer.
+ */
 async function synthesize(text: string, path: string, voice?: string): Promise<string> {
-  const command = [
-    "say",
-    ...(voice ? ["-v", voice] : []),
-    "--file-format=WAVE",
-    "--data-format=LEI16@24000",
-    "-o",
-    path,
-    text,
-  ];
+  const pocket = pocketVoice(voice);
+  if (pocket) {
+    const response = await fetch(
+      `${process.env.POCKET_TTS_URL ?? "https://tts.heliasar.com"}/v1/audio/speech`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${process.env.POCKET_TTS_API_KEY ?? ""}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "pocket-tts",
+          input: text,
+          voice: pocket,
+          response_format: "wav",
+        }),
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
+    if (!response.ok) throw new Error(`speech failed: pocket-tts answered HTTP ${response.status}`);
+    const wav = new Uint8Array(await response.arrayBuffer());
+    await writeFile(path, wav);
+    return Buffer.from(wav).toString("base64");
+  }
+  // Run through the `swift` interpreter: a compiled copy of the helper is not shown Siri voices.
+  const command = voice?.includes(".")
+    ? ["swift", join(import.meta.dir, "speak-with-voice.swift"), voice, path, text]
+    : [
+        "say",
+        ...(voice ? ["-v", voice] : []),
+        "--file-format=WAVE",
+        "--data-format=LEI16@24000",
+        "-o",
+        path,
+        text,
+      ];
   const result = Bun.spawnSync(command, { stderr: "pipe" });
-  if (!result.success) throw new Error(`say failed: ${result.stderr.toString().trim()}`);
+  if (!result.success) throw new Error(`speech failed: ${result.stderr.toString().trim()}`);
   return Buffer.from(await readFile(path)).toString("base64");
+}
+
+type Segment = { startMs: number; endMs: number };
+
+/**
+ * Measure the conversation from the stereo recording (the user on the left channel, the
+ * assistant on the right): when each side spoke, and how long the assistant took to start
+ * speaking after each time the user stopped.
+ */
+export function analyzeRecording(wav: Uint8Array) {
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  let offset = 12;
+  let rate = 24_000;
+  let channels = 2;
+  while (offset + 8 <= wav.byteLength) {
+    const id = String.fromCharCode(...wav.subarray(offset, offset + 4));
+    const size = view.getUint32(offset + 4, true);
+    if (id === "fmt ") {
+      channels = view.getUint16(offset + 10, true);
+      rate = view.getUint32(offset + 12, true);
+    }
+    if (id === "data") break;
+    offset += 8 + size + (size % 2);
+  }
+  const data = offset + 8;
+  const frame = Math.floor(rate / 50); // 20 ms
+  const frames = Math.floor((wav.byteLength - data) / (frame * channels * 2));
+  const speech = (channel: number): Segment[] => {
+    const segments: Segment[] = [];
+    for (let index = 0; index < frames; index += 1) {
+      let energy = 0;
+      for (let sample = 0; sample < frame; sample += 1) {
+        const value = view.getInt16(
+          data + ((index * frame + sample) * channels + channel) * 2,
+          true,
+        );
+        energy += value * value;
+      }
+      // About -40 dBFS: above the scripted microphone's noise floor, below quiet speech.
+      if (Math.sqrt(energy / frame) < 330) continue;
+      const startMs = index * 20;
+      const last = segments.at(-1);
+      // Pauses under 400 ms are within one stretch of speech.
+      if (last && startMs - last.endMs < 400) last.endMs = startMs + 20;
+      else segments.push({ startMs, endMs: startMs + 20 });
+    }
+    return segments.filter((segment) => segment.endMs - segment.startMs >= 120);
+  };
+  const user = speech(0);
+  const assistant = channels > 1 ? speech(1) : [];
+  // After each user utterance: how long until the assistant next started speaking.
+  const responseDelaysMs = user.flatMap((segment, index) => {
+    const reply = assistant.find((candidate) => candidate.startMs >= segment.endMs - 200);
+    const nextUser = user[index + 1];
+    return reply && (!nextUser || reply.startMs < nextUser.startMs)
+      ? [Math.max(0, reply.startMs - segment.endMs)]
+      : [];
+  });
+  return { durationMs: frames * 20, user, assistant, responseDelaysMs };
+}
+
+/** Mix a stereo 16-bit WAV down to one channel, so both voices play in both ears. */
+export function mixToMono(wav: Uint8Array): Uint8Array {
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  let offset = 12;
+  while (String.fromCharCode(...wav.subarray(offset, offset + 4)) !== "data")
+    offset += 8 + view.getUint32(offset + 4, true) + (view.getUint32(offset + 4, true) % 2);
+  const data = offset + 8;
+  const rate = view.getUint32(24, true);
+  const frames = Math.floor((wav.byteLength - data) / 4);
+  const mono = new Uint8Array(44 + frames * 2);
+  const out = new DataView(mono.buffer);
+  mono.set(new TextEncoder().encode("RIFF"), 0);
+  out.setUint32(4, 36 + frames * 2, true);
+  mono.set(new TextEncoder().encode("WAVEfmt "), 8);
+  out.setUint32(16, 16, true);
+  out.setUint16(20, 1, true);
+  out.setUint16(22, 1, true);
+  out.setUint32(24, rate, true);
+  out.setUint32(28, rate * 2, true);
+  out.setUint16(32, 2, true);
+  out.setUint16(34, 16, true);
+  mono.set(new TextEncoder().encode("data"), 36);
+  out.setUint32(40, frames * 2, true);
+  for (let frame = 0; frame < frames; frame += 1) {
+    const sum = view.getInt16(data + frame * 4, true) + view.getInt16(data + frame * 4 + 2, true);
+    out.setInt16(44 + frame * 2, Math.max(-32_768, Math.min(32_767, sum)), true);
+  }
+  return mono;
+}
+
+/**
+ * Cut every silence in a mono 16-bit WAV (as `mixToMono` writes it) down to `keepMs`, so a
+ * conversation whose driver paused to think plays at the pace it was spoken.
+ */
+export function trimPauses(wav: Uint8Array, keepMs: number): Uint8Array {
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  const frame = Math.floor(view.getUint32(24, true) / 50) * 2; // 20 ms of samples, in bytes
+  const kept: Uint8Array[] = [];
+  let quietMs = 0;
+  for (let offset = 44; offset + frame <= wav.byteLength; offset += frame) {
+    let energy = 0;
+    for (let sample = 0; sample < frame; sample += 2) {
+      const value = view.getInt16(offset + sample, true);
+      energy += value * value;
+    }
+    quietMs = Math.sqrt(energy / (frame / 2)) < 330 ? quietMs + 20 : 0;
+    if (quietMs <= keepMs) kept.push(wav.subarray(offset, offset + frame));
+  }
+  const out = new Uint8Array(44 + kept.length * frame);
+  out.set(wav.subarray(0, 44));
+  kept.forEach((bytes, index) => out.set(bytes, 44 + index * frame));
+  const header = new DataView(out.buffer);
+  header.setUint32(4, out.byteLength - 8, true);
+  header.setUint32(40, out.byteLength - 44, true);
+  return out;
 }
 
 /** A Chrome DevTools session on the desktop app's main page. */
@@ -172,6 +378,99 @@ const TRACE = `(() => {
   return trace.map((event) => ({ ...event, at: event.at - trace[0].at }));
 })()`;
 
+/**
+ * Whether a request to the conversation endpoint comes from a local driver such as curl. What it
+ * says is spoken into a call whose operator has full access to this machine, so a web page must
+ * not reach it: browsers send `Origin` on a cross-origin POST, and a DNS-rebound page names its
+ * own host.
+ */
+export function fromLocalDriver(request: Request, port: number): boolean {
+  return !request.headers.has("origin") && request.headers.get("host") === `127.0.0.1:${port}`;
+}
+
+/**
+ * In the app page: a second WebRTC connection whose microphone is what the assistant says and
+ * whose voice goes into the scripted microphone. Resolves to its SDP offer.
+ */
+const PARTNER_OFFER = `(async () => {
+  const mic = window.overseerSyntheticMic;
+  const peer = (window.__partner = new RTCPeerConnection());
+  for (const track of mic.heard.getAudioTracks()) peer.addTrack(track, mic.heard);
+  peer.addEventListener("track", (event) => mic.join(event.streams[0] ?? new MediaStream([event.track])));
+  const channel = peer.createDataChannel("oai-events");
+  channel.addEventListener("message", (message) => {
+    try {
+      const event = JSON.parse(message.data);
+      mic.trace.push({
+        at: Date.now(),
+        type: "partner." + event.type,
+        ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
+      });
+    } catch {}
+  });
+  await peer.setLocalDescription(await peer.createOffer());
+  return peer.localDescription.sdp;
+})()`;
+
+/** Start a GPT-Live session that plays the other side of the call, briefed by a scene. */
+async function startPartner(
+  page: { evaluate<T>(expression: string): Promise<T> },
+  partner: { scene: string; voice: string; name?: string },
+) {
+  const brief = (await readFile(partner.scene, "utf8")).trim();
+  const scene = partner.name
+    ? `Your name is ${partner.name}. Introduce yourself by that name.\n\n${brief}`
+    : brief;
+  const sdp = await page.evaluate<string>(PARTNER_OFFER);
+  const response = await fetch("https://api.openai.com/v1/live/sessions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ""}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      session: {
+        model: "gpt-live-1.1",
+        instructions: `${scene.trim()}\n\nYou are on a voice call with Kate. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
+        audio: { output: { voice: partner.voice } },
+        input: [
+          {
+            type: "message",
+            role: "developer",
+            content: [
+              {
+                type: "input_text",
+                text: "Kate just picked up and said hello. Open the call in character now.",
+              },
+            ],
+          },
+        ],
+      },
+      transport: { type: "webrtc", sdp },
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok)
+    throw new Error(`The partner session failed: HTTP ${response.status} ${await response.text()}`);
+  const answer = ((await response.json()) as { transport?: { sdp?: string } }).transport?.sdp;
+  if (!answer) throw new Error("The partner session returned no SDP answer");
+  await page.evaluate(
+    `window.__partner.setRemoteDescription({ type: "answer", sdp: ${JSON.stringify(answer)} })`,
+  );
+}
+
+/** What the assistant has said since a moment in the run, and when she was last audible. */
+const heardSince = (since: number) => `(() => {
+  const mic = window.overseerSyntheticMic;
+  const words = mic.trace.filter(
+    (event) => event.at >= ${since} && event.type === "session.output_transcript.delta",
+  );
+  return {
+    text: words.map((event) => event.transcript ?? "").join("").trim(),
+    lastAt: Math.max(mic.heardAt, words.at(-1)?.at ?? 0),
+  };
+})()`;
+
 async function main() {
   const selected = options(process.argv.slice(2));
   const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
@@ -225,6 +524,7 @@ async function main() {
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
+          ...(selected.record ? { OVERSEER_RECORD_CALLS_DIR: evidence } : {}),
         },
         stdout: daemonLog,
         stderr: daemonLog,
@@ -298,19 +598,123 @@ async function main() {
     await until("the call to connect", 30_000, async () =>
       (await snapshot()).activity === "listening" ? true : undefined,
     );
-    let seen = (await settle(0, 30_000)).entries;
+    // A partner joins straight away: it takes seconds to connect, and her greeting is for it.
+    if (selected.partner) {
+      await until("her voice to arrive", 30_000, async () =>
+        (await page!.evaluate<boolean>("Boolean(window.overseerSyntheticMic?.heard)"))
+          ? true
+          : undefined,
+      );
+      await startPartner(page, selected.partner);
+      console.log(`The partner (${selected.partner.voice}) joined the call`);
+    }
+    let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;
     report.opening = seen;
 
-    for (const [index, text] of selected.says.entries()) {
-      const clip = await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice);
-      const startedAt = Date.now();
+    const lines = selected.says.map((line) => {
+      const timed = /^\+(\d+(?:\.\d+)?):(.*)$/su.exec(line);
+      return timed
+        ? { text: timed[2]!.trim(), afterMs: Number(timed[1]) * 1_000 }
+        : { text: line, afterMs: undefined };
+    });
+    if (selected.conversePort !== undefined) {
+      /** Her next stretch of speech after `since`, once she has been silent for a moment. */
+      const reply = (since: number) =>
+        until(
+          "her reply",
+          selected.turnTimeoutMs,
+          async () => {
+            const heard = await page!.evaluate<{ text: string; lastAt: number }>(heardSince(since));
+            return heard.text &&
+              heard.lastAt > since &&
+              Date.now() - heard.lastAt >= selected.replyQuietMs
+              ? heard.text
+              : undefined;
+          },
+          100,
+        );
+      let clips = 0;
+      let hangUp!: () => void;
+      const hungUp = new Promise<void>((done) => (hangUp = done));
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: selected.conversePort,
+        idleTimeout: 255,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          if (!fromLocalDriver(request, server.port!))
+            return new Response("Forbidden\n", { status: 403 });
+          if (request.method !== "POST") return new Response("POST only\n", { status: 405 });
+          try {
+            if (path === "/hangup") {
+              hangUp();
+              return new Response("Hanging up\n");
+            }
+            const startedAt = Date.now();
+            const text = (await request.text()).trim();
+            if ((path === "/say" || path === "/play") && text) {
+              const clip =
+                path === "/say"
+                  ? await synthesize(text, join(scratch, `say-${clips++}.wav`), selected.voice)
+                  : Buffer.from(await readFile(text)).toString("base64");
+              // Like a person, wait for her to finish rather than talk over her.
+              await until(
+                "her to stop speaking",
+                selected.turnTimeoutMs,
+                async () =>
+                  Date.now() -
+                    (await page!.evaluate<number>("window.overseerSyntheticMic.heardAt")) >=
+                  selected.replyQuietMs
+                    ? true
+                    : undefined,
+                100,
+              );
+              await page!.evaluate(`window.overseerSyntheticMic.speak(${JSON.stringify(clip)})`);
+            } else if (path !== "/listen") return new Response("Unknown\n", { status: 404 });
+            const heard = await reply(Date.now());
+            (report.turns as unknown[]).push({
+              said: path === "/say" ? text : path === "/play" ? `(played ${text})` : "(listening)",
+              tookMs: Date.now() - startedAt,
+              heard: [{ label: "Voice", text: heard, kind: "assistant" }],
+            });
+            return new Response(`${heard}\n`);
+          } catch (error) {
+            return new Response(`${error instanceof Error ? error.message : String(error)}\n`, {
+              status: 500,
+            });
+          }
+        },
+      });
+      console.log(`She opened with: ${seen.map((entry) => entry.text).join(" ")}`);
+      console.log(
+        `Conversation is live on http://127.0.0.1:${server.port} (POST /say, /listen, /hangup)`,
+      );
+      await hungUp;
+      await server.stop();
+    }
+    if (selected.partner) {
+      await Bun.sleep(selected.partner.seconds * 1_000);
+      await page.evaluate("window.__partner?.close()");
+      // Let her finish whatever she was saying before hanging up.
+      await Bun.sleep(2_000);
+    }
+    let said: string[] = [];
+    let startedAt = Date.now();
+    for (const [index, line] of lines.entries()) {
+      if (line.afterMs !== undefined) await Bun.sleep(line.afterMs);
+      else startedAt = Date.now();
+      const clip = await synthesize(line.text, join(scratch, `say-${index}.wav`), selected.voice);
       await page.evaluate(`window.overseerSyntheticMic.speak(${JSON.stringify(clip)})`);
+      said.push(line.text);
+      // A timed next line is spoken into this turn, so the turn is not over yet.
+      if (lines[index + 1]?.afterMs !== undefined) continue;
       const after = await settle(seen.length + 1, selected.turnTimeoutMs);
       (report.turns as unknown[]).push({
-        said: text,
+        said: said.join(" / "),
         tookMs: Date.now() - startedAt,
         heard: after.entries.slice(seen.length),
       });
+      said = [];
       seen = after.entries;
     }
 
@@ -335,6 +739,30 @@ async function main() {
   // The daemon settles the operator thread on hang-up, polling every few seconds. After a
   // failed turn the operator may still be working, so give it longer to finish.
   await Bun.sleep(failure ? 25_000 : 8_000);
+  if (selected.record && page) {
+    // The daemon saves the stereo recording (her on the left, the assistant on the right) a few
+    // seconds after hang-up; keep a small copy with both voices mixed that is easy to share.
+    const wav = await until(
+      "the call recording",
+      90_000,
+      async () => [...new Bun.Glob("*.wav").scanSync(evidence)][0],
+    ).catch(() => undefined);
+    if (wav) {
+      const stereo = await readFile(join(evidence, wav));
+      const mono = join(scratch, "recording-mono.wav");
+      await writeFile(mono, mixToMono(stereo));
+      const recording = join(evidence, "recording.m4a");
+      const converted = Bun.spawnSync(["afconvert", "-f", "m4af", "-d", "aac", mono, recording]);
+      report.recording = converted.success ? recording : join(evidence, wav);
+      if (selected.conversePort !== undefined) {
+        const tight = join(evidence, "recording-tight.m4a");
+        await writeFile(mono, trimPauses(mixToMono(stereo), 700));
+        if (Bun.spawnSync(["afconvert", "-f", "m4af", "-d", "aac", mono, tight]).success)
+          report.recordingTight = tight;
+      }
+      report.recordingAnalysis = analyzeRecording(stereo);
+    } else report.recordingError = "No recording arrived within 90 seconds";
+  }
   try {
     const ledger = new Database(database, { readonly: true });
     report.events = ledger
@@ -374,11 +802,18 @@ async function main() {
     for (const entry of turn.heard)
       console.log(`${entry.label.toUpperCase().padEnd(6)} ${entry.text}`);
   }
-  console.log(`\nEvidence: ${evidence}`);
+  const analysis = report.recordingAnalysis as ReturnType<typeof analyzeRecording> | undefined;
+  if (analysis)
+    console.log(
+      `\nShe started speaking ${analysis.responseDelaysMs.map((ms) => `${(ms / 1_000).toFixed(1)} s`).join(", ")} after each time the user stopped.`,
+    );
+  if (report.recording) console.log(`Recording: ${report.recording}`);
+  if (report.recordingTight) console.log(`Without the pauses: ${report.recordingTight}`);
+  console.log(`Evidence: ${evidence}`);
   if (failure) {
     console.error(`FAILED: ${report.error}`);
     process.exit(1);
   }
 }
 
-await main();
+if (import.meta.main) await main();

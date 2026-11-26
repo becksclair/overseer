@@ -18,5 +18,7 @@ It should hold exactly one `Voice` entry of a sentence or two.
 
 ## Gotchas
 
-- The greeting is only sent when the user presses Start, not on a reconnect.
+- A resumed session is welcomed back instead of greeted afresh.
+- The greeting is asked for through the Live session's initial input; its wording is the
+  model's, and the API does not guarantee one.
 - Only OpenAI calls greet. Gemini calls do not yet.
