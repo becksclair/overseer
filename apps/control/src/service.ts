@@ -118,12 +118,14 @@ export type ControlServiceOptions = {
     androidDeviceId?: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
-  endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
+  endOpenAiCall?: (
+    request: OpenAiCallEndRequest,
+  ) => { closed: boolean } | Promise<{ closed: boolean }>;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
   onSession?: (session: {
-    voiceCallId?: string;
+    voiceCallId?: string | null;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -817,7 +819,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
           const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           return json(
-            options.endOpenAiCall({
+            await options.endOpenAiCall({
               ...(voiceCallId ? { voiceCallId } : {}),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
@@ -899,7 +901,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
-            const voiceCallId = androidVoiceCallId(value.voiceCallId, data.principal);
+            const voiceCallId =
+              init.provider === "gemini" &&
+              data.principal.kind === "device" &&
+              value.voiceCallId === null
+                ? null // A modern Android client explicitly resumed without a voice service.
+                : androidVoiceCallId(value.voiceCallId, data.principal);
             if (init.provider === "gemini" && !options.geminiEnabled)
               throw new Error(GEMINI_DISABLED_MESSAGE);
             mark("start-frame-accepted");
@@ -1002,7 +1009,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ),
                 );
             options.onSession?.({
-              ...(voiceCallId && init.mode === "resume" ? { voiceCallId } : {}),
+              ...(voiceCallId !== undefined ? { voiceCallId } : {}),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,
@@ -1024,7 +1031,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (replay)
               for (const event of replay.events)
                 socket.send(JSON.stringify({ type: "event", event, replay: true }));
-            socket.send(JSON.stringify({ type: "event", event: ready }));
+            socket.send(
+              JSON.stringify({
+                type: "event",
+                event: ready,
+                ...(replay && init.owner === "android"
+                  ? { pendingPrompt: ledger.androidResumePrompt(init.sessionId) }
+                  : {}),
+              }),
+            );
             if (init.mode === "resume") {
               const batch = ledger.latestVoiceUpdateProjection(init.sessionId, epoch);
               if (batch) deliverVoiceUpdate(socket, data, batch);

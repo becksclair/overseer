@@ -43,6 +43,14 @@ public final class CallAudioPlugin extends Plugin {
         return id != null && owner != null && owner.service != null && id.equals(owner.callId);
     }
 
+    static void controlRefused(String id) {
+        CallAudioPlugin owner = current;
+        if (id != null && owner != null)
+            owner.main.post(() -> {
+                if (current == owner && id.equals(owner.callId)) owner.endExternally();
+            });
+    }
+
     static boolean isInterrupted(String id) { return ownsCall(id) && current.interrupted; }
 
     @PluginMethod public void start(PluginCall call) {

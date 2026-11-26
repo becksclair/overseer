@@ -2270,7 +2270,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test.each(["failed", "indeterminate"] as const)(
+  test.each(["failed", "indeterminate", "restart"] as const)(
     "Android library matches the pending request after an approval reply marked %s",
     (outcome) => {
       const ledger = new Ledger(":memory:");
@@ -2292,6 +2292,19 @@ describe("SQLite ledger", () => {
           ingestionPolicy: "eligible",
           payload: { approvalId: "request", prompt: "Continue?" },
         });
+        if (outcome !== "restart")
+          ledger.appendEvent("session-1", epoch, {
+            eventId: "progress-after-approval",
+            type: "TaskProgress",
+            taskId: "task-1",
+            source: "operator",
+            ingestionPolicy: "eligible",
+            payload: { message: "Still working" },
+          });
+        expect(
+          ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
+        ).toBe("approval");
+        expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("approval");
         ledger.commitCommand(
           command(epoch, {
             eventId: "reply-event",
@@ -2302,15 +2315,21 @@ describe("SQLite ledger", () => {
           () => [],
         );
         ledger.claimOperatorAction("reply");
-        ledger.transitionOperatorAction("reply", "dispatching", outcome, "Reply unavailable");
-        ledger.appendEvent("session-1", epoch, {
-          eventId: `control-${outcome}:reply`,
-          type: "TaskProgress",
-          taskId: "task-1",
-          source: "operator",
-          ingestionPolicy: "eligible",
-          payload: { message: "Reply unavailable" },
-        });
+        if (outcome === "restart") ledger.recoverOperatorActions();
+        else {
+          ledger.transitionOperatorAction("reply", "dispatching", outcome, "Reply unavailable");
+          ledger.appendEvent("session-1", epoch, {
+            eventId: `control-${outcome}:reply`,
+            type: "TaskProgress",
+            taskId: "task-1",
+            source: "operator",
+            ingestionPolicy: "eligible",
+            payload: { message: "Reply unavailable" },
+          });
+        }
+        expect(ledger.androidResumePrompt("session-1")?.eventId ?? null).toBe(
+          outcome === "failed" ? "approval" : null,
+        );
         const expected = outcome === "failed" ? "approval" : "working";
         expect(ledger.pendingTaskRequest("session-1", "task-1")?.kind ?? "working").toBe(expected);
         expect(

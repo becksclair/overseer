@@ -119,7 +119,7 @@ type NativeBridge = {
     voiceCallId?: string;
   }): Promise<{ state: string }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
-  disconnectControl(): Promise<{ closed: boolean }>;
+  disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   createOpenAiCall(options: {
     sessionId: string;
     connectionEpoch: number;
@@ -162,6 +162,7 @@ type NativeBridge = {
     listener: (event: {
       state: string;
       code?: number;
+      terminal?: boolean;
       sessionId?: string;
       provider?: Provider;
       afterSequence?: number;
@@ -169,7 +170,7 @@ type NativeBridge = {
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: "foregroundLost" | "foregroundReady",
-    listener: () => void,
+    listener: (event: { resuming?: boolean }) => void,
   ): Promise<PluginListenerHandle>;
 };
 
@@ -323,12 +324,7 @@ const callAudio = createCallAudioControls({
     if (audioContext) void (held ? audioContext.suspend() : audioContext.resume()).catch(showError);
     if (!held) void restoreMicrophone(change).catch(showError);
   },
-  ended: () =>
-    void stopVoice(false, true)
-      .then(() => {
-        if (!document.hidden) return reconnectThread();
-      })
-      .catch(showError),
+  ended: () => void stopVoice(false, true).catch(showError),
   error: showError,
 });
 const renderedLateOutcomeDeliveries = new Set<string>();
@@ -1133,6 +1129,35 @@ function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>)
   questionForm.append(submit);
 }
 
+function showPendingPrompt(
+  event: Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }> | null,
+) {
+  if (
+    event?.type === "TaskQuestion" &&
+    pendingQuestion?.eventId === event.eventId &&
+    !question.hidden
+  )
+    return;
+  if (
+    event?.type === "TaskApprovalRequired" &&
+    pendingApproval?.taskId === event.taskId &&
+    pendingApproval?.approvalId === event.payload.approvalId &&
+    !approval.hidden
+  )
+    return;
+  pendingQuestion = undefined;
+  pendingApproval = undefined;
+  approval.hidden = true;
+  question.hidden = true;
+  if (event?.type === "TaskQuestion") renderQuestion(event);
+  else if (event?.type === "TaskApprovalRequired" && event.taskId) {
+    pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
+    approvalPrompt.textContent = event.payload.prompt;
+    approval.hidden = false;
+    setChatDrawer(true);
+  }
+}
+
 function handleEvent(event: EventEnvelope, replay: boolean) {
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
     acceptanceTaskEvents.record(event);
@@ -1149,7 +1174,8 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       return;
     case "AssistantTurnFinal":
       if (event.source === "operator") {
-        if (event.taskId) latestOperatorReply = { taskId: event.taskId, text: event.payload.text };
+        const taskId = event.taskId ?? activeTaskId;
+        if (taskId) latestOperatorReply = { taskId, text: event.payload.text };
         entry("Operator", event.payload.text, "operator");
       } else {
         entry("Voice", event.payload.text, "assistant");
@@ -1166,17 +1192,8 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       entry("Progress", event.payload.message, "operator");
       return;
     case "TaskQuestion":
-      renderQuestion(event);
-      break;
     case "TaskApprovalRequired":
-      setChatDrawer(true);
-      if (event.taskId)
-        pendingApproval = {
-          approvalId: event.payload.approvalId,
-          taskId: event.taskId,
-        };
-      approvalPrompt.textContent = event.payload.prompt;
-      approval.hidden = false;
+      if (!replay) showPendingPrompt(event);
       break;
     case "TaskCompleted":
       entry(
@@ -1253,7 +1270,19 @@ async function onControlMessage(raw: string) {
   if (message.type === "event") {
     const event = parseEventEnvelope(message.event);
     const replay = message.replay === true;
-    if (thread.acceptEvent(event, replay)) handleEvent(event, replay);
+    if (thread.acceptEvent(event, replay)) {
+      handleEvent(event, replay);
+      if (!replay && event.type === "SessionReady" && "pendingPrompt" in message) {
+        const prompt = message.pendingPrompt ? parseEventEnvelope(message.pendingPrompt) : null;
+        if (
+          prompt === null ||
+          (prompt.sessionId === event.sessionId &&
+            (prompt.type === "TaskApprovalRequired" || prompt.type === "TaskQuestion"))
+        ) {
+          showPendingPrompt(prompt);
+        }
+      }
+    }
   } else if (message.type === "command" && typeof message.commandId === "string") {
     commandReceipts.accept(message.commandId, message.duplicate === true, message.outcome);
   } else if (message.type === "error") {
@@ -1547,6 +1576,7 @@ async function recoverOpenAiMedia() {
 async function startGeminiMedia(
   current: AndroidControlIdentity & Pick<OwningClientSession, "livePersona">,
   startupGeneration: number,
+  logicalCallId: string,
 ) {
   const reconstruction = stagedGeminiSnapshot;
   if (
@@ -1599,7 +1629,7 @@ async function startGeminiMedia(
     nextHost = new AndroidGeminiHost({
       token: authorization.token,
       model: authorization.model,
-      logicalCallId: crypto.randomUUID(),
+      logicalCallId,
       initialHistory: reconstruction.history,
       systemInstruction:
         current.livePersona.provider === "gemini"
@@ -1962,7 +1992,7 @@ async function startVoice() {
           if (thread.identity !== current) throw new Error("Voice control connection was replaced");
           await startOpenAiMedia(current, generation, id);
         } else {
-          await startGeminiMedia(current, generation);
+          await startGeminiMedia(current, generation, id);
           voiceCall.assertCurrent(generation);
           await callAudio.start(id);
         }
@@ -2073,11 +2103,11 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
     }).catch((error) => {
       endError ??= error;
     });
-  if (nativeBackgroundFence || !thread.ready) {
-    thread.disconnect();
-    await Native.disconnectControl().catch((error) => {
-      endError ??= error;
-    });
+  try {
+    const { closed } = await Native.disconnectControl({ afterVoice: true });
+    if (closed) thread.disconnect();
+  } catch (error) {
+    endError ??= error;
   }
   if (acceptanceEnabled)
     window.overseerAndroidAcceptanceTeardown = {
@@ -2737,6 +2767,15 @@ void Native.addListener("controlStatus", (event) => {
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   thread.disconnect(message);
+  if (event.terminal) {
+    thread.forget();
+    commandReceipts.rejectAll("Control session refused");
+    connection.textContent = "Offline";
+    if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
+      void stopVoice().catch(showError);
+    updateComposer();
+    return;
+  }
   if (
     openAiMedia &&
     !mediaRecovery &&
@@ -2762,10 +2801,10 @@ void Native.addListener("foregroundLost", () => {
     updateComposer();
   }
 });
-void Native.addListener("foregroundReady", () => {
+void Native.addListener("foregroundReady", (event) => {
   suspended = false;
   // The active service owns this socket even across an Activity resume.
-  if (voiceCall.phase === "active") return;
+  if (voiceCall.phase === "active" || event.resuming) return;
   void (voiceCall.ending ?? Promise.resolve())
     .catch(showError)
     .then(reconnectThread)

@@ -2289,7 +2289,7 @@ export class Ledger {
 
   // Only the enrolled phone's opt-in library view includes a task title. Stay within the
   // current reset generation and restrict both lookups to the already-authorized page.
-  private androidLibrarySummaries(ids: string[]) {
+  private androidThreadStates(ids: string[]) {
     type Summary = NonNullable<SessionCatalogItem["library"]>;
     const rows = this.database
       .query<
@@ -2297,31 +2297,23 @@ export class Ledger {
           session_id: string;
           title: string | null;
           state: Summary["state"] | null;
-          rejected_task: string | null;
+          task_id: string | null;
+          context_start_sequence: number;
         },
         string[]
       >(`
-      SELECT b.voice_session_id AS session_id,
+      SELECT b.voice_session_id AS session_id, b.context_start_sequence,
         (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
                         json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
          FROM session_events e WHERE e.session_id = b.voice_session_id
            AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
          ORDER BY e.sequence LIMIT 1) AS title,
         CASE
-           WHEN e.event_type IN ('TaskQuestion','TaskApprovalRequired') AND EXISTS (
-             SELECT 1 FROM operator_actions a WHERE a.session_id = e.session_id
-               AND a.task_id = json_extract(e.envelope_json, '$.taskId')
-               AND a.request_id = coalesce(json_extract(e.envelope_json, '$.payload.questionId'),
-                                           json_extract(e.envelope_json, '$.payload.approvalId'))
-               AND a.state IN ('pending','dispatching','completed')) THEN 'working'
-           WHEN e.event_type = 'TaskQuestion' THEN 'question'
-           WHEN e.event_type = 'TaskApprovalRequired' THEN 'approval'
            WHEN e.event_type = 'TaskCompleted' THEN 'completed'
            WHEN e.event_type = 'TaskFailed' THEN 'failed'
            WHEN e.event_type = 'TaskCancelled' THEN 'cancelled'
            WHEN e.event_type IS NOT NULL THEN 'working' END AS state,
-        CASE WHEN e.event_type = 'TaskProgress' AND e.event_id GLOB 'control-failed:*'
-          THEN json_extract(e.envelope_json, '$.taskId') END AS rejected_task
+        json_extract(e.envelope_json, '$.taskId') AS task_id
       FROM operator_thread_bindings b
       LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
         SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
@@ -2332,18 +2324,31 @@ export class Ledger {
         AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
     `)
       .all(...ids);
-    const summaries = new Map<string, Summary>();
+    const summaries = new Map<
+      string,
+      {
+        library: Summary;
+        prompt: Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }> | null;
+      }
+    >();
     for (const row of rows) {
       const title = truncateUtf8(row.title?.replace(/\s+/gu, " ").trim() ?? "", 120);
-      const pending = row.rejected_task
-        ? this.pendingTaskRequest(row.session_id, row.rejected_task)
-        : null;
+      const request =
+        row.state === "working" && row.task_id
+          ? this.projectedTaskRequest(row.session_id, row.task_id)
+          : null;
+      const pending =
+        request && request.event.sequence > row.context_start_sequence ? request : null;
       summaries.set(row.session_id, {
-        ...(title ? { title } : {}),
-        state: pending?.kind ?? row.state ?? "ready",
+        library: { ...(title ? { title } : {}), state: pending?.kind ?? row.state ?? "ready" },
+        prompt: pending?.event ?? null,
       });
     }
     return summaries;
+  }
+
+  androidResumePrompt(sessionId: string) {
+    return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
   }
 
   private decorateSessionCatalogRows(
@@ -2353,7 +2358,7 @@ export class Ledger {
     if (rows.length === 0) return [];
     const ids = rows.map((row) => row.session_id);
     const placeholders = ids.map(() => "?").join(",");
-    const summaries = library ? this.androidLibrarySummaries(ids) : undefined;
+    const summaries = library ? this.androidThreadStates(ids) : undefined;
     const deletionRows = this.database
       .query<SessionCatalogDeletionRow, string[]>(`
         SELECT ds.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
@@ -2417,7 +2422,7 @@ export class Ledger {
         contextEpoch: row.context_epoch,
         contextStartSequence: row.context_start_sequence,
         hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
-        ...(summaries && !deletion ? { library: summaries.get(row.session_id) } : {}),
+        ...(summaries && !deletion ? { library: summaries.get(row.session_id)?.library } : {}),
         persona: {
           id: row.persona_id,
           revision: row.persona_revision,
@@ -6636,6 +6641,11 @@ export class Ledger {
     taskId: string,
   ): { requestId: string; kind: "question" | "approval" } | null {
     this.session(sessionId);
+    const pending = this.projectedTaskRequest(sessionId, taskId);
+    return pending ? { requestId: pending.requestId, kind: pending.kind } : null;
+  }
+
+  private projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
     const action = this.database

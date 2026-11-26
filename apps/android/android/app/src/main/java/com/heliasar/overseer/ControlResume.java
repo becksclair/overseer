@@ -6,7 +6,8 @@ import java.util.concurrent.ThreadLocalRandom;
 final class ControlResume {
     final String sessionId;
     final String provider;
-    final String voiceCallId;
+    String voiceCallId;
+    int geminiGeneration;
     int sequence;
     int epoch;
     boolean established;

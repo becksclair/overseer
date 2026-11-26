@@ -108,11 +108,14 @@ class SessionScopeTest(unittest.TestCase):
             levels.touch()
             with closing(sqlite3.connect(ledger)) as db, db:
                 db.execute(
-                    "CREATE TABLE session_events (session_id, event_type, sequence, created_at)"
+                    "CREATE TABLE session_events (session_id, event_type, sequence, created_at, envelope_json)"
                 )
                 db.execute(
-                    "INSERT INTO session_events VALUES ('test', 'UserTurnFinal', 1, ?)",
-                    (datetime.datetime.now(datetime.UTC).isoformat(),),
+                    "INSERT INTO session_events VALUES ('test', 'UserTurnFinal', 1, ?, ?)",
+                    (
+                        datetime.datetime.now(datetime.UTC).isoformat(),
+                        json.dumps({"source": "openai"}),
+                    ),
                 )
             args = argparse.Namespace(
                 ledger=ledger,
@@ -133,17 +136,24 @@ class SessionScopeTest(unittest.TestCase):
     def test_accepts_only_fresh_durable_final_on_target_session(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute(
-                "CREATE TABLE session_events (session_id, event_type, sequence, created_at)"
+                "CREATE TABLE session_events (session_id, event_type, sequence, created_at, envelope_json)"
             )
-            for session, kind, sequence, stamp in [
-                ("a", "AssistantTurnFinal", 1, 1200),
-                ("a", "UserTurnFinal", 2, 1400),
-                ("b", "AssistantTurnFinal", 3, 2200),
+            for session, kind, sequence, stamp, source in [
+                ("a", "AssistantTurnFinal", 1, 1200, "openai"),
+                ("a", "UserTurnFinal", 2, 1400, "openai"),
+                ("b", "AssistantTurnFinal", 3, 2200, "openai"),
+                ("a", "AssistantTurnFinal", 4, 2400, "operator"),
             ]:
                 utc = datetime.datetime.fromtimestamp(stamp / 1000, datetime.UTC)
                 db.execute(
-                    "INSERT INTO session_events VALUES(?,?,?,?)",
-                    (session, kind, sequence, utc.isoformat()),
+                    "INSERT INTO session_events VALUES(?,?,?,?,?)",
+                    (
+                        session,
+                        kind,
+                        sequence,
+                        utc.isoformat(),
+                        json.dumps({"source": source}),
+                    ),
                 )
             self.assertEqual(latest_final(db, "a", 1100), 1200)
             self.assertIsNone(latest_final(db, "a", 1300))

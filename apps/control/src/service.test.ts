@@ -1585,6 +1585,73 @@ describe("control service", () => {
     }
   });
 
+  test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
+    const ledger = new Ledger(":memory:");
+    const id = "session-1";
+    const device = "prompt-device";
+    let epoch = ledger.startSessionConnection(
+      id,
+      "openai",
+      "android",
+      sessionBinding(id),
+      DEFAULT_VOICE_SETTINGS,
+      device,
+    );
+    const prompt = ledger.appendEvent(id, epoch, {
+      eventId: "approval",
+      taskId: "task-1",
+      type: "TaskApprovalRequired",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      payload: { approvalId: "request", prompt: "Continue?" },
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: () => ({ kind: "device", deviceId: device }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    async function resume(afterSequence: number) {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId: id,
+            provider: "openai",
+            owner: "android",
+            afterSequence,
+          }),
+        );
+        epoch = (await inbox.next("session")).connectionEpoch;
+        for (;;) {
+          const frame = await inbox.next("event");
+          if (!frame.replay) return frame;
+        }
+      } finally {
+        inbox.socket.close();
+      }
+    }
+    try {
+      expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
+      ledger.commitCommand(
+        {
+          ...command(epoch),
+          source: "android",
+          type: "ApprovalRespond",
+          payload: { approvalId: "request", decision: "approve" },
+        },
+        () => [],
+      );
+      expect(await resume(0)).toMatchObject({
+        event: { type: "SessionReady" },
+        pendingPrompt: null,
+      });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("rolls back a prepared Reset when its atomic connection fence goes stale", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection("session-1", "openai", "desktop", {

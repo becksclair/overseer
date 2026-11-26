@@ -471,7 +471,7 @@ def run(args):
                     audio.wait(
                         lambda: (
                             (folder / "result-ready").exists()
-                            and time.monotonic() - audio.last_loud >= args.quiet
+                            and audio.quiet(args.quiet)
                         ),
                         args.timeout,
                         "the spoken operator result",

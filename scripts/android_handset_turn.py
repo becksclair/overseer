@@ -149,6 +149,7 @@ def latest_final(
     row = db.execute(
         """SELECT created_at FROM session_events
            WHERE session_id = ? AND event_type = ?
+             AND json_extract(envelope_json, '$.source') = 'openai'
            ORDER BY sequence DESC LIMIT 1""",
         (session, kind),
     ).fetchone()

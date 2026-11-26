@@ -132,11 +132,14 @@ public class SecureCredentialPlugin extends Plugin {
         if (!active) {
             if (CallAudioPlugin.protectsVoice()) return;
             plugin.endActiveCallBestEffort();
-            plugin.closeControl();
+            plugin.suspendControl();
             plugin.notifyListeners("foregroundLost", new JSObject());
         } else {
-            synchronized (plugin) { plugin.scheduleResume(true); }
-            plugin.notifyListeners("foregroundReady", new JSObject());
+            synchronized (plugin) {
+                JSObject status = new JSObject().put("resuming", plugin.resume != null && plugin.resume.established);
+                plugin.notifyListeners("foregroundReady", status);
+                plugin.scheduleResume(true);
+            }
         }
     }
 
@@ -144,8 +147,10 @@ public class SecureCredentialPlugin extends Plugin {
         SecureCredentialPlugin plugin = current;
         if (plugin == null || voiceCallId == null) return;
         synchronized (plugin) {
-            if (!plugin.foreground && plugin.resume != null && voiceCallId.equals(plugin.resume.voiceCallId)) {
-                plugin.closeControl();
+            if (plugin.resume == null || !voiceCallId.equals(plugin.resume.voiceCallId)) return;
+            plugin.releaseVoiceOwnership();
+            if (!plugin.foreground) {
+                plugin.suspendControl();
                 plugin.notifyListeners("foregroundLost", new JSObject());
             }
         }
@@ -155,7 +160,7 @@ public class SecureCredentialPlugin extends Plugin {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
         plugin.endActiveCallBestEffort();
-        plugin.closeControl();
+        if (!plugin.foreground) plugin.suspendControl();
     }
 
     private SharedPreferences preferences() {
@@ -862,10 +867,11 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
             bootstrap.put("afterSequence", target.sequence);
-            if ("openai".equals(target.provider) && target.voiceCallId != null)
-                bootstrap.put("voiceCallId", target.voiceCallId);
+            if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
+            else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
             WebSocket opened = controlHttp.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean retryingBootstrap;
+                private boolean refused;
 
                 @Override public void onOpen(@NonNull WebSocket socket, @NonNull Response response) {
                     synchronized (SecureCredentialPlugin.this) {
@@ -889,6 +895,7 @@ public class SecureCredentialPlugin extends Plugin {
                     synchronized (SecureCredentialPlugin.this) {
                         if (!claimCurrentControl(socket, generation)) return;
                         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_CONTROL_BYTES) {
+                            refused = true;
                             socket.close(1009, "Message too large");
                             return;
                         }
@@ -914,6 +921,7 @@ public class SecureCredentialPlugin extends Plugin {
                                     return;
                                 }
                                 target.established = false;
+                                refused = true;
                                 socket.close(1008, "Session refused");
                             }
                         } catch (Exception ignored) {
@@ -942,16 +950,19 @@ public class SecureCredentialPlugin extends Plugin {
                         PluginCall pending = takePendingControl(generation);
                         if (pending != null) pending.reject("Control handshake failed", "CONTROL_UNAVAILABLE",
                             new IOException("Control handshake failed", error));
+                        retryable = retryable && !refused;
                         if (!retryingBootstrap || !retryable) {
                             JSObject status = new JSObject();
                             status.put("state", state);
                             status.put("code", code);
+                            status.put("terminal", !retryable);
                             notifyListeners("controlStatus", status);
                         }
                         if (retryable) scheduleResume(false);
                         else {
                             resume = null;
                             controlRequest = null;
+                            CallAudioPlugin.controlRefused(target.voiceCallId);
                         }
                     }
                 }
@@ -991,6 +1002,10 @@ public class SecureCredentialPlugin extends Plugin {
                 if (payload != null)
                     resume.acknowledge(value.optString("sessionId"), value.optInt("connectionEpoch"), payload.optInt("throughSequence"));
             }
+            if (sent && resume.voiceCallId != null && resume.voiceCallId.equals(value.optString("logicalCallId"))) {
+                if ("gemini.transport.started".equals(type)) resume.geminiGeneration = value.optInt("generation");
+                if ("gemini.transport.ended".equals(type) && !value.optBoolean("reconnectable")) resume.geminiGeneration = 0;
+            }
             JSObject result = new JSObject();
             result.put("sent", sent);
             call.resolve(result);
@@ -1000,21 +1015,54 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void disconnectControl(PluginCall call) {
+    public synchronized void disconnectControl(PluginCall call) {
+        if (call.getBoolean("afterVoice", false) && resume != null && resume.established) {
+            releaseVoiceOwnership();
+            if (foreground) scheduleResume(false);
+            else suspendControl();
+            call.resolve(new JSObject().put("closed", !foreground));
+            return;
+        }
         closeControl();
         JSObject result = new JSObject();
         result.put("closed", true);
         call.resolve(result);
     }
 
-    private void closeControl() {
+    // End the exact announced Gemini transport before losing the socket. If offline,
+    // the next authenticated bootstrap reconciles the logical call on the daemon.
+    private synchronized void releaseVoiceOwnership() {
+        if (resume == null || resume.voiceCallId == null) return;
+        if (resume.geminiGeneration > 0 && controlSocket != null) {
+            JSObject ended = new JSObject().put("schemaVersion", 1).put("type", "gemini.transport.ended")
+                .put("logicalCallId", resume.voiceCallId).put("generation", resume.geminiGeneration)
+                .put("kind", "closed").put("reconnectable", false);
+            if (!resume.acceptsCommands() || !controlSocket.send(ended.toString()))
+                controlSocket.cancel(); // The next bootstrap must advertise a silent thread.
+        }
+        resume.geminiGeneration = 0;
+        resume.voiceCallId = null;
+    }
+
+    private synchronized void suspendControl() {
+        releaseVoiceOwnership();
+        closeControl(true);
+    }
+
+    private void closeControl() { closeControl(false); }
+
+    private void closeControl(boolean suspend) {
         WebSocket socket;
         PluginCall pending;
         synchronized (this) {
             cancelRetry();
             cancelHandshakeDeadline();
-            resume = null;
-            controlRequest = null;
+            if (suspend && resume != null && resume.established) {
+                resume.beginAttempt();
+            } else {
+                resume = null;
+                controlRequest = null;
+            }
             pending = callbackState.cancelControl();
             socket = controlSocket;
             controlSocket = null;

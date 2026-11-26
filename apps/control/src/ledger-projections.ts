@@ -55,12 +55,16 @@ export function pendingTaskRequest(
   database: Database,
   sessionId: string,
   taskId: string,
-): PendingTaskRequest | null {
+):
+  | (PendingTaskRequest & {
+      event: Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }>;
+    })
+  | null {
   const event = latestEvent(database, sessionId, PENDING_REQUEST_EVENT_TYPES, taskId);
   if (!event) return null;
   if (event.type === "TaskQuestion")
-    return { requestId: event.payload.questionId, kind: "question" };
+    return { event, requestId: event.payload.questionId, kind: "question" };
   if (event.type === "TaskApprovalRequired")
-    return { requestId: event.payload.approvalId, kind: "approval" };
+    return { event, requestId: event.payload.approvalId, kind: "approval" };
   return null;
 }
