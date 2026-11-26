@@ -71,7 +71,15 @@ export type OperatorResult =
   | { kind: "indeterminate"; commandId: string; reason: string };
 
 export type OperatorEvent =
-  | { kind: "progress"; eventId: string; threadId: string; messageID?: string; text: string }
+  | {
+      kind: "progress";
+      eventId: string;
+      threadId: string;
+      messageID?: string;
+      text: string;
+      /** The run is stopped until someone approves or denies a permission request in T3. */
+      approval?: true;
+    }
   | {
       kind: "question";
       eventId: string;
@@ -142,13 +150,19 @@ export interface OperatorContract {
 /** T3 permission mode for an operator thread. Edits-only mode leaves other approvals to T3's UI. */
 export type OperatorRuntimeMode = (typeof OPERATOR_RUNTIME_MODES)[number];
 
+/**
+ * Modes a thread can be created in. `approval-required` is for threads Overseer runs on its own
+ * (background look-ups); it is not a setting she can choose for the operator.
+ */
+export type OperatorThreadMode = OperatorRuntimeMode | "approval-required";
+
 export interface OperatorManagerContract {
   readonly projectId: string;
   create(
     voiceSessionId: string,
     threadGeneration: number,
     model: OperatorModelSelection,
-    runtimeMode: OperatorRuntimeMode,
+    runtimeMode: OperatorThreadMode,
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
@@ -399,6 +413,9 @@ export type T3OperatorOptions = {
   onError?: (error: unknown) => void;
 };
 
+/** The id of the `cancelled` event an abort of an idle thread delivers in place of a run's end. */
+export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;
+
 export class T3Operator implements OperatorContract {
   readonly target: OperatorTarget;
   readonly #client: T3McpClient;
@@ -580,7 +597,7 @@ export class T3Operator implements OperatorContract {
           else
             this.#synthetic.push({
               kind: "cancelled",
-              eventId: `${commandId}:no-active-run`,
+              eventId: idleAbortEventId(commandId),
               threadId: this.target.threadId,
             });
           return { kind: "accepted", commandId };
@@ -757,10 +774,9 @@ export class T3Operator implements OperatorContract {
           threadId,
           ...(item.messageId ? { messageID: item.messageId } : {}),
           // Overseer cannot answer T3 permission prompts; they wait for approval in T3's UI.
-          text:
-            item.type === "approval_request"
-              ? "Waiting for approval in T3 Code"
-              : item.title || item.type.replaceAll("_", " "),
+          ...(item.type === "approval_request"
+            ? { text: "Waiting for approval in T3 Code", approval: true as const }
+            : { text: item.title || item.type.replaceAll("_", " ") }),
         });
       }
     }
@@ -934,7 +950,7 @@ export class T3OperatorManager implements OperatorManagerContract {
     voiceSessionId: string,
     threadGeneration: number,
     model: OperatorModelSelection,
-    runtimeMode: OperatorRuntimeMode,
+    runtimeMode: OperatorThreadMode,
   ): Promise<OperatorContract> {
     if (!voiceSessionId || !Number.isInteger(threadGeneration) || threadGeneration < 1)
       throw new Error("voiceSessionId and a positive threadGeneration are required");

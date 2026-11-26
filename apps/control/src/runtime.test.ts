@@ -10,7 +10,7 @@ import type {
   OperatorManagerContract,
   OperatorModelSelection,
   OperatorResult,
-  OperatorRuntimeMode,
+  OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/t3-operator";
 import { loadBundledPersonas, OPENAI_LIVE_CALL_RULES } from "@overseer/personas";
@@ -107,7 +107,7 @@ class FakeOperatorManager implements OperatorManagerContract {
     voiceSessionId: string;
     threadGeneration: number;
     model: OperatorModelSelection;
-    runtimeMode: OperatorRuntimeMode;
+    runtimeMode: OperatorThreadMode;
   }> = [];
   readonly #primary: FakeOperator;
 
@@ -119,7 +119,7 @@ class FakeOperatorManager implements OperatorManagerContract {
     voiceSessionId: string,
     threadGeneration: number,
     model: OperatorModelSelection,
-    runtimeMode: OperatorRuntimeMode,
+    runtimeMode: OperatorThreadMode,
   ): Promise<OperatorContract> {
     this.created.push({ voiceSessionId, threadGeneration, model, runtimeMode });
     const operator =
@@ -4647,6 +4647,67 @@ describe("sending work back to the operator", () => {
       });
       await Bun.sleep(30);
       expect(openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("look-ups on the read-only instance are stopped, not left waiting, when they ask for approval", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+      backgroundInstance: "codexo",
+    });
+    try {
+      const prepare = (providerCallId: string) =>
+        runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId,
+          name: "prepare_context",
+          instruction: "Her: Inma texted me about dinner.",
+        });
+      await prepare("prep-1");
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const lane = manager.created.at(-1)!;
+      expect(lane.model.instanceId).toBe("codexo");
+      expect(lane.runtimeMode).toBe("approval-required");
+      // The operator she talks to keeps its own instance and mode.
+      expect(manager.created[0]!.model.instanceId).not.toBe("codexo");
+      expect(manager.created[0]!.runtimeMode).toBe("full-access");
+      await until(() => background.actions.length === 1);
+      background.emit({
+        kind: "progress",
+        eventId: "approval",
+        threadId: background.target.threadId,
+        text: "Waiting for approval in T3 Code",
+        approval: true,
+      });
+      await until(() => background.actions.some((action) => action.kind === "abort"));
+      expect(openAiRealtime.backgrounds).toEqual([]);
+      // The run had already ended, so T3 reports no active run and the adapter queues a cancel.
+      const aborted = background.actions.find((action) => action.kind === "abort")!;
+      background.emit({
+        kind: "cancelled",
+        eventId: `${aborted.commandId}:no-active-run`,
+        threadId: background.target.threadId,
+      });
+      // The lane is free again for the next look-up, which that stale cancel does not end.
+      await prepare("prep-2");
+      await until(
+        () => background.actions.filter((action) => action.kind === "prompt").length === 2,
+      );
+      background.emit({
+        kind: "progress",
+        eventId: "approval-2",
+        threadId: background.target.threadId,
+        text: "Waiting for approval in T3 Code",
+        approval: true,
+      });
+      await until(
+        () => background.actions.filter((action) => action.kind === "abort").length === 2,
+      );
     } finally {
       await close();
     }

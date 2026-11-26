@@ -25,6 +25,7 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
+import { idleAbortEventId } from "@overseer/t3-operator";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -194,6 +195,12 @@ export type OperatorRuntimeOptions = Omit<
   judgeNarration?: NarrationJudge;
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
+  /**
+   * The T3 provider instance background look-ups run on, set up to read only (see
+   * `scripts/codex-lookup-wrapper.ts`). Its threads run in approval-required mode, and a run that
+   * stops for approval is cancelled. Without it, look-ups run like the operator.
+   */
+  backgroundInstance?: string;
 };
 
 /**
@@ -2108,7 +2115,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const quietLanes = new Map<
     string,
-    { operator?: Promise<OperatorContract>; busy: boolean; count: number; briefs: string[] }
+    {
+      operator?: Promise<OperatorContract>;
+      busy: boolean;
+      count: number;
+      briefs: string[];
+      /** The cancel the last abort leaves queued if the run had already ended; not a later run's. */
+      staleCancel?: string;
+    }
   >();
 
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
@@ -2123,14 +2137,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), QUIET_PREP_TIMEOUT_MS);
     timer.unref?.();
+    let operator: OperatorContract | undefined;
+    let running = false;
     try {
       if (!lane.operator) {
         const settings = ledger.sessionSettings(call.voiceSessionId).desired;
+        const instance = options.backgroundInstance;
         const created = options.operators.create(
           `${call.voiceSessionId}:background`,
           connectionEpoch,
-          operatorModel(settings),
-          settings.operator.runtime_mode,
+          instance ? { ...operatorModel(settings), instanceId: instance } : operatorModel(settings),
+          instance ? "approval-required" : settings.operator.runtime_mode,
         );
         lane.operator = created;
         // A thread that failed to start is tried again by the next check.
@@ -2138,7 +2155,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           if (lane.operator === created) lane.operator = undefined;
         });
       }
-      const operator = await lane.operator;
+      operator = await lane.operator;
       const events = await operator.events(abort.signal);
       const sent = await operator.dispatch({
         kind: "prompt",
@@ -2147,12 +2164,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         delivery: "queue",
       });
       if (sent.kind !== "accepted") return;
+      running = true;
       let brief: string | undefined;
       let completed = false;
       for await (const event of events) {
+        if (event.kind === "cancelled" && event.eventId === lane.staleCancel) continue;
         if (event.kind === "assistant-text") brief = event.text;
+        // Nobody approves a look-up: the run is stopped below instead of left waiting in T3.
+        if (event.kind === "progress" && event.approval) break;
         completed = event.kind === "completed";
-        if (completed || event.kind === "failed" || event.kind === "cancelled") break;
+        if (completed || event.kind === "failed" || event.kind === "cancelled") {
+          running = false;
+          break;
+        }
       }
       // A run that failed, was cancelled or timed out may have said only what it would do.
       if (!completed || !brief || /^nothing relevant\.?$/iu.test(brief.trim())) return;
@@ -2167,6 +2191,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } finally {
       clearTimeout(timer);
       abort.abort();
+      // A run that stopped for approval or ran out of time is cancelled, so it neither waits in
+      // T3 for someone to approve it nor holds up the next look-up queued behind it.
+      if (running && operator) {
+        const commandId = crypto.randomUUID();
+        lane.staleCancel = idleAbortEventId(commandId);
+        await operator
+          .dispatch({ kind: "abort", commandId })
+          .catch((error: unknown) => options.onError?.(error));
+      }
       lane.busy = false;
     }
   };

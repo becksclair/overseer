@@ -563,7 +563,7 @@ describe("T3Operator.events", () => {
     seen.push(...(await collect(events, (all) => all.some((event) => event.kind === "completed"))));
     abort.abort();
     expect(seen.map((event) => event.kind)).toEqual(["progress", "assistant-text", "completed"]);
-    expect(seen[0]).toMatchObject({ text: "Waiting for approval in T3 Code" });
+    expect(seen[0]).toMatchObject({ text: "Waiting for approval in T3 Code", approval: true });
   });
 
   test("a send's run that T3 has not projected yet does not end the turn", async () => {
