@@ -55,6 +55,8 @@ class FakeOperator implements OperatorContract {
   readonly reconciliations = new Map<string, OperatorResult>();
   readonly #events: OperatorEvent[] = [];
   #wake: (() => void) | undefined;
+  /** How many times the runtime has subscribed to this operator's events. */
+  subscriptions = 0;
 
   constructor(threadId = "operator-session") {
     this.target = { projectId: "/project", threadId, model: OPERATOR_MODEL };
@@ -76,6 +78,7 @@ class FakeOperator implements OperatorContract {
   }
 
   async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    this.subscriptions += 1;
     const take = () => this.#events.shift();
     const wait = () =>
       new Promise<void>((resolve) => {
@@ -329,6 +332,12 @@ async function until(read: () => boolean): Promise<void> {
     await Bun.sleep(10);
   }
 }
+
+/** Picks each question's choice whose label she said. */
+const pickByLabel: NonNullable<
+  Parameters<typeof createOperatorRuntime>[0]["pickAnswers"]
+> = async ({ questions, said }) =>
+  questions.map((entry) => entry.options.find((option) => said.includes(option)));
 
 class Inbox {
   readonly socket: WebSocket;
@@ -3919,6 +3928,88 @@ describe("sending work back to the operator", () => {
       expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", delivery: "steer" });
     } finally {
       await close();
+    }
+  });
+
+  test("a question still waiting after a restart takes her spoken answer", async () => {
+    const ledger = new Ledger(":memory:");
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const question: OperatorEvent = {
+      kind: "question",
+      eventId: "request-1:question",
+      threadId: "operator-session",
+      requestId: "request-1",
+      prompt: "Which checkout?",
+      questions: [
+        {
+          header: "Checkout",
+          question: "Which checkout?",
+          options: [
+            { label: "overseer", description: "" },
+            { label: "brave", description: "" },
+          ],
+        },
+      ],
+      verbatim: {},
+    };
+    const first = await voiceTask(operator, {
+      ledger,
+      operators: manager,
+      pickAnswers: pickByLabel,
+    });
+    operator.emit(question);
+    await until(() => first.openAiRealtime.outputs.length === 1);
+    await first.close();
+
+    // After the restart, the recovered subscription replays the question it is still waiting on.
+    const openAiRealtime = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      openAiRealtime,
+      ledger,
+      pickAnswers: pickByLabel,
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      // The desktop reconnects the call to the restarted daemon.
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.type("session");
+      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+      await until(() => operator.subscriptions > 1);
+      operator.emit(question);
+      await Bun.sleep(20);
+      await runtime.handleOpenAiFunctionCall({
+        ...first.voiceCall,
+        providerCallId: "answer-call",
+        name: "steer_operator",
+        instruction: "The overseer one",
+      });
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "question",
+        requestId: "request-1",
+        answers: [["overseer"]],
+      });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
     }
   });
 

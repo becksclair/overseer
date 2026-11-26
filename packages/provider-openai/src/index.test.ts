@@ -39,6 +39,7 @@ function harness(
     registers?: Array<{ register: Register; confidence: number } | Error>;
     /** Whether each user turn is worth a background check. */
     background?: boolean;
+    timing?: Partial<typeof TIMING>;
   } = {},
 ) {
   const registers = [...(options.registers ?? [])];
@@ -66,7 +67,7 @@ function harness(
   let eventId = 0;
   const gateway = new OpenAiLiveGateway({
     apiKey: "key",
-    timing: TIMING,
+    timing: { ...TIMING, ...options.timing },
     ...(options.recordCalls ? { recordCalls: true } : {}),
     fetch: async (input, init) => {
       const url = String(input);
@@ -286,6 +287,25 @@ describe("OpenAiLiveGateway", () => {
       delegation_id: null,
       content: "It failed, and it will not be tried again. The reason given: no such repo",
     });
+  });
+
+  test("a result the socket fails to send is reported as not delivered", async () => {
+    const live = harness();
+    await live.start();
+    live.say("Which branch?");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    live.socket().send = () => {
+      throw new Error("socket is closing");
+    };
+    await expect(
+      live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "item_1",
+        output: { status: "completed", summary: "main." },
+      }),
+    ).rejects.toThrow();
   });
 
   test("keeps the voice model aware of long work, and stops once it ends", async () => {
@@ -794,6 +814,17 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_late");
     await Bun.sleep(80);
     expect(live.calls.map((call) => call.name)).toEqual(["delegate_to_operator"]);
+  });
+
+  test("a request the voice model did not hand off is still judged when she speaks again quickly", async () => {
+    const live = harness({ intent: "delegate", timing: { missedDelegationMs: 200 } });
+    await live.start();
+    live.say("Check my email.");
+    await Bun.sleep(60);
+    live.say("Thanks.");
+    await Bun.sleep(300);
+    expect(live.classified.map((entry) => entry.last)).toContain("Check my email.");
+    expect(live.calls.map((call) => call.instruction)).toContain("Check my email.");
   });
 
   test("a delegation that arrives while a missed turn is being judged starts the work once", async () => {

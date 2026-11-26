@@ -190,8 +190,8 @@ type ActiveCall = {
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
-  /** A finished user turn that no delegation has claimed yet. */
-  unclaimed?: { request: Request; timer: Timer };
+  /** Finished user turns that no delegation has claimed yet, oldest first. */
+  unclaimed?: Array<{ request: Request; timer: Timer }>;
   /** A delegation whose words have not arrived yet. */
   orphan?: { delegationId: string; timer: Timer };
   /** Delegation ids the Live session issued; only these may be named in an append. */
@@ -650,10 +650,9 @@ export class OpenAiLiveGateway {
       this.armTurn(call, "user", speaking);
       return;
     }
-    const waiting = call.unclaimed;
+    const waiting = call.unclaimed?.shift();
     if (waiting) {
       clearTimeout(waiting.timer);
-      call.unclaimed = undefined;
       void this.route(call, waiting.request, delegationId);
       return;
     }
@@ -753,17 +752,19 @@ export class OpenAiLiveGateway {
         return await this.emit(call, "delegate_to_operator", delegationId, text, folded);
       }
       // The delegation may still be on its way. If none comes, check that the voice model did
-      // not answer by itself something that needed the computer.
-      if (call.unclaimed) clearTimeout(call.unclaimed.timer);
+      // not answer by itself something that needed the computer. Each turn waits on its own, so
+      // a quick "thanks" does not push out the request before it.
+      const unclaimed = (call.unclaimed ??= []);
       const waiting = {
         request,
         timer: setTimeout(() => {
-          if (call.unclaimed !== waiting) return;
-          call.unclaimed = undefined;
+          const index = unclaimed.indexOf(waiting);
+          if (index < 0) return;
+          unclaimed.splice(index, 1);
           void this.recover(call, request, dialogue);
         }, this.timing.missedDelegationMs),
       };
-      call.unclaimed = waiting;
+      unclaimed.push(waiting);
     } catch (error) {
       this.opts.onError?.(error);
     }
@@ -971,80 +972,62 @@ export class OpenAiLiveGateway {
       typeof input.output === "object" && input.output !== null ? input.output : {}
     ) as Record<string, unknown>;
     const id = input.providerCallId;
+    // A result that does not reach the call is reported, so it is not recorded as delivered.
+    const deliver = (kind: "commentary" | "thinking", content: string) => {
+      if (!this.append(call, kind, id, content))
+        throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
+    };
     if (output.status === "completed" && output.earlierPartsTold) {
       this.endWork(call, id);
       if (trimmed(output.summary))
-        this.append(
-          call,
-          "commentary",
-          id,
-          `The rest of the result is in: ${trimmed(output.summary)}`,
-        );
-      else
-        this.append(
-          call,
-          "thinking",
-          id,
-          "That work has now finished. She has already been told all of it.",
-        );
+        deliver("commentary", `The rest of the result is in: ${trimmed(output.summary)}`);
+      else deliver("thinking", "That work has now finished. She has already been told all of it.");
     } else if (output.status === "completed") {
       this.endWork(call, id);
-      this.append(call, "commentary", id, trimmed(output.summary) || "It is done.");
+      deliver("commentary", trimmed(output.summary) || "It is done.");
     } else if (output.status === "failed") {
       this.endWork(call, id);
-      this.append(
-        call,
+      deliver(
         "commentary",
-        id,
         trimmed(output.message)
           ? `It failed, and it will not be tried again. The reason given: ${trimmed(output.message)}`
           : "It failed, and it will not be tried again. No reason was given.",
       );
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
-      this.append(call, "thinking", id, "That work was cancelled. Nothing more will come of it.");
+      deliver("thinking", "That work was cancelled. Nothing more will come of it.");
     } else if (output.status === "cancellation_requested")
-      this.append(call, "thinking", id, "The running work is being cancelled.");
+      deliver("thinking", "The running work is being cancelled.");
     else if (output.status === "steered")
-      this.append(call, "thinking", id, "Her addition was passed on to the running work.");
+      deliver("thinking", "Her addition was passed on to the running work.");
     else if (output.status === "partial")
-      this.append(
-        call,
+      deliver(
         "commentary",
-        id,
         `Part of the result is in, and the rest is still being worked on: ${trimmed(output.summary)}`,
       );
     else if (output.status === "answered")
-      this.append(call, "thinking", id, "Her answer was passed on and the work is going on.");
+      deliver("thinking", "Her answer was passed on and the work is going on.");
     else if (output.status === "answer_refused")
-      this.append(
-        call,
+      deliver(
         "commentary",
-        id,
         "Her answer did not get through. Tell her so in a few words and ask the question again.",
       );
     else if (output.status === "retrying")
-      this.append(
-        call,
+      deliver(
         "thinking",
-        id,
         "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
       );
     else if (output.status === "finishing")
-      this.append(
-        call,
+      deliver(
         "thinking",
-        id,
         "A first answer came back covering only part of what she asked, and the missing part is being looked up now. Wait for the whole result before telling her any of it.",
       );
     else if (output.status === "question") {
       const choices = Array.isArray(output.choices)
         ? output.choices.map(trimmed).filter(Boolean)
         : [];
-      this.append(
-        call,
+      deliver(
         "commentary",
-        id,
         `The work cannot go on until she answers this. Ask her conversationally, in your own words${
           choices.length > 0 ? ", with the choices folded into the question" : ""
         }: ${trimmed(output.prompt)}${choices.length > 0 ? ` (Choices: ${choices.join("; ")}.)` : ""}`,
@@ -1077,7 +1060,7 @@ export class OpenAiLiveGateway {
     call.closed = true;
     for (const timer of [
       call.reconnectTimer,
-      call.unclaimed?.timer,
+      ...(call.unclaimed ?? []).map((waiting) => waiting.timer),
       call.orphan?.timer,
       call.work?.timer,
     ])

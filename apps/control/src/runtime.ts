@@ -1918,7 +1918,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (task.state === "indeterminate") return;
     const eventId = `t3:${event.eventId}:${event.kind}`;
     // A recovery replay can repeat events recorded before the restart; the ledger rejects those.
-    if (ledger.hasEvent(eventId)) return;
+    if (ledger.hasEvent(eventId)) {
+      // A question it is still waiting on is remembered again, so her spoken answer reaches it.
+      if (event.kind === "question" && !task.question)
+        task.question = { requestId: event.requestId, questions: event.questions };
+      return;
+    }
     const base = {
       eventId,
       source: "operator" as const,
