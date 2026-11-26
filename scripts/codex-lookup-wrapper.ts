@@ -44,6 +44,16 @@ interface CachedTool {
 
 const quote = (key: string) => JSON.stringify(key);
 
+/**
+ * A name used as one segment of a `-c` key. Codex splits keys on every dot, so a name with one
+ * would switch off something else and leave itself on: refuse to write the launcher instead.
+ */
+const segment = (name: string) => {
+  if (!/^[\w@-]+$/u.test(name))
+    throw new Error(`Cannot lock down ${JSON.stringify(name)}: its name cannot be a config key`);
+  return name;
+};
+
 /** Whether an installed plugin (`name@marketplace`) backs one of the look-up apps. */
 function backsLookupApp(plugin: string, connectors: Map<string, string>): boolean {
   const name = plugin.split("@")[0]!;
@@ -86,18 +96,20 @@ export function lookupOverrides(
     "apps._default.open_world_enabled=false",
     ...[...reads].map(
       ([id, allowed]) =>
-        `apps.${id}={enabled=true, default_tools_enabled=false, destructive_enabled=false, tools={${[
+        `apps.${segment(id)}={enabled=true, default_tools_enabled=false, destructive_enabled=false, tools={${[
           ...allowed,
         ]
           .map((key) => `${quote(key)}={enabled=true}`)
           .join(", ")}}}`,
     ),
-    ...Object.keys(config.mcp_servers ?? {}).map((server) => `mcp_servers.${server}.enabled=false`),
+    ...Object.keys(config.mcp_servers ?? {}).map(
+      (server) => `mcp_servers.${segment(server)}.enabled=false`,
+    ),
     // The default turns off what the account enabled; bundled plugins ignore it, so every
     // installed plugin is also named.
     "plugins._default.enabled=false",
     ...installedPlugins.map(
-      (plugin) => `plugins.${plugin}.enabled=${backsLookupApp(plugin, connectors)}`,
+      (plugin) => `plugins.${segment(plugin)}.enabled=${backsLookupApp(plugin, connectors)}`,
     ),
     'web_search="disabled"',
   ];

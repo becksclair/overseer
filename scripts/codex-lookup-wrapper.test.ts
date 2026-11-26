@@ -56,6 +56,14 @@ describe("codexo", () => {
     }
   });
 
+  test("a name that cannot be a config key stops the launcher being written", () => {
+    const gmail = [tool("connector_gmail", "Gmail", "gmail.search_emails", true)];
+    expect(() =>
+      lookupOverrides(gmail, { mcp_servers: { "mail.sender": {} } }, [], ["Gmail"]),
+    ).toThrow("mail.sender");
+    expect(() => lookupOverrides(gmail, {}, ["send.mail@market"], ["Gmail"])).toThrow("send.mail");
+  });
+
   test("a look-up app missing from the tool cache is an error, not a silent gap", () => {
     expect(() => lookupOverrides([], {}, [], ["Gmail"])).toThrow("Gmail");
   });
