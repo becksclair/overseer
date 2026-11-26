@@ -12,6 +12,7 @@ import {
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 const TIMING = {
+  startupMs: 1_000,
   userTurnGapMs: 30,
   delegatedTurnGapMs: 10,
   assistantTurnGapMs: 30,
@@ -60,6 +61,7 @@ function harness(
     classifyGate?: Promise<void>;
     /** Attach attempts left that fail before a socket exists. */
     failAttach?: number;
+    stallNextAttach?: boolean;
   } = {
     intent: options.intent ?? "unsure",
   };
@@ -85,7 +87,8 @@ function harness(
         throw new Error("no socket");
       }
       socket = { send: (data: string) => sent.push(JSON.parse(data)), close() {} };
-      setTimeout(() => socket.onopen?.(), 0);
+      if (state.stallNextAttach) state.stallNextAttach = false;
+      else setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
     onFunctionCall: async (call) => {
@@ -731,6 +734,44 @@ describe("OpenAiLiveGateway", () => {
       }),
     ).rejects.toThrow("voice session fencing failure");
   });
+
+  test("a stalled reattach expires so the next attempt can reconnect", async () => {
+    const live = harness({ timing: { startupMs: 30 } });
+    await live.start();
+    live.state.stallNextAttach = true;
+    live.socket().onclose();
+    try {
+      await live.gateway.waitUntilConnected(
+        { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+        500,
+      );
+      expect(live.requests.filter((request) => request.url.startsWith("wss:"))).toHaveLength(3);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  for (const state of ["disconnected", "closing", "provider ended"] as const) {
+    test(`hangup when the active sideband is ${state}`, async () => {
+      const live = harness();
+      await live.start();
+      if (state === "disconnected") live.socket().onclose();
+      else {
+        live.socket().readyState = 2;
+        // ws silently drops sends once it enters CLOSING.
+        live.socket().send = () => {};
+      }
+      if (state === "provider ended") live.push({ type: "session.closed" });
+      else live.gateway.closeCall("voice-1");
+      await Bun.sleep(25);
+      expect(
+        live.requests.filter((request) => request.url.endsWith("/live_1/attach")),
+      ).toHaveLength(state === "provider ended" ? 1 : 2);
+      expect(live.sent.filter((frame) => frame.type === "session.close")).toHaveLength(
+        state === "provider ended" ? 0 : 1,
+      );
+    });
+  }
 
   test("reattaches again when a reattach fails before its socket exists", async () => {
     const live = harness();

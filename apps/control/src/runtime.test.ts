@@ -568,8 +568,9 @@ async function androidVoiceFixture(
   gateway = new FakeOpenAiRealtime(),
   operator = new FakeOperator(),
 ) {
+  const manager = managerFor(operator);
   const runtime = await createOperatorRuntime({
-    operators: managerFor(operator),
+    operators: manager,
     openAiRealtime: gateway,
     authenticate: (request) => ({
       kind: "device",
@@ -614,6 +615,7 @@ async function androidVoiceFixture(
     runtime,
     gateway,
     operator,
+    manager,
     async close() {
       socket?.socket.close();
       await runtime.close();
@@ -1023,6 +1025,78 @@ describe("operator runtime", () => {
     }
   });
 
+  test("an Android call intent requires its ID for a delayed offer", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    try {
+      const id = crypto.randomUUID();
+      const epoch = await control("start", id);
+      expect((await call("DELETE", epoch, id)).ok).toBeTrue();
+      expect((await call("POST", epoch)).ok).toBeFalse();
+      expect(gateway.created).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an Android call intent requires its ID for hangup", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    try {
+      const id = crypto.randomUUID();
+      const epoch = await control("start", id);
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      expect((await call("DELETE", epoch)).ok).toBeFalse();
+      expect(gateway.activeSessions.has("voice-1")).toBeTrue();
+      expect((await call("DELETE", epoch, id)).ok).toBeTrue();
+    } finally {
+      await close();
+    }
+  });
+
+  test("a new Android call intent drains a superseded offer before redial", async () => {
+    const gateway = new DeferredCreateOpenAiRealtime();
+    const create = gateway.createCall.bind(gateway);
+    gateway.createCall = (input: Parameters<typeof create>[0] & { signal?: AbortSignal }) => {
+      // The old transport can return its provider ID even after the request is aborted.
+      input.signal?.addEventListener("abort", () => gateway.releaseCreate(), { once: true });
+      return create(input);
+    };
+    const { control, call, close } = await androidVoiceFixture(gateway);
+    try {
+      const first = crypto.randomUUID();
+      const epoch = await control("start", first);
+      const pending = call("POST", epoch, first);
+      await until(() => gateway.enteredCreate);
+      const next = crypto.randomUUID();
+      const nextEpoch = await control("resume", next);
+      expect((await call("POST", nextEpoch, next)).ok).toBeTrue();
+      expect((await pending).ok).toBeFalse();
+      expect(gateway.activeSessions.has("voice-1")).toBeTrue();
+    } finally {
+      gateway.releaseCreate();
+      await close();
+    }
+  });
+
+  test("a new Android call intent retires a previous call whose hangup was lost", async () => {
+    const { control, call, gateway, manager, close } = await androidVoiceFixture();
+    try {
+      const first = crypto.randomUUID();
+      const epoch = await control("start", first);
+      expect((await call("POST", epoch, first)).ok).toBeTrue();
+      await control("resume", first);
+      expect(gateway.closedCalls).toHaveLength(0);
+      const next = crypto.randomUUID();
+      const nextEpoch = await control("resume", next);
+      expect((await call("POST", nextEpoch, next)).ok).toBeTrue();
+      expect(gateway.closedCalls).toEqual(["voice-1"]);
+      expect(manager.settled).toEqual(["operator-session"]);
+      expect((await call("DELETE", epoch, first)).ok).toBeFalse();
+      expect(gateway.activeSessions.has("voice-1")).toBeTrue();
+    } finally {
+      await close();
+    }
+  });
+
   test("an Android final hangup fences its delayed POST before and after a previous settled call", async () => {
     const { control, call, gateway, close } = await androidVoiceFixture();
     try {
@@ -1072,15 +1146,6 @@ describe("operator runtime", () => {
         name: "delegate_to_operator",
         instruction: "Report the result",
       });
-      operator.emit({
-        kind: "assistant-text",
-        eventId: "words",
-        threadId: "operator-session",
-        messageID: "words",
-        text: "The test passed.",
-        finalized: true,
-      });
-      await until(() => runtime.ledger.hasEvent("t3:words:assistant-text"));
       const origin = runtime.ledger.sessionEventSequence("voice-1");
       expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
       if (scenario === "replaced twice") {
@@ -1104,6 +1169,15 @@ describe("operator runtime", () => {
             ? crypto.randomUUID()
             : id;
       const resumed = await control("resume", resumeId);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "words",
+        threadId: "operator-session",
+        messageID: "words",
+        text: "The test passed.",
+        finalized: true,
+      });
+      await until(() => runtime.ledger.hasEvent("t3:words:assistant-text"));
       operator.emit({ kind: "completed", eventId: "complete", threadId: "operator-session" });
       const candidate = () =>
         runtime.ledger.database

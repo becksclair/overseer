@@ -52,6 +52,7 @@ const MAX_APPEND_CHARS = 1_600;
 const MAX_DIALOGUE_TURNS = 12;
 
 type Socket = {
+  readonly readyState?: number;
   send(data: string): void;
   close(): void;
   on?: (event: string, callback: (...args: any[]) => void) => void;
@@ -186,6 +187,7 @@ type ActiveCall = {
   socket?: Socket;
   connected: boolean;
   closed: boolean;
+  providerEnded?: boolean;
   reconnectAttempt: number;
   reconnectTimer?: Timer;
   reconnectAbort: AbortController;
@@ -298,9 +300,16 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+function sendProviderHangup(socket: Socket | undefined) {
+  // ws can silently drop sends outside the WebSocket OPEN state (1).
+  if (!socket || (socket.readyState !== undefined && socket.readyState !== 1))
+    throw new Error("Provider sideband is not open");
+  socket.send(JSON.stringify({ type: "session.close" }));
+}
+
 function endProviderSession(socket: Socket) {
   try {
-    socket.send(JSON.stringify({ type: "session.close" }));
+    sendProviderHangup(socket);
   } finally {
     socket.close();
   }
@@ -317,7 +326,7 @@ export class OpenAiLiveGateway {
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
 
-  private readonly lateHangups = new Map<
+  private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
   >();
@@ -391,19 +400,22 @@ export class OpenAiLiveGateway {
     let call: ActiveCall | undefined;
     let abandoned = false;
     const hangup = async () => {
-      if (call) call.closed = true;
+      if (call) {
+        call.closed = true;
+        if (call.providerEnded) {
+          call.socket?.close();
+          return;
+        }
+      }
       const id = providerId;
       if (!id) return;
       try {
-        await this.closeUnpublishedSession(id, call?.socket);
+        await this.closeProviderSession(id, call?.socket);
       } catch (cause) {
-        throw Object.assign(
-          new Error("Could not confirm provider hangup during startup", { cause }),
-          {
-            code: "provider-hangup-unconfirmed",
-            retryHangup: () => this.closeUnpublishedSession(id),
-          },
-        );
+        throw Object.assign(new Error("Could not send provider hangup during startup", { cause }), {
+          code: "provider-hangup-unconfirmed",
+          retryHangup: () => this.closeProviderSession(id),
+        });
       }
     };
     const requestAnswer = async () => {
@@ -462,7 +474,7 @@ export class OpenAiLiveGateway {
         throw new Error("Live session creation returned no session or answer");
       providerId = id;
       // An aborted POST may still deliver a provider ID after the slot has been released.
-      if (abandoned) this.closeLateSession(input.voiceSessionId, id);
+      if (abandoned) this.queueProviderHangup(input.voiceSessionId, id);
       signal.throwIfAborted();
       const answerSdp = created.transport?.sdp;
       if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
@@ -470,7 +482,7 @@ export class OpenAiLiveGateway {
       return { providerSessionId: id, answerSdp };
     };
     try {
-      for (const pending of this.lateHangups.values()) {
+      for (const pending of this.pendingHangups.values()) {
         if (pending.voiceSessionId === input.voiceSessionId)
           await untilAborted(pending.retry(), signal);
       }
@@ -510,20 +522,19 @@ export class OpenAiLiveGateway {
     }
   }
 
-  // The startup promise has already rejected by the time this ID arrives. The gateway
-  // owns its cleanup even if the caller has hung up or already started another call.
-  private closeLateSession(voiceSessionId: string, providerSessionId: string) {
+  // Retain the exact provider ID across a sideband outage, even after local teardown.
+  private queueProviderHangup(voiceSessionId: string, providerSessionId: string) {
     let timer: Timer | undefined;
     let inFlight: Promise<void> | undefined;
     let attempts = 0;
     const retry = () => {
       clearTimeout(timer);
-      return (inFlight ??= this.closeUnpublishedSession(providerSessionId)
+      return (inFlight ??= this.closeProviderSession(providerSessionId)
         .then(() => {
-          this.lateHangups.delete(providerSessionId);
+          this.pendingHangups.delete(providerSessionId);
         })
         .catch((error) => {
-          if (this.lateHangups.has(providerSessionId)) {
+          if (this.pendingHangups.has(providerSessionId)) {
             const delay = Math.min(
               this.timing.reconnectMaxMs,
               this.timing.reconnectMinMs * 2 ** attempts++,
@@ -537,11 +548,11 @@ export class OpenAiLiveGateway {
           inFlight = undefined;
         }));
     };
-    this.lateHangups.set(providerSessionId, { voiceSessionId, retry });
+    this.pendingHangups.set(providerSessionId, { voiceSessionId, retry });
     void retry().catch((error) => this.opts.onError?.(error));
   }
 
-  private async closeUnpublishedSession(providerSessionId: string, connected?: Socket) {
+  private async closeProviderSession(providerSessionId: string, connected?: Socket) {
     if (connected) {
       try {
         endProviderSession(connected);
@@ -669,10 +680,13 @@ export class OpenAiLiveGateway {
     );
     call.reconnectTimer = setTimeout(() => {
       call.reconnectTimer = undefined;
-      if (!call.closed)
-        void this.attach(call, call.reconnectAbort.signal).catch(() =>
-          this.scheduleReconnect(call),
-        );
+      if (!call.closed) {
+        const signal = AbortSignal.any([
+          call.reconnectAbort.signal,
+          AbortSignal.timeout(this.timing.startupMs),
+        ]);
+        void this.attach(call, signal).catch(() => this.scheduleReconnect(call));
+      }
     }, delay);
   }
 
@@ -693,8 +707,10 @@ export class OpenAiLiveGateway {
     else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
     else if (event.type === "session.delegation.created")
       this.delegated(call, event.delegation?.id);
-    else if (event.type === "session.closed") this.closeCall(call.voiceSessionId);
-    else if (event.type === "error")
+    else if (event.type === "session.closed") {
+      call.providerEnded = true;
+      this.closeCall(call.voiceSessionId);
+    } else if (event.type === "error")
       this.opts.onError?.(
         new Error(`Live session error: ${event.error?.message ?? event.error?.code ?? "unknown"}`),
       );
@@ -1237,11 +1253,12 @@ export class OpenAiLiveGateway {
     const socket = call.socket;
     call.socket = undefined;
     call.connected = false;
-    try {
-      // Ends the Live session (and its billing) even if the client's connection lingers.
-      socket?.send(JSON.stringify({ type: "session.close" }));
-    } catch {
-      // The session ends with the client's connection instead.
+    if (!call.providerEnded) {
+      try {
+        sendProviderHangup(socket);
+      } catch {
+        this.queueProviderHangup(voiceSessionId, call.providerSessionId);
+      }
     }
     if (socket) setTimeout(() => socket.close(), 500).unref?.();
     if (this.opts.recordCalls) void this.fetchRecording(call);
@@ -1274,9 +1291,10 @@ export class OpenAiLiveGateway {
   }
 
   closeAll(): void {
-    for (const pending of this.lateHangups.values())
-      void pending.retry().catch((error) => this.opts.onError?.(error));
-    this.lateHangups.clear();
+    // closeCall starts its own attempt for any hangup it queues.
+    const queued = [...this.pendingHangups.values()];
     for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
+    for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
+    this.pendingHangups.clear();
   }
 }

@@ -17,7 +17,7 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
     let postSignal: AbortSignal | null | undefined;
     let posts = 0;
     let attaches = 0;
-    let closedSockets = 0;
+    const firstSocketClosed = Promise.withResolvers<void>();
     const gateway = new OpenAiLiveGateway({
       apiKey: "fixture",
       timing: { startupMs: 35 },
@@ -64,7 +64,7 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
             if (id === "old") oldHangup.resolve();
           },
           close() {
-            closedSockets++;
+            if (firstAttach) firstSocketClosed.resolve();
           },
         };
       },
@@ -74,6 +74,7 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
       await entered.promise;
       await expect(first).rejects.toThrow("startup timed out");
       expect(postSignal?.aborted).toBeTrue();
+      if (stage === "socket handshake") await firstSocketClosed.promise;
       const next = await gateway.createCall(input);
       expect(next.providerSessionId).toBe("new");
       late.resolve();
@@ -83,7 +84,7 @@ for (const stage of ["POST", "body", "socket factory", "socket handshake"] as co
         providerSessionId: "new",
       });
       expect(hungUp).toEqual(["old"]);
-      expect(closedSockets).toBeGreaterThan(0);
+      if (stage === "socket factory") await firstSocketClosed.promise;
     } finally {
       late.resolve();
       gateway.closeAll();
@@ -191,3 +192,62 @@ for (const redial of [false, true]) {
     }
   });
 }
+
+test("a provider-ended startup releases its socket without requesting another hangup", async () => {
+  let attaches = 0;
+  let closes = 0;
+  let hangups = 0;
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    fetch: async () => Response.json(answer("ended")),
+    socketFactory: async () => {
+      attaches++;
+      let open!: () => void;
+      return {
+        on(kind, handler) {
+          if (kind === "open") open = handler;
+          if (kind === "message")
+            queueMicrotask(() => {
+              open();
+              handler(JSON.stringify({ type: "session.closed" }));
+            });
+        },
+        send() {
+          hangups++;
+        },
+        close() {
+          closes++;
+        },
+      };
+    },
+  });
+  await expect(gateway.createCall(input)).rejects.toThrow("cancelled");
+  expect({ attaches, closes, hangups }).toEqual({ attaches: 1, closes: 1, hangups: 0 });
+});
+
+test("closeAll reports a failed hangup it queued only once", async () => {
+  const errors: unknown[] = [];
+  let attaches = 0;
+  let socket!: { readyState: number; send(): void; close(): void; onopen?: () => void };
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    onError: (error) => errors.push(error),
+    fetch: async () => Response.json(answer("closing")),
+    socketFactory: async () => {
+      if (attaches++ > 0) throw new Error("attach refused");
+      socket = { readyState: 1, send() {}, close() {} };
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  await gateway.createCall(input);
+  socket.readyState = 2;
+  gateway.closeAll();
+  await Bun.sleep(20);
+  expect({ attaches, errors: errors.map(String) }).toEqual({
+    attaches: 2,
+    errors: ["Error: attach refused"],
+  });
+});

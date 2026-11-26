@@ -4843,6 +4843,7 @@ export class Ledger {
 
   claimLatestLateOutcomeReentry(
     input: unknown,
+    recoveringCommandId?: string,
   ): { duplicate: boolean; delivery: ClientDelivery } | null {
     const request = lateOutcomeReentryRequestSchema.parse(input);
     return this.transaction(() => {
@@ -4868,15 +4869,23 @@ export class Ledger {
       )
         return null;
       const superseded = this.database
-        .query<{ found: number }, [string, number]>(`
-          SELECT 1 AS found FROM session_events
-          WHERE session_id = ? AND sequence > ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+        .query<{ found: number }, [string, number, number, string | null]>(`
+          SELECT 1 AS found FROM session_events e
+          WHERE e.session_id = ? AND e.sequence > ?
+            AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            -- During same-call media recovery, the operator's reply belongs to the result.
+            AND NOT (
+              e.sequence < ? AND e.event_type = 'AssistantTurnFinal'
+              AND json_extract(e.envelope_json, '$.source') = 'operator'
+              AND e.command_id IS NOT NULL AND e.command_id IS ?
+            )
           LIMIT 1
         `)
         .get(
           request.voiceSessionId,
           row.origin_event_sequence ?? Math.max(1, row.terminal_event_sequence - 1),
+          row.terminal_event_sequence,
+          recoveringCommandId ?? null,
         );
       if (superseded) return null;
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");

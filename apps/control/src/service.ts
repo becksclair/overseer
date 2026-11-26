@@ -926,6 +926,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               throw new Error("Android session preparation is unavailable");
             let epoch: number;
             try {
+              // Reject a future cursor before the new epoch can supersede an active call.
+              // Read the actual replay after commit so it includes events arriving during setup.
+              if (init.mode === "resume" && init.afterSequence > 0) {
+                const latest = ledger.sessionEventSequence(init.sessionId);
+                if (init.afterSequence > latest)
+                  throw new Error(`Replay cursor ${init.afterSequence} is beyond ${latest}`);
+              }
               if (prepared) {
                 epoch =
                   init.mode === "start"
@@ -1244,7 +1251,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    tryAutomaticLateOutcomeReentry(input: {
+    tryAutomaticLateOutcomeReentry({
+      recoveringCommandId,
+      ...input
+    }: {
+      recoveringCommandId?: string | undefined;
       voiceSessionId: string;
       connectionEpoch: number;
       expectedThreadGeneration: number;
@@ -1263,12 +1274,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       );
       if (recipients.length !== 1) return null;
       const [socket, data] = recipients[0]!;
-      const result = ledger.claimLatestLateOutcomeReentry({
-        ...input,
-        recipientId: data.clientId,
-        owner: data.owner,
-        requestId: crypto.randomUUID(),
-      });
+      const result = ledger.claimLatestLateOutcomeReentry(
+        {
+          ...input,
+          recipientId: data.clientId,
+          owner: data.owner,
+          requestId: crypto.randomUUID(),
+        },
+        recoveringCommandId,
+      );
       if (result && !result.duplicate)
         (socket as any).send(
           JSON.stringify(

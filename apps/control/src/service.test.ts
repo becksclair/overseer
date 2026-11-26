@@ -1585,6 +1585,66 @@ describe("control service", () => {
     }
   });
 
+  test("an invalid Android replay cursor leaves the current connection and call intact", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = "phone";
+    const sessionId = "gemini-session";
+    const epoch = ledger.startSessionConnection(
+      sessionId,
+      "gemini",
+      "android",
+      sessionBinding(sessionId),
+      DEFAULT_VOICE_SETTINGS,
+      deviceId,
+    );
+    const announced: Array<string | null | undefined> = [];
+    let commits = 0;
+    const service = createControlService({
+      ledger,
+      geminiEnabled: true,
+      authenticate: () => ({ kind: "device", deviceId }),
+      prepareSession: async () => ({
+        commit() {
+          commits++;
+        },
+        rollback() {},
+      }),
+      onSession: (session) => {
+        announced.push(session.voiceCallId);
+      },
+    });
+    const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+    const voiceCallId = crypto.randomUUID();
+    const resume = (afterSequence: number) =>
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          provider: "gemini",
+          owner: "android",
+          sessionId,
+          voiceCallId,
+          afterSequence,
+        }),
+      );
+    try {
+      resume(99);
+      expect(await inbox.next()).toMatchObject({
+        type: "error",
+        error: { message: "Replay cursor 99 is beyond 0" },
+      });
+      expect(commits).toBe(0);
+      expect(announced).toEqual([]);
+      ledger.assertCurrentConnection(sessionId, "gemini", epoch);
+      resume(0);
+      expect(await inbox.next()).toMatchObject({ type: "session", connectionEpoch: epoch + 1 });
+      expect(announced).toEqual([voiceCallId]);
+    } finally {
+      inbox.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
     const ledger = new Ledger(":memory:");
     const id = "session-1";

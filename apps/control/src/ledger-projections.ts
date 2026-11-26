@@ -12,7 +12,12 @@ export type PendingTaskRequest = {
 };
 
 const OWNER_EVENT_TYPES = ["SessionReady", "SessionOwnerChanged"] as const;
-const PENDING_REQUEST_EVENT_TYPES = ["TaskQuestion", "TaskApprovalRequired"] as const;
+// A new command can reuse a task ID. Its acceptance supersedes the previous command's prompt.
+const PENDING_REQUEST_EVENT_TYPES = [
+  "TaskAccepted",
+  "TaskQuestion",
+  "TaskApprovalRequired",
+] as const;
 
 function latestEvent(
   database: Database,
