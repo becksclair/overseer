@@ -1,6 +1,6 @@
 ---
 name: verify-overseer-voice
-description: Run a real Overseer voice call with no human and no microphone - speak scripted lines with macOS `say` into the desktop app, or hold a live turn-by-turn conversation with her, then read back the transcript of both sides, what was delegated, steered or cancelled, response timings, and a recording of the call. Use to verify or debug voice behavior (greeting, tone, delegation to the operator, adding to or cancelling work mid-task, spoken results, prompts) after changing the desktop app, the control daemon, the OpenAI provider package, or the personas, and to produce a demo recording.
+description: Run a real Overseer voice call with no human and no microphone - speak scripted lines with macOS `say` into the desktop app, hold a live turn-by-turn conversation with her, or have a second GPT-Live session play a scene with her, then read back the transcript of both sides, what was delegated, steered or cancelled, response timings, and a recording of the call. Use to verify or debug voice behavior (greeting, tone, delegation to the operator, adding to or cancelling work mid-task, spoken results, prompts) after changing the desktop app, the control daemon, the OpenAI provider package, or the personas, to produce a demo recording, and to iterate on her persona scene by scene.
 ---
 
 # Verify Overseer voice
@@ -75,23 +75,126 @@ For persona work at natural speed, a second GPT-Live session can play the other 
 
 ```sh
 bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/flirt.md \
-                       --partner-voice vesper --partner-s 180
+                       --partner-voice vesper --partner-name Joe --partner-s 180
 ```
 
-- The scene file briefs the partner: who they are (named after the voice), the relationship,
-  and the beats to hit in order. `scenes/` has `thanksgiving.md` (willow) and `flirt.md`
-  (vesper); any gpt-live voice works for `--partner-voice`, and `--partner-name` names the tester.
+- The scene file briefs the partner: the relationship, the tone, and the beats to hit in
+  order, reacting to what she says in between. The guest scenes do not name the tester;
+  `--partner-name` does (it adds "Your name is <name>. Introduce yourself by that name." to the
+  brief), so one scene runs with any tester.
+- The usual testers, by their gpt-live voice: Mary is `--partner-voice willow --partner-name Mary`
+  and Joe is `--partner-voice vesper --partner-name Joe`. Any gpt-live voice works.
+- `scenes/`:
+  - `thanksgiving.md`: a friend who borrowed the phone, planning Thanksgiving. Warm and teasing,
+    no flirting: it checks her default register and that she does not flirt first.
+  - `flirt.md`: a guest with a crush, flirting and getting bolder. It checks that she catches
+    double meanings, raises the heat and stays in it.
+  - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
+    a birthday only in passing, then asks a question only her calendar and notes can answer. It
+    checks background look-ups: the facts must reach her without being asked for.
 - The partner hears only her and speaks into her microphone; the run hangs up after
-  `--partner-s` seconds. Its own events are in `voiceEvents` as `partner.*`.
+  `--partner-s` seconds. Its own events are in `voiceEvents` as `partner.*`, and the run keeps
+  no `turns[]`: read it with `bun run voice:transcript` (see below).
 - The partner improvises, so two runs of a scene are comparable by beat, not word for word.
   For identical lines, use `--converse`. A partner session costs voice minutes too.
-- For an A/B of a daemon setting, start two runs at once with different env (for example
-  `OVERSEER_REGISTER_ROUTING=0` on one).
 
 How it works: `--synthetic-mic` makes the desktop app use
 `apps/desktop/src/synthetic-microphone.ts` instead of a device. The driver
 (`scripts/voice-selftest.ts`) connects over the Chrome DevTools port, clicks `#start-session`,
-and calls `window.overseerSyntheticMic.speak(<base64 WAV>)` for each line.
+and calls `window.overseerSyntheticMic.speak(<base64 WAV>)` for each line. With `--partner`, the
+driver instead opens a second GPT-Live session from inside the app page: its own
+`RTCPeerConnection` takes her voice as its microphone, and its voice goes into hers through the
+synthetic microphone, so the two talk in real time with no driver in between.
+
+## Iterating on her persona
+
+Persona and behavior work runs as a loop: run a scene, read and listen to it, change one thing,
+run it again, and keep what sounds better. Bex judges by listening, so every round ends with a
+recording for her.
+
+1. **Pick the scenes.** Run the scene that shows the problem, plus at least one that should not
+   change, so a fix for one register does not break another (for example a flirt fix is checked
+   against `thanksgiving.md`). For tone work, run each scene with both testers: the masculine
+   and feminine voices draw out different behavior.
+2. **Run them.** One `--partner` run per scene and tester, in parallel. Every run rebuilds the
+   desktop app unless given `--no-build`, and parallel builds race on `apps/desktop/dist`, so
+   build once (`bun run --cwd apps/desktop build`, or one run without the flag) and pass
+   `--no-build` to every parallel run. Daemon, provider and persona changes need no rebuild:
+   each run starts the daemon from source. The report does not record the scene, tester or
+   settings, so keep each run's output under a label and take its folder from the
+   `Evidence:` line:
+
+   ```sh
+   logs=.overseer/voice-logs/$(date +%Y%m%d-%H%M%S); mkdir -p "$logs"
+   run() { bun run voice:selftest --no-build --partner ".agents/skills/verify-overseer-voice/scenes/$1.md" \
+             --partner-voice "$2" --partner-name "$3" > "$logs/$1-$3${4:+-$4}.log" 2>&1; }
+   run thanksgiving willow Mary & run thanksgiving vesper Joe &
+   run flirt willow Mary & run flirt vesper Joe & wait
+   grep -H '^Evidence:' "$logs"/*.log
+   ```
+
+   Each run takes four to five minutes (build or startup, three minutes of talk, the recording)
+   and costs voice minutes on two sessions.
+
+3. **Read it.** `bun run voice:transcript <run folder>` (default: the latest run) prints:
+   - the conversation, with control events in between: she asks to hand work to the operator,
+     a result or a silent note is given to her, or a standing instruction (a background brief or
+     a register switch). A hand-off can still be held back as not work: then a silent note
+     follows and `events[]` has no `TaskAccepted` for it;
+   - for each stretch of caller speech she answered, how long she took to start speaking, from
+     the recording;
+   - the register verdict after each caller turn, from `daemon.log`. The verdicts have no times,
+     so a standing-instruction marker cannot be matched to a register switch from these alone;
+   - the recording paths, and any recording or page errors.
+
+   "Caller" lines are what she heard: her own transcription, which can mishear a name. When a
+   name or beat looks wrong, compare the tester's own words in the `partner.session.output_transcript.delta`
+   events of `report.json`. Times are when the words arrived, which trails the speech; judge
+   silences by the response delays and the recording.
+
+   The background look-up thread is not in `report.json` (`operatorThreads` holds only the
+   operator). It exists only once a look-up fired, on `OVERSEER_BACKGROUND_INSTANCE` when that
+   is set and on the operator's instance otherwise. Find it in T3 with `t3_thread_list`: it is
+   titled "Voice <minute>" like the operator's thread and like any run started in the same
+   minute, so confirm it by matching the conversation quoted in its prompts to the run's
+   transcript. A completed reply other than "Nothing relevant" is a brief eligible for delivery
+   (it can still miss her if the call ends while she is speaking); a reply from a look-up that
+   did not complete (failed, timed out, or stopped for approval and cancelled) never reached her.
+
+4. **Listen.** The transcript shows what was said; only `recording.m4a` shows how: whether a
+   laugh or hum is performed or read out, the pacing, silences. Judge both.
+5. **Judge it against the beats and the persona,** and name each problem with the line that
+   shows it: a missed double meaning, a counsellor phrase, a question that ends on "right?", a
+   silence over two seconds, a fact from her notes that never surfaced, a greeting that is
+   always the same.
+6. **Change the layer that owns the problem,** one change per round:
+
+   | Problem                                       | Where                                                                                                                                                                                                                            |
+   | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | How she sounds, her mood, flirting, swearing  | `packages/personas/personas/sky/live.md`                                                                                                                                                                                         |
+   | Call mechanics: offers, questions, results    | `OPENAI_LIVE_CALL_RULES` in `packages/personas/src/index.ts`                                                                                                                                                                     |
+   | Register lines                                | `REGISTER_LINES` in `packages/provider-openai/src/index.ts`                                                                                                                                                                      |
+   | When the register switches                    | `createRegisterJudge` in `packages/provider-openai/src/intent.ts` gives the verdict; `judgeRegister` in `packages/provider-openai/src/index.ts` decides whether it switches (`REGISTER_CONFIDENCE`, `REGISTER_AGREE_CONFIDENCE`) |
+   | Greetings                                     | `GREETING_STYLES` in `packages/provider-openai/src/index.ts`                                                                                                                                                                     |
+   | Work, offer or just talk                      | `createDecisionsClassifier` in `packages/provider-openai/src/intent.ts`                                                                                                                                                          |
+   | What she is told when a hand-off is held back | `NOT_WORK` and `NOT_ASKED` in `packages/provider-openai/src/index.ts`                                                                                                                                                            |
+   | Whether a background look-up fires            | `createBackgroundJudge` in `packages/provider-openai/src/intent.ts`                                                                                                                                                              |
+   | What a look-up searches and reports           | `quietPrepPrompt` in `apps/control/src/runtime.ts`                                                                                                                                                                               |
+   | How the facts are framed for her              | `addBackground` in `packages/provider-openai/src/index.ts`                                                                                                                                                                       |
+   | The tester did not hit a beat                 | the scene file, not her                                                                                                                                                                                                          |
+
+   Before a change Bex may want to undo, copy the current file to `.overseer/persona-backups/`
+   (gitignored) under a name that says what it was, and tell her how to go back.
+
+7. **Run the same scenes again** and compare by beat; the tester improvises, so wording differs
+   between runs. For a setting the daemon reads from env, run both arms at once instead, with
+   the same scene and tester, and label each arm with `run`'s fourth argument so their logs
+   stay apart. Register routing off: `OVERSEER_REGISTER_ROUTING=0 run flirt vesper Joe routing-off &`.
+   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run inma-gift willow "" lookups-off &`.
+8. **Send Bex each recording,** with a few lines on what changed and what to listen for. In T3
+   Code, embed it with Markdown image syntax on the absolute path, for example
+   `![Thanksgiving, Joe](/abs/path/recording.m4a)`, and it plays inline; a plain link only opens
+   the file. Stop when she is happy, not when the transcript looks right.
 
 ## Doctor
 
@@ -123,6 +226,8 @@ Every run writes `.overseer/voice-selftest/<timestamp>/` (gitignored, kept after
     transcript; `voice:` turn ids are spoken turns), `TaskAccepted`, `TaskCompleted`,
     `TaskCancelled`, ...
   - `recordingTight`: only after `--converse`; see above.
+  - In a `--partner` run `turns[]` is empty; `bun run voice:transcript` rebuilds the
+    conversation from `voiceEvents`.
   - `recording`: `recording.m4a`, both voices mixed, for listening and sharing. The stereo
     original (`*.wav`, user left, assistant right) sits beside it.
   - `recordingAnalysis`: when each side spoke, and `responseDelaysMs` - how long the assistant
