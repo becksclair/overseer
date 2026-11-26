@@ -138,3 +138,56 @@ test("failed startup cleanup can retry only its original provider session", asyn
   await failure.retryHangup();
   expect(hangups).toEqual(["unpublished"]);
 });
+
+for (const redial of [false, true]) {
+  test(`a late provider ID survives a failed hangup and closes on ${redial ? "redial" : "idle recovery"}`, async () => {
+    const releasePost = Promise.withResolvers<void>();
+    const failedClose = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const actions: string[] = [];
+    let first = true;
+    let online = false;
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      timing: { startupMs: 35, reconnectMinMs: redial ? 10_000 : 1, reconnectMaxMs: 10_000 },
+      onFunctionCall() {},
+      onError: () => failedClose.resolve(),
+      fetch: async () => {
+        const id = first ? "old" : "new";
+        first = false;
+        actions.push(`create ${id}`);
+        if (id === "old") await releasePost.promise;
+        return Response.json(answer(id));
+      },
+      socketFactory: async (url) => {
+        const id = new URL(url).pathname.split("/").at(-2)!;
+        if (!online) throw new Error("sideband offline");
+        return {
+          on(kind, handler) {
+            if (kind === "open") queueMicrotask(handler);
+          },
+          send(data) {
+            if (JSON.parse(data).type === "session.close") {
+              actions.push(`close ${id}`);
+              if (id === "old") closed.resolve();
+            }
+          },
+          close() {},
+        };
+      },
+    });
+    try {
+      await expect(gateway.createCall(input)).rejects.toThrow("startup timed out");
+      releasePost.resolve();
+      await failedClose.promise;
+      online = true;
+      if (redial) await gateway.createCall(input);
+      await closed.promise;
+      expect(actions).toEqual(
+        redial ? ["create old", "close old", "create new"] : ["create old", "close old"],
+      );
+    } finally {
+      gateway.closeAll();
+    }
+  });
+}

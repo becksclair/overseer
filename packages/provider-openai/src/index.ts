@@ -317,6 +317,11 @@ export class OpenAiLiveGateway {
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
 
+  private readonly lateHangups = new Map<
+    string,
+    { voiceSessionId: string; retry(): Promise<void> }
+  >();
+
   constructor(options: LiveGatewayOptions) {
     if (!options.apiKey) throw new Error("OpenAI API key is required");
     this.opts = options;
@@ -457,7 +462,7 @@ export class OpenAiLiveGateway {
         throw new Error("Live session creation returned no session or answer");
       providerId = id;
       // An aborted POST may still deliver a provider ID after the slot has been released.
-      if (abandoned) void hangup().catch((error) => this.opts.onError?.(error));
+      if (abandoned) this.closeLateSession(input.voiceSessionId, id);
       signal.throwIfAborted();
       const answerSdp = created.transport?.sdp;
       if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
@@ -465,6 +470,11 @@ export class OpenAiLiveGateway {
       return { providerSessionId: id, answerSdp };
     };
     try {
+      for (const pending of this.lateHangups.values()) {
+        if (pending.voiceSessionId === input.voiceSessionId)
+          await untilAborted(pending.retry(), signal);
+      }
+      signal.throwIfAborted();
       const { providerSessionId, answerSdp } = await untilAborted(requestAnswer(), signal);
       signal.throwIfAborted();
       call = {
@@ -498,6 +508,37 @@ export class OpenAiLiveGateway {
       if (this.creating.get(input.voiceSessionId) === creation)
         this.creating.delete(input.voiceSessionId);
     }
+  }
+
+  // The startup promise has already rejected by the time this ID arrives. The gateway
+  // owns its cleanup even if the caller has hung up or already started another call.
+  private closeLateSession(voiceSessionId: string, providerSessionId: string) {
+    let timer: Timer | undefined;
+    let inFlight: Promise<void> | undefined;
+    let attempts = 0;
+    const retry = () => {
+      clearTimeout(timer);
+      return (inFlight ??= this.closeUnpublishedSession(providerSessionId)
+        .then(() => {
+          this.lateHangups.delete(providerSessionId);
+        })
+        .catch((error) => {
+          if (this.lateHangups.has(providerSessionId)) {
+            const delay = Math.min(
+              this.timing.reconnectMaxMs,
+              this.timing.reconnectMinMs * 2 ** attempts++,
+            );
+            timer = setTimeout(() => void retry().catch(() => {}), delay);
+            timer.unref();
+          }
+          throw error;
+        })
+        .finally(() => {
+          inFlight = undefined;
+        }));
+    };
+    this.lateHangups.set(providerSessionId, { voiceSessionId, retry });
+    void retry().catch((error) => this.opts.onError?.(error));
   }
 
   private async closeUnpublishedSession(providerSessionId: string, connected?: Socket) {
@@ -1233,6 +1274,9 @@ export class OpenAiLiveGateway {
   }
 
   closeAll(): void {
+    for (const pending of this.lateHangups.values())
+      void pending.retry().catch((error) => this.opts.onError?.(error));
+    this.lateHangups.clear();
     for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
   }
 }
