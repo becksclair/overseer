@@ -368,6 +368,32 @@ describe("control service", () => {
     }
   });
 
+  test.each([
+    ["openai", undefined, undefined],
+    ["openai", "3", undefined],
+    ["openai", "4", 4],
+    ["gemini", "4", undefined],
+  ] as const)(
+    "negotiates the data channel for %s with requested ID %s",
+    async (provider, requested, expected) => {
+      const service = createControlService({ geminiEnabled: true });
+      try {
+        const inbox = await SocketInbox.open(
+          `ws://127.0.0.1:${service.port}/v1/control`,
+          requested ? { "X-Overseer-OpenAI-Dcid": requested } : undefined,
+        );
+        inbox.socket.send(
+          JSON.stringify({ type: "start", sessionId: "session-1", provider, owner: "desktop" }),
+        );
+        const session = await inbox.next("session");
+        expect(session.openaiDataChannelId).toBe(expected);
+        inbox.socket.close();
+      } finally {
+        await service.close();
+      }
+    },
+  );
+
   test("authenticates and validates daemon-owned OpenAI call lifecycle", async () => {
     const requests: unknown[] = [];
     const ended: unknown[] = [];
@@ -453,6 +479,20 @@ describe("control service", () => {
         body: "{not-json",
       });
       expect(malformed.status).toBe(400);
+
+      const offer = { sessionId: "session-1", connectionEpoch: 2, sdp: "v=0" };
+      const withChannel = (dcid: unknown) =>
+        fetch(url, {
+          method: "POST",
+          headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+          body: JSON.stringify({ ...offer, dcid }),
+        });
+      for (const invalidId of [null, "4", 3]) {
+        expect((await withChannel(invalidId)).status).toBe(400);
+      }
+      expect(requests).toHaveLength(1);
+      expect((await withChannel(4)).status).toBe(200);
+      expect(requests[1]).toEqual({ ...offer, dcid: 4 });
     } finally {
       await service.close();
     }
@@ -507,6 +547,17 @@ describe("control service", () => {
         }),
       );
       await resumed.next("session");
+      resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
+      expect(await resumed.next("command")).toMatchObject({
+        commandId: taskCommand.commandId,
+        duplicate: true,
+      });
+      const missing = command(session.connectionEpoch, "never-dispatched");
+      resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: missing }));
+      expect(await resumed.next("error")).toMatchObject({
+        commandId: missing.commandId,
+        error: { message: expect.stringContaining("No committed receipt") },
+      });
       resumed.socket.send(JSON.stringify(taskCommand));
       expect((await resumed.next("command")).duplicate).toBeTrue();
       resumed.socket.send(JSON.stringify(command(session.connectionEpoch, "cmd-stale")));
@@ -1534,6 +1585,133 @@ describe("control service", () => {
     }
   });
 
+  test("an invalid Android replay cursor leaves the current connection and call intact", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = "phone";
+    const sessionId = "gemini-session";
+    const epoch = ledger.startSessionConnection(
+      sessionId,
+      "gemini",
+      "android",
+      sessionBinding(sessionId),
+      DEFAULT_VOICE_SETTINGS,
+      deviceId,
+    );
+    const announced: Array<string | null | undefined> = [];
+    let commits = 0;
+    const service = createControlService({
+      ledger,
+      geminiEnabled: true,
+      authenticate: () => ({ kind: "device", deviceId }),
+      prepareSession: async () => ({
+        commit() {
+          commits++;
+        },
+        rollback() {},
+      }),
+      onSession: (session) => {
+        announced.push(session.voiceCallId);
+      },
+    });
+    const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+    const voiceCallId = crypto.randomUUID();
+    const resume = (afterSequence: number) =>
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          provider: "gemini",
+          owner: "android",
+          sessionId,
+          voiceCallId,
+          afterSequence,
+        }),
+      );
+    try {
+      resume(99);
+      expect(await inbox.next()).toMatchObject({
+        type: "error",
+        error: { message: "Replay cursor 99 is beyond 0" },
+      });
+      expect(commits).toBe(0);
+      expect(announced).toEqual([]);
+      ledger.assertCurrentConnection(sessionId, "gemini", epoch);
+      resume(0);
+      expect(await inbox.next()).toMatchObject({ type: "session", connectionEpoch: epoch + 1 });
+      expect(announced).toEqual([voiceCallId]);
+    } finally {
+      inbox.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
+
+  test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
+    const ledger = new Ledger(":memory:");
+    const id = "session-1";
+    const device = "prompt-device";
+    let epoch = ledger.startSessionConnection(
+      id,
+      "openai",
+      "android",
+      sessionBinding(id),
+      DEFAULT_VOICE_SETTINGS,
+      device,
+    );
+    const prompt = ledger.appendEvent(id, epoch, {
+      eventId: "approval",
+      taskId: "task-1",
+      type: "TaskApprovalRequired",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      payload: { approvalId: "request", prompt: "Continue?" },
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: () => ({ kind: "device", deviceId: device }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    async function resume(afterSequence: number) {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({
+            type: "resume",
+            sessionId: id,
+            provider: "openai",
+            owner: "android",
+            afterSequence,
+          }),
+        );
+        epoch = (await inbox.next("session")).connectionEpoch;
+        for (;;) {
+          const frame = await inbox.next("event");
+          if (!frame.replay) return frame;
+        }
+      } finally {
+        inbox.socket.close();
+      }
+    }
+    try {
+      expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
+      ledger.commitCommand(
+        {
+          ...command(epoch),
+          source: "android",
+          type: "ApprovalRespond",
+          payload: { approvalId: "request", decision: "approve" },
+        },
+        () => [],
+      );
+      expect(await resume(0)).toMatchObject({
+        event: { type: "SessionReady" },
+        pendingPrompt: null,
+      });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("rolls back a prepared Reset when its atomic connection fence goes stale", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection("session-1", "openai", "desktop", {
@@ -1839,7 +2017,7 @@ describe("control service", () => {
         }),
       );
       expect(await inbox.next("error")).toMatchObject({
-        error: { message: expect.stringContaining("not authorized") },
+        error: { code: "invalid_message", message: expect.stringContaining("not authorized") },
       });
       inbox.socket.send(
         JSON.stringify({

@@ -1,0 +1,76 @@
+package com.heliasar.overseer;
+
+import java.util.concurrent.ThreadLocalRandom;
+
+/** The replay cursor describes events applied by this renderer. Incoming frames alone never advance it. */
+final class ControlResume {
+    final String sessionId;
+    final String provider;
+    String voiceCallId;
+    int geminiGeneration;
+    int sequence;
+    int epoch;
+    boolean established;
+    boolean ready;
+    private boolean hasSessionFrame;
+    private int attempts;
+
+    ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
+        this.sessionId = sessionId;
+        this.provider = provider;
+        this.voiceCallId = voiceCallId;
+        sequence = afterSequence;
+    }
+
+    void beginAttempt() {
+        ready = false;
+        hasSessionFrame = false;
+    }
+
+    boolean session(String id, String owner, String frameProvider, int nextEpoch) {
+        if (!sessionId.equals(id) || !"android".equals(owner) || !provider.equals(frameProvider) || nextEpoch <= epoch)
+            return false;
+        hasSessionFrame = true;
+        epoch = nextEpoch;
+        return true;
+    }
+
+    void ready(String id, int frameEpoch, boolean replay) {
+        if (replay || !hasSessionFrame || !sessionId.equals(id) || frameEpoch != epoch) return;
+        ready = true;
+        established = true;
+        attempts = 0;
+    }
+
+    boolean acceptsCommands() {
+        return hasSessionFrame;
+    }
+
+    void acknowledge(String id, int frameEpoch, int throughSequence) {
+        if (sessionId.equals(id) && epoch > 0 && frameEpoch == epoch)
+            sequence = Math.max(sequence, throughSequence);
+    }
+
+    boolean canResume(boolean foreground, boolean ownsService) {
+        return established && (foreground || (voiceCallId != null && ownsService));
+    }
+
+    boolean ownsMedia(String id, int frameEpoch, String serviceId, boolean ownsService) {
+        return ready && frameEpoch == epoch && ownsEstablishedMedia(id, serviceId, ownsService);
+    }
+
+    boolean ownsEstablishedMedia(String id, String serviceId, boolean ownsService) {
+        return established && ownsService && "openai".equals(provider) && sessionId.equals(id) &&
+            voiceCallId != null && voiceCallId.equals(serviceId);
+    }
+
+    boolean acceptsBootstrapRetry(String code) {
+        return established && "resume_unavailable".equals(code);
+    }
+
+    long nextDelayMillis() {
+        long ceiling = Math.min(30_000L, 500L << Math.min(attempts, 6));
+        attempts = Math.min(attempts + 1, 6);
+        return ThreadLocalRandom.current().nextLong(ceiling / 2, ceiling + 1);
+    }
+}

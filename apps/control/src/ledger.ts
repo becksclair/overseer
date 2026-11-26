@@ -2118,7 +2118,7 @@ export class Ledger {
 
   sessionCatalogPage(
     androidDeviceId: string | undefined,
-    options: { limit?: number; after?: SessionCatalogCursor | null },
+    options: { limit?: number; after?: SessionCatalogCursor | null; library?: boolean },
   ): SessionCatalogPage {
     const limit = options.limit ?? SESSION_CATALOG_DEFAULT_LIMIT;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SESSION_CATALOG_MAX_LIMIT)
@@ -2150,7 +2150,10 @@ export class Ledger {
       .all(...params);
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const sessions = this.decorateSessionCatalogRows(pageRows);
+    const sessions = this.decorateSessionCatalogRows(
+      pageRows,
+      Boolean(androidDeviceId && options.library),
+    );
     const last = pageRows.at(-1);
     return sessionCatalogPageSchema.parse({
       sessions,
@@ -2169,6 +2172,7 @@ export class Ledger {
   sessionCatalogSession(
     androidDeviceId: string | undefined,
     sessionId: string,
+    library = false,
   ): SessionCatalogItem | null {
     const scope =
       androidDeviceId === undefined ? "s.android_device_id IS NULL" : "s.android_device_id = ?";
@@ -2188,7 +2192,9 @@ export class Ledger {
         LIMIT 1
       `)
       .get(...params);
-    return row ? (this.decorateSessionCatalogRows([row])[0] ?? null) : null;
+    return row
+      ? (this.decorateSessionCatalogRows([row], Boolean(androidDeviceId && library))[0] ?? null)
+      : null;
   }
 
   sessionCatalogStatus(androidDeviceId: string | undefined): SessionCatalogStatus {
@@ -2281,10 +2287,78 @@ export class Ledger {
     return row !== null;
   }
 
-  private decorateSessionCatalogRows(rows: SessionCatalogRow[]): SessionCatalogItem[] {
+  // Only the enrolled phone's opt-in library view includes a task title. Stay within the
+  // current reset generation and restrict both lookups to the already-authorized page.
+  private androidThreadStates(ids: string[]) {
+    type Summary = NonNullable<SessionCatalogItem["library"]>;
+    const rows = this.database
+      .query<
+        {
+          session_id: string;
+          title: string | null;
+          state: Summary["state"] | null;
+          task_id: string | null;
+          context_start_sequence: number;
+        },
+        string[]
+      >(`
+      SELECT b.voice_session_id AS session_id, b.context_start_sequence,
+        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+                        json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
+         FROM session_events e WHERE e.session_id = b.voice_session_id
+           AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
+         ORDER BY e.sequence LIMIT 1) AS title,
+        CASE
+           WHEN e.event_type = 'TaskCompleted' THEN 'completed'
+           WHEN e.event_type = 'TaskFailed' THEN 'failed'
+           WHEN e.event_type = 'TaskCancelled' THEN 'cancelled'
+           WHEN e.event_type IS NOT NULL THEN 'working' END AS state,
+        json_extract(e.envelope_json, '$.taskId') AS task_id
+      FROM operator_thread_bindings b
+      LEFT JOIN session_events e ON e.session_id = b.voice_session_id AND e.sequence = (
+        SELECT s.sequence FROM session_events s WHERE s.session_id = b.voice_session_id
+          AND s.sequence > b.context_start_sequence AND s.event_type IN
+          ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
+        ORDER BY s.sequence DESC LIMIT 1)
+      WHERE b.status = 'active'
+        AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
+    `)
+      .all(...ids);
+    const summaries = new Map<
+      string,
+      {
+        library: Summary;
+        prompt: Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }> | null;
+      }
+    >();
+    for (const row of rows) {
+      const title = truncateUtf8(row.title?.replace(/\s+/gu, " ").trim() ?? "", 120);
+      const request =
+        row.state === "working" && row.task_id
+          ? this.projectedTaskRequest(row.session_id, row.task_id)
+          : null;
+      const pending =
+        request && request.event.sequence > row.context_start_sequence ? request : null;
+      summaries.set(row.session_id, {
+        library: { ...(title ? { title } : {}), state: pending?.kind ?? row.state ?? "ready" },
+        prompt: pending?.event ?? null,
+      });
+    }
+    return summaries;
+  }
+
+  androidResumePrompt(sessionId: string) {
+    return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
+  }
+
+  private decorateSessionCatalogRows(
+    rows: SessionCatalogRow[],
+    library: boolean,
+  ): SessionCatalogItem[] {
     if (rows.length === 0) return [];
     const ids = rows.map((row) => row.session_id);
     const placeholders = ids.map(() => "?").join(",");
+    const summaries = library ? this.androidThreadStates(ids) : undefined;
     const deletionRows = this.database
       .query<SessionCatalogDeletionRow, string[]>(`
         SELECT ds.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
@@ -2348,6 +2422,7 @@ export class Ledger {
         contextEpoch: row.context_epoch,
         contextStartSequence: row.context_start_sequence,
         hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+        ...(summaries && !deletion ? { library: summaries.get(row.session_id)?.library } : {}),
         persona: {
           id: row.persona_id,
           revision: row.persona_revision,
@@ -4650,6 +4725,32 @@ export class Ledger {
     });
   }
 
+  hiddenLateOutcomeReentries(sessionId: string) {
+    type Reentry = Pick<
+      LateOutcomeCandidate,
+      | "candidateId"
+      | "delegationId"
+      | "taskId"
+      | "terminalEventSequence"
+      | "expectedThreadGeneration"
+      | "expectedContextEpoch"
+    > & { providerSessionId: string; recoveringCommandId: string };
+    return this.database
+      .query<Reentry, [string]>(`
+      SELECT c.candidate_id AS candidateId, c.delegation_id AS delegationId, c.task_id AS taskId,
+             c.terminal_event_sequence AS terminalEventSequence, c.thread_generation AS expectedThreadGeneration,
+             c.context_epoch AS expectedContextEpoch, d.provider_session_id AS providerSessionId,
+             d.command_id AS recoveringCommandId
+      FROM late_outcome_candidates c
+      JOIN delegations d ON d.delegation_id = c.delegation_id AND d.session_id = c.session_id
+      JOIN operator_thread_bindings b ON b.voice_session_id = c.session_id AND b.status = 'active'
+         AND b.thread_generation = c.thread_generation AND b.context_epoch = c.context_epoch
+      WHERE c.session_id = ? AND c.state = 'hidden'
+      ORDER BY c.terminal_event_sequence
+    `)
+      .all(sessionId);
+  }
+
   lateOutcomeCandidate(candidateId: string): LateOutcomeCandidate | null {
     const row = this.lateOutcomeCandidateRow(candidateId);
     return row ? this.mapLateOutcomeCandidate(row) : null;
@@ -4768,6 +4869,7 @@ export class Ledger {
 
   claimLatestLateOutcomeReentry(
     input: unknown,
+    recoveringCommandId?: string,
   ): { duplicate: boolean; delivery: ClientDelivery } | null {
     const request = lateOutcomeReentryRequestSchema.parse(input);
     return this.transaction(() => {
@@ -4793,15 +4895,23 @@ export class Ledger {
       )
         return null;
       const superseded = this.database
-        .query<{ found: number }, [string, number]>(`
-          SELECT 1 AS found FROM session_events
-          WHERE session_id = ? AND sequence > ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+        .query<{ found: number }, [string, number, number, string | null]>(`
+          SELECT 1 AS found FROM session_events e
+          WHERE e.session_id = ? AND e.sequence > ?
+            AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            -- During same-call media recovery, the operator's reply belongs to the result.
+            AND NOT (
+              e.sequence < ? AND e.event_type = 'AssistantTurnFinal'
+              AND json_extract(e.envelope_json, '$.source') = 'operator'
+              AND e.command_id IS NOT NULL AND e.command_id IS ?
+            )
           LIMIT 1
         `)
         .get(
           request.voiceSessionId,
           row.origin_event_sequence ?? Math.max(1, row.terminal_event_sequence - 1),
+          row.terminal_event_sequence,
+          recoveringCommandId ?? null,
         );
       if (superseded) return null;
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");
@@ -5997,11 +6107,16 @@ export class Ledger {
     });
   }
 
-  restoreContextSnapshot(input: unknown): ContextSnapshot {
+  restoreContextSnapshot(input: unknown, resumedConnectionEpoch?: number): ContextSnapshot {
     const request = contextSnapshotRequestSchema.parse(input);
     const hash = snapshotRequestHash(request);
     return this.transaction(() => {
-      this.assertContextSnapshotRequest(request);
+      // A device can resume its in-flight voice call. Verify the current binding and epoch
+      // while preserving the hash of the snapshot originally supplied to the provider.
+      this.assertContextSnapshotRequest({
+        ...request,
+        connectionEpoch: resumedConnectionEpoch ?? request.connectionEpoch,
+      });
       const row = this.database
         .query<ContextSnapshotRow, [string]>(`
           SELECT request_hash, snapshot_json FROM context_snapshots WHERE snapshot_id = ?
@@ -6561,6 +6676,11 @@ export class Ledger {
     taskId: string,
   ): { requestId: string; kind: "question" | "approval" } | null {
     this.session(sessionId);
+    const pending = this.projectedTaskRequest(sessionId, taskId);
+    return pending ? { requestId: pending.requestId, kind: pending.kind } : null;
+  }
+
+  private projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
     const action = this.database

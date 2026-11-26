@@ -310,6 +310,29 @@ try {
   const speechTurnsBefore = await evaluate(
     'window.overseerAndroidOpenAiAcceptance?.providerEvents.filter((event) => event === "input_audio_buffer.speech_stopped").length',
   );
+  // A completed transcript can precede the last audible samples in Android's playout buffer.
+  let quietSince: number | undefined;
+  let previousSample = 0;
+  const greetingDeadline = performance.now() + 45_000;
+  for (;;) {
+    const sample = await evaluate(`(async () => {
+      const call = window.overseerAndroidOpenAiAcceptance;
+      const stats = await call?.mediaStats();
+      return Number.isFinite(stats?.startupMs?.firstPlayout) && stats.outputLevel < 0.004 &&
+        call.durableEvents.includes("AssistantTurnFinal") && document.documentElement.dataset.activity !== "speaking";
+    })()`);
+    const now = performance.now();
+    if (now > greetingDeadline)
+      throw new Error("No completed audible greeting before the caller fixture");
+    if (!sample || now - previousSample > 350) quietSince = undefined;
+    if (sample) {
+      quietSince ??= now;
+      if (now - quietSince >= 1500) break;
+    }
+    previousSample = now;
+    await Bun.sleep(100);
+  }
+  markBoundary("greeting-playback-finished");
   await playInstruction(speech);
   stages.push("speech-played");
   await silenceInput();
@@ -363,19 +386,21 @@ try {
       throw new Error("Safe approval is unavailable");
     approve.click();
   })()`);
-  await adb("shell", "input", "keyevent", "KEYCODE_HOME");
+  // Intentionally end voice before the result so the late-result case can recover it.
+  await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     `(() => {
       const value = window.overseerAndroidAcceptanceTeardown;
       return !window.overseerAndroidOpenAiAcceptance &&
-        document.querySelector("#connection")?.textContent === "Offline" &&
+        document.querySelector("#connection")?.textContent === "Thread connected" &&
         value?.trackEnded === true && value.contextClosed === true &&
-        value.openAiProviderClosed === true && value.controlDisconnected === true;
+        value.openAiProviderClosed === true;
     })()`,
-    "OpenAI background fence",
+    "OpenAI hangup with text available",
     20_000,
   );
 
+  await adb("shell", "input", "keyevent", "KEYCODE_HOME");
   await Bun.sleep(8_000);
   await foreground();
   await reattach();
@@ -397,6 +422,11 @@ try {
       throw new Error("Exact resume is unavailable");
     resume.click();
   })()`);
+  await waitFor(
+    'document.querySelector("#connection")?.textContent === "Thread connected"',
+    "Silent resume",
+  );
+  await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     'window.overseerAndroidOpenAiAcceptance && document.querySelector("#connection")?.textContent === "Connected"',
     "Resumed OpenAI call",
@@ -448,7 +478,7 @@ try {
 
   await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
-    'document.querySelector("#connection")?.textContent === "Offline"',
+    'document.querySelector("#connection")?.textContent === "Thread connected"',
     "OpenAI end",
     20_000,
   );

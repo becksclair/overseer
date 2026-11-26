@@ -7,6 +7,7 @@ import type {
 } from "@overseer/provider-openai";
 import {
   GEMINI_CONTROL_LIMITS,
+  type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
   type ContextSnapshot,
@@ -25,7 +26,7 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { idleAbortEventId } from "@overseer/t3-operator";
+import { idleAbortEventId, T3McpError } from "@overseer/t3-operator";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -37,6 +38,7 @@ import {
 } from "./ledger.ts";
 import {
   createControlService,
+  ResumeUnavailableError,
   type ControlServiceOptions,
   type PreparedSession,
   type SessionBootstrap,
@@ -157,7 +159,9 @@ export type OperatorRuntimeOptions = Omit<
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
+      signal?: AbortSignal;
       sdp: string;
+      dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
       settings?: VoiceSettings;
       persona: { effectiveLiveInstructions: string; voice: string };
       contextSnapshot: ContextSnapshot;
@@ -520,18 +524,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toldEarlier.delete(event.taskId!);
     return { status: "completed", summary: rest.join("\n\n"), earlierPartsTold: true };
   };
-  const openAiConnections = new Map<
-    string,
-    {
-      connectionEpoch: number;
-      providerSessionId: string;
-      owner: "desktop" | "android";
-      state: "ready" | "closed";
-    }
-  >();
+  // Android announces its logical call before the SDP POST. One intent per session
+  // lets Hang Up fence delayed requests even before the provider sees the offer.
+  type AndroidCallIntent = { voiceCallId: string; connectionEpoch: number; ended: boolean };
+  const androidCallIntents = new Map<string, AndroidCallIntent>();
+  type OpenAiCreation = {
+    owner: { connectionEpoch: number; voiceCallId?: string };
+    ended: boolean;
+    abort: AbortController;
+    drained: Promise<void>;
+    retryHangup?: () => Promise<void>;
+  };
+  const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
+  type OpenAiConnection = {
+    connectionEpoch: number;
+    providerSessionId: string;
+    owner: "desktop" | "android";
+    state: "ready" | "closed";
+    pendingMediaReplacement?: boolean;
+    voiceCallId?: string;
+  };
+  const openAiConnections = new Map<string, OpenAiConnection>();
   const closedOpenAiCalls = new Map<
     string,
-    { connectionEpoch: number; originEventSequence: number }
+    { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
   >();
   const geminiConnections = new Map<string, GeminiConnection>();
 
@@ -541,6 +557,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       throw new Error("OpenAI function call does not match the active voice session");
     ledger.assertCurrentConnection(call.voiceSessionId, "openai", connection.connectionEpoch);
     return connection;
+  };
+
+  const tryReentry = (input: Parameters<typeof service.tryAutomaticLateOutcomeReentry>[0]) => {
+    try {
+      service.tryAutomaticLateOutcomeReentry(input);
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
 
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
@@ -574,22 +598,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
     // otherwise the hidden candidate remains available to explicit retrieval.
-    const closedOpenAi = closedOpenAiCalls.get(delegation.providerSessionId);
-    if (closedGemini || closedOpenAi) {
-      try {
-        service.tryAutomaticLateOutcomeReentry({
-          voiceSessionId: event.sessionId,
-          connectionEpoch: (closedGemini ? activeGemini : closedOpenAi)!.connectionEpoch,
-          candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
-          delegationId: delegation.delegationId,
-          taskId: delegation.taskId,
-          terminalEventSequence: delegation.terminalEventSequence,
-          expectedThreadGeneration: binding.threadGeneration,
-          expectedContextEpoch: binding.contextEpoch,
-        });
-      } catch (error) {
-        options.onError?.(error);
-      }
+    const recipientEpoch = closedGemini
+      ? activeGemini.connectionEpoch
+      : (closedCall?.recoveryIntent ?? closedCall)?.connectionEpoch;
+    const recoveryIntent = closedCall?.recoveryIntent;
+    const sameCallRecovery =
+      !closedGemini &&
+      recoveryIntent !== undefined &&
+      !recoveryIntent.ended &&
+      androidCallIntents.get(event.sessionId) === recoveryIntent;
+    if (recipientEpoch !== undefined) {
+      tryReentry({
+        voiceSessionId: event.sessionId,
+        recoveringCommandId: sameCallRecovery ? delegation.commandId : undefined,
+        connectionEpoch: recipientEpoch,
+        candidateId: `late-outcome:${delegation.delegationId}:${delegation.terminalEventSequence}`,
+        delegationId: delegation.delegationId,
+        taskId: delegation.taskId,
+        terminalEventSequence: delegation.terminalEventSequence,
+        expectedThreadGeneration: binding.threadGeneration,
+        expectedContextEpoch: binding.contextEpoch,
+      });
     }
   };
 
@@ -757,7 +786,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const persona = ledger.personaSnapshot(session.sessionId);
     if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
       throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
-    const operator = await options.operators.bind(targetFromBinding(binding));
+    const operator = await options.operators
+      .bind(targetFromBinding(binding))
+      .catch((error: unknown) => {
+        if (
+          error instanceof T3McpError &&
+          (error.kind === "ambiguous" ||
+            error.code === "unreachable" ||
+            error.code === "session_expired")
+        )
+          throw new ResumeUnavailableError("The operator is temporarily unavailable", {
+            cause: error,
+          });
+        throw error;
+      });
     return {
       commit() {
         sessionOperators.set(session.sessionId, operator);
@@ -892,6 +934,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.delete(sessionId);
+      androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
       closeQuietLane(sessionId);
     }
@@ -945,6 +988,45 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } catch (error) {
       options.onError?.(error);
     }
+  };
+
+  const closeOpenAiConnection = (
+    sessionId: string,
+    connection: OpenAiConnection,
+    recovering: boolean,
+    transcriptEpoch = connection.connectionEpoch,
+  ) => {
+    if (connection.state === "closed") {
+      if (connection.pendingMediaReplacement && !recovering) {
+        connection.pendingMediaReplacement = false;
+        settleOnHangup(sessionId);
+      }
+      return false;
+    }
+    connection.state = "closed";
+    const intent = androidCallIntents.get(sessionId);
+    const closed = {
+      connectionEpoch: connection.connectionEpoch,
+      originEventSequence: ledger.sessionEventSequence(sessionId),
+      recoveryIntent:
+        recovering && intent?.voiceCallId === connection.voiceCallId ? intent : undefined,
+    };
+    closedOpenAiCalls.set(connection.providerSessionId, closed);
+    // Keep the original epoch for result delivery, and flush speech on the current control epoch.
+    connection.connectionEpoch = transcriptEpoch;
+    options.openAiRealtime!.closeCall(sessionId);
+    // Buffered words flushed by closeCall still belong to the peer being replaced.
+    if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
+    connection.pendingMediaReplacement = recovering;
+    if (!recovering) settleOnHangup(sessionId);
+    const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
+    if (eligible?.terminalEventSequence) {
+      const terminal = ledger
+        .replay(sessionId, eligible.terminalEventSequence - 1)
+        .events.find((event) => event.sequence === eligible.terminalEventSequence);
+      if (terminal) void deliverTerminalCallback(terminal);
+    }
+    return true;
   };
 
   const consumeCoordinatorReport = async (report: CoordinatorWorkerReport): Promise<void> => {
@@ -1310,6 +1392,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!sent) throw new Error("Gemini control recipient is unavailable");
   };
 
+  const closeGeminiCall = (sessionId: string, current: GeminiConnection) => {
+    current.state = "closed";
+    // Capture the causal anchor exactly once at terminal close. Control reconnects
+    // must not move this origin into a later session-event tail.
+    current.closedAtEventSequence = ledger.sessionEventSequence(sessionId);
+    settleOnHangup(sessionId);
+    const eligible = ledger.eligibleDelegation(sessionId, current.logicalCallId);
+    if (eligible?.terminalEventSequence) {
+      const terminal = ledger
+        .replay(sessionId, eligible.terminalEventSequence - 1)
+        .events.find((event) => event.sequence === eligible.terminalEventSequence);
+      if (terminal) void deliverTerminalCallback(terminal);
+    }
+  };
+
   const handleGeminiControl = async (input: {
     sessionId: string;
     connectionEpoch: number;
@@ -1363,24 +1460,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       throw new Error("Gemini message is stale or mismatched");
     if (message.type === "gemini.transport.ended") {
-      if (current.state !== "ready") {
+      if (
+        current.state !== "ready" &&
+        !(current.state === "reconnectable" && !message.reconnectable)
+      ) {
         if (current.state === (message.reconnectable ? "reconnectable" : "closed")) return;
         throw new Error("Gemini transport end is stale or mismatched");
       }
-      current.state = message.reconnectable ? "reconnectable" : "closed";
-      if (!message.reconnectable) {
-        // Capture the causal anchor exactly once at terminal close. Control reconnects
-        // must not move this origin into a later session-event tail.
-        current.closedAtEventSequence = ledger.sessionEventSequence(input.sessionId);
-        settleOnHangup(input.sessionId);
-        const eligible = ledger.eligibleDelegation(input.sessionId, message.logicalCallId);
-        if (eligible?.terminalEventSequence) {
-          const terminal = ledger
-            .replay(input.sessionId, eligible.terminalEventSequence - 1)
-            .events.find((event) => event.sequence === eligible.terminalEventSequence);
-          if (terminal) void deliverTerminalCallback(terminal);
-        }
-      }
+      if (message.reconnectable) current.state = "reconnectable";
+      else closeGeminiCall(input.sessionId, current);
       return;
     }
     if (current.state !== "ready") throw new Error("Gemini transport is not ready");
@@ -1581,8 +1669,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       createOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, sdp }) => {
-            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+        ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId }) => {
+            const assertOwner = () => {
+              ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+              const intent = androidCallIntents.get(sessionId);
+              if (!intent && !voiceCallId) return { connectionEpoch };
+              if (!intent || intent.voiceCallId !== voiceCallId || intent.ended)
+                throw new Error("Android voice call is no longer current");
+              return intent;
+            };
+            const previous = creatingOpenAiCalls.get(sessionId);
+            if (
+              previous?.owner.voiceCallId &&
+              voiceCallId &&
+              previous.owner.voiceCallId !== voiceCallId
+            ) {
+              assertOwner();
+              previous.abort.abort();
+              await previous.drained;
+            }
+            if (previous?.retryHangup) {
+              assertOwner();
+              await previous.retryHangup();
+            }
+            const owner = assertOwner();
+            if (creatingOpenAiCalls.has(sessionId))
+              throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorBinding(sessionId);
             if (!binding)
               throw new Error(`Voice session ${sessionId} has no active operator binding`);
@@ -1596,73 +1708,177 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
-            const call = await options.openAiRealtime!.createCall({
-              voiceSessionId: sessionId,
-              sdp,
-              settings: settings.desired,
-              persona: {
-                // The persona's own text is frozen with the session. The call rules belong to
-                // the voice API: a Live session has no tools, so it gets the Live rules, not the
-                // tool contract the persona snapshot carries for other providers.
-                effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
-                voice: persona.voices.openai,
-              },
-              contextSnapshot: initialContext,
-            });
+            const drained = Promise.withResolvers<void>();
+            const creation: OpenAiCreation = {
+              owner,
+              ended: false,
+              abort: new AbortController(),
+              drained: drained.promise,
+            };
+            creatingOpenAiCalls.set(sessionId, creation);
             try {
-              ledger.restoreContextSnapshot(snapshotRequest);
+              const call = await options.openAiRealtime!.createCall({
+                signal: creation.abort.signal,
+                voiceSessionId: sessionId,
+                sdp,
+                ...(dcid !== undefined ? { dcid } : {}),
+                settings: settings.desired,
+                persona: {
+                  // The persona's own text is frozen with the session. The call rules belong to
+                  // the voice API: a Live session has no tools, so it gets the Live rules, not the
+                  // tool contract the persona snapshot carries for other providers.
+                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
+                  voice: persona.voices.openai,
+                },
+                contextSnapshot: initialContext,
+              });
+              try {
+                if (creation.abort.signal.aborted)
+                  throw new Error("Voice call ended during signaling");
+                ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+              } catch (error) {
+                options.openAiRealtime!.closeCall(sessionId);
+                throw error;
+              }
+              openAiConnections.set(sessionId, {
+                connectionEpoch: owner.connectionEpoch,
+                providerSessionId: call.providerSessionId,
+                voiceCallId,
+                owner: ledger.sessionOwner(sessionId),
+                state: "ready",
+              });
+              if (settings.state !== "applied")
+                ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
+              return { answerSdp: call.answerSdp };
             } catch (error) {
-              options.openAiRealtime!.closeCall(sessionId);
+              if (
+                error instanceof Error &&
+                "code" in error &&
+                error.code === "provider-hangup-unconfirmed" &&
+                "retryHangup" in error &&
+                typeof error.retryHangup === "function"
+              ) {
+                // Retry the unsent hangup against this exact provider ID before
+                // acknowledging recovery or opening the next call.
+                const closeProviderCall = error.retryHangup as () => Promise<void>;
+                let retry: Promise<void> | undefined;
+                creation.retryHangup = () =>
+                  (retry ??= closeProviderCall()
+                    .then(() => {
+                      creatingOpenAiCalls.delete(sessionId);
+                    })
+                    .finally(() => {
+                      retry = undefined;
+                    }));
+              }
               throw error;
+            } finally {
+              if (!creation.retryHangup) creatingOpenAiCalls.delete(sessionId);
+              drained.resolve();
             }
-            openAiConnections.set(sessionId, {
-              connectionEpoch,
-              providerSessionId: call.providerSessionId,
-              owner: ledger.sessionOwner(sessionId),
-              state: "ready",
-            });
-            if (settings.state !== "applied")
-              ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
-            return { answerSdp: call.answerSdp };
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? ({ sessionId, connectionEpoch }) => {
-            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+        ? async ({ sessionId, connectionEpoch, reason, voiceCallId }) => {
+            const creation = creatingOpenAiCalls.get(sessionId);
             const connection = openAiConnections.get(sessionId);
-            if (!connection) return { closed: false };
-            if (connection.connectionEpoch !== connectionEpoch)
-              throw new Error("OpenAI call does not match the current control connection");
-            if (connection.state === "closed") return { closed: false };
-            connection.state = "closed";
-            closedOpenAiCalls.set(connection.providerSessionId, {
-              connectionEpoch,
-              originEventSequence: ledger.sessionEventSequence(sessionId),
-            });
-            options.openAiRealtime!.closeCall(sessionId);
-            settleOnHangup(sessionId);
-            const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
-            if (eligible?.terminalEventSequence) {
-              const terminal = ledger
-                .replay(sessionId, eligible.terminalEventSequence - 1)
-                .events.find((event) => event.sequence === eligible.terminalEventSequence);
-              if (terminal) void deliverTerminalCallback(terminal);
+            const intent = androidCallIntents.get(sessionId);
+            const target = creation?.owner ?? connection;
+            const ownsTarget = target
+              ? voiceCallId === target.voiceCallId
+              : !voiceCallId && !intent;
+            const ownsIntent = intent !== undefined && voiceCallId === intent.voiceCallId;
+            if (!ownsTarget && !ownsIntent)
+              throw new Error("OpenAI hangup does not match the Android voice call");
+            // Only an authenticated device's exact final hangup can cross a control resume.
+            const ownerEpoch = ownsIntent ? intent.connectionEpoch : target?.connectionEpoch;
+            const epoch =
+              voiceCallId && !reason && ownerEpoch && connectionEpoch < ownerEpoch
+                ? ownerEpoch
+                : connectionEpoch;
+            ledger.assertCurrentConnection(sessionId, "openai", epoch);
+            const endingIntent = ownsIntent && !reason && !intent.ended;
+            if (endingIntent) intent.ended = true;
+            if (reason && ownsIntent && intent.ended)
+              throw new Error("Android voice call has ended");
+            if (ownsTarget && creation) {
+              if (!reason && !creation.ended) {
+                creation.ended = true;
+                if (connection) connection.pendingMediaReplacement = false;
+                settleOnHangup(sessionId);
+              }
+              if (creation.retryHangup) await creation.retryHangup();
+              else {
+                creation.abort.abort();
+                if (reason) {
+                  await creation.drained;
+                  if (creatingOpenAiCalls.get(sessionId)?.retryHangup)
+                    throw new Error("Provider hangup is unconfirmed");
+                }
+              }
+              if (reason && creation.ended)
+                throw new Error("Voice call ended during media recovery");
+              return { closed: false };
             }
-            return { closed: true };
+            if (!ownsTarget || !connection) {
+              if (endingIntent) settleOnHangup(sessionId);
+              return { closed: false };
+            }
+            if (connection.connectionEpoch !== epoch)
+              throw new Error("OpenAI call does not match the current control connection");
+            return {
+              closed: closeOpenAiConnection(sessionId, connection, reason === "media-recovery"),
+            };
           }
         : undefined,
       decide: (command) => decision(command, active, operatorSettling),
       onSession: (session) => {
         if (session.provider === "openai") {
+          const intent = androidCallIntents.get(session.sessionId);
+          if (!session.voiceCallId) androidCallIntents.delete(session.sessionId);
+          else if (intent?.voiceCallId !== session.voiceCallId)
+            androidCallIntents.set(session.sessionId, {
+              voiceCallId: session.voiceCallId,
+              connectionEpoch: session.connectionEpoch,
+              ended: false,
+            });
+          else if (!intent.ended) {
+            intent.connectionEpoch = session.connectionEpoch;
+            // A result can become durable while control is offline, before there is a delivery to replay.
+            for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
+              session.sessionId,
+            )) {
+              if (closedOpenAiCalls.get(providerSessionId)?.recoveryIntent === intent)
+                tryReentry({
+                  ...candidate,
+                  voiceSessionId: session.sessionId,
+                  connectionEpoch: session.connectionEpoch,
+                });
+            }
+          }
           const connection = openAiConnections.get(session.sessionId);
-          if (connection) connection.connectionEpoch = session.connectionEpoch;
+          if (
+            connection?.voiceCallId &&
+            session.voiceCallId &&
+            connection.voiceCallId !== session.voiceCallId
+          )
+            closeOpenAiConnection(session.sessionId, connection, false, session.connectionEpoch);
+          else if (connection) connection.connectionEpoch = session.connectionEpoch;
         }
         if (session.provider === "gemini") {
           const connection = geminiConnections.get(session.sessionId);
+          // A notification hangup may have happened while offline. Only a client explicitly
+          // declaring its current call can retire the previous one on this enrolled thread.
+          if (
+            connection &&
+            connection.state !== "closed" &&
+            session.voiceCallId !== undefined &&
+            session.voiceCallId !== connection.logicalCallId
+          )
+            closeGeminiCall(session.sessionId, connection);
           // A terminal Gemini call is immutable. A control reconnect receives a new
           // service epoch, but must not rebase the closed call or replay its callback.
-          if (connection?.state === "closed") return;
-          if (connection) {
+          if (connection && connection.state !== "closed") {
             connection.connectionEpoch = session.connectionEpoch;
             const eligible = ledger.eligibleDelegation(session.sessionId, connection.logicalCallId);
             if (eligible?.terminalEventSequence) {
@@ -2501,6 +2717,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await stopEventLoop();
       options.openAiRealtime?.closeAll();
       openAiConnections.clear();
+      androidCallIntents.clear();
       geminiConnections.clear();
       await service.close();
       if (ownsLedger) ledger.close();

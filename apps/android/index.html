@@ -33,7 +33,7 @@
         <label id="provider-choice" class="provider-choice" for="new-provider">
           New session provider
           <select id="new-provider">
-            <option value="openai">OpenAI Realtime</option>
+            <option value="openai">OpenAI GPT-Live</option>
           </select>
         </label>
         <div id="orb" class="orb" aria-hidden="true">
@@ -44,13 +44,21 @@
         <button id="voice-toggle" class="button--primary voice-toggle" type="button">
           Start voice
         </button>
+        <div id="call-audio" hidden>
+          <button id="mute-microphone" type="button" aria-pressed="false">Mute microphone</button>
+          <label
+            >Audio output
+            <select id="audio-route"></select
+          ></label>
+        </div>
+        <button id="resume-last-thread" type="button" hidden>Resume last thread</button>
       </section>
 
       <section id="sessions-panel" class="panel" hidden>
         <div class="section-heading">
           <div>
             <h2>Sessions</h2>
-            <p>New thread by default; exact history on resume.</p>
+            <p>Open a thread to read or reply.</p>
           </div>
           <div class="section-actions">
             <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
@@ -59,7 +67,7 @@
             <button id="delete-all-sessions" class="danger" type="button" disabled>
               Delete all
             </button>
-            <button id="new-session" type="button">New</button>
+            <button id="new-session" type="button">New thread</button>
           </div>
         </div>
         <div id="sessions" class="session-list" role="list"></div>
@@ -81,10 +89,18 @@
           <span class="chat-drawer__title">Text chat</span>
         </button>
         <div id="chat-drawer-content" class="chat-drawer__content" aria-hidden="true">
+          <div class="thread-heading">
+            <h2 id="thread-title">New thread</h2>
+            <button id="thread-voice-toggle" type="button">Start voice in thread</button>
+          </div>
           <div id="conversation" class="conversation" aria-live="polite"></div>
           <form id="task-form" class="task-form">
             <label for="task">Ask the operator</label>
-            <div><input id="task" autocomplete="off" /><button type="submit">Send</button></div>
+            <div>
+              <input id="task" autocomplete="off" disabled /><button type="submit" disabled>
+                Send
+              </button>
+            </div>
           </form>
           <div class="chat-drawer__task-actions">
             <button id="cancel" type="button" disabled>Cancel task</button>
@@ -114,9 +130,13 @@
         <summary>Voice defaults &amp; device</summary>
         <button class="panel-close" data-close-panel type="button">Close</button>
         <div id="settings"></div>
+        <output id="settings-result"></output>
         <button id="revoke" class="danger" type="button">Revoke this phone</button>
       </details>
-      <p id="result" role="status" aria-live="polite"></p>
+      <div id="feedback" hidden>
+        <span id="result" role="status" aria-live="polite"></span>
+        <button id="dismiss-result" type="button">Dismiss</button>
+      </div>
     </main>
     <script type="module" src="/src/android-shell.tsx"></script>
     <script type="module" src="/src/main.ts"></script>

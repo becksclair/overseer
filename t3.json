@@ -1,0 +1,22 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Set up worktree",
+      "command": "mise run bootstrap",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Run desktop (dev)",
+      "command": "OVERSEER_CONTROL_URL=\"${OVERSEER_CONTROL_URL:-ws://127.0.0.1:8787/v1/control}\" OVERSEER_CONTROL_TOKEN=\"${OVERSEER_CONTROL_TOKEN:-}\" mise run desktop:dev",
+      "icon": "play"
+    },
+    {
+      "name": "Run Android on device",
+      "command": "mise run android:run:device",
+      "icon": "play"
+    }
+  ]
+}

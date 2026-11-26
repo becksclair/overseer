@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { OwningClientSession } from "@overseer/protocol";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
@@ -14,7 +15,8 @@ type ControlBootstrap = {
 };
 
 contextBridge.exposeInMainWorld("overseer", {
-  createCall: (sdp: string) => ipcRenderer.invoke("openai-create-call", sdp),
+  createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
+    ipcRenderer.invoke("openai-create-call", sdp, dcid),
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),

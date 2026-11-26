@@ -1,12 +1,9 @@
 import { Database } from "bun:sqlite";
-import { createOpencodeClient } from "@opencode-ai/sdk/v2/client";
-import {
-  OpenCodeOperatorManager,
-  stableOperatorTarget,
-} from "../packages/opencode-operator/src/index.ts";
+import { createT3OperatorManager } from "../apps/control/src/t3-operator-manager.ts";
+import type { OperatorTarget } from "../packages/t3-operator/src/index.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 function secret() {
@@ -45,11 +42,11 @@ async function run(command: string[]) {
   return stdout;
 }
 
-export async function cleanupDisposableAcceptanceResources(options: {
+export async function cleanupDisposableAcceptanceResources<Binding>(options: {
   removeRoute(): Promise<void>;
   stopDaemon(): Promise<void>;
-  readBindings(): Promise<Array<{ opencode_session_id: string; directory: string }>>;
-  deleteThread(binding: { opencode_session_id: string; directory: string }): Promise<void>;
+  readBindings(): Promise<Binding[]>;
+  deleteThread(binding: Binding): Promise<void>;
   removeTemporary(): Promise<void>;
 }) {
   const failures: unknown[] = [];
@@ -60,7 +57,7 @@ export async function cleanupDisposableAcceptanceResources(options: {
       failures.push(error);
     }
   }
-  let bindings: Array<{ opencode_session_id: string; directory: string }> = [];
+  let bindings: Binding[] = [];
   try {
     bindings = await options.readBindings();
   } catch (error) {
@@ -84,21 +81,7 @@ export async function cleanupDisposableAcceptanceResources(options: {
     throw new AggregateError(failures, "Disposable Android acceptance cleanup failed");
 }
 
-export async function startDisposableAndroidAcceptanceDaemon(
-  repositoryRoot: string,
-  options: {
-    displayName?: string;
-    acceptanceDelegationInstruction?: string;
-  } = {},
-): Promise<{
-  enrollmentPayload: string;
-  diagnostics(): { stdout: string; stderr: string };
-  cleanup(): Promise<void>;
-}> {
-  const normalizedRepositoryRoot = resolve(repositoryRoot);
-  const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const daemonPort = reservation.port;
-  reservation.stop(true);
+async function disposableTailnetRoute() {
   const status = JSON.parse(
     await new Response(Bun.spawn(["tailscale", "status", "--json"]).stdout).text(),
   ) as { Self?: { DNSName?: string } };
@@ -112,11 +95,33 @@ export async function startDisposableAndroidAcceptanceDaemon(
     (port) => !occupied.has(port),
   );
   if (!httpsPort) throw new Error("No disposable Tailnet HTTPS port is available");
-  const temporary = await mkdtemp(join(tmpdir(), "overseer-android-physical-"));
+  return { hostname, httpsPort };
+}
+
+export async function startDisposableAndroidAcceptanceDaemon(
+  repositoryRoot: string,
+  options: {
+    displayName?: string;
+    emulatorLoopback?: boolean;
+    acceptanceDelegationInstruction?: string;
+  } = {},
+): Promise<{
+  enrollmentPayload: string;
+  daemonPort: number;
+  database: string;
+  diagnostics(): { stdout: string; stderr: string };
+  cleanup(): Promise<void>;
+}> {
+  const normalizedRepositoryRoot = resolve(repositoryRoot);
+  const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const daemonPort = reservation.port;
+  reservation.stop(true);
+  const route = options.emulatorLoopback ? undefined : await disposableTailnetRoute();
+  const temporary = await mkdtemp(join(tmpdir(), "overseer-android-acceptance-"));
   const database = join(temporary, "overseer.sqlite");
   const controlToken = secret();
 
-  const daemon = Bun.spawn(["bun", "run", "--cwd", "apps/control", "start"], {
+  const daemon = Bun.spawn([process.execPath, "run", "apps/control/src/main.ts"], {
     cwd: normalizedRepositoryRoot,
     env: {
       ...process.env,
@@ -125,7 +130,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
       OVERSEER_CONTROL_TOKEN: controlToken,
       OVERSEER_DATABASE: database,
       OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
-      OVERSEER_OPERATOR_PROFILE: "development",
+      ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
       OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",
       ...(options.acceptanceDelegationInstruction
         ? {
@@ -150,7 +155,8 @@ export async function startDisposableAndroidAcceptanceDaemon(
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = cleanupDisposableAcceptanceResources({
       async removeRoute() {
-        if (!routeCreated) return;
+        if (!routeCreated || !route) return;
+        const { httpsPort } = route;
         await run(["tailscale", "serve", "--yes", `--https=${httpsPort}`, "off"]);
         const deadline = Date.now() + 5_000;
         while (Date.now() < deadline) {
@@ -170,11 +176,21 @@ export async function startDisposableAndroidAcceptanceDaemon(
         await daemon.exited;
       },
       async readBindings() {
+        if (!(await Bun.file(database).exists())) return [];
         const ledger = new Database(database, { readonly: true });
         try {
           return ledger
-            .query<{ opencode_session_id: string; directory: string }, []>(
-              "SELECT opencode_session_id, directory FROM operator_thread_bindings",
+            .query<
+              {
+                projectId: string;
+                threadId: string;
+                instanceId: string;
+                model: string;
+                variant: string;
+              },
+              []
+            >(
+              "SELECT directory AS projectId, opencode_session_id AS threadId, provider_id AS instanceId, model_id AS model, variant FROM operator_thread_bindings WHERE agent = 't3'",
             )
             .all();
         } finally {
@@ -182,15 +198,24 @@ export async function startDisposableAndroidAcceptanceDaemon(
         }
       },
       async deleteThread(binding) {
-        const client = createOpencodeClient({
-          baseUrl: process.env.OVERSEER_OPENCODE_URL ?? "http://100.64.0.2:9595",
+        const manager = await createT3OperatorManager({
+          credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
+          origin: process.env.OVERSEER_T3_ORIGIN,
+          projectId: binding.projectId,
+          workspaceRoot:
+            process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator"),
         });
-        const manager = new OpenCodeOperatorManager(client, binding.directory, "development");
-        const deleted = await manager.deleteTarget(
-          stableOperatorTarget(binding.directory, binding.opencode_session_id, "development"),
-        );
-        if (deleted.kind !== "verified-absent")
-          throw new Error("Disposable OpenCode thread deletion was not verified");
+        const target: OperatorTarget = {
+          projectId: binding.projectId,
+          threadId: binding.threadId,
+          model: {
+            instanceId: binding.instanceId,
+            model: binding.model,
+            options: JSON.parse(binding.variant),
+          },
+        };
+        const deleted = await manager.deleteTarget(target);
+        if (deleted.kind !== "verified-absent") throw new Error(deleted.reason);
       },
       async removeTemporary() {
         await rm(temporary, { recursive: true, force: true });
@@ -208,29 +233,35 @@ export async function startDisposableAndroidAcceptanceDaemon(
     const base = `http://127.0.0.1:${daemonPort}`;
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
+      if (daemon.exitCode !== null)
+        throw new Error(`Disposable daemon exited: ${daemonStderr.trim()}`);
       if ((await fetch(`${base}/health`).catch(() => undefined))?.ok) break;
       await Bun.sleep(100);
     }
     if (!(await fetch(`${base}/health`).catch(() => undefined))?.ok)
       throw new Error("Disposable Overseer daemon did not become ready");
-    await run([
-      "tailscale",
-      "serve",
-      "--bg",
-      "--yes",
-      `--https=${httpsPort}`,
-      `http://127.0.0.1:${daemonPort}`,
-    ]);
-    routeCreated = true;
-    const origin = `https://${hostname}:${httpsPort}/`;
-    const routeDeadline = Date.now() + 15_000;
-    while (Date.now() < routeDeadline) {
-      if ((await fetch(new URL("/health", origin)).catch(() => undefined))?.ok) break;
-      await Bun.sleep(100);
+    let origin = `https://127.0.0.1:${daemonPort}/`;
+    if (route) {
+      const { hostname, httpsPort } = route;
+      await run([
+        "tailscale",
+        "serve",
+        "--bg",
+        "--yes",
+        `--https=${httpsPort}`,
+        `http://127.0.0.1:${daemonPort}`,
+      ]);
+      routeCreated = true;
+      origin = `https://${hostname}:${httpsPort}/`;
+      const routeDeadline = Date.now() + 15_000;
+      while (Date.now() < routeDeadline) {
+        if ((await fetch(new URL("/health", origin)).catch(() => undefined))?.ok) break;
+        await Bun.sleep(100);
+      }
+      if (!(await fetch(new URL("/health", origin)).catch(() => undefined))?.ok)
+        throw new Error("Disposable Tailnet HTTPS route did not become ready");
     }
-    if (!(await fetch(new URL("/health", origin)).catch(() => undefined))?.ok)
-      throw new Error("Disposable Tailnet HTTPS route did not become ready");
-    const ticket = await fetch(new URL("/v1/android/enrollment-tickets", origin), {
+    const ticket = await fetch(new URL("/v1/android/enrollment-tickets", base), {
       method: "POST",
       headers: {
         authorization: `Bearer ${controlToken}`,
@@ -247,6 +278,8 @@ export async function startDisposableAndroidAcceptanceDaemon(
       throw new Error("Disposable enrollment artifact is invalid");
     return {
       enrollmentPayload: envelope.payload,
+      database,
+      daemonPort,
       diagnostics: () => ({ stdout: daemonStdout, stderr: daemonStderr }),
       cleanup,
     };

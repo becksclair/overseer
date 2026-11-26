@@ -28,6 +28,7 @@ import {
   parseClientDeliveryControlServerMessage,
   parseGeminiControlClientMessage,
   sessionDeletionStatusSchema,
+  OPENAI_WEBRTC_DATA_CHANNEL_ID,
   OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
@@ -36,6 +37,7 @@ import {
 export { Ledger } from "./ledger.ts";
 
 type SocketData = {
+  useOpenAiNegotiatedChannel: boolean;
   clientId: string;
   principal: AuthPrincipal;
   sessionId?: string;
@@ -60,6 +62,8 @@ export type PreparedSession = {
   commit(): void | Promise<void>;
   rollback(): void | Promise<void>;
 };
+export class ResumeUnavailableError extends Error {}
+
 export type PreparedReset = {
   binding: OperatorBinding;
   /** Publishes only recoverable in-process state after the ledger commit. */
@@ -67,14 +71,18 @@ export type PreparedReset = {
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
+  voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
   owner?: Extract<SessionOwner, "desktop" | "android">;
   sdp: string;
+  dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
 };
 export type OpenAiCallEndRequest = {
+  voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
+  reason?: "media-recovery";
 };
 export type GeminiEphemeralTokenRequest = {
   sessionId: string;
@@ -110,11 +118,14 @@ export type ControlServiceOptions = {
     androidDeviceId?: string,
   ) => Promise<ReturnType<Ledger["deletionResult"]>>;
   createOpenAiCall?: (request: OpenAiCallRequest) => Promise<{ answerSdp: string }>;
-  endOpenAiCall?: (request: OpenAiCallEndRequest) => { closed: boolean };
+  endOpenAiCall?: (
+    request: OpenAiCallEndRequest,
+  ) => { closed: boolean } | Promise<{ closed: boolean }>;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
   onSession?: (session: {
+    voiceCallId?: string | null;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -284,6 +295,18 @@ function handleClientDeliveryMessage(
                 });
           })();
   socket.send(JSON.stringify(response));
+}
+
+// Only device-authenticated calls can bind a logical call to an Android call service.
+function androidVoiceCallId(value: unknown, authenticated: AuthPrincipal): string | undefined {
+  if (value === undefined) return undefined;
+  if (
+    authenticated.kind !== "device" ||
+    typeof value !== "string" ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)
+  )
+    throw new Error("Invalid Android voice call ID");
+  return value;
 }
 
 function bootstrap(input: unknown): SessionBootstrap {
@@ -580,6 +603,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return revokeAndroidDevice(deviceId);
       }
       const catalogDeviceId = authenticated.kind === "device" ? authenticated.deviceId : undefined;
+      const library = authenticated.kind === "device" && url.searchParams.get("view") === "library";
       if (url.pathname === "/v1/sessions/status" && request.method === "GET")
         return json(sessionCatalogStatusSchema.parse(ledger.sessionCatalogStatus(catalogDeviceId)));
       if (url.pathname === "/v1/sessions" && request.method === "GET") {
@@ -590,7 +614,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const after = decodeSessionCatalogCursor(cursors[0] ?? null);
           return json(
             sessionCatalogPageSchema.parse(
-              ledger.sessionCatalogPage(catalogDeviceId, { limit, after }),
+              ledger.sessionCatalogPage(catalogDeviceId, { limit, after, library }),
             ),
           );
         } catch (error) {
@@ -605,7 +629,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch {
           return errorResponse("not_found", "Session not found", 404);
         }
-        const session = ledger.sessionCatalogSession(catalogDeviceId, sessionId);
+        const session = ledger.sessionCatalogSession(catalogDeviceId, sessionId, library);
         return session ? json(session) : errorResponse("not_found", "Session not found", 404);
       }
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
@@ -747,11 +771,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             body.connectionEpoch < 1 ||
             typeof body.sdp !== "string" ||
             !body.sdp.startsWith("v=0") ||
-            body.sdp.length > 1_000_000
+            body.sdp.length > 1_000_000 ||
+            (body.dcid !== undefined && body.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID)
           )
             throw new Error("Invalid OpenAI call request");
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
+          const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
           try {
             owner = ledger.sessionOwner(body.sessionId);
@@ -764,6 +790,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
               sdp: body.sdp,
+              ...(voiceCallId ? { voiceCallId } : {}),
+              ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
             }),
           );
@@ -783,15 +811,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             !body.sessionId ||
             typeof body.connectionEpoch !== "number" ||
             !Number.isInteger(body.connectionEpoch) ||
-            body.connectionEpoch < 1
+            body.connectionEpoch < 1 ||
+            (body.reason !== undefined && body.reason !== "media-recovery")
           )
             throw new Error("Invalid OpenAI call teardown request");
           if (authenticated.kind === "device")
             ledger.assertSessionAuthorized(body.sessionId, authenticated.deviceId);
+          const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
           return json(
-            options.endOpenAiCall({
+            await options.endOpenAiCall({
+              ...(voiceCallId ? { voiceCallId } : {}),
               sessionId: body.sessionId,
               connectionEpoch: body.connectionEpoch,
+              ...(body.reason === "media-recovery" ? { reason: body.reason } : {}),
             }),
           );
         } catch (error) {
@@ -841,7 +873,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         authenticated.kind === "device"
           ? `android:${authenticated.deviceId}`
           : request.headers.get("x-client-id") || crypto.randomUUID();
-      if (!bunServer.upgrade(request, { data: { clientId, principal: authenticated } }))
+      const useOpenAiNegotiatedChannel =
+        request.headers.get("X-Overseer-OpenAI-Dcid") === String(OPENAI_WEBRTC_DATA_CHANNEL_ID);
+      if (
+        !bunServer.upgrade(request, {
+          data: { clientId, principal: authenticated, useOpenAiNegotiatedChannel },
+        })
+      )
         return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);
       return undefined;
     },
@@ -863,11 +901,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const data = socket.data;
           if (!data.sessionId) {
             const init = bootstrap(value);
+            const voiceCallId =
+              init.provider === "gemini" &&
+              data.principal.kind === "device" &&
+              value.voiceCallId === null
+                ? null // A modern Android client explicitly resumed without a voice service.
+                : androidVoiceCallId(value.voiceCallId, data.principal);
             if (init.provider === "gemini" && !options.geminiEnabled)
               throw new Error(GEMINI_DISABLED_MESSAGE);
             mark("start-frame-accepted");
             if (data.principal.kind === "device" && init.owner !== "android")
               throw new Error("Enrolled Android devices must use the Android owner");
+            // Refuse another device's session before consulting its operator binding.
+            if (init.mode === "resume" && options.prepareSession)
+              ledger.assertSessionAuthorized(
+                init.sessionId,
+                data.principal.kind === "device" ? data.principal.deviceId : undefined,
+              );
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
               : undefined;
@@ -876,6 +926,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               throw new Error("Android session preparation is unavailable");
             let epoch: number;
             try {
+              // Reject a future cursor before the new epoch can supersede an active call.
+              // Read the actual replay after commit so it includes events arriving during setup.
+              if (init.mode === "resume" && init.afterSequence > 0) {
+                const latest = ledger.sessionEventSequence(init.sessionId);
+                if (init.afterSequence > latest)
+                  throw new Error(`Replay cursor ${init.afterSequence} is beyond ${latest}`);
+              }
               if (prepared) {
                 epoch =
                   init.mode === "start"
@@ -925,6 +982,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   revision: persona.revision,
                   displayName: persona.displayName,
                 },
+                ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
+                  ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
+                  : {}),
                 livePersona:
                   init.provider === "gemini"
                     ? {
@@ -956,6 +1016,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ),
                 );
             options.onSession?.({
+              ...(voiceCallId !== undefined ? { voiceCallId } : {}),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,
@@ -977,7 +1038,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (replay)
               for (const event of replay.events)
                 socket.send(JSON.stringify({ type: "event", event, replay: true }));
-            socket.send(JSON.stringify({ type: "event", event: ready }));
+            socket.send(
+              JSON.stringify({
+                type: "event",
+                event: ready,
+                ...(replay && init.owner === "android"
+                  ? { pendingPrompt: ledger.androidResumePrompt(init.sessionId) }
+                  : {}),
+              }),
+            );
             if (init.mode === "resume") {
               const batch = ledger.latestVoiceUpdateProjection(init.sessionId, epoch);
               if (batch) deliverVoiceUpdate(socket, data, batch);
@@ -1013,11 +1082,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
             return;
           }
-          const command = parseCommandEnvelope(value);
+          // A resumed client can look up the original envelope without dispatching it again.
+          const lookup = value?.type === "client.command.lookup";
+          const command = parseCommandEnvelope(lookup ? value.command : value);
           commandId = command.commandId;
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
+          if (lookup) {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(data.sessionId, command.provider, data.epoch);
+            const receipt = ledger.commandResult(command);
+            if (!receipt)
+              throw new Error("No committed receipt yet. Check the thread before retrying.");
+            socket.send(
+              JSON.stringify({
+                type: "command",
+                commandId,
+                duplicate: true,
+                outcome: receipt.outcome,
+              }),
+            );
+            return;
+          }
           if (command.type === "ClientAck") {
             const throughSequence = ledger.acknowledge(
               data.clientId,
@@ -1108,7 +1195,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify({
               type: "error",
               ...(commandId ? { commandId } : {}),
-              error: { code: "invalid_message", message: safeMessage(error) },
+              error: {
+                code:
+                  error instanceof ResumeUnavailableError
+                    ? "resume_unavailable"
+                    : "invalid_message",
+                message: safeMessage(error),
+              },
             }),
           );
         }
@@ -1158,7 +1251,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       return result;
     },
-    tryAutomaticLateOutcomeReentry(input: {
+    tryAutomaticLateOutcomeReentry({
+      recoveringCommandId,
+      ...input
+    }: {
+      recoveringCommandId?: string | undefined;
       voiceSessionId: string;
       connectionEpoch: number;
       expectedThreadGeneration: number;
@@ -1177,12 +1274,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
       );
       if (recipients.length !== 1) return null;
       const [socket, data] = recipients[0]!;
-      const result = ledger.claimLatestLateOutcomeReentry({
-        ...input,
-        recipientId: data.clientId,
-        owner: data.owner,
-        requestId: crypto.randomUUID(),
-      });
+      const result = ledger.claimLatestLateOutcomeReentry(
+        {
+          ...input,
+          recipientId: data.clientId,
+          owner: data.owner,
+          requestId: crypto.randomUUID(),
+        },
+        recoveringCommandId,
+      );
       if (result && !result.duplicate)
         (socket as any).send(
           JSON.stringify(

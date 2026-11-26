@@ -1691,9 +1691,17 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("claims automatic re-entry once and suppresses it after finalized dialogue", () => {
+  test("claims automatic re-entry once when the operator answers after media closes", () => {
     const ledger = new Ledger(":memory:");
     const epoch = startCoordinatorParent(ledger);
+    const originEventSequence = ledger.sessionEventSequence("session-1");
+    ledger.appendTaskEvent("command-1", {
+      eventId: "operator-reply",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "operator-turn", text: "Automatic result" },
+    });
     const terminal = ledger.appendTaskEvent("command-1", {
       eventId: "automatic-terminal",
       source: "operator",
@@ -1701,7 +1709,9 @@ describe("SQLite ledger", () => {
       type: "TaskCompleted",
       payload: { summary: "Automatic result" },
     });
-    ledger.createLateOutcomeCandidate(lateOutcomeRequest(terminal.sequence));
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { originEventSequence }),
+    );
     const request = {
       ...clientDeliveryFence(epoch),
       requestId: "00000000-0000-4000-8000-000000000001",
@@ -1710,7 +1720,8 @@ describe("SQLite ledger", () => {
       taskId: "task-1",
       terminalEventSequence: terminal.sequence,
     };
-    expect(ledger.claimLatestLateOutcomeReentry(request)).toMatchObject({
+    expect(ledger.claimLatestLateOutcomeReentry(request)).toBeNull();
+    expect(ledger.claimLatestLateOutcomeReentry(request, "command-1")).toMatchObject({
       duplicate: false,
       delivery: {
         deliveryId: "late-outcome-reentry:candidate-1",
@@ -1723,9 +1734,24 @@ describe("SQLite ledger", () => {
     expect(ledger.claimLatestLateOutcomeReentry(request)).toMatchObject({ duplicate: true });
     expect(ledger.lateOutcomeCandidate("candidate-1")?.state).toBe("presented");
     ledger.close();
+  });
 
+  test.each([
+    ["UserTurnFinal", "desktop"],
+    ["AssistantTurnFinal", "openai"],
+    ["AssistantTurnFinal", "operator"],
+  ] as const)("suppresses automatic re-entry after unrelated %s from %s", (type, source) => {
     const fenced = new Ledger(":memory:");
     const fencedEpoch = startCoordinatorParent(fenced);
+    const originEventSequence = fenced.sessionEventSequence("session-1");
+    const turn = {
+      eventId: "unrelated-turn",
+      source,
+      ingestionPolicy: "eligible",
+      type,
+      payload: { turnId: "unrelated-turn", text: "I have moved on" },
+    } as const;
+    if (type === "AssistantTurnFinal") fenced.appendEvent("session-1", fencedEpoch, turn);
     const fencedTerminal = fenced.appendTaskEvent("command-1", {
       eventId: "automatic-superseded-terminal",
       source: "operator",
@@ -1733,23 +1759,22 @@ describe("SQLite ledger", () => {
       type: "TaskCompleted",
       payload: { summary: "Superseded result" },
     });
-    fenced.createLateOutcomeCandidate(lateOutcomeRequest(fencedTerminal.sequence));
-    fenced.appendEvent("session-1", fencedEpoch, {
-      eventId: "final-user-turn",
-      source: "desktop",
-      ingestionPolicy: "eligible",
-      type: "UserTurnFinal",
-      payload: { turnId: "final-user-turn", text: "I have moved on" },
-    });
+    fenced.createLateOutcomeCandidate(
+      lateOutcomeRequest(fencedTerminal.sequence, { originEventSequence }),
+    );
+    if (type === "UserTurnFinal") fenced.appendEvent("session-1", fencedEpoch, turn);
     expect(
-      fenced.claimLatestLateOutcomeReentry({
-        ...clientDeliveryFence(fencedEpoch),
-        requestId: "00000000-0000-4000-8000-000000000002",
-        candidateId: "candidate-1",
-        delegationId: "delegation-1",
-        taskId: "task-1",
-        terminalEventSequence: fencedTerminal.sequence,
-      }),
+      fenced.claimLatestLateOutcomeReentry(
+        {
+          ...clientDeliveryFence(fencedEpoch),
+          requestId: "00000000-0000-4000-8000-000000000002",
+          candidateId: "candidate-1",
+          delegationId: "delegation-1",
+          taskId: "task-1",
+          terminalEventSequence: fencedTerminal.sequence,
+        },
+        "command-1",
+      ),
     ).toBeNull();
     expect(fenced.lateOutcomeCandidate("candidate-1")?.state).toBe("hidden");
     fenced.close();
@@ -2225,6 +2250,165 @@ describe("SQLite ledger", () => {
     ).toThrow("actor changed");
     ledger.close();
   });
+
+  test("only the owning Android library includes the current generation's task title and state", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "phone",
+      "openai",
+      "android",
+      operatorBinding("phone", "thread"),
+      DEFAULT_VOICE_SETTINGS,
+      "my-device",
+    );
+    const item = () => ledger.sessionCatalogSession("my-device", "phone", true)?.library;
+    expect(item()).toEqual({ state: "ready" });
+    ledger.appendEvent("phone", epoch, accepted("accepted"));
+    ledger.appendEvent("phone", epoch, {
+      eventId: "approval",
+      type: "TaskApprovalRequired",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      payload: { approvalId: "req", prompt: "Allow?" },
+    });
+    expect(item()).toEqual({ title: "Build", state: "approval" });
+    expect(ledger.sessionCatalogPage("my-device", { library: true }).sessions[0]?.library).toEqual(
+      item(),
+    );
+    expect(ledger.sessionCatalogPage("my-device", {}).sessions[0]?.library).toBeUndefined();
+    expect(ledger.sessionCatalogSession("other-device", "phone", true)).toBeNull();
+    ledger.appendEvent("phone", epoch, {
+      eventId: "done",
+      type: "TaskCompleted",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      payload: { summary: "Finished" },
+    });
+    expect(item()?.state).toBe("completed");
+    ledger.commitSessionReset(
+      resetCommand(epoch, { sessionId: "phone", source: "android" }),
+      operatorBinding("phone", "next", 2, 2),
+    );
+    expect(item()).toEqual({ state: "ready" });
+    ledger.close();
+  });
+
+  test("a new command reusing a cancelled task ID does not inherit its question", () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const epoch = ledger.startSessionConnection(
+        "session-1",
+        "openai",
+        "android",
+        operatorBinding("session-1", "thread"),
+        DEFAULT_VOICE_SETTINGS,
+        "device",
+      );
+      ledger.commitCommand(command(epoch), () => [accepted("accepted-first")]);
+      ledger.claimTaskDispatch("command-1");
+      ledger.transitionTaskDispatch("command-1", "dispatching", "active");
+      const operator = { source: "operator", ingestionPolicy: "eligible" } as const;
+      ledger.appendTaskEvent("command-1", {
+        ...operator,
+        eventId: "question",
+        type: "TaskQuestion",
+        payload: {
+          questionId: "request",
+          prompt: "Which one?",
+          questions: [{ header: "Choice", question: "Which one?", options: [] }],
+        },
+      });
+      expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("question");
+      ledger.appendTaskEvent("command-1", {
+        ...operator,
+        eventId: "cancelled",
+        type: "TaskCancelled",
+        payload: {},
+      });
+      ledger.commitCommand(command(epoch, { commandId: "command-2", eventId: "steer-2" }), () => [
+        accepted("accepted-second"),
+      ]);
+      expect(ledger.androidResumePrompt("session-1")).toBeNull();
+      expect(ledger.sessionCatalogSession("device", "session-1", true)?.library?.state).toBe(
+        "working",
+      );
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test.each(["failed", "indeterminate", "restart"] as const)(
+    "Android library matches the pending request after an approval reply marked %s",
+    (outcome) => {
+      const ledger = new Ledger(":memory:");
+      try {
+        const epoch = ledger.startSessionConnection(
+          "session-1",
+          "openai",
+          "android",
+          operatorBinding("session-1", "thread"),
+          DEFAULT_VOICE_SETTINGS,
+          "device",
+        );
+        ledger.commitCommand(command(epoch), () => [accepted("accepted")]);
+        ledger.appendEvent("session-1", epoch, {
+          eventId: "approval",
+          type: "TaskApprovalRequired",
+          taskId: "task-1",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          payload: { approvalId: "request", prompt: "Continue?" },
+        });
+        if (outcome !== "restart")
+          ledger.appendEvent("session-1", epoch, {
+            eventId: "progress-after-approval",
+            type: "TaskProgress",
+            taskId: "task-1",
+            source: "operator",
+            ingestionPolicy: "eligible",
+            payload: { message: "Still working" },
+          });
+        expect(
+          ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
+        ).toBe("approval");
+        expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("approval");
+        ledger.commitCommand(
+          command(epoch, {
+            eventId: "reply-event",
+            commandId: "reply",
+            type: "ApprovalRespond",
+            payload: { approvalId: "request", decision: "approve" },
+          }),
+          () => [],
+        );
+        ledger.claimOperatorAction("reply");
+        if (outcome === "restart") ledger.recoverOperatorActions();
+        else {
+          ledger.transitionOperatorAction("reply", "dispatching", outcome, "Reply unavailable");
+          ledger.appendEvent("session-1", epoch, {
+            eventId: `control-${outcome}:reply`,
+            type: "TaskProgress",
+            taskId: "task-1",
+            source: "operator",
+            ingestionPolicy: "eligible",
+            payload: { message: "Reply unavailable" },
+          });
+        }
+        expect(ledger.androidResumePrompt("session-1")?.eventId ?? null).toBe(
+          outcome === "failed" ? "approval" : null,
+        );
+        const expected = outcome === "failed" ? "approval" : "working";
+        expect(ledger.pendingTaskRequest("session-1", "task-1")?.kind ?? "working").toBe(expected);
+        expect(
+          ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
+        ).toBe(expected);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
 
   test("uses the composite device/order index for strict keyset catalog pages", () => {
     const ledger = new Ledger(":memory:");

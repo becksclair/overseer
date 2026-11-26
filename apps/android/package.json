@@ -6,8 +6,9 @@
     "build": "vite build",
     "typecheck": "tsc -b",
     "sync": "bun run build && cap sync android",
-    "build:android": "bun run sync && mise exec java@21 -- ./android/gradlew -p android :app:assembleDebug --console=plain",
-    "install:android": "bun run sync && mise exec java@21 -- ./android/gradlew -p android :app:installDebug --console=plain"
+    "build:android": "bun run sync && mise exec -- ./android/gradlew -p android :app:assembleDebug --console=plain",
+    "build:android:arm64": "bun run sync && mise exec -- ./android/gradlew -p android :app:assembleArm64Debug --console=plain",
+    "install:android": "bun run sync && mise exec -- ./android/gradlew -p android :app:installDebug --console=plain"
   },
   "dependencies": {
     "@capacitor/android": "8.4.2",

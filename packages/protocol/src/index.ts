@@ -413,6 +413,7 @@ export type VoiceUpdate = z.infer<typeof voiceUpdateSchema>;
 export type VoiceUpdateBatch = z.infer<typeof voiceUpdateBatchSchema>;
 
 export const SETTINGS_SCHEMA_VERSION = 3 as const;
+export const OPENAI_WEBRTC_DATA_CHANNEL_ID = 4 as const;
 /** The voice model runs on OpenAI's GPT-Live API; the Realtime models are kept only so stored
  *  settings from before the move still parse. */
 export const OPENAI_REALTIME_MODELS = ["gpt-live-1.1"] as const;
@@ -836,6 +837,21 @@ export const sessionCatalogItemSchema = z
     contextEpoch: z.number().int().positive(),
     contextStartSequence: z.number().int().nonnegative(),
     hasOutstandingWork: z.boolean(),
+    library: z
+      .object({
+        title: z.string().min(1).max(120).optional(),
+        state: z.enum([
+          "ready",
+          "working",
+          "question",
+          "approval",
+          "completed",
+          "failed",
+          "cancelled",
+        ]),
+      })
+      .strict()
+      .optional(),
     persona: personaSummarySchema,
     deletion: sessionDeletionStatusSchema.optional(),
   })
@@ -1769,6 +1785,7 @@ export const owningClientSessionSchema = z
     contextEpoch: z.number().int().positive(),
     persona: personaSummarySchema,
     livePersona: livePersonaConfigurationSchema,
+    openaiDataChannelId: z.literal(OPENAI_WEBRTC_DATA_CHANNEL_ID).optional(),
   })
   .strict();
 

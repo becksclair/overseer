@@ -84,6 +84,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
   device: string;
   repositoryRoot: string;
   payload: string;
+  emulatorLoopback?: boolean;
 }): Promise<() => Promise<void>> {
   const parsed = JSON.parse(options.payload) as Record<string, unknown>;
   if (
@@ -100,15 +101,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
   let reverseCreated = false;
   try {
     const gradle = Bun.spawn(
-      [
-        "mise",
-        "exec",
-        "java@21",
-        "--",
-        "./gradlew",
-        ":app:installDebugAndroidTest",
-        "--console=plain",
-      ],
+      ["mise", "exec", "--", "./gradlew", ":app:installDebugAndroidTest", "--console=plain"],
       {
         cwd: `${options.repositoryRoot}/apps/android/android`,
         env: {
@@ -147,6 +140,7 @@ export async function seedAndroidAcceptanceEnrollment(options: {
       "-e",
       "payloadEndpoint",
       `http://127.0.0.1:${payloadServer.port}/enrollment`,
+      ...(options.emulatorLoopback ? ["-e", "emulatorLoopback", "1"] : []),
       `${ANDROID_DEBUG_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner`,
     ]);
     const output = await new Response(instrumentation.stdout).text();

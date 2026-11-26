@@ -18,7 +18,10 @@ if [ -n "$source_root" ] && [ "$source_root" != "$root" ] && [ -d "$source_root/
     echo "refusing dependency seed: CODEX_SOURCE_TREE_PATH is not a Git checkout root" >&2
     exit 1
   fi
-  cp -a --reflink=auto -- "$source_root/node_modules" "$root/node_modules"
+  case "$(uname -s)" in
+    Darwin) /bin/cp -ac "$source_root/node_modules" "$root/node_modules" ;;
+    *) cp -a --reflink=auto -- "$source_root/node_modules" "$root/node_modules" ;;
+  esac
 fi
 
 bun install --frozen-lockfile
@@ -97,6 +100,10 @@ bun run --cwd apps/desktop dev -- --user-data-dir="$MISE_PROJECT_ROOT/.overseer/
 description = "Sync and assemble the Android debug APK with Java 21"
 run = "bun run android:build"
 
+[tasks."android:build:arm64"]
+description = "Build the debug APK for an arm64 phone"
+run = "bun run --cwd apps/android build:android:arm64"
+
 [tasks."android:test"]
 description = "Sync Android assets and run debug JVM unit tests"
 run = '''
@@ -156,6 +163,24 @@ for device in $devices; do
 done
 
 test "$failed" -eq 0 || exit 1
+'''
+
+[tasks."android:run:device"]
+description = "Build, install, and launch the debug app on the ADB-selected device"
+run = '''
+set -eu
+device="$(adb get-serialno)"
+abi="$(adb -s "$device" shell getprop ro.product.cpu.abi)"
+if [ "$abi" = "arm64-v8a" ]; then
+  mise run android:build:arm64
+  variant=arm64Debug
+else
+  mise run android:build
+  variant=debug
+fi
+apk="$MISE_PROJECT_ROOT/apps/android/android/app/build/outputs/apk/$variant/app-$variant.apk"
+adb -s "$device" install -r "$apk"
+adb -s "$device" shell am start -n com.heliasar.overseer.dev/com.heliasar.overseer.MainActivity
 '''
 
 [tasks.cleanup]
