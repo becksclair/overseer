@@ -9,6 +9,8 @@ description: Run a real Overseer voice call with no human and no microphone - sp
 T3 Code operator thread, real desktop app. Only the microphone is replaced. It is isolated from the user's own
 Overseer: its own daemon port, ledger and control token, and its own Electron profile.
 
+For Android, follow [the emulator voice runbook](../../../docs/testing/android-openai-voice.md#emulator-microphone-and-speaker-on-macos). `bun run android:voice:selftest` drives the installed debug APK through the T3 Device panel, injects speech at the virtual microphone, and records the guest speaker. Use its ledger and recording together to verify what the operator did and what the caller heard.
+
 ## Launch and drive
 
 One command launches everything, drives the call and tears it down:

@@ -129,12 +129,13 @@ function harness(
     state,
     push,
     socket: () => socket,
-    start: (contextSnapshot?: any) =>
+    start: (contextSnapshot?: any, dcid?: 4) =>
       gateway.createCall({
         voiceSessionId: "voice-1",
         sdp: SDP,
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(contextSnapshot ? { contextSnapshot } : {}),
+        ...(dcid !== undefined ? { dcid } : {}),
       }),
     say: (text: string) =>
       push({ type: "session.input_transcript.delta", delta: text, start_ms: 0, end_ms: 100 }),
@@ -168,9 +169,11 @@ describe("OpenAiLiveGateway", () => {
     expect(live.requests[1]!.url).toBe("wss://api.openai.com/v1/live/sessions/live_1/attach");
   });
 
-  test("starts work from a delegation using the words spoken", async () => {
+  test("starts work from the sideband when the client negotiates channel 4", async () => {
     const live = harness();
-    await live.start();
+    await live.start(undefined, 4);
+    expect(live.requests[0]!.url).toBe("https://api.openai.com/v1/live/sessions");
+    expect(live.requests[0]!.body.transport).toEqual({ type: "webrtc", sdp: SDP, dcid: 4 });
     live.reply("Hey you.");
     await Bun.sleep(50);
     live.say(" Which branch is");

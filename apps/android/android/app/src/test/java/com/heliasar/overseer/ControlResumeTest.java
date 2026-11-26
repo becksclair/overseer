@@ -1,0 +1,75 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.*;
+import org.junit.Test;
+
+public class ControlResumeTest {
+    private final ControlResume call = new ControlResume("thread", "openai", "service", 11);
+
+    @Test public void onlyAFreshOwningSessionAndLiveReadyEnableLockedResume() {
+        assertFalse(call.canResume(true, true));
+        assertFalse(call.session("elsewhere", "android", "openai", 1));
+        assertFalse(call.session("thread", "desktop", "openai", 1));
+        assertFalse(call.session("thread", "android", "gemini", 1));
+        assertTrue(call.session("thread", "android", "openai", 1));
+        call.ready("thread", 1, true);
+        assertFalse(call.canResume(false, true));
+        call.ready("thread", 1, false);
+        assertTrue(call.canResume(false, true));
+        assertFalse(call.canResume(false, false));
+        assertTrue(call.canResume(true, false));
+
+        ControlResume silent = new ControlResume("thread", "openai", null, 0);
+        silent.session("thread", "android", "openai", 1);
+        silent.ready("thread", 1, false);
+        assertFalse(silent.canResume(false, true));
+        assertTrue(silent.canResume(true, false));
+    }
+
+    @Test public void onlyAnEstablishedSessionRetriesTemporaryBootstrapErrors() {
+        assertFalse(call.acceptsBootstrapRetry("resume_unavailable"));
+        call.session("thread", "android", "openai", 1);
+        call.ready("thread", 1, false);
+        call.beginAttempt();
+        assertTrue(call.acceptsBootstrapRetry("resume_unavailable"));
+        assertFalse(call.acceptsBootstrapRetry("invalid_message"));
+        assertFalse(call.acceptsBootstrapRetry(null));
+    }
+
+    @Test public void resumeUsesOnlyTheAppliedCursorAndCurrentServiceForMedia() {
+        call.session("thread", "android", "openai", 1);
+        call.ready("thread", 1, false);
+        call.acknowledge("elsewhere", 1, 30);
+        call.acknowledge("thread", 2, 31);
+        assertEquals(11, call.sequence);
+        call.acknowledge("thread", 1, 14);
+        call.acknowledge("thread", 1, 12);
+        assertEquals(14, call.sequence);
+        assertTrue(call.ownsMedia("thread", 1, "service", true));
+        assertFalse(call.ownsMedia("thread", 1, "later", true));
+        assertFalse(call.ownsMedia("elsewhere", 1, "service", true));
+        assertFalse(call.ownsMedia("thread", 1, "service", false));
+        call.beginAttempt();
+        call.ready("thread", 1, false);
+        assertFalse(call.ownsMedia("thread", 1, "service", true));
+        assertFalse(call.session("thread", "android", "openai", 1));
+        assertTrue(call.session("thread", "android", "openai", 2));
+        call.ready("thread", 2, false);
+        call.acknowledge("thread", 1, 20);
+        assertEquals(14, call.sequence);
+        assertFalse(call.ownsMedia("thread", 1, "service", true));
+        assertTrue(call.ownsMedia("thread", 2, "service", true));
+    }
+
+    @Test public void failedHandshakesBackOffUntilReadyResetsTheDelay() {
+        for (int i = 0; i < 20; i++) {
+            long ceiling = Math.min(30_000, 500L << Math.min(i, 6));
+            long delay = call.nextDelayMillis();
+            assertTrue(delay >= ceiling / 2 && delay <= ceiling);
+        }
+        call.session("thread", "android", "openai", 2);
+        call.ready("thread", 2, false);
+        long delay = call.nextDelayMillis();
+        assertTrue(delay >= 250 && delay <= 500);
+    }
+}

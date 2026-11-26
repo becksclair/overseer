@@ -4,35 +4,63 @@ package com.heliasar.overseer;
 final class NativeCallbackState<T> {
     record ActiveCall(String sessionId, int connectionEpoch) {}
 
-    private ActiveCall activeCall;
+    /** A new object per logical call, stable across control epochs and media replacement. */
+    static final class Owner {
+        private final String serviceId;
+        private ActiveCall fence;
+        private boolean replacementAllowed;
+
+        Owner(String sessionId, int epoch, String serviceId) {
+            this.serviceId = serviceId;
+            fence = new ActiveCall(sessionId, epoch);
+        }
+    }
+
+    private Owner owner;
     private long controlGeneration;
     private long pendingGeneration;
     private T pendingControl;
 
-    synchronized boolean claimActiveCall(String sessionId, int connectionEpoch) {
-        if (activeCall != null) return false;
-        activeCall = new ActiveCall(sessionId, connectionEpoch);
-        return true;
+    synchronized Owner claimActiveCall(String sessionId, int epoch, String serviceId) {
+        if (owner != null) return null;
+        return owner = new Owner(sessionId, epoch, serviceId);
     }
 
-    synchronized boolean isActiveCall(String sessionId, int connectionEpoch) {
-        return activeCall != null
-            && activeCall.sessionId().equals(sessionId)
-            && activeCall.connectionEpoch() == connectionEpoch;
+    synchronized Owner ownedCall(String sessionId, int epoch, String serviceId) {
+        if (owner == null || !owner.fence.sessionId().equals(sessionId)) return null;
+        // Legacy callers have no foreground-service identity and must supply the exact epoch.
+        if (serviceId == null) return owner.serviceId == null && owner.fence.connectionEpoch() == epoch ? owner : null;
+        return serviceId.equals(owner.serviceId) ? owner : null;
     }
 
-    synchronized void advanceActiveCallEpoch(String sessionId, int connectionEpoch) {
-        if (activeCall != null && activeCall.sessionId().equals(sessionId))
-            activeCall = new ActiveCall(sessionId, connectionEpoch);
+    synchronized ActiveCall current(Owner candidate) {
+        return candidate != null && owner == candidate ? owner.fence : null;
     }
 
-    synchronized void releaseActiveCall(String sessionId, int connectionEpoch) {
-        if (isActiveCall(sessionId, connectionEpoch)) activeCall = null;
+    synchronized void advanceActiveCallEpoch(String sessionId, int epoch) {
+        if (owner != null && owner.fence.sessionId().equals(sessionId) && epoch > owner.fence.connectionEpoch())
+            owner.fence = new ActiveCall(sessionId, epoch);
+    }
+
+    synchronized void authorizeReplacement(Owner candidate) {
+        if (current(candidate) != null) owner.replacementAllowed = true;
+    }
+
+    synchronized Owner claimReplacement(String sessionId, int epoch, String serviceId) {
+        Owner candidate = ownedCall(sessionId, epoch, serviceId);
+        if (candidate == null || serviceId == null || candidate.fence.connectionEpoch() != epoch ||
+            !candidate.replacementAllowed) return null;
+        candidate.replacementAllowed = false;
+        return candidate;
+    }
+
+    synchronized void releaseActiveCall(Owner candidate) {
+        if (owner == candidate) owner = null;
     }
 
     synchronized ActiveCall detachActiveCall() {
-        ActiveCall detached = activeCall;
-        activeCall = null;
+        ActiveCall detached = current(owner);
+        owner = null;
         return detached;
     }
 

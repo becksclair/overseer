@@ -71,7 +71,7 @@ export async function resolveVoiceFixtureService(
 }
 
 export async function transcribeVoiceFixture(
-  service: VoiceFixtureService,
+  service: Pick<VoiceFixtureService, "openai_base_url" | "token">,
   audioPath: string,
 ): Promise<string> {
   const form = new FormData();

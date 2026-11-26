@@ -13,6 +13,7 @@ import type {
   OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/t3-operator";
+import { T3McpError } from "@overseer/t3-operator";
 import { loadBundledPersonas, OPENAI_LIVE_CALL_RULES } from "@overseer/personas";
 import {
   DEFAULT_VOICE_SETTINGS,
@@ -563,6 +564,40 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
 }
 
 describe("operator runtime", () => {
+  test("a transient operator bind failure during resume can retry the recorded session", async () => {
+    const manager = managerFor(new FakeOperator());
+    const bind = manager.bind.bind(manager);
+    let attempts = 0;
+    manager.bind = async (target) => {
+      if (++attempts === 1) throw new T3McpError("connection refused", "definite", "unreachable");
+      return bind(target);
+    };
+    const runtime = await createOperatorRuntime({ operators: manager });
+    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+    const bootstrap = { sessionId: "handoff", provider: "openai", owner: "desktop" };
+    try {
+      const original = await Inbox.open(url);
+      original.socket.send(JSON.stringify({ ...bootstrap, type: "start" }));
+      const first = await original.type("session");
+      original.socket.close();
+      const control = await Inbox.open(url);
+      control.socket.send(JSON.stringify({ ...bootstrap, sessionId: "missing", type: "resume" }));
+      expect((await control.type("error")).error.code).toBe("invalid_message");
+      control.socket.send(JSON.stringify({ ...bootstrap, type: "resume" }));
+      expect((await control.type("error")).error.code).toBe("resume_unavailable");
+      control.socket.close();
+      const recovered = await Inbox.open(url);
+      recovered.socket.send(JSON.stringify({ ...bootstrap, type: "resume" }));
+      const next = await recovered.type("session");
+      expect(next.sessionId).toBe(first.sessionId);
+      expect(next.connectionEpoch).toBe(first.connectionEpoch + 1);
+      expect(manager.created).toHaveLength(1);
+      recovered.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("creates the fenced OpenAI call with the session persona and context", async () => {
     const openAiRealtime = new FakeOpenAiRealtime();
     const manager = managerFor(new FakeOperator());
@@ -597,9 +632,11 @@ describe("operator runtime", () => {
           sessionId: "voice-1",
           connectionEpoch: session.connectionEpoch,
           sdp: "v=0\r\n",
+          dcid: 4,
         }),
       });
       expect(openAiRealtime.created).toHaveLength(1);
+      expect(openAiRealtime.created[0]).toMatchObject({ dcid: 4 });
       expect(openAiRealtime.created[0]!.persona).toEqual({
         // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
         effectiveLiveInstructions: `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
@@ -821,9 +858,10 @@ describe("operator runtime", () => {
 
   test("recaptures current context when a call is recreated on the same control epoch", async () => {
     const operator = new FakeOperator();
+    const manager = managerFor(operator);
     const openAiRealtime = new FakeOpenAiRealtime();
     const runtime = await createOperatorRuntime({
-      operators: managerFor(operator),
+      operators: manager,
       openAiRealtime,
     });
     const call = (connectionEpoch: number) =>
@@ -849,9 +887,14 @@ describe("operator runtime", () => {
       const ended = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch: session.connectionEpoch }),
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          reason: "media-recovery",
+        }),
       });
       expect(ended.status).toBe(200);
+      expect(manager.settled).toEqual([]);
       inbox.socket.send(
         JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "between-calls")),
       );
@@ -888,53 +931,70 @@ describe("operator runtime", () => {
     }
   });
 
-  test("explicitly ends a call while its control transport is disconnected", async () => {
-    const openAiRealtime = new FakeOpenAiRealtime();
-    const manager = managerFor(new FakeOperator());
-    const runtime = await createOperatorRuntime({
-      operators: manager,
-      openAiRealtime,
-    });
-    try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
+  test.each([false, true])(
+    "explicit hangup settles even with interrupted media recovery (%p)",
+    async (recovering) => {
+      const openAiRealtime = new FakeOpenAiRealtime();
+      const manager = managerFor(new FakeOperator());
+      const runtime = await createOperatorRuntime({
+        operators: manager,
+        openAiRealtime,
       });
-      inbox.socket.close();
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+          }),
+        );
+        const session = await inbox.type("session");
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "voice-1",
+            connectionEpoch: session.connectionEpoch,
+            sdp: "v=0\r\n",
+          }),
+        });
+        inbox.socket.close();
 
-      const ended = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-        }),
-      });
-      expect(ended.status).toBe(200);
-      expect(await ended.json()).toEqual({ closed: true });
-      expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
-      expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
-      // Hanging up settles the session's operator thread (settle_on_hangup defaults on).
-      expect(manager.settled).toEqual(["operator-session"]);
-    } finally {
-      await runtime.close();
-    }
-  });
+        if (recovering) {
+          const recovered = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "voice-1",
+              connectionEpoch: session.connectionEpoch,
+              reason: "media-recovery",
+            }),
+          });
+          expect(await recovered.json()).toEqual({ closed: true });
+          expect(manager.settled).toEqual([]);
+        }
+
+        const ended = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "voice-1",
+            connectionEpoch: session.connectionEpoch,
+          }),
+        });
+        expect(ended.status).toBe(200);
+        expect(await ended.json()).toEqual({ closed: !recovering });
+        expect(openAiRealtime.activeSessions.has("voice-1")).toBeFalse();
+        expect(openAiRealtime.closedCalls).toEqual(["voice-1"]);
+        // Hanging up settles the session's operator thread (settle_on_hangup defaults on).
+        expect(manager.settled).toEqual(["operator-session"]);
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   test("keeps one verified coding result recoverable exactly once after its OpenAI call ends", async () => {
     const operator = new FakeOperator();
@@ -3541,6 +3601,13 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
       );
       const resumedSession = await resumed.type("session");
       expect(resumedSession.connectionEpoch).toBe(session.connectionEpoch + 1);
+      expect(await resumed.next()).toMatchObject({
+        type: "client.delivery",
+        delivery: {
+          connectionEpoch: resumedSession.connectionEpoch,
+          payload: { kind: "context_snapshot" },
+        },
+      });
       await resumed.type("event");
       operator.emit({
         kind: "assistant-text",

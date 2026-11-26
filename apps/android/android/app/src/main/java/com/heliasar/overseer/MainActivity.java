@@ -7,6 +7,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(SecureCredentialPlugin.class);
+        registerPlugin(CallAudioPlugin.class);
+        registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
     }
 
@@ -20,11 +22,5 @@ public class MainActivity extends BridgeActivity {
     public void onPause() {
         SecureCredentialPlugin.foregroundChanged(false);
         super.onPause();
-    }
-
-    @Override
-    public void onDestroy() {
-        SecureCredentialPlugin.shutdownCurrent();
-        super.onDestroy();
     }
 }

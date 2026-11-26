@@ -88,7 +88,52 @@ ledger.commitCommand({
   payload: { instruction: "Remain pending for lifecycle blocking proof" },
 });
 
+// A pending question is replayed from history even when microphone permission was never granted.
+ledger.appendEvent(sessionA, 1, {
+  eventId: "library-ask",
+  taskId: "library-task",
+  type: "TaskQuestion",
+  source: "operator",
+  ingestionPolicy: "eligible",
+  payload: {
+    questionId: "color",
+    prompt: "Choose a color",
+    questions: [
+      {
+        header: "Color",
+        question: "Which color?",
+        options: [{ label: "Blue", description: "Use blue" }],
+      },
+    ],
+  },
+});
+let silentAnswer = false;
 const service = createControlService({
+  decide(command) {
+    if (command.type !== "QuestionRespond") return [];
+    if (
+      command.sessionId !== sessionA ||
+      command.payload.questionId !== "color" ||
+      command.payload.answers[0]?.[0] !== "Blue"
+    )
+      throw new Error("Unexpected fixture reply");
+    return [
+      {
+        eventId: "library-done",
+        taskId: "library-task",
+        type: "TaskCompleted",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        payload: { summary: "Color saved" },
+      },
+    ];
+  },
+  afterCommit(command) {
+    if (command.type === "QuestionRespond") {
+      ledger.transitionOperatorAction(command.commandId, "pending", "completed");
+      silentAnswer = true;
+    }
+  },
   hostname: "127.0.0.1",
   port: 0,
   ledger,
@@ -222,6 +267,8 @@ async function waitFor(expression: string, description: string, timeoutMs = 20_0
   try {
     ui = await evaluate(`({
       result: document.querySelector('#result')?.textContent,
+      connection: document.querySelector('#connection')?.textContent,
+      voiceAction: document.querySelector('#voice-toggle')?.textContent.trim(),
       lifecycle: document.querySelector('#session-lifecycle-status')?.textContent,
       sessions: [...document.querySelectorAll('.session-item')].map((item) => item.textContent),
     })`);
@@ -247,12 +294,15 @@ async function waitForServer(predicate: () => boolean, description: string, time
 }
 
 const row = (sessionId: string) => `document.querySelector('[data-session-id="${sessionId}"]')`;
-const clickAction = (sessionId: string, index: number) =>
-  `(() => { const item = ${row(sessionId)}; const button = item?.querySelectorAll('.session-actions button')[${index}]; if (!(button instanceof HTMLButtonElement)) throw new Error('session action unavailable'); button.click(); })()`;
+const action = (sessionId: string, label: string) =>
+  `[...(${row(sessionId)}?.querySelectorAll('.session-actions button') ?? [])].find(b => b.textContent === ${JSON.stringify(label)})`;
+const clickAction = (sessionId: string, label: string) =>
+  `(() => { const button = ${action(sessionId, label)}; if (!(button instanceof HTMLButtonElement)) throw new Error('session action unavailable'); button.click(); })()`;
 
 let result:
   | {
       exactResume: boolean;
+      silentAnswer: boolean;
       resetEmptyGeneration: boolean;
       outstandingBlocked: boolean;
       indeterminateVisible: boolean;
@@ -269,7 +319,7 @@ let result:
 try {
   await runChecked([process.execPath, "run", "android:sync"], repositoryRoot);
   await runChecked(
-    ["./gradlew", ":app:installDebug", ":app:installDebugAndroidTest"],
+    ["mise", "exec", "--", "./gradlew", ":app:installDebug", ":app:installDebugAndroidTest"],
     androidProject,
   );
   await adb("reverse", `tcp:${service.port}`, `tcp:${service.port}`);
@@ -285,7 +335,7 @@ try {
     "-w",
     "-e",
     "class",
-    "com.heliasar.overseer.AcceptanceEnrollmentSeedTest",
+    "com.heliasar.overseer.AcceptanceEnrollmentSeedTest#seedsOnlyAnExplicitLifecycleAcceptanceRun",
     "-e",
     "overseerLifecycleAcceptance",
     "1",
@@ -307,7 +357,10 @@ try {
   if ((await instrumentation.exited) !== 0 || !instrumentationOutput.includes("OK (1 test)"))
     throw new Error("Acceptance enrollment instrumentation failed");
 
-  await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
+  const driver = process.env.OVERSEER_ANDROID_DRIVER;
+  if (driver)
+    await runChecked([driver, "open", ANDROID_DEBUG_APPLICATION_ID, "--relaunch"], repositoryRoot);
+  else await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await Bun.sleep(1_000);
   const pid = (await adb("shell", "pidof", ANDROID_DEBUG_APPLICATION_ID)).text().trim();
   if (!/^\d+$/.test(pid)) throw new Error("Android app is not running");
@@ -350,15 +403,21 @@ try {
     bindingAfterResume.threadGeneration === resumedBinding.threadGeneration &&
     bindingAfterResume.contextEpoch === resumedBinding.contextEpoch;
   await waitFor(
-    "document.querySelector('#connection')?.textContent === 'Offline'",
-    "provider-startup cleanup after exact control Resume",
+    "document.querySelector('#connection')?.textContent === 'Thread connected' && document.querySelector('#voice-toggle')?.textContent.trim() === 'Start voice'",
+    "silent control resume without starting voice",
   );
   await waitFor(
-    `${row(sessionA)}?.querySelectorAll('.session-actions button')[0]?.disabled === false`,
+    `${action(sessionA, "Reset")}?.disabled === false`,
     "lifecycle controls after exact Resume cleanup",
   );
 
-  await evaluate(clickAction(sessionA, 0));
+  await waitFor("document.querySelector('#question')?.hidden === false", "silent question replay");
+  await evaluate(
+    "document.querySelector('#question-form input[value=Blue]').click(); document.querySelector('#question-form').requestSubmit()",
+  );
+  await waitForServer(() => silentAnswer, "answer sent without starting voice");
+
+  await evaluate(clickAction(sessionA, "Reset"));
   await waitFor(
     "document.querySelector('#session-lifecycle-status')?.textContent?.includes('verified empty operator thread')",
     "verified Reset generation",
@@ -371,15 +430,12 @@ try {
 
   const outstandingBlocked = Boolean(
     await evaluate(`(() => {
-      const item = ${row(blockedSession)};
-      const actions = item?.querySelectorAll('.session-actions button');
-      return item?.textContent?.includes('lifecycle changes blocked') &&
-        actions?.[0]?.disabled === true && actions?.[1]?.disabled === true &&
+      return ${action(blockedSession, "Reset")}?.disabled === true && ${action(blockedSession, "Delete")}?.disabled === true &&
         document.querySelector('#delete-all-sessions')?.disabled === true;
     })()`),
   );
 
-  await evaluate(clickAction(sessionA, 1));
+  await evaluate(clickAction(sessionA, "Delete"));
   await waitFor(
     "document.querySelector('#revoke')?.disabled === true",
     "revocation blocking during lifecycle work",
@@ -389,12 +445,8 @@ try {
     "document.querySelector('#session-lifecycle-status')?.textContent?.includes('Deletion is uncertain')",
     "visible indeterminate deletion",
   );
-  const indeterminateVisible = Boolean(
-    await evaluate(
-      `${row(sessionA)}?.querySelectorAll('.session-actions button')[1]?.textContent === 'Retry deletion'`,
-    ),
-  );
-  await evaluate(clickAction(sessionA, 1));
+  const indeterminateVisible = Boolean(await evaluate(`!!${action(sessionA, "Retry deletion")}`));
+  await evaluate(clickAction(sessionA, "Retry deletion"));
   await waitFor(
     "document.querySelector('#revoke')?.disabled === true",
     "revocation blocking during deletion retry",
@@ -443,6 +495,7 @@ try {
     Number(await evaluate("window.__overseerConfirmations?.length ?? 0"));
   result = {
     exactResume,
+    silentAnswer,
     resetEmptyGeneration,
     outstandingBlocked,
     indeterminateVisible,

@@ -36,7 +36,7 @@ import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
-import { VoiceOrb, type VoiceOrbActivity, type VoiceOrbAudioBands } from "@overseer/ui";
+import { VoiceOrb, type VoiceOrbActivity, readVoiceOrbBands } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
@@ -48,7 +48,11 @@ import {
   PcmPlaybackTimeline,
   pcm16ToFloat,
 } from "./gemini-media.ts";
-import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
+import {
+  createOpenAiEventChannel,
+  LiveSpeakingState,
+  liveAppendEvent,
+} from "@overseer/provider-openai";
 import {
   clearSessionCursor,
   createNewSessionSelection,
@@ -162,7 +166,7 @@ let running = false;
 let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
-let channel: RTCDataChannel | undefined;
+let eventChannel: ReturnType<typeof createOpenAiEventChannel> | undefined;
 let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let audioContext: AudioContext | undefined;
@@ -203,9 +207,8 @@ const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
   render: (information) => entry("Recovered result", information, "operator"),
   reenter: (information) => {
-    if (voiceProvider !== "openai" || !identity || !channel || channel.readyState !== "open")
-      return;
-    channel.send(JSON.stringify(liveAppendEvent("commentary", information)));
+    if (voiceProvider === "openai" && identity)
+      eventChannel?.send(liveAppendEvent("commentary", information));
   },
 });
 const deliveryController = createOwningClientDeliveryController({
@@ -227,7 +230,6 @@ const deliveryController = createOwningClientDeliveryController({
 });
 let deliveryMessageTask: Promise<void> = Promise.resolve();
 const latestTaskText = new Map<string, string>();
-const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
 
 const bubbleClient = createVoiceBubbleClient({
   api: window.overseer.bubble,
@@ -995,33 +997,8 @@ function renderQuestion() {
   questionForm.dataset.visible = "true";
 }
 
-function frequencyBands(analyser: AnalyserNode | undefined): VoiceOrbAudioBands {
-  if (!analyser) return { low: 0, mid: 0, high: 0, overall: 0 };
-  let values = analyserBuffers.get(analyser);
-  if (!values || values.length !== analyser.frequencyBinCount) {
-    values = new Uint8Array(analyser.frequencyBinCount);
-    analyserBuffers.set(analyser, values);
-  }
-  analyser.getByteFrequencyData(values);
-  const average = (from: number, to: number) => {
-    let total = 0;
-    const end = Math.min(values.length, Math.max(from + 1, to));
-    for (let index = from; index < end; index += 1) total += values[index] ?? 0;
-    return total / Math.max(1, end - from) / 255;
-  };
-  const bin = (hz: number) =>
-    Math.max(
-      0,
-      Math.min(values.length, Math.round((hz * analyser.fftSize) / analyser.context.sampleRate)),
-    );
-  const low = average(bin(40), bin(250));
-  const mid = average(bin(250), bin(2_000));
-  const high = average(bin(2_000), bin(8_000));
-  return { low, mid, high, overall: Math.max(low, mid, high) };
-}
-
 function updateOrbAudio() {
-  const audio = frequencyBands(activity === "speaking" ? outputAnalyser : micAnalyser);
+  const audio = readVoiceOrbBands(activity === "speaking" ? outputAnalyser : micAnalyser);
   orb.setAudioBands(audio);
   void bubbleClient.setAudio(audio).catch(reportBubblePresentationError);
   analyserFrame = requestAnimationFrame(updateOrbAudio);
@@ -1309,6 +1286,12 @@ function handleRealtime(raw: string) {
     return;
   }
   syntheticMicrophone?.record(event);
+  if (event.type === "session.started") {
+    eventChannel?.markSessionStarted();
+    interruptButton.disabled = false;
+    setVoiceStatus("Voice connected");
+    setActivity("listening");
+  }
   // The transcript arrives through the control session; here only the speaking state matters.
   liveSpeaking?.handle(event);
   if (event.type === "error") {
@@ -1329,9 +1312,9 @@ function interruptSpeech() {
     setActivity("listening");
     return;
   }
-  if (!channel || channel.readyState !== "open") return;
+  if (!eventChannel || eventChannel.channel.readyState !== "open") return;
   // A Live call has no stop command; an appended instruction cuts the speech short.
-  channel.send(JSON.stringify(liveAppendEvent("instructions", "Stop speaking now and listen.")));
+  eventChannel.send(liveAppendEvent("instructions", "Stop speaking now and listen."));
   setActivity("listening");
 }
 
@@ -1635,7 +1618,7 @@ async function startGeminiMedia(
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
-async function startMedia() {
+async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   if (!identity) throw new Error("Control session is not ready");
   microphone = await openMicrophone();
   audioContext = new AudioContext();
@@ -1649,19 +1632,21 @@ async function startMedia() {
   mutedMonitor.connect(audioContext.destination);
 
   const currentPeer = new RTCPeerConnection();
-  const currentChannel = currentPeer.createDataChannel("oai-events");
+  const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
+  const currentChannel = currentEvents.channel;
   peer = currentPeer;
-  channel = currentChannel;
+  eventChannel = currentEvents;
   liveSpeaking = new LiveSpeakingState((speaking) =>
     setActivity(speaking ? "speaking" : "listening"),
   );
-  currentChannel.addEventListener("message", (event) => handleRealtime(String(event.data)));
-  currentChannel.addEventListener("open", () => {
-    setVoiceStatus("Voice connected");
-    setActivity("listening");
+  currentChannel.addEventListener("message", (event) => {
+    if (running && eventChannel === currentEvents) handleRealtime(String(event.data));
   });
   currentChannel.addEventListener("close", () => {
-    if (running) setVoiceStatus("Voice disconnected");
+    if (running && eventChannel === currentEvents) {
+      interruptButton.disabled = true;
+      setVoiceStatus("Voice disconnected");
+    }
   });
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
   currentPeer.addEventListener("track", (event) => {
@@ -1679,7 +1664,7 @@ async function startMedia() {
     void remoteAudio.play().catch(showError);
   });
   await currentPeer.setLocalDescription(await currentPeer.createOffer());
-  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "");
+  const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid);
   if (!call.available) throw new Error(call.reason);
   await currentPeer.setRemoteDescription({
     type: "answer",
@@ -1702,7 +1687,7 @@ async function stopSession() {
   }
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
-  channel?.close();
+  eventChannel?.channel.close();
   peer?.close();
   stopGeminiPlayback();
   geminiCapture?.disconnect();
@@ -1714,7 +1699,7 @@ async function stopSession() {
   remoteAudio?.load();
   await audioContext?.close();
   peer = undefined;
-  channel = undefined;
+  eventChannel = undefined;
   microphone = undefined;
   remoteAudio = undefined;
   audioContext = undefined;
@@ -1756,7 +1741,6 @@ async function toggleSession() {
   running = true;
   renderSessionCatalog();
   startButton.textContent = "End voice";
-  interruptButton.disabled = false;
   setVoiceStatus("Connecting…");
   orb.setState({ phase: "starting", activity: "thinking" });
   try {
@@ -1771,8 +1755,10 @@ async function toggleSession() {
     }
     if (resumeExisting) clearTimeline("Replaying session history…");
     const currentIdentity = await startControl({ replayAll: resumeExisting });
-    if (voiceProvider === "gemini") await startGeminiMedia(currentIdentity);
-    else await startMedia();
+    if (voiceProvider === "gemini") {
+      interruptButton.disabled = false;
+      await startGeminiMedia(currentIdentity);
+    } else await startMedia(currentIdentity.openaiDataChannelId);
     await refreshSessionCatalog();
     await enterVoiceBubble();
   } catch (error) {

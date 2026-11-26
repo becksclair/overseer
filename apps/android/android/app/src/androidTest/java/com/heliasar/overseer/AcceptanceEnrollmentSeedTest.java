@@ -76,7 +76,14 @@ public class AcceptanceEnrollmentSeedTest {
             payload,
             System.currentTimeMillis()
         );
-        payload = null;
+        String origin = enrollment.origin();
+        // adb reverse connects this debug APK to a disposable daemon on the host loopback.
+        if ("1".equals(arguments.getString("emulatorLoopback"))) {
+            URL url = new URL(origin);
+            if (!"127.0.0.1".equals(url.getHost()) || url.getPort() < 1)
+                throw new IllegalArgumentException("Emulator test origin must be loopback");
+            origin = "http://127.0.0.1:" + url.getPort() + "/";
+        }
         String deviceId = UUID.randomUUID().toString();
         byte[] secret = new byte[32];
         new SecureRandom().nextBytes(secret);
@@ -90,7 +97,7 @@ public class AcceptanceEnrollmentSeedTest {
         body.put("displayName", enrollment.displayName());
         body.put("credential", credential);
         Request request = new Request.Builder()
-            .url(new URL(new URL(enrollment.origin()), "/v1/android/enroll"))
+            .url(new URL(new URL(origin), "/v1/android/enroll"))
             .post(RequestBody.create(body.toString(), JSON))
             .build();
         OkHttpClient client = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
@@ -103,7 +110,7 @@ public class AcceptanceEnrollmentSeedTest {
             client.dispatcher().executorService().shutdownNow();
             client.connectionPool().evictAll();
         }
-        store(enrollment.origin(), deviceId, enrollment.displayName(), credential);
+        store(origin, deviceId, enrollment.displayName(), credential);
     }
 
     private static void store(

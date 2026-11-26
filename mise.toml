@@ -97,6 +97,10 @@ bun run --cwd apps/desktop dev -- --user-data-dir="$MISE_PROJECT_ROOT/.overseer/
 description = "Sync and assemble the Android debug APK with Java 21"
 run = "bun run android:build"
 
+[tasks."android:build:arm64"]
+description = "Build the debug APK for an arm64 phone"
+run = "bun run --cwd apps/android build:android:arm64"
+
 [tasks."android:test"]
 description = "Sync Android assets and run debug JVM unit tests"
 run = '''

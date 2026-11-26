@@ -38,8 +38,6 @@ import {
   clearSessionCursor,
   geminiDeliveryReadRequest,
   PendingCleanup,
-  readSessionCursor,
-  VoiceStartupFence,
   writeSessionCursor,
   type AndroidControlIdentity,
 } from "./control.ts";
@@ -51,6 +49,7 @@ import {
   clearSessionCatalogLoadMore,
   createSessionCatalogRequestFence,
   globalDeleteAllDecision,
+  libraryRowText,
   loadMoreVisible,
   resetSessionCatalog,
   SESSION_CATALOG_PAGE_LIMIT,
@@ -75,10 +74,15 @@ import {
   type Provider,
 } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
+import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
+import { createCallAudioControls } from "./call-audio.ts";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
+import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
-import { VoiceOrb, type VoiceOrbActivity } from "@overseer/ui";
+import { readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
+import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
 
@@ -89,6 +93,8 @@ type EnrollmentStatus = {
   origin?: string;
 };
 type NativeBridge = {
+  checkPermissions(): Promise<{ microphone: string }>;
+  requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
   scanEnrollment(): Promise<EnrollmentStatus>;
   status(): Promise<EnrollmentStatus>;
   revoke(): Promise<{ revoked: boolean }>;
@@ -110,6 +116,7 @@ type NativeBridge = {
     sessionId: string;
     afterSequence: number;
     provider: Provider;
+    voiceCallId?: string;
   }): Promise<{ state: string }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(): Promise<{ closed: boolean }>;
@@ -117,6 +124,8 @@ type NativeBridge = {
     sessionId: string;
     connectionEpoch: number;
     sdp: string;
+    dcid?: OwningClientSession["openaiDataChannelId"];
+    voiceCallId?: string;
   }): Promise<{ answerSdp: string }>;
   getAudioDiagnostics(): Promise<{
     mode: number;
@@ -134,6 +143,8 @@ type NativeBridge = {
   endOpenAiCall(options: {
     sessionId: string;
     connectionEpoch: number;
+    voiceCallId?: string;
+    reason?: "media-recovery";
   }): Promise<{ closed: boolean }>;
   createGeminiEphemeralToken(options: {
     sessionId: string;
@@ -148,7 +159,13 @@ type NativeBridge = {
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: "controlStatus",
-    listener: (event: { state: string; code?: number }) => void,
+    listener: (event: {
+      state: string;
+      code?: number;
+      sessionId?: string;
+      provider?: Provider;
+      afterSequence?: number;
+    }) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: "foregroundLost" | "foregroundReady",
@@ -173,18 +190,16 @@ const connection = $("#connection");
 const activity = $("#activity");
 const workStatusLabel = $("#work-status");
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
+const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
 const chatDrawer = $("#conversation-panel");
 const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
 const chatDrawerContent = $("#chat-drawer-content");
-const voiceOrb = new VoiceOrb({
-  size: 260,
-  label: "Overseer voice activity",
-}).mount($("#android-orb-host"));
-voiceOrb.setState({ phase: "active", activity: "idle" });
+const voiceOrb = createAndroidVoiceOrb($("#android-orb-host"), syncGeminiMeter);
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
 const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLInputElement;
+const sendTaskButton = taskForm.querySelector("button")!;
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
 const voiceNativeDraft = $("#voice-native-draft");
@@ -204,7 +219,7 @@ let catalogHasMore = false;
 let catalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let catalogRequestFence = createSessionCatalogRequestFence();
-let identity: OwningClientSession | undefined;
+const thread = new AndroidThreadConnection();
 let androidDeviceId: string | undefined;
 let stagedGeminiSnapshot:
   | {
@@ -216,15 +231,26 @@ let lastGeminiContextDelivery: ClientDelivery | undefined;
 let pendingGeminiSessionIdentity: OwningClientSession | undefined;
 let selectedSessionId: string | undefined =
   localStorage.getItem("overseer:android:selected-session") ?? undefined;
-let running = false;
-let connecting = false;
 let lifecycleBusy = false;
-let peer: RTCPeerConnection | undefined;
-let realtime: RTCDataChannel | undefined;
+let suspended = false;
+let enrolled = false;
+let openAiMedia: AndroidOpenAiMedia | undefined;
+type MediaRecovery = {
+  sessionId: string;
+  generation: number;
+  callId: string;
+  busy: boolean;
+  attempts: number;
+  retry?: ReturnType<typeof setTimeout>;
+};
+let mediaRecovery: MediaRecovery | undefined;
+let openAiMeterTimer: number | undefined;
 let microphone: MediaStream | undefined;
-let remoteAudio: HTMLAudioElement | undefined;
+let microphoneInput: MediaStreamAudioSourceNode | undefined;
+let focusChange = 0;
 let audioContext: AudioContext | undefined;
 let analyser: AnalyserNode | undefined;
+let playbackAnalyser: AnalyserNode | undefined;
 let analyserFrame: number | undefined;
 let geminiHost: AndroidGeminiHost | undefined;
 let geminiProcessor: ScriptProcessorNode | undefined;
@@ -252,6 +278,7 @@ const acceptanceProviderEvents: string[] = [];
 const acceptanceDurableEvents: string[] = [];
 const acceptanceTaskEvents = new AcceptanceTaskEventProjection();
 const acceptanceStartupEvents: string[] = [];
+let voiceStartupMs: { controlReady?: number; callAudioReady?: number } = {};
 const acceptanceOpenAiOracle = {
   acknowledgementAudioNonEmpty: false,
   acknowledgementPlaybackCompleted: false,
@@ -261,22 +288,52 @@ const acceptanceOpenAiOracle = {
   terminalResultSpoken: false,
 };
 let liveSpeaking: LiveSpeakingState | undefined;
-let acceptanceOpenAiMaxAmplitude = 0;
 let activeTaskId: string | undefined;
+let latestOperatorReply: { taskId: string; text: string } | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let voiceNativePlaybackActive = false;
 let voiceNativePlaybackTurn: string | undefined;
-let sessionReadyResolve: ((identity: OwningClientSession) => void) | undefined;
-let sessionReadyReject: ((error: Error) => void) | undefined;
 let controlSerial: Promise<unknown> = Promise.resolve();
 const commandReceipts = new AndroidCommandReceipts();
-const voiceStartup = new VoiceStartupFence();
+const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
+const voiceCall = new AndroidVoiceLifecycle(renderCatalog);
 const pendingMedia = new PendingCleanup();
+const callAudio = createCallAudioControls({
+  controls: $("#call-audio"),
+  mute: $("#mute-microphone") as HTMLButtonElement,
+  route: $("#audio-route") as HTMLSelectElement,
+  microphone: () => microphone,
+  async setNativeInputEnabled(enabled) {
+    const media = openAiMedia;
+    if (!media || voiceCall.phase === "ending") return;
+    try {
+      await media.setInputEnabled(enabled);
+    } catch (error) {
+      if (media !== openAiMedia || voiceCall.ending || mediaRecovery) return;
+      await stopVoice();
+      throw error;
+    }
+  },
+  playbackInterrupted: (held) => {
+    if (activeProvider !== "gemini") return;
+    const change = ++focusChange;
+    if (audioContext) void (held ? audioContext.suspend() : audioContext.resume()).catch(showError);
+    if (!held) void restoreMicrophone(change).catch(showError);
+  },
+  ended: () =>
+    void stopVoice(false, true)
+      .then(() => {
+        if (!document.hidden) return reconnectThread();
+      })
+      .catch(showError),
+  error: showError,
+});
 const renderedLateOutcomeDeliveries = new Set<string>();
 const spokenLateOutcomeDeliveries = new Set<string>();
+const pendingOutcomeSpeech = new Map<string, string>();
 function rejectPendingLateOutcomeRequests(message: string): void {
   deliveryController.rejectPending(new Error(message));
 }
@@ -307,11 +364,11 @@ function voiceNativeFenceMatches(fence: {
   providerGeneration: number;
 }) {
   return (
-    !!identity &&
-    fence.sessionId === identity.sessionId &&
-    fence.connectionEpoch === identity.connectionEpoch &&
-    fence.threadGeneration === identity.threadGeneration &&
-    fence.contextEpoch === identity.contextEpoch &&
+    !!thread.identity &&
+    fence.sessionId === thread.identity.sessionId &&
+    fence.connectionEpoch === thread.identity.connectionEpoch &&
+    fence.threadGeneration === thread.identity.threadGeneration &&
+    fence.contextEpoch === thread.identity.contextEpoch &&
     fence.owner === "android" &&
     fence.providerGeneration >= 1
   );
@@ -340,7 +397,7 @@ function renderVoiceNativeDraft() {
 }
 
 function receiveVoiceNativeDraft(input: unknown) {
-  if (!identity) return;
+  if (!thread.identity) return;
   let parsed;
   try {
     parsed = voiceNativeDraftSchema.parse(input);
@@ -366,21 +423,30 @@ function receiveVoiceNativeDraft(input: unknown) {
     voiceNativePlaybackTurn = geminiHost?.sendText(
       `Draft: ${spoken}. Say confirm ${parsed.kind === "question" ? "answer" : "approval"}, change answer, or cancel.`,
     );
-  else if (realtime?.readyState === "open")
-    realtime.send(
-      JSON.stringify(liveAppendEvent("commentary", `Read this draft aloud: ${spoken}`)),
-    );
+  else void sendOpenAiAppend("commentary", `Read this draft aloud: ${spoken}`).catch(showError);
 }
 
-function speakRecoveredOpenAiResult(information: string) {
-  if (activeProvider !== "openai" || !identity || !realtime || realtime.readyState !== "open")
-    return false;
-  realtime.send(JSON.stringify(liveAppendEvent("commentary", information)));
-  return true;
+async function sendOpenAiAppend(kind: "commentary" | "instructions", content: string) {
+  return openAiMedia?.send(liveAppendEvent(kind, content)) ?? false;
+}
+
+async function speakPendingOpenAiResults() {
+  if (!thread.ready || !openAiMedia?.sessionStarted) return;
+  for (const [id, information] of pendingOutcomeSpeech) {
+    pendingOutcomeSpeech.delete(id);
+    if (spokenLateOutcomeDeliveries.has(id)) continue;
+    const media = openAiMedia;
+    if (await media.send(liveAppendEvent("commentary", information))) {
+      spokenLateOutcomeDeliveries.add(id);
+    } else if (mediaRecovery && mediaRecovery.sessionId === thread.target?.sessionId) {
+      pendingOutcomeSpeech.set(id, information);
+      return;
+    }
+  }
 }
 
 function handleVoiceNativeInput(text: string) {
-  if (!identity || !voiceNativeState.pending) return;
+  if (!thread.identity || !voiceNativeState.pending) return;
   const fence = voiceNativeState.pending.fence;
   voiceNativeSpeechEpoch += 1;
   voiceNativeState = markVoiceNativeSpeechEpoch(voiceNativeState, voiceNativeSpeechEpoch);
@@ -413,8 +479,8 @@ async function readGeminiStartupContext(session: OwningClientSession) {
   const deadline = Date.now() + 7_500;
   while (
     Date.now() < deadline &&
-    identity?.sessionId === session.sessionId &&
-    identity.connectionEpoch === session.connectionEpoch &&
+    thread.identity?.sessionId === session.sessionId &&
+    thread.identity.connectionEpoch === session.connectionEpoch &&
     pendingGeminiSessionIdentity?.sessionId === session.sessionId &&
     pendingGeminiSessionIdentity.connectionEpoch === session.connectionEpoch
   ) {
@@ -434,7 +500,7 @@ async function requestLateOutcome(): Promise<boolean> {
 }
 
 const deliveryController = createOwningClientDeliveryController({
-  identity: () => identity,
+  identity: () => thread.identity,
   send: sendDeliveryControl,
   onStatus: (status) => {
     workStatusLabel.textContent = voiceWorkStatusLabel(status);
@@ -445,13 +511,13 @@ const deliveryController = createOwningClientDeliveryController({
   onContextSnapshot: (delivery) => {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-delivery");
     if (
-      !identity ||
-      identity.provider !== "gemini" ||
+      !thread.identity ||
+      thread.identity.provider !== "gemini" ||
       !androidDeviceId ||
       delivery.owner !== "android" ||
       delivery.recipientId !== `android:${androidDeviceId}` ||
-      delivery.voiceSessionId !== identity.sessionId ||
-      delivery.connectionEpoch !== identity.connectionEpoch ||
+      delivery.voiceSessionId !== thread.identity.sessionId ||
+      delivery.connectionEpoch !== thread.identity.connectionEpoch ||
       delivery.cursor <= deliveryController.cursor()
     )
       return "defer";
@@ -478,9 +544,7 @@ const deliveryController = createOwningClientDeliveryController({
           )
             return;
           if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("context-ready");
-          sessionReadyResolve?.(pendingIdentity);
-          sessionReadyResolve = undefined;
-          sessionReadyReject = undefined;
+          thread.acceptGeminiContext(pendingIdentity);
           pendingGeminiSessionIdentity = undefined;
         },
       };
@@ -526,12 +590,17 @@ const deliveryController = createOwningClientDeliveryController({
       );
     }
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
-    const shouldSpeak = !spokenLateOutcomeDeliveries.has(delivery.deliveryId);
     return {
       requestId,
-      afterAcknowledgement: () => {
-        if (!shouldSpeak || !speakRecoveredOpenAiResult(information)) return;
-        spokenLateOutcomeDeliveries.add(delivery.deliveryId);
+      afterAcknowledgement: async () => {
+        if (
+          !openAiMedia ||
+          voiceCall.ending ||
+          thread.target?.sessionId !== delivery.voiceSessionId
+        )
+          return;
+        pendingOutcomeSpeech.set(delivery.deliveryId, information);
+        await speakPendingOpenAiResults();
       },
     };
   },
@@ -582,25 +651,12 @@ declare global {
       durableEvents: string[];
       taskEvents(): AcceptanceTaskEvent[];
       spokenOracle(): typeof acceptanceOpenAiOracle;
-      mediaStats(): Promise<{
-        connectionState: RTCPeerConnectionState;
-        track: { enabled: boolean; muted: boolean; readyState: MediaStreamTrackState };
-        transceiver: { direction: RTCRtpTransceiverDirection; currentDirection: string | null };
-        packetsSent: number;
-        bytesSent: number;
-        totalAudioEnergy: number;
-        totalSamplesDuration: number;
-        maxAmplitude: number;
-        androidAudio: Awaited<ReturnType<NativeBridge["getAudioDiagnostics"]>>;
-      }>;
-      mediaStages(): Array<{
-        stage: string;
-        trackReadyState: MediaStreamTrackState;
-        transceiverDirection?: RTCRtpTransceiverDirection;
-        transceiverCurrentDirection?: string | null;
-        localAudioDirection?: string;
-        remoteAudioDirection?: string;
-      }>;
+      mediaStats(): Promise<
+        NativeMediaStats & {
+          androidAudio: Awaited<ReturnType<NativeBridge["getAudioDiagnostics"]>>;
+        }
+      >;
+      mediaStages(): OpenAiMediaStage[];
       requestLateOutcome(): Promise<boolean>;
     };
     overseerAndroidStartupAcceptance?: string[];
@@ -612,14 +668,32 @@ if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
 
 function setResult(message: string) {
   result.textContent = message;
+  $("#feedback").hidden = !message;
+}
+$("#dismiss-result").addEventListener("click", () => setResult(""));
+function updateComposer() {
+  taskInput.disabled =
+    !enrolled ||
+    voiceCall.phase === "connecting" ||
+    lifecycleBusy ||
+    !!activeTaskId ||
+    (!!thread.target && !thread.ready);
+  sendTaskButton.disabled = taskInput.disabled || !taskInput.value.trim();
 }
 function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
   document.documentElement.dataset.activity = value;
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
-  voiceToggle.textContent = running ? "End voice" : connecting ? "Connecting…" : "Start voice";
+  voiceToggle.textContent =
+    voiceCall.phase === "active"
+      ? "End voice"
+      : voiceCall.phase === "connecting"
+        ? "Connecting…"
+        : "Start voice";
+  threadVoiceToggle.textContent =
+    voiceCall.phase === "active" ? "End voice in thread" : "Start voice in thread";
   const orbActivity: VoiceOrbActivity = value === "connecting" ? "thinking" : value;
   voiceOrb.setState({
-    phase: running && value === "connecting" ? "starting" : "active",
+    phase: voiceCall.phase === "active" && value === "connecting" ? "starting" : "active",
     activity: orbActivity,
   });
   const states = window.overseerAndroidAcceptance?.states;
@@ -639,6 +713,7 @@ function entry(label: string, text: string, tone = "") {
 
 function setChatDrawer(open: boolean, focus = false) {
   chatDrawer.dataset.open = String(open);
+  voiceOrb.setDrawerOpen(open);
   chatDrawerToggle.setAttribute("aria-expanded", String(open));
   chatDrawerContent.setAttribute("aria-hidden", String(!open));
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
@@ -649,14 +724,10 @@ function retryableDeletion(item: SessionCatalogItem | undefined) {
   return deletion?.state === "failed" || deletion?.state === "indeterminate" ? deletion : undefined;
 }
 
-function sessionLifecycleLabel(item: SessionCatalogItem): string {
-  if (item.deletion?.state === "failed") return "Deletion failed — retry available";
-  if (item.deletion?.state === "indeterminate") return "Deletion uncertain — retry required";
-  if (item.deletion) return "Deletion in progress";
-  if (item.hasOutstandingWork) return "Work in progress — lifecycle changes blocked";
-  return item.contextStartSequence > 0
-    ? `Generation ${item.threadGeneration} · earlier history retained`
-    : `Generation ${item.threadGeneration}`;
+function lastResumableThread() {
+  const selected =
+    catalog.find((item) => item.sessionId === selectedSessionId) ?? selectedCatalogRecord;
+  return selected && !selected.deletion ? selected : catalog.find((item) => !item.deletion);
 }
 
 function renderCatalog() {
@@ -669,29 +740,25 @@ function renderCatalog() {
     const resume = document.createElement("button");
     resume.type = "button";
     resume.className = "session-row";
-    const date = new Date(item.updatedAt);
+    const label = libraryRowText(item);
     const title = document.createElement("strong");
-    title.textContent = `${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })} · ${date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+    title.textContent = label.title;
     const state = document.createElement("span");
-    state.textContent = `${item.persona.displayName} r${item.persona.revision} · ${sessionLifecycleLabel(item)}`;
+    state.textContent = label.detail;
     resume.append(title, state);
-    resume.disabled = running || connecting || lifecycleBusy || item.deletion !== undefined;
-    resume.addEventListener("click", () => {
-      selectedSessionId = item.sessionId;
-      selectedCatalogRecord = undefined;
-      localStorage.setItem("overseer:android:selected-session", item.sessionId);
-      void startVoice("resume", item.sessionId, item.provider).catch(showError);
-    });
+    resume.disabled = voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
+    resume.addEventListener("click", () => void openThread(item).catch(showError));
     const actions = document.createElement("div");
     actions.className = "session-actions";
     const checkResults = document.createElement("button");
     checkResults.type = "button";
     checkResults.textContent = "Check results";
-    checkResults.disabled = running || connecting || lifecycleBusy || item.deletion !== undefined;
+    checkResults.disabled =
+      voiceCall.phase !== "idle" || lifecycleBusy || item.deletion !== undefined;
     checkResults.addEventListener("click", () => {
       checkResults.disabled = true;
       sessionLifecycleStatus.textContent = "Checking this session for completed results…";
-      void withLifecycleControl(item, () => requestLateOutcome())
+      void withLifecycleControl(item, () => requestLateOutcome(), true)
         .then((found) => {
           sessionLifecycleStatus.textContent = found
             ? "Recovered the newest completed result."
@@ -703,8 +770,7 @@ function renderCatalog() {
     reset.type = "button";
     reset.textContent = "Reset";
     reset.disabled =
-      running ||
-      connecting ||
+      voiceCall.phase !== "idle" ||
       lifecycleBusy ||
       item.hasOutstandingWork ||
       item.deletion !== undefined;
@@ -715,8 +781,7 @@ function renderCatalog() {
     remove.className = "danger";
     remove.textContent = deletion?.scope.kind === "session" ? "Retry deletion" : "Delete";
     remove.disabled =
-      running ||
-      connecting ||
+      voiceCall.phase !== "idle" ||
       lifecycleBusy ||
       item.hasOutstandingWork ||
       (item.deletion !== undefined && deletion?.scope.kind !== "session");
@@ -741,7 +806,8 @@ function renderCatalog() {
     .find((deletion) => deletion?.scope.kind === "all");
   const allDecision = globalDeleteAllDecision(catalogStatus, loadedAllRetry);
   deleteAllSessionsButton.textContent = allDecision.retry ? "Retry delete all" : "Delete all";
-  deleteAllSessionsButton.disabled = running || connecting || lifecycleBusy || !allDecision.enabled;
+  deleteAllSessionsButton.disabled =
+    voiceCall.phase !== "idle" || lifecycleBusy || !allDecision.enabled;
   deleteAllSessionsButton.title = allDecision.blocker ?? "Delete all saved voice sessions";
   const state: AndroidSessionCatalogState = {
     sessions: catalog,
@@ -752,8 +818,23 @@ function renderCatalog() {
   };
   loadMoreSessionsButton.hidden = !loadMoreVisible(state);
   loadMoreSessionsButton.disabled = catalogLoadingMore || !loadMoreVisible(state);
+  const currentThread =
+    catalog.find((item) => item.sessionId === thread.target?.sessionId) ??
+    (selectedCatalogRecord?.sessionId === thread.target?.sessionId
+      ? selectedCatalogRecord
+      : undefined);
+  $("#thread-title").textContent = currentThread
+    ? libraryRowText(currentThread).title
+    : "New thread";
+  const resumeLast = $("#resume-last-thread") as HTMLButtonElement;
+  resumeLast.hidden = !!thread.target || !lastResumableThread();
+  resumeLast.disabled = voiceCall.phase !== "idle" || lifecycleBusy;
+  voiceToggle.disabled =
+    lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
+  threadVoiceToggle.disabled = voiceToggle.disabled;
   revokeButton.disabled = lifecycleBusy;
-  $("#new-session").toggleAttribute("disabled", running || connecting || lifecycleBusy);
+  updateComposer();
+  $("#new-session").toggleAttribute("disabled", voiceCall.phase !== "idle" || lifecycleBusy);
 }
 
 async function refreshCatalog() {
@@ -903,14 +984,15 @@ async function sendCommandNow(
   payload: unknown,
   taskId?: string,
 ) {
-  if (!identity) throw new Error("Control session is not ready");
-  const command = createAndroidCommand(identity, type, payload, taskId);
+  if (!thread.identity) throw new Error("Control session is not ready");
+  const command = createAndroidCommand(thread.identity, type, payload, taskId);
   if (type === "ClientAck") {
     const sent = await Native.sendControl({ message: JSON.stringify(command) });
     if (!sent.sent) throw new Error("Control command was not sent");
     return { sent: true as const, duplicate: false, outcome: undefined };
   }
-  const receipt = commandReceipts.wait(command.commandId);
+  const receipt = commandReceipts.wait(command.commandId, 30_000);
+  awaitingReceipts.set(command.commandId, command);
   try {
     const sent = await Native.sendControl({ message: JSON.stringify(command) });
     if (!sent.sent) {
@@ -923,7 +1005,24 @@ async function sendCommandNow(
       error instanceof Error ? error.message : "Control command was not sent",
     );
   }
-  return await receipt;
+  try {
+    return await receipt;
+  } finally {
+    awaitingReceipts.delete(command.commandId);
+  }
+}
+
+async function reconcileCommandReceipts(session: OwningClientSession) {
+  for (const command of awaitingReceipts.values()) {
+    if (thread.identity !== session) return;
+    if (
+      command.sessionId === session.sessionId &&
+      command.connectionEpoch < session.connectionEpoch
+    )
+      await Native.sendControl({
+        message: JSON.stringify({ type: "client.command.lookup", command }),
+      });
+  }
 }
 
 function sendGeminiControl(message: unknown) {
@@ -936,11 +1035,11 @@ function sendGeminiControl(message: unknown) {
 }
 
 async function flushGeminiControl() {
-  if (flushingGeminiControl || !identity || identity.provider !== "gemini") return;
+  if (flushingGeminiControl || !thread.identity || thread.identity.provider !== "gemini") return;
   flushingGeminiControl = true;
   try {
     while (geminiControlQueue.length) {
-      if (identity?.provider !== "gemini") break;
+      if (thread.identity?.provider !== "gemini") break;
       const message = geminiControlQueue[0]!;
       try {
         const sent = await Native.sendControl({ message });
@@ -968,15 +1067,21 @@ function sendCommand(
   payload: unknown,
   taskId?: string,
 ) {
-  const operation = controlSerial.then(() => sendCommandNow(type, payload, taskId));
+  const owner = thread.identity;
+  const operation = controlSerial.then(() => {
+    if (!owner || owner !== thread.identity) throw new Error("Control connection changed");
+    return sendCommandNow(type, payload, taskId);
+  });
   controlSerial = operation.catch(() => undefined);
   return operation;
 }
 
 function clearTask(taskId?: string) {
   if (taskId && activeTaskId !== taskId) return;
-  if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
+  if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   activeTaskId = undefined;
+  latestOperatorReply = undefined;
+  updateComposer();
   pendingApproval = undefined;
   pendingQuestion = undefined;
   cancelButton.disabled = true;
@@ -1026,7 +1131,7 @@ function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>)
   questionForm.append(submit);
 }
 
-function handleEvent(event: EventEnvelope) {
+function handleEvent(event: EventEnvelope, replay: boolean) {
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
     acceptanceTaskEvents.record(event);
     if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
@@ -1037,19 +1142,27 @@ function handleEvent(event: EventEnvelope) {
     case "UserTurnFinal":
       entry("You", event.payload.text);
       // A spoken turn may confirm or change a pending voice draft.
-      if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
-      break;
+      if (!replay && voiceCall.phase === "active" && event.source === "openai")
+        handleVoiceNativeInput(event.payload.text);
+      return;
     case "AssistantTurnFinal":
-      entry("Overseer", event.payload.text, "assistant");
-      break;
+      if (event.source === "operator") {
+        if (event.taskId) latestOperatorReply = { taskId: event.taskId, text: event.payload.text };
+        entry("Operator", event.payload.text, "operator");
+      } else {
+        entry("Voice", event.payload.text, "assistant");
+      }
+      return;
     case "TaskAccepted":
       activeTaskId = event.taskId;
+      updateComposer();
       cancelButton.disabled = false;
-      entry("Operator", event.payload.title ?? "Working on it", "operator");
+      if (event.payload.submission?.text) entry("You", event.payload.submission.text);
+      entry("Task accepted", event.payload.title ?? "Working on it", "operator");
       break;
     case "TaskProgress":
       entry("Progress", event.payload.message, "operator");
-      break;
+      return;
     case "TaskQuestion":
       renderQuestion(event);
       break;
@@ -1064,24 +1177,32 @@ function handleEvent(event: EventEnvelope) {
       approval.hidden = false;
       break;
     case "TaskCompleted":
-      entry("Completed", event.payload.summary ?? "Done", "operator");
+      entry(
+        "Completed",
+        latestOperatorReply &&
+          latestOperatorReply.taskId === event.taskId &&
+          latestOperatorReply.text === event.payload.summary
+          ? "Done"
+          : (event.payload.summary ?? "Done"),
+        "operator",
+      );
       clearTask(event.taskId);
-      void refreshCatalog().catch(() => undefined);
       break;
     case "TaskFailed":
       entry("Failed", event.payload.message, "error");
       clearTask(event.taskId);
-      void refreshCatalog().catch(() => undefined);
       break;
     case "TaskCancelled":
       entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
       clearTask(event.taskId);
-      void refreshCatalog().catch(() => undefined);
       break;
     case "SessionError":
       entry("Session", event.payload.message, "error");
-      break;
+      return;
+    default:
+      return;
   }
+  if (!replay) void refreshCatalog().catch(() => undefined);
 }
 
 async function onControlMessage(raw: string) {
@@ -1102,37 +1223,36 @@ async function onControlMessage(raw: string) {
   if (message.type === "session") {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
-    if (next.owner !== "android") throw new Error("Control session owner is invalid");
+    if (!thread.acceptSession(next)) return;
+    openAiMedia?.resumeControl(next);
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
     pendingGeminiSessionIdentity = undefined;
-    identity = next;
     clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
     void flushGeminiControl();
-    if (next.provider === "gemini") {
+    if (next.provider === "gemini" && voiceCall.phase === "connecting") {
       pendingGeminiSessionIdentity = next;
       void readGeminiStartupContext(next).catch((error) => {
         if (
           pendingGeminiSessionIdentity?.sessionId === next.sessionId &&
           pendingGeminiSessionIdentity.connectionEpoch === next.connectionEpoch
         )
-          sessionReadyReject?.(error instanceof Error ? error : new Error("Context read failed"));
+          thread.disconnect(error instanceof Error ? error.message : "Context read failed");
       });
-      return;
     }
-    sessionReadyResolve?.(next);
-    sessionReadyResolve = undefined;
-    sessionReadyReject = undefined;
     return;
   }
   if (message.type === "voice.draft") {
     receiveVoiceNativeDraft(message.draft);
     return;
   }
-  if (message.type === "event") handleEvent(parseEventEnvelope(message.event));
-  else if (message.type === "command" && typeof message.commandId === "string") {
+  if (message.type === "event") {
+    const event = parseEventEnvelope(message.event);
+    const replay = message.replay === true;
+    if (thread.acceptEvent(event, replay)) handleEvent(event, replay);
+  } else if (message.type === "command" && typeof message.commandId === "string") {
     commandReceipts.accept(message.commandId, message.duplicate === true, message.outcome);
   } else if (message.type === "error") {
     const recoveryError = message.error as { message?: unknown } | undefined;
@@ -1141,7 +1261,7 @@ async function onControlMessage(raw: string) {
     );
     rejectPendingLateOutcomeRequests(failure.message);
     // An error before the session frame is the daemon refusing the start or resume itself.
-    if (!identity) sessionReadyReject?.(failure);
+    if (thread.opening) thread.disconnect(failure.message);
     const error = message.error as { message?: string } | undefined;
     const errorMessage = error?.message ?? "Request failed";
     if (
@@ -1157,249 +1277,265 @@ async function onControlMessage(raw: string) {
   }
 }
 
-function waitForSession(): Promise<OwningClientSession> {
-  return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
-      clearTimeout(timeout);
-      if (sessionReadyReject === fail) {
-        sessionReadyResolve = undefined;
-        sessionReadyReject = undefined;
-      }
-      reject(error);
-    };
-    const timeout = window.setTimeout(() => fail(new Error("Control session timed out")), 8_000);
-    sessionReadyResolve = (value) => {
-      clearTimeout(timeout);
-      resolve(value);
-    };
-    sessionReadyReject = fail;
-  });
-}
-
 function updateMeter() {
-  if (analyser) {
-    const values = new Uint8Array(analyser.frequencyBinCount);
-    analyser.getByteFrequencyData(values);
-    const peak = Math.max(...values) / 255;
-    document.documentElement.style.setProperty("--audio-level", String(peak));
-    if (
-      import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
-      activeProvider === "openai"
-    )
-      acceptanceOpenAiMaxAmplitude = Math.max(acceptanceOpenAiMaxAmplitude, peak);
-  }
+  const speaking = document.documentElement.dataset.activity === "speaking";
+  voiceOrb.setAudioBands(readVoiceOrbBands(speaking ? playbackAnalyser : analyser));
   analyserFrame = requestAnimationFrame(updateMeter);
 }
 
-const audioDirection = (description?: RTCSessionDescription | null) =>
-  description?.sdp.match(/m=audio[^]*?\r?\na=(sendrecv|sendonly|recvonly|inactive)\r?\n/)?.[1];
+function syncGeminiMeter() {
+  if (voiceOrb.visible && geminiHost) {
+    analyserFrame ??= requestAnimationFrame(updateMeter);
+  } else if (analyserFrame !== undefined) {
+    cancelAnimationFrame(analyserFrame);
+    analyserFrame = undefined;
+  }
+}
 
-async function startMedia(
-  current: AndroidControlIdentity & Pick<OwningClientSession, "livePersona">,
-  startupGeneration: number,
+function startOpenAiMeter(media: AndroidOpenAiMedia) {
+  let reading = false;
+  openAiMeterTimer = window.setInterval(async () => {
+    if (reading || !media.sessionStarted || !voiceOrb.visible) return;
+    reading = true;
+    try {
+      const stats = await media.stats();
+      if (!media.sessionStarted) return;
+      const level =
+        document.documentElement.dataset.activity === "speaking"
+          ? stats.outputLevel
+          : stats.inputLevel;
+      voiceOrb.setAudioBands({ low: level, mid: level, high: level, overall: level });
+    } catch (error) {
+      if (media.sessionStarted) {
+        clearInterval(openAiMeterTimer);
+        openAiMeterTimer = undefined;
+        showError(error);
+      }
+    } finally {
+      reading = false;
+    }
+  }, 250);
+}
+
+function captureMicrophone() {
+  return navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+}
+
+async function restoreMicrophone(change: number) {
+  const previous = microphone;
+  const context = audioContext;
+  const meter = analyser;
+  if (voiceCall.phase === "ending" || voiceCall.phase === "idle" || !previous || !context || !meter)
+    return;
+  const current = () => focusChange === change && microphone === previous;
+
+  // Android can restore focus while the original WebView capture stays silent.
+  previous.getTracks().forEach((track) => track.stop());
+  let fresh: MediaStream | undefined;
+  try {
+    fresh = await captureMicrophone();
+    if (!current()) return;
+    const [track] = fresh.getAudioTracks();
+    if (!track) throw new Error("Android did not return a microphone track");
+    track.enabled = false;
+    microphoneInput?.disconnect();
+    microphoneInput = context.createMediaStreamSource(fresh);
+    microphoneInput.connect(meter);
+    if (geminiProcessor) microphoneInput.connect(geminiProcessor);
+    microphone = fresh;
+    fresh = undefined;
+    callAudio.applyMute();
+  } catch (error) {
+    if (focusChange !== change) return;
+    await stopVoice();
+    throw error;
+  } finally {
+    fresh?.getTracks().forEach((track) => track.stop());
+  }
+}
+
+type OpenAiMediaStage = {
+  stage: string;
+  trackReadyState: MediaStreamTrackState;
+  transceiverDirection: RTCRtpTransceiverDirection;
+  transceiverCurrentDirection: string | null;
+  localAudioDirection: string | null;
+  remoteAudioDirection: string | null;
+};
+
+async function startOpenAiMedia(
+  current: OwningClientSession,
+  generation: number,
+  callId: string,
+  replacing = false,
 ) {
-  if (current.provider === "gemini") return startGeminiMedia(current, startupGeneration);
-  let nextMicrophone: MediaStream | undefined;
-  let nextAudioContext: AudioContext | undefined;
-  let nextAnalyser: AnalyserNode | undefined;
-  let nextPeer: RTCPeerConnection | undefined;
-  let nextRealtime: RTCDataChannel | undefined;
-  let nextRemoteAudio: HTMLAudioElement | undefined;
-  let nextSpeaking: LiveSpeakingState | undefined;
-  const acceptanceSendOnly =
-    import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1";
-  const acceptanceMediaStages: Array<{
-    stage: string;
-    trackReadyState: MediaStreamTrackState;
-    transceiverDirection?: RTCRtpTransceiverDirection;
-    transceiverCurrentDirection?: string | null;
-    localAudioDirection?: string;
-    remoteAudioDirection?: string;
-  }> = [];
-  const recordAcceptanceMediaStage = (stage: string) => {
-    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO !== "1" || !nextMicrophone) return;
-    const transceiver = nextPeer
-      ?.getTransceivers()
-      .find((candidate) => candidate.sender.track?.kind === "audio");
-    acceptanceMediaStages.push({
-      stage,
-      trackReadyState: nextMicrophone.getAudioTracks()[0]?.readyState ?? "ended",
-      transceiverDirection: transceiver?.direction,
-      transceiverCurrentDirection: transceiver?.currentDirection,
-      localAudioDirection: audioDirection(nextPeer?.localDescription),
-      remoteAudioDirection: audioDirection(nextPeer?.remoteDescription),
-    });
-  };
-  const cleanup = async () => {
-    nextSpeaking?.close();
-    if (liveSpeaking === nextSpeaking) liveSpeaking = undefined;
-    nextRealtime?.close();
-    nextRealtime = undefined;
-    nextPeer?.close();
-    nextPeer = undefined;
-    nextMicrophone?.getTracks().forEach((track) => track.stop());
-    nextMicrophone = undefined;
-    nextRemoteAudio?.pause();
-    if (nextRemoteAudio) nextRemoteAudio.srcObject = null;
-    nextRemoteAudio = undefined;
-    const context = nextAudioContext;
-    nextAudioContext = undefined;
-    nextAnalyser = undefined;
-    await context?.close().catch(() => undefined);
-  };
+  const acceptance = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
+  const stages: OpenAiMediaStage[] = [];
+  const isCurrent = () =>
+    voiceCall.isCurrent(generation) &&
+    thread.target?.sessionId === current.sessionId &&
+    thread.target.provider === "openai";
+  const speaking = new LiveSpeakingState((active) => {
+    if (isCurrent()) setActivity(active ? "speaking" : "listening");
+  });
+  liveSpeaking = speaking;
+  if (acceptance && !replacing) {
+    acceptanceProviderEvents.length = 0;
+    acceptanceDurableEvents.length = 0;
+    acceptanceOpenAiOracle.acknowledgementAudioNonEmpty = false;
+    acceptanceOpenAiOracle.acknowledgementPlaybackCompleted = false;
+    acceptanceOpenAiOracle.executionRequestedAfterPlayback = false;
+    acceptanceOpenAiOracle.acknowledgementCount = 0;
+    acceptanceOpenAiOracle.internalArchitectureLeaked = false;
+    acceptanceOpenAiOracle.terminalResultSpoken = false;
+  }
+  const media = new AndroidOpenAiMedia(
+    replacing ? crypto.randomUUID() : callId,
+    current,
+    {
+      current: isCurrent,
+      controlSession: () => thread.identity,
+      signal: (options) => Native.createOpenAiCall({ ...options, voiceCallId: callId }),
+      event(value) {
+        if (acceptance && typeof value.type === "string" && acceptanceProviderEvents.length < 256)
+          acceptanceProviderEvents.push(value.type);
+        if (value.type === "session.started") {
+          interruptButton.disabled = false;
+          connection.textContent = "Connected";
+          void speakPendingOpenAiResults().catch(showError);
+          setActivity("listening");
+        } else if (value.type === "error") {
+          const failure = value.error as { message?: unknown } | undefined;
+          entry(
+            "Voice error",
+            typeof failure?.message === "string"
+              ? failure.message
+              : "The voice call reported an error",
+            "error",
+          );
+        }
+        if (media.sessionStarted) speaking.handle(value);
+      },
+      disconnected() {
+        interruptButton.disabled = true;
+        if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
+          connection.textContent = "Reconnecting voice";
+          mediaRecovery ??= {
+            sessionId: current.sessionId,
+            generation,
+            callId,
+            busy: false,
+            attempts: 0,
+          };
+          void recoverOpenAiMedia().catch(showError);
+        } else if (!mediaRecovery) {
+          void stopVoice()
+            .then(() => showError(new Error("OpenAI voice disconnected")))
+            .catch(showError);
+        }
+      },
+      stage: acceptance
+        ? (stage, stats) =>
+            stages.push({
+              stage,
+              trackReadyState: stats.track.readyState,
+              transceiverDirection: stats.transceiver.direction,
+              transceiverCurrentDirection: stats.transceiver.currentDirection,
+              localAudioDirection: stats.localAudioDirection,
+              remoteAudioDirection: stats.remoteAudioDirection,
+            })
+        : undefined,
+    },
+    undefined,
+    callId,
+  );
+  openAiMedia = media;
+  const cleanup = () => media.close();
   pendingMedia.install(cleanup);
   try {
-    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
-      acceptanceProviderEvents.length = 0;
-      acceptanceDurableEvents.length = 0;
-      acceptanceOpenAiOracle.acknowledgementAudioNonEmpty = false;
-      acceptanceOpenAiOracle.acknowledgementPlaybackCompleted = false;
-      acceptanceOpenAiOracle.executionRequestedAfterPlayback = false;
-      acceptanceOpenAiOracle.acknowledgementCount = 0;
-      acceptanceOpenAiOracle.internalArchitectureLeaked = false;
-      acceptanceOpenAiOracle.terminalResultSpoken = false;
-      acceptanceOpenAiMaxAmplitude = 0;
-    }
-    nextMicrophone = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
-    voiceStartup.assertCurrent(startupGeneration);
-    recordAcceptanceMediaStage("get-user-media");
-    nextAudioContext = new AudioContext();
-    await nextAudioContext.resume();
-    voiceStartup.assertCurrent(startupGeneration);
-    nextAnalyser = nextAudioContext.createAnalyser();
-    nextAnalyser.fftSize = 512;
-    nextAudioContext.createMediaStreamSource(nextMicrophone).connect(nextAnalyser);
-    nextPeer = new RTCPeerConnection();
-    nextRealtime = nextPeer.createDataChannel("oai-events");
-    nextSpeaking = new LiveSpeakingState((speaking) =>
-      setActivity(speaking ? "speaking" : "listening"),
+    const enabled = callAudio.inputEnabled;
+    await media.connect(
+      import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
+      enabled,
+      acceptance,
     );
-    liveSpeaking = nextSpeaking;
-    recordAcceptanceMediaStage("peer-created");
-    nextRealtime.addEventListener("open", () => {
-      connection.textContent = "Connected";
-      setActivity("listening");
-    });
-    nextRealtime.addEventListener("message", (event) => {
-      try {
-        const value = JSON.parse(String(event.data)) as Record<string, unknown>;
-        if (
-          import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
-          typeof value.type === "string" &&
-          acceptanceProviderEvents.length < 256
-        )
-          acceptanceProviderEvents.push(value.type);
-        // The transcript arrives through the control session; here only speaking state matters.
-        nextSpeaking?.handle(value);
-      } catch {
-        /* provider diagnostics stay outside the UI */
-      }
-    });
-    for (const track of nextMicrophone.getTracks()) {
-      if (acceptanceSendOnly)
-        nextPeer.addTransceiver(track, { direction: "sendonly", streams: [nextMicrophone] });
-      else nextPeer.addTrack(track, nextMicrophone);
-    }
-    recordAcceptanceMediaStage("track-attached");
-    nextPeer.addEventListener("track", (event) => {
-      if (acceptanceSendOnly) return;
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      nextRemoteAudio?.pause();
-      nextRemoteAudio = document.createElement("audio");
-      nextRemoteAudio.autoplay = true;
-      nextRemoteAudio.srcObject = stream;
-      void nextRemoteAudio.play().catch(showError);
-    });
-    await nextPeer.setLocalDescription(await nextPeer.createOffer());
-    recordAcceptanceMediaStage("local-description");
-    voiceStartup.assertCurrent(startupGeneration);
-    const answer = await Native.createOpenAiCall({
-      sessionId: current.sessionId,
-      connectionEpoch: current.connectionEpoch,
-      sdp: nextPeer.localDescription?.sdp ?? "",
-    });
-    voiceStartup.assertCurrent(startupGeneration);
-    await nextPeer.setRemoteDescription({
-      type: "answer",
-      sdp: answer.answerSdp,
-    });
-    recordAcceptanceMediaStage("remote-description");
-    voiceStartup.assertCurrent(startupGeneration);
-    pendingMedia.clear(cleanup);
-    microphone = nextMicrophone;
-    audioContext = nextAudioContext;
-    analyser = nextAnalyser;
-    peer = nextPeer;
-    realtime = nextRealtime;
-    remoteAudio = nextRemoteAudio;
-    if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
+    if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
+    voiceCall.assertCurrent(generation);
+    if (acceptance) {
       delete window.overseerAndroidAcceptanceTeardown;
       window.overseerAndroidOpenAiAcceptance = {
         providerEvents: acceptanceProviderEvents,
         durableEvents: acceptanceDurableEvents,
         taskEvents: () => acceptanceTaskEvents.snapshot(),
         spokenOracle: () => ({ ...acceptanceOpenAiOracle }),
-        mediaStages: () => acceptanceMediaStages.map((stage) => Object.assign({}, stage)),
+        mediaStages: () => stages.map((stage) => Object.assign({}, stage)),
         async mediaStats() {
-          const audioTrack = nextMicrophone?.getAudioTracks()[0];
-          const transceiver = nextPeer
-            ?.getTransceivers()
-            .find((candidate) => candidate.sender.track?.kind === "audio");
-          if (!nextPeer || !audioTrack || !transceiver)
-            throw new Error("OpenAI acceptance media is unavailable");
-          let packetsSent = 0;
-          let bytesSent = 0;
-          let totalAudioEnergy = 0;
-          let totalSamplesDuration = 0;
-          (await nextPeer.getStats()).forEach((raw) => {
-            const value = raw as Record<string, unknown>;
-            if (
-              value.type === "outbound-rtp" &&
-              (value.kind === "audio" || value.mediaType === "audio")
-            ) {
-              packetsSent += typeof value.packetsSent === "number" ? value.packetsSent : 0;
-              bytesSent += typeof value.bytesSent === "number" ? value.bytesSent : 0;
-            }
-            if (value.type === "media-source" && value.kind === "audio") {
-              totalAudioEnergy +=
-                typeof value.totalAudioEnergy === "number" ? value.totalAudioEnergy : 0;
-              totalSamplesDuration +=
-                typeof value.totalSamplesDuration === "number" ? value.totalSamplesDuration : 0;
-            }
-          });
-          return {
-            connectionState: nextPeer.connectionState,
-            track: {
-              enabled: audioTrack.enabled,
-              muted: audioTrack.muted,
-              readyState: audioTrack.readyState,
-            },
-            transceiver: {
-              direction: transceiver.direction,
-              currentDirection: transceiver.currentDirection,
-            },
-            packetsSent,
-            bytesSent,
-            totalAudioEnergy,
-            totalSamplesDuration,
-            maxAmplitude: acceptanceOpenAiMaxAmplitude,
-            androidAudio: await Native.getAudioDiagnostics(),
-          };
+          const [stats, androidAudio] = await Promise.all([
+            media.stats(),
+            Native.getAudioDiagnostics(),
+          ]);
+          return { ...stats, controlStartupMs: voiceStartupMs, androidAudio };
         },
         requestLateOutcome,
       };
     }
-    analyserFrame = requestAnimationFrame(updateMeter);
+    startOpenAiMeter(media);
   } catch (error) {
-    pendingMedia.clear(cleanup);
     await cleanup();
     throw error;
+  } finally {
+    pendingMedia.clear(cleanup);
+  }
+}
+
+// Keep the microphone service, mute state and T3 thread through a provider transport failure.
+// Control replay wakes a waiting repair. Only a confirmed close may precede the replacement POST.
+async function recoverOpenAiMedia() {
+  const repair = mediaRecovery;
+  const session = thread.identity;
+  if (
+    !repair ||
+    repair.busy ||
+    !thread.ready ||
+    !session ||
+    session.sessionId !== repair.sessionId ||
+    !voiceCall.isCurrent(repair.generation)
+  )
+    return;
+  repair.busy = true;
+  clearTimeout(repair.retry);
+  try {
+    liveSpeaking?.close();
+    clearInterval(openAiMeterTimer);
+    openAiMeterTimer = undefined;
+    await openAiMedia?.close();
+    if (repair !== mediaRecovery || thread.identity !== session) return;
+    await Native.endOpenAiCall({
+      sessionId: session.sessionId,
+      connectionEpoch: session.connectionEpoch,
+      voiceCallId: repair.callId,
+      reason: "media-recovery",
+    });
+    if (repair !== mediaRecovery || thread.identity !== session) return;
+    await startOpenAiMedia(session, repair.generation, repair.callId, true);
+    if (repair === mediaRecovery) mediaRecovery = undefined;
+  } catch (error) {
+    if (repair !== mediaRecovery || thread.identity !== session) return;
+    if (repair.attempts < 3) {
+      repair.retry = setTimeout(
+        () => void recoverOpenAiMedia().catch(showError),
+        1000 * 2 ** repair.attempts++,
+      );
+      return;
+    }
+    await stopVoice();
+    throw error;
+  } finally {
+    repair.busy = false;
+    if (repair === mediaRecovery && thread.identity !== session && thread.ready)
+      void recoverOpenAiMedia().catch(showError);
   }
 }
 
@@ -1434,28 +1570,25 @@ async function startGeminiMedia(
   };
   pendingMedia.install(cleanup);
   try {
-    nextStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-    });
-    voiceStartup.assertCurrent(startupGeneration);
+    nextStream = await captureMicrophone();
+    voiceCall.assertCurrent(startupGeneration);
     nextContext = new AudioContext();
     await nextContext.resume();
-    voiceStartup.assertCurrent(startupGeneration);
+    voiceCall.assertCurrent(startupGeneration);
     const input = nextContext.createMediaStreamSource(nextStream);
     nextMeter = nextContext.createAnalyser();
     nextMeter.fftSize = 512;
     input.connect(nextMeter);
+    const outputMeter = nextContext.createAnalyser();
+    outputMeter.fftSize = 512;
+    outputMeter.connect(nextContext.destination);
     nextProcessor = nextContext.createScriptProcessor(4096, 1, 1);
     const silent = nextContext.createGain();
     silent.gain.value = 0;
     input.connect(nextProcessor);
     nextProcessor.connect(silent).connect(nextContext.destination);
     const authorization = await Native.createGeminiEphemeralToken(current);
-    voiceStartup.assertCurrent(startupGeneration);
+    voiceCall.assertCurrent(startupGeneration);
     acceptanceProviderEvents.length = 0;
     acceptanceDurableEvents.length = 0;
     nextHost = new AndroidGeminiHost({
@@ -1510,6 +1643,7 @@ async function startGeminiMedia(
         }
       },
       onEvent(event) {
+        if (!voiceCall.isCurrent(startupGeneration)) return;
         if (event.type === "ready") {
           connection.textContent = "Connected";
           setActivity("listening");
@@ -1527,7 +1661,7 @@ async function startGeminiMedia(
           void stopVoice(false)
             .then(() => showError(new Error(event.reason)))
             .catch(showError);
-        } else if (event.type === "audio") playGeminiAudio(event.data, nextContext!);
+        } else if (event.type === "audio") playGeminiAudio(event.data, outputMeter);
       },
     });
     nextProcessor.onaudioprocess = (event) => {
@@ -1556,11 +1690,13 @@ async function startGeminiMedia(
       }
     };
     await nextHost.start();
-    voiceStartup.assertCurrent(startupGeneration);
+    voiceCall.assertCurrent(startupGeneration);
     pendingMedia.clear(cleanup);
     microphone = nextStream;
+    microphoneInput = input;
     audioContext = nextContext;
     analyser = nextMeter;
+    playbackAnalyser = outputMeter;
     geminiProcessor = nextProcessor;
     geminiHost = nextHost;
     geminiPlaybackAt = nextContext.currentTime;
@@ -1575,9 +1711,9 @@ async function startGeminiMedia(
         persona:
           current.livePersona.provider === "gemini"
             ? {
-                id: identity!.persona.id,
-                revision: identity!.persona.revision,
-                displayName: identity!.persona.displayName,
+                id: thread.identity!.persona.id,
+                revision: thread.identity!.persona.revision,
+                displayName: thread.identity!.persona.displayName,
                 provider: "gemini",
                 voice: current.livePersona.voice,
                 promptHash: current.livePersona.promptHash,
@@ -1590,7 +1726,7 @@ async function startGeminiMedia(
         durableEvents: acceptanceDurableEvents,
         captureReady: () => ({
           trackLive:
-            nextStream?.getAudioTracks().some((track) => track.readyState === "live") ?? false,
+            microphone?.getAudioTracks().some((track) => track.readyState === "live") ?? false,
           contextRunning: nextContext?.state === "running",
           processorAttached: typeof nextProcessor?.onaudioprocess === "function",
         }),
@@ -1646,7 +1782,7 @@ async function startGeminiMedia(
         },
       };
     }
-    analyserFrame = requestAnimationFrame(updateMeter);
+    syncGeminiMeter();
   } catch (error) {
     pendingMedia.clear(cleanup);
     await cleanup();
@@ -1662,13 +1798,14 @@ function forwardGeminiCapture(
   return host?.sendAudio(pcm16Base64(samples, inputRate)) ?? false;
 }
 
-function playGeminiAudio(data: string, context: AudioContext) {
+function playGeminiAudio(data: string, outputMeter: AnalyserNode) {
+  const context = outputMeter.context;
   const samples = decodePcm16(data);
   const buffer = context.createBuffer(1, samples.length, 24_000);
   buffer.copyToChannel(new Float32Array(samples), 0);
   const source = context.createBufferSource();
   source.buffer = buffer;
-  source.connect(context.destination);
+  source.connect(outputMeter);
   geminiPlaybackAt = Math.max(geminiPlaybackAt, context.currentTime);
   source.start(geminiPlaybackAt);
   geminiPlaybackAt += buffer.duration;
@@ -1689,85 +1826,197 @@ function stopGeminiPlayback() {
   geminiPlaybackAt = audioContext?.currentTime ?? 0;
 }
 
-async function startVoice(
+function newThread(): AndroidThread {
+  const provider = newProvider.value;
+  if (provider !== "openai" && provider !== "gemini") throw new Error("Invalid provider");
+  return { sessionId: crypto.randomUUID(), provider };
+}
+
+async function connectThread(
   mode: "start" | "resume",
-  requestedSessionId?: string,
-  resumeProvider?: Provider,
+  target: AndroidThread,
+  voiceCallId?: string,
 ) {
-  if (running || connecting) return;
-  connecting = true;
-  renderCatalog();
-  const startupGeneration = voiceStartup.begin();
-  setResult("");
-  setActivity("connecting");
-  connection.textContent = "Connecting";
-  conversation.replaceChildren();
-  const sessionId = mode === "start" ? crypto.randomUUID() : requestedSessionId;
-  if (!sessionId) throw new Error("Select a session to resume");
-  selectedSessionId = sessionId;
-  selectedCatalogRecord = undefined;
-  localStorage.setItem("overseer:android:selected-session", sessionId);
-  if (mode === "start") {
-    deliveryController.reset();
+  const forVoice = voiceCallId !== undefined;
+  const sameThread = thread.target?.sessionId === target.sessionId;
+  if (!sameThread) {
+    conversation.replaceChildren();
+    clearTask();
+    clearWorkStatus();
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
       acceptanceTaskEvents.clearForNewVoiceSession();
-    stagedGeminiSnapshot = undefined;
   }
-  activeProvider =
-    mode === "start" ? (newProvider.value as Provider) : (resumeProvider ?? "openai");
-  if (activeProvider !== "openai" && activeProvider !== "gemini")
-    throw new Error("Invalid provider");
-  providerChoice.hidden = true;
-  try {
-    const ready = waitForSession();
-    await Native.connectControl({
+  activeProvider = target.provider;
+  providerChoice.hidden = forVoice || voiceCall.phase === "active";
+  connection.textContent = openAiMedia?.sessionStarted
+    ? "Voice connected · Reconnecting control"
+    : "Connecting";
+  commandReceipts.rejectAll("Control connection changed before acknowledgement");
+  const session = await thread.connect(
+    {
+      sessionId: target.sessionId,
+      provider: target.provider,
       mode,
-      sessionId,
-      // An explicit library resume rebuilds the visible timeline from durable history.
-      // Only an in-call transport reconnect uses the incremental cursor below.
-      afterSequence: 0,
-      provider: activeProvider,
-    });
-    voiceStartup.assertCurrent(startupGeneration);
-    const current = await ready;
-    voiceStartup.assertCurrent(startupGeneration);
-    await startMedia(current, startupGeneration);
-    voiceStartup.assertCurrent(startupGeneration);
-    running = true;
-    voiceToggle.disabled = false;
-    interruptButton.disabled = false;
-    taskInput.disabled = false;
-    await refreshCatalog();
+      afterSequence: sameThread ? thread.sequence : 0,
+    },
+    (request) => Native.connectControl({ ...request, voiceCallId }),
+    forVoice,
+  );
+  selectedSessionId = target.sessionId;
+  localStorage.setItem("overseer:android:selected-session", target.sessionId);
+  connection.textContent = forVoice
+    ? "Connecting voice"
+    : voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted)
+      ? "Connected"
+      : "Thread connected";
+  return session;
+}
+
+async function openThread(item?: AndroidThread) {
+  if (voiceCall.phase !== "idle" || lifecycleBusy) return;
+  lifecycleBusy = true;
+  setResult("");
+  renderCatalog();
+  try {
+    if (!item || item.sessionId !== thread.identity?.sessionId || !thread.ready)
+      await connectThread(item ? "resume" : "start", item ?? newThread());
+    delete document.documentElement.dataset.panel;
+    setChatDrawer(true);
+    void refreshCatalog().catch(showError);
   } catch (error) {
-    // A failed or ambiguous call POST may still have established daemon/provider state.
-    // Fence it through the current session identity before presenting the failure.
-    await stopVoice(true).catch(() => undefined);
+    if (!thread.ready) {
+      thread.forget();
+      await Native.disconnectControl();
+      providerChoice.hidden = false;
+      connection.textContent = "Offline";
+    }
     throw error;
   } finally {
-    connecting = false;
+    lifecycleBusy = false;
     renderCatalog();
   }
 }
 
-async function stopVoice(signal = true, nativeBackgroundFence = false) {
-  voiceStartup.invalidate();
+async function reconnectThread() {
+  const target = thread.target;
+  if (
+    !target ||
+    suspended ||
+    thread.ready ||
+    thread.opening ||
+    voiceCall.phase === "permission" ||
+    voiceCall.phase === "connecting" ||
+    lifecycleBusy ||
+    voiceCall.ending
+  )
+    return;
+  try {
+    await connectThread("resume", target);
+  } finally {
+    renderCatalog();
+  }
+}
+
+async function requestMicrophone() {
+  // The permission sheet can pause the Activity before the call owns a foreground service.
+  let permission = await Native.checkPermissions();
+  if (permission.microphone !== "granted")
+    permission = await Native.requestPermissions({ permissions: ["microphone"] });
+  if (permission.microphone !== "granted")
+    throw new Error("Allow microphone access in Android app settings to start voice.");
+  if (document.hidden) throw new Error("Return to Overseer to start voice.");
+}
+
+async function startVoice() {
+  if (lifecycleBusy) return;
+  const target = thread.target;
+  try {
+    await voiceCall.start(
+      requestMicrophone,
+      async (generation) => {
+        setResult("");
+        setActivity("connecting");
+        // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
+        const destination = target ?? newThread();
+        const id = crypto.randomUUID();
+        const start = performance.now();
+        const timings: typeof voiceStartupMs = {};
+        voiceStartupMs = timings;
+        const [current] = await Promise.all([
+          connectThread(target ? "resume" : "start", destination, id).then((session) => {
+            timings.controlReady = Math.round(performance.now() - start);
+            return session;
+          }),
+          destination.provider === "openai" &&
+            callAudio.start(id).then(() => {
+              timings.callAudioReady = Math.round(performance.now() - start);
+            }),
+        ]);
+        voiceCall.assertCurrent(generation);
+        if (current.provider === "openai") {
+          if (thread.identity !== current) throw new Error("Voice control connection was replaced");
+          await startOpenAiMedia(current, generation, id);
+        } else {
+          await startGeminiMedia(current, generation);
+          voiceCall.assertCurrent(generation);
+          await callAudio.start(id);
+        }
+        voiceCall.assertCurrent(generation);
+        callAudio.showControls();
+        interruptButton.disabled = current.provider === "openai" && !openAiMedia?.sessionStarted;
+      },
+      () => releaseVoice(true, false),
+    );
+    void refreshCatalog().catch(showError);
+  } catch (error) {
+    if (!target && !thread.ready && voiceCall.phase === "idle") {
+      thread.forget();
+      providerChoice.hidden = false;
+    } else await reconnectThread().catch(showError);
+    throw error;
+  }
+}
+
+function stopVoice(signal = true, nativeBackgroundFence = false): Promise<void> {
+  return voiceCall.end(() => releaseVoice(signal, nativeBackgroundFence));
+}
+
+async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
+  pendingOutcomeSpeech.clear();
+  const repair = mediaRecovery;
+  clearTimeout(repair?.retry);
+  mediaRecovery = undefined;
+  ++focusChange;
+  microphoneInput?.disconnect();
+  microphoneInput = undefined;
   stagedGeminiSnapshot = undefined;
   lastGeminiContextDelivery = undefined;
   pendingGeminiSessionIdentity = undefined;
-  deliveryController.reset();
-  await pendingMedia.cancel();
-  const ending = identity;
+  clearVoiceNative();
+  const endingMedia = openAiMedia;
   let endError: unknown;
+  await pendingMedia.cancel().catch((error) => {
+    endError = error;
+  });
   const endingMicrophone = microphone;
   const endingAudioContext = audioContext;
-  const endingPeer = peer;
-  const endingRealtime = realtime;
   const acceptanceEnabled = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
   let controlQueueDrained = activeProvider !== "gemini";
-  running = false;
+  liveSpeaking?.close();
+  liveSpeaking = undefined;
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
   analyserFrame = undefined;
-  realtime?.close();
+  if (openAiMeterTimer !== undefined) clearInterval(openAiMeterTimer);
+  openAiMeterTimer = undefined;
+  let nativeReleased = false;
+  if (endingMedia) {
+    try {
+      await endingMedia.close();
+      nativeReleased = true;
+    } catch (error) {
+      endError ??= error;
+    }
+  }
   const endingGeminiHost = geminiHost;
   geminiHost = undefined;
   if (geminiProcessor) geminiProcessor.onaudioprocess = null;
@@ -1790,56 +2039,60 @@ async function stopVoice(signal = true, nativeBackgroundFence = false) {
     }
   }
   stopGeminiPlayback();
-  peer?.close();
   microphone?.getTracks().forEach((track) => track.stop());
-  remoteAudio?.pause();
-  if (remoteAudio) remoteAudio.srcObject = null;
+  await callAudio.stop().catch((error: unknown) => {
+    endError ??= error;
+  });
   await audioContext?.close().catch(() => undefined);
-  realtime = undefined;
-  peer = undefined;
   microphone = undefined;
-  remoteAudio = undefined;
   audioContext = undefined;
   analyser = undefined;
+  playbackAnalyser = undefined;
+  voiceOrb.setAudioBands(null);
   geminiProcessor = undefined;
   acceptanceFixtureSpeaking = false;
   acceptanceInjecting = false;
   delete window.overseerAndroidAcceptance;
   delete window.overseerAndroidOpenAiAcceptance;
-  if (signal && ending?.provider === "openai")
-    await Native.endOpenAiCall(ending).catch((error) => {
-      endError = error;
+  // Keep observing confirmed control epochs until the authenticated hangup is dispatched.
+  openAiMedia = undefined;
+  const hangup =
+    repair && thread.identity?.sessionId === repair.sessionId
+      ? thread.identity
+      : endingMedia?.signalingIdentity;
+  if (signal && hangup && (repair || endingMedia?.signalingStarted))
+    await Native.endOpenAiCall({
+      sessionId: hangup.sessionId,
+      connectionEpoch: hangup.connectionEpoch,
+      voiceCallId: repair?.callId ?? endingMedia?.callId,
+    }).catch((error) => {
+      endError ??= error;
     });
-  let controlDisconnected = false;
-  try {
-    const disconnected = await Native.disconnectControl();
-    controlDisconnected = disconnected.closed;
-  } catch (error) {
-    endError ??= error;
+  if (nativeBackgroundFence || !thread.ready) {
+    thread.disconnect();
+    await Native.disconnectControl().catch((error) => {
+      endError ??= error;
+    });
   }
   if (acceptanceEnabled)
     window.overseerAndroidAcceptanceTeardown = {
-      hookRemoved: window.overseerAndroidAcceptance === undefined,
-      timerStopped: acceptanceCaptureTimer === undefined,
-      trackEnded:
-        !endingMicrophone ||
-        endingMicrophone.getTracks().every((track) => track.readyState === "ended"),
+      hookRemoved: !window.overseerAndroidAcceptance && !window.overseerAndroidOpenAiAcceptance,
+      timerStopped: acceptanceCaptureTimer === undefined && openAiMeterTimer === undefined,
+      trackEnded: endingMedia
+        ? nativeReleased
+        : !endingMicrophone ||
+          endingMicrophone.getTracks().every((track) => track.readyState === "ended"),
       contextClosed: !endingAudioContext || endingAudioContext.state === "closed",
       providerClosed: acceptanceProviderEvents.some((event) => event === "closed:1000"),
-      openAiProviderClosed:
-        ending?.provider !== "openai" ||
-        (endingPeer?.connectionState === "closed" && endingRealtime?.readyState === "closed"),
+      openAiProviderClosed: endingMedia ? nativeReleased : activeProvider !== "openai",
       controlQueueDrained,
-      controlDisconnected,
+      controlDisconnected: !thread.ready,
     };
-  identity = undefined;
   geminiControlQueue.length = 0;
-  clearTask();
-  voiceToggle.disabled = false;
   interruptButton.disabled = true;
   providerChoice.hidden = false;
-  taskInput.disabled = true;
-  connection.textContent = "Offline";
+  connection.textContent = thread.ready ? "Thread connected" : "Offline";
+  if (!nativeBackgroundFence && thread.ready) setChatDrawer(true);
   setActivity("idle");
   renderCatalog();
   await refreshCatalog().catch(() => undefined);
@@ -1859,37 +2112,36 @@ function showLifecycleError(error: unknown) {
   void refreshCatalog().catch(() => undefined);
 }
 
-async function withLifecycleControl<T>(item: SessionCatalogItem, operation: () => Promise<T>) {
-  if (running || connecting || lifecycleBusy)
+async function withLifecycleControl<T>(
+  item: SessionCatalogItem,
+  operation: () => Promise<T>,
+  keepOpen = false,
+) {
+  if (voiceCall.phase !== "idle" || lifecycleBusy)
     throw new Error("End voice before changing session history");
-  if (item.hasOutstandingWork)
+  if (!keepOpen && item.hasOutstandingWork)
     throw new Error("Finish or cancel outstanding work before Reset or deletion");
   lifecycleBusy = true;
-  selectedSessionId = item.sessionId;
-  selectedCatalogRecord = undefined;
-  activeProvider = item.provider;
-  connection.textContent = "Connecting";
   renderCatalog();
   try {
-    const ready = waitForSession();
-    await Native.connectControl({
-      mode: "resume",
-      sessionId: item.sessionId,
-      afterSequence: 0,
-      provider: item.provider,
-    });
-    await ready;
+    if (thread.identity?.sessionId !== item.sessionId || !thread.ready)
+      await connectThread("resume", item);
     return await operation();
   } finally {
-    await Native.disconnectControl().catch(() => ({ closed: false }));
-    identity = undefined;
-    stagedGeminiSnapshot = undefined;
-    lastGeminiContextDelivery = undefined;
-    pendingGeminiSessionIdentity = undefined;
-    deliveryController.reset();
-    activeProvider = "openai";
+    if (!keepOpen || !thread.ready) {
+      await Native.disconnectControl().catch(() => ({ closed: false }));
+      thread.forget();
+      clearTask();
+      conversation.replaceChildren();
+      providerChoice.hidden = false;
+      stagedGeminiSnapshot = undefined;
+      lastGeminiContextDelivery = undefined;
+      pendingGeminiSessionIdentity = undefined;
+      deliveryController.reset();
+      activeProvider = "openai";
+      connection.textContent = "Offline";
+    }
     lifecycleBusy = false;
-    connection.textContent = "Offline";
     renderCatalog();
   }
 }
@@ -2017,7 +2269,7 @@ async function applyDeletionResult(deletion: SessionDeletionStatus) {
 }
 
 async function retryDeletion(deletion: SessionDeletionStatus) {
-  if (running || connecting || lifecycleBusy)
+  if (voiceCall.phase !== "idle" || lifecycleBusy)
     throw new Error("End voice before changing session history");
   lifecycleBusy = true;
   renderCatalog();
@@ -2142,6 +2394,7 @@ async function loadSettings() {
   offerProviders(capabilities.realtime.providers);
   let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
   const root = $("#settings");
+  const settingsResult = $("#settings-result");
   const render = () => {
     root.replaceChildren();
     const form = document.createElement("form");
@@ -2163,7 +2416,7 @@ async function loadSettings() {
       .forEach((item) =>
         model.add(
           new Option(
-            item.id,
+            item.label,
             item.id,
             item.id === defaults.settings.realtime.model,
             item.id === defaults.settings.realtime.model,
@@ -2178,13 +2431,16 @@ async function loadSettings() {
     effort.disabled = !reasoning;
     form.append(
       labelled("Persona", persona),
-      labelled("Realtime model", model),
+      labelled("Voice model", model),
       labelled("Operator effort", effort),
     );
     const save = document.createElement("button");
     save.type = "submit";
     save.textContent = "Save defaults";
     form.append(save);
+    form.addEventListener("change", () => {
+      settingsResult.textContent = "";
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       defaults = defaultSettingsRecordSchema.parse(
@@ -2203,7 +2459,7 @@ async function loadSettings() {
           },
         }),
       );
-      setResult("Defaults saved");
+      settingsResult.textContent = "Defaults saved";
       render();
     });
     root.append(form);
@@ -2221,6 +2477,7 @@ function labelled(text: string, control: HTMLElement) {
 async function showApp() {
   const status = await Native.status();
   androidDeviceId = status.deviceId;
+  enrolled = status.enrolled;
   enrollment.hidden = status.enrolled;
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;
@@ -2234,7 +2491,11 @@ $("#scan").addEventListener(
   "click",
   () => void Native.scanEnrollment().then(showApp).catch(showError),
 );
-$("#new-session").addEventListener("click", () => void startVoice("start").catch(showError));
+$("#new-session").addEventListener("click", () => void openThread().catch(showError));
+$("#resume-last-thread").addEventListener("click", () => {
+  const target = lastResumableThread();
+  if (target) void openThread(target).catch(showError);
+});
 deleteAllSessionsButton.addEventListener(
   "click",
   () => void deleteHistory({ kind: "all" }).catch(showLifecycleError),
@@ -2243,14 +2504,29 @@ loadMoreSessionsButton.addEventListener(
   "click",
   () => void loadMoreCatalog().catch(showLifecycleError),
 );
-voiceToggle.addEventListener("click", () => {
-  if (connecting) return;
-  voiceToggle.disabled = true;
-  void (running ? stopVoice() : startVoice("start")).catch(showError).finally(() => {
-    voiceToggle.disabled = false;
-    setActivity(running ? "listening" : "idle");
+function toggleVoice() {
+  if (
+    voiceCall.phase === "connecting" ||
+    voiceCall.ending ||
+    voiceCall.phase === "permission" ||
+    lifecycleBusy
+  )
+    return;
+  void (voiceCall.phase === "active" ? stopVoice() : startVoice()).catch(showError).finally(() => {
+    renderCatalog();
+    if (voiceCall.phase === "active" && activeProvider === "openai") {
+      setActivity(
+        openAiMedia?.sessionStarted
+          ? document.documentElement.dataset.activity === "speaking"
+            ? "speaking"
+            : "listening"
+          : "connecting",
+      );
+    } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
   });
-});
+}
+voiceToggle.addEventListener("click", toggleVoice);
+threadVoiceToggle.addEventListener("click", toggleVoice);
 let drawerDrag:
   | { pointerId: number; startY: number; startOffset: number; closedOffset: number; moved: boolean }
   | undefined;
@@ -2300,9 +2576,9 @@ chatDrawerToggle.addEventListener("click", (event) => {
 });
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
-  else if (realtime?.readyState === "open")
+  else
     // A Live call has no stop command; an appended instruction cuts the speech short.
-    realtime.send(JSON.stringify(liveAppendEvent("instructions", "Stop speaking now and listen.")));
+    void sendOpenAiAppend("instructions", "Stop speaking now and listen.").catch(showError);
 });
 cancelButton.addEventListener("click", () => {
   if (activeTaskId)
@@ -2312,17 +2588,29 @@ cancelButton.addEventListener("click", () => {
 });
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  void submitTypedTask().catch(showError);
+});
+async function submitTypedTask() {
   const instruction = taskInput.value.trim();
-  if (!instruction || activeTaskId) return;
+  if (taskInput.disabled || !instruction) return;
+  if (!thread.target) await openThread();
+  if (!thread.ready || activeTaskId) return;
   const taskId = crypto.randomUUID();
+  const sessionId = thread.identity?.sessionId;
   activeTaskId = taskId;
   cancelButton.disabled = false;
-  taskInput.value = "";
-  void sendCommand("TaskSteer", { instruction }, taskId).catch((error) => {
+  updateComposer();
+  try {
+    await sendCommand("TaskSteer", { instruction }, taskId);
+    if (thread.identity?.sessionId === sessionId && taskInput.value.trim() === instruction)
+      taskInput.value = "";
+    updateComposer();
+  } catch (error) {
     clearTask(taskId);
-    showError(error);
-  });
-});
+    throw error;
+  }
+}
+taskInput.addEventListener("input", updateComposer);
 $("#approve").addEventListener("click", () => {
   if (pendingApproval)
     void sendCommand(
@@ -2332,6 +2620,7 @@ $("#approve").addEventListener("click", () => {
     )
       .then(() => {
         approval.hidden = true;
+        void refreshCatalog().catch(() => undefined);
       })
       .catch(showError);
 });
@@ -2344,6 +2633,7 @@ $("#deny").addEventListener("click", () => {
     )
       .then(() => {
         approval.hidden = true;
+        void refreshCatalog().catch(() => undefined);
       })
       .catch(showError);
 });
@@ -2367,6 +2657,7 @@ questionForm.addEventListener("submit", (event) => {
   )
     .then(() => {
       question.hidden = true;
+      void refreshCatalog().catch(() => undefined);
     })
     .catch(showError);
 });
@@ -2376,7 +2667,18 @@ revokeButton.addEventListener("click", () => {
     return;
   }
   if (!confirm("Revoke this phone? A new one-time QR will be required.")) return;
-  void stopVoice()
+  void (
+    voiceCall.phase === "active" || voiceCall.phase === "connecting"
+      ? stopVoice()
+      : Promise.resolve()
+  )
+    .then(() => {
+      thread.forget();
+      clearTask();
+      conversation.replaceChildren();
+      providerChoice.hidden = false;
+      return Native.disconnectControl();
+    })
     .then(() => Native.revoke())
     .then(showApp)
     .catch(showError);
@@ -2392,34 +2694,74 @@ void Native.addListener("controlStatus", (event) => {
     acceptanceStartupEvents.length < 64
   )
     acceptanceStartupEvents.push(`control-status:${event.state}`);
-  if (event.state === "connected") connection.textContent = "Control connected";
-  else {
-    rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
-    if (connecting) {
-      commandReceipts.rejectAll("Control disconnected before command acknowledgement");
-      sessionReadyReject?.(new Error("Control disconnected before the session was ready"));
-    } else if (running && document.visibilityState === "visible") {
-      commandReceipts.rejectAll("Control disconnected before command acknowledgement");
-      connection.textContent = "Reconnecting";
-      identity = undefined;
-      window.setTimeout(() => {
-        if (!running || !selectedSessionId) return;
-        const ready = waitForSession();
-        void Native.connectControl({
+  if (event.state === "reconnecting") {
+    const target = thread.target;
+    if (!target || target.sessionId !== event.sessionId || target.provider !== event.provider)
+      return;
+    void thread
+      .connect(
+        {
+          ...target,
           mode: "resume",
-          sessionId: selectedSessionId,
-          afterSequence: readSessionCursor(localStorage, selectedSessionId),
-          provider: activeProvider,
-        })
-          .then(() => ready)
-          .catch(showError);
-      }, 500);
-    } else commandReceipts.rejectAll("Control disconnected before command acknowledgement");
+          afterSequence: Math.max(thread.sequence, event.afterSequence ?? 0),
+        },
+        async () => {},
+      )
+      .then((session) => {
+        connection.textContent = mediaRecovery
+          ? "Reconnecting voice"
+          : openAiMedia?.sessionStarted
+            ? "Connected"
+            : "Thread connected";
+        renderCatalog();
+        void reconcileCommandReceipts(session).catch(showError);
+        void speakPendingOpenAiResults().catch(showError);
+        void recoverOpenAiMedia().catch(showError);
+      })
+      .catch(() => {
+        /* Native owns the handshake timeout and next attempt. */
+      });
+    return;
+  }
+  if (event.state === "connected") {
+    connection.textContent = openAiMedia?.sessionStarted
+      ? "Voice connected · Reconnecting control"
+      : "Control connected";
+    return;
+  }
+  const message = "Control disconnected before acknowledgement";
+  rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
+  thread.disconnect(message);
+  if (
+    openAiMedia &&
+    !mediaRecovery &&
+    voiceCall.phase !== "ending" &&
+    !openAiMedia.survivesControlDisconnect
+  ) {
+    void stopVoice().then(reconnectThread).catch(showError);
+  }
+  updateComposer();
+  connection.textContent = openAiMedia?.sessionStarted
+    ? "Voice connected · Reconnecting control"
+    : "Offline";
+});
+void Native.addListener("foregroundLost", () => {
+  suspended = true;
+  if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
+    void stopVoice(true, true).catch(showError);
+  else {
+    thread.disconnect("Control suspended");
+    commandReceipts.rejectAll("Control suspended");
+    rejectPendingLateOutcomeRequests("Control suspended");
+    connection.textContent = "Offline";
+    updateComposer();
   }
 });
-void Native.addListener("foregroundLost", () => void stopVoice(true, true).catch(() => undefined));
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden && (running || connecting)) void stopVoice(true, true).catch(() => undefined);
+void Native.addListener("foregroundReady", () => {
+  suspended = false;
+  // The active service owns this socket even across an Activity resume.
+  if (voiceCall.phase === "active") return;
+  void (voiceCall.ending ?? Promise.resolve()).then(reconnectThread).catch(showError);
 });
 
 if (!Capacitor.isNativePlatform()) enrollment.textContent = "Install the Android app to enroll.";

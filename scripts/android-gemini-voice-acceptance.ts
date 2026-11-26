@@ -391,12 +391,11 @@ try {
             socket,
             `(() => {
               const teardown = window.overseerAndroidAcceptanceTeardown;
-              return document.querySelector("#connection")?.textContent === "Offline" &&
+              return document.querySelector("#connection")?.textContent === "Thread connected" &&
                 document.querySelector("#activity")?.textContent === "Ready" &&
                 teardown?.hookRemoved === true && teardown.timerStopped === true &&
                 teardown.trackEnded === true && teardown.contextClosed === true &&
-                teardown.providerClosed === true && teardown.controlQueueDrained === true &&
-                teardown.controlDisconnected === true;
+                teardown.providerClosed === true && teardown.controlQueueDrained === true;
             })()`,
           ),
         );

@@ -41,8 +41,12 @@ export class VoiceStartupFence {
     this.#generation += 1;
   }
 
+  isCurrent(generation: number): boolean {
+    return generation === this.#generation;
+  }
+
   assertCurrent(generation: number): void {
-    if (generation !== this.#generation) throw new Error("Voice startup was cancelled");
+    if (!this.isCurrent(generation)) throw new Error("Voice startup was cancelled");
   }
 }
 

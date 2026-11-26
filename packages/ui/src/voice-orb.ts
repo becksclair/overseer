@@ -24,6 +24,33 @@ export interface VoiceOrbAudioBands {
   overall: number;
 }
 
+const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+
+export function readVoiceOrbBands(analyser: AnalyserNode | undefined): VoiceOrbAudioBands {
+  if (!analyser) return { low: 0, mid: 0, high: 0, overall: 0 };
+  let values = analyserBuffers.get(analyser);
+  if (!values || values.length !== analyser.frequencyBinCount) {
+    values = new Uint8Array(analyser.frequencyBinCount);
+    analyserBuffers.set(analyser, values);
+  }
+  analyser.getByteFrequencyData(values);
+  const average = (from: number, to: number) => {
+    let total = 0;
+    const end = Math.min(values.length, Math.max(from + 1, to));
+    for (let index = from; index < end; index += 1) total += values[index] ?? 0;
+    return total / Math.max(1, end - from) / 255;
+  };
+  const bin = (hz: number) =>
+    Math.max(
+      0,
+      Math.min(values.length, Math.round((hz * analyser.fftSize) / analyser.context.sampleRate)),
+    );
+  const low = average(bin(40), bin(250));
+  const mid = average(bin(250), bin(2_000));
+  const high = average(bin(2_000), bin(8_000));
+  return { low, mid, high, overall: Math.max(low, mid, high) };
+}
+
 const VERTEX_SHADER = CODEX_VERTEX_SHADER;
 const FRAGMENT_SHADER = CODEX_FRAGMENT_SHADER;
 

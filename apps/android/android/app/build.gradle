@@ -78,6 +78,9 @@ def releaseSigning = releaseTaskRequested && signingPropertiesPath
 android {
     namespace = "com.heliasar.overseer"
     compileSdk = rootProject.ext.compileSdkVersion
+    compileOptions {
+        coreLibraryDesugaringEnabled true
+    }
     buildFeatures {
         buildConfig = true
     }
@@ -115,12 +118,18 @@ android {
             resValue "string", "package_name", "com.heliasar.overseer.dev"
             resValue "string", "custom_url_scheme", "com.heliasar.overseer.dev"
         }
+        arm64Debug {
+            initWith debug
+            matchingFallbacks = ['debug']
+            ndk { abiFilters 'arm64-v8a' }
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
     }
+    sourceSets.arm64Debug.manifest.srcFile 'src/debug/AndroidManifest.xml'
 }
 
 androidComponents {
@@ -174,6 +183,7 @@ repositories {
 }
 
 dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
@@ -181,6 +191,7 @@ dependencies {
     implementation project(':capacitor-android')
     implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
     implementation 'com.squareup.okhttp3:okhttp:5.3.0'
+    implementation 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.09'
     testImplementation "junit:junit:$junitVersion"
     testImplementation 'org.json:json:20251224'
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"

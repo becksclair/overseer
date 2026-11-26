@@ -23,6 +23,7 @@ import {
 } from "./development-renderer-url.ts";
 import { installCloseToTray } from "./desktop-window-lifecycle.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
+import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
@@ -31,6 +32,7 @@ import {
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
 import {
+  OPENAI_WEBRTC_DATA_CHANNEL_ID,
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryReceipt,
@@ -41,6 +43,9 @@ import {
 delete process.env.OPENAI_API_KEY;
 
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+const fieldTrials = app.commandLine.getSwitchValue("force-fieldtrials");
+const warpTrials = withWebRtcWarpTrials(fieldTrials);
+if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
 const controlSockets = new Map();
 const geminiContextStage = new GeminiContextSnapshotStage();
@@ -457,6 +462,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       headers: {
         Authorization: `Bearer ${token}`,
         "X-Client-Id": bootstrap.clientId,
+        ...(bootstrap.provider === "openai"
+          ? { "X-Overseer-OpenAI-Dcid": String(OPENAI_WEBRTC_DATA_CHANNEL_ID) }
+          : {}),
       },
       handshakeTimeout: 8_000,
       maxPayload: 512 * 1024,
@@ -554,6 +562,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         connectionEpoch: message.connectionEpoch,
         livePersona: message.livePersona,
       };
+      record.openaiDataChannelId = message.openaiDataChannelId;
       geminiCoordinator.controlConnected(
         event.sender.id,
         message.sessionId,
@@ -906,13 +915,18 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
   });
 });
 
-ipcMain.handle("openai-create-call", async (event, sdp) => {
+ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
   const token = controlToken();
   const record = controlSockets.get(event.sender.id);
   if (!token || !record?.identity || record.socket.readyState !== WebSocketClient.OPEN)
     return { available: false, reason: "control session is not ready" };
   if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > 1_000_000)
     return { available: false, reason: "invalid SDP offer" };
+  if (
+    dcid !== record.openaiDataChannelId ||
+    (dcid !== undefined && dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID)
+  )
+    return { available: false, reason: "unexpected OpenAI data channel ID" };
   let response;
   try {
     response = await fetch(controlHttpUrl(), {
@@ -921,7 +935,7 @@ ipcMain.handle("openai-create-call", async (event, sdp) => {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ ...record.identity, sdp }),
+      body: JSON.stringify({ ...record.identity, sdp, dcid }),
       signal: AbortSignal.timeout(20_000),
     });
   } catch (error) {

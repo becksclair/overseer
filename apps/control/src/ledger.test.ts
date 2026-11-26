@@ -2226,6 +2226,50 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("only the owning Android library includes the current generation's task title and state", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection(
+      "phone",
+      "openai",
+      "android",
+      operatorBinding("phone", "thread"),
+      DEFAULT_VOICE_SETTINGS,
+      "my-device",
+    );
+    const item = () => ledger.sessionCatalogSession("my-device", "phone", true)?.library;
+    expect(item()).toEqual({ state: "ready" });
+    ledger.appendEvent("phone", epoch, accepted("accepted"));
+    ledger.appendEvent("phone", epoch, {
+      eventId: "approval",
+      type: "TaskApprovalRequired",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      payload: { approvalId: "req", prompt: "Allow?" },
+    });
+    expect(item()).toEqual({ title: "Build", state: "approval" });
+    expect(ledger.sessionCatalogPage("my-device", { library: true }).sessions[0]?.library).toEqual(
+      item(),
+    );
+    expect(ledger.sessionCatalogPage("my-device", {}).sessions[0]?.library).toBeUndefined();
+    expect(ledger.sessionCatalogSession("other-device", "phone", true)).toBeNull();
+    ledger.appendEvent("phone", epoch, {
+      eventId: "done",
+      type: "TaskCompleted",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      payload: { summary: "Finished" },
+    });
+    expect(item()?.state).toBe("completed");
+    ledger.commitSessionReset(
+      resetCommand(epoch, { sessionId: "phone", source: "android" }),
+      operatorBinding("phone", "next", 2, 2),
+    );
+    expect(item()).toEqual({ state: "ready" });
+    ledger.close();
+  });
+
   test("uses the composite device/order index for strict keyset catalog pages", () => {
     const ledger = new Ledger(":memory:");
     const plan = ledger.database

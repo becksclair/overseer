@@ -36,6 +36,7 @@ interface Window {
   overseer: {
     createCall(
       sdp: string,
+      dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
     voice: {

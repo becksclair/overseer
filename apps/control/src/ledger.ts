@@ -2118,7 +2118,7 @@ export class Ledger {
 
   sessionCatalogPage(
     androidDeviceId: string | undefined,
-    options: { limit?: number; after?: SessionCatalogCursor | null },
+    options: { limit?: number; after?: SessionCatalogCursor | null; library?: boolean },
   ): SessionCatalogPage {
     const limit = options.limit ?? SESSION_CATALOG_DEFAULT_LIMIT;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SESSION_CATALOG_MAX_LIMIT)
@@ -2150,7 +2150,10 @@ export class Ledger {
       .all(...params);
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const sessions = this.decorateSessionCatalogRows(pageRows);
+    const sessions = this.decorateSessionCatalogRows(
+      pageRows,
+      Boolean(androidDeviceId && options.library),
+    );
     const last = pageRows.at(-1);
     return sessionCatalogPageSchema.parse({
       sessions,
@@ -2169,6 +2172,7 @@ export class Ledger {
   sessionCatalogSession(
     androidDeviceId: string | undefined,
     sessionId: string,
+    library = false,
   ): SessionCatalogItem | null {
     const scope =
       androidDeviceId === undefined ? "s.android_device_id IS NULL" : "s.android_device_id = ?";
@@ -2188,7 +2192,9 @@ export class Ledger {
         LIMIT 1
       `)
       .get(...params);
-    return row ? (this.decorateSessionCatalogRows([row])[0] ?? null) : null;
+    return row
+      ? (this.decorateSessionCatalogRows([row], Boolean(androidDeviceId && library))[0] ?? null)
+      : null;
   }
 
   sessionCatalogStatus(androidDeviceId: string | undefined): SessionCatalogStatus {
@@ -2281,10 +2287,62 @@ export class Ledger {
     return row !== null;
   }
 
-  private decorateSessionCatalogRows(rows: SessionCatalogRow[]): SessionCatalogItem[] {
+  // Only the enrolled phone's opt-in library view includes a task title. Stay within the
+  // current reset generation and restrict both lookups to the already-authorized page.
+  private androidLibrarySummaries(ids: string[]) {
+    type Summary = NonNullable<SessionCatalogItem["library"]>;
+    const rows = this.database
+      .query<
+        {
+          session_id: string;
+          title: string | null;
+          state: Summary["state"] | null;
+        },
+        string[]
+      >(`
+      SELECT b.voice_session_id AS session_id,
+        (SELECT substr(coalesce(nullif(json_extract(e.envelope_json, '$.payload.title'), ''),
+                        json_extract(e.envelope_json, '$.payload.submission.text')), 1, 120)
+         FROM session_events e WHERE e.session_id = b.voice_session_id
+           AND e.sequence > b.context_start_sequence AND e.event_type = 'TaskAccepted'
+         ORDER BY e.sequence LIMIT 1) AS title,
+        (SELECT CASE
+           WHEN e.event_type IN ('TaskQuestion','TaskApprovalRequired') AND EXISTS (
+             SELECT 1 FROM operator_actions a WHERE a.session_id = e.session_id
+               AND a.task_id = json_extract(e.envelope_json, '$.taskId')
+               AND a.request_id = coalesce(json_extract(e.envelope_json, '$.payload.questionId'),
+                                           json_extract(e.envelope_json, '$.payload.approvalId'))
+               AND a.state IN ('pending','dispatching','completed')) THEN 'working'
+           WHEN e.event_type = 'TaskQuestion' THEN 'question'
+           WHEN e.event_type = 'TaskApprovalRequired' THEN 'approval'
+           WHEN e.event_type = 'TaskCompleted' THEN 'completed'
+           WHEN e.event_type = 'TaskFailed' THEN 'failed'
+           WHEN e.event_type = 'TaskCancelled' THEN 'cancelled'
+           ELSE 'working' END
+         FROM session_events e WHERE e.session_id = b.voice_session_id
+           AND e.sequence > b.context_start_sequence AND e.event_type IN
+           ('TaskAccepted','TaskProgress','TaskQuestion','TaskApprovalRequired','TaskCompleted','TaskFailed','TaskCancelled')
+         ORDER BY e.sequence DESC LIMIT 1) AS state
+      FROM operator_thread_bindings b WHERE b.status = 'active'
+        AND b.voice_session_id IN (${ids.map(() => "?").join(",")})
+    `)
+      .all(...ids);
+    const summaries = new Map<string, Summary>();
+    for (const row of rows) {
+      const title = truncateUtf8(row.title?.replace(/\s+/gu, " ").trim() ?? "", 120);
+      summaries.set(row.session_id, { ...(title ? { title } : {}), state: row.state ?? "ready" });
+    }
+    return summaries;
+  }
+
+  private decorateSessionCatalogRows(
+    rows: SessionCatalogRow[],
+    library: boolean,
+  ): SessionCatalogItem[] {
     if (rows.length === 0) return [];
     const ids = rows.map((row) => row.session_id);
     const placeholders = ids.map(() => "?").join(",");
+    const summaries = library ? this.androidLibrarySummaries(ids) : undefined;
     const deletionRows = this.database
       .query<SessionCatalogDeletionRow, string[]>(`
         SELECT ds.session_id, d.deletion_operation_id, d.scope, d.target_session_id,
@@ -2348,6 +2406,7 @@ export class Ledger {
         contextEpoch: row.context_epoch,
         contextStartSequence: row.context_start_sequence,
         hasOutstandingWork: deletion ? false : blocked.has(row.session_id),
+        ...(summaries && !deletion ? { library: summaries.get(row.session_id) } : {}),
         persona: {
           id: row.persona_id,
           revision: row.persona_revision,

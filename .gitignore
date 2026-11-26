@@ -11,3 +11,4 @@ apps/android/android/app/src/main/assets/capacitor.config.json
 apps/android/android/app/src/main/assets/capacitor.plugins.json
 *.log
 *.tsbuildinfo
+__pycache__/

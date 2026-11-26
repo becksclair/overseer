@@ -60,7 +60,7 @@ describe("Android light theme", () => {
   test("enhances every provider select with the shared shadcn control", async () => {
     const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(html.match(/<select\b/g)).toHaveLength(1);
+    expect(html).toContain('<select id="new-provider">');
     expect(source).toContain('from "@overseer/ui/select-enhancer"');
     expect(source).toContain("enhanceNativeSelects(document)");
     expect(androidCss).not.toContain("appearance: none");

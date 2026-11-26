@@ -7,6 +7,7 @@ import type {
 } from "@overseer/provider-openai";
 import {
   GEMINI_CONTROL_LIMITS,
+  type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type CommandEnvelope,
   type CoordinatorWorkerReport,
   type ContextSnapshot,
@@ -25,7 +26,7 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { idleAbortEventId } from "@overseer/t3-operator";
+import { idleAbortEventId, T3McpError } from "@overseer/t3-operator";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -37,6 +38,7 @@ import {
 } from "./ledger.ts";
 import {
   createControlService,
+  ResumeUnavailableError,
   type ControlServiceOptions,
   type PreparedSession,
   type SessionBootstrap,
@@ -158,6 +160,7 @@ export type OperatorRuntimeOptions = Omit<
     createCall(input: {
       voiceSessionId: string;
       sdp: string;
+      dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
       settings?: VoiceSettings;
       persona: { effectiveLiveInstructions: string; voice: string };
       contextSnapshot: ContextSnapshot;
@@ -527,6 +530,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: string;
       owner: "desktop" | "android";
       state: "ready" | "closed";
+      pendingMediaReplacement?: boolean;
     }
   >();
   const closedOpenAiCalls = new Map<
@@ -757,7 +761,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const persona = ledger.personaSnapshot(session.sessionId);
     if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
       throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
-    const operator = await options.operators.bind(targetFromBinding(binding));
+    const operator = await options.operators
+      .bind(targetFromBinding(binding))
+      .catch((error: unknown) => {
+        if (
+          error instanceof T3McpError &&
+          (error.kind === "ambiguous" ||
+            error.code === "unreachable" ||
+            error.code === "session_expired")
+        )
+          throw new ResumeUnavailableError("The operator is temporarily unavailable", {
+            cause: error,
+          });
+        throw error;
+      });
     return {
       commit() {
         sessionOperators.set(session.sessionId, operator);
@@ -1581,7 +1598,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       createOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, sdp }) => {
+        ? async ({ sessionId, connectionEpoch, sdp, dcid }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
             const binding = ledger.operatorBinding(sessionId);
             if (!binding)
@@ -1599,6 +1616,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const call = await options.openAiRealtime!.createCall({
               voiceSessionId: sessionId,
               sdp,
+              ...(dcid !== undefined ? { dcid } : {}),
               settings: settings.desired,
               persona: {
                 // The persona's own text is frozen with the session. The call rules belong to
@@ -1627,20 +1645,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       endOpenAiCall: options.openAiRealtime
-        ? ({ sessionId, connectionEpoch }) => {
+        ? ({ sessionId, connectionEpoch, reason }) => {
             ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
             const connection = openAiConnections.get(sessionId);
             if (!connection) return { closed: false };
             if (connection.connectionEpoch !== connectionEpoch)
               throw new Error("OpenAI call does not match the current control connection");
-            if (connection.state === "closed") return { closed: false };
+            if (connection.state === "closed") {
+              if (connection.pendingMediaReplacement && !reason) {
+                connection.pendingMediaReplacement = false;
+                settleOnHangup(sessionId);
+              }
+              return { closed: false };
+            }
             connection.state = "closed";
             closedOpenAiCalls.set(connection.providerSessionId, {
               connectionEpoch,
               originEventSequence: ledger.sessionEventSequence(sessionId),
             });
             options.openAiRealtime!.closeCall(sessionId);
-            settleOnHangup(sessionId);
+            connection.pendingMediaReplacement = reason === "media-recovery";
+            if (!connection.pendingMediaReplacement) settleOnHangup(sessionId);
             const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
             if (eligible?.terminalEventSequence) {
               const terminal = ledger
@@ -1661,8 +1686,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const connection = geminiConnections.get(session.sessionId);
           // A terminal Gemini call is immutable. A control reconnect receives a new
           // service epoch, but must not rebase the closed call or replay its callback.
-          if (connection?.state === "closed") return;
-          if (connection) {
+          if (connection && connection.state !== "closed") {
             connection.connectionEpoch = session.connectionEpoch;
             const eligible = ledger.eligibleDelegation(session.sessionId, connection.logicalCallId);
             if (eligible?.terminalEventSequence) {

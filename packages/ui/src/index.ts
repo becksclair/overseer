@@ -26,6 +26,7 @@ export {
 } from "./dropdown-menu.tsx";
 export {
   VoiceOrb,
+  readVoiceOrbBands,
   resolveVoiceOrbState,
   type VoiceOrbActivity,
   type VoiceOrbAudioBands,

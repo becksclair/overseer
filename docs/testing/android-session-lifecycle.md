@@ -4,14 +4,14 @@ Android mirrors the committed desktop Session Library & Lifecycle contract for s
 
 ## User contract
 
-- Explicit Resume selects the exact recorded session and active OpenCode generation.
+- Selecting a saved thread or **Resume last thread** opens the exact T3 binding silently and replays its history. A first typed submission can create a thread. The microphone is requested only when starting voice. Ending voice returns to the open text thread.
 - Confirmed Reset rotates an idle session to a verified empty generation, advances its context boundary, and clears that session's local replay state only after the new binding is published.
 - Confirmed Delete and Delete all freeze every current/prior Reset generation in scope. Success is shown only after every backend generation is verified absent and daemon plus local finalization complete.
 - Failed and indeterminate deletion remain visible and retryable. A transport timeout or disconnect never becomes local success.
 - Durable outstanding work owned by the device disables Reset, Delete, and Delete all in the UI; the ledger independently fences races.
 - Revocation returns the app to enrollment and prevents the credential from resuming or mutating sessions.
 
-The catalog and lifecycle status expose no thread ID, transcript preview, raw provider frame, credential, task payload, or backend error detail. There is no cross-device history, offline queue, background lifecycle work, or automatic deletion retry.
+The default catalog and lifecycle status carry content-free metadata. The authenticated Android library explicitly requests `view=library` to display the first accepted task title and latest task state in the active generation. Reset clears that label. There is no cross-device history, offline queue, background lifecycle work, or automatic deletion retry.
 
 ## Deterministic and device verification
 
@@ -33,3 +33,22 @@ bun run spike:android-lifecycle
 The gate uses an opt-in instrumentation seeder to place one disposable encrypted enrollment in Android Keystore, ADB reverse to a disposable in-memory daemon, and the real native/WebView client. It proves exact Resume; confirmed Reset to generation 2 with an empty backend thread; owning-device outstanding-work blocking; revocation blocking during both initial lifecycle work and retry; an injected indeterminate delete-one with visible Retry; backend-verified and locally finalized delete-one/delete-all; and revocation afterward. Its `finally` cleanup force-stops and clears the app, removes only its allocated ADB forward/reverse mappings, and closes the disposable service and ledger.
 
 The 2026-07-30 physical run passed all semantic assertions with four observed confirmations and zero backend generations remaining. Retained output contains booleans and counts only; no credential, session content, provider payload, transcript, audio, or device identifier is retained.
+
+## Active voice calls
+
+Starting voice in the visible app opens provider media and an Android microphone foreground service. Locking the screen or switching apps keeps that call active. The in-app microphone toggle mutes the current provider's input track. On Android 12 and newer, Audio output lists the communication devices Android currently offers, including connected headsets. Earlier Android versions offer automatic routing and speakerphone.
+
+On Android 13 and newer, the first call offers notification permission. Allow it to get the ongoing notification with **End call**. If notifications are disabled, reopen Overseer to hang up. A transient audio-focus interruption holds input and output. When focus returns, Overseer reopens microphone capture on the same call and restores the user's mute choice. Permanent focus loss, ending from the notification, and dismissing the task stop the call. Activity destruction releases its WebView media and the native provider connection.
+
+To reproduce a phone-call interruption on the QA emulator, start the [voice self-test](android-openai-voice.md) with `--hold`. Start voice in the app, verify a spoken turn, and mute. Use the bound Device panel driver to simulate the interruption.
+
+```sh
+"$OVERSEER_ANDROID_DRIVER" telephony call 2025550147
+"$OVERSEER_ANDROID_DRIVER" telephony accept 2025550147
+"$OVERSEER_ANDROID_DRIVER" telephony cancel 2025550147
+"$OVERSEER_ANDROID_DRIVER" open com.heliasar.overseer.dev --foreground
+```
+
+Confirm the button still says **Unmute microphone**. Unmute and run `bun run android:voice:audio --device "$ANDROID_SERIAL" --active-call --say "Repeat this phrase exactly. Yellow tulips."` Listen to the recording and verify the words. End voice and press Enter in the self-test terminal to clean up.
+
+To verify on a physical phone, start a call on earbuds, lock the screen and complete another spoken turn. Switch to the speaker, unplug or disconnect the headset, and confirm the active route. Mute, interrupt the call with another audio app, and return. Verify that mute still holds, then unmute and speak. End the call from the notification with the phone locked. Confirm the notification and microphone indicator clear and that the same thread opens silently afterward. Emulator microphone/speaker tests cover the virtual audio path; radio, headset hardware and OEM power policy require the phone run.

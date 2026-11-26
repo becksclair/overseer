@@ -201,12 +201,11 @@ async function teardownComplete() {
     await evaluate(`(() => {
       const value = window.overseerAndroidAcceptanceTeardown;
       return !window.overseerAndroidAcceptance &&
-        document.querySelector("#connection")?.textContent === "Offline" &&
+        document.querySelector("#connection")?.textContent === "Thread connected" &&
         document.querySelector("#activity")?.textContent === "Ready" &&
         value?.hookRemoved === true && value.timerStopped === true &&
         value.trackEnded === true && value.contextClosed === true &&
-        value.providerClosed === true && value.controlQueueDrained === true &&
-        value.controlDisconnected === true;
+        value.providerClosed === true && value.controlQueueDrained === true;
     })()`),
   );
 }
@@ -315,22 +314,18 @@ try {
   const initialCommunicationRoute = await readAndroidCommunicationRoute(adb);
 
   await adb("shell", "input", "keyevent", "KEYCODE_HOME");
-  await waitFor(
-    `(() => {
-      const value = window.overseerAndroidAcceptanceTeardown;
-      return !window.overseerAndroidAcceptance &&
-        document.querySelector("#connection")?.textContent === "Offline" &&
-        document.querySelector("#activity")?.textContent === "Ready" &&
-        value?.hookRemoved === true && value.timerStopped === true &&
-        value.trackEnded === true && value.contextClosed === true &&
-        value.providerClosed === true && value.controlQueueDrained === true &&
-        value.controlDisconnected === true;
-    })()`,
-    "Background voice teardown",
-    15_000,
-  );
+  await Bun.sleep(1_500);
   await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
-  await waitFor('document.querySelector("#connection")?.textContent === "Offline"', "Foreground");
+  await waitFor(
+    'window.overseerAndroidAcceptance && document.querySelector("#voice-toggle")?.textContent === "End voice"',
+    "Active call after foreground return",
+  );
+  await evaluate('document.querySelector("#voice-toggle")?.click()');
+  await waitFor(
+    'document.querySelector("#connection")?.textContent === "Thread connected"',
+    "Return to text",
+  );
+  if (!(await teardownComplete())) throw new Error("Gemini media survived hangup");
   await waitFor(
     `(() => {
       const row = [...document.querySelectorAll(".session-item")]
@@ -349,6 +344,11 @@ try {
       throw new Error("Exact resume is unavailable");
     resume.click();
   })()`);
+  await waitFor(
+    'document.querySelector("#connection")?.textContent === "Thread connected"',
+    "Silent resume",
+  );
+  await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     'window.overseerAndroidAcceptance?.states.includes("listening")',
     "Resumed Gemini host",

@@ -2,31 +2,65 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
 public class NativeCallbackStateTest {
     @Test
-    public void reconnectAdvancesTeardownFenceAndPermitsTheNextCall() {
+    public void replacementNeedsAConfirmedTeardownAndKeepsALogicalHangupFence() {
         NativeCallbackState<String> state = new NativeCallbackState<>();
-        assertTrue(state.claimActiveCall("session-a", 1));
-        state.advanceActiveCallEpoch("session-a", 2);
-        assertTrue(state.isActiveCall("session-a", 2));
-        assertFalse(state.isActiveCall("session-a", 1));
+        NativeCallbackState.Owner owner = state.claimActiveCall("thread", 1, "service");
+        assertNotNull(owner);
+        assertNull(state.claimReplacement("thread", 1, "service"));
+        state.authorizeReplacement(owner);
+        assertNull(state.claimReplacement("thread", 1, "different-service"));
+        state.advanceActiveCallEpoch("thread", 2);
+        assertNull(state.claimReplacement("thread", 1, "service"));
+        assertSame(owner, state.claimReplacement("thread", 2, "service"));
+        assertNull(state.claimReplacement("thread", 2, "service"));
 
-        state.releaseActiveCall("session-a", 2);
-        assertTrue(state.claimActiveCall("session-b", 1));
+        // A lost POST response allows another confirmed DELETE, never a blind second POST.
+        state.authorizeReplacement(owner);
+        state.authorizeReplacement(owner);
+        assertNull(state.claimActiveCall("thread", 2, "service"));
+        assertEquals(new NativeCallbackState.ActiveCall("thread", 2), state.detachActiveCall());
+        assertNotNull(state.claimActiveCall("thread", 2, "new"));
+        assertNull(state.claimReplacement("thread", 2, "service"));
     }
 
     @Test
-    public void staleCallbackCannotAdvanceOrReleaseANewerCall() {
+    public void postingCallCanReleaseItsOwnRebasedClaim() {
         NativeCallbackState<String> state = new NativeCallbackState<>();
-        assertTrue(state.claimActiveCall("session-a", 3));
+        NativeCallbackState.Owner posting = state.claimActiveCall("thread", 7, "service");
+        state.advanceActiveCallEpoch("thread", 8);
+        assertSame(posting, state.ownedCall("thread", 7, "service"));
+        assertEquals(new NativeCallbackState.ActiveCall("thread", 8), state.current(posting));
+        state.releaseActiveCall(posting);
+        NativeCallbackState.Owner next = state.claimActiveCall("thread", 8, "next-service");
+        assertNotNull("failed signaling must release its rebased claim", next);
+        state.releaseActiveCall(posting);
+        assertNull(state.current(posting));
+        assertNull(state.ownedCall("thread", 8, "service"));
+        assertNull(state.ownedCall("thread", 8, null));
+        assertSame(next, state.ownedCall("thread", 8, "next-service"));
+    }
+
+    @Test
+    public void legacyTeardownRequiresTheCurrentEpoch() {
+        NativeCallbackState<String> state = new NativeCallbackState<>();
+        NativeCallbackState.Owner owner = state.claimActiveCall("session-a", 3, null);
         state.advanceActiveCallEpoch("other-session", 9);
-        state.releaseActiveCall("session-a", 2);
-        assertTrue(state.isActiveCall("session-a", 3));
+        assertNull(state.ownedCall("session-a", 2, null));
+        assertSame(owner, state.ownedCall("session-a", 3, null));
+        state.advanceActiveCallEpoch("session-a", 4);
+        assertNull(state.ownedCall("session-a", 3, null));
+        assertSame(owner, state.ownedCall("session-a", 4, null));
+        state.releaseActiveCall(owner);
+        assertNotNull(state.claimActiveCall("session-b", 1, null));
     }
 
     @Test
@@ -48,13 +82,13 @@ public class NativeCallbackStateTest {
     @Test
     public void foregroundCleanupDetachesTheReconnectEpochBeforeTransportFailure() {
         NativeCallbackState<String> state = new NativeCallbackState<>();
-        assertTrue(state.claimActiveCall("session-a", 1));
+        assertNotNull(state.claimActiveCall("session-a", 1, null));
         state.advanceActiveCallEpoch("session-a", 4);
         assertEquals(
             new NativeCallbackState.ActiveCall("session-a", 4),
             state.detachActiveCall()
         );
         assertNull(state.detachActiveCall());
-        assertTrue(state.claimActiveCall("session-b", 1));
+        assertNotNull(state.claimActiveCall("session-b", 1, null));
     }
 }

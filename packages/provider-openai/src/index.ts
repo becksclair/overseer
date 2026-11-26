@@ -13,6 +13,7 @@
  */
 import {
   contextSnapshotSchema,
+  type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -24,6 +25,7 @@ import {
   type TurnClassifier,
 } from "./intent.ts";
 
+export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
   createAnswerPicker,
   createBackgroundJudge,
@@ -312,6 +314,7 @@ export class OpenAiLiveGateway {
   async createCall(input: {
     voiceSessionId: string;
     sdp: string;
+    dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
     settings?: VoiceSettings;
     persona: { effectiveLiveInstructions: string; voice: string };
     contextSnapshot?: ContextSnapshot;
@@ -388,7 +391,11 @@ export class OpenAiLiveGateway {
             ],
             ...(this.opts.recordCalls ? { store: true } : {}),
           },
-          transport: { type: "webrtc", sdp: input.sdp },
+          transport: {
+            type: "webrtc",
+            sdp: input.sdp,
+            ...(input.dcid !== undefined ? { dcid: input.dcid } : {}),
+          },
         }),
       });
       if (!response.ok) {
