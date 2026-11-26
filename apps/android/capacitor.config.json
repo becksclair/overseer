@@ -1,0 +1,6 @@
+{
+  "appId": "com.heliasar.overseer",
+  "appName": "Overseer",
+  "webDir": "dist",
+  "loggingBehavior": "none"
+}

@@ -7,7 +7,7 @@
     "./migration": "./src/migration.ts"
   },
   "scripts": {
-    "build": "../../node_modules/@typescript/native/bin/tsc -b",
-    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
   }
 }

@@ -236,7 +236,7 @@ describe("OpenCode operator", () => {
     expect(calls).toEqual(["delete:s1", "get:s1"]);
   });
 
-  test("accepts the pinned 1.18.10 structured session-not-found error", async () => {
+  test("accepts a structured session-not-found error", async () => {
     const client = fakeClient();
     client.session.delete = async () => ({ data: true });
     client.session.get = async () => ({

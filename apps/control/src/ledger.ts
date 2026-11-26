@@ -702,6 +702,23 @@ function withoutRealtimeAudio<T extends object>(stored: T): T {
   return { ...stored, realtime: rest };
 }
 
+function stripStoredRealtimeAudio(json: string): string {
+  const stored = JSON.parse(json) as Record<string, unknown>;
+  const stripped = withoutRealtimeAudio(stored);
+  return stripped === stored ? json : JSON.stringify(stripped);
+}
+
+function upgradeLegacyOperatorSettings(json: string): VoiceSettings | undefined {
+  const stored = JSON.parse(json) as { schema_version?: number; operator?: unknown };
+  if (stored.schema_version === SETTINGS_SCHEMA_VERSION) return undefined;
+  const effort = (stored.operator as { thinking_effort?: unknown } | undefined)?.thinking_effort;
+  return voiceSettingsSchema.parse({
+    ...withoutRealtimeAudio(stored),
+    schema_version: SETTINGS_SCHEMA_VERSION,
+    operator: operatorSettingsFromLegacyEffort(effort),
+  });
+}
+
 function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
@@ -920,11 +937,6 @@ export class Ledger {
    */
   private migrateRemovedRealtimeAudio(): void {
     this.transaction(() => {
-      const strip = (json: string): string => {
-        const stored = JSON.parse(json) as Record<string, unknown>;
-        const stripped = withoutRealtimeAudio(stored);
-        return stripped === stored ? json : JSON.stringify(stripped);
-      };
       const defaults = this.database
         .query<{ settings_json: string }, []>(
           "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
@@ -933,7 +945,7 @@ export class Ledger {
       if (defaults)
         this.database
           .query("UPDATE voice_settings_defaults SET settings_json = ? WHERE singleton = 1")
-          .run(strip(defaults.settings_json));
+          .run(stripStoredRealtimeAudio(defaults.settings_json));
       const sessions = this.database
         .query<
           { session_id: string; apply_state: string; desired_json: string; applied_json: string },
@@ -941,8 +953,8 @@ export class Ledger {
         >("SELECT session_id, apply_state, desired_json, applied_json FROM voice_session_settings")
         .all();
       for (const row of sessions) {
-        const desired = strip(row.desired_json);
-        const applied = strip(row.applied_json);
+        const desired = stripStoredRealtimeAudio(row.desired_json);
+        const applied = stripStoredRealtimeAudio(row.applied_json);
         this.database
           .query(
             "UPDATE voice_session_settings SET desired_json = ?, applied_json = ? WHERE session_id = ?",
@@ -998,23 +1010,14 @@ export class Ledger {
   /** Settings v2 named an OpenCode thinking effort; v3 selects a T3 provider instance and model. */
   private migrateT3OperatorSettings(): void {
     this.transaction(() => {
-      const upgrade = (json: string): VoiceSettings | undefined => {
-        const stored = JSON.parse(json) as { schema_version?: number; operator?: unknown };
-        if (stored.schema_version === SETTINGS_SCHEMA_VERSION) return undefined;
-        const effort = (stored.operator as { thinking_effort?: unknown } | undefined)
-          ?.thinking_effort;
-        return voiceSettingsSchema.parse({
-          ...withoutRealtimeAudio(stored),
-          schema_version: SETTINGS_SCHEMA_VERSION,
-          operator: operatorSettingsFromLegacyEffort(effort),
-        });
-      };
       const defaults = this.database
         .query<{ settings_json: string }, []>(
           "SELECT settings_json FROM voice_settings_defaults WHERE singleton = 1",
         )
         .get();
-      const upgradedDefaults = defaults ? upgrade(defaults.settings_json) : undefined;
+      const upgradedDefaults = defaults
+        ? upgradeLegacyOperatorSettings(defaults.settings_json)
+        : undefined;
       if (upgradedDefaults)
         this.database
           .query(
@@ -1027,8 +1030,8 @@ export class Ledger {
         )
         .all();
       for (const row of sessions) {
-        const desired = upgrade(row.desired_json);
-        const applied = upgrade(row.applied_json);
+        const desired = upgradeLegacyOperatorSettings(row.desired_json);
+        const applied = upgradeLegacyOperatorSettings(row.applied_json);
         if (!desired && !applied) continue;
         this.database
           .query(

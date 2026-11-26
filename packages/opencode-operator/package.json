@@ -4,12 +4,12 @@
   "type": "module",
   "exports": "./src/index.ts",
   "scripts": {
-    "build": "../../node_modules/@typescript/native/bin/tsc -b",
-    "typecheck": "../../node_modules/@typescript/native/bin/tsc -b"
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@opencode-ai/sdk": "1.18.10",
+    "@opencode-ai/sdk": "1.19.6",
     "@overseer/protocol": "workspace:*",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   }
 }

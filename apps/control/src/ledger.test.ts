@@ -74,6 +74,17 @@ function operatorBinding(
   } as const;
 }
 
+function createVoiceLedger() {
+  const ledger = new Ledger(":memory:");
+  const epoch = ledger.startSessionConnection(
+    "voice-1",
+    "openai",
+    "desktop",
+    operatorBinding("voice-1", "opencode-1"),
+  );
+  return { ledger, epoch };
+}
+
 function resetCommand(
   connectionEpoch: number,
   overrides: Record<string, unknown> = {},
@@ -2042,10 +2053,9 @@ describe("SQLite ledger", () => {
     const nextEpoch = ledger.resumeSessionConnection("session-1", "openai", "desktop");
     expect(() => ledger.voiceUpdateProjection(request)).toThrow("Stale connection epoch");
     const resumed = ledger.voiceUpdateProjection({ ...request, connectionEpoch: nextEpoch });
-    expect(resumed.updates.map(({ connectionEpoch: _, ...update }) => update)).toEqual(
-      first.updates.map(({ connectionEpoch: _, ...update }) => update),
-    );
-    expect(resumed.updates.every((update) => update.connectionEpoch === nextEpoch)).toBeTrue();
+    expect(resumed.updates).toHaveLength(first.updates.length);
+    for (const [index, update] of first.updates.entries())
+      expect(resumed.updates[index]).toEqual({ ...update, connectionEpoch: nextEpoch });
     const cursor = resumed.updates[8]!.sourceSequence;
     const tail = ledger.voiceUpdateProjection({
       ...request,
@@ -2503,18 +2513,8 @@ describe("SQLite ledger", () => {
   });
 
   test("fails Reset closed for stale identity and every durable outstanding action", () => {
-    const createLedger = () => {
-      const ledger = new Ledger(":memory:");
-      const epoch = ledger.startSessionConnection(
-        "voice-1",
-        "openai",
-        "desktop",
-        operatorBinding("voice-1", "opencode-1"),
-      );
-      return { ledger, epoch };
-    };
     {
-      const { ledger, epoch } = createLedger();
+      const { ledger, epoch } = createVoiceLedger();
       expect(() =>
         ledger.commitSessionReset(
           resetCommand(epoch, {
@@ -2536,7 +2536,7 @@ describe("SQLite ledger", () => {
       ledger.close();
     }
     {
-      const { ledger, epoch } = createLedger();
+      const { ledger, epoch } = createVoiceLedger();
       ledger.commitCommand(
         command(epoch, {
           sessionId: "voice-1",
@@ -2563,7 +2563,7 @@ describe("SQLite ledger", () => {
       ledger.close();
     }
     {
-      const { ledger, epoch } = createLedger();
+      const { ledger, epoch } = createVoiceLedger();
       ledger.database
         .query(
           "UPDATE voice_session_settings SET desired_revision = 2, apply_state = 'pending' WHERE session_id = ?",

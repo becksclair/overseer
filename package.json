@@ -16,7 +16,7 @@
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
     "lint": "oxlint -c .oxlintrc.json .",
     "lint:fix": "oxlint -c .oxlintrc.json --fix .",
-    "typecheck": "node_modules/@typescript/native/bin/tsc -b",
+    "typecheck": "tsc -b",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
     "voice:transcript": "bun run scripts/voice-transcript.ts",
@@ -37,15 +37,14 @@
     "spike:android-gemini-emulator": "OVERSEER_ENABLE_GEMINI=1 bun run scripts/android-gemini-emulator-voice-acceptance.ts"
   },
   "devDependencies": {
-    "@opencode-ai/sdk": "1.18.10",
-    "@types/bun": "1.3.14",
-    "@types/react": "19.2.18",
-    "@types/react-dom": "19.2.4",
-    "@typescript/native": "npm:typescript@7.0.2",
-    "oxfmt": "0.60.0",
-    "oxlint": "1.75.0",
-    "playwright-core": "1.62.0",
-    "typescript": "6.0.3"
+    "@opencode-ai/sdk": "1.19.6",
+    "@types/bun": "1.4.4",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "oxfmt": "0.79.0",
+    "oxlint": "1.94.0",
+    "playwright-core": "1.65.1",
+    "typescript": "7.0.2"
   },
-  "packageManager": "bun@1.3.14"
+  "packageManager": "bun@1.4.5"
 }

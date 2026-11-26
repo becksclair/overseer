@@ -657,6 +657,9 @@ export class OpenAiLiveGateway {
         failed(signal.reason);
         socket?.close();
       };
+      const message = (event: any) => {
+        if (state === "open") handlers.message?.(event);
+      };
       signal.addEventListener("abort", aborted, { once: true });
       const factory = this.opts.socketFactory ?? defaultSocketFactory;
       factory(
@@ -680,9 +683,6 @@ export class OpenAiLiveGateway {
           const close = () => {
             if (state === "opening") failed(new Error("sideband unavailable"));
             else if (state === "open") handlers.close?.(created);
-          };
-          const message = (event: any) => {
-            if (state === "open") handlers.message?.(event);
           };
           if (created.on) {
             created.on("open", open);
