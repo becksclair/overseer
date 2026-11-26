@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import type { GeminiControlClientMessage } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns, GeminiLiveRuntime } from "./live-runtime.ts";
 import type {
@@ -53,7 +54,7 @@ function harness() {
   return { runtime, sockets, control };
 }
 
-describe("GeminiLiveRuntime", () => {
+describe.skipIf(!geminiEnabled(process.env))("GeminiLiveRuntime", () => {
   test("maps only finalized snapshot dialogue into chronological native Gemini roles", () => {
     expect(
       contextSnapshotToGeminiTurns({

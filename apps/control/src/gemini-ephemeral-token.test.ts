@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import {
   ANDROID_GEMINI_MODEL,
   createGeminiEphemeralTokenIssuer,
   GEMINI_EPHEMERAL_ENDPOINT,
 } from "./gemini-ephemeral-token.ts";
 
-describe("Gemini ephemeral token issuer", () => {
+describe.skipIf(!geminiEnabled(process.env))("Gemini ephemeral token issuer", () => {
   test("mints one-use setup-constrained tokens without returning the durable key", async () => {
     let captured: { url?: string; init?: RequestInit } = {};
     const issue = createGeminiEphemeralTokenIssuer({

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import { GeminiTurnAssembler, type GeminiTurnEvent } from "./turn-assembler.ts";
 
-describe("GeminiTurnAssembler", () => {
+describe.skipIf(!geminiEnabled(process.env))("GeminiTurnAssembler", () => {
   test("assembles independently delivered events without relying on arrival order", () => {
     const events: GeminiTurnEvent[] = [
       { kind: "server-content", turn: "t1", text: "Paris", complete: true },

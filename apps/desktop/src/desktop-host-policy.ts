@@ -1,3 +1,4 @@
+import { settingsCapabilitiesSchema } from "@overseer/protocol";
 import { DEFAULT_GEMINI_LIVE_MODEL } from "./gemini-main-host.ts";
 
 export type VoiceProviderConfiguration =
@@ -29,6 +30,32 @@ export function resolveVoiceProviderConfiguration(
   if (provider === "openai") return { provider, available: true };
   const configuration = resolveGeminiProviderConfiguration(environment);
   return { provider, ...configuration };
+}
+
+export type PublicVoiceProvider =
+  | { provider: "openai"; available: true }
+  | { provider: "gemini"; available: true; model: string }
+  | { provider: "gemini"; available: false; reason: string };
+
+/**
+ * A desktop configured for Gemini uses it only when overseerd lists Gemini among its realtime
+ * providers; otherwise Gemini is reported unavailable rather than silently replaced by OpenAI.
+ */
+export function requireDaemonGemini(
+  configuration: PublicVoiceProvider,
+  capabilities: { available: true; body: unknown } | { available: false; reason: string },
+): PublicVoiceProvider {
+  if (configuration.provider !== "gemini" || !configuration.available) return configuration;
+  if (!capabilities.available)
+    return { provider: "gemini", available: false, reason: capabilities.reason };
+  const parsed = settingsCapabilitiesSchema.safeParse(capabilities.body);
+  if (parsed.success && parsed.data.realtime.providers.some((name) => name === "gemini"))
+    return configuration;
+  return {
+    provider: "gemini",
+    available: false,
+    reason: "Gemini voice is turned off on overseerd (set OVERSEER_ENABLE_GEMINI=1 to turn it on)",
+  };
 }
 
 export function permitsDesktopMedia(

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import {
   GEMINI_LIVE_LIMITS,
   GeminiLiveTransport,
@@ -110,7 +111,7 @@ async function connectReady(testHarness: ReturnType<typeof harness>): Promise<Fa
   return socket!;
 }
 
-describe("GeminiLiveTransport", () => {
+describe.skipIf(!geminiEnabled(process.env))("GeminiLiveTransport", () => {
   test("sends fresh-call history after setup and before announcing readiness", async () => {
     const events: GeminiLiveEvent[] = [];
     const sockets: FakeSocket[] = [];

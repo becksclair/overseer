@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import { GeminiSessionResumption } from "./session-resumption.ts";
 
-describe("GeminiSessionResumption", () => {
+describe.skipIf(!geminiEnabled(process.env))("GeminiSessionResumption", () => {
   test("fails closed before the provider advertises a resumable checkpoint", () => {
     const resumption = new GeminiSessionResumption();
 

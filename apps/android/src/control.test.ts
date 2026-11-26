@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import {
   createAndroidCommand,
   AndroidCommandReceipts,
@@ -9,6 +10,9 @@ import {
   VoiceStartupFence,
   writeSessionCursor,
 } from "./control.ts";
+
+/** Gemini tests run only with OVERSEER_ENABLE_GEMINI=1, the daemon's own switch. */
+const geminiTest = test.skipIf(!geminiEnabled(process.env));
 
 class MemoryStorage {
   readonly values = new Map<string, string>();
@@ -41,7 +45,7 @@ describe("Android control", () => {
     expect(JSON.stringify(value)).not.toContain("credential");
   });
 
-  test("reads fresh Gemini startup delivery from the authenticated session fence", () => {
+  geminiTest("reads fresh Gemini startup delivery from the authenticated session fence", () => {
     expect(
       geminiDeliveryReadRequest(
         {

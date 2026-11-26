@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import {
   GEMINI_CAPTURE_CHUNK_SAMPLES,
   GenerationInFlightGate,
@@ -9,7 +10,7 @@ import {
   pcm16ToFloat,
 } from "./gemini-media.ts";
 
-describe("desktop Gemini media", () => {
+describe.skipIf(!geminiEnabled(process.env))("desktop Gemini media", () => {
   test("encodes and decodes bounded little-endian PCM16", () => {
     const pcm = floatToPcm16(Float32Array.of(-1, -0.5, 0, 0.5, 1));
     expect([...pcm]).toEqual([-32768, -16384, 0, 16384, 32767]);

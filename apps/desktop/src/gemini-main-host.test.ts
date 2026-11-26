@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { geminiEnabled } from "@overseer/protocol";
 import type {
   GeminiClientTurn,
   GeminiLiveSocket,
@@ -85,7 +86,7 @@ async function ready(value: ReturnType<typeof fixture>) {
   return socket as FakeSocket;
 }
 
-describe("DesktopGeminiHost", () => {
+describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
   test("keeps the credential only in the provider URL", () => {
     const url = buildGeminiLiveUrl("a key/with?chars");
     expect(new URL(url).searchParams.get("key")).toBe("a key/with?chars");
