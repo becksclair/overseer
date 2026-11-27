@@ -59,8 +59,13 @@ final class PhoneActions {
             }
             return;
         }
+        if (location != null && !location.current.getAsBoolean()) location.cancel();
         if (location != null && location.id.equals(key)) return;
-        if (location != null || permissionDialog || !canOpenActivity()) {
+        if (location != null || permissionDialog) {
+            finish.accept(unavailable("Another phone location request is in progress."));
+            return;
+        }
+        if (!canOpenActivity()) {
             finish.accept(unavailable("Bring Overseer to the foreground to get your location."));
             return;
         }
@@ -123,7 +128,7 @@ final class PhoneActions {
 
     void permissionResult() {
         permissionDialog = false;
-        permissionReturned = true;
+        permissionReturned = location != null;
         resumeLocationIfReady();
     }
 
@@ -182,10 +187,14 @@ final class PhoneActions {
         }
         void end(JSObject result) {
             if (location != this) return;
+            cancel();
+            if (current.getAsBoolean()) finish.accept(result);
+        }
+        void cancel() {
             location = null;
+            permissionReturned = false;
             main.removeCallbacks(timeout);
             for (CancellationSignal signal : signals) signal.cancel();
-            finish.accept(result);
         }
     }
 }
