@@ -4,13 +4,36 @@
   -webkit-tap-highlight-color: transparent;
   --overseer-titlebar-sky: url("./nightly-sky.svg");
   --ui-radius: 0.7rem;
-  --overseer-voice-cta-bg: linear-gradient(180deg, #d62675 0%, #9f1258 100%);
-  --overseer-voice-cta-bg-hover: linear-gradient(180deg, #df2d7d 0%, #ad1661 100%);
+  --overseer-voice-cta-bg: linear-gradient(
+    180deg,
+    rgb(216 38 122 / 76%) 0%,
+    rgb(172 20 96 / 82%) 100%
+  );
+  --overseer-voice-cta-bg-hover: linear-gradient(
+    180deg,
+    rgb(224 44 128 / 84%) 0%,
+    rgb(180 24 102 / 88%) 100%
+  );
+  --overseer-voice-cta-border: rgb(255 255 255 / 22%);
+  --overseer-voice-cta-border-hover: rgb(255 255 255 / 30%);
   --overseer-voice-cta-fg: #fff9fc;
   --overseer-voice-cta-shadow:
-    0 12px 28px -8px rgb(171 22 104 / 46%), inset 0 1px 0 rgb(255 255 255 / 28%);
-  --overseer-stage-glow-primary: rgb(219 39 119 / 17%);
-  --overseer-stage-glow-secondary: rgb(192 132 252 / 14%);
+    0 10px 26px -10px rgb(168 22 100 / 38%), inset 0 1px 0 rgb(255 255 255 / 22%);
+  --overseer-voice-cta-shadow-hover:
+    0 12px 30px -10px rgb(178 24 106 / 46%), inset 0 1px 0 rgb(255 255 255 / 28%);
+  --overseer-resume-glass-bg: rgb(255 248 254 / 52%);
+  --overseer-resume-glass-bg-hover: rgb(255 250 255 / 66%);
+  --overseer-resume-glass-border: rgb(219 39 119 / 14%);
+  --overseer-resume-glass-shadow:
+    0 6px 18px -10px rgb(138 24 88 / 16%), inset 0 1px 0 rgb(255 255 255 / 55%);
+  --overseer-resume-glass-accent: var(--t3-primary-text);
+  --overseer-stage-glow-primary: rgb(226 42 132 / 24%);
+  --overseer-stage-glow-secondary: rgb(186 122 252 / 20%);
+  --overseer-aurora-primary: rgb(232 46 134 / 42%);
+  --overseer-aurora-primary-soft: rgb(219 39 119 / 10%);
+  --overseer-aurora-secondary: rgb(168 85 247 / 34%);
+  --overseer-aurora-secondary-soft: rgb(192 132 252 / 10%);
+  --overseer-aurora-opacity: 0.92;
   --overseer-glass-pill-bg: rgb(255 255 255 / 14%);
   --overseer-glass-pill-border: rgb(255 255 255 / 24%);
   --overseer-glass-pill-fg: #fff8fc;
@@ -18,14 +41,54 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --overseer-voice-cta-bg: linear-gradient(180deg, #fbd0e8 0%, #f3a8d2 100%);
-    --overseer-voice-cta-bg-hover: linear-gradient(180deg, #fde0f0 0%, #f7b8db 100%);
-    --overseer-voice-cta-fg: #6b0839;
+    --overseer-voice-cta-bg: linear-gradient(
+      180deg,
+      rgb(219 42 128 / 64%) 0%,
+      rgb(158 18 88 / 72%) 100%
+    );
+    --overseer-voice-cta-bg-hover: linear-gradient(
+      180deg,
+      rgb(228 50 136 / 74%) 0%,
+      rgb(168 22 96 / 80%) 100%
+    );
+    --overseer-voice-cta-border: rgb(255 208 234 / 18%);
+    --overseer-voice-cta-border-hover: rgb(255 218 240 / 26%);
+    --overseer-voice-cta-fg: #fff6fb;
     --overseer-voice-cta-shadow:
-      0 12px 28px -8px rgb(219 39 119 / 34%), inset 0 1px 0 rgb(255 255 255 / 36%);
-    --overseer-stage-glow-primary: rgb(219 39 119 / 24%);
-    --overseer-stage-glow-secondary: rgb(147 51 234 / 16%);
+      0 12px 28px -10px rgb(219 39 119 / 38%), inset 0 1px 0 rgb(255 224 242 / 18%);
+    --overseer-voice-cta-shadow-hover:
+      0 14px 32px -10px rgb(219 39 119 / 46%), inset 0 1px 0 rgb(255 232 246 / 24%);
+    --overseer-resume-glass-bg: rgb(44 30 48 / 46%);
+    --overseer-resume-glass-bg-hover: rgb(56 38 62 / 58%);
+    --overseer-resume-glass-border: rgb(251 208 232 / 13%);
+    --overseer-resume-glass-shadow:
+      0 8px 22px -10px rgb(0 0 0 / 42%), inset 0 1px 0 rgb(255 232 246 / 10%);
+    --overseer-resume-glass-accent: #e79bc3;
+    --overseer-stage-glow-primary: rgb(232 46 138 / 30%);
+    --overseer-stage-glow-secondary: rgb(147 51 234 / 22%);
+    --overseer-aurora-primary: rgb(236 52 142 / 46%);
+    --overseer-aurora-primary-soft: rgb(219 39 119 / 12%);
+    --overseer-aurora-secondary: rgb(147 51 234 / 36%);
+    --overseer-aurora-secondary-soft: rgb(168 85 247 / 10%);
     --overseer-sheet-border: rgb(251 208 232 / 12%);
+  }
+}
+
+@keyframes overseer-aurora-primary {
+  0% {
+    transform: translate(-64%, -16%) scale(0.96);
+  }
+  100% {
+    transform: translate(-38%, 6%) scale(1.1);
+  }
+}
+
+@keyframes overseer-aurora-secondary {
+  0% {
+    transform: translate(-26%, 4%) scale(1.06);
+  }
+  100% {
+    transform: translate(-60%, -12%) scale(0.94);
   }
 }
 
