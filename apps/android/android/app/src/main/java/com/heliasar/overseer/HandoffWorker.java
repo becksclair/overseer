@@ -1,0 +1,155 @@
+package com.heliasar.overseer;
+
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ResolveInfo;
+import android.os.Build;
+import androidx.annotation.NonNull;
+import androidx.core.app.NotificationCompat;
+import androidx.work.Constraints;
+import androidx.work.Data;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.OutOfQuotaPolicy;
+import androidx.work.WorkManager;
+import androidx.work.Worker;
+import androidx.work.WorkerParameters;
+import com.google.android.gms.tasks.Tasks;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
+import java.io.IOException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Predicate;
+import okhttp3.OkHttpClient;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class HandoffWorker extends Worker {
+    private static final String DEVICE = "/v1/android/devices/self";
+    private static final String HANDOFFS = DEVICE + "/handoffs";
+    private static final String CHANNEL = "walking_directions";
+    private static final String LIST = "list";
+    private static final String TOKEN = "token";
+    private static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
+        .callTimeout(15, TimeUnit.SECONDS).build();
+
+    public HandoffWorker(@NonNull Context context, @NonNull WorkerParameters params) {
+        super(context, params);
+    }
+
+    static void sync(Context context) {
+        enqueue(context, LIST, false, ExistingWorkPolicy.REPLACE);
+        if (!FirebaseApp.getApps(context).isEmpty()) refreshToken(context);
+    }
+
+    static void refreshToken(Context context) {
+        enqueue(context, TOKEN, false, ExistingWorkPolicy.REPLACE);
+    }
+
+    static void fetch(Context context, String id, boolean urgent) {
+        if (PhoneAction.validId(id)) enqueue(context, id, urgent, ExistingWorkPolicy.KEEP);
+    }
+
+    private static void enqueue(Context context, String operation, boolean urgent, ExistingWorkPolicy policy) {
+        OneTimeWorkRequest.Builder work = new OneTimeWorkRequest.Builder(HandoffWorker.class)
+            .setInputData(new Data.Builder().putString("operation", operation).build())
+            .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build());
+        if (urgent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
+        }
+        WorkManager.getInstance(context).enqueueUniqueWork("walking-handoff-" + operation, policy, work.build());
+    }
+
+    @Override @NonNull public Result doWork() {
+        Context context = getApplicationContext();
+        String operation = getInputData().getString("operation");
+        try {
+            SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context);
+            boolean enabled = notificationsEnabled(context);
+            if (TOKEN.equals(operation)) {
+                Object token = JSONObject.NULL;
+                if (enabled && !FirebaseApp.getApps(context).isEmpty() &&
+                        PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null) {
+                    token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 15, TimeUnit.SECONDS);
+                }
+                request(HTTP, device, DEVICE + "/handoff-token", "PUT", new JSONObject().put("token", token));
+            } else if (enabled && LIST.equals(operation)) {
+                JSONArray ids = request(HTTP, device, HANDOFFS, "GET", null).getJSONArray("ids");
+                for (int i = 0; i < ids.length(); i++) {
+                    String id = ids.optString(i);
+                    // This successful fetch supersedes any older attempt waiting for network backoff.
+                    if (PhoneAction.validId(id)) enqueue(context, id, false, ExistingWorkPolicy.REPLACE);
+                }
+            } else if (enabled) {
+                deliver(HTTP, device, operation, handoff -> post(context, handoff));
+            }
+            return Result.success();
+        } catch (SecureCredentialPlugin.HttpStatusException status) {
+            // Includes revoked enrollment (401), expired/acknowledged handoffs (404) and older servers.
+            return status.code >= 500 || status.code == 429 ? retryTransient() : Result.success();
+        } catch (IOException | ExecutionException | TimeoutException temporary) {
+            return retryTransient();
+        } catch (IllegalStateException unenrolled) {
+            // A first launch can precede pairing. Let subsequent enrollment work run.
+            return Result.success();
+        } catch (Exception unavailable) {
+            // Unreadable enrollment, invalid response, or notification permission revoked.
+            return Result.failure();
+        }
+    }
+
+    static void deliver(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device, String id,
+            Predicate<WalkingHandoff> post) throws Exception {
+        if (!PhoneAction.validId(id)) throw new IllegalArgumentException("Invalid handoff ID");
+        String path = HANDOFFS + "/" + id;
+        WalkingHandoff handoff = WalkingHandoff.parse(id, request(client, device, path, "GET", null));
+        if (handoff.expiresAt() > System.currentTimeMillis() && post.test(handoff)) {
+            request(client, device, path + "/ack", "POST", new JSONObject());
+        }
+    }
+
+    private Result retryTransient() {
+        return getRunAttemptCount() < 4 ? Result.retry() : Result.failure();
+    }
+
+    private static JSONObject request(OkHttpClient client, SecureCredentialPlugin.DeviceConfig device,
+            String path, String method, JSONObject body) throws Exception {
+        return SecureCredentialPlugin.executeRequest(client, device, path, method, body, 64 * 1024);
+    }
+
+    private static boolean notificationsEnabled(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (!manager.areNotificationsEnabled()) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Walking directions",
+                NotificationManager.IMPORTANCE_DEFAULT));
+            return manager.getNotificationChannel(CHANNEL).getImportance() != NotificationManager.IMPORTANCE_NONE;
+        }
+        return true;
+    }
+
+    private static boolean post(Context context, WalkingHandoff handoff) {
+        PhoneAction action = handoff.action();
+        Intent maps = action.mapsIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ResolveInfo target = context.getPackageManager().resolveActivity(maps, 0);
+        if (target == null) return false;
+        maps.setClassName(target.activityInfo.packageName, target.activityInfo.name);
+        PendingIntent open = PendingIntent.getActivity(context, action.id().hashCode(), maps,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        long remaining = handoff.expiresAt() - System.currentTimeMillis();
+        if (remaining <= 0 || !notificationsEnabled(context)) return false;
+        NotificationCompat.Builder notification = new NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_walking_directions)
+            .setContentTitle(action.label()).setContentText("Tap for walking directions in Google Maps")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setOnlyAlertOnce(true)
+            .setAutoCancel(true).setTimeoutAfter(remaining).setContentIntent(open);
+        context.getSystemService(NotificationManager.class).notify(action.id(), 1, notification.build());
+        return true;
+    }
+}

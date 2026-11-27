@@ -428,11 +428,25 @@ describe("T3Operator.dispatch", () => {
   test("queues new tasks, steers steering prompts, and caches by command id", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);
-    const first = await operator.dispatch({ kind: "prompt", text: "do it", commandId: "c1" });
+    const deviceContext = "Overseer conversation device: Mac (macOS).";
+    const first = await operator.dispatch({
+      kind: "prompt",
+      deviceContext,
+      text: "do it",
+      commandId: "c1",
+    });
     expect(first).toEqual({ kind: "accepted", commandId: "c1", providerMessageId: "message:c1" });
-    await operator.dispatch({ kind: "prompt", text: "do it", commandId: "c1" });
-    await operator.dispatch({ kind: "prompt", text: "also", commandId: "c2", delivery: "steer" });
+    await operator.dispatch({ kind: "prompt", deviceContext, text: "do it", commandId: "c1" });
+    await operator.dispatch({
+      kind: "prompt",
+      deviceContext,
+      text: "also",
+      commandId: "c2",
+      delivery: "steer",
+    });
     const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(sends[0]!.args.message).toEndWith(`${deviceContext}\n\ndo it`);
+    expect(sends[1]!.args.message).toBe(`${deviceContext}\n\nalso`);
     expect(sends.map((call) => [call.args.clientRequestId, call.args.mode])).toEqual([
       ["c1", "queue"],
       ["c2", "auto"],

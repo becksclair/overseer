@@ -835,62 +835,71 @@ describe("operator runtime", () => {
     }
   });
 
-  test("creates the fenced OpenAI call with the session persona and context", async () => {
-    const openAiRealtime = new FakeOpenAiRealtime();
-    const manager = managerFor(new FakeOperator());
-    const runtime = await createOperatorRuntime({
-      operators: manager,
-      openAiRealtime,
-    });
-    try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
-      const sky = loadBundledPersonas().get("sky");
-      expect(manager.created).toEqual([
-        {
+  test.each([true, false])(
+    "creates the fenced OpenAI call with Mac map capability %s",
+    async (isMac) => {
+      const openAiRealtime = new FakeOpenAiRealtime();
+      const manager = managerFor(new FakeOperator());
+      const runtime = await createOperatorRuntime({
+        operators: manager,
+        openAiRealtime,
+      });
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+            ...(isMac ? { desktopMapActions: 1 } : {}),
+          }),
+        );
+        const session = await inbox.type("session");
+        const sky = loadBundledPersonas().get("sky");
+        expect(manager.created).toEqual([
+          {
+            voiceSessionId: "voice-1",
+            threadGeneration: 1,
+            model: OPERATOR_MODEL,
+            runtimeMode: "full-access",
+          },
+        ]);
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: "voice-1",
+            connectionEpoch: session.connectionEpoch,
+            sdp: "v=0\r\n",
+            dcid: 4,
+          }),
+        });
+        expect(openAiRealtime.created).toHaveLength(1);
+        expect(openAiRealtime.created[0]).toMatchObject({ dcid: 4 });
+        expect(openAiRealtime.created[0]!.persona).toEqual({
+          // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
+          effectiveLiveInstructions: expect.stringContaining(
+            `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
+          ),
+          voice: "marin",
+        });
+        expect(
+          openAiRealtime.created[0]!.persona.effectiveLiveInstructions.includes("Apple Maps"),
+        ).toBe(isMac);
+        expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
           voiceSessionId: "voice-1",
           threadGeneration: 1,
-          model: OPERATOR_MODEL,
-          runtimeMode: "full-access",
-        },
-      ]);
-      await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: "voice-1",
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-          dcid: 4,
-        }),
-      });
-      expect(openAiRealtime.created).toHaveLength(1);
-      expect(openAiRealtime.created[0]).toMatchObject({ dcid: 4 });
-      expect(openAiRealtime.created[0]!.persona).toEqual({
-        // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
-        effectiveLiveInstructions: `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
-        voice: "marin",
-      });
-      expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
-        voiceSessionId: "voice-1",
-        threadGeneration: 1,
-        contextEpoch: 1,
-        dialogue: [],
-        tasks: [],
-      });
-      inbox.socket.close();
-    } finally {
-      await runtime.close();
-    }
-  });
+          contextEpoch: 1,
+          dialogue: [],
+          tasks: [],
+        });
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   test("closes a provider call if its control epoch becomes stale during creation", async () => {
     const openAiRealtime = new DeferredCreateOpenAiRealtime();
@@ -2333,6 +2342,7 @@ describe("operator runtime", () => {
         {
           kind: "prompt",
           text: "Inspect readiness",
+          deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
           commandId: expect.any(String),
           transcriptTail: expect.objectContaining({ tag: "task_steer_transcript_tail", items: [] }),
         },
@@ -2448,6 +2458,7 @@ describe("operator runtime", () => {
       expect(operator.actions[1]).toEqual({
         kind: "prompt",
         text: steerCall.instruction,
+        deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
         commandId: expect.any(String),
         delivery: "steer",
       });
@@ -2648,6 +2659,7 @@ describe("operator runtime", () => {
       expect(operator.actions[0]).toEqual({
         kind: "prompt",
         text: "Report readiness",
+        deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
         commandId: "steer-command",
       });
 

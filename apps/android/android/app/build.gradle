@@ -1,6 +1,8 @@
 apply plugin: 'com.android.application'
 
 import com.android.build.api.variant.BuildConfigField
+import com.google.gms.googleservices.GoogleServicesPlugin
+import com.google.gms.googleservices.GoogleServicesTask
 import groovy.json.JsonSlurper
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
@@ -196,6 +198,8 @@ dependencies {
     implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation project(':capacitor-android')
     implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
+    implementation 'com.google.firebase:firebase-messaging:26.0.2'
+    implementation 'androidx.work:work-runtime:2.12.0'
     implementation 'com.squareup.okhttp3:okhttp:5.5.1'
     implementation 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.09'
     testImplementation "junit:junit:$junitVersion"
@@ -207,11 +211,19 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
+// Standard app/ or variant-specific src/<variant>/ files, or an explicitly supplied build input.
+def externalGoogleServices = providers.environmentVariable('OVERSEER_ANDROID_GOOGLE_SERVICES_JSON').orNull
+if (externalGoogleServices || file('google-services.json').isFile() ||
+        !fileTree('src').matching { include '**/google-services.json' }.isEmpty()) {
+    apply plugin: 'com.google.gms.google-services'
+    googleServices.missingGoogleServicesStrategy = GoogleServicesPlugin.MissingGoogleServicesStrategy.IGNORE
+    if (externalGoogleServices) {
+        def configFile = file(externalGoogleServices)
+        if (!configFile.isFile()) throw new GradleException('The requested Android Firebase configuration is missing')
+        androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+            tasks.named("process${variant.name.capitalize()}GoogleServices", GoogleServicesTask).configure {
+                googleServicesJsonFiles.set([configFile])
+            }
+        }
     }
-} catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }

@@ -112,7 +112,7 @@ public final class CallAudioPlugin extends Plugin {
 
     @PluginMethod public void offerNotifications(PluginCall call) {
         main.post(() -> {
-            if (service == null || Build.VERSION.SDK_INT < 33 ||
+            if (Build.VERSION.SDK_INT < 33 ||
                 getContext().checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
                 getContext().getSharedPreferences("call-audio", 0).getBoolean("offered-notifications", false)) {
                 call.resolve();
@@ -123,7 +123,10 @@ public final class CallAudioPlugin extends Plugin {
         });
     }
 
-    @PermissionCallback private void notificationDecision(PluginCall call) { call.resolve(); }
+    @PermissionCallback private void notificationDecision(PluginCall call) {
+        HandoffWorker.sync(getContext());
+        call.resolve();
+    }
 
     @PluginMethod public void selectRoute(PluginCall call) {
         main.post(() -> {

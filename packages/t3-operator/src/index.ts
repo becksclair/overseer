@@ -52,6 +52,8 @@ export type OperatorAction =
   | {
       kind: "prompt";
       text: string;
+      /** Runtime context from the authenticated Overseer session, independent of the user request. */
+      deviceContext?: string;
       commandId: string;
       transcriptTail?: TaskSteerTranscriptTail;
       attachments?: OperatorAttachment[];
@@ -620,7 +622,9 @@ export class T3Operator implements OperatorContract {
           // user-maintained instructions. Steers and explicitly queued background lookups keep theirs.
           const instructions =
             action.delivery === undefined ? displayInstructions(this.target.threadId) : undefined;
-          const text = [instructions, action.text, tail].filter(Boolean).join("\n\n");
+          const text = [instructions, action.deviceContext, action.text, tail]
+            .filter(Boolean)
+            .join("\n\n");
           const providerMessageId = attachments.length
             ? await this.#sendWithAttachments(text, attachments)
             : await this.#send(text, commandId, action.delivery === "steer" ? "auto" : "queue");

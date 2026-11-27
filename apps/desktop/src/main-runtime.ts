@@ -16,6 +16,10 @@ import {
 import { registerChatAssets } from "./chat-assets.ts";
 import { createGithubPreviewLookup } from "./github-preview.ts";
 import { createReadStream, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { handleDesktopMapAction } from "./desktop-map-actions.ts";
+import { getMacLocation } from "./mac-location.ts";
 import os from "node:os";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -66,6 +70,15 @@ const warpTrials = withWebRtcWarpTrials(fieldTrials);
 if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
 const controlSockets = new Map();
+const openFile = promisify(execFile);
+const macMapHost = {
+  systemVersion: process.getSystemVersion(),
+  getLocation: getMacLocation,
+  openExternal: (url: string) => shell.openExternal(url),
+  openAppleMaps: async (url: string) => {
+    await openFile("/usr/bin/open", ["-b", "com.apple.Maps", url]);
+  },
+};
 // Browsing history disconnects the control socket after replay. Its media stays readable.
 let displayedSessionId;
 const geminiContextStage = new GeminiContextSnapshotStage();
@@ -548,6 +561,21 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     } catch {
       message = undefined;
     }
+    if (message?.type === "phone.action") {
+      if (process.platform === "darwin") {
+        void handleDesktopMapAction(
+          message,
+          () =>
+            controlSockets.get(event.sender.id) === record &&
+            socket.readyState === WebSocketClient.OPEN
+              ? record.identity
+              : undefined,
+          macMapHost,
+          (reply) => socket.send(JSON.stringify(reply)),
+        );
+      }
+      return;
+    }
     // Main consumes private Gemini snapshots; sanitized work projections continue to the renderer.
     try {
       const deliveryMessage = parseClientDeliveryControlServerMessage(message);
@@ -693,6 +721,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           sessionId: bootstrap.sessionId,
           provider: bootstrap.provider,
           owner: "desktop",
+          ...(process.platform === "darwin" ? { desktopMapActions: 1 } : {}),
           afterSequence: bootstrap.afterSequence,
         }),
       );

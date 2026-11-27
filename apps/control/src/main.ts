@@ -18,6 +18,8 @@ import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
 import { overseerProjectDirectory } from "./project-directory.ts";
 import { createT3OperatorManager } from "./t3-operator-manager.ts";
+import { phoneOperatorAccess } from "./phone-access.ts";
+import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
@@ -131,6 +133,7 @@ export async function main(): Promise<void> {
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
   });
+  const phoneAccess = await phoneOperatorAccess(port);
   let cachedEnrollmentOrigin: string | undefined;
   const resolveEnrollmentOrigin = async () => {
     if (cachedEnrollmentOrigin) return cachedEnrollmentOrigin;
@@ -155,6 +158,10 @@ export async function main(): Promise<void> {
     ledger,
     hostname,
     port,
+    phoneMcpKey: phoneAccess.key,
+    handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
       if (bearerMatches(request, token)) return { kind: "admin" };
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
@@ -187,6 +194,7 @@ export async function main(): Promise<void> {
   }
 
   await publishControlToken();
+  await phoneAccess.publish();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   const stop = async () => {
     await runtime.close();

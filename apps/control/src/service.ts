@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
 import type {
   CommandEnvelope,
@@ -9,6 +11,11 @@ import type {
   SessionOwner,
   VoiceSettings,
 } from "@overseer/protocol";
+import type { ServerWebSocket } from "bun";
+import { PhoneActions } from "./phone-actions.ts";
+import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
+import { phoneOperatorThread } from "./phone-access.ts";
+import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -43,6 +50,7 @@ type SocketData = {
   useOpenAiNegotiatedChannel: boolean;
   clientId: string;
   principal: AuthPrincipal;
+  actionProvider?: Provider;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
@@ -98,6 +106,8 @@ export type ControlServiceOptions = {
   ledger?: Ledger;
   ledgerPath?: string;
   authenticate?: AuthPredicate;
+  phoneMcpKey?: string;
+  handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
     command: CommandEnvelope,
@@ -302,6 +312,18 @@ function handleClientDeliveryMessage(
   socket.send(JSON.stringify(response));
 }
 
+function describeConversationDevice(owner: SessionOwner | null, hasMapActions: boolean): string {
+  if (owner !== "desktop" && owner !== "android")
+    return "Overseer has no current conversation device. A device action needs a connected owner.";
+  const device =
+    owner === "android" ? "Android phone" : hasMapActions ? "Mac (macOS)" : "desktop computer";
+  const directions =
+    hasMapActions && owner === "desktop"
+      ? "For walking directions on this Mac, default to Google Maps in the browser. Use the native Apple Maps app when requested. Only send walking directions to the enrolled Android phone when explicitly asked. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it."
+      : "For directions, use the current device when it supports the requested action.";
+  return `Overseer conversation device: ${device}. ${directions} Report an open only when the device confirms it.`;
+}
+
 // Only device-authenticated calls can bind a logical call to an Android call service.
 function androidVoiceCallId(value: unknown, authenticated: AuthPrincipal): string | undefined {
   if (value === undefined) return undefined;
@@ -378,7 +400,61 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
-  const clients = new Map<unknown, SocketData>();
+  const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  const phoneActions = new PhoneActions();
+  const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
+  function actionTarget(threadId: string) {
+    const session = ledger.operatorActionSession(threadId);
+    if (!session) return;
+    for (const [socket, data] of clients) {
+      if (
+        socket.readyState === 1 &&
+        data.sessionId === session.sessionId &&
+        data.epoch === session.epoch &&
+        data.owner === session.owner &&
+        data.actionProvider === session.provider &&
+        (data.principal.kind === "device"
+          ? data.principal.deviceId === session.deviceId
+          : session.owner === "desktop")
+      )
+        return { session, socket };
+    }
+    return { session, socket: undefined };
+  }
+  function conversationDeviceContext(sessionId: string): string {
+    const owner = latestSessionOwner(ledger.database, sessionId);
+    const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
+    const target = threadId ? actionTarget(threadId) : undefined;
+    return describeConversationDevice(owner, !!target?.socket && target.session.owner === owner);
+  }
+  const phoneMcp = createPhoneMcpHandler({
+    handoff: async (threadId, action) => {
+      const target = actionTarget(threadId);
+      if (!target?.socket || target.session.owner !== "desktop")
+        return { status: "unavailable", message: "A connected Mac must own this conversation." };
+      return handoffs.send(action);
+    },
+    dispatch: async (threadId, action) => {
+      const target = actionTarget(threadId);
+      if (!target?.socket)
+        return {
+          status: "unavailable",
+          message: "Open this conversation in a supported Overseer app.",
+        };
+      const result = await phoneActions.send(
+        target.socket,
+        target.session.sessionId,
+        target.session.epoch,
+        action,
+      );
+      if (actionTarget(threadId)?.socket !== target.socket)
+        return {
+          status: "unavailable",
+          message: "The owning connection changed before the action was confirmed.",
+        };
+      return result;
+    },
+  });
   let closed = false;
 
   const deliverVoiceUpdate = (
@@ -488,6 +564,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           return errorResponse("invalid_enrollment", safeMessage(error), 400);
         }
+      }
+      if (url.pathname === "/v1/phone/mcp") {
+        const threadId = options.phoneMcpKey && phoneOperatorThread(request, options.phoneMcpKey);
+        if (!threadId)
+          return errorResponse("unauthorized", "Operator authentication required", 401);
+        const target = actionTarget(threadId);
+        if (!target || (target.session.owner === "desktop" && !target.socket))
+          return errorResponse(
+            "forbidden",
+            "No supported session is active for this operator",
+            403,
+          );
+        const origin = request.headers.get("origin");
+        if (origin !== null && origin !== `http://127.0.0.1:${bunServer.port}`)
+          return errorResponse("forbidden", "Unexpected MCP origin", 403);
+        bunServer.timeout(request, 90);
+        if (request.method !== "POST") return phoneMcp(request, threadId, target.session.owner);
+        let body: string;
+        try {
+          body = await readBoundedRequestBody(request, 64 * 1024);
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid MCP body",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        return phoneMcp(
+          new Request(request.url, {
+            method: "POST",
+            headers: request.headers,
+            body,
+            signal: request.signal,
+          }),
+          threadId,
+          target.session.owner,
+        );
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
@@ -604,6 +717,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return json(
           androidDeviceListResponseSchema.parse({ devices: options.listAndroidDevices?.() ?? [] }),
         );
+      }
+      const handoffMatch =
+        /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
+      if (handoffMatch || url.pathname === "/v1/android/devices/self/handoff-token") {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const { deviceId } = authenticated;
+        if (!handoffMatch && request.method === "PUT") {
+          let token: unknown;
+          try {
+            token = JSON.parse(await readBoundedRequestBody(request, 8192)).token;
+          } catch (error) {
+            return errorResponse(
+              "invalid_request",
+              "Invalid handoff token",
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+          if (token !== null && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token)))
+            return errorResponse("invalid_request", "Invalid handoff token");
+          if (!handoffs.register(deviceId, token))
+            return errorResponse("forbidden", "Active Android device authorization required", 403);
+          return new Response(null, { status: 204 });
+        }
+        if (handoffMatch) {
+          const [, id, ack] = handoffMatch;
+          if (!id && request.method === "GET") return json({ ids: handoffs.pending(deviceId) });
+          if (id && !ack && request.method === "GET") {
+            const handoff = handoffs.get(deviceId, id);
+            return handoff ? json(handoff) : errorResponse("not_found", "Handoff unavailable", 404);
+          }
+          if (id && ack && request.method === "POST")
+            return handoffs.acknowledge(deviceId, id)
+              ? new Response(null, { status: 204 })
+              : errorResponse("not_found", "Handoff unavailable", 404);
+        }
+        return errorResponse("method_not_allowed", "Unsupported handoff request", 405);
       }
       if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
         if (authenticated.kind !== "device")
@@ -934,6 +1084,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       close(socket) {
         clients.delete(socket);
+        phoneActions.disconnect(socket);
       },
       async message(socket, raw) {
         if (closed) return;
@@ -1008,10 +1159,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
               await prepared?.rollback();
               throw error;
             }
+            // Another resume can advance the epoch while the prepared connection commits.
+            ledger.assertCurrentConnection(init.sessionId, init.provider, epoch);
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;
+            if (
+              (data.principal.kind === "device" &&
+                init.owner === "android" &&
+                value.phoneActions === 1) ||
+              (data.principal.kind === "admin" &&
+                init.owner === "desktop" &&
+                value.desktopMapActions === 1)
+            )
+              data.actionProvider = init.provider;
+            for (const [previous, prior] of clients)
+              if (
+                previous !== socket &&
+                prior.sessionId === init.sessionId &&
+                prior.epoch !== epoch
+              )
+                phoneActions.disconnect(previous);
             const persona = ledger.personaSnapshot(init.sessionId);
+            const geminiInstructions =
+              init.provider === "gemini"
+                ? `${persona.effective.live}\n\n${describeConversationDevice(data.owner, !!data.actionProvider)}`
+                : undefined;
             socket.send(
               JSON.stringify({
                 type: "session",
@@ -1031,12 +1204,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
                   : {}),
                 livePersona:
-                  init.provider === "gemini"
+                  geminiInstructions !== undefined
                     ? {
                         provider: "gemini",
                         voice: persona.voices.gemini,
-                        systemInstruction: persona.effective.live,
-                        promptHash: persona.hashes.effectiveLive,
+                        systemInstruction: geminiInstructions,
+                        promptHash: createHash("sha256").update(geminiInstructions).digest("hex"),
                       }
                     : { provider: "openai", voice: persona.voices.openai },
               }),
@@ -1097,6 +1270,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
             mark("session-ready-sent");
+            return;
+          }
+          if (value?.type === "phone.result") {
+            if (data.actionProvider) phoneActions.receive(socket, value);
             return;
           }
           if (
@@ -1257,6 +1434,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   return {
     server,
     ledger,
+    conversationDeviceContext,
     get port() {
       return server.port;
     },

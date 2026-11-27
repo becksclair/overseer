@@ -1,0 +1,76 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.*;
+
+import java.util.ArrayList;
+import java.util.List;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.json.JSONObject;
+import org.junit.Before;
+import org.junit.Test;
+
+public class HandoffDeliveryTest {
+    private static final String ID = "e3257aec-32e4-4259-9df3-b0dfda667edf";
+    private static final String PATH = "/v1/android/devices/self/handoffs/" + ID;
+    private final List<String> events = new ArrayList<>();
+    private final SecureCredentialPlugin.DeviceConfig device = new SecureCredentialPlugin.DeviceConfig(
+        "https://paired.example", "phone", "Phone", "fixture");
+    private String response;
+    private final OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+        Request request = chain.request();
+        assertEquals("paired.example", request.url().host());
+        assertEquals("Bearer fixture", request.header("Authorization"));
+        assertEquals("android:phone", request.header("X-Client-Id"));
+        events.add(request.method() + " " + request.url().encodedPath());
+        boolean ack = request.url().encodedPath().endsWith("/ack");
+        return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+            .code(ack ? 204 : 200).message("OK")
+            .body(ResponseBody.create(ack ? "" : response, MediaType.get("application/json"))).build();
+    }).build();
+
+    @Before public void start() throws Exception {
+        setResponse("walk_to", System.currentTimeMillis() + 60_000);
+    }
+
+    private void setResponse(String kind, long expiresAt) throws Exception {
+        JSONObject action = new JSONObject().put("kind", kind).put("latitude", 40).put("longitude", -3)
+            .put("label", "Station").put("url", "https://example.com/");
+        response = new JSONObject().put("action", action).put("expiresAt", expiresAt).toString();
+    }
+
+    @Test public void acknowledgesOnlyAfterPostingTheAuthenticatedWalkingDestination() throws Exception {
+        HandoffWorker.deliver(client, device, ID, handoff -> {
+            events.add("post " + handoff.action().label() + " " + handoff.action().mapsUri());
+            return true;
+        });
+        assertEquals(List.of("GET " + PATH, "post Station google.navigation:q=40,-3&mode=w",
+            "POST " + PATH + "/ack"), events);
+    }
+
+    @Test public void deniedNotificationRemainsPending() throws Exception {
+        HandoffWorker.deliver(client, device, ID, handoff -> false);
+        assertEquals(List.of("GET " + PATH), events);
+    }
+
+    @Test public void rejectsExpiredAndNonWalkingActionsBeforePosting() throws Exception {
+        setResponse("walk_to", System.currentTimeMillis() - 1);
+        HandoffWorker.deliver(client, device, ID, handoff -> { throw new AssertionError("Posted expired handoff"); });
+        setResponse("open_link", System.currentTimeMillis() + 60_000);
+        assertThrows(IllegalArgumentException.class, () -> HandoffWorker.deliver(client, device, ID,
+            handoff -> { throw new AssertionError("Posted link from handoff"); }));
+        assertEquals(List.of("GET " + PATH, "GET " + PATH), events);
+    }
+
+    @Test public void refusesPathsAndOtherPushDataBeforeMakingRequests() {
+        for (String invalid : List.of("1-2-3-4-5", ID + "/ack", "https://example.com", "list", "token")) {
+            assertFalse(PhoneAction.validId(invalid));
+            assertThrows(IllegalArgumentException.class, () -> HandoffWorker.deliver(client, device, invalid, h -> true));
+        }
+        assertTrue(events.isEmpty());
+    }
+}
