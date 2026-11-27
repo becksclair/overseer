@@ -82,8 +82,10 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toContain("@media (max-width: 620px)");
     expect(ambientCss).toContain('"brand chrome"');
     expect(ambientCss).toContain('.chat-drawer[data-open="true"]');
-    expect(ambientCss).toContain("--drawer-handle-height: 2rem");
-    expect(ambientCss).toContain("transform: translateY(calc(100% - var(--drawer-handle-height)))");
+    expect(ambientCss).toContain("--drawer-closed-height: 4.95rem");
+    expect(ambientCss).toContain("height: var(--drawer-closed-height)");
+    expect(ambientCss).toContain('.conversation[aria-hidden="true"]');
+    expect(ambientCss).toContain("var(--overseer-voice-cta-bg)");
     expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
     expect(ambientCss).not.toContain("border-top: 1px solid var(--t3-border)");
     expect(ambientCss).toContain("#cancel-task:disabled");

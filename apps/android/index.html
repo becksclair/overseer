@@ -41,7 +41,18 @@
         <p id="activity" aria-live="polite" hidden>Ready</p>
         <p id="work-status" class="work-status" aria-live="polite" hidden></p>
         <button id="voice-toggle" class="button--primary voice-toggle" type="button">
-          Start voice
+          <svg
+            class="voice-toggle__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
+          </svg>
+          <span class="voice-toggle__label">Start voice</span>
         </button>
         <div id="call-audio" hidden>
           <button id="mute-microphone" type="button" aria-pressed="false">Mute microphone</button>
@@ -50,7 +61,24 @@
             <select id="audio-route"></select
           ></label>
         </div>
-        <button id="resume-last-thread" type="button" hidden>Resume last thread</button>
+        <button id="resume-last-thread" class="resume-chip" type="button" hidden>
+          <svg
+            class="resume-chip__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M12 7v5l3 2" />
+          </svg>
+          <span class="resume-chip__action">Resume</span>
+          <span class="resume-chip__title"></span>
+        </button>
       </section>
 
       <section id="sessions-panel" class="panel" hidden>
@@ -93,8 +121,8 @@
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
         </button>
-        <div id="chat-drawer-content" class="chat-drawer__content" aria-hidden="true">
-          <div class="thread-feed">
+        <div id="chat-drawer-content" class="chat-drawer__content">
+          <div class="thread-feed" aria-hidden="true">
             <div id="conversation" class="conversation" aria-live="polite"></div>
             <button id="jump-latest" type="button" aria-label="Jump to latest message" hidden>
               ↓
@@ -177,7 +205,7 @@
               id="task"
               aria-label="Message Kate"
               autocomplete="off"
-              placeholder="Ask anything"
+              placeholder="Message Kate…"
               rows="1"
               disabled
             ></textarea>

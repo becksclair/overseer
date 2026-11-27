@@ -326,7 +326,7 @@ try {
   );
   await adb("shell", "am", "start", "-n", ANDROID_DEBUG_MAIN_ACTIVITY);
   await waitFor(
-    'window.overseerAndroidAcceptance && document.querySelector("#voice-toggle")?.textContent === "End voice"',
+    'window.overseerAndroidAcceptance && document.querySelector("#voice-toggle")?.textContent?.trim() === "End voice"',
     "Active call after foreground return",
   );
   await evaluate('document.querySelector("#voice-toggle")?.click()');

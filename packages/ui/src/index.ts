@@ -26,6 +26,7 @@ export {
 } from "./dropdown-menu.tsx";
 export {
   VoiceOrb,
+  isPointInsideOrb,
   readVoiceOrbBands,
   resolveVoiceOrbState,
   type VoiceOrbActivity,
