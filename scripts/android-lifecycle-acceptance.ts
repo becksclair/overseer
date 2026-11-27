@@ -6,6 +6,7 @@ import {
   ANDROID_DEBUG_MAIN_ACTIVITY,
   ANDROID_DEBUG_TEST_APPLICATION_ID,
 } from "./android-acceptance-enrollment.ts";
+import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
 
 const device = process.env.OVERSEER_ANDROID_DEVICE;
 if (process.env.OVERSEER_ANDROID_LIFECYCLE_ACCEPTANCE !== "1" || !device)
@@ -402,10 +403,7 @@ try {
     bindingAfterResume.opencodeSessionId === resumedBinding.opencodeSessionId &&
     bindingAfterResume.threadGeneration === resumedBinding.threadGeneration &&
     bindingAfterResume.contextEpoch === resumedBinding.contextEpoch;
-  await waitFor(
-    "document.querySelector('#connection')?.textContent === 'Thread connected' && document.querySelector('#voice-toggle')?.textContent.trim() === 'Start voice'",
-    "silent control resume without starting voice",
-  );
+  await waitFor(onlineTextThreadReady, "silent control resume without starting voice");
   await waitFor(
     `${action(sessionA, "Reset")}?.disabled === false`,
     "lifecycle controls after exact Resume cleanup",

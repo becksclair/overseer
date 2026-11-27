@@ -6,6 +6,7 @@ import {
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
+import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { open } from "node:fs/promises";
 import {
@@ -201,7 +202,7 @@ async function teardownComplete() {
     await evaluate(`(() => {
       const value = window.overseerAndroidAcceptanceTeardown;
       return !window.overseerAndroidAcceptance &&
-        document.querySelector("#connection")?.textContent === "Thread connected" &&
+        ${onlineTextThreadReady} &&
         document.querySelector("#activity")?.textContent === "Ready" &&
         value?.hookRemoved === true && value.timerStopped === true &&
         value.trackEnded === true && value.contextClosed === true &&
@@ -329,10 +330,7 @@ try {
     "Active call after foreground return",
   );
   await evaluate('document.querySelector("#voice-toggle")?.click()');
-  await waitFor(
-    'document.querySelector("#connection")?.textContent === "Thread connected"',
-    "Return to text",
-  );
+  await waitFor(onlineTextThreadReady, "Return to text");
   if (!(await teardownComplete())) throw new Error("Gemini media survived hangup");
   await waitFor(
     `(() => {
@@ -352,10 +350,7 @@ try {
       throw new Error("Exact resume is unavailable");
     resume.click();
   })()`);
-  await waitFor(
-    'document.querySelector("#connection")?.textContent === "Thread connected"',
-    "Silent resume",
-  );
+  await waitFor(onlineTextThreadReady, "Silent resume");
   await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     'window.overseerAndroidAcceptance?.states.includes("listening")',

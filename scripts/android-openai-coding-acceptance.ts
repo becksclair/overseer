@@ -7,6 +7,7 @@ import {
   runAcceptanceCleanup,
   seedAndroidAcceptanceEnrollment,
 } from "./android-acceptance-enrollment.ts";
+import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import {
   canonicalizeEmulatorSpeechWav,
@@ -392,7 +393,7 @@ try {
     `(() => {
       const value = window.overseerAndroidAcceptanceTeardown;
       return !window.overseerAndroidOpenAiAcceptance &&
-        document.querySelector("#connection")?.textContent === "Thread connected" &&
+        ${onlineTextThreadReady} &&
         value?.trackEnded === true && value.contextClosed === true &&
         value.openAiProviderClosed === true;
     })()`,
@@ -422,10 +423,7 @@ try {
       throw new Error("Exact resume is unavailable");
     resume.click();
   })()`);
-  await waitFor(
-    'document.querySelector("#connection")?.textContent === "Thread connected"',
-    "Silent resume",
-  );
+  await waitFor(onlineTextThreadReady, "Silent resume");
   await evaluate('document.querySelector("#voice-toggle")?.click()');
   await waitFor(
     'window.overseerAndroidOpenAiAcceptance && document.querySelector("#connection")?.textContent === "Connected"',
@@ -477,11 +475,7 @@ try {
   await assertTerminalTaskProjection();
 
   await evaluate('document.querySelector("#voice-toggle")?.click()');
-  await waitFor(
-    'document.querySelector("#connection")?.textContent === "Thread connected"',
-    "OpenAI end",
-    20_000,
-  );
+  await waitFor(onlineTextThreadReady, "OpenAI end", 20_000);
   await waitFor(
     `(() => {
       const row = [...document.querySelectorAll(".session-item")]

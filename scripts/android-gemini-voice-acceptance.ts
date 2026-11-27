@@ -5,6 +5,7 @@ import {
   ANDROID_DEBUG_APPLICATION_ID,
   ANDROID_DEBUG_MAIN_ACTIVITY,
 } from "./android-acceptance-enrollment.ts";
+import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
 import { resolveVoiceFixtureService } from "./voice-fixture-service.ts";
 
 type CaptureCounts = {
@@ -391,7 +392,7 @@ try {
             socket,
             `(() => {
               const teardown = window.overseerAndroidAcceptanceTeardown;
-              return document.querySelector("#connection")?.textContent === "Thread connected" &&
+              return ${onlineTextThreadReady} &&
                 document.querySelector("#activity")?.textContent === "Ready" &&
                 teardown?.hookRemoved === true && teardown.timerStopped === true &&
                 teardown.trackEnded === true && teardown.contextClosed === true &&

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import theme from "../../../packages/ui/src/theme.css" with { type: "text" };
+import config from "../capacitor.config.json";
 import css from "./style.css" with { type: "text" };
 
 const androidCss = String(css);
@@ -30,6 +31,8 @@ describe("Android T3 Chat theme", () => {
       const header = colors.match(/<color name="overseer_header">(#[a-f0-9]{6})<\/color>/)?.[1];
       expect(header).toBeDefined();
       expect(html).toContain(`media="(prefers-color-scheme: ${appearance})" content="${header}"`);
+      if (appearance === "light")
+        expect(header).toBe(config.cordova.preferences.StatusBarBackgroundColor);
     },
   );
 

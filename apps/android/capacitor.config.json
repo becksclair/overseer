@@ -2,5 +2,10 @@
   "appId": "com.heliasar.overseer",
   "appName": "Overseer",
   "webDir": "dist",
-  "loggingBehavior": "none"
+  "loggingBehavior": "none",
+  "cordova": {
+    "preferences": {
+      "StatusBarBackgroundColor": "#2f1d50"
+    }
+  }
 }

@@ -1955,6 +1955,11 @@ function newThread(): AndroidThread {
   return { sessionId: crypto.randomUUID(), provider };
 }
 
+function connectedVoiceLabel() {
+  if (voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted))
+    return "Connected";
+}
+
 async function connectThread(
   mode: "start" | "resume",
   target: AndroidThread,
@@ -1986,13 +1991,7 @@ async function connectThread(
   );
   selectedSessionId = target.sessionId;
   localStorage.setItem("overseer:android:selected-session", target.sessionId);
-  setSessionConnection(
-    forVoice
-      ? "Connecting voice"
-      : voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted)
-        ? "Connected"
-        : "Thread connected",
-  );
+  setSessionConnection(forVoice ? "Connecting voice" : connectedVoiceLabel());
   return session;
 }
 
@@ -2212,8 +2211,7 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
     };
   geminiControlQueue.length = 0;
   interruptButton.disabled = true;
-  if (thread.ready) setSessionConnection("Thread connected");
-  else if (sessionConnectionLabel !== "Disconnected") setSessionConnection();
+  if (thread.ready || sessionConnectionLabel !== "Disconnected") setSessionConnection();
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");
   renderCatalog();
@@ -2852,13 +2850,7 @@ void Native.addListener("controlStatus", (event) => {
         async () => {},
       )
       .then((session) => {
-        setSessionConnection(
-          mediaRecovery
-            ? "Reconnecting voice"
-            : openAiMedia?.sessionStarted
-              ? "Connected"
-              : "Thread connected",
-        );
+        setSessionConnection(mediaRecovery ? "Reconnecting voice" : connectedVoiceLabel());
         renderCatalog();
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
@@ -2870,9 +2862,12 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   if (event.state === "connected") {
-    setSessionConnection(
-      openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Control connected",
-    );
+    if (voiceCall.phase === "connecting" || voiceCall.phase === "active")
+      setSessionConnection(
+        openAiMedia?.sessionStarted
+          ? "Voice connected · Reconnecting control"
+          : "Control connected",
+      );
     return;
   }
   const message = "Control disconnected before acknowledgement";
