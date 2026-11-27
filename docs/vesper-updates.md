@@ -18,4 +18,6 @@ The command builds both clients and checks the signed APK's package and version.
 
 Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify both installed versions, existing enrollment and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
 
+On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
+
 The stable feeds are `stable/mac-arm64.json` on Apple silicon and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.

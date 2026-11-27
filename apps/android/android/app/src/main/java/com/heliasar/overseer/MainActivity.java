@@ -1,9 +1,17 @@
 package com.heliasar.overseer;
 
+import android.content.Intent;
 import android.os.Bundle;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
+
+    void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(SecureCredentialPlugin.class);

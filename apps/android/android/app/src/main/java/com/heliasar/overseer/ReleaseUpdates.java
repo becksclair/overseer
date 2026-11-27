@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.widget.Toast;
+import androidx.core.content.FileProvider;
 import androidx.core.content.pm.PackageInfoCompat;
 import java.io.File;
 import java.io.FileInputStream;
@@ -44,9 +45,10 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     private static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false).build();
     private static final long INTERVAL = 15 * 60 * 1000L;
     private static MainActivity foreground;
-    private static AlertDialog permissionPrompt;
+    private static AlertDialog updatePrompt;
     private static boolean checking;
     private static int committed = -1;
+    private static boolean systemInstallerOpen;
     private static final Runnable CHECK = ReleaseUpdates::check;
 
     static void resume(MainActivity activity) {
@@ -58,10 +60,10 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (foreground != activity) return;
         foreground = null;
         MAIN.removeCallbacks(CHECK);
-        if (permissionPrompt != null) permissionPrompt.dismiss();
+        if (updatePrompt != null) updatePrompt.dismiss();
     }
 
-    static boolean installInProgress() { return committed != -1; }
+    static boolean installInProgress() { return committed != -1 || systemInstallerOpen; }
 
     private static void schedule(long delay) {
         MAIN.removeCallbacks(CHECK);
@@ -69,7 +71,13 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     }
 
     private static void check() {
-        if (foreground == null || checking || installInProgress() || permissionPrompt != null) return;
+        if (foreground == null || checking || installInProgress() || updatePrompt != null) return;
+        long snooze = foreground.getSharedPreferences("release-updates", 0)
+            .getLong("remind-after", 0) - System.currentTimeMillis();
+        if (snooze > 0) {
+            schedule(Math.min(snooze, INTERVAL));
+            return;
+        }
         if (CallAudioPlugin.callInProgress()) {
             schedule(15_000);
             return;
@@ -97,8 +105,17 @@ public final class ReleaseUpdates extends BroadcastReceiver {
                 if (!ROOT.scheme().equals(apk.scheme()) || !ROOT.host().equals(apk.host())
                     || ROOT.port() != apk.port() || !apk.encodedPath().startsWith(ROOT.encodedPath()))
                     throw new IOException("Unexpected APK origin or path");
-                int session = prepareSession(context, apk, version, name, metadata.getString("sha256"));
-                MAIN.post(() -> install(context, session));
+                File verified = downloadVerified(context, apk, version, name, metadata.getString("sha256"));
+                if ("Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) {
+                    MAIN.post(() -> offerSystemInstaller(verified, name));
+                } else {
+                    try {
+                        int session = prepareSession(context, verified);
+                        MAIN.post(() -> install(context, session));
+                    } finally {
+                        verified.delete();
+                    }
+                }
             } catch (Exception e) {
                 Log.w(LOG, "Update check failed", e);
                 MAIN.post(() -> finished(60_000));
@@ -122,15 +139,73 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         finished(INTERVAL);
         MainActivity activity = foreground;
         if (activity == null || CallAudioPlugin.callInProgress()) return;
-        permissionPrompt = new AlertDialog.Builder(activity)
+        updatePrompt = new AlertDialog.Builder(activity)
             .setTitle("Overseer " + version + " is available")
             .setMessage("Allow Overseer to install signed updates from Vesper on this device.")
-            .setNegativeButton("Later", null)
+            .setOnCancelListener(dialog -> snooze(activity))
+            .setNegativeButton("Later", (dialog, which) -> snooze(activity))
             .setPositiveButton("Open settings", (dialog, which) ->
                 activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + activity.getPackageName()))))
-            .setOnDismissListener(dialog -> permissionPrompt = null)
+            .setOnDismissListener(dialog -> updatePrompt = null)
             .show();
+    }
+
+    private static void snooze(Context context) {
+        context.getSharedPreferences("release-updates", 0).edit()
+            .putLong("remind-after", System.currentTimeMillis() + INTERVAL).apply();
+        schedule(INTERVAL);
+    }
+
+    private static void offerSystemInstaller(File apk, String version) {
+        finished(INTERVAL);
+        MainActivity activity = foreground;
+        if (activity == null || CallAudioPlugin.callInProgress()) {
+            apk.delete();
+            schedule(15_000);
+            return;
+        }
+        updatePrompt = new AlertDialog.Builder(activity)
+            .setTitle("Update Overseer to " + version + "?")
+            .setMessage("Open the system installer to apply the signed update from Vesper.")
+            .setOnCancelListener(dialog -> snooze(activity))
+            .setNegativeButton("Later", (dialog, which) -> snooze(activity))
+            .setPositiveButton("Update", (dialog, which) -> {
+                if (foreground != activity || CallAudioPlugin.callInProgress()) return;
+                // Keep one private file readable for the lifetime of the installer's URI grant.
+                File ready = installerApk(activity);
+                try {
+                    if (!apk.renameTo(ready)) throw new IOException("Could not stage verified APK");
+                    Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", ready);
+                    Intent install = new Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        .putExtra(Intent.EXTRA_RETURN_RESULT, true);
+                    systemInstallerOpen = true;
+                    activity.openUpdateInstaller(install);
+                    Log.i(LOG, "Opened system installer for verified version " + version);
+                } catch (RuntimeException | IOException e) {
+                    systemInstallerOpen = false;
+                    ready.delete();
+                    Log.w(LOG, "Could not open system installer", e);
+                    Toast.makeText(activity, "Could not open the system installer", Toast.LENGTH_LONG).show();
+                }
+            })
+            .setOnDismissListener(dialog -> {
+                updatePrompt = null;
+                apk.delete();
+            })
+            .show();
+    }
+
+    private static File installerApk(Context context) {
+        return new File(context.getCacheDir(), "overseer-system-update.apk");
+    }
+
+    static void installerClosed(Context context) {
+        systemInstallerOpen = false;
+        installerApk(context).delete();
+        snooze(context);
     }
 
     private static void copy(InputStream source, OutputStream destination) throws IOException {
@@ -139,10 +214,9 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         while ((count = source.read(buffer)) != -1) destination.write(buffer, 0, count);
     }
 
-    private static int prepareSession(Context context, HttpUrl url, long version, String name, String sha256)
+    private static File downloadVerified(Context context, HttpUrl url, long version, String name, String sha256)
             throws Exception {
         File apk = File.createTempFile("overseer-update-", ".apk", context.getCacheDir());
-        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (Response response = get(url);
@@ -155,26 +229,32 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             if (!sha256.equalsIgnoreCase(hex.toString())) throw new IOException("Incorrect APK digest");
             verifyPackage(context, apk, version, name);
 
-            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(context.getPackageName());
-            params.setSize(apk.length());
-            if (Build.VERSION.SDK_INT >= 31)
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
-            int id = installer.createSession(params);
-            try (PackageInstaller.Session session = installer.openSession(id);
-                 InputStream in = new FileInputStream(apk);
-                 OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
-                copy(in, out);
-                session.fsync(out);
-            } catch (Exception e) {
-                installer.abandonSession(id);
-                throw e;
-            }
-            return id;
-        } finally {
+            return apk;
+        } catch (Exception e) {
             apk.delete();
+            throw e;
         }
+    }
+
+    private static int prepareSession(Context context, File apk) throws Exception {
+        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(context.getPackageName());
+        params.setSize(apk.length());
+        if (Build.VERSION.SDK_INT >= 31)
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+        int id = installer.createSession(params);
+        try (PackageInstaller.Session session = installer.openSession(id);
+             InputStream in = new FileInputStream(apk);
+             OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
+            copy(in, out);
+            session.fsync(out);
+        } catch (Exception e) {
+            installer.abandonSession(id);
+            throw e;
+        }
+        return id;
     }
 
     @SuppressWarnings("deprecation")
