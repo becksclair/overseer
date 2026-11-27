@@ -4,7 +4,9 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
 /** Install a standalone T3 provider binary with the real Bun and Codex paths resolved. */
-export async function installPhoneOperator(out: string, codex: string) {
+export async function installPhoneOperator(out: string, executable = "codex") {
+  const codex = Bun.which(executable);
+  if (!codex) throw new Error("Codex executable not found; pass --codex <binary>");
   const build = await Bun.build({
     entrypoints: [join(import.meta.dir, "phone-operator.ts")],
     target: "bun",
@@ -20,9 +22,7 @@ export async function installPhoneOperator(out: string, codex: string) {
 
 if (import.meta.main) {
   const { values } = parseArgs({ options: { out: { type: "string" }, codex: { type: "string" } } });
-  const codex = values.codex ?? Bun.which("codex");
-  if (!codex) throw new Error("No codex on PATH; pass --codex <binary>");
   const out = values.out ?? join(homedir(), ".local/bin/codex-overseer");
-  await installPhoneOperator(out, codex);
+  await installPhoneOperator(out, values.codex);
   console.log(`Wrote ${out}`);
 }

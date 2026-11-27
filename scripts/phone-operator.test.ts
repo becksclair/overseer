@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { installPhoneOperator } from "./phone-operator-wrapper.ts";
 
 const start = (method: string, threadId?: string) =>
@@ -26,8 +26,8 @@ test("installed launcher binds start and resume to their T3 identities on one ap
     const key = "test-phone-key";
     await writeFile(fixture, '#!/bin/sh\nif [ "$1" = app-server ]; then exec cat; fi\necho "$@"\n');
     await chmod(fixture, 0o755);
-    await installPhoneOperator(launcher, fixture);
-    expect((await Bun.$`${launcher} --version`.text()).trim()).toBe("--version");
+    await installPhoneOperator(launcher, relative(process.cwd(), fixture));
+    expect((await Bun.$`${launcher} --version`.cwd(dir).text()).trim()).toBe("--version");
     const input = [
       start("thread/start", "mcp:launch:thread-a"),
       start("thread/resume", "thread-b"),
