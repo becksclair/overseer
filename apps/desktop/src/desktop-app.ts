@@ -1451,6 +1451,8 @@ window.overseer.gemini.onEvent((raw) => {
       if (/[\p{L}\p{N}]/u.test(event.text)) geminiReplyInProgress = !event.serverComplete;
       farewell?.hear("assistant", event.text);
       entry("assistant", event.text);
+    } else if (event.type === "output-resumed") {
+      farewell?.resumeOutput();
     } else if (event.type === "output-complete" || event.type === "turn-complete") {
       if (event.type === "turn-complete") farewell?.completeTurn();
       else farewell?.completeOutput();

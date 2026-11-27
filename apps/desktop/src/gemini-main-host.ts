@@ -24,7 +24,7 @@ export type DesktopGeminiEvent =
   | { type: "audio"; mimeType: string; data: string }
   | { type: "input-transcript"; text: string }
   | { type: "output-transcript"; text: string; serverComplete: boolean }
-  | { type: "output-complete" }
+  | { type: "output-complete" | "output-resumed" }
   | { type: "turn-complete"; turnNumber: number }
   | { type: "interrupted" }
   | { type: "closed"; reconnectable: boolean; reason: string };
@@ -223,6 +223,10 @@ export class DesktopGeminiHost {
           serverComplete: event.turn.serverComplete,
         });
       this.#scheduleTurnRelease(event.turn.turn);
+      return;
+    }
+    if (event.kind === "output-resumed") {
+      this.#emit({ type: "output-resumed" });
       return;
     }
     if (event.kind === "turn-released") {

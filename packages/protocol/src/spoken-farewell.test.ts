@@ -163,6 +163,32 @@ test("Gemini output completion preserves late fragments of a signoff or a quotat
   }
 });
 
+test("a punctuated courtesy and its late signoff retain the reciprocal goodbye", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "Thanks.");
+  call.hear("assistant", "Goodbye!");
+  call.completeOutput();
+  for (const fragment of [" B", "ye", "."]) call.hear("user", fragment);
+  call.completeTurn();
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
+});
+
+test("a fresh spoken reply can reciprocate before Gemini releases the retained turn", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "What time is it?");
+  call.hear("assistant", "It's noon.");
+  call.completeOutput();
+  call.hear("user", "Bye.");
+  call.resumeOutput();
+  call.hear("assistant", "Goodbye!");
+  call.completeTurn();
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
+});
+
 test("a backchannel cannot turn a quoted goodbye into a caller signoff", () => {
   const call = new SpokenFarewell(() => {
     throw new Error("unexpected hangup");

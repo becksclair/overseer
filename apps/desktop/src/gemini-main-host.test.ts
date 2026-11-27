@@ -187,6 +187,17 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
       { type: "output-transcript", text: " for now.", serverComplete: true },
     ]);
     expect(value.events.some((event) => event.type === "turn-complete")).toBe(false);
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } }] },
+        outputTranscription: { text: "Fresh reply." },
+      },
+    });
+    expect(value.events.slice(-3).map((event) => event.type)).toEqual([
+      "output-resumed",
+      "output-transcript",
+      "audio",
+    ]);
     value.host.close();
   });
 

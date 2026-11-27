@@ -9,8 +9,8 @@ const quotedSpeech =
   /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu;
 const sentenceEnded = /[.!?]\s*$/u;
 
-function callerSignedOff(text: string): boolean {
-  if (text.includes("?")) return false;
+function closingKind(text: string): "signoff" | "courtesy" | undefined {
+  if (text.includes("?")) return;
   // Live transcripts can include a remark before the trailing “Thanks. Bye.”
   // Keep quoted or dictated speech together, even when it spans several sentences.
   const thanks = /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu.exec(text);
@@ -23,15 +23,16 @@ function callerSignedOff(text: string): boolean {
     .trim()
     .replace(/\b(that s|that is) \1\b/gu, "$1")
     .replace(/^(?:nope|nah|no)\b\s*/u, "");
+  if (!rest) return;
   let found = false;
   while (rest) {
     const closing = signoff.exec(rest);
     const phrase = closing ?? courtesy.exec(rest);
-    if (!phrase) return false;
+    if (!phrase) return;
     found ||= !!closing;
     rest = rest.slice(phrase[0].length).trimStart();
   }
-  return found;
+  return found ? "signoff" : "courtesy";
 }
 
 /** One instance per live media connection. A new caller turn can interrupt a pending goodbye. */
@@ -65,6 +66,10 @@ export class SpokenFarewell {
     if (this.#turnPhase === "open") this.#turnPhase = "settling";
   }
 
+  resumeOutput() {
+    if (this.#turnPhase === "awaiting-release") this.#turnPhase = "open";
+  }
+
   /** GPT-Live supplies the caller's audio start or the assistant's audio end, in session time. */
   hear(role: "user" | "assistant", delta: string, audioTimeMs?: unknown) {
     if (this.#closed || !delta) return;
@@ -86,7 +91,8 @@ export class SpokenFarewell {
         !this.#pending &&
         sentenceEnded.test(this.#caller) &&
         sentenceEnded.test(this.#reply) &&
-        !quotedSpeech.test(this.#caller);
+        !quotedSpeech.test(this.#caller) &&
+        !(closingKind(this.#caller) === "courtesy" && this.#hasGoodbyeReply());
       if (
         hasWords &&
         this.#reply &&
@@ -108,7 +114,8 @@ export class SpokenFarewell {
         /^\s*(?:(?:uh|um)[ ,]+)?(?:(?:no|nope|nah)(?:[ ,]+(?:thanks|thank you|i[’']m good|that[’']s (?:all|it)))?|nothing else|that[’']s all)[.! ]*$/iu.test(
           this.#caller,
         );
-      this.#pending = this.#caller.length <= 512 && (callerSignedOff(this.#caller) || decline);
+      this.#pending =
+        this.#caller.length <= 512 && (closingKind(this.#caller) === "signoff" || decline);
     } else {
       if (!this.#caller || this.#turnPhase === "awaiting-release") return;
       this.#lastOutput = now;
@@ -117,8 +124,11 @@ export class SpokenFarewell {
     }
 
     clearTimeout(this.#timer);
-    if (this.#pending && goodbyeInReply.test(this.#reply) && !this.#reply.includes("?"))
-      this.#finishWhenQuiet();
+    if (this.#pending && this.#hasGoodbyeReply()) this.#finishWhenQuiet();
+  }
+
+  #hasGoodbyeReply() {
+    return goodbyeInReply.test(this.#reply) && !this.#reply.includes("?");
   }
 
   #finishWhenQuiet() {
