@@ -1,4 +1,8 @@
-export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files: File[]) => void) {
+export function mountComposerAttachments(
+  form: HTMLFormElement,
+  drawer: HTMLElement,
+  addFiles: (files: File[]) => void,
+) {
   const get = <T extends HTMLElement>(id: string) => form.querySelector<T>(id)!;
   const menu = get("#attachment-menu");
   const sheet = get("#camera-sheet");
@@ -9,10 +13,10 @@ export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files
   let cameraGeneration = 0;
   let pendingPicker: HTMLInputElement | undefined;
 
-  // The popovers are fixed to the viewport and need the full draft height, including attachments.
+  // The collapsed drawer and the popovers both account for the full draft height.
   new ResizeObserver(() => {
-    form.style.setProperty(
-      "--attachment-composer-height",
+    drawer.style.setProperty(
+      "--drawer-composer-height",
       form.getBoundingClientRect().height + "px",
     );
   }).observe(form, { box: "border-box" });
@@ -52,6 +56,7 @@ export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files
     for (const track of stream?.getTracks() ?? []) track.stop();
     stream = undefined;
     video.srcObject = null;
+    video.hidden = true;
     capture.disabled = true;
   }
 
@@ -103,6 +108,7 @@ export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files
       await video.play();
       if (stream !== opened) return;
       status.hidden = true;
+      video.hidden = false;
       capture.disabled = false;
     } catch (error) {
       if (generation !== cameraGeneration) return;
@@ -119,13 +125,29 @@ export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files
     if (capture.disabled || !stream) return;
     capture.disabled = true;
     const generation = cameraGeneration;
+    const { clientWidth, clientHeight, videoWidth, videoHeight } = video;
+    if (!clientWidth || !clientHeight || !videoWidth || !videoHeight) return captureFailed();
+    // Capture the same centered crop displayed by object-fit: cover.
+    const scale = Math.max(clientWidth / videoWidth, clientHeight / videoHeight);
+    const width = clientWidth / scale;
+    const height = clientHeight / scale;
     const canvas = document.createElement("canvas");
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    canvas.width = Math.round(width);
+    canvas.height = Math.round(height);
     try {
       const context = canvas.getContext("2d");
       if (!context) return captureFailed();
-      context.drawImage(video, 0, 0);
+      context.drawImage(
+        video,
+        (videoWidth - width) / 2,
+        (videoHeight - height) / 2,
+        width,
+        height,
+        0,
+        0,
+        canvas.width,
+        canvas.height,
+      );
       canvas.toBlob(
         (photo) => {
           if (generation !== cameraGeneration) return;
