@@ -2609,7 +2609,9 @@ async function showApp() {
     return;
   }
   renderConnectionBadge();
-  await Promise.all([refreshCatalog(), loadSettings()]);
+  // The permission sheet pauses the activity. Finish foreground requests before presenting it.
+  await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
+  await callAudio.offerNotifications();
 }
 
 const scanButton = $("#scan");

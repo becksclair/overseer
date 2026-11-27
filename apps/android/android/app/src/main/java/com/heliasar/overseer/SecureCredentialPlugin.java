@@ -119,7 +119,7 @@ public class SecureCredentialPlugin extends Plugin {
     };
     private volatile boolean foreground = true;
 
-    private record DeviceConfig(
+    record DeviceConfig(
         String origin,
         String deviceId,
         String displayName,
@@ -176,7 +176,7 @@ public class SecureCredentialPlugin extends Plugin {
         return getContext().getSharedPreferences(STORE, Context.MODE_PRIVATE);
     }
 
-    private SecretKey existingKey() throws Exception {
+    private static SecretKey existingKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (!store.containsAlias(ALIAS)) return null;
@@ -198,7 +198,11 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private DeviceConfig config() throws Exception {
-        String encoded = preferences().getString(VALUE, null);
+        return config(getContext());
+    }
+
+    static DeviceConfig config(Context context) throws Exception {
+        String encoded = context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getString(VALUE, null);
         if (encoded == null) throw new IllegalStateException("Enrollment is required");
         CredentialEnvelope.Payload payload = CredentialEnvelope.unpack(Base64.decode(encoded, Base64.NO_WRAP));
         SecretKey existing = existingKey();
@@ -312,7 +316,16 @@ public class SecureCredentialPlugin extends Plugin {
         return executeRequest(http, config, path, method, body, maxResponseBytes);
     }
 
-    private static JSONObject executeRequest(
+    static final class HttpStatusException extends IOException {
+        final int code;
+
+        HttpStatusException(int code) {
+            super("HTTP_" + code);
+            this.code = code;
+        }
+    }
+
+    static JSONObject executeRequest(
         OkHttpClient client, DeviceConfig config, String path, String method, JSONObject body, Integer maxResponseBytes
     ) throws Exception {
         Request.Builder request = new Request.Builder()
@@ -322,7 +335,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (body == null) request.method(method, null);
         else request.method(method, RequestBody.create(body.toString(), JSON));
         try (Response response = client.newCall(request.build()).execute()) {
-            if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
+            if (!response.isSuccessful()) throw new HttpStatusException(response.code());
             ResponseBody responseBodyValue = response.body();
             String responseBody = responseBodyValue == null
                 ? "{}"
@@ -578,7 +591,8 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private static void resolveEnrollment(PluginCall call, DeviceConfig config) {
+    private void resolveEnrollment(PluginCall call, DeviceConfig config) {
+        HandoffWorker.sync(getContext());
         JSObject result = new JSObject();
         result.put("enrolled", true);
         result.put("deviceId", config.deviceId());
@@ -1022,6 +1036,36 @@ public class SecureCredentialPlugin extends Plugin {
         return resume != null && resume.ownsMedia(sessionId, epoch, voiceCallId, CallAudioPlugin.ownsCall(voiceCallId));
     }
 
+    private synchronized boolean currentPhoneAction(WebSocket socket, long generation, ControlResume target, int epoch) {
+        return controlSocket == socket && callbackState.isCurrentControl(generation) && resume == target
+            && target.ready && target.epoch == epoch;
+    }
+
+    private void handlePhoneAction(WebSocket socket, long generation, ControlResume target, JSONObject frame) {
+        int epoch = frame.optInt("connectionEpoch", -1);
+        if (!target.sessionId.equals(frame.optString("sessionId")) || !currentPhoneAction(socket, generation, target, epoch)) return;
+        String id = frame.optString("requestId");
+        java.util.function.Consumer<JSObject> reply = result -> {
+            synchronized (this) {
+                if (!currentPhoneAction(socket, generation, target, epoch)) return;
+                socket.send(new JSObject().put("type", "phone.result").put("requestId", id)
+                    .put("sessionId", target.sessionId).put("connectionEpoch", epoch).put("result", result).toString());
+            }
+        };
+        try {
+            PhoneAction action = PhoneAction.parse(frame);
+            MainActivity activity = (MainActivity) getActivity();
+            activity.runOnUiThread(() -> {
+                synchronized (this) {
+                    activity.phoneActions.run(target.sessionId, action,
+                        () -> currentPhoneAction(socket, generation, target, epoch), reply);
+                }
+            });
+        } catch (JSONException | IllegalArgumentException error) {
+            reply.accept(PhoneActions.unavailable("Invalid phone action."));
+        }
+    }
+
     private void openSocket(String mode, PluginCall call) {
         ControlResume target = resume;
         target.beginAttempt();
@@ -1032,6 +1076,7 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("sessionId", target.sessionId);
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
+            bootstrap.put("phoneActions", 1);
             bootstrap.put("afterSequence", target.sequence);
             if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
             else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
@@ -1068,6 +1113,10 @@ public class SecureCredentialPlugin extends Plugin {
                         try {
                             JSONObject value = new JSONObject(text);
                             String type = value.optString("type");
+                            if ("phone.action".equals(type)) {
+                                handlePhoneAction(socket, generation, target, value);
+                                return;
+                            }
                             if ("session".equals(type) && target.session(value.optString("sessionId"),
                                 value.optString("owner"), value.optString("provider"), value.optInt("connectionEpoch"))) {
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);

@@ -1,5 +1,6 @@
 package com.heliasar.overseer;
 
+import android.Manifest;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Build;
@@ -14,6 +15,14 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
+
+    final PhoneActions phoneActions = new PhoneActions(this);
+    private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
+        new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
+
+    void requestPhoneLocation() {
+        locationGrant.launch(new String[] {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+    }
 
     void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
 
@@ -54,14 +63,31 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        phoneActions.resumed = true;
+        HandoffWorker.sync(this);
         SecureCredentialPlugin.foregroundChanged(true);
+        phoneActions.resumeLocationIfReady();
         if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this);
     }
 
     @Override
     public void onPause() {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
-        SecureCredentialPlugin.foregroundChanged(false);
+        phoneActions.resumed = false;
+        // The permission sheet temporarily pauses the Activity. A real background transition still reaches onStop.
+        if (!phoneActions.permissionDialog) SecureCredentialPlugin.foregroundChanged(false);
         super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        if (phoneActions.permissionDialog) SecureCredentialPlugin.foregroundChanged(false);
+        super.onStop();
+    }
+
+    @Override
+    public void onDestroy() {
+        phoneActions.destroy();
+        super.onDestroy();
     }
 }

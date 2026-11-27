@@ -83,6 +83,7 @@ export function createCallAudioControls(
     if (ending) await native.stop({ id: ending });
   }
   return {
+    offerNotifications: () => native.offerNotifications(),
     applyMute,
     get inputEnabled() {
       return !muted;
