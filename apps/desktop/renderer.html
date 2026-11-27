@@ -62,7 +62,18 @@
         <div class="activity-label" id="activity-label" hidden>Ready</div>
         <p class="work-status" id="work-status" aria-live="polite" hidden></p>
         <button class="button button--primary voice-toggle" id="start-session" type="button">
-          Start voice
+          <svg
+            class="voice-toggle__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="M12 4v16M8 8v8M16 8v8M4 11v2M20 11v2" />
+          </svg>
+          <span class="voice-toggle__label">Start voice</span>
         </button>
       </section>
 
@@ -76,8 +87,8 @@
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
         </button>
-        <div class="chat-drawer__content" id="chat-drawer-content" aria-hidden="true">
-          <div class="conversation">
+        <div class="chat-drawer__content" id="chat-drawer-content">
+          <div class="conversation" aria-hidden="true">
             <section class="timeline" id="timeline" aria-live="polite">
               <div class="empty">No text messages in this voice session yet.</div>
             </section>

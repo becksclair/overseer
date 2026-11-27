@@ -36,11 +36,20 @@ describe("Android T3 Chat theme", () => {
     },
   );
 
-  test("keeps touch controls and compact layout fallbacks", () => {
+  test("keeps touch controls, composer peek drawer, and compact layout fallbacks", async () => {
+    const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+    const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     expect(androidCss).toContain("min-height: 2.75rem");
     expect(androidCss).toContain("outline: 3px solid var(--t3-focus)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
+    expect(ambientCss).toContain("--drawer-closed-height: 4.85rem");
+    expect(ambientCss).toContain('.thread-feed[aria-hidden="true"]');
+    expect(ambientCss).toContain("var(--overseer-voice-cta-bg)");
+    expect(html).toContain('<div id="chat-drawer-content" class="chat-drawer__content">');
+    expect(html).toContain('<div class="thread-feed" aria-hidden="true">');
+    expect(html).toContain('class="resume-chip__title"');
+    expect(html).toContain('class="voice-toggle__label"');
   });
 
   test("keeps the new-session provider picker in Settings", async () => {
