@@ -500,4 +500,81 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       await service.close();
     }
   });
+
+  test("session-scoped desktopSnapshotActions dispatches capture_window_snapshot and read_selection without exposing them on phoneMcp (Phase 1b)", async () => {
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
+    });
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desktop-snap",
+        },
+      } as never);
+      const receivedActions: Array<Record<string, unknown>> = [];
+      const ready = new Promise<{ sessionId: string; connectionEpoch: number }>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            resolve({
+              sessionId: String(msg.sessionId),
+              connectionEpoch: Number(msg.connectionEpoch),
+            });
+          } else if (msg.type === "phone.action") {
+            receivedActions.push(msg);
+            const action = msg.action as { kind?: string };
+            ws.send(
+              JSON.stringify({
+                type: "phone.result",
+                requestId: msg.requestId,
+                sessionId: msg.sessionId,
+                connectionEpoch: msg.connectionEpoch,
+                result:
+                  action.kind === "read_selection"
+                    ? {
+                        status: "selected_text",
+                        text: "highlighted compiler error",
+                        appName: "Code",
+                      }
+                    : { status: "captured", snapshotId: "snap-123" },
+              }),
+            );
+          }
+        });
+      });
+      await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "snap-action-sess",
+          provider: "openai",
+          owner: "desktop",
+          desktopSnapshotActions: 1,
+        }),
+      );
+      const { sessionId } = await ready;
+
+      const cap = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "capture_window_snapshot",
+        allowMessaging: false,
+      });
+      expect(cap).toEqual({ status: "captured", snapshotId: "snap-123" });
+
+      const sel = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "read_selection",
+      });
+      expect(sel).toEqual({
+        status: "selected_text",
+        text: "highlighted compiler error",
+        appName: "Code",
+      });
+      expect(receivedActions).toHaveLength(2);
+      ws.close();
+    } finally {
+      await service.close();
+    }
+  });
 });

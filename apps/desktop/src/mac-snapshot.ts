@@ -286,3 +286,84 @@ export function captureMacWindowSnapshot(options: {
     );
   });
 }
+
+export type MacSelectionResult =
+  | { status: "selected_text"; text: string; appName: string; windowTitle: string }
+  | { status: "unavailable"; reason: string; message: string };
+
+export function readMacSelectedText(options: {
+  bundleRoot: string;
+  excludePid: number;
+  preferredPid?: number;
+  policy?: MacSnapshotPolicy;
+  timeoutMs?: number;
+}): Promise<MacSelectionResult> {
+  if (process.platform !== "darwin") {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "unsupported_platform",
+      message: "Selection reading is currently supported on macOS only.",
+    });
+  }
+  const helper = resolveMacSnapshotHelperPath(options.bundleRoot);
+  if (!helper) {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "helper_missing",
+      message: "Mac snapshot helper binary is unavailable.",
+    });
+  }
+  const args = ["read-selection", "--exclude-pid", String(options.excludePid)];
+  if (options.preferredPid !== undefined)
+    args.push("--preferred-pid", String(options.preferredPid));
+  if (options.policy?.deniedBundles?.length)
+    args.push("--denied-bundles", options.policy.deniedBundles.join(","));
+  if (options.policy?.deniedTitles?.length)
+    args.push("--denied-titles", options.policy.deniedTitles.join(","));
+  if (options.policy?.deniedDomains?.length)
+    args.push("--denied-domains", options.policy.deniedDomains.join(","));
+
+  return new Promise((resolve) => {
+    execFile(
+      helper,
+      args,
+      { timeout: options.timeoutMs ?? 6_000, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        if (error && !stdout.trim()) {
+          resolve({
+            status: "unavailable",
+            reason: "helper_error",
+            message: "Could not read highlighted text.",
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as Record<string, unknown>;
+          if (parsed.status === "selected_text" && typeof parsed.text === "string") {
+            resolve({
+              status: "selected_text",
+              text: parsed.text,
+              appName: typeof parsed.appName === "string" ? parsed.appName : "",
+              windowTitle: typeof parsed.windowTitle === "string" ? parsed.windowTitle : "",
+            });
+            return;
+          }
+          resolve({
+            status: "unavailable",
+            reason: typeof parsed.reason === "string" ? parsed.reason : "no_selection",
+            message:
+              typeof parsed.message === "string"
+                ? parsed.message
+                : "Nothing is highlighted right now.",
+          });
+        } catch {
+          resolve({
+            status: "unavailable",
+            reason: "invalid_helper_output",
+            message: "Mac snapshot helper returned malformed output.",
+          });
+        }
+      },
+    );
+  });
+}

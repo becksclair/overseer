@@ -77,6 +77,7 @@ export async function main(): Promise<void> {
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
         | "handleVisualQuestion"
+        | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
         | "recordVoiceTurn"
       >
@@ -97,6 +98,8 @@ export async function main(): Promise<void> {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
     },
+    canInspectScreen: (voiceSessionId) =>
+      voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"

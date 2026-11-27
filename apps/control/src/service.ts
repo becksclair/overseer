@@ -55,6 +55,7 @@ type SocketData = {
   actionProvider?: Provider;
   callLocality?: boolean;
   intentActions?: boolean;
+  desktopSnapshotActions?: boolean;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
@@ -418,7 +419,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
       : `${databasePath}.attachments`);
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
-  const snapshots = options.snapshots ?? new SnapshotStore();
+  const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
   const snapshotFence = new Map<
     string,
@@ -890,7 +891,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : {}),
             ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
           });
-          options.onSnapshotArmed?.(meta);
+          if (payload.arm !== false) options.onSnapshotArmed?.(meta);
           return json({ snapshot: meta }, 201);
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
@@ -1400,6 +1401,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.callLocality = value.callLocality === 1;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
             }
+            if (
+              data.principal.kind === "admin" &&
+              init.owner === "desktop" &&
+              value.desktopSnapshotActions === 1
+            ) {
+              data.desktopSnapshotActions = true;
+            }
             for (const [previous, prior] of clients)
               if (
                 previous !== socket &&
@@ -1501,7 +1509,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (value?.type === "phone.result") {
-            if (data.actionProvider) phoneActions.receive(socket, value);
+            if (data.actionProvider || data.desktopSnapshotActions)
+              phoneActions.receive(socket, value);
             return;
           }
           if (
@@ -1673,6 +1682,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
     publish,
     attachments,
     snapshots,
+    hasDesktopSnapshotCapability(sessionId: string): boolean {
+      return [...clients.entries()].some(
+        ([socket, data]) =>
+          data.sessionId === sessionId &&
+          data.owner === "desktop" &&
+          data.principal.kind === "admin" &&
+          data.desktopSnapshotActions === true &&
+          data.epoch !== undefined &&
+          (socket as any).readyState === 1,
+      );
+    },
+    async dispatchDesktopSnapshotAction(
+      sessionId: string,
+      action:
+        | { kind: "capture_window_snapshot"; allowMessaging: false }
+        | { kind: "read_selection" },
+    ) {
+      const target = [...clients.entries()].find(
+        ([socket, data]) =>
+          data.sessionId === sessionId &&
+          data.owner === "desktop" &&
+          data.principal.kind === "admin" &&
+          data.desktopSnapshotActions === true &&
+          data.epoch !== undefined &&
+          (socket as any).readyState === 1,
+      );
+      if (!target)
+        return {
+          status: "unavailable" as const,
+          message: "Desktop snapshot capture is unavailable on this session.",
+        };
+      const [socket, data] = target;
+      return await phoneActions.send(socket, sessionId, data.epoch!, action);
+    },
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>

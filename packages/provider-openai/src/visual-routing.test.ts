@@ -30,6 +30,9 @@ async function setupCall(
   options: {
     activeTask?: () => string | undefined;
     judgeBackground?: () => Promise<boolean>;
+    classify?: () => Promise<
+      "delegate" | "visual" | "steer" | "cancel" | "offer" | "none" | "unsure"
+    >;
   } = {},
 ) {
   const socket = new FakeSocket();
@@ -39,7 +42,7 @@ async function setupCall(
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
     activeTask: options.activeTask,
-    classify: async () => "delegate",
+    classify: options.classify ?? (async () => "delegate"),
     judgeBackground: options.judgeBackground ?? (async () => true),
     onFunctionCall: (call) => {
       functionCalls.push(call);
@@ -237,6 +240,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
   test("canary phrase in visual answer never leaks into subsequent prepare_context lookups after Clear", async () => {
     const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall({
       judgeBackground: async () => true,
+      classify: async () => "none",
     });
     gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
 
@@ -286,7 +290,9 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
   });
 
   test("visual answer spoken after an acknowledgement still open at delivery stays out of prepare_context", async () => {
-    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall();
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall({
+      classify: async () => "none",
+    });
     gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
     socket.emit({
       type: "session.input_transcript.delta",
@@ -615,6 +621,130 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(socket.sent.some((m) => String(m.content ?? "").includes("Capture B looks clean"))).toBe(
       true,
     );
+    gateway.closeAll();
+  });
+
+  test("voice-triggered visual intent routes exclusively on idle, busy, and no-delegation recovery turns (Phase 1b)", async () => {
+    let busy = false;
+    const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+      activeTask: () => (busy ? "Build desktop bundle" : undefined),
+      classify: async () => "visual",
+    });
+
+    // 1) Idle call with Live delegation_id -> visual route, zero delegate_to_operator.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vv1",
+      delta: "What do you think of this layout?",
+      start_ms: 100,
+      end_ms: 250,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "vv2",
+      delegation: { id: "del_voice_vis_1", type: "client" },
+    });
+    await Bun.sleep(60);
+    expect(visualQuestions).toHaveLength(1);
+    expect(visualQuestions[0]?.trigger).toBe("voice");
+    expect(visualQuestions[0]?.delegationId).toBe("del_voice_vis_1");
+    expect(functionCalls).toHaveLength(0);
+
+    // 2) Busy call -> visual route, zero steer_operator.
+    busy = true;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vv3",
+      delta: "Why is this red banner showing?",
+      start_ms: 400,
+      end_ms: 600,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "vv4",
+      delegation: { id: "del_voice_vis_2", type: "client" },
+    });
+    await Bun.sleep(60);
+    expect(visualQuestions).toHaveLength(2);
+    expect(visualQuestions[1]?.trigger).toBe("voice");
+    expect(functionCalls).toHaveLength(0);
+
+    // 3) Idle call without Live delegation_id -> recover() routes to visual, zero operator calls.
+    busy = false;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vv5",
+      delta: "Read what I highlighted.",
+      start_ms: 800,
+      end_ms: 950,
+    });
+    await Bun.sleep(90);
+    expect(visualQuestions).toHaveLength(3);
+    expect(visualQuestions[2]?.trigger).toBe("voice");
+    expect(visualQuestions[2]?.delegationId).toBeUndefined();
+    expect(functionCalls).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  test("Android and non-snapshot calls keep visual intent disabled and route normally to the operator", async () => {
+    const seenAllowVisual: Array<boolean | undefined> = [];
+    const socket = new FakeSocket();
+    const functionCalls: FunctionCall[] = [];
+    const visualQuestions: VisualQuestion[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      canInspectScreen: () => false,
+      classify: async ({ allowVisual }) => {
+        seenAllowVisual.push(allowVisual);
+        return allowVisual ? "visual" : "delegate";
+      },
+      onFunctionCall: (call) => {
+        functionCalls.push(call);
+      },
+      onVisualQuestion: (question) => {
+        visualQuestions.push(question);
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            session: { id: "live_android_1" },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 25,
+        orphanDelegationMs: 25,
+      },
+    });
+    await gateway.createCall({
+      voiceSessionId: "sess-android",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "a_vis_1",
+      delta: "Why is this failing?",
+      start_ms: 100,
+      end_ms: 250,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "a_vis_2",
+      delegation: { id: "del_android_1", type: "client" },
+    });
+    await Bun.sleep(60);
+    expect(seenAllowVisual).toEqual([false]);
+    expect(visualQuestions).toHaveLength(0);
+    expect(functionCalls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
     gateway.closeAll();
   });
 });

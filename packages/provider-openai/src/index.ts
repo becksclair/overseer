@@ -109,6 +109,7 @@ export type VisualQuestion = {
   providerSessionId: string;
   turnId: string;
   question: string;
+  trigger: "armed" | "voice";
   delegationId?: string;
 };
 
@@ -141,6 +142,8 @@ export type LiveGatewayOptions = {
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
   /** Exclusive tool-free visual inspection route for armed or deictic screen turns. */
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
+  /** Per-session check for whether voice-triggered screen capture is available on this call. */
+  canInspectScreen?: (voiceSessionId: string) => boolean;
   /** Every finished turn of either speaker, for the session record. */
   onTurn?: (turn: LiveTurn) => void;
   /** The instruction of the work running for a voice session, if any is. */
@@ -225,8 +228,8 @@ type ActiveCall = {
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
-  /** Finished user turns that no delegation has claimed yet, oldest first. */
-  unclaimed?: Array<{ request: Request; timer: Timer }>;
+  /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
+  unclaimed?: Array<{ request: Request; timer: Timer; settle(): void }>;
   /** A delegation whose words have not arrived yet. */
   orphan?: { delegationId: string; timer: Timer };
   /** Delegation ids the Live session issued; only these may be named in an append. */
@@ -865,31 +868,14 @@ export class OpenAiLiveGateway {
       call.visualArm = undefined;
       call.claimed.add(finished);
       if (!route) return;
-      const turnId = crypto.randomUUID();
-      const delegationIds = new Set<string>();
-      if (turn.delegationId) delegationIds.add(turn.delegationId);
-      for (const id of turn.folded ?? []) delegationIds.add(id);
-      const state: VisualTurnState = {
-        turnId,
-        delegationIds,
-        answered: false,
-        ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
-      };
-      call.visualTurns.set(finished, state);
-      call.visualTurnsById.set(turnId, state);
-      if (call.visualTurnsById.size > 32) {
-        const oldest = call.visualTurnsById.keys().next().value;
-        if (oldest) call.visualTurnsById.delete(oldest);
-      }
-      void Promise.resolve(
-        this.opts.onVisualQuestion?.({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
-          turnId,
-          question: text,
-          ...(turn.delegationId ? { delegationId: turn.delegationId } : {}),
-        }),
-      ).catch((error) => this.opts.onError?.(error));
+      this.claimVisualTurn(
+        call,
+        finished,
+        "armed",
+        turn.delegationId,
+        turn.folded,
+        snapshotGeneration,
+      );
       return;
     }
     if (role === "user" && route) {
@@ -962,7 +948,9 @@ export class OpenAiLiveGateway {
     const waiting = call.unclaimed?.shift();
     if (waiting) {
       clearTimeout(waiting.timer);
+      // Routing with a delegation claims the turn before its first await.
       void this.route(call, waiting.request, delegationId);
+      waiting.settle();
       return;
     }
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
@@ -1015,14 +1003,21 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
+      const allowVisual =
+        Boolean(this.opts.onVisualQuestion) &&
+        (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (activeTask !== undefined) {
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
         // work runs is judged here.
-        const intent = await this.classify({ dialogue, activeTask });
+        const intent = await this.classify({ dialogue, activeTask, allowVisual });
         if (superseded()) return;
         // If the work ended while she was being judged, her turn is a new request.
         if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+          if (intent === "visual" && allowVisual) {
+            this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
+            return;
+          }
           for (const id of folded) this.fold(call, id);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
@@ -1044,8 +1039,12 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
-        const intent = await this.classify({ dialogue });
+        const intent = await this.classify({ dialogue, allowVisual });
         if (call.closed) return;
+        if (intent === "visual" && allowVisual) {
+          this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
+          return;
+        }
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1075,30 +1074,44 @@ export class OpenAiLiveGateway {
       }
       // The delegation may still be on its way. If none comes, check that the voice model did
       // not answer by itself something that needed the computer. Each turn waits on its own, so
-      // a quick "thanks" does not push out the request before it.
+      // a quick "thanks" does not push out the request before it. Routing ends once a late
+      // delegation claims the turn or recovery has judged it, so a background check never runs
+      // ahead of a turn that recovery hands off or inspects visually.
       const unclaimed = (call.unclaimed ??= []);
-      const waiting = {
-        request,
-        timer: setTimeout(() => {
-          const index = unclaimed.indexOf(waiting);
-          if (index < 0) return;
-          unclaimed.splice(index, 1);
-          void this.recover(call, request, dialogue);
-        }, this.timing.missedDelegationMs),
-      };
-      unclaimed.push(waiting);
+      await new Promise<void>((settle) => {
+        const waiting = {
+          request,
+          settle,
+          timer: setTimeout(() => {
+            const index = unclaimed.indexOf(waiting);
+            if (index < 0) return;
+            unclaimed.splice(index, 1);
+            void this.recover(call, request, dialogue).finally(settle);
+          }, this.timing.missedDelegationMs),
+        };
+        unclaimed.push(waiting);
+      });
     } catch (error) {
       this.opts.onError?.(error);
     }
   }
 
-  /** Start work for a turn the voice model should have delegated but did not. */
+  /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
-      if ((await this.classify({ dialogue })) !== "delegate") return;
+      const allowVisual =
+        Boolean(this.opts.onVisualQuestion) &&
+        (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
+      const intent = await this.classify({ dialogue, allowVisual });
+      if (intent !== "delegate" && intent !== "visual") return;
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
+      if (intent === "visual" && allowVisual) {
+        this.claimVisualTurn(call, request.turn, "voice");
+        return;
+      }
+      if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
       await this.emit(call, "delegate_to_operator", undefined, request.turn.text);
@@ -1111,6 +1124,44 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  private claimVisualTurn(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    trigger: "armed" | "voice",
+    delegationId?: string,
+    folded?: string[],
+    snapshotGeneration?: number,
+  ): void {
+    turn.visual = true;
+    call.claimed.add(turn);
+    const turnId = crypto.randomUUID();
+    const delegationIds = new Set<string>();
+    if (delegationId) delegationIds.add(delegationId);
+    for (const id of folded ?? []) delegationIds.add(id);
+    const state: VisualTurnState = {
+      turnId,
+      delegationIds,
+      answered: false,
+      ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
+    };
+    call.visualTurns.set(turn, state);
+    call.visualTurnsById.set(turnId, state);
+    if (call.visualTurnsById.size > 32) {
+      const oldest = call.visualTurnsById.keys().next().value;
+      if (oldest) call.visualTurnsById.delete(oldest);
+    }
+    void Promise.resolve(
+      this.opts.onVisualQuestion?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        turnId,
+        question: turn.text,
+        trigger,
+        ...(delegationId ? { delegationId } : {}),
+      }),
+    ).catch((error) => this.opts.onError?.(error));
   }
 
   /**
@@ -1505,6 +1556,7 @@ export class OpenAiLiveGateway {
       call.work?.timer,
     ])
       if (timer) clearTimeout(timer);
+    for (const waiting of call.unclaimed ?? []) waiting.settle();
     const socket = call.socket;
     call.socket = undefined;
     call.connected = false;

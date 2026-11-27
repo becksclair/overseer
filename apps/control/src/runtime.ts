@@ -1787,7 +1787,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     await dispatchPending(pending);
   };
 
-  const snapshots = options.snapshots ?? new SnapshotStore();
+  const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   try {
     service = createControlService({
       ...options,
@@ -3064,37 +3064,72 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         service.publish,
       );
     },
-    /** Handle a capture-armed visual turn strictly through the tool-free vision lane (fail closed). */
+    /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
-      const current = ledger.currentSessionConnection(question.voiceSessionId);
-      const activeSnapshots =
-        current?.owner === "desktop"
-          ? snapshots
-              .list(question.voiceSessionId)
-              .filter((snap) => snap.connectionEpoch === current.connectionEpoch)
-          : [];
-      if (!options.visionLane || activeSnapshots.length === 0) {
+      const deliver = (summary: string) => {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,
           providerSessionId: question.providerSessionId,
           turnId: question.turnId,
-          summary:
-            activeSnapshots.length === 0
-              ? "There is no active screen capture to look at right now."
-              : "Visual inspection is unavailable right now.",
+          summary,
         });
+      };
+      if (!options.visionLane) {
+        deliver("Visual inspection is unavailable right now.");
         return;
       }
+      const wantsSelection =
+        question.trigger === "voice" &&
+        /\b(highlight(?:ed)?|selected\s+text|text\s+i(?:'ve|\s+have)?\s+selected|what\s+i(?:'ve|\s+have)?\s+(?:highlighted|selected))\b/iu.test(
+          question.question,
+        );
+      if (wantsSelection) {
+        const selected = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
+          kind: "read_selection",
+        });
+        if (selected.status !== "selected_text" || !selected.text) {
+          deliver(selected.message ?? "I couldn't read any highlighted text right now.");
+          return;
+        }
+        const result = await options.visionLane.inspect({
+          question: question.question,
+          snapshots: [],
+          selectedText: selected.text,
+        });
+        deliver(result.ok ? result.summary : result.message);
+        return;
+      }
+
+      const wantsComparison = /\b(better|worse|compare|before|after|diff(?:erence)?)\b/iu.test(
+        question.question,
+      );
+      let activeSnapshots = snapshots.list(question.voiceSessionId);
+      // A spoken question is about the screen now, so it always adds a fresh capture; a
+      // comparison then spans the rolling buffer up to and including it.
+      if (question.trigger === "voice") {
+        const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
+          kind: "capture_window_snapshot",
+          allowMessaging: false,
+        });
+        if (captured.status !== "captured") {
+          deliver(captured.message ?? "I couldn't capture the active window right now.");
+          return;
+        }
+        activeSnapshots = snapshots.list(question.voiceSessionId);
+      }
+      if (activeSnapshots.length === 0) {
+        deliver("There is no active screen capture to look at right now.");
+        return;
+      }
+      const chosen =
+        wantsComparison && activeSnapshots.length >= 2
+          ? activeSnapshots
+          : [activeSnapshots[activeSnapshots.length - 1]!];
       const result = await options.visionLane.inspect({
         question: question.question,
-        snapshots: activeSnapshots,
+        snapshots: chosen,
       });
-      options.openAiRealtime?.deliverVisualAnswer?.({
-        voiceSessionId: question.voiceSessionId,
-        providerSessionId: question.providerSessionId,
-        turnId: question.turnId,
-        summary: result.ok ? result.summary : result.message,
-      });
+      deliver(result.ok ? result.summary : result.message);
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
       const task = active;

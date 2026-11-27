@@ -21,7 +21,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { getMacLocation } from "./mac-location.ts";
-import { captureMacWindowSnapshot, parsePolicyFromEnv } from "./mac-snapshot.ts";
+import {
+  captureMacWindowSnapshot,
+  parsePolicyFromEnv,
+  readMacSelectedText,
+} from "./mac-snapshot.ts";
 import os from "node:os";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -719,6 +723,99 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     }
     if (message?.type === "phone.action") {
       if (process.platform === "darwin") {
+        const actionKind = message?.action?.kind;
+        if (actionKind === "capture_window_snapshot" || actionKind === "read_selection") {
+          void (async () => {
+            const currentIdentity =
+              controlSockets.get(event.sender.id) === record &&
+              socket.readyState === WebSocketClient.OPEN
+                ? record.identity
+                : undefined;
+            if (
+              !currentIdentity ||
+              message.sessionId !== currentIdentity.sessionId ||
+              message.connectionEpoch !== currentIdentity.connectionEpoch
+            )
+              return;
+            const appPath = app.getAppPath();
+            const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
+            const snapBundleRoot = path.join(sourceRoot, "dist");
+            let result;
+            try {
+              if (actionKind === "read_selection") {
+                const selected = await readMacSelectedText({
+                  bundleRoot: snapBundleRoot,
+                  excludePid: process.pid,
+                  policy: parsePolicyFromEnv(process.env),
+                });
+                result =
+                  selected.status === "selected_text"
+                    ? { status: "selected_text", text: selected.text, appName: selected.appName }
+                    : { status: "unavailable", message: selected.message };
+              } else {
+                const captured = await captureMacWindowSnapshot({
+                  bundleRoot: snapBundleRoot,
+                  excludePid: process.pid,
+                  allowMessaging: false,
+                  policy: parsePolicyFromEnv(process.env),
+                });
+                if (captured.status !== "captured") {
+                  result = { status: "unavailable", message: captured.message };
+                } else {
+                  const uploaded = await controlHttpRequest(
+                    `/v1/sessions/${encodeURIComponent(currentIdentity.sessionId)}/snapshots`,
+                    {
+                      method: "POST",
+                      headers: {
+                        "Content-Type": "application/json",
+                        "X-Client-Id": record.clientId,
+                        "X-Connection-Epoch": String(currentIdentity.connectionEpoch),
+                      },
+                      body: JSON.stringify({
+                        arm: false,
+                        pngBase64: captured.png.toString("base64"),
+                        imageWidth: captured.imageWidth,
+                        imageHeight: captured.imageHeight,
+                        window: captured.window,
+                        axText: captured.axText,
+                        axTruncated: captured.axTruncated,
+                        pointer: captured.pointer,
+                        capturedAt: captured.capturedAt,
+                      }),
+                    },
+                  );
+                  result =
+                    uploaded.available && uploaded.body?.snapshot?.snapshotId
+                      ? { status: "captured", snapshotId: uploaded.body.snapshot.snapshotId }
+                      : {
+                          status: "unavailable",
+                          message: uploaded.available ? "Snapshot upload failed." : uploaded.reason,
+                        };
+                }
+              }
+            } catch (error) {
+              result = {
+                status: "unavailable",
+                message: error instanceof Error ? error.message : "Desktop snapshot action failed.",
+              };
+            }
+            if (
+              controlSockets.get(event.sender.id) === record &&
+              socket.readyState === WebSocketClient.OPEN
+            ) {
+              socket.send(
+                JSON.stringify({
+                  type: "phone.result",
+                  requestId: message.requestId,
+                  sessionId: message.sessionId,
+                  connectionEpoch: message.connectionEpoch,
+                  result,
+                }),
+              );
+            }
+          })();
+          return;
+        }
         void handleDesktopMapAction(
           message,
           () =>
@@ -878,7 +975,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           sessionId: bootstrap.sessionId,
           provider: bootstrap.provider,
           owner: "desktop",
-          ...(process.platform === "darwin" ? { desktopMapActions: 1, callLocality: 1 } : {}),
+          ...(process.platform === "darwin"
+            ? { desktopMapActions: 1, desktopSnapshotActions: 1, callLocality: 1 }
+            : {}),
           afterSequence: bootstrap.afterSequence,
         }),
       );

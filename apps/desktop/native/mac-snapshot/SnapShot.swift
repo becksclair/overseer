@@ -51,6 +51,13 @@ struct PreflightResult: Codable {
     let accessibilityGranted: Bool
 }
 
+struct SelectionSuccess: Codable {
+    let status: String
+    let text: String
+    let appName: String
+    let windowTitle: String
+}
+
 let defaultDeniedBundles: Set<String> = [
     "com.1password.1password",
     "com.agilebits.onepassword7",
@@ -493,6 +500,69 @@ case "capture-window":
         axTruncated: ax.truncated,
         pointer: pointer,
         capturedAt: ISO8601DateFormatter().string(from: Date())
+    ))
+
+case "read-selection":
+    guard AXIsProcessTrusted() else {
+        fail("accessibility_denied", "Allow Accessibility for Overseer in System Settings to read highlighted text.")
+    }
+    let excludePid = Int32(flags["--exclude-pid"] ?? "") ?? ProcessInfo.processInfo.processIdentifier
+    let preferredPid = flags["--preferred-pid"].flatMap { Int32($0) }
+    let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
+    let deniedTitles = splitCsv(flags["--denied-titles"])
+    let deniedDomains = splitCsv(flags["--denied-domains"])
+
+    guard let target = resolveTargetWindow(excludePid: excludePid, preferredPid: preferredPid) else {
+        fail("no_window", "No eligible foreground window is available.")
+    }
+    let bundleLower = target.bundleId?.lowercased() ?? ""
+    if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
+        fail("denied_app", "Reading selection is blocked for \(target.ownerName).")
+    }
+    if messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
+        fail("denied_messaging", "Reading selection from \(target.ownerName) is blocked on voice triggers.")
+    }
+    let titleLower = target.title.lowercased()
+    if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
+        fail("denied_title", "Reading selection is blocked by your window-title denylist.")
+    }
+    let isBrowser = browserBundles.contains(where: { $0.lowercased() == bundleLower })
+    var preHost: String?
+    if isBrowser && !deniedDomains.isEmpty {
+        guard let host = readBrowserActiveHost(pid: target.pid, target: target) else {
+            fail("unverified_browser_origin", "Could not verify the active browser domain; declined fail-closed.")
+        }
+        if hostMatchesDenied(host, deniedDomains: deniedDomains) {
+            fail("denied_domain", "Reading selection is blocked for domain \(host).")
+        }
+        preHost = host
+    }
+    // Strictly same-PID focused element AXSelectedText without touching the clipboard.
+    let appElement = AXUIElementCreateApplication(target.pid)
+    guard let focusedObj = axAttribute(appElement, kAXFocusedUIElementAttribute),
+          CFGetTypeID(focusedObj) == AXUIElementGetTypeID() else {
+        fail("no_selection", "No focused text element found in \(target.ownerName).")
+    }
+    let focused = focusedObj as! AXUIElement
+    guard let rawSelected = axAttribute(focused, kAXSelectedTextAttribute) as? String else {
+        fail("no_selection", "Nothing is highlighted in \(target.ownerName).")
+    }
+    let trimmed = rawSelected.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        fail("no_selection", "Nothing is highlighted in \(target.ownerName).")
+    }
+    if isBrowser && !deniedDomains.isEmpty {
+        guard let postHost = readBrowserActiveHost(pid: target.pid, target: target),
+              postHost == preHost,
+              !hostMatchesDenied(postHost, deniedDomains: deniedDomains) else {
+            fail("origin_changed_during_capture", "The active browser tab changed while reading selection; discarded fail-closed.")
+        }
+    }
+    writeJson(SelectionSuccess(
+        status: "selected_text",
+        text: String(trimmed.prefix(maxAxChars)),
+        appName: target.ownerName,
+        windowTitle: target.title
     ))
 
 default:

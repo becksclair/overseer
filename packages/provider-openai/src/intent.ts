@@ -9,6 +9,8 @@
 export type TurnIntent =
   /** Needs work on the user's computer. */
   | "delegate"
+  /** Asks the assistant to inspect or read what is visible or highlighted on her screen. */
+  | "visual"
   /** Adds to or changes the work that is running. */
   | "steer"
   /** Stops the work that is running. */
@@ -25,6 +27,8 @@ export type TurnIntentRequest = {
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
+  /** True only when the owning session advertises desktop visual inspection capability. */
+  allowVisual?: boolean;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
@@ -35,6 +39,11 @@ const MIN_CONFIDENCE = 0.75;
 
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
+  {
+    value: "visual",
+    description:
+      "Asks the assistant to look at, critique, compare, or read what is currently visible or highlighted on her screen (such as 'what do you think of this?', 'why is this failing?', 'better or worse?', or 'read what I highlighted')",
+  },
   {
     value: "steer",
     description:
@@ -47,6 +56,11 @@ const ACTIVE_CHOICES = [
   },
 ];
 const IDLE_CHOICES = [
+  {
+    value: "visual",
+    description:
+      "Asks the assistant to look at, critique, compare, or read what is currently visible or highlighted on her screen (such as 'what do you think of this?', 'look at this', 'why is this failing?', 'better or worse?', or 'read what I highlighted')",
+  },
   {
     value: "delegate",
     description:
@@ -151,7 +165,13 @@ async function decide(
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
-  return async ({ dialogue, activeTask }) => {
+  return async ({ dialogue, activeTask, allowVisual }) => {
+    const activeChoices = allowVisual
+      ? ACTIVE_CHOICES
+      : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
+    const idleChoices = allowVisual
+      ? IDLE_CHOICES
+      : IDLE_CHOICES.filter((choice) => choice.value !== "visual");
     try {
       const [answer] = await decideWithConfidence(
         options,
@@ -170,15 +190,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             instructions: activeTask
               ? "What does the user's last turn ask for, relative to the work that is running?"
               : "What does the user's last turn ask for?",
-            choices: activeTask ? ACTIVE_CHOICES : IDLE_CHOICES,
+            choices: activeTask ? activeChoices : idleChoices,
           },
         ],
       );
       if (!answer) return "unsure";
       if (answer.confidence >= MIN_CONFIDENCE) return answer.choice as TurnIntent;
-      // Sure it is not work, but split between offering and talking: either way nothing starts.
-      const { delegate = 1, offer = 0, none = 0 } = answer.probabilities;
-      if (!activeTask && 1 - delegate >= MIN_CONFIDENCE) return offer >= none ? "offer" : "none";
+      // Sure it is not work or visual inspection, but split between offering and talking.
+      const { delegate = 1, visual = 0, offer = 0, none = 0 } = answer.probabilities;
+      if (!activeTask && 1 - delegate - visual >= MIN_CONFIDENCE)
+        return offer >= none ? "offer" : "none";
       return "unsure";
     } catch (error) {
       options.onError?.(error);

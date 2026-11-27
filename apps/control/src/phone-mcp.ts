@@ -24,6 +24,9 @@ export type PhoneAction =
     }
   | { kind: "location" }
   | { kind: "local_context" }
+  /** Session-scoped desktop-only visual triggers; never exposed in `toolsByOwner` on phone MCP. */
+  | { kind: "capture_window_snapshot"; allowMessaging: false }
+  | { kind: "read_selection" }
   | {
       kind: "walk_to";
       latitude: number;
@@ -52,8 +55,13 @@ export type PhoneResult = {
     | "intents"
     | "location"
     | "local_context"
+    | "captured"
+    | "selected_text"
     | "unavailable";
   candidates?: IntentCandidate[];
+  snapshotId?: string;
+  text?: string;
+  appName?: string;
   locality?: string;
   observedAt?: string;
   weatherCenter?: { latitude: number; longitude: number };
