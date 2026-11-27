@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { provisionMusicSkill } from "./t3-operator-manager.ts";
+import { T3McpClient } from "@overseer/t3-operator";
+import { createT3OperatorManager, provisionMusicSkill } from "./t3-operator-manager.ts";
 
 test("fresh agents see updated source content and existing project skills remain intact", async () => {
   const root = await mkdtemp(join(tmpdir(), "overseer-operator-skill-"));
@@ -62,6 +63,38 @@ test("a link left by a removed checkout is repointed at the current one", async 
     const installed = join(workspace, ".agents", "skills", "music-playback");
     expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("current");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an unavailable skills directory reports the installation failure and allows operator startup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-operator-skill-"));
+  const workspaceRoot = join(root, "workspace");
+  const credentialPath = join(root, "credential.json");
+  const reports: unknown[] = [];
+  const project = spyOn(T3McpClient.prototype, "call").mockResolvedValue({ workspaceRoot });
+  try {
+    await mkdir(workspaceRoot);
+    await writeFile(join(workspaceRoot, ".agents"), "existing workspace file");
+    await writeFile(
+      credentialPath,
+      JSON.stringify({
+        origin: "http://127.0.0.1",
+        clientId: "test",
+        accessToken: "fixture",
+        expiresAt: Date.now() + 60_000,
+      }),
+      { mode: 0o600 },
+    );
+    await createT3OperatorManager({
+      projectId: "test",
+      credentialPath,
+      workspaceRoot,
+      onError: (error) => reports.push(error),
+    });
+    expect(reports).toHaveLength(1);
+  } finally {
+    project.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });

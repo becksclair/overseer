@@ -75,6 +75,10 @@ export async function createT3OperatorManager(options: {
     workspaceRoot = project.workspaceRoot;
     projectId = options.projectId;
   } else projectId = await ensureT3OperatorProject(client, options.workspaceRoot);
-  await provisionMusicSkill(workspaceRoot);
+  await provisionMusicSkill(workspaceRoot).catch((error: unknown) => {
+    options.onError?.(
+      new Error("Could not install the operator music-playback skill", { cause: error }),
+    );
+  });
   return new T3OperatorManager({ client, projectId, onError: options.onError });
 }
