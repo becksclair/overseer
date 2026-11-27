@@ -93,7 +93,10 @@ const describeTools = (owner: ActionOwner) => [
         latitude: { type: "number", minimum: -90, maximum: 90 },
         longitude: { type: "number", minimum: -180, maximum: 180 },
       },
-      oneOf: [{ required: ["placeId"] }, { required: ["label", "latitude", "longitude"] }],
+      oneOf: [
+        { required: ["placeId"], properties: { label: false, latitude: false, longitude: false } },
+        { required: ["label", "latitude", "longitude"], properties: { placeId: false } },
+      ],
       additionalProperties: false,
     },
   },
