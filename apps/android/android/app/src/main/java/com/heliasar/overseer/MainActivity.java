@@ -32,7 +32,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
-        if (bridge != null) ChatAssetClient.install(bridge);
+        if (bridge != null) {
+            ChatAssetClient.install(bridge);
+            bridge.getWebView().setWebChromeClient(new ComposerChromeClient(bridge));
+        }
         // Apply after Capacitor queues its initial system-bar appearance.
         getWindow().getDecorView().post(this::applySystemAppearance);
     }

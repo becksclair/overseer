@@ -385,12 +385,18 @@ button:active:not(:disabled) {
 .chat-drawer:not([hidden]) {
   --grip-height: 1.25rem;
   --drawer-closed-height: 4.85rem;
+  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
   position: fixed;
   inset: auto 0 0;
   z-index: 55;
   display: flex;
   flex-direction: column;
-  height: calc(var(--drawer-closed-height) + env(safe-area-inset-bottom));
+  height: max(
+    calc(var(--drawer-closed-height) + env(safe-area-inset-bottom)),
+    calc(
+      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
+    )
+  );
   max-height: calc(100dvh - var(--header-bottom));
   border: 1px solid color-mix(in srgb, var(--overseer-sheet-border), transparent var(--drawer-dock));
   border-bottom: 0;
@@ -433,12 +439,13 @@ button:active:not(:disabled) {
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
 .chat-drawer__content {
+  --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
+  --drawer-content-right: max(0.7rem, env(safe-area-inset-right));
   min-height: 0;
   flex: 1;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  padding: 0 max(0.7rem, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 0.5rem)
-    max(0.7rem, env(safe-area-inset-left));
+  padding: 0 var(--drawer-content-right) var(--drawer-content-bottom) var(--drawer-content-left);
 }
 .chat-drawer:not([data-dragging]) .thread-feed[aria-hidden="true"] {
   visibility: hidden;
@@ -446,9 +453,6 @@ button:active:not(:disabled) {
 }
 .chat-drawer[data-open="false"] .task-form textarea {
   max-height: 2.5rem;
-}
-.chat-drawer[data-open="false"] #picked-files {
-  display: none;
 }
 .conversation {
   flex: 1;
@@ -723,4 +727,114 @@ button:active:not(:disabled) {
   flex-wrap: wrap;
   gap: 0.3rem;
   grid-column: 1 / -1;
+}
+
+.attachment-popup {
+  --attachment-bottom: calc(
+    var(--drawer-content-bottom) + var(--drawer-composer-height, var(--composer-row-height)) +
+      0.4rem
+  );
+  position: fixed;
+  inset: auto;
+  bottom: var(--attachment-bottom);
+  left: calc(var(--drawer-content-left) + 1px);
+  max-width: calc(100% - var(--drawer-content-left) - var(--drawer-content-right) - 2px);
+  max-height: calc(100dvh - var(--attachment-bottom) - var(--titlebar-height) - 0.5rem);
+  overflow: auto;
+  margin: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1.35rem;
+  color: var(--t3-foreground);
+  background: var(--t3-sheet-solid);
+  box-shadow: 0 8px 30px var(--t3-drawer-shadow);
+}
+
+#attachment-menu {
+  width: 14rem;
+}
+
+#attachment-menu button {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 3.1rem;
+  padding: 0.3rem 0.55rem;
+  border: 0;
+  border-radius: 0.9rem;
+  background: transparent;
+  font-size: 1rem;
+}
+
+#attachment-menu button:is(:active, :focus-visible) {
+  background: var(--t3-row-hover);
+}
+
+#attachment-menu svg {
+  width: 2.2rem;
+  height: 2.2rem;
+  padding: 0.47rem;
+  border-radius: 50%;
+  background: var(--t3-grouped-card);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#camera-sheet {
+  width: 24rem;
+  padding: 0.55rem;
+}
+
+#camera-sheet:popover-open {
+  animation: camera-sheet-in 180ms ease-out;
+}
+
+.camera-preview {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  max-height: min(32dvh, 14rem);
+  overflow: hidden;
+  border-radius: 0.9rem;
+  background: var(--t3-grouped-card);
+}
+
+.camera-preview video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+#camera-status {
+  display: grid;
+  align-content: center;
+  padding-inline: 1rem;
+  color: var(--t3-foreground-secondary);
+  text-align: center;
+  font-size: 0.875rem;
+}
+
+.camera-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.camera-actions button {
+  flex: 1;
+  min-height: 2.75rem;
+  border-radius: 999px;
+  font-size: 0.875rem;
+}
+
+@keyframes camera-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(1.5rem);
+  }
 }
