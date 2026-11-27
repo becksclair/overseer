@@ -12,7 +12,7 @@
  *
  * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
@@ -125,6 +125,12 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
 
   // Identity: rename the executable and set what macOS shows and asks permission for.
   const contents = join(appRoot, "Contents");
+  const helpers = join(contents, "Helpers");
+  await mkdir(helpers, { recursive: true });
+  await rename(
+    join(payload, "dist", "Overseer Location.app"),
+    join(helpers, "Overseer Location.app"),
+  );
   run(["mv", join(contents, "MacOS/Electron"), join(contents, "MacOS/Overseer")]);
   await writeIcon(appRoot);
   const plist = join(contents, "Info.plist");
@@ -137,6 +143,14 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
     ["CFBundleVersion", version],
     ["CFBundleIconFile", "overseer.icns"],
     ["NSMicrophoneUsageDescription", MICROPHONE_USAGE],
+    [
+      "NSLocationUsageDescription",
+      "Overseer uses your location when you ask for nearby places or directions.",
+    ],
+    [
+      "NSLocationWhenInUseUsageDescription",
+      "Overseer uses your location when you ask for nearby places or directions.",
+    ],
   ] as const)
     run(["plutil", "-replace", key, "-string", value, plist], { quiet: true });
   await rm(join(contents, "Resources/electron.icns"), { force: true });

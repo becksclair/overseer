@@ -21,6 +21,23 @@ function run(command: string[]): void {
 export async function buildDesktopMainArtifacts(outputRootInput: string): Promise<void> {
   const outputRoot = resolve(outputRootInput);
   await mkdir(outputRoot, { recursive: true });
+  if (process.platform === "darwin") {
+    const source = resolve(projectRoot, "apps/desktop/native/mac-location");
+    const helper = resolve(outputRoot, "Overseer Location.app");
+    const executable = resolve(helper, "Contents/MacOS/Overseer Location");
+    await mkdir(resolve(helper, "Contents/MacOS"), { recursive: true });
+    await copyFile(resolve(source, "Info.plist"), resolve(helper, "Contents/Info.plist"));
+    run([
+      "xcrun",
+      "swiftc",
+      "-target",
+      `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macos13.0`,
+      resolve(source, "Location.swift"),
+      "-o",
+      executable,
+    ]);
+    run(["codesign", "--force", "--sign", "-", helper]);
+  }
   await copyFile(
     resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),
     resolve(outputRoot, "app-icon.png"),
