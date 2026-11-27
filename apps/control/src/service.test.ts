@@ -106,6 +106,24 @@ const sessionBinding = (sessionId: string) => ({
   variant: "low",
 });
 
+function callOpenLink(base: string, key: string, thread: string, signedAs = thread) {
+  return fetch(`http://${base}/v1/phone/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + createHmac("sha256", key).update(signedAs).digest("hex"),
+      "x-overseer-thread-id": thread,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "open_link", arguments: { url: "https://example.org/" } },
+    }),
+  });
+}
+
 function enrollTestDevice(
   ledger: Ledger,
   deviceId: string,
@@ -707,22 +725,7 @@ describe("control service", () => {
         }),
       });
       const base = `127.0.0.1:${service.port}`;
-      const call = (thread: string, signedAs = thread) =>
-        fetch(`http://${base}/v1/phone/mcp`, {
-          method: "POST",
-          headers: {
-            Authorization: "Bearer " + createHmac("sha256", key).update(signedAs).digest("hex"),
-            "x-overseer-thread-id": thread,
-            "content-type": "application/json",
-            accept: "application/json, text/event-stream",
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: "open_link", arguments: { url: "https://example.org/" } },
-          }),
-        });
+      const call = (thread: string, signedAs = thread) => callOpenLink(base, key, thread, signedAs);
       const connect = async (
         session: string,
         type: "start" | "resume",
@@ -772,6 +775,9 @@ describe("control service", () => {
         };
         expect(await other.hasQueued("phone.action")).toBe(false);
         other.socket.send(JSON.stringify({ ...receipt, result: { status: "unavailable" } }));
+        // Wait for the other socket to process its receipt before the owner replies.
+        other.socket.send("not-json");
+        await other.next("error");
         client.socket.send(JSON.stringify({ ...receipt, result: { status: "opened" } }));
         expect((await (await response).json()).result.structuredContent.status).toBe("opened");
 
@@ -826,6 +832,69 @@ describe("control service", () => {
       }
     },
   );
+
+  test("a delayed resume does not cancel a newer connection’s pending action", async () => {
+    const ledger = new Ledger(":memory:");
+    const sessionId = "delayed-resume";
+    const binding = sessionBinding(sessionId);
+    ledger.startSessionConnection(sessionId, "openai", "desktop", binding);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let firstResume = true;
+    const key = "test phone operator key";
+    const service = createControlService({
+      ledger,
+      phoneMcpKey: key,
+      prepareSession: async () => ({
+        async commit() {
+          if (firstResume) {
+            firstResume = false;
+            entered.resolve();
+            await release.promise;
+          }
+        },
+        rollback() {},
+      }),
+    });
+    const base = `127.0.0.1:${service.port}`;
+    const resume = async () => {
+      const client = await SocketInbox.open(`ws://${base}/v1/control`);
+      client.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          desktopMapActions: 1,
+        }),
+      );
+      return client;
+    };
+    try {
+      const delayed = await resume();
+      await entered.promise;
+      const current = await resume();
+      expect((await current.next("session")).connectionEpoch).toBe(3);
+      const response = callOpenLink(base, key, binding.opencodeSessionId);
+      const action = await current.next("phone.action");
+      release.resolve();
+      expect((await delayed.next("error")).error.message).toContain("Stale connection epoch 2");
+      current.socket.send(
+        JSON.stringify({
+          type: "phone.result",
+          sessionId,
+          connectionEpoch: action.connectionEpoch,
+          requestId: action.requestId,
+          result: { status: "opened" },
+        }),
+      );
+      expect((await (await response).json()).result.structuredContent.status).toBe("opened");
+    } finally {
+      release.resolve();
+      await service.close();
+      ledger.close();
+    }
+  });
 
   test("allows an enrolled Android owner to upload and replay media while rejecting another device", async () => {
     const ledger = new Ledger(":memory:");

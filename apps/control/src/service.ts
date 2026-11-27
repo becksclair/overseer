@@ -1159,6 +1159,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               await prepared?.rollback();
               throw error;
             }
+            // Another resume can advance the epoch while the prepared connection commits.
+            ledger.assertCurrentConnection(init.sessionId, init.provider, epoch);
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;
