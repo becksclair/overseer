@@ -20,7 +20,11 @@ export async function phoneOperatorAccess(
       throw new Error("Invalid Overseer phone MCP key file");
     key = config.key;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+      // oxlint-disable-next-line preserve-caught-error -- Parser errors may quote key file contents.
+      throw new Error(
+        `Cannot start overseerd with the phone MCP key file at ${path}. Restore a readable, valid file or move it aside to generate a new key on restart.`,
+      );
     key = randomBytes(32).toString("base64url");
   }
   return {
