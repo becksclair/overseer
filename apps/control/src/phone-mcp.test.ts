@@ -287,6 +287,20 @@ describe("operator phone tools", () => {
     ).toBe("queued");
   });
 
+  test("a direct Android route accepts a selected place with a long name", async () => {
+    const prefix = "A".repeat(255);
+    const { call, actions } = harness("android", undefined, prefix + "🗺 Museum");
+    const { candidates } = (await call("find_nearby_place", { query: "museum", center: coords }))
+      .structuredContent;
+    await call("walk_to_place", { placeId: candidates[0].placeId });
+    expect(actions.at(-1)?.action).toEqual({
+      kind: "walk_to",
+      label: prefix,
+      latitude: 40.422,
+      longitude: coords.longitude,
+    });
+  });
+
   test("a Mac with no handoff configured reports the phone unavailable", async () => {
     const { call, actions } = harness("desktop");
     const { candidates } = (await call("find_nearby_place", { query: "shop", center: coords }))

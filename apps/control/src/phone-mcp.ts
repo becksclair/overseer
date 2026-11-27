@@ -127,6 +127,16 @@ function hasKeys(value: Record<string, unknown>, keys: string[]): boolean {
   );
 }
 
+// Android accepts up to 256 UTF-16 units. Leave a complete character at the boundary.
+function androidWalkingLabel(name: string) {
+  return (
+    name
+      .trim()
+      .slice(0, 256)
+      .replace(/[\uD800-\uDBFF]$/u, "") || "Walking destination"
+  );
+}
+
 function shortText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 200;
 }
@@ -274,12 +284,7 @@ export function createPhoneMcpHandler(options: {
           kind: "walk_to",
           latitude: place.latitude,
           longitude: place.longitude,
-          // Android limits notification labels to 256 UTF-16 units. Drop a split surrogate pair.
-          label:
-            place.name
-              .trim()
-              .slice(0, 256)
-              .replace(/[\uD800-\uDBFF]$/u, "") || "Walking destination",
+          label: androidWalkingLabel(place.name),
         });
         return toolResult(result, result.status === "unavailable");
       }
@@ -295,7 +300,8 @@ export function createPhoneMcpHandler(options: {
           const place = selectedPlace(sessionId, destination.placeId);
           if (!place)
             return failure("That place is unavailable in this session. Search for it again.");
-          const { latitude, longitude, name: label } = place;
+          const { latitude, longitude } = place;
+          const label = owner === "android" ? androidWalkingLabel(place.name) : place.name;
           action = { kind: "walk_to", latitude, longitude, label };
           // Google formatted addresses identify the storefront. Photon may supply only a street or city.
           if (mapsApp === "apple" && place.googlePlaceId && place.address)
