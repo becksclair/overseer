@@ -1,5 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { T3McpClient } from "@overseer/t3-operator";
@@ -62,6 +71,20 @@ test("a link left by a removed checkout is repointed at the current one", async 
     await provisionMusicSkill(workspace, current);
     const installed = join(workspace, ".agents", "skills", "music-playback");
     expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("current");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a symlink lookup error preserves the operator's original entry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-skill-link-"));
+  try {
+    const skills = join(root, ".agents", "skills");
+    await mkdir(skills, { recursive: true });
+    const installed = join(skills, "music-playback");
+    await symlink("music-playback", installed);
+    await expect(provisionMusicSkill(root)).rejects.toMatchObject({ code: "ELOOP" });
+    expect(await readlink(installed)).toBe("music-playback");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

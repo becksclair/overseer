@@ -33,7 +33,10 @@ export async function provisionMusicSkill(
     (await lstat(installed)).isSymbolicLink() &&
     !(await stat(installed).then(
       () => true,
-      () => false,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
     ))
   ) {
     await unlink(installed).catch((error: NodeJS.ErrnoException) => {
