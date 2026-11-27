@@ -90,6 +90,7 @@ import {
 } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
 import { AndroidGeminiHost } from "./gemini-host.ts";
@@ -270,13 +271,33 @@ let selectedSessionId: string | undefined =
 let lifecycleBusy = false;
 let suspended = false;
 let enrolled = false;
-let idleConnectionLabel = "Checking…";
+let serviceOrigin: string | undefined;
+let serviceOnline: boolean | undefined;
+let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
 
 function renderConnectionBadge() {
   connection.hidden = !enrolled;
-  connection.textContent = sessionConnectionLabel ?? idleConnectionLabel;
+  connection.textContent =
+    sessionConnectionLabel ??
+    (serviceOnline === undefined ? "Checking…" : serviceOnline ? "Online" : "Offline");
+  connection.dataset.online = String(!sessionConnectionLabel && serviceOnline === true);
 }
+
+function syncHealthPolling() {
+  if (!serviceOrigin || suspended || document.hidden) {
+    stopHealthPolling?.();
+    stopHealthPolling = undefined;
+    serviceOnline = undefined;
+    renderConnectionBadge();
+  } else if (!stopHealthPolling) {
+    stopHealthPolling = watchServiceHealth(serviceOrigin, (online) => {
+      serviceOnline = online;
+      renderConnectionBadge();
+    });
+  }
+}
+document.addEventListener("visibilitychange", syncHealthPolling);
 
 function setSessionConnection(label?: string) {
   sessionConnectionLabel = label;
@@ -2583,21 +2604,14 @@ async function showApp() {
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
   settingsPanel.hidden = !status.enrolled;
-  idleConnectionLabel = "Checking…";
+  serviceOrigin = enrolled ? status.origin : undefined;
+  syncHealthPolling();
   if (!enrolled) {
     setSessionConnection();
     return;
   }
   renderConnectionBadge();
-  try {
-    await Promise.all([refreshCatalog(), loadSettings()]);
-    idleConnectionLabel = "Ready";
-  } catch (error) {
-    idleConnectionLabel = "Unavailable";
-    throw error;
-  } finally {
-    renderConnectionBadge();
-  }
+  await Promise.all([refreshCatalog(), loadSettings()]);
 }
 
 const scanButton = $("#scan");
@@ -2888,6 +2902,7 @@ void Native.addListener("controlStatus", (event) => {
 });
 void Native.addListener("foregroundLost", () => {
   suspended = true;
+  syncHealthPolling();
   if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
     void stopVoice(true, true).catch(showError);
   else {
@@ -2900,6 +2915,7 @@ void Native.addListener("foregroundLost", () => {
 });
 void Native.addListener("foregroundReady", (event) => {
   suspended = false;
+  syncHealthPolling();
   // The active service owns this socket even across an Activity resume.
   if (voiceCall.phase === "active" || event.resuming) return;
   void (voiceCall.ending ?? Promise.resolve())

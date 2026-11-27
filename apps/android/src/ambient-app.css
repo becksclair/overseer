@@ -128,6 +128,11 @@ h2 {
   font-weight: 600;
 }
 
+.status-pill[data-online="true"] {
+  color: var(--t3-primary-foreground);
+  background: var(--t3-primary);
+}
+
 .panel {
   margin-top: 0;
   border: 0;
