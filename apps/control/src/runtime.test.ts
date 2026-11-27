@@ -687,6 +687,120 @@ describe("operator runtime", () => {
     }
   });
 
+  test.each(["available", "unavailable"] as const)(
+    "reports display-only completion against the %s result actually stored",
+    async (outcome) => {
+      const operator = new FakeOperator();
+      const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        const sessionId = "display-outcome";
+        const threadId = operator.target.threadId;
+        inbox.socket.send(
+          JSON.stringify({ type: "start", sessionId, owner: "desktop", provider: "openai" }),
+        );
+        const session = await inbox.type("session");
+        inbox.socket.send(
+          JSON.stringify(taskCommand(sessionId, session.connectionEpoch, "display-command")),
+        );
+        await until(() => operator.actions.length > 0);
+        operator.emit({
+          kind: "display",
+          threadId,
+          eventId: "chart",
+          text: outcome === "available" ? "Rendered" : "",
+          assets:
+            outcome === "available"
+              ? []
+              : [{ type: "t3-attachment", id: "absent", title: "Chart", mime: "text/html" }],
+        });
+        operator.emit({
+          kind: "assistant-text",
+          threadId,
+          eventId: "display-summary",
+          messageID: "summary",
+          displayed: true,
+          finalized: true,
+          text: "The result is in the chat.",
+          displayEventIds: ["chart"],
+        });
+        operator.emit({ kind: "completed", threadId, eventId: "done" });
+        const rows = () => runtime.ledger.replay(sessionId, 0).events;
+        await until(() =>
+          rows().some((e) => e.type === "TaskFailed" || e.type === "TaskCompleted"),
+        );
+        expect(rows().at(-1)?.type).toBe(outcome === "available" ? "TaskCompleted" : "TaskFailed");
+        expect(rows().some((e) => e.type === "AssistantTurnFinal")).toBe(outcome === "available");
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+
+  test("keeps published asset ids when an import overlaps dispatch acknowledgement", async () => {
+    const operator = new FakeOperator();
+    const dispatch = Promise.withResolvers<void>();
+    const importStarted = Promise.withResolvers<void>();
+    const finishImport = Promise.withResolvers<void>();
+    const send = operator.dispatch.bind(operator);
+    operator.dispatch = async (action) => {
+      const accepted = await send(action);
+      await dispatch.promise;
+      return accepted;
+    };
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const original = runtime.attachments.importDisplayAsset.bind(runtime.attachments);
+    runtime.attachments.importDisplayAsset = async (input) => {
+      importStarted.resolve();
+      await finishImport.promise;
+      return original(input);
+    };
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      const sessionId = "display-race";
+      const threadId = operator.target.threadId;
+      inbox.socket.send(
+        JSON.stringify({ type: "start", sessionId, owner: "desktop", provider: "openai" }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify(taskCommand(sessionId, session.connectionEpoch, "dispatch-race")),
+      );
+      await until(() => operator.actions.length > 0);
+      const display: OperatorEvent = {
+        kind: "display",
+        text: "",
+        assets: [
+          {
+            type: "bytes",
+            title: "Music",
+            mime: "audio/wav",
+            base64: Buffer.from("RIFFabcdWAVE").toString("base64"),
+          },
+        ],
+        eventId: "first",
+        threadId,
+      };
+      operator.emit(display);
+      await importStarted.promise;
+      dispatch.resolve();
+      await until(() => runtime.activeTaskInstruction(sessionId) !== undefined);
+      finishImport.resolve();
+      operator.emit({ ...display, eventId: "second" });
+      operator.emit({ kind: "progress", eventId: "after", text: "Checked", threadId });
+      await until(() => runtime.ledger.hasEvent("t3:after:progress"));
+      expect(
+        runtime.ledger.replay(sessionId, 0).events.filter((e) => e.type === "TaskDisplay"),
+      ).toHaveLength(1);
+      inbox.socket.close();
+    } finally {
+      dispatch.resolve();
+      finishImport.resolve();
+      await runtime.close();
+    }
+  });
+
   test("a transient operator bind failure during resume can retry the recorded session", async () => {
     const manager = managerFor(new FakeOperator());
     const bind = manager.bind.bind(manager);

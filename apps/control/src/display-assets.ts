@@ -130,6 +130,12 @@ export async function importDisplayAsset(
     )
       throw new Error("Invalid display asset encoding");
     mime = mediaMime(bytes, title);
+    // Ogg's capture pattern identifies the container. Tool output identifies its media type.
+    if (
+      (mime === "audio/ogg" || mime === "video/ogg") &&
+      (source.mime === "video/ogg" || source.mime === "audio/ogg")
+    )
+      mime = source.mime;
     if (mime === "video/webm" && source.mime === "audio/webm") mime = source.mime;
   } else if (source.type === "t3-attachment") {
     // T3 html_render names published files <thread>-<uuid>-html.html.

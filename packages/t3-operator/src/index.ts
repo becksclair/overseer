@@ -12,6 +12,7 @@ import {
   type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
 import {
+  DISPLAY_SUMMARY,
   displayInstructions,
   readDisplayTool,
   spokenRichReply,
@@ -114,6 +115,8 @@ export type OperatorEvent =
       text: string;
       finalized: true;
       displayed?: true;
+      /** A generic spoken summary depends on at least one of these displays reaching the chat. */
+      displayEventIds?: string[];
     };
 
 /**
@@ -356,6 +359,9 @@ const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "cancelled", "int
 const IGNORED_ITEM_TYPES = new Set(["user_message", "checkpoint"]);
 const READ_PAGE_LIMIT = 100;
 const MAX_TEXT_CHARS = 20_000;
+const DISPLAY_PROBE_PAGES = 4;
+const DISPLAY_HINT =
+  /"toolName"\s*:\s*"[^"]*(?:html_render|send_to_user|imagegen|execute)"|"type"\s*:\s*"(?:image|audio|video)"/;
 
 const workDetails: Readonly<Record<string, "command" | "diff" | "plan" | undefined>> = {
   command_execution: "command",
@@ -394,8 +400,9 @@ type Subscription = {
   busyPeriod: boolean;
   /** The operator's dispatch count as of the last poll that read the thread after it. */
   dispatchesSeen: number;
-  sawText: boolean;
-  sawDisplay: boolean;
+  runsWithText: Set<string | null>;
+  displaysByRun: Map<string | null, string[]>;
+  displayReadFailures: Map<string, number>;
   settledPolls: number;
   knownRequests: Set<string>;
   emitted: Set<string>;
@@ -694,18 +701,25 @@ export class T3Operator implements OperatorContract {
     });
   }
 
-  async #fullText(item: ThreadItem, maxChars = Infinity): Promise<string> {
+  async #fullText(item: ThreadItem, kind: "reply" | "display" = "reply"): Promise<string> {
+    const maxChars = kind === "display" ? 48 * 1024 * 1024 : Infinity;
     let text = item.text ?? "";
     let offset = item.textTruncated ? item.nextTextOffset : undefined;
+    let pages = 1;
     while (offset !== undefined && offset !== null && text.length < maxChars) {
+      // Generic tools can put media after a long input. Probe the activity page and up to
+      // three continuations before spending the full media budget on an unknown result.
+      if (kind === "display" && pages === DISPLAY_PROBE_PAGES && !DISPLAY_HINT.test(text))
+        return "";
       const page = await this.#read({
         itemId: item.itemId,
         textOffset: offset,
-        maxCharsPerItem: MAX_TEXT_CHARS,
+        maxCharsPerItem: Math.min(MAX_TEXT_CHARS, maxChars - text.length),
       });
       const continuation = page.items?.find((entry) => entry.itemId === item.itemId);
       if (!continuation?.text) break;
       text += continuation.text;
+      pages++;
       const next = continuation.textTruncated ? continuation.nextTextOffset : undefined;
       if (next != null && next <= offset) break;
       offset = next;
@@ -761,8 +775,9 @@ export class T3Operator implements OperatorContract {
       // Recovery always ends the outstanding turn, even on a thread that never ran.
       busyPeriod: resume || threadIsBusy(initial.thread),
       dispatchesSeen: dispatches,
-      sawText: false,
-      sawDisplay: false,
+      runsWithText: new Set(),
+      displaysByRun: new Map(),
+      displayReadFailures: new Map(),
       settledPolls: 0,
       // Live subscriptions ignore questions already pending; recovery re-delivers them (the
       // runtime drops any it recorded before the restart).
@@ -810,6 +825,7 @@ export class T3Operator implements OperatorContract {
     const page = await this.#readAfter(state.cursor);
     for (const item of page.items) {
       if (IGNORED_ITEM_TYPES.has(item.type)) continue;
+      const itemRun = item.runId ?? page.thread.latestRunId ?? null;
       const finished = TERMINAL_ITEM_STATUSES.has(item.status);
       const workKind = workDetails[item.type];
       if (
@@ -861,11 +877,11 @@ export class T3Operator implements OperatorContract {
       }
       if (item.type === "assistant_message") {
         if (item.status !== "completed") continue;
-        state.sawText = true;
         const eventId = `${item.itemId}:text`;
         if (state.emitted.has(eventId)) continue;
         const text = await this.#fullText(item);
         const spoken = spokenRichReply(text);
+        state.runsWithText.add(itemRun);
         if (spoken !== undefined) {
           yield* once(state, {
             kind: "display",
@@ -883,24 +899,29 @@ export class T3Operator implements OperatorContract {
           text: spoken ?? text,
           finalized: true,
           ...(spoken !== undefined ? { displayed: true as const } : {}),
+          ...(spoken === DISPLAY_SUMMARY ? { displayEventIds: [`${item.itemId}:display`] } : {}),
         });
       } else {
         if (item.type === "dynamic_tool" && item.status === "completed") {
           const eventId = `${item.itemId}:display`;
           if (state.emitted.has(eventId)) continue;
-          // Native image generation and T3 display tools are identifiable before their inputs;
-          // byte-bearing MCP tool blocks carry their media type before the base64 content.
-          const prefix = item.text ?? "";
-          const capture =
-            !item.textTruncated ||
-            /"toolName"\s*:\s*"[^"]*(?:html_render|send_to_user|imagegen|execute)"|"type"\s*:\s*"(?:image|audio|video)"/.test(
-              prefix,
-            );
-          const display = capture
-            ? readDisplayTool(await this.#fullText(item, 48 * 1024 * 1024))
-            : undefined;
+          let display: OperatorDisplay | undefined;
+          try {
+            display = readDisplayTool(await this.#fullText(item, "display"));
+          } catch (error) {
+            this.#options.onError?.(error);
+            const failures = (state.displayReadFailures.get(item.itemId) ?? 0) + 1;
+            if (failures < 3) {
+              state.displayReadFailures.set(item.itemId, failures);
+              state.pendingItems.set(item.itemId, item.position);
+              continue;
+            }
+          }
+          state.displayReadFailures.delete(item.itemId);
           if (display) {
-            state.sawDisplay = true;
+            const displays = state.displaysByRun.get(itemRun) ?? [];
+            displays.push(eventId);
+            state.displaysByRun.set(itemRun, displays);
             yield* once(state, { kind: "display", eventId, threadId, ...display });
             continue;
           }
@@ -984,14 +1005,17 @@ export class T3Operator implements OperatorContract {
     // Give final replies and tool results a bounded grace period to finish projecting.
     state.settledPolls += 1;
     if (state.pendingItems.size > 0 && state.settledPolls < 8) return;
-    if (!state.sawText && state.settledPolls < 2) return;
+    const sawText = state.runsWithText.has(state.lastRunId);
+    if (!sawText && state.settledPolls < 2) return;
     state.busyPeriod = false;
     state.settledPolls = 0;
     // Abandon unfinished replies and move past them, so they are not re-read forever.
     state.pendingItems.clear();
     state.subagents.clear();
+    state.displayReadFailures.clear();
     state.cursor = Math.max(state.cursor, page.items.at(-1)?.position ?? state.cursor);
     const runId = thread.latestRunId ?? "thread";
+    const displays = state.displaysByRun.get(state.lastRunId);
     const interrupted = this.#interruptedRunId !== undefined && this.#interruptedRunId === runId;
     // An error item from an earlier run in this busy period is not this run's reason.
     const lastError =
@@ -1009,19 +1033,20 @@ export class T3Operator implements OperatorContract {
         // The provider's own reason ("Claude API is overloaded"), when the run recorded one.
         message: lastError ?? `T3 run ${thread.status}`,
       });
-    else if (state.sawDisplay && !state.sawText) {
+    else if (displays && !sawText) {
       // A visual-only response still completes the task and gives the voice model a speakable result.
       yield* once(state, {
         kind: "assistant-text",
         eventId: `${runId}:display-summary`,
         threadId,
         messageID: `${runId}:display-summary`,
-        text: "The result is in the chat.",
+        text: DISPLAY_SUMMARY,
         displayed: true,
+        displayEventIds: displays,
         finalized: true,
       });
       yield* once(state, { kind: "completed", eventId: `${runId}:completed`, threadId });
-    } else if (!state.sawText)
+    } else if (!sawText)
       yield* once(state, {
         kind: "failed",
         // Unique: a send that never starts a run ends on the same run id every time.
@@ -1030,8 +1055,8 @@ export class T3Operator implements OperatorContract {
         message: "The operator finished without a reply",
       });
     else yield* once(state, { kind: "completed", eventId: `${runId}:completed`, threadId });
-    state.sawText = false;
-    state.sawDisplay = false;
+    state.runsWithText.clear();
+    state.displaysByRun.clear();
     state.lastError = undefined;
   }
 
@@ -1338,7 +1363,13 @@ export class T3OperatorManager implements OperatorManagerContract {
           options,
         },
       });
-      selection = await read();
+      try {
+        selection = await read();
+      } catch (error) {
+        // T3 acknowledged the exact selection above. A failed refresh cannot undo that write.
+        this.#options.onError?.(error);
+        return choice;
+      }
     }
     const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
     return {

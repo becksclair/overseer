@@ -1,6 +1,8 @@
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTable } from "micromark-extension-gfm-table";
 
 export type OperatorAssetSource =
   | { type: "t3-attachment"; id: string; title: string; mime: "text/html"; height?: number }
@@ -11,6 +13,8 @@ export interface OperatorDisplay {
   text: string;
   assets: OperatorAssetSource[];
 }
+
+export const DISPLAY_SUMMARY = "The result is in the chat.";
 
 export function displayInstructions(threadId: string): string {
   return [
@@ -42,6 +46,23 @@ function failed(result: Record<string, unknown>) {
     result.is_error === true ||
     result["_tag"] === "OrchestratorMcpFailure" ||
     result.error != null
+  );
+}
+
+function previewMeasurements(value: unknown): boolean {
+  if (typeof value === "string") {
+    if (!value.includes('"capturedHeight"')) return false;
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return false;
+    }
+  }
+  const metadata = record(value);
+  return (
+    typeof metadata.contentHeight === "number" &&
+    typeof metadata.capturedHeight === "number" &&
+    record(metadata.screenshot).mimeType === "image/png"
   );
 }
 
@@ -143,13 +164,38 @@ export function readDisplayTool(text: string): OperatorDisplay | undefined {
     : Array.isArray(output.content)
       ? output.content
       : [output];
+  // execute can forward the PNG alone, or the MCP measurement block followed by its PNG.
+  const measurementBlocks = new Set(
+    name === "execute"
+      ? blocks.filter((item) => {
+          const block = record(item);
+          return block.type === "text" && previewMeasurements(block.text);
+        })
+      : [],
+  );
+  const code = record(tool.input).code;
+  let nextPreviewPng = name === "execute" && previewMeasurements(output.structuredContent);
+  const unlabelledPreview =
+    name === "execute" &&
+    !nextPreviewPng &&
+    measurementBlocks.size === 0 &&
+    typeof code === "string" &&
+    /(?:^|[\W_])html_preview\b/.test(code);
   const assets: OperatorAssetSource[] = [];
   for (const item of blocks) {
     const block = record(item);
+    if (measurementBlocks.has(item)) {
+      nextPreviewPng = true;
+      continue;
+    }
     if (block.type !== "image" && block.type !== "audio" && block.type !== "video") continue;
     const source = record(block.source);
     if (block.source != null && source.type !== "base64") continue;
     const mime = block.mimeType ?? source.media_type;
+    if (mime === "image/png" && (unlabelledPreview || nextPreviewPng)) {
+      nextPreviewPng = false;
+      continue;
+    }
     const data = block.data ?? source.data;
     if (
       typeof mime !== "string" ||
@@ -198,7 +244,7 @@ function documentMediaLinks(tree: ReturnType<typeof fromMarkdown>): LocalMediaLi
     Extract<MarkdownNode, { type: "link" | "image" | "linkReference" | "imageReference" }>
   > = [];
   const visit = (node: MarkdownNode) => {
-    if (node.type === "definition" && node.identifier && node.url)
+    if (node.type === "definition" && !definitions.has(node.identifier))
       definitions.set(node.identifier, node.url);
     else if (
       node.type === "image" ||
@@ -250,11 +296,13 @@ export function localMediaLinks(text: string): LocalMediaLink[] {
 /** A final containing visual content still has a separate, readable spoken result. */
 export function spokenRichReply(text: string): string | undefined {
   if (!text.includes("[") && !/^\s*(?:`{3,}|~{3,}|\$\$)|\|/m.test(text)) return;
-  const document = fromMarkdown(text);
+  const document = fromMarkdown(text, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  });
   const paragraphs: string[] = [];
   const media = new Set(documentMediaLinks(document).map((link) => link.start));
   let rich = media.size > 0;
-  const tableDelimiter = /^\s*\|?\s*:?-+:?\s*\|(?:\s*:?-+:?\s*\|?)+\s*$/m;
   type Block = (typeof document.children)[number];
   function spoken(node: Block): string {
     // A paragraph starts at its first link's offset, so only the link itself is omitted.
@@ -262,6 +310,7 @@ export function spokenRichReply(text: string): string | undefined {
       ((node.type === "link" || node.type === "linkReference") &&
         media.has(node.position?.start.offset ?? -1)) ||
       node.type === "code" ||
+      node.type === "table" ||
       node.type === "image" ||
       node.type === "imageReference" ||
       (node.type === "link" && mediaExtension.test(node.url))
@@ -270,10 +319,7 @@ export function spokenRichReply(text: string): string | undefined {
       return "";
     }
     if (node.type === "definition") return "";
-    if (
-      node.type === "text" &&
-      (tableDelimiter.test(node.value) || /^\s*\$\$[\s\S]*\$\$\s*$/.test(node.value))
-    ) {
+    if (node.type === "text" && /^\s*\$\$[\s\S]*\$\$\s*$/.test(node.value)) {
       rich = true;
       return "";
     }
@@ -285,5 +331,5 @@ export function spokenRichReply(text: string): string | undefined {
     if (paragraph) paragraphs.push(paragraph);
   }
   if (!rich) return;
-  return paragraphs.join("\n\n") || "The result is in the chat.";
+  return paragraphs.join("\n\n") || DISPLAY_SUMMARY;
 }

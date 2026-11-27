@@ -55,6 +55,8 @@ type ActiveTask = TaskDispatch & {
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
   displayedAssetIds?: Set<string>;
+  publishedDisplayEvents?: Set<string>;
+  missingDisplayResult?: boolean;
   generatedPaths?: Set<string>;
   /** More was sent to the operator after the instruction, so its replies add up. */
   accumulate?: boolean;
@@ -467,6 +469,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? `${active.replyText}\n\n${event.payload.text}`
           : event.payload.text;
     else if (event.type === "TaskDisplay") {
+      (active.publishedDisplayEvents ??= new Set()).add(event.eventId);
       for (const asset of event.payload.assets)
         (active.displayedAssetIds ??= new Set()).add(asset.id);
     } else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.retry.progress)
@@ -1140,7 +1143,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
     if (result.kind === "accepted") {
-      active = ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active");
+      // Events and imports can already be using this object while the send is awaiting its ack.
+      Object.assign(
+        active,
+        ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active"),
+      );
       return;
     }
     if (result.kind === "indeterminate") {
@@ -2146,6 +2153,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ) {
     const assets = new Map<string, DisplayAsset>();
     const unavailable: string[] = [];
+    let resolvedAsset = false;
     const resolve = async (source: OperatorAssetSource) => {
       try {
         const asset = await service.attachments.importDisplayAsset({
@@ -2153,6 +2161,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           threadId: event.threadId,
           source,
         });
+        resolvedAsset = true;
         if (!task.displayedAssetIds?.has(asset.id)) assets.set(asset.id, asset);
         return asset;
       } catch {
@@ -2163,8 +2172,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!(await resolve(source))) unavailable.push(source.title || "Media");
     }
     let text = event.text;
+    let standaloneText = text;
     const resolvedPaths = new Map<string, DisplayAsset | undefined>();
     for (const link of localMediaLinks(text).toReversed()) {
+      standaloneText = standaloneText.slice(0, link.start) + standaloneText.slice(link.end);
       if (!resolvedPaths.has(link.path)) {
         const source: OperatorAssetSource = {
           type: "path",
@@ -2192,14 +2203,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     text = [text.trim(), ...unavailable.map((title) => `${title} (unavailable)`)]
       .filter(Boolean)
       .join("\n\n");
-    if (!text && !assets.size) return;
-    append(task, {
-      eventId,
-      source: "operator",
-      ingestionPolicy: "exclude",
-      type: "TaskDisplay",
-      payload: { text, assets: [...assets.values()] },
-    });
+    if (!resolvedAsset && !standaloneText.trim()) {
+      if (text)
+        append(task, {
+          eventId,
+          source: "operator",
+          ingestionPolicy: "exclude",
+          type: "TaskProgress",
+          payload: { message: text },
+        });
+      return;
+    }
+    if (text || assets.size)
+      append(task, {
+        eventId,
+        source: "operator",
+        ingestionPolicy: "exclude",
+        type: "TaskDisplay",
+        payload: { text, assets: [...assets.values()] },
+      });
+    // A repeated asset can already be visible in an earlier row.
+    (task.publishedDisplayEvents ??= new Set()).add(eventId);
     for (const id of assets.keys()) (task.displayedAssetIds ??= new Set()).add(id);
   }
 
@@ -2268,6 +2292,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         break;
       case "assistant-text":
+        if (
+          event.displayEventIds &&
+          !event.displayEventIds.some((id) => task.publishedDisplayEvents?.has(`t3:${id}:display`))
+        ) {
+          task.missingDisplayResult = true;
+          break;
+        }
         if (options.judgeNarration) {
           // Judged one at a time, so the replies keep their order.
           const judge = options.judgeNarration;
@@ -2318,7 +2349,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         narrationAsResult(task);
-        if (task.replyText === undefined) return;
+        if (task.replyText === undefined) {
+          if (task.missingDisplayResult) failTask(task, base, "The result could not be displayed.");
+          return;
+        }
         task.finishing = true;
         if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId)) {
           const deferred = ledger.deferCoordinatorParentCompletion({

@@ -75,6 +75,45 @@ test("Markdown media recognizes embedded files, gallery thumbnails and quoted de
   ]);
 });
 
+test("execute keeps HTML measurement screenshots private and displays other tool media", () => {
+  const screenshot = { type: "image", mimeType: "image/png", data: "YWJj" };
+  const measurements = {
+    width: 728,
+    contentHeight: 390,
+    capturedHeight: 390,
+    consoleMessages: [],
+    screenshot: { mimeType: "image/png", width: 728, height: 390 },
+  };
+  const content = [{ type: "text", text: JSON.stringify(measurements) }, screenshot];
+  const wrapped = (code: string, blocks: unknown[] = [screenshot]) =>
+    JSON.stringify({ toolName: "execute", input: { code }, output: { content: blocks } });
+  expect(
+    readDisplayTool(output("execute", { content, structuredContent: measurements })),
+  ).toBeUndefined();
+  expect(readDisplayTool(output("execute", { content }))).toBeUndefined();
+  const previewCode = 'return await tools["t3-code-thread_1.html_preview"](args)';
+  expect(readDisplayTool(wrapped(previewCode))).toBeUndefined();
+  const chart = { ...screenshot, name: "chart.png", data: "ZGVm" };
+  expect(readDisplayTool(wrapped(previewCode, [...content, chart]))?.assets).toEqual([
+    { type: "bytes", mime: "image/png", base64: chart.data, title: chart.name },
+  ]);
+  expect(
+    readDisplayTool(wrapped('return await tools["media.generate"](args)'))?.assets,
+  ).toHaveLength(1);
+});
+
+test("the first Markdown definition determines the displayed media", () => {
+  const markdown = "[clip][sample]\n\n[sample]: first.wav\n[sample]: second.wav";
+  expect(localMediaLinks(markdown).map((link) => link.path)).toEqual(["first.wav"]);
+  expect(localMediaLinks(markdown.replace("first.wav", "<>"))).toEqual([]);
+});
+
+test("one-column GFM tables stay out of speech while the surrounding prose is retained", () => {
+  const table = "| Count |\n| --- |\n| **5** |";
+  expect(spokenRichReply(table)).toBe("The result is in the chat.");
+  expect(spokenRichReply("Before.\n\n" + table + "\n\nAfter.")).toBe("Before.\n\nAfter.");
+});
+
 test("visual finals keep the narrative and omit code, tables and media destinations from speech", () => {
   const markdown =
     "Here is the recording.\n\n[Listen][sample]\n\n[sample]: file:///tmp/file.wav\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n| A | B |\n|---|---|\n| 4 | 5 |";

@@ -128,6 +128,15 @@ describe("daemon attachment spool", () => {
         source: { type: "bytes", mime: "audio/wav", base64: wav.toString("base64"), title: "Clip" },
       }),
     ).toEqual(asset);
+    const ogg = Buffer.from(
+      "T2dnUwACAAAAAAAAAADp5VwQAAAAAEZWKxsBKoB0aGVvcmEDAgEAAgACAAAgAAAg",
+      "base64",
+    );
+    const video = await spool.importDisplayAsset({
+      ...input,
+      source: { type: "bytes", mime: "video/ogg", base64: ogg.toString("base64"), title: "Demo" },
+    });
+    expect(video).toMatchObject({ kind: "video", mime: "video/ogg" });
     await expect(
       spool.importDisplayAsset({
         ...input,
