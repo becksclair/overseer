@@ -1,4 +1,11 @@
-import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import {
+  Capacitor,
+  registerPlugin,
+  SystemBars,
+  SystemBarsStyle,
+  SystemBarType,
+  type PluginListenerHandle,
+} from "@capacitor/core";
 import {
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -263,6 +270,19 @@ let selectedSessionId: string | undefined =
 let lifecycleBusy = false;
 let suspended = false;
 let enrolled = false;
+let idleConnectionLabel = "Checking…";
+let sessionConnectionLabel: string | undefined;
+
+function renderConnectionBadge() {
+  connection.hidden = !enrolled;
+  connection.textContent = sessionConnectionLabel ?? idleConnectionLabel;
+}
+
+function setSessionConnection(label?: string) {
+  sessionConnectionLabel = label;
+  renderConnectionBadge();
+}
+
 let openAiMedia: AndroidOpenAiMedia | undefined;
 type MediaRecovery = {
   sessionId: string;
@@ -1481,7 +1501,7 @@ async function startOpenAiMedia(
           acceptanceProviderEvents.push(value.type);
         if (value.type === "session.started") {
           interruptButton.disabled = false;
-          connection.textContent = "Connected";
+          setSessionConnection("Connected");
           void speakPendingOpenAiResults().catch(showError);
           setActivity("listening");
         } else if (value.type === "error") {
@@ -1499,7 +1519,7 @@ async function startOpenAiMedia(
       disconnected() {
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
-          connection.textContent = "Reconnecting voice";
+          setSessionConnection("Reconnecting voice");
           mediaRecovery ??= {
             sessionId: current.sessionId,
             generation,
@@ -1727,10 +1747,10 @@ async function startGeminiMedia(
       onEvent(event) {
         if (!voiceCall.isCurrent(startupGeneration)) return;
         if (event.type === "ready") {
-          connection.textContent = "Connected";
+          setSessionConnection("Connected");
           setActivity("listening");
         } else if (event.type === "reconnecting") {
-          connection.textContent = "Reconnecting";
+          setSessionConnection("Reconnecting");
           setActivity("connecting");
         } else if (event.type === "interrupted") {
           voiceNativePlaybackActive = false;
@@ -1929,9 +1949,9 @@ async function connectThread(
       acceptanceTaskEvents.clearForNewVoiceSession();
   }
   activeProvider = target.provider;
-  connection.textContent = openAiMedia?.sessionStarted
-    ? "Voice connected · Reconnecting control"
-    : "Connecting";
+  setSessionConnection(
+    openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Connecting",
+  );
   commandReceipts.rejectAll("Control connection changed before acknowledgement");
   const session = await thread.connect(
     {
@@ -1945,11 +1965,13 @@ async function connectThread(
   );
   selectedSessionId = target.sessionId;
   localStorage.setItem("overseer:android:selected-session", target.sessionId);
-  connection.textContent = forVoice
-    ? "Connecting voice"
-    : voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted)
-      ? "Connected"
-      : "Thread connected";
+  setSessionConnection(
+    forVoice
+      ? "Connecting voice"
+      : voiceCall.phase === "active" && (activeProvider === "gemini" || openAiMedia?.sessionStarted)
+        ? "Connected"
+        : "Thread connected",
+  );
   return session;
 }
 
@@ -1968,7 +1990,7 @@ async function openThread(item?: AndroidThread) {
     if (!thread.ready) {
       thread.forget();
       await Native.disconnectControl();
-      connection.textContent = "Offline";
+      setSessionConnection("Disconnected");
     }
     throw error;
   } finally {
@@ -2169,7 +2191,8 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
     };
   geminiControlQueue.length = 0;
   interruptButton.disabled = true;
-  connection.textContent = thread.ready ? "Thread connected" : "Offline";
+  if (thread.ready) setSessionConnection("Thread connected");
+  else if (sessionConnectionLabel !== "Disconnected") setSessionConnection();
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");
   renderCatalog();
@@ -2220,7 +2243,7 @@ async function withLifecycleControl<T>(
       pendingGeminiSessionIdentity = undefined;
       deliveryController.reset();
       activeProvider = "openai";
-      connection.textContent = "Offline";
+      setSessionConnection();
     }
     lifecycleBusy = false;
     renderCatalog();
@@ -2560,8 +2583,21 @@ async function showApp() {
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
   settingsPanel.hidden = !status.enrolled;
-  if (!status.enrolled) return;
-  await Promise.all([refreshCatalog(), loadSettings()]);
+  idleConnectionLabel = "Checking…";
+  if (!enrolled) {
+    setSessionConnection();
+    return;
+  }
+  renderConnectionBadge();
+  try {
+    await Promise.all([refreshCatalog(), loadSettings()]);
+    idleConnectionLabel = "Ready";
+  } catch (error) {
+    idleConnectionLabel = "Unavailable";
+    throw error;
+  } finally {
+    renderConnectionBadge();
+  }
 }
 
 const scanButton = $("#scan");
@@ -2802,11 +2838,13 @@ void Native.addListener("controlStatus", (event) => {
         async () => {},
       )
       .then((session) => {
-        connection.textContent = mediaRecovery
-          ? "Reconnecting voice"
-          : openAiMedia?.sessionStarted
-            ? "Connected"
-            : "Thread connected";
+        setSessionConnection(
+          mediaRecovery
+            ? "Reconnecting voice"
+            : openAiMedia?.sessionStarted
+              ? "Connected"
+              : "Thread connected",
+        );
         renderCatalog();
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
@@ -2818,9 +2856,9 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   if (event.state === "connected") {
-    connection.textContent = openAiMedia?.sessionStarted
-      ? "Voice connected · Reconnecting control"
-      : "Control connected";
+    setSessionConnection(
+      openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Control connected",
+    );
     return;
   }
   const message = "Control disconnected before acknowledgement";
@@ -2829,7 +2867,7 @@ void Native.addListener("controlStatus", (event) => {
   if (event.terminal) {
     thread.forget();
     commandReceipts.rejectAll("Control session refused");
-    connection.textContent = "Offline";
+    setSessionConnection("Disconnected");
     if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
       void stopVoice().catch(showError);
     updateComposer();
@@ -2844,9 +2882,9 @@ void Native.addListener("controlStatus", (event) => {
     void stopVoice().then(reconnectThread).catch(showError);
   }
   updateComposer();
-  connection.textContent = openAiMedia?.sessionStarted
-    ? "Voice connected · Reconnecting control"
-    : "Offline";
+  setSessionConnection(
+    openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Disconnected",
+  );
 });
 void Native.addListener("foregroundLost", () => {
   suspended = true;
@@ -2856,7 +2894,7 @@ void Native.addListener("foregroundLost", () => {
     thread.disconnect("Control suspended");
     commandReceipts.rejectAll("Control suspended");
     rejectPendingLateOutcomeRequests("Control suspended");
-    connection.textContent = "Offline";
+    if (thread.target) setSessionConnection();
     updateComposer();
   }
 });
@@ -2870,5 +2908,12 @@ void Native.addListener("foregroundReady", (event) => {
     .catch(showError);
 });
 
-if (!Capacitor.isNativePlatform()) enrollment.textContent = "Install the Android app to enroll.";
-else void showApp().catch(showError);
+if (Capacitor.isNativePlatform()) {
+  // The sky behind the status bar is dark in both themes.
+  void SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Dark }).catch(
+    showError,
+  );
+  void showApp().catch(showError);
+} else {
+  enrollment.textContent = "Install the Android app to enroll.";
+}
