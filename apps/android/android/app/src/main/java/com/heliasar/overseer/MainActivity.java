@@ -3,16 +3,22 @@ package com.heliasar.overseer;
 import android.Manifest;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.Window;
+import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import android.view.Window;
+import androidx.core.splashscreen.SplashScreen;
+import androidx.core.splashscreen.SplashScreenViewProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
+    private boolean pageReady;
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
@@ -28,16 +34,49 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        SplashScreen splash = SplashScreen.installSplashScreen(this);
+        bridgeBuilder.addWebViewListener(new WebViewListener() {
+            @Override
+            public void onPageLoaded(WebView view) {
+                if (pageReady) return;
+                view.postVisualStateCallback(0, new WebView.VisualStateCallback() {
+                    @Override
+                    public void onComplete(long requestId) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
+                            view.getViewTreeObserver().registerFrameCommitCallback(MainActivity.this::finishLaunch);
+                            view.invalidate();
+                        } else {
+                            view.postOnAnimation(MainActivity.this::finishLaunch);
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onReceivedError(WebView view) {
+                finishLaunch();
+            }
+        });
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
+        splash.setOnExitAnimationListener(SplashScreenViewProvider::remove);
         if (bridge != null) {
+            bridge.getWebView().setForeground(getDrawable(R.drawable.launch_window));
             ChatAssetClient.install(bridge);
             bridge.getWebView().setWebChromeClient(new ComposerChromeClient(bridge));
         }
         // Apply after Capacitor queues its initial system-bar appearance.
         getWindow().getDecorView().post(this::applySystemAppearance);
+    }
+
+    private void finishLaunch() {
+        if (pageReady) return;
+        pageReady = true;
+        if (bridge != null) bridge.getWebView().setForeground(null);
+        getWindow().setBackgroundDrawableResource(R.color.overseer_canvas);
+        applySystemAppearance();
     }
 
     @Override
@@ -52,22 +91,24 @@ public class MainActivity extends BridgeActivity {
         Window window = getWindow();
         // Android 15+ draws the WebView behind the transparent system bars.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            window.setStatusBarColor(getColor(R.color.overseer_header));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) window.setNavigationBarColor(canvas);
+            int plum = getColor(R.color.overseer_header);
+            int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
+            window.setStatusBarColor(plum);
+            window.setNavigationBarColor(pageReady ? appNavigation : plum);
         }
         // Capacitor retains the resolved icon style when the Activity handles uiMode in place.
         boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
             != Configuration.UI_MODE_NIGHT_YES;
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
         bars.setAppearanceLightStatusBars(false);
-        bars.setAppearanceLightNavigationBars(light);
+        bars.setAppearanceLightNavigationBars(pageReady && light);
     }
 
     @Override
     public void onResume() {
         super.onResume();
         phoneActions.resumed = true;
-        HandoffWorker.sync(this);
+        if (SecureCredentialPlugin.hasStoredEnrollment(this)) HandoffWorker.sync(this);
         SecureCredentialPlugin.foregroundChanged(true);
         phoneActions.resumeLocationIfReady();
         if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this);

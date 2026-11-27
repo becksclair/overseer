@@ -78,7 +78,6 @@ public class SecureCredentialPlugin extends Plugin {
     private static final int MAX_OPENAI_SDP_CHARS = 1_000_000;
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
-    private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final Set<String> COMMAND_TYPES = Set.of(
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
@@ -87,12 +86,17 @@ public class SecureCredentialPlugin extends Plugin {
     );
     private static volatile SecureCredentialPlugin current;
 
+    // Registering the bridge plugin does not require a network client.
+    private static final class Clients {
+        static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+        static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
+        static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
+        static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
+    }
+
     private final ExecutorService io = Executors.newSingleThreadExecutor();
-    private final OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
-    private final OkHttpClient catalogHttp = http.newBuilder().retryOnConnectionFailure(true).build();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
     private boolean choosingSaveLocation;
-    private final OkHttpClient controlHttp = http.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
     private ConnectivityManager connectivity;
     private Network defaultNetwork;
@@ -170,6 +174,10 @@ public class SecureCredentialPlugin extends Plugin {
         if (plugin == null) return;
         plugin.endActiveCallBestEffort();
         if (!plugin.foreground) plugin.suspendControl();
+    }
+
+    static boolean hasStoredEnrollment(Context context) {
+        return context.getSharedPreferences(STORE, Context.MODE_PRIVATE).contains(VALUE);
     }
 
     private SharedPreferences preferences() {
@@ -263,7 +271,7 @@ public class SecureCredentialPlugin extends Plugin {
         JSONObject body = new JSONObject().put("sessionId", fence.sessionId()).put("connectionEpoch", fence.connectionEpoch());
         if (fence.voiceCallId() != null) body.put("voiceCallId", fence.voiceCallId());
         if (replacing) body.put("reason", "media-recovery");
-        return executeRequest(http, config, "/v1/openai/calls", "DELETE", body, null);
+        return executeRequest(Clients.REQUEST, config, "/v1/openai/calls", "DELETE", body, null);
     }
 
     private JSONObject deleteOwnedCall(DeviceConfig config, NativeCallbackState.Owner owner, boolean replacing) throws Exception {
@@ -313,7 +321,7 @@ public class SecureCredentialPlugin extends Plugin {
         Integer maxResponseBytes
     ) throws Exception {
         if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
-        return executeRequest(http, config, path, method, body, maxResponseBytes);
+        return executeRequest(Clients.REQUEST, config, path, method, body, maxResponseBytes);
     }
 
     static final class HttpStatusException extends IOException {
@@ -333,7 +341,7 @@ public class SecureCredentialPlugin extends Plugin {
             .header("Authorization", "Bearer " + config.credential())
             .header("X-Client-Id", "android:" + config.deviceId());
         if (body == null) request.method(method, null);
-        else request.method(method, RequestBody.create(body.toString(), JSON));
+        else request.method(method, RequestBody.create(body.toString(), Clients.JSON));
         try (Response response = client.newCall(request.build()).execute()) {
             if (!response.isSuccessful()) throw new HttpStatusException(response.code());
             ResponseBody responseBodyValue = response.body();
@@ -385,7 +393,7 @@ public class SecureCredentialPlugin extends Plugin {
             // Call events refresh the library even while a permission sheet or lock screen covers the activity.
             if (!foreground && !CallAudioPlugin.protectsVoice())
                 throw new IllegalStateException("Catalog access requires the app or an active call");
-            return executeRequest(catalogHttp, config(), path, "GET", null, null);
+            return executeRequest(Clients.CATALOG, config(), path, "GET", null, null);
         });
     }
 
@@ -429,7 +437,7 @@ public class SecureCredentialPlugin extends Plugin {
                 .header("X-Filename-Encoded", encodePathComponent(filename))
                 .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
                 .build();
-            try (Response response = http.newCall(request).execute()) {
+            try (Response response = Clients.REQUEST.newCall(request).execute()) {
                 if (!response.isSuccessful() || response.body() == null) throw new IOException("HTTP_" + response.code());
                 return new JSONObject(response.body().string());
             }
@@ -447,7 +455,7 @@ public class SecureCredentialPlugin extends Plugin {
             .header("Authorization", "Bearer " + device.credential())
             .header("X-Client-Id", "android:" + device.deviceId());
         headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
-        Response response = catalogHttp.newCall(request.build()).execute();
+        Response response = Clients.CATALOG.newCall(request.build()).execute();
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null || body.contentType() == null) {
             response.close();
@@ -570,9 +578,9 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("credential", pending.credential());
                 Request request = new Request.Builder()
                     .url(endpoint(pending, "/v1/android/enroll"))
-                    .post(RequestBody.create(body.toString(), JSON))
+                    .post(RequestBody.create(body.toString(), Clients.JSON))
                     .build();
-                try (Response response = http.newCall(request).execute()) {
+                try (Response response = Clients.REQUEST.newCall(request).execute()) {
                     if (!response.isSuccessful()) throw new IOException("HTTP_" + response.code());
                 }
                 resolveEnrollment(call, pending);
@@ -776,7 +784,7 @@ public class SecureCredentialPlugin extends Plugin {
                 if (!mayStartSignaling(owner, sessionId, epoch, voiceCallId, replacing))
                     throw new IllegalStateException("Voice call ended before provider signaling");
                 posted = true;
-                JSONObject response = executeRequest(http, value, "/v1/openai/calls", "POST", body, MAX_OPENAI_CALL_RESPONSE_BYTES);
+                JSONObject response = executeRequest(Clients.REQUEST, value, "/v1/openai/calls", "POST", body, MAX_OPENAI_CALL_RESPONSE_BYTES);
                 if (!mayFinishSignaling(owner, sessionId, epoch, voiceCallId))
                     throw new IllegalStateException("Voice call ended during provider signaling");
                 call.resolve(JSObject.fromJSONObject(response));
@@ -1080,7 +1088,7 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("afterSequence", target.sequence);
             if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
             else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
-            WebSocket opened = controlHttp.newWebSocket(controlRequest, new WebSocketListener() {
+            WebSocket opened = Clients.CONTROL.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean retryingBootstrap;
                 private boolean refused;
 

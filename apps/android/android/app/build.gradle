@@ -106,6 +106,8 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Let ART map DEX directly from the APK on cold launches.
+    packaging.dex.useLegacyPackaging = false
     signingConfigs {
         release {
             if (releaseSigning != null) {

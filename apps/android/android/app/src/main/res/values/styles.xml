@@ -4,15 +4,23 @@
         <item name="colorPrimary">@color/overseer_primary</item>
         <item name="colorPrimaryDark">@color/overseer_canvas</item>
         <item name="colorAccent">@color/overseer_primary</item>
-        <item name="android:windowBackground">@color/overseer_canvas</item>
+        <item name="android:windowBackground">@color/overseer_header</item>
         <item name="android:statusBarColor">@color/overseer_header</item>
     </style>
 
     <style name="AppTheme.NoActionBar" parent="AppTheme" />
 
-    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">@color/overseer_canvas</item>
-        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    <style name="OverseerLaunch" parent="Theme.SplashScreen">
+        <item name="android:statusBarColor">@color/overseer_header</item>
+        <item name="android:navigationBarColor">@color/overseer_header</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="windowSplashScreenBackground">@color/overseer_header</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/launch_orbit</item>
         <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+    </style>
+
+    <style name="AppTheme.NoActionBarLaunch" parent="OverseerLaunch">
+        <item name="android:windowBackground">@drawable/launch_window</item>
     </style>
 </resources>

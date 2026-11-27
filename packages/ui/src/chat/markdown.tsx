@@ -5,38 +5,11 @@ import remarkMath from "remark-math";
 import highlight from "highlight.js/lib/common";
 import katex from "katex";
 import type { Element, Nodes, Root } from "hast";
-import { Check, Code2, Copy, Network, WrapText } from "lucide-react";
+import { Code2, Network, WrapText } from "lucide-react";
+import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
 import { assetId, mediaKind, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
-
-export function CopyButton({ label, value }: { label: string; value: () => string }) {
-  const [state, setState] = useState<"ready" | "copied" | "failed">("ready");
-  useEffect(() => {
-    if (state === "ready") return;
-    const reset = setTimeout(() => setState("ready"), 1500);
-    return () => clearTimeout(reset);
-  }, [state]);
-  const description = state === "ready" ? label : state === "copied" ? "Copied" : "Copy failed";
-  return (
-    <button
-      type="button"
-      aria-label={description}
-      title={description}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(value());
-          setState("copied");
-        } catch {
-          setState("failed");
-        }
-      }}
-    >
-      {state === "copied" ? <Check /> : <Copy />}
-      {state === "failed" && "Copy failed"}
-    </button>
-  );
-}
 
 function MarkdownTable({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLTableElement>(null);

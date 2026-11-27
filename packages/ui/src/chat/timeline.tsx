@@ -1,7 +1,15 @@
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, Brain, ChevronRight } from "lucide-react";
-import { ChatMarkdown, CopyButton } from "./markdown.tsx";
+import { CopyButton } from "./copy-button.tsx";
 import {
   groupRows,
   type ChatTimelineOptions,
@@ -15,6 +23,16 @@ import "./timeline.css";
 export { mountChatPreferences } from "./preferences.tsx";
 
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
+
+const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
+
+function ChatMarkdown(props: ComponentProps<typeof RichText>) {
+  return (
+    <Suspense fallback={props.row.text}>
+      <RichText {...props} />
+    </Suspense>
+  );
+}
 
 const Message = memo(function Message({
   row,
