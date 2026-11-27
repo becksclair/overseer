@@ -134,10 +134,72 @@
               type="button"
               class="composer-action"
               id="pick-attachments"
-              aria-label="Attach files"
+              aria-label="Add attachments"
+              popovertarget="attachment-menu"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
             </button>
+            <div
+              id="attachment-menu"
+              class="attachment-popup"
+              popover
+              role="group"
+              aria-label="Add attachments"
+            >
+              <button type="button" id="open-camera">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 7h4l2-3h6l2 3h4v13H3z" />
+                  <circle cx="12" cy="13" r="3.5" />
+                </svg>
+                Camera
+              </button>
+              <button type="button" id="open-photos">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="15.5" cy="8.5" r="1.5" />
+                  <path d="m3 16 5-5 10 10" />
+                </svg>
+                Photos
+              </button>
+              <button type="button" id="open-files">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M6 9v7a6 6 0 0 0 12 0V7a4 4 0 0 0-8 0v9a2 2 0 0 0 4 0V8" />
+                </svg>
+                Files
+              </button>
+            </div>
+            <div
+              id="camera-sheet"
+              class="attachment-popup"
+              popover
+              role="dialog"
+              aria-label="Camera"
+            >
+              <div class="camera-preview">
+                <video
+                  id="camera-preview"
+                  aria-label="Camera preview"
+                  autoplay
+                  muted
+                  playsinline
+                ></video>
+                <span id="camera-status" role="status">Opening camera…</span>
+              </div>
+              <div class="camera-actions">
+                <button
+                  type="button"
+                  popovertarget="camera-sheet"
+                  popovertargetaction="hide"
+                  autofocus
+                >
+                  Cancel
+                </button>
+                <button type="button" id="capture-photo" class="button--primary" disabled>
+                  Capture
+                </button>
+              </div>
+            </div>
+            <input type="file" accept="image/*" multiple id="chat-photos" hidden />
             <input type="file" multiple id="chat-files" hidden />
             <textarea
               id="task"
