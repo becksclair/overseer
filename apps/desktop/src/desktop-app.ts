@@ -1453,6 +1453,7 @@ window.overseer.gemini.onEvent((raw) => {
       entry("assistant", event.text);
     } else if (event.type === "output-complete" || event.type === "turn-complete") {
       if (event.type === "turn-complete") farewell?.completeTurn();
+      else farewell?.completeOutput();
       geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {

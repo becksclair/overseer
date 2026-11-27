@@ -1769,6 +1769,8 @@ async function startGeminiMedia(
       sendControl: sendGeminiControl,
       onProviderEvent: (event) => {
         if (event.kind === "turn-released") farewell?.completeTurn();
+        if (event.kind === "server-content" && event.turnComplete && !event.interrupted)
+          farewell?.completeOutput();
         if (event.kind === "input-transcript") handleVoiceNativeInput(event.text);
         if (
           event.kind === "server-content" &&

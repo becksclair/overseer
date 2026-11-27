@@ -5,19 +5,16 @@ const courtesy =
   /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
 const goodbyeInReply =
   /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu;
+const quotedSpeech =
+  /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu;
+const sentenceEnded = /[.!?]\s*$/u;
 
 function callerSignedOff(text: string): boolean {
   if (text.includes("?")) return false;
   // Live transcripts can include a remark before the trailing “Thanks. Bye.”
   // Keep quoted or dictated speech together, even when it spans several sentences.
   const thanks = /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu.exec(text);
-  if (
-    thanks &&
-    !/["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu.test(
-      text,
-    )
-  )
-    text = text.slice(thanks.index + thanks[0].length);
+  if (thanks && !quotedSpeech.test(text)) text = text.slice(thanks.index + thanks[0].length);
   let rest = text
     .toLowerCase()
     .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*\]/gu, " ")
@@ -41,7 +38,7 @@ function callerSignedOff(text: string): boolean {
 export class SpokenFarewell {
   #caller = "";
   #reply = "";
-  #turnComplete = false;
+  #turnPhase: "open" | "settling" | "awaiting-release" | "released" = "open";
   #replyEndMs?: number;
   #lastInput = 0;
   #lastOutput = 0;
@@ -61,7 +58,11 @@ export class SpokenFarewell {
   }
 
   completeTurn() {
-    this.#turnComplete = !!this.#reply;
+    this.#turnPhase = this.#reply ? "released" : "open";
+  }
+
+  completeOutput() {
+    if (this.#turnPhase === "open") this.#turnPhase = "settling";
   }
 
   /** GPT-Live supplies the caller's audio start or the assistant's audio end, in session time. */
@@ -76,15 +77,27 @@ export class SpokenFarewell {
         typeof audioTimeMs === "number" &&
         this.#replyEndMs !== undefined &&
         audioTimeMs >= this.#replyEndMs &&
-        /[.!?]\s*$/u.test(this.#caller) &&
-        /[.!?]\s*$/u.test(this.#reply);
+        sentenceEnded.test(this.#caller) &&
+        sentenceEnded.test(this.#reply);
+      // Gemini holds a completed turn briefly for late transcripts. Keep a new
+      // caller utterance, but only the next turn can supply its reciprocal goodbye.
+      const duringSettle =
+        this.#turnPhase === "settling" &&
+        !this.#pending &&
+        sentenceEnded.test(this.#caller) &&
+        sentenceEnded.test(this.#reply) &&
+        !quotedSpeech.test(this.#caller);
       if (
         hasWords &&
         this.#reply &&
-        (this.#turnComplete || followsReply || now - this.#lastInput > 1600)
+        (this.#turnPhase === "released" ||
+          duringSettle ||
+          followsReply ||
+          now - this.#lastInput > 1600)
       ) {
         const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
         this.reset();
+        if (duringSettle) this.#turnPhase = "awaiting-release";
         this.#answeredWrapUp = wrapUp;
       }
       if (hasWords) this.#lastInput = now;
@@ -97,7 +110,7 @@ export class SpokenFarewell {
         );
       this.#pending = this.#caller.length <= 512 && (callerSignedOff(this.#caller) || decline);
     } else {
-      if (!this.#caller) return;
+      if (!this.#caller || this.#turnPhase === "awaiting-release") return;
       this.#lastOutput = now;
       this.#reply = (this.#reply + delta).slice(-512);
       if (typeof audioTimeMs === "number") this.#replyEndMs = audioTimeMs;
@@ -124,7 +137,7 @@ export class SpokenFarewell {
     clearTimeout(this.#timer);
     this.#caller = "";
     this.#reply = "";
-    this.#turnComplete = false;
+    this.#turnPhase = "open";
     this.#replyEndMs = undefined;
     this.#lastAudible = 0;
     this.#pending = false;

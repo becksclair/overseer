@@ -127,6 +127,42 @@ test("a late fragment spoken before the reply stays with the original caller tur
   expect(call.pending).toBeFalse();
 });
 
+test("a goodbye arriving during Gemini settling waits for the next turn's reply", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "What time is it?");
+  call.hear("assistant", "It's noon.");
+  call.completeOutput();
+  jest.advanceTimersByTime(100);
+  call.hear("user", "Bye.");
+  expect(call.pending).toBeTrue();
+  call.hear("assistant", " Bye."); // Late output from the preceding turn.
+  jest.advanceTimersByTime(400);
+  call.completeTurn();
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(0);
+  call.hear("assistant", "Goodbye!");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
+});
+
+test("Gemini output completion preserves late fragments of a signoff or a quotation", () => {
+  for (const [first, last, expected] of [
+    ["Talk to you", " later.", 1],
+    ["What should I write?", " Goodbye.", 0],
+  ] as const) {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", first);
+    call.hear("assistant", "Bye.");
+    call.completeOutput();
+    call.hear("user", last);
+    call.completeTurn();
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(expected);
+  }
+});
+
 test("a backchannel cannot turn a quoted goodbye into a caller signoff", () => {
   const call = new SpokenFarewell(() => {
     throw new Error("unexpected hangup");
