@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,11 @@ import type {
   OperatorTarget,
 } from "@overseer/t3-operator";
 import { T3McpError } from "@overseer/t3-operator";
-import { loadBundledPersonas, OPENAI_LIVE_CALL_RULES } from "@overseer/personas";
+import {
+  loadBundledPersonas,
+  OPENAI_LIVE_CALL_RULES,
+  SPOKEN_FAREWELL_RULE,
+} from "@overseer/personas";
 import {
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
@@ -23,6 +27,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
 
@@ -632,6 +637,473 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
   };
 }
 
+const observation = (brief: string): WeatherObservation => ({ brief, observedAt: Date.now() });
+
+async function localCallFixture(
+  options: Pick<
+    Parameters<typeof createOperatorRuntime>[0],
+    "fetchLocalWeather" | "backgroundInstance" | "backgroundChecksEnabled"
+  >,
+) {
+  const ledger = new Ledger(":memory:");
+  const deviceId = crypto.randomUUID();
+  const issued = ledger.createAndroidEnrollmentTicket({
+    origin: "https://overseer.example.test/",
+    displayName: "Phone",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(issued.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Phone",
+  });
+  const operator = new FakeOperator();
+  const manager = managerFor(operator);
+  const gateway = new FakeOpenAiRealtime();
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: manager,
+    openAiRealtime: gateway,
+    authenticate: () => ({ kind: "device", deviceId }),
+    ...options,
+  });
+  const { call } = androidCallTransport(runtime);
+  let socket: Inbox | undefined;
+  const begin = async (type: "start" | "resume" = "start") => {
+    socket?.socket.close();
+    const inbox = (socket = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`));
+    const voiceCallId = crypto.randomUUID();
+    inbox.socket.send(
+      JSON.stringify({
+        type,
+        sessionId: "voice-1",
+        provider: "openai",
+        owner: "android",
+        voiceCallId,
+        phoneActions: 1,
+        callLocality: 1,
+      }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    const action = await inbox.type("phone.action");
+    expect(action.action.kind).toBe("local_context");
+    return {
+      signal: (method: "POST" | "DELETE") => call(method, connectionEpoch, voiceCallId),
+      async located() {
+        const observedAt = new Date().toISOString();
+        inbox.socket.send(
+          JSON.stringify({
+            type: "phone.result",
+            requestId: action.requestId,
+            sessionId: "voice-1",
+            connectionEpoch,
+            result: {
+              status: "local_context",
+              locality: "Test Borough",
+              observedAt,
+              weatherCenter: { latitude: 34.2, longitude: 123.4 },
+            },
+          }),
+        );
+        // A reply on the same socket fences handling of the preceding result.
+        inbox.socket.send("not-json");
+        await inbox.type("error");
+        return observedAt;
+      },
+    };
+  };
+  return {
+    runtime,
+    gateway,
+    operator,
+    manager,
+    begin,
+    async close() {
+      socket?.socket.close();
+      await runtime.close();
+    },
+  };
+}
+
+describe("local context at call startup", () => {
+  test("ready locality reaches the initial instructions and the read-only weather lookup enriches both participants", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async (center) => {
+        expect(center).toEqual({ latitude: 34.2, longitude: 123.4 });
+        return observation("ExampleWeather, 12:00 UTC, clear and 12 °C.");
+      },
+    });
+    const { gateway, runtime, manager, operator } = fixture;
+    try {
+      const first = await fixture.begin();
+      const observedAt = await first.located();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
+      expect(instructions).toContain("Test Borough");
+      expect(instructions).toContain(observedAt);
+      expect(instructions).not.toContain("123.4");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length > 0,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      expect(manager.created.at(-1)).toMatchObject({
+        model: { instanceId: "codexo" },
+        runtimeMode: "approval-required",
+      });
+      expect(worker.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: expect.stringContaining("ExampleWeather"),
+      });
+      expect(JSON.stringify(worker.actions)).not.toContain("123.4");
+      expect(gateway.backgrounds).toHaveLength(1);
+      expect(gateway.backgrounds[0]!.brief).toContain(
+        "ExampleWeather, 12:00 UTC, clear and 12 °C.",
+      );
+      operatorReply(
+        worker,
+        "weather-result",
+        "ExampleWeather reported 12 °C and clear skies at 12:00 UTC.",
+      );
+      operatorFinish(worker, "weather-finished");
+      // Yield to the completed operator turn before requesting the foreground draft.
+      await Bun.sleep(0);
+      expect(gateway.outputs).toHaveLength(0);
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "weather-delegation",
+        name: "delegate_to_operator",
+        instruction: "Get directions",
+      });
+      const delegated = operator.actions[0];
+      expect(delegated?.kind).toBe("prompt");
+      if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
+      expect(delegated.deviceContext).toContain("Test Borough");
+      expect(delegated.deviceContext).toContain("clear skies");
+      expect(delegated.deviceContext).not.toContain("123.4");
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      const next = await fixture.begin("resume");
+      await next.located();
+      expect((await next.signal("POST")).ok).toBeTrue();
+      const warmStart = gateway.created[1]!.persona.effectiveLiveInstructions;
+      expect(warmStart).toContain("ExampleWeather, 12:00");
+      expect(warmStart).not.toContain("clear skies");
+      expect(gateway.backgrounds).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("a cached observation expires one hour after measurement in foreground and warm startup", async () => {
+    const realNow = Date.now.bind(Date);
+    let elapsed = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
+    const fixture = await localCallFixture({
+      fetchLocalWeather: (center) =>
+        fetchLocalWeather(center, async () =>
+          Response.json({
+            current: {
+              temperature_2m: 12,
+              apparent_temperature: 11,
+              weather_code: 0,
+              time: Math.floor((realNow() - 59 * 60_000) / 1000),
+            },
+            current_units: { temperature_2m: "°C", apparent_temperature: "°C" },
+          }),
+        ),
+    });
+    try {
+      const first = await fixture.begin();
+      await first.located();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toContain("Open-Meteo");
+      elapsed = 2 * 60_000;
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "check-weather",
+        name: "delegate_to_operator",
+        instruction: "Check readiness",
+      });
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).not.toContain("Open-Meteo");
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      const next = await fixture.begin("resume");
+      await next.located();
+      expect((await next.signal("POST")).ok).toBeTrue();
+      expect(fixture.gateway.created[1]!.persona.effectiveLiveInstructions).not.toContain(
+        "Open-Meteo",
+      );
+    } finally {
+      clock.mockRestore();
+      await fixture.close();
+    }
+  });
+
+  test("ownership transfer during quiet operator setup fences the prompt before dispatch", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => observation("Clear weather."),
+    });
+    const create = fixture.manager.create.bind(fixture.manager);
+    const setup = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    fixture.manager.create = async (...args) => {
+      const worker = await create(...args);
+      if (args[0].endsWith(":background")) {
+        started.resolve();
+        await setup.promise;
+      }
+      return worker;
+    };
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await started.promise;
+      const worker = [...fixture.manager.operators.values()].find(
+        (item) => item !== fixture.operator,
+      )!;
+      fixture.runtime.appendEvent("voice-1", 1, {
+        eventId: "handoff-during-setup",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      setup.resolve();
+      await Bun.sleep(0);
+      expect(worker.actions).toEqual([]);
+    } finally {
+      setup.resolve();
+      await fixture.close();
+    }
+  });
+
+  test("weather leaves all five ordinary checks available and yields immediately to a check arriving during its rewrite", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => observation("ExampleWeather measured 15 °C."),
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const prepare = (id: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: id,
+        name: "prepare_context",
+        instruction: id,
+      });
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length > 0,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      await prepare("ordinary-1");
+      await prepare("overlapping-ordinary");
+      // The weather worker never replies. The ordinary check must interrupt it.
+      await until(() => worker.actions.some((action) => action.kind === "abort"));
+      expect(gateway.backgrounds[0]!.brief).toContain("ExampleWeather measured 15 °C.");
+      const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
+      for (let i = 1; i <= 5; i++) {
+        if (i > 1) await prepare(`ordinary-${i}`);
+        await until(() => prompts().length === i + 1);
+        const action = prompts()[i];
+        expect(action?.kind === "prompt" && action.text).toContain(`ordinary-${i}`);
+        operatorReply(worker, `result-${i}`, `facts-${i}`);
+        operatorFinish(worker, `done-${i}`);
+        await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
+      }
+      await prepare("ordinary-sixth");
+      // The handler launches the lookup in the background. Let admitted work reach dispatch.
+      await Bun.sleep(0);
+      expect(prompts()).toHaveLength(6);
+      expect(gateway.backgrounds).toHaveLength(6);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("weather arriving during an ordinary check delivers the source and skips the rewrite", async () => {
+    const pending = Promise.withResolvers<WeatherObservation>();
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: () => pending.promise,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "ordinary",
+        name: "prepare_context",
+        instruction: "Check the calendar",
+      });
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      await until(() => worker.actions.length === 1);
+      pending.resolve(observation("Clear, 15 °C."));
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.brief).toContain("Clear, 15 °C.");
+      operatorReply(worker, "ordinary-result", "Calendar checked.");
+      operatorFinish(worker, "ordinary-done");
+      await until(() => gateway.backgrounds.length === 2);
+      expect(worker.actions).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("hanging up retires an ordinary check waiting for the weather operator", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => observation("Clear weather."),
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const interrupted = Promise.withResolvers<void>();
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      await call.signal("POST");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length > 0,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      // Hold the weather interrupt in flight until the call ends.
+      const dispatch = worker.dispatch.bind(worker);
+      worker.dispatch = async (action) => {
+        const result = await dispatch(action);
+        if (action.kind === "abort") await interrupted.promise;
+        return result;
+      };
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "prep-before-hangup",
+        name: "prepare_context",
+        instruction: "Look up a calendar entry",
+      });
+      await until(() => worker.actions.some((action) => action.kind === "abort"));
+      expect((await call.signal("DELETE")).ok).toBeTrue();
+      interrupted.resolve();
+      const next = await fixture.begin("resume");
+      expect((await next.signal("POST")).ok).toBeTrue();
+      expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(gateway.backgrounds).toHaveLength(1);
+    } finally {
+      interrupted.resolve();
+      await fixture.close();
+    }
+  });
+
+  test("a late fix enriches a ready call silently even with weather disabled", async () => {
+    let fetches = 0;
+    const fixture = await localCallFixture({
+      backgroundChecksEnabled: false,
+      fetchLocalWeather: async () => {
+        fetches++;
+        return observation("Unexpected weather");
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "Test Borough",
+      );
+      await call.located();
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toContain("Test Borough");
+      expect(fixture.gateway.backgrounds[0]!.brief).not.toContain("123.4");
+      expect(fixture.gateway.outputs).toHaveLength(0);
+      expect(fetches).toBe(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("a completed weather lookup stays with the owning device", async () => {
+    const pending = Promise.withResolvers<WeatherObservation>();
+    let fetching = false;
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => {
+        fetching = true;
+        return pending.promise;
+      },
+    });
+    try {
+      const first = await fixture.begin();
+      await first.located();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await until(() => fetching);
+      fixture.runtime.appendEvent("voice-1", 1, {
+        eventId: "handoff-for-review",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      pending.resolve(observation("Prior owner's weather"));
+      // A new turn on the control service runs after the lookup's continuation.
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "after-transfer",
+        name: "delegate_to_operator",
+        instruction: "Check readiness",
+      });
+      expect(fixture.gateway.backgrounds).toHaveLength(0);
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).not.toContain("Test Borough");
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("a weather lookup returning after hangup cannot reach the replacement call or warm its cache", async () => {
+    const pending = Promise.withResolvers<WeatherObservation>();
+    let fetches = 0;
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () =>
+        ++fetches === 1 ? pending.promise : observation("New weather"),
+    });
+    try {
+      const first = await fixture.begin();
+      await first.located();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await until(() => fetches === 1);
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      const next = await fixture.begin("resume");
+      expect((await next.signal("POST")).ok).toBeTrue();
+      pending.resolve(observation("Expired observation"));
+      await next.located();
+      await until(() =>
+        fixture.gateway.backgrounds.some((item) => item.brief.includes("New weather")),
+      );
+      expect(fetches).toBe(2);
+      expect(JSON.stringify(fixture.gateway.backgrounds)).not.toContain("Expired observation");
+      expect(fixture.manager.created).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+});
+
 describe("operator runtime", () => {
   test("replays a published display once and keeps only the final conclusion in voice history", async () => {
     const operator = new FakeOperator();
@@ -880,7 +1352,7 @@ describe("operator runtime", () => {
         expect(openAiRealtime.created[0]!.persona).toEqual({
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
-            `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
+            `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
           ),
           voice: "marin",
         });

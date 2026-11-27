@@ -174,6 +174,59 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
     ]);
   });
 
+  test("signals the end of spoken output before turn release and identifies a late transcript", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    socket.message({ serverContent: { outputTranscription: { text: "Goodbye" } } });
+    socket.message({ serverContent: { turnComplete: true } });
+    socket.message({ serverContent: { outputTranscription: { text: " for now." } } });
+    expect(value.events.slice(-3)).toEqual([
+      { type: "output-transcript", text: "Goodbye", serverComplete: false },
+      { type: "output-complete" },
+      { type: "output-transcript", text: " for now.", serverComplete: true },
+    ]);
+    expect(value.events.some((event) => event.type === "turn-complete")).toBe(false);
+    socket.message({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } }] },
+        outputTranscription: { text: "Fresh reply." },
+      },
+    });
+    expect(value.events.slice(-3).map((event) => event.type)).toEqual([
+      "output-resumed",
+      "output-transcript",
+      "audio",
+    ]);
+    value.host.close();
+  });
+
+  test("forwards a reciprocal transcript before audio resumes in a separate frame", async () => {
+    const value = fixture();
+    try {
+      const socket = await ready(value);
+      value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+      socket.message({ serverContent: { turnComplete: true, generationComplete: true } });
+      socket.message({ serverContent: { inputTranscription: { text: "Bye." } } });
+      socket.message({ serverContent: { outputTranscription: { text: "Goodbye!" } } });
+      socket.message({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } }],
+          },
+        },
+      });
+      expect(value.events.slice(-4).map((event) => event.type)).toEqual([
+        "input-transcript",
+        "output-transcript",
+        "output-resumed",
+        "audio",
+      ]);
+    } finally {
+      value.host.close();
+    }
+  });
+
   test("releases an explicitly interrupted terminal turn without generation completion", async () => {
     const value = fixture(0);
     const socket = await ready(value);

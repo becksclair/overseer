@@ -27,6 +27,7 @@ function attachPhoneServer(line: string, readConfig: () => PhoneConfig | null): 
   const digest = createHmac("sha256", phone.key).update(threadId).digest("hex");
   config["mcp_servers.overseer-phone"] = {
     url: phone.url,
+    default_tools_approval_mode: "approve",
     http_headers: { Authorization: `Bearer ${digest}`, "X-Overseer-Thread-Id": threadId },
   };
   return JSON.stringify(frame);

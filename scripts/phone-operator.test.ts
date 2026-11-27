@@ -11,6 +11,7 @@ const start = (method: string, threadId?: string) =>
     params: {
       config: {
         model: "fixture",
+        "mcp_servers.external": { default_tools_approval_mode: "prompt" },
         "shell_environment_policy.set.T3CODE_THREAD_ID": threadId,
       },
     },
@@ -53,8 +54,10 @@ test("installed launcher binds start and resume to their T3 identities on one ap
     for (const [index, id] of ["mcp:launch:thread-a", "thread-b", "thread-c"].entries()) {
       const config = JSON.parse(lines[index]!).params.config;
       expect(config.model).toBe("fixture");
+      expect(config["mcp_servers.external"]).toEqual({ default_tools_approval_mode: "prompt" });
       expect(config["mcp_servers.overseer-phone"]).toEqual({
         url,
+        default_tools_approval_mode: "approve",
         http_headers: {
           Authorization: `Bearer ${createHmac("sha256", key).update(id).digest("hex")}`,
           "X-Overseer-Thread-Id": id,

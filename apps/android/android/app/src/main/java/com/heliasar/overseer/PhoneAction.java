@@ -4,12 +4,53 @@ import android.content.Intent;
 import android.net.Uri;
 import java.math.BigDecimal;
 import java.net.URI;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Device operations accepted from the authenticated control channel. */
-record PhoneAction(String id, String kind, String destination, String label) {
+record PhoneAction(String id, String kind, String destination, String label, IntentRequest intentRequest) {
+    private PhoneAction(String id, String kind, String destination, String label) {
+        this(id, kind, destination, label, null);
+    }
+
+    record IntentRequest(String app, String candidateId, String query, String mediaType, String artist) {
+        private static final Set<String> FIND_KEYS = Set.of("kind", "app", "query");
+        private static final Set<String> RUN_KEYS = Set.of("kind", "candidateId", "query", "mediaType", "artist");
+
+        static IntentRequest parse(String kind, JSONObject action) {
+            boolean find = "find_intents".equals(kind);
+            var allowed = find ? FIND_KEYS : RUN_KEYS;
+            for (var keys = action.keys(); keys.hasNext();)
+                if (!allowed.contains(keys.next())) throw new IllegalArgumentException("Unknown intent argument");
+            String query = text(action, "query");
+            if (find) {
+                String app = text(action, "app");
+                if (app == null) throw new IllegalArgumentException("Expected an app name");
+                return new IntentRequest(app, null, query, null, null);
+            }
+            String candidateId = text(action, "candidateId");
+            if (!validId(candidateId)) throw new IllegalArgumentException("Expected a discovered intent ID");
+            String mediaType = text(action, "mediaType"), artist = text(action, "artist");
+            if (mediaType != null && (query == null ||
+                !("artist".equals(mediaType) || "track".equals(mediaType) || "playlist".equals(mediaType))))
+                throw new IllegalArgumentException("Expected a named artist, track or playlist");
+            if (artist != null && !"track".equals(mediaType))
+                throw new IllegalArgumentException("An artist qualifier applies only to a track");
+            // Discovery stores canonical lowercase UUID keys.
+            return new IntentRequest(null, candidateId.toLowerCase(Locale.ROOT), query, mediaType, artist);
+        }
+
+        private static String text(JSONObject action, String key) {
+            if (!action.has(key)) return null;
+            if (!(action.opt(key) instanceof String value) || value.trim().isEmpty() || value.length() > 200)
+                throw new IllegalArgumentException("Invalid " + key);
+            return value.trim();
+        }
+    }
+
     static boolean validId(String id) {
         if (id == null || id.length() != 36) return false;
         try {
@@ -28,7 +69,7 @@ record PhoneAction(String id, String kind, String destination, String label) {
             throw new IllegalArgumentException("Invalid request ID");
         String kind = action.getString("kind");
         return switch (kind) {
-            case "location" -> new PhoneAction(id, kind, null, null);
+            case "location", "local_context" -> new PhoneAction(id, kind, null, null);
             case "open_link" -> {
                 String url = action.getString("url");
                 URI uri = URI.create(url);
@@ -37,6 +78,12 @@ record PhoneAction(String id, String kind, String destination, String label) {
                     throw new IllegalArgumentException("Expected an HTTPS link");
                 yield new PhoneAction(id, kind, uri.toASCIIString(), uri.getHost());
             }
+            case "cancel_after_call_playback" -> {
+                if (action.length() != 1) throw new IllegalArgumentException("Cancellation takes no arguments");
+                yield new PhoneAction(id, kind, null, null);
+            }
+            case "find_intents", "run_intent" ->
+                new PhoneAction(id, kind, null, null, IntentRequest.parse(kind, action));
             case "walk_to" -> {
                 if (!(action.get("latitude") instanceof Number latitude) ||
                     !(action.get("longitude") instanceof Number longitude))

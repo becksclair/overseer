@@ -1,3 +1,5 @@
+import { createSpeechPlaybackProbe } from "./speech-playback.ts";
+
 /**
  * A microphone fed by audio clips instead of a device, for scripted voice runs
  * (`--synthetic-mic`). A driver hands over a WAV clip and it plays into the call as speech;
@@ -45,13 +47,9 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
       clearInterval(listening);
       const analyser = context.createAnalyser();
       context.createMediaStreamSource(stream).connect(analyser);
-      const window = new Float32Array(analyser.fftSize);
+      const isSpeaking = createSpeechPlaybackProbe(analyser);
       listening = setInterval(() => {
-        analyser.getFloatTimeDomainData(window);
-        let energy = 0;
-        for (const sample of window) energy += sample * sample;
-        // About -40 dBFS, as in the recording analysis: speech, not line noise.
-        if (Math.sqrt(energy / window.length) > 0.01) this.heardAt = Date.now();
+        if (isSpeaking()) this.heardAt = Date.now();
       }, 50);
     },
     join(stream) {

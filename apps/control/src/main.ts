@@ -175,6 +175,7 @@ export async function main(): Promise<void> {
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
+    backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE
       ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }

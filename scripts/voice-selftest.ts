@@ -50,7 +50,13 @@ import { join, resolve } from "node:path";
 const projectRoot = resolve(import.meta.dir, "..");
 
 type TimelineEntry = { label: string; text: string; kind: string };
-type Snapshot = { activity: string; working: boolean; entries: TimelineEntry[]; errors: string[] };
+type Snapshot = {
+  farewellEnded: boolean;
+  activity: string;
+  working: boolean;
+  entries: TimelineEntry[];
+  errors: string[];
+};
 
 function options(argv: string[]) {
   const says: string[] = [];
@@ -358,7 +364,9 @@ async function attach(debugPort: number) {
   };
 }
 
+const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended")`;
 const SNAPSHOT = `({
+  farewellEnded: ${FAREWELL_ENDED},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
   // The status line stays up showing the outcome after a task ends.
   working:
@@ -574,6 +582,7 @@ async function main() {
       let quietSince: number | undefined;
       return until("the conversation to settle", timeoutMs, async () => {
         const now = await snapshot();
+        if (now.farewellEnded) return now;
         const idle =
           now.activity === "listening" && !now.working && now.entries.length >= minimumEntries;
         quietSince = idle ? (quietSince ?? Date.now()) : undefined;
@@ -635,8 +644,7 @@ async function main() {
           100,
         );
       let clips = 0;
-      let hangUp!: () => void;
-      const hungUp = new Promise<void>((done) => (hangUp = done));
+      const conversation = new AbortController();
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: selected.conversePort,
@@ -648,7 +656,7 @@ async function main() {
           if (request.method !== "POST") return new Response("POST only\n", { status: 405 });
           try {
             if (path === "/hangup") {
-              hangUp();
+              conversation.abort();
               return new Response("Hanging up\n");
             }
             const startedAt = Date.now();
@@ -690,11 +698,13 @@ async function main() {
       console.log(
         `Conversation is live on http://127.0.0.1:${server.port} (POST /say, /listen, /hangup)`,
       );
-      await hungUp;
+      while (!conversation.signal.aborted && !(await snapshot()).farewellEnded)
+        await Bun.sleep(300);
       await server.stop();
     }
     if (selected.partner) {
-      await Bun.sleep(selected.partner.seconds * 1_000);
+      const deadline = Date.now() + selected.partner.seconds * 1_000;
+      while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
       await page.evaluate("window.__partner?.close()");
       // Let her finish whatever she was saying before hanging up.
       await Bun.sleep(2_000);
@@ -704,12 +714,19 @@ async function main() {
     for (const [index, line] of lines.entries()) {
       if (line.afterMs !== undefined) await Bun.sleep(line.afterMs);
       else startedAt = Date.now();
+      if (await page.evaluate<boolean>(FAREWELL_ENDED))
+        throw new Error("Call ended before the remaining scripted turns");
       const clip = await synthesize(line.text, join(scratch, `say-${index}.wav`), selected.voice);
-      await page.evaluate(`window.overseerSyntheticMic.speak(${JSON.stringify(clip)})`);
+      await page.evaluate(`(() => {
+        if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
+        return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
+      })()`);
       said.push(line.text);
       // A timed next line is spoken into this turn, so the turn is not over yet.
       if (lines[index + 1]?.afterMs !== undefined) continue;
       const after = await settle(seen.length + 1, selected.turnTimeoutMs);
+      if (after.farewellEnded && index + 1 < lines.length)
+        throw new Error("Call ended before the remaining scripted turns");
       (report.turns as unknown[]).push({
         said: said.join(" / "),
         tookMs: Date.now() - startedAt,
@@ -719,7 +736,10 @@ async function main() {
       seen = after.entries;
     }
 
-    await page.evaluate(`document.querySelector("#start-session").click()`);
+    // The same button starts a new call once the assistant has hung up.
+    await page.evaluate(
+      `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session").click()`,
+    );
     await until("the call to end", 20_000, async () =>
       (await snapshot()).activity === "Ready" ? true : undefined,
     );

@@ -13,6 +13,7 @@ const SETTLE_MS = 500;
 export type AndroidGeminiEvent =
   | { type: "ready" | "reconnecting" | "interrupted" }
   | { type: "audio"; mimeType: string; data: string }
+  | { type: "transcript"; role: "assistant" | "user"; text: string }
   | { type: "closed"; reason: string };
 
 export class AndroidGeminiHost {
@@ -22,6 +23,7 @@ export class AndroidGeminiHost {
   readonly #onProviderEvent?: (event: GeminiLiveEvent) => void;
   #turn = 1;
   #turnComplete = false;
+  #awaitingOutputCompletion = false;
   #generationComplete = false;
   #interrupted = false;
   #suppressAudio = false;
@@ -80,6 +82,9 @@ export class AndroidGeminiHost {
 
   start() {
     return this.#runtime.connect();
+  }
+  get awaitingOutputCompletion() {
+    return this.#awaitingOutputCompletion;
   }
   sendAudio(data: string) {
     if (this.#audioInputPaused) return false;
@@ -152,6 +157,7 @@ export class AndroidGeminiHost {
         for (const audio of event.audio)
           this.#onEvent({ type: "audio", mimeType: audio.mimeType, data: audio.data });
       this.#turnComplete ||= event.turnComplete;
+      if (event.turnComplete) this.#awaitingOutputCompletion = false;
       this.#generationComplete ||= event.generationComplete;
       this.#interrupted ||= event.interrupted;
       if (event.interrupted) this.#onEvent({ type: "interrupted" });
@@ -159,6 +165,14 @@ export class AndroidGeminiHost {
       return;
     }
     if (event.kind === "input-transcript" || event.kind === "output-transcript") {
+      if (event.kind === "output-transcript")
+        this.#awaitingOutputCompletion = !event.turn.serverComplete;
+      if (!this.#interrupted)
+        this.#onEvent({
+          type: "transcript",
+          role: event.kind === "input-transcript" ? "user" : "assistant",
+          text: event.text,
+        });
       this.#schedule(event.turn.turn);
       return;
     }
@@ -181,6 +195,7 @@ export class AndroidGeminiHost {
   async #resume(trigger: "go-away" | "transport-closed") {
     if (this.#closed || this.#reconnecting) return;
     this.#reconnecting = true;
+    this.#awaitingOutputCompletion = false;
     this.#onEvent({ type: "reconnecting" });
     try {
       await this.#runtime.reconnect(trigger);

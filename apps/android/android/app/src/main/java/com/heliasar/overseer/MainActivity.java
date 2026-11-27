@@ -132,6 +132,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        phoneActions.stopped();
         if (phoneActions.permissionDialog) SecureCredentialPlugin.foregroundChanged(false);
         super.onStop();
     }

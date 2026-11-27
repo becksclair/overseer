@@ -721,7 +721,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           sessionId: bootstrap.sessionId,
           provider: bootstrap.provider,
           owner: "desktop",
-          ...(process.platform === "darwin" ? { desktopMapActions: 1 } : {}),
+          ...(process.platform === "darwin" ? { desktopMapActions: 1, callLocality: 1 } : {}),
           afterSequence: bootstrap.afterSequence,
         }),
       );

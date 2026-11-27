@@ -107,6 +107,7 @@ export type GeminiLiveEvent =
   | { kind: "input-transcript"; turn: GeminiTurn; text: string }
   | { kind: "output-transcript"; turn: GeminiTurn; text: string }
   | { kind: "turn-released"; turn: GeminiTurn }
+  | { kind: "output-resumed" }
   | {
       kind: "server-content";
       turn: GeminiTurn;
@@ -213,6 +214,7 @@ export class GeminiLiveTransport {
   #socket?: GeminiLiveSocket;
   #socketEpoch = 0;
   #activeTurn?: string;
+  #awaitingNextOutput = false;
   #lastResumptionHandle?: string;
   #checkpointAtLastSend?: string;
   #applicationSendAmbiguous = false;
@@ -353,6 +355,7 @@ export class GeminiLiveTransport {
     }
     this.#turnSnapshots.delete(turn);
     this.#activeTurn = undefined;
+    this.#awaitingNextOutput = false;
     const released = { ...snapshot };
     this.#onEvent({ kind: "turn-released", turn: released });
     return released;
@@ -562,12 +565,19 @@ export class GeminiLiveTransport {
       this.#turnSnapshots.set(turn, snapshot);
       this.#onEvent({ kind: "input-transcript", turn: snapshot, text: inputText });
     }
+    // A retained turn can still receive old transcripts. Actual model audio after
+    // turnComplete identifies new output, including a transcript in the same frame.
+    if (audio.length && this.#awaitingNextOutput) {
+      this.#awaitingNextOutput = false;
+      this.#onEvent({ kind: "output-resumed" });
+    }
     if (outputText) {
       const snapshot = this.#turns.accept({ kind: "output-transcript", turn, text: outputText });
       this.#turnSnapshots.set(turn, snapshot);
       this.#onEvent({ kind: "output-transcript", turn: snapshot, text: outputText });
     }
     const turnComplete = raw.turnComplete === true;
+    if (turnComplete) this.#awaitingNextOutput = true;
     const snapshot = this.#turns.accept({
       kind: "server-content",
       turn,

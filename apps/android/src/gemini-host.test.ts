@@ -166,7 +166,13 @@ describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
 
     value.host.interrupt();
     socket.message(audioFrame("AwQ="));
+    socket.message({ serverContent: { outputTranscription: { text: "old reply" } } });
     expect(value.events).toContainEqual({ type: "interrupted" });
+    expect(value.events).not.toContainEqual({
+      type: "transcript",
+      role: "assistant",
+      text: "old reply",
+    });
     expect(value.events).not.toContainEqual(
       expect.objectContaining({ type: "audio", data: "AwQ=" }),
     );
@@ -177,6 +183,23 @@ describe.skipIf(!geminiEnabled(process.env))("AndroidGeminiHost", () => {
     value.host.sendAudio("BQY=");
     socket.message(audioFrame("BQY="));
     expect(value.events).toContainEqual(expect.objectContaining({ type: "audio", data: "BQY=" }));
+  });
+
+  test("delivers both speakers' deltas and waits for the reply's completion through a gap in audio", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio("AQI=");
+    socket.message({ serverContent: { inputTranscription: { text: "Bye, Kate." } } });
+    socket.message({ serverContent: { outputTranscription: { text: "Bye!" } } });
+    expect(value.events).toContainEqual({ type: "transcript", role: "user", text: "Bye, Kate." });
+    expect(value.events).toContainEqual({ type: "transcript", role: "assistant", text: "Bye!" });
+    expect(value.host.awaitingOutputCompletion).toBeTrue();
+    socket.message(audioFrame("AQI="));
+    socket.message({ serverContent: { turnComplete: true } });
+    expect(value.host.awaitingOutputCompletion).toBeFalse();
+    socket.message({ serverContent: { outputTranscription: { text: " See you." } } });
+    expect(value.host.awaitingOutputCompletion).toBeFalse();
+    value.host.close();
   });
 
   test("ends and pauses live audio while a synchronous tool call is pending", async () => {

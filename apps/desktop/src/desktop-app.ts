@@ -24,6 +24,7 @@ import {
   sessionDeletionStatusSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
+  SpokenFarewell,
   withOperatorOption,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
@@ -48,6 +49,7 @@ import {
   readVoiceOrbBands,
 } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
+import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
@@ -212,6 +214,7 @@ let reconnectingCall: number | undefined;
 const MAX_GEMINI_AUDIO_IPC_IN_FLIGHT = 4;
 const geminiAudioGate = new GenerationInFlightGate(MAX_GEMINI_AUDIO_IPC_IN_FLIGHT);
 const geminiPlayback = new PcmPlaybackTimeline();
+let geminiReplyInProgress = false;
 const geminiSources = new Set<AudioBufferSourceNode>();
 let analyserFrame: number | undefined;
 let resolveControlReady: (() => void) | undefined;
@@ -219,6 +222,7 @@ let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
 let liveSpeaking: LiveSpeakingState | undefined;
+let farewell: SpokenFarewell | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let defaultsRevision = 0;
@@ -1428,28 +1432,44 @@ window.overseer.gemini.onEvent((raw) => {
       data?: string;
       text?: string;
       reason?: string;
+      serverComplete?: boolean;
     };
     if (event.type === "ready") {
+      geminiReplyInProgress = false;
+      watchForFarewell(() => geminiReplyInProgress || geminiSources.size > 0);
       setVoiceStatus("Voice connected");
       setActivity("listening");
     } else if (event.type === "reconnecting") {
+      closeFarewell();
       setVoiceStatus("Voice reconnecting…");
     } else if (event.type === "audio" && event.data && event.mimeType) {
       playGeminiAudio(event.mimeType, event.data);
     } else if (event.type === "input-transcript" && event.text) {
+      farewell?.hear("user", event.text);
       entry("user", event.text);
     } else if (event.type === "output-transcript" && event.text) {
+      if (/[\p{L}\p{N}]/u.test(event.text)) geminiReplyInProgress = !event.serverComplete;
+      farewell?.hear("assistant", event.text);
       entry("assistant", event.text);
-    } else if (event.type === "turn-complete") {
+    } else if (event.type === "output-resumed") {
+      farewell?.resumeOutput();
+    } else if (event.type === "output-complete" || event.type === "turn-complete") {
+      if (event.type === "turn-complete") farewell?.completeTurn();
+      else farewell?.completeOutput();
+      geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
+      geminiReplyInProgress = false;
+      farewell?.reset();
       stopGeminiPlayback();
       setActivity("listening");
     } else if (event.type === "closed") {
+      closeFarewell();
       showError(new Error(event.reason ?? "Gemini voice disconnected"));
       queueSessionStop();
     }
   } catch (error) {
+    closeFarewell();
     showError(error instanceof Error ? error : new Error("Received an invalid Gemini host event"));
     queueSessionStop();
   }
@@ -1469,8 +1489,14 @@ function handleRealtime(raw: string) {
     setVoiceStatus("Voice connected");
     setActivity("listening");
   }
-  // The transcript arrives through the control session; here only the speaking state matters.
+  if (typeof event.delta === "string") {
+    if (event.type === "session.input_transcript.delta")
+      farewell?.hear("user", event.delta, event.start_ms);
+    if (event.type === "session.output_transcript.delta")
+      farewell?.hear("assistant", event.delta, event.end_ms);
+  }
   liveSpeaking?.handle(event);
+  if (event.type === "session.closed") closeFarewell();
   if (event.type === "error") {
     const liveError = event.error as { message?: unknown } | undefined;
     entry(
@@ -1483,6 +1509,7 @@ function handleRealtime(raw: string) {
 }
 
 function interruptSpeech() {
+  farewell?.reset();
   if (voiceProvider === "gemini") {
     stopGeminiPlayback();
     setActivity("listening");
@@ -1849,6 +1876,8 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   const currentChannel = currentEvents.channel;
   peer = currentPeer;
   eventChannel = currentEvents;
+  let playbackIsAudible: (() => boolean) | undefined;
+  watchForFarewell(() => playbackIsAudible?.() ?? true);
   liveSpeaking = new LiveSpeakingState((speaking) =>
     setActivity(speaking ? "speaking" : "listening"),
   );
@@ -1857,13 +1886,14 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   });
   currentChannel.addEventListener("close", () => {
     if (running && eventChannel === currentEvents) {
+      closeFarewell();
       interruptButton.disabled = true;
       setVoiceStatus("Voice disconnected");
     }
   });
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);
   currentPeer.addEventListener("track", (event) => {
-    if (!audioContext || outputAnalyser) return;
+    if (!running || peer !== currentPeer || !audioContext || outputAnalyser) return;
     const stream = event.streams[0] ?? new MediaStream([event.track]);
     remoteAudio = document.createElement("audio");
     remoteAudio.autoplay = true;
@@ -1871,6 +1901,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     syntheticMicrophone?.hear(stream);
     outputAnalyser = audioContext.createAnalyser();
     outputAnalyser.fftSize = 512;
+    playbackIsAudible = createSpeechPlaybackProbe(outputAnalyser);
     const source = audioContext.createMediaElementSource(remoteAudio);
     source.connect(outputAnalyser);
     outputAnalyser.connect(audioContext.destination);
@@ -1891,6 +1922,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  startButtonLabel.textContent = "Start voice";
+  closeFarewell();
   liveSpeaking?.close();
   liveSpeaking = undefined;
   try {
@@ -1929,7 +1962,6 @@ async function stopSession() {
   identity = undefined;
   voiceProvider = "openai";
   updateComposerAvailability();
-  startButtonLabel.textContent = "Start voice";
   interruptButton.disabled = true;
   setActivity("idle");
   await refreshSessionCatalog().catch((error) => {
@@ -1947,20 +1979,39 @@ function showError(error: unknown) {
   setVoiceStatus("Needs attention");
 }
 
-function queueSessionStop(call = callGeneration) {
+function closeFarewell() {
+  farewell?.close();
+  farewell = undefined;
+}
+
+function watchForFarewell(isPlaybackActive: () => boolean) {
+  const call = callGeneration;
+  closeFarewell();
+  const detector: SpokenFarewell = new SpokenFarewell(
+    () => void queueSessionStop(call, detector),
+    isPlaybackActive,
+  );
+  farewell = detector;
+}
+
+function queueSessionStop(call = callGeneration, completedFarewell?: SpokenFarewell) {
   lifecycleTask = lifecycleTask
-    .then(() => {
-      if (running && call === callGeneration) return stopSession();
+    .then(async () => {
+      if (
+        !running ||
+        call !== callGeneration ||
+        (completedFarewell && completedFarewell !== farewell)
+      )
+        return;
+      await stopSession();
+      if (completedFarewell) syntheticMicrophone?.record({ type: "overseer.farewell.ended" });
     })
     .catch(showError);
   return lifecycleTask;
 }
 
-async function toggleSession() {
-  if (running) {
-    await stopSession();
-    return;
-  }
+async function startSession() {
+  if (running) return;
   running = true;
   callGeneration += 1;
   renderUpdateButton();
@@ -1999,7 +2050,8 @@ async function toggleSession() {
 }
 
 startButton.addEventListener("click", () => {
-  lifecycleTask = lifecycleTask.then(toggleSession).catch(showError);
+  if (running) void queueSessionStop();
+  else lifecycleTask = lifecycleTask.then(startSession).catch(showError);
 });
 
 window.overseer.updates.onState((state) => {
