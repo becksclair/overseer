@@ -1200,6 +1200,56 @@ ipcMain.handle("attachments-remove", async (event, attachmentId) => {
   );
 });
 
+ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
+  const record = controlSockets.get(event.sender.id);
+  if (
+    !record?.identity ||
+    !input ||
+    typeof input !== "object" ||
+    typeof input.instruction !== "string" ||
+    !input.instruction.trim()
+  )
+    return { available: false, reason: "Control session and instruction are required" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/snapshots/handoff`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+      body: JSON.stringify({
+        instruction: input.instruction.trim(),
+        ...(typeof input.snapshotId === "string" ? { snapshotId: input.snapshotId } : {}),
+        ...(typeof input.diagnosis === "string" ? { diagnosis: input.diagnosis } : {}),
+      }),
+    },
+  );
+});
+
+ipcMain.handle("t3-threads-list", () => controlHttpRequest("/v1/t3/threads"));
+ipcMain.handle("t3-watches-list", () => controlHttpRequest("/v1/t3/watches"));
+ipcMain.handle("t3-watches-add", (_event, input) => {
+  if (!input || typeof input !== "object" || typeof input.threadId !== "string")
+    return { available: false, reason: "threadId is required" };
+  return controlHttpRequest("/v1/t3/watches", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      threadId: input.threadId,
+      ...(typeof input.label === "string" ? { label: input.label } : {}),
+    }),
+  });
+});
+ipcMain.handle("t3-watches-remove", (_event, threadId) => {
+  if (typeof threadId !== "string" || !threadId.trim())
+    return { available: false, reason: "threadId is required" };
+  return controlHttpRequest(`/v1/t3/watches/${encodeURIComponent(threadId.trim())}`, {
+    method: "DELETE",
+  });
+});
+
 ipcMain.handle("gemini-start", async (event, identity) => {
   return geminiCoordinator.start(event.sender, identity);
 });

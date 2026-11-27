@@ -19,6 +19,7 @@ import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
+import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -157,6 +158,22 @@ export type ControlServiceOptions = {
     sessionId: string,
     options?: { preserveArm?: boolean; minClientGeneration?: number },
   ) => void;
+  t3Watcher?: T3ThreadWatcher;
+  handoffSnapshotToT3?: (input: {
+    sessionId: string;
+    clientId: string;
+    connectionEpoch: number;
+    instruction: string;
+    snapshotId?: string;
+    diagnosis?: string;
+  }) => Promise<{
+    status: "handed_off";
+    taskId: string;
+    commandId: string;
+    attachmentId: string;
+    snapshotId: string;
+    appName: string;
+  }>;
   handleGeminiMessage?: (input: {
     sessionId: string;
     connectionEpoch: number;
@@ -901,6 +918,116 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           if (payload.arm !== false) options.onSnapshotArmed?.(meta);
           return json({ snapshot: meta }, 201);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      const snapshotHandoffMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/snapshots\/handoff$/,
+      );
+      if (snapshotHandoffMatch && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        const sessionId = decodeURIComponent(snapshotHandoffMatch[1] ?? "");
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        const isLiveDesktop = [...clients.values()].some(
+          (data) =>
+            data.clientId === clientId &&
+            data.sessionId === sessionId &&
+            data.epoch === epoch &&
+            data.owner === "desktop" &&
+            data.principal.kind === "admin",
+        );
+        if (!isLiveDesktop)
+          return errorResponse(
+            "forbidden",
+            "Snapshot handoff fence is not an active desktop connection",
+            403,
+          );
+        if (!options.handoffSnapshotToT3)
+          return errorResponse("unavailable", "Snapshot handoff to T3 is unavailable", 503);
+        try {
+          const body = JSON.parse(await readBoundedRequestBody(request, 32_768)) as Record<
+            string,
+            unknown
+          >;
+          const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
+          if (!instruction || instruction.length > 4_000)
+            throw new Error("A non-empty instruction is required to hand off a snapshot");
+          const snapshotId =
+            typeof body.snapshotId === "string" && body.snapshotId.trim()
+              ? body.snapshotId.trim()
+              : undefined;
+          const diagnosis =
+            typeof body.diagnosis === "string" && body.diagnosis.trim()
+              ? body.diagnosis.trim().slice(0, 2_000)
+              : undefined;
+          const result = await options.handoffSnapshotToT3({
+            sessionId,
+            clientId,
+            connectionEpoch: epoch,
+            instruction,
+            ...(snapshotId ? { snapshotId } : {}),
+            ...(diagnosis ? { diagnosis } : {}),
+          });
+          return json(result, 201);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      if (url.pathname === "/v1/t3/threads" && request.method === "GET") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (!options.t3Watcher)
+          return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
+        try {
+          const limit = Number(url.searchParams.get("limit") ?? 20);
+          return json({
+            threads: await options.t3Watcher.listAvailableThreads(
+              Number.isFinite(limit) ? limit : 20,
+            ),
+          });
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      const t3WatchMatch = url.pathname.match(/^\/v1\/t3\/watches(?:\/([^/]+))?$/);
+      if (t3WatchMatch) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        if (!options.t3Watcher)
+          return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
+        try {
+          if (request.method === "GET" && !t3WatchMatch[1]) {
+            return json({
+              watches: options.t3Watcher.listWatches(),
+              events: options.t3Watcher.recentEvents(),
+            });
+          }
+          if (request.method === "POST" && !t3WatchMatch[1]) {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            if (typeof body.threadId !== "string" || !body.threadId.trim())
+              throw new Error("threadId is required");
+            const watch = options.t3Watcher.watch(
+              body.threadId,
+              typeof body.label === "string" ? body.label : undefined,
+            );
+            return json({ watch }, 201);
+          }
+          if (request.method === "DELETE" && t3WatchMatch[1]) {
+            const removed = options.t3Watcher.unwatch(decodeURIComponent(t3WatchMatch[1]));
+            return json({ ok: true, removed });
+          }
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -1855,6 +1982,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      options.t3Watcher?.stop();
       snapshots.clearAll();
       snapshotFence.clear();
       server.stop(true);

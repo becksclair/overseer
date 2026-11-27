@@ -113,6 +113,19 @@ interface Window {
       remove(attachmentId: string): Promise<SettingsResponse>;
       onUpdate(listener: (update: AttachmentUploadUpdate) => void): () => void;
     };
+    snapshots: {
+      handoffToT3(input: {
+        instruction: string;
+        snapshotId?: string;
+        diagnosis?: string;
+      }): Promise<SettingsResponse>;
+    };
+    t3Watches: {
+      threads(): Promise<SettingsResponse>;
+      list(): Promise<SettingsResponse>;
+      add(input: { threadId: string; label?: string }): Promise<SettingsResponse>;
+      remove(threadId: string): Promise<SettingsResponse>;
+    };
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{

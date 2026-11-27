@@ -182,6 +182,49 @@ export type OperatorRuntimeMode = (typeof OPERATOR_RUNTIME_MODES)[number];
  */
 export type OperatorThreadMode = OperatorRuntimeMode | "approval-required";
 
+export interface T3ReadOnlyInspector {
+  listThreads(input?: { limit?: number; projectId?: string }): Promise<{
+    threads: Array<{
+      threadId: string;
+      projectId?: string;
+      title: string;
+      status: string;
+      latestRunId?: string | null;
+      pendingRequestCount?: number;
+      archived?: boolean;
+      settled?: boolean;
+      updatedAt?: string;
+    }>;
+  }>;
+  readThreadActivity(
+    threadId: string,
+    limit?: number,
+  ): Promise<{
+    thread: {
+      threadId: string;
+      title: string;
+      status: string;
+      latestRunId?: string | null;
+      pendingRequestCount?: number;
+      archived?: boolean;
+      settled?: boolean;
+    };
+    items: Array<{
+      itemId: string;
+      type: string;
+      status?: string;
+      title?: string | null;
+      text?: string | null;
+      runId?: string | null;
+    }>;
+  }>;
+  listPendingQuestions(threadId: string): Promise<{ requestIds: string[] }>;
+  readPendingQuestion(
+    threadId: string,
+    requestId: string,
+  ): Promise<{ prompt?: string; questions?: Array<{ question?: string }> }>;
+}
+
 export interface OperatorManagerContract {
   readonly projectId: string;
   create(
@@ -197,6 +240,7 @@ export interface OperatorManagerContract {
   settleWhenIdle(target: OperatorTarget): void;
   catalog(search?: string): Promise<OperatorCatalog>;
   threadModel?(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice>;
+  readOnlyInspector?(): T3ReadOnlyInspector;
 }
 
 const TRANSCRIPT_TAIL_WARNING =
@@ -1221,6 +1265,42 @@ export class T3OperatorManager implements OperatorManagerContract {
 
   async #shell(threadId: string): Promise<ThreadShell> {
     return (await this.#client.call<ThreadRead>("t3_thread_read", { threadId, limit: 1 })).thread;
+  }
+
+  /** Strict read-only inspection facade for T3 thread co-presence (cannot approve or mutate). */
+  readOnlyInspector(): T3ReadOnlyInspector {
+    return {
+      listThreads: (input = {}) =>
+        this.#client.call("t3_thread_list", {
+          limit: Math.min(50, Math.max(1, input.limit ?? 20)),
+          ...(input.projectId ? { projectId: input.projectId } : { allProjects: true }),
+        }),
+      readThreadActivity: (threadId, limit = 20) =>
+        this.#client.call("t3_thread_read", {
+          threadId,
+          view: "activity",
+          limit: Math.min(50, Math.max(1, limit)),
+        }),
+      listPendingQuestions: async (threadId) => {
+        const res = await this.#client.call<{
+          requestIds?: string[];
+          requests?: Array<{ requestId?: string }>;
+        }>("t3_pending_request", {
+          action: "list",
+          threadId,
+        });
+        const ids = Array.isArray(res.requestIds)
+          ? res.requestIds
+          : (res.requests ?? []).map((r) => r.requestId).filter((id): id is string => Boolean(id));
+        return { requestIds: ids };
+      },
+      readPendingQuestion: (threadId, requestId) =>
+        this.#client.call("t3_pending_request", {
+          action: "read",
+          threadId,
+          requestId,
+        }),
+    };
   }
 
   async create(

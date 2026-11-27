@@ -87,6 +87,17 @@ contextBridge.exposeInMainWorld("overseer", {
       return () => ipcRenderer.removeListener("attachment-upload-update", handler);
     },
   },
+  snapshots: {
+    handoffToT3: (input: { instruction: string; snapshotId?: string; diagnosis?: string }) =>
+      ipcRenderer.invoke("snapshot-handoff-to-t3", input),
+  },
+  t3Watches: {
+    threads: () => ipcRenderer.invoke("t3-threads-list"),
+    list: () => ipcRenderer.invoke("t3-watches-list"),
+    add: (input: { threadId: string; label?: string }) =>
+      ipcRenderer.invoke("t3-watches-add", input),
+    remove: (threadId: string) => ipcRenderer.invoke("t3-watches-remove", threadId),
+  },
   control: {
     connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
     send: (message: unknown) => ipcRenderer.invoke("control-send", message),
