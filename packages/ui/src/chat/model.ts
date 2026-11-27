@@ -38,6 +38,7 @@ export interface GithubPreview {
 export interface ChatTimelineOptions {
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string) => string;
+  downloadAsset?: (asset: ChatAsset) => void;
   openLink?: (url: string) => void;
   composer?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;

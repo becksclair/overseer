@@ -1,7 +1,9 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
@@ -10,6 +12,7 @@ import android.media.AudioRecordingConfiguration;
 import android.media.audiofx.AudioEffect;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,10 +23,12 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
+import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.google.mlkit.common.MlKitException;
@@ -34,6 +39,7 @@ import com.google.mlkit.vision.barcode.common.Barcode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
 import java.security.KeyStore;
@@ -85,6 +91,7 @@ public class SecureCredentialPlugin extends Plugin {
     private final OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
     private final OkHttpClient catalogHttp = http.newBuilder().retryOnConnectionFailure(true).build();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
+    private boolean choosingSaveLocation;
     private final OkHttpClient controlHttp = http.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
     private ConnectivityManager connectivity;
@@ -416,11 +423,11 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
-            java.util.Map<String, String> headers, boolean isolated) throws Exception {
+    private Response openChatAsset(String sessionId, String assetId, java.util.Map<String, String> headers) throws Exception {
         synchronized (this) {
-            if (resume == null || !sessionId.equals(resume.sessionId)) throw new IOException("Session changed");
+            if (resume == null || !resume.sessionId.equals(sessionId)) throw new IOException("Session changed");
         }
+        if (assetId == null || !assetId.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid asset");
         DeviceConfig device = config();
         Request.Builder request = new Request.Builder()
             .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/assets/" + assetId))
@@ -431,8 +438,60 @@ public class SecureCredentialPlugin extends Plugin {
         ResponseBody body = response.body();
         if (!response.isSuccessful() || body == null || body.contentType() == null) {
             response.close();
-            throw new IOException("HTTP " + response.code());
+            throw new IOException("HTTP_" + response.code());
         }
+        return response;
+    }
+
+    @PluginMethod
+    public synchronized void saveChatAsset(PluginCall call) {
+        String filename = call.getString("filename");
+        if (filename == null || filename.isBlank() || choosingSaveLocation) {
+            call.reject("Cannot start file save");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(call.getString("mime", "application/octet-stream"))
+            .putExtra(Intent.EXTRA_TITLE, filename);
+        choosingSaveLocation = true;
+        try {
+            startActivityForResult(call, intent, "saveLocationChosen");
+        } catch (RuntimeException error) {
+            choosingSaveLocation = false;
+            call.reject("Unable to open the file picker");
+        }
+    }
+
+    @ActivityCallback
+    private synchronized void saveLocationChosen(PluginCall call, ActivityResult result) {
+        choosingSaveLocation = false;
+        if (call == null) return;
+        if (result.getResultCode() == Activity.RESULT_CANCELED) {
+            call.resolve();
+            return;
+        }
+        Uri destination = result.getData() == null ? null : result.getData().getData();
+        if (result.getResultCode() != Activity.RESULT_OK || destination == null || !"content".equals(destination.getScheme())) {
+            call.reject("Unable to save to the selected location");
+            return;
+        }
+        runHttp(call, () -> {
+            try (Response response = openChatAsset(call.getString("sessionId"), call.getString("assetId"), java.util.Map.of());
+                 OutputStream output = getContext().getContentResolver().openOutputStream(destination, "wt")) {
+                if (output == null) throw new IOException("Unable to open document");
+                InputStream input = response.body().byteStream();
+                byte[] buffer = new byte[8192];
+                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+            }
+            return new JSONObject();
+        });
+    }
+
+    android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
+            java.util.Map<String, String> headers, boolean isolated) throws Exception {
+        Response response = openChatAsset(sessionId, assetId, headers);
+        ResponseBody body = response.body();
         String mime = body.contentType().type() + "/" + body.contentType().subtype();
         if (!isolated && mime.equals("text/html")) {
             response.close();

@@ -136,6 +136,12 @@ type NativeBridge = {
     filename: string;
     base64: string;
   }): Promise<{ attachment: { id: string } }>;
+  saveChatAsset(options: {
+    sessionId: string;
+    assetId: string;
+    filename: string;
+    mime?: string;
+  }): Promise<void>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   createOpenAiCall(options: {
@@ -746,6 +752,16 @@ const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,
   resolveAssetUrl: assetUrl,
+  downloadAsset: (asset) => {
+    const sessionId = thread.target?.sessionId;
+    if (!sessionId) return showError(new Error("Open a session to save its files"));
+    void Native.saveChatAsset({
+      sessionId,
+      assetId: asset.id,
+      filename: asset.title,
+      mime: asset.mime,
+    }).catch(showError);
+  },
   onPinnedChange: (pinned) => {
     $("#jump-latest").hidden = pinned;
   },

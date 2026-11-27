@@ -46,6 +46,22 @@ test("reference-style inline media is displayed once and quoted code never consu
   expect(html).toContain("<code>[clip](overseer-asset:standalone)</code>");
 });
 
+test("file attachments offer the native save action when the host supplies it", () => {
+  const html = renderToStaticMarkup(
+    <ChatMarkdown
+      row={{
+        role: "user",
+        text: "",
+        assets: [{ id: "doc", title: "report.txt", kind: "file" }],
+      }}
+      options={{ downloadAsset: () => {} }}
+    />,
+  );
+  expect(html).toContain('<button type="button" class="chat-file">');
+  expect(html).toContain("report.txt");
+  expect(html).not.toContain("<a ");
+});
+
 test("ignores executable markdown and keeps fenced HTML as code", () => {
   const html = render(
     "<script>boom()</script>\n\n[link](javascript:boom)\n\n```html\n<button>text</button>\n```",

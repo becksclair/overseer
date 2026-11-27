@@ -170,6 +170,7 @@ export function Media({
   const [visible, setVisible] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [resource, setResource] = useState<string>();
+  const download = kind === "file" && asset ? options.downloadAsset : undefined;
   useEffect(() => {
     const element = target.current!;
     if (typeof IntersectionObserver === "undefined") {
@@ -189,7 +190,7 @@ export function Media({
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || download) return;
     try {
       const url = asset
         ? options.resolveAssetUrl?.(asset.id)
@@ -200,11 +201,19 @@ export function Media({
     } catch {
       setResource("failed");
     }
-  }, [asset, source, options, attempt, visible]);
+  }, [asset, source, options, attempt, visible, download]);
 
   const unavailable = () => setResource("failed");
   let content: ReactNode;
-  if (!resource) content = <span className="chat-asset-placeholder">{title}</span>;
+  if (download && asset)
+    content = (
+      <button type="button" className="chat-file" onClick={() => download(asset)}>
+        <File />
+        {title}
+        <Download />
+      </button>
+    );
+  else if (!resource) content = <span className="chat-asset-placeholder">{title}</span>;
   else if (resource === "failed")
     content = (
       <span className="chat-asset-placeholder">
