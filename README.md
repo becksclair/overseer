@@ -6,6 +6,12 @@
 
 The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electron main owns the credential/runtime/provider socket, the sandboxed renderer owns deterministic PCM capture/playback and orb metering, and only normalized lifecycle/tool traffic reaches the daemon. A controlled credentialed two-utterance run proved capture, provider playback, sanitized transcript-event flow, conservative retained-turn release, same-call checkpoint resumption, explicit close, and complete disposable cleanup. KDE and foreground Android now also consume a daemon-delivered frozen `ContextSnapshot` to perform silent role-preserving reconstruction on each fresh Gemini call. This is never provider-confirmed exact resume: the current Developer API exposes no history-consumed acknowledgement. Audio replay, target-policy ducking, and recovery of an already-live Gemini call across daemon restart remain deferred.
 
+## Releases
+
+The macOS and Android apps share one release on Vesper. Bump **major** for a substantial new capability, **minor** for a smaller feature, and **patch** for bug fixes, dependency updates, or minor tweaks. For a mixed release, use the largest applicable bump.
+
+On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for version examples, tagging, and update verification.
+
 ## First workable slice
 
 The first release checkpoint is deliberately narrow:
@@ -23,8 +29,6 @@ The first slice does not include additional consult sessions, generic worker swa
 The KDE desktop now includes a transparent foreground voice bubble backed by the reviewed private Electron Wayland input-regions snapshot. Only its explicit Hide and End rectangles accept pointer input; transparent gaps remain click-through. Overseer retains app-specific DOM hit-region discovery, while broader compositor support and KWin policy hardening remain separate concerns.
 
 Project delivery uses one direct build/install path plus proof through the real consumer. Release candidates, staging generations, provenance inventories, completion attestations, promotion machinery, and rollback frameworks are not part of the project plan and must not be reintroduced without an explicit request for a concrete external release operation.
-
-The macOS and Android release apps update from Vesper over the tailnet. To publish a tagged version and verify it through both installed clients, see [Publishing Overseer to Vesper](docs/vesper-updates.md).
 
 The runtime now admits one bounded coordinator-originated child coding/project task at a time. Every child is joined to its parent delegation and coordinator thread generation/context, and may return only semantically sanitized, capability- and principal-authorized status, completion, blocker, and decision reports. Durable report admission/recovery feeds the bounded projection back to the same OpenCode coordinator thread; only that coordinator can emit user-facing progress, structured questions, or the parent terminal result. This introduces neither a consult runtime nor a generic worker swarm.
 

@@ -2,14 +2,24 @@
 
 The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and update feeds under its tailnet HTTPS path `/overseer/updates/`. The SSH account for `vesper` needs write access to `/srv/overseer-updates`. The static server needs read access to the directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
 
+## Choose the version
+
+Review the changes since the last release published to Vesper. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
+
+| Bump  | When to use it                                                                                                            | Example starting from `0.1.26` |
+| ----- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Major | A substantial new capability, such as adding video calls to the voice client.                                             | `1.0.0`                        |
+| Minor | A smaller new feature, such as letting users rename a saved session.                                                      | `0.2.0`                        |
+| Patch | Bug fixes, dependency updates, maintenance, and small tweaks to existing behavior, such as correcting a microphone label. | `0.1.27`                       |
+
 ## Publish a version
 
-1. Update the root package version, commit the release and tag that commit `vX.Y.Z`. Run the publisher from that clean checkout.
+1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
 2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. The Android SDK and the repository's pinned mise tools must be available.
-3. Run the publisher with the exact tag.
+3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh
-mise exec -- bun run scripts/publish-release.ts vX.Y.Z
+bun run release:publish vX.Y.Z
 ```
 
 The command builds both clients and checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
