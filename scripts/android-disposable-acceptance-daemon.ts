@@ -129,6 +129,7 @@ export async function startDisposableAndroidAcceptanceDaemon(
       OVERSEER_PORT: String(daemonPort),
       OVERSEER_CONTROL_TOKEN: controlToken,
       OVERSEER_DATABASE: database,
+      OVERSEER_PHONE_MCP_CONFIG: join(temporary, "phone-mcp.json"),
       OVERSEER_PROJECT_DIR: normalizedRepositoryRoot,
       ...(options.emulatorLoopback ? { OVERSEER_BACKGROUND_CHECKS: "0" } : {}),
       OVERSEER_ACCEPTANCE_TRACE_CONTROL: "1",

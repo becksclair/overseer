@@ -352,6 +352,7 @@ function controlAction(command: CommandEnvelope): OperatorAction | undefined {
 
 function promptAction(
   dispatch: TaskDispatch,
+  deviceContext: string,
   attachments: Array<{
     filename: string;
     mime: string;
@@ -364,16 +365,18 @@ function promptAction(
   return {
     kind: "prompt",
     text,
+    deviceContext,
     commandId: dispatch.commandId,
     ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
     ...(attachments.length ? { attachments } : {}),
   };
 }
 
-function steerAction(steer: DurableDelegationSteer): OperatorAction {
+function steerAction(steer: DurableDelegationSteer, deviceContext: string): OperatorAction {
   return {
     kind: "prompt",
     text: steer.instruction,
+    deviceContext,
     commandId: steer.steerId,
     delivery: "steer",
   };
@@ -1131,7 +1134,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       if (!result) {
         const operator = await operatorForSession(claimed.sessionId);
-        result = await operator.dispatch(promptAction(claimed, attachments!, promptText));
+        result = await operator.dispatch(
+          promptAction(
+            claimed,
+            service.conversationDeviceContext(claimed.sessionId),
+            attachments!,
+            promptText,
+          ),
+        );
       }
     } catch {
       result = {
@@ -1331,7 +1341,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
         return;
       }
-      result = await operator.dispatch(steerAction(claimed));
+      result = await operator.dispatch(
+        steerAction(claimed, service.conversationDeviceContext(claimed.sessionId)),
+      );
     } catch {
       result = {
         kind: "indeterminate",
@@ -1753,7 +1765,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // The persona's own text is frozen with the session. The call rules belong to
                   // the voice API: a Live session has no tools, so it gets the Live rules, not the
                   // tool contract the persona snapshot carries for other providers.
-                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}`,
+                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${service.conversationDeviceContext(sessionId)}`,
                   voice: persona.voices.openai,
                 },
                 contextSnapshot: initialContext,
@@ -2101,6 +2113,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt,
+        deviceContext: service.conversationDeviceContext(task.sessionId),
         delivery: "queue",
       });
       // Cancelled in the meantime: the run this just started is nobody's.

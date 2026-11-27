@@ -105,7 +105,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 28;
+const SCHEMA_VERSION = 29;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -930,6 +930,23 @@ export class Ledger {
     if (version < 26) this.migrateLiveVoiceModel();
     if (version < 27) this.migrateRemovedRealtimeAudio();
     if (version < 28) this.migrateChatAssets();
+    if (version < 29)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS android_handoff_tokens (
+            device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id) ON DELETE CASCADE,
+            token TEXT NOT NULL UNIQUE
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS android_handoffs (
+            id TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL REFERENCES android_devices(device_id) ON DELETE CASCADE,
+            action_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
+            acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0,1))
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS android_handoffs_expiry ON android_handoffs(expires_at);
+          PRAGMA user_version = 29;
+        `);
+      });
   }
 
   private migrateChatAssets(): void {
@@ -1925,7 +1942,12 @@ export class Ledger {
   }
 
   revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
-    return this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
+    return this.transaction(() => {
+      const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
+      this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
+      this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
+      return device;
+    });
   }
 
   operatorSettling(): boolean {
@@ -2115,6 +2137,35 @@ export class Ledger {
       `)
       .all(voiceSessionId)
       .map((row) => Object.assign(this.mapOperatorBinding(row), { status: row.status }));
+  }
+
+  /** The active primary operator may act only on the current owner of its session. */
+  operatorActionSession(threadId: string) {
+    const session = this.database
+      .query<
+        {
+          sessionId: string;
+          owner: "android" | "desktop";
+          provider: Provider;
+          epoch: number;
+          deviceId: string | null;
+        },
+        [string]
+      >(`
+        SELECT s.session_id AS sessionId, s.owner, s.provider, s.connection_epoch AS epoch,
+               s.android_device_id AS deviceId
+        FROM operator_thread_bindings b
+        JOIN sessions s ON s.session_id = b.voice_session_id
+        LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+        WHERE b.opencode_session_id = ? AND b.status = 'active' AND s.status = 'active'
+          AND ((s.owner = 'android' AND d.status = 'active') OR
+               (s.owner = 'desktop' AND s.android_device_id IS NULL))
+      `)
+      .get(threadId);
+    // The session row records the connected client; a later event can release or transfer ownership.
+    return session && latestSessionOwner(this.database, session.sessionId) === session.owner
+      ? session
+      : null;
   }
 
   operatorBindingOwner(opencodeSessionId: string): string | undefined {

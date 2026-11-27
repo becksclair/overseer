@@ -1,3 +1,4 @@
+import { createHash, createHmac } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
@@ -682,6 +683,149 @@ describe("control service", () => {
       await service.close();
     }
   });
+
+  test.each(["android", "desktop"] as const)(
+    "delivers MCP actions only to the current capable %s owner",
+    async (owner) => {
+      const ledger = new Ledger(":memory:");
+      const deviceId = crypto.randomUUID();
+      const key = "test phone operator key";
+      const sessionId = "phone-test";
+      const threadId = sessionBinding(sessionId).opencodeSessionId;
+      enrollTestDevice(ledger, deviceId, "p".repeat(43), "Test phone");
+      const service = createControlService({
+        ledger,
+        phoneMcpKey: key,
+        authenticate: (request) =>
+          request.headers.get("authorization") === "Bearer phone"
+            ? { kind: "device", deviceId }
+            : request.headers.get("authorization") === "Bearer desktop",
+        prepareSession: async (init) => ({
+          binding: sessionBinding(init.sessionId),
+          commit() {},
+          rollback() {},
+        }),
+      });
+      const base = `127.0.0.1:${service.port}`;
+      const call = (thread: string, signedAs = thread) =>
+        fetch(`http://${base}/v1/phone/mcp`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + createHmac("sha256", key).update(signedAs).digest("hex"),
+            "x-overseer-thread-id": thread,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "open_link", arguments: { url: "https://example.org/" } },
+          }),
+        });
+      const connect = async (
+        session: string,
+        type: "start" | "resume",
+        clientOwner: "android" | "desktop",
+        modern = true,
+      ) => {
+        const client = await SocketInbox.open(`ws://${base}/v1/control`, {
+          Authorization: clientOwner === "android" ? "Bearer phone" : "Bearer desktop",
+        });
+        client.socket.send(
+          JSON.stringify({
+            type,
+            sessionId: session,
+            provider: "openai",
+            owner: clientOwner,
+            ...(modern
+              ? { [clientOwner === "android" ? "phoneActions" : "desktopMapActions"]: 1 }
+              : {}),
+          }),
+        );
+        await client.next("session");
+        await client.next("event");
+        return client;
+      };
+      try {
+        const client = await connect(sessionId, "start", owner);
+        const other = await connect(
+          "other-session",
+          "start",
+          owner === "android" ? "desktop" : "android",
+        );
+        expect((await call(threadId, "wrong-thread")).status).toBe(401);
+        expect((await call("background-thread")).status).toBe(403);
+
+        const response = call(threadId);
+        const action = await client.next("phone.action");
+        expect(action).toMatchObject({
+          sessionId,
+          connectionEpoch: 1,
+          action: { kind: "open_link", url: "https://example.org/" },
+        });
+        const receipt = {
+          type: "phone.result",
+          sessionId,
+          connectionEpoch: 1,
+          requestId: action.requestId,
+        };
+        expect(await other.hasQueued("phone.action")).toBe(false);
+        other.socket.send(JSON.stringify({ ...receipt, result: { status: "unavailable" } }));
+        client.socket.send(JSON.stringify({ ...receipt, result: { status: "opened" } }));
+        expect((await (await response).json()).result.structuredContent.status).toBe("opened");
+
+        const interrupted = call(threadId);
+        await client.next("phone.action");
+        expect(service.conversationDeviceContext(sessionId)).toContain(
+          owner === "android" ? "Android phone" : "Mac (macOS)",
+        );
+        const olderClient = await connect(sessionId, "resume", owner, false);
+        expect(service.conversationDeviceContext(sessionId)).toContain(
+          owner === "android" ? "Android phone" : "desktop computer",
+        );
+        expect((await (await interrupted).json()).result.structuredContent.status).toBe(
+          "unavailable",
+        );
+        const unsupported = await call(threadId);
+        if (owner === "desktop") expect(unsupported.status).toBe(403);
+        else expect((await unsupported.json()).result.structuredContent.status).toBe("unavailable");
+        expect(await olderClient.hasQueued("phone.action")).toBe(false);
+        for (const nextOwner of ["none", owner === "android" ? "desktop" : "android"] as const) {
+          const capable = await connect(sessionId, "resume", owner);
+          const pending = call(threadId);
+          const current = await capable.next("phone.action");
+          ledger.appendEvent(sessionId, current.connectionEpoch, {
+            eventId: `owner-change-${nextOwner}`,
+            source: "system",
+            ingestionPolicy: "eligible",
+            type: "SessionOwnerChanged",
+            payload: { owner: nextOwner },
+          });
+          capable.socket.send(
+            JSON.stringify({
+              ...receipt,
+              connectionEpoch: current.connectionEpoch,
+              requestId: current.requestId,
+              result: { status: "opened" },
+            }),
+          );
+          expect((await (await pending).json()).result.structuredContent.status).toBe(
+            "unavailable",
+          );
+          expect((await call(threadId)).status).toBe(403);
+          expect(await capable.hasQueued("phone.action")).toBe(false);
+          if (nextOwner === "none")
+            expect(service.conversationDeviceContext(sessionId)).toContain(
+              "no current conversation device",
+            );
+        }
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("allows an enrolled Android owner to upload and replay media while rejecting another device", async () => {
     const ledger = new Ledger(":memory:");
@@ -1423,14 +1567,19 @@ describe("control service", () => {
           contextEpoch: 1,
           persona: { id: "sky", revision: 6, displayName: "Kate" },
         });
-        if (scenario.provider === "gemini")
+        if (scenario.provider === "gemini") {
+          const instructions = session.livePersona.systemInstruction;
+          expect(instructions).toStartWith(
+            `${persona.effective.live}\n\nOverseer conversation device: Android phone.`,
+          );
+          expect(instructions).not.toContain("Apple Maps");
           expect(session.livePersona).toEqual({
             provider: "gemini",
             voice: "Kore",
-            systemInstruction: persona.effective.live,
-            promptHash: persona.hashes.effectiveLive,
+            systemInstruction: instructions,
+            promptHash: createHash("sha256").update(instructions).digest("hex"),
           });
-        else expect(session.livePersona).toEqual({ provider: "openai", voice: "marin" });
+        } else expect(session.livePersona).toEqual({ provider: "openai", voice: "marin" });
         expect(JSON.stringify(session)).not.toContain(persona.effective.operator);
         await inbox.next("event");
         const epoch = session.connectionEpoch as number;
