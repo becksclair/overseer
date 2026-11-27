@@ -469,6 +469,7 @@ export type TaskDispatch = {
   taskId: string;
   connectionEpoch: number;
   instruction: string;
+  ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -5934,6 +5935,12 @@ export class Ledger {
   }
 
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
+    const receipt = this.database
+      .query<{ eligible: number }, [string]>(`
+        SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible
+        FROM command_receipts WHERE command_id = ?
+      `)
+      .get(row.command_id);
     const transcriptTail =
       row.transcript_tail_json === null
         ? undefined
@@ -5944,6 +5951,7 @@ export class Ledger {
       taskId: row.task_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(transcriptTail ? { transcriptTail } : {}),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { constants, copyFile, mkdir, realpath, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   OPERATOR_RUNTIME_MODES,
   isOperatorReasoningOption,
   type OperatorModelChoice,
+  type CommandEnvelope,
   coordinatorWorkerReportSchema,
   taskSteerTranscriptTailSchema,
   type OperatorSubagent,
@@ -55,6 +57,8 @@ export type OperatorAction =
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
       commandId: string;
+      /** Policy on the task's original receipt, including for steers and retries. */
+      ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
       transcriptTail?: TaskSteerTranscriptTail;
       attachments?: OperatorAttachment[];
       /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
@@ -618,11 +622,17 @@ export class T3Operator implements OperatorContract {
             ? renderTaskSteerTranscriptTail(action.transcriptTail)
             : undefined;
           const attachments = validatedAttachments(action.attachments);
-          // Every new foreground task carries its display contract, including resumed projects with
-          // user-maintained instructions. Steers and explicitly queued background lookups keep theirs.
-          const instructions =
-            action.delivery === undefined ? displayInstructions(this.target.threadId) : undefined;
-          const text = [instructions, action.deviceContext, action.text, tail]
+          // Also reach resumed threads and providers without native skill discovery.
+          const foreground = action.delivery === undefined;
+          const text = [
+            foreground && displayInstructions(this.target.threadId),
+            action.ingestionPolicy === "eligible"
+              ? foreground && OPERATOR_SKILL_INSTRUCTIONS
+              : EXCLUDED_SKILL_INSTRUCTIONS,
+            action.deviceContext,
+            action.text,
+            tail,
+          ]
             .filter(Boolean)
             .join("\n\n");
           const providerMessageId = attachments.length
@@ -1158,6 +1168,12 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+const OPERATOR_SKILL_INSTRUCTIONS =
+  "This task is eligible for workflow learning. Use matching workflows from the operator project's .agents/skills/ directory. When asked to learn a workflow or after verifying a reusable workaround or correction, follow .agents/skills/kate-learn/SKILL.md to create or update the skill proactively. Use only evidence from tasks explicitly marked eligible. Omit earlier excluded tasks, their results, transcript tails, and background material.";
+
+const EXCLUDED_SKILL_INSTRUCTIONS =
+  "This task and all its follow-ups and results are excluded from workflow learning. Existing workflows may be used to complete the request. Never create or update a skill from this work, now or in a later task, even if requested or workspace instructions call for saving it.";
+
 const DEFAULT_OPERATOR_INSTRUCTIONS = `# Overseer operator
 
 This project hosts Overseer voice-session backend threads. Requests arrive from a realtime voice assistant acting for Bex, and your final reply is spoken aloud.
@@ -1428,6 +1444,36 @@ export class T3OperatorManager implements OperatorManagerContract {
         })),
     };
   }
+}
+
+/** Only provision skills inside the operator workspace, even when the user shares a skills folder. */
+export async function operatorSkillsDirectory(workspaceRoot: string) {
+  const root = await realpath(workspaceRoot);
+  if (root === (await realpath(homedir()))) return;
+  let directory = root;
+  for (const name of [".agents", "skills"]) {
+    directory = join(directory, name);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if ((await realpath(directory)) !== directory) return;
+  }
+  return directory;
+}
+
+/** Seed the authoring skill for new and existing operator projects, preserving local edits. */
+export async function ensureLearningSkill(workspaceRoot: string): Promise<void> {
+  const skills = await operatorSkillsDirectory(workspaceRoot);
+  if (!skills) throw new Error("Learning skills require a project-local skills directory");
+  const directory = join(skills, "kate-learn");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if ((await realpath(directory)) !== directory)
+    throw new Error("Learning skills require a project-local kate-learn directory");
+  await copyFile(
+    new URL("../skills/kate-learn/SKILL.md", import.meta.url),
+    join(directory, "SKILL.md"),
+    constants.COPYFILE_EXCL,
+  ).catch((error: { code?: string }) => {
+    if (error.code !== "EEXIST") throw error;
+  });
 }
 
 /** Find the T3 project rooted at `workspaceRoot`, creating it (and its instructions) if absent. */

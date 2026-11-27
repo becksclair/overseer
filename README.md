@@ -92,6 +92,29 @@ The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issu
 
 The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
 
+### Workflow learning
+
+Ask Kate to learn a workflow after using it in an eligible task. The foreground operator can also
+save a verified workaround or correction on its own. It checks existing skills first, then creates or patches a
+workspace skill under `.agents/skills/<name>/SKILL.md`. Future requests discover the skill by
+its description. Learned skills carry the `metadata.author: kate-learning` marker. Ask Kate to
+remove or restore a learned skill to move it out of or back into the active catalog.
+
+For scheduled learning, run `bun run learning:install` on the daemon host. Set `--workspace`
+and `--database` when the operator project or live daemon ledger uses a custom location. This
+installs the authoring skill and a standalone history reader in the operator workspace, so
+future reviews can run independently of this checkout. Create one daily T3 scheduled task in
+the operator project with the prompt printed by the installer, an unbound thread, and a fresh
+session per run. Reinstall after updating the reader or scheduled instructions. Installation
+preserves an existing `kate-learn/SKILL.md`, including any local edits.
+
+Each run checks up to twelve completed tasks from the last seven days in current foreground
+session bindings, compares them with existing skills, and saves justified changes automatically.
+It skips tasks with a delivered or possibly delivered mid-task correction because the ledger
+stores that correction without an ingestion policy. The review checkpoint lives in
+`.overseer-learning/reviewed.sqlite`. A failed review resumes from the last acknowledged
+record within the review window. The schedule reports changes in its own T3 thread.
+
 Optional environment overrides:
 
 | Variable                 | Default                                                  |

@@ -415,18 +415,9 @@ function promptAction(
     text,
     deviceContext,
     commandId: dispatch.commandId,
+    ingestionPolicy: dispatch.ingestionPolicy,
     ...(dispatch.transcriptTail ? { transcriptTail: dispatch.transcriptTail } : {}),
     ...(attachments.length ? { attachments } : {}),
-  };
-}
-
-function steerAction(steer: DurableDelegationSteer, deviceContext: string): OperatorAction {
-  return {
-    kind: "prompt",
-    text: steer.instruction,
-    deviceContext,
-    commandId: steer.steerId,
-    delivery: "steer",
   };
 }
 
@@ -1427,7 +1418,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
         return;
       }
-      result = await operator.dispatch(steerAction(claimed, deviceContext(claimed.sessionId)));
+      result = await operator.dispatch({
+        kind: "prompt",
+        text: claimed.instruction,
+        deviceContext: deviceContext(claimed.sessionId),
+        commandId: claimed.steerId,
+        ingestionPolicy: currentTask.ingestionPolicy,
+        delivery: "steer",
+      });
     } catch {
       result = {
         kind: "indeterminate",
@@ -2212,6 +2210,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         commandId,
         text: SEND_BACK[kind].prompt,
         deviceContext: deviceContext(task.sessionId),
+        ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });
       // Cancelled in the meantime: the run this just started is nobody's.

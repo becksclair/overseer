@@ -19,6 +19,7 @@
     "lint:fix": "oxlint -c .oxlintrc.json --fix .",
     "typecheck": "tsc -b",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
+    "learning:install": "bun run scripts/operator-learning-install.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
     "voice:transcript": "bun run scripts/voice-transcript.ts",
     "codex:phone-wrapper": "bun run scripts/phone-operator-wrapper.ts",

@@ -425,6 +425,34 @@ describe("T3OperatorManager", () => {
 });
 
 describe("T3Operator.dispatch", () => {
+  test("keeps excluded work out of learning across follow-ups and later eligible tasks", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    for (const delivery of [undefined, "steer", "queue"] as const) {
+      await operator.dispatch({
+        kind: "prompt",
+        commandId: `excluded-${delivery ?? "initial"}`,
+        text: "Learn this workflow",
+        ingestionPolicy: "exclude",
+        ...(delivery ? { delivery } : {}),
+      });
+    }
+    await operator.dispatch({
+      kind: "prompt",
+      commandId: "next",
+      text: "Learn this other workflow",
+      ingestionPolicy: "eligible",
+    });
+    const messages = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(messages).toHaveLength(4);
+    for (const { args } of messages.slice(0, 3)) {
+      expect(args.message).toContain("excluded from workflow learning");
+      expect(args.message).not.toContain("create or update the skill proactively");
+    }
+    expect(messages[3]!.args.message).toContain("create or update the skill proactively");
+    expect(messages[3]!.args.message).toContain("earlier excluded tasks");
+  });
+
   test("queues new tasks, steers steering prompts, and caches by command id", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);
@@ -434,6 +462,7 @@ describe("T3Operator.dispatch", () => {
       deviceContext,
       text: "do it",
       commandId: "c1",
+      ingestionPolicy: "eligible",
     });
     expect(first).toEqual({ kind: "accepted", commandId: "c1", providerMessageId: "message:c1" });
     await operator.dispatch({ kind: "prompt", deviceContext, text: "do it", commandId: "c1" });
@@ -442,14 +471,25 @@ describe("T3Operator.dispatch", () => {
       deviceContext,
       text: "also",
       commandId: "c2",
+      ingestionPolicy: "eligible",
       delivery: "steer",
     });
+    await operator.dispatch({
+      kind: "prompt",
+      text: "read-only lookup",
+      commandId: "c3",
+      delivery: "queue",
+    });
     const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(sends[0]!.args.message).toContain(".agents/skills/kate-learn/SKILL.md");
     expect(sends[0]!.args.message).toEndWith(`${deviceContext}\n\ndo it`);
     expect(sends[1]!.args.message).toBe(`${deviceContext}\n\nalso`);
+    expect(sends[2]!.args.message).toContain("excluded from workflow learning");
+    expect(sends[2]!.args.message).toEndWith("read-only lookup");
     expect(sends.map((call) => [call.args.clientRequestId, call.args.mode])).toEqual([
       ["c1", "queue"],
       ["c2", "auto"],
+      ["c3", "queue"],
     ]);
   });
 
