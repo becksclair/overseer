@@ -163,7 +163,10 @@ export async function nextEvidence(db: Database, read: Read, threadId: string | 
   `)
     .all(threadId, threadId);
   const unavailableThreads = new Set<string>();
-  const eligible = db.query("SELECT 1 FROM recentTasks WHERE sourceRef = ?");
+  const recheck = db.query<{ hasPrevious: number }, [string | null, string]>(`
+    SELECT EXISTS (SELECT 1 FROM recentTasks WHERE sourceRef = ?) AS hasPrevious
+    FROM recentTasks WHERE sourceRef = ? AND sourceRef NOT IN (SELECT source_ref FROM reviewed)
+  `);
   for (const task of candidates) {
     if (unavailableThreads.has(task.threadId)) continue;
     const previous = db
@@ -182,10 +185,11 @@ export async function nextEvidence(db: Database, read: Read, threadId: string | 
       continue;
     }
     // Bindings, deletion, and steer delivery can change while T3 pages are being read.
-    if (!eligible.get(task.sourceRef)) continue;
+    const eligible = recheck.get(previous?.sourceRef ?? null, task.sourceRef);
+    if (!eligible) continue;
     return {
       ...evidence(task, actions.get(task.sourceRef)!),
-      ...(previous && eligible.get(previous.sourceRef)
+      ...(previous && eligible.hasPrevious
         ? { previous: evidence(previous, actions.get(previous.sourceRef)!) }
         : {}),
     };

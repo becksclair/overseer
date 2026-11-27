@@ -311,3 +311,17 @@ test("rejects a malformed page that promises more activity without a position", 
     }),
   ).rejects.toThrow("stalled");
 });
+
+test("skips work acknowledged by another reviewer during pagination but can use it as prior evidence", async () => {
+  const { db, file, stateFile, add } = fixture();
+  const first = add(1);
+  const second = add(2);
+  const another = openHistory(file, stateFile);
+  databases.push(another);
+  const packet = await nextEvidence(db, async () => {
+    markReviewed(another, first);
+    return empty();
+  });
+  expect(packet?.sourceRef).toBe(second);
+  expect(packet?.previous?.sourceRef).toBe(first);
+});

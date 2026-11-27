@@ -1465,7 +1465,8 @@ export async function ensureLearningSkill(workspaceRoot: string): Promise<void> 
   if (!skills) throw new Error("Learning skills require a project-local skills directory");
   const directory = join(skills, "kate-learn");
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  if ((await realpath(directory)) !== directory) return;
+  if ((await realpath(directory)) !== directory)
+    throw new Error("Learning skills require a project-local kate-learn directory");
   await copyFile(
     new URL("../skills/kate-learn/SKILL.md", import.meta.url),
     join(directory, "SKILL.md"),

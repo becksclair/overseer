@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "../apps/control/src/ledger.ts";
@@ -212,4 +212,29 @@ test("installed scheduled reader reviews and checkpoints a completed task outsid
   expect(JSON.parse(await history("next"))).toBeNull();
   expect(calls).toEqual(["t3_thread_read"]);
   expect(await Bun.file(join(workspace, ".overseer-learning/reviewed.sqlite")).exists()).toBe(true);
+});
+
+test("rejects a linked learning skill directory before installing the scheduled job", async () => {
+  const shared = join(directory, "shared");
+  const skills = join(workspace, ".agents", "skills");
+  await mkdir(skills, { recursive: true });
+  await mkdir(shared);
+  await symlink(shared, join(skills, "kate-learn"));
+  await expect(installOperatorLearning(workspace, "test.sqlite")).rejects.toThrow("project-local");
+  expect(existsSync(join(shared, "SKILL.md"))).toBe(false);
+  expect(existsSync(join(workspace, ".overseer-learning"))).toBe(false);
+});
+
+test("a scheduled review that opened its instructions before reinstall keeps its original copy", async () => {
+  const instructions = await installOperatorLearning(workspace, "test.sqlite");
+  const old = "Previous review instructions\n";
+  await writeFile(instructions, old);
+  const running = await open(instructions, "r");
+  try {
+    await installOperatorLearning(workspace, "test.sqlite");
+    expect(await running.readFile("utf8")).toBe(old);
+    expect(await Bun.file(instructions).text()).toContain("history.js next");
+  } finally {
+    await running.close();
+  }
 });

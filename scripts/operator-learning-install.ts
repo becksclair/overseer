@@ -1,8 +1,18 @@
-import { copyFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { ensureLearningSkill } from "../packages/t3-operator/src/index.ts";
+
+async function replaceFile(path: string, content: Uint8Array | string) {
+  const temporary = `${path}-${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, content, { mode: 0o600 });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
 
 /** Install the scheduled job's reader independently of the source checkout. */
 export async function installOperatorLearning(workspace: string, database: string) {
@@ -19,15 +29,12 @@ export async function installOperatorLearning(workspace: string, database: strin
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   await ensureLearningSkill(workspace);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const temporary = join(directory, `history-${crypto.randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, await build.outputs[0]!.text(), { mode: 0o600 });
-    await rename(temporary, join(directory, "history.js"));
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await replaceFile(join(directory, "history.js"), await build.outputs[0]!.text());
   const instructions = join(directory, "scheduled-review.md");
-  await copyFile(join(import.meta.dir, "operator-learning-review.md"), instructions);
+  await replaceFile(
+    instructions,
+    await readFile(join(import.meta.dir, "operator-learning-review.md")),
+  );
   return instructions;
 }
 
