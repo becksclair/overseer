@@ -1,6 +1,7 @@
 package com.heliasar.overseer;
 
 import android.net.Uri;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -17,14 +18,16 @@ final class ChatAssetClient extends BridgeWebViewClient {
     private static final String HOST = "overseer-assets.invalid";
     private final SecureCredentialPlugin credential;
     private final boolean isolated;
+    private final Runnable onDocumentError;
 
-    private ChatAssetClient(Bridge bridge, boolean isolated) {
+    private ChatAssetClient(Bridge bridge, boolean isolated, Runnable onDocumentError) {
         super(bridge);
         credential = (SecureCredentialPlugin) bridge.getPlugin("SecureCredential").getInstance();
         this.isolated = isolated;
+        this.onDocumentError = onDocumentError;
     }
 
-    static void install(Bridge bridge) {
+    static void install(Bridge bridge, Runnable onDocumentError) {
         // JavascriptInterface objects are visible in child frames, even across origins.
         // Keep Capacitor's origin-scoped, main-frame-only WebMessage listener for the app.
         boolean isolated = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
@@ -35,7 +38,13 @@ final class ChatAssetClient extends BridgeWebViewClient {
                     "CapacitorHttpAndroidInterface"))
                 view.removeJavascriptInterface(name);
         }
-        bridge.setWebViewClient(new ChatAssetClient(bridge, isolated));
+        bridge.setWebViewClient(new ChatAssetClient(bridge, isolated, onDocumentError));
+    }
+
+    @Override
+    public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+        super.onReceivedError(view, request, error);
+        if (request.isForMainFrame()) onDocumentError.run();
     }
 
     private static boolean isAsset(Uri uri) {

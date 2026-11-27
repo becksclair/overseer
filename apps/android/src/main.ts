@@ -1,11 +1,4 @@
-import {
-  Capacitor,
-  registerPlugin,
-  SystemBars,
-  SystemBarsStyle,
-  SystemBarType,
-  type PluginListenerHandle,
-} from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   SpokenFarewell,
   createOwningClientDeliveryController,
@@ -123,6 +116,7 @@ type NativeBridge = {
   requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
   scanEnrollment(): Promise<EnrollmentStatus>;
   status(): Promise<EnrollmentStatus>;
+  firstScreenReady(): Promise<void>;
   revoke(): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<SessionCatalogPage>;
   getSessionCatalogStatus(): Promise<SessionCatalogStatus>;
@@ -217,6 +211,7 @@ type NativeBridge = {
 };
 
 const Native = registerPlugin<NativeBridge>("SecureCredential");
+const initialEnrollment = Capacitor.isNativePlatform() ? Native.status() : undefined;
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
 const voice = $("#voice");
@@ -2694,8 +2689,22 @@ musicPlaybackAccess.addEventListener("click", () => {
   void Native.musicPlaybackAccess({ settings: true }).catch(showError);
 });
 
-async function showApp() {
-  const status = await Native.status();
+function showApp() {
+  return Native.status().then(displayApp);
+}
+
+function finishInitialScreen() {
+  if (!document.documentElement.hasAttribute("data-launch-pending")) return;
+  // Let the WebView compositor receive the controls before native uncovers this frame.
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      document.documentElement.removeAttribute("data-launch-pending");
+      void Native.firstScreenReady().catch(showError);
+    }),
+  );
+}
+
+async function displayApp(status: EnrollmentStatus) {
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
   enrollment.hidden = status.enrolled;
@@ -2705,6 +2714,7 @@ async function showApp() {
   settingsPanel.hidden = !status.enrolled;
   serviceOrigin = enrolled ? status.origin : undefined;
   syncHealthPolling();
+  finishInitialScreen();
   // Resolve after the permission sheet closes and the activity resumes, before foreground HTTP or another prompt.
   await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
   if (!enrolled) {
@@ -3038,12 +3048,12 @@ void Native.addListener("foregroundReady", (event) => {
     .catch(showError);
 });
 
-if (Capacitor.isNativePlatform()) {
-  // The sky behind the status bar is dark in both themes.
-  void SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Dark }).catch(
-    showError,
-  );
-  void showApp().catch(showError);
+if (initialEnrollment) {
+  document.documentElement.setAttribute("data-launch-pending", "");
+  void initialEnrollment.then(displayApp).catch((error) => {
+    showError(error);
+    finishInitialScreen();
+  });
 } else {
   enrollment.textContent = "Install the Android app to enroll.";
 }
