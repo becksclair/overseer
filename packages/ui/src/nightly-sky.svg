@@ -1,0 +1,123 @@
+<!-- Adapted from NightlySkyArt in apps/web/src/components/SidebarStageBackdrop.tsx
+     and the T3 Chat stage palette and fades in apps/web/src/index.css in T3 Code.
+
+MIT License
+
+Copyright (c) 2026 T3 Tools Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8192 84" preserveAspectRatio="xMinYMin slice" fill="none">
+  <style>
+    /* Resolved T3 Chat nightly palette in each appearance. */
+    :root {
+      --top: oklch(0.4650075 0.1264599 316.51184);
+      --mid: oklch(0.3643065 0.1251295 306.54624);
+      --bottom: oklch(0.2702318 0.0858699 294.4432);
+      --highlight: oklch(0.949689 0.034241 339.171);
+      --secondary: oklch(0.583809 0.1464181 331.834558);
+      --tertiary: oklch(0.610917 0.158755 313.774136);
+      --line: oklch(0.9607696 0.0280391 336.179);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --top: oklch(0.3814129 0.1273354 316.34768);
+        --mid: oklch(0.2915338 0.1014783 304.4418);
+        --bottom: oklch(0.2193118 0.0648171 291.35266);
+        --highlight: oklch(0.921297 0.051708 343.229);
+        --secondary: oklch(0.4982591 0.1367859 330.90076);
+        --tertiary: oklch(0.5181541 0.1491674 310.328072);
+        --line: oklch(0.9551862 0.0295569 341.433);
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="sky" x1="24" y1="0" x2="264" y2="96" gradientUnits="userSpaceOnUse" spreadMethod="reflect">
+      <stop stop-color="var(--bottom)"/>
+      <stop offset=".5" stop-color="var(--mid)"/>
+      <stop offset="1" stop-color="var(--top)"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="translate(216 18) rotate(137) scale(120 84)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="var(--highlight)" stop-opacity=".4"/>
+      <stop offset=".5" stop-color="var(--secondary)" stop-opacity=".16"/>
+      <stop offset="1" stop-color="var(--bottom)" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="glows" width="640" height="96" patternUnits="userSpaceOnUse">
+      <rect width="640" height="96" fill="url(#glow)"/>
+    </pattern>
+    <pattern id="stars" width="288" height="96" patternUnits="userSpaceOnUse">
+      <g fill="var(--line)">
+        <circle cx="14" cy="10" r="0.6" fill-opacity="0.85"/>
+        <circle cx="38" cy="22" r="0.4" fill-opacity="0.55"/>
+        <circle cx="58" cy="8" r="0.5" fill-opacity="0.7"/>
+        <circle cx="84" cy="16" r="0.4" fill-opacity="0.5"/>
+        <circle cx="104" cy="7" r="0.6" fill-opacity="0.8"/>
+        <circle cx="126" cy="20" r="0.4" fill-opacity="0.55"/>
+        <circle cx="148" cy="11" r="0.5" fill-opacity="0.7"/>
+        <circle cx="170" cy="24" r="0.4" fill-opacity="0.5"/>
+        <circle cx="192" cy="9" r="0.6" fill-opacity="0.8"/>
+        <circle cx="214" cy="18" r="0.4" fill-opacity="0.55"/>
+        <circle cx="236" cy="8" r="0.5" fill-opacity="0.7"/>
+        <circle cx="258" cy="20" r="0.45" fill-opacity="0.6"/>
+        <circle cx="278" cy="11" r="0.55" fill-opacity="0.75"/>
+        <circle cx="26" cy="34" r="0.4" fill-opacity="0.45"/>
+        <circle cx="118" cy="34" r="0.4" fill-opacity="0.45"/>
+        <circle cx="202" cy="32" r="0.4" fill-opacity="0.5"/>
+        <circle cx="268" cy="34" r="0.4" fill-opacity="0.45"/>
+      </g>
+      <g stroke="var(--line)" stroke-width=".6" stroke-opacity=".7" stroke-linecap="round">
+        <path d="M68.5 28H71.5 M70 26.5V29.5"/>
+        <path d="M158.5 36H161.5 M160 34.5V37.5"/>
+        <path d="M244.5 26H247.5 M246 24.5V27.5"/>
+      </g>
+    </pattern>
+    <linearGradient id="cloud" x1="0" y1="60" x2="288" y2="96" gradientUnits="userSpaceOnUse">
+      <stop stop-color="var(--highlight)" stop-opacity=".5"/>
+      <stop offset=".52" stop-color="var(--secondary)" stop-opacity=".62"/>
+      <stop offset="1" stop-color="var(--tertiary)" stop-opacity=".5"/>
+    </linearGradient>
+    <filter id="soft" x="-36" y="8" width="336" height="124" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="4.75"/>
+    </filter>
+    <!-- Fade the finished sky into the host surface with one eased alpha ramp. -->
+    <linearGradient id="sky-fade" x2="0" y2="1">
+      <stop offset="0.536" stop-color="white" stop-opacity="1"/>
+      <stop offset="0.594" stop-color="white" stop-opacity="0.957"/>
+      <stop offset="0.652" stop-color="white" stop-opacity="0.844"/>
+      <stop offset="0.71" stop-color="white" stop-opacity="0.684"/>
+      <stop offset="0.768" stop-color="white" stop-opacity="0.5"/>
+      <stop offset="0.826" stop-color="white" stop-opacity="0.316"/>
+      <stop offset="0.884" stop-color="white" stop-opacity="0.156"/>
+      <stop offset="0.942" stop-color="white" stop-opacity="0.043"/>
+      <stop offset="1.0" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="8192" height="84">
+      <rect width="8192" height="84" fill="url(#sky-fade)"/>
+    </mask>
+  </defs>
+  <g mask="url(#fade)">
+    <rect width="8192" height="96" fill="url(#sky)"/>
+    <rect width="8192" height="96" fill="url(#glows)"/>
+    <rect width="8192" height="96" fill="url(#stars)"/>
+    <g filter="url(#soft)" fill="url(#cloud)">
+      <path d="M-12 88C-12 74 0 63 14 63C18 50 30 41 44 41C58 41 70 49 74 62C79 57 86 54 94 54C110 54 123 66 124 82C132 83 138 88 141 96H-12V88Z"/>
+      <path fill-opacity=".8" d="M150 96C151 84 161 75 173 75C176 64 186 57 198 57C210 57 220 64 223 75C231 75 238 80 241 87C250 87 257 91 260 96H150Z"/>
+    </g>
+  </g>
+</svg>

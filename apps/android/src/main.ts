@@ -24,7 +24,11 @@ import {
   type DefaultSettingsRecord,
   type DeletionPreviewResponse,
   type EventEnvelope,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_FILES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
+  type OperatorModelChoice,
   type SessionCatalogItem,
   type SessionCatalogPage,
   type SessionCatalogStatus,
@@ -64,7 +68,11 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import "@fontsource-variable/inter";
+import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import { mountOperatorPicker } from "@overseer/ui/operator-picker";
+import { mountChatDrawer } from "./chat-drawer.ts";
+import { createChatProjection } from "@overseer/ui/chat-events";
+import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
 import {
@@ -105,7 +113,11 @@ type NativeBridge = {
     scope: { kind: "session"; sessionId: string } | { kind: "all" };
   }): Promise<DeletionPreviewResponse>;
   retryHistoryDeletion(options: { deletionOperationId: string }): Promise<SessionDeletionStatus>;
-  getSettingsCapabilities(): Promise<SettingsCapabilities>;
+  getSettingsCapabilities(options?: { search?: string }): Promise<SettingsCapabilities>;
+  getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
+  setOperatorModel(
+    options: { sessionId: string } & OperatorModelChoice,
+  ): Promise<OperatorModelChoice>;
   getDefaultSettings(): Promise<DefaultSettingsRecord>;
   patchDefaultSettings(options: {
     expectedRevision: number;
@@ -118,6 +130,18 @@ type NativeBridge = {
     provider: Provider;
     voiceCallId?: string;
   }): Promise<{ state: string }>;
+  uploadChatAttachment(options: {
+    sessionId: string;
+    connectionEpoch: number;
+    filename: string;
+    base64: string;
+  }): Promise<{ attachment: { id: string } }>;
+  saveChatAsset(options: {
+    sessionId: string;
+    assetId: string;
+    filename: string;
+    mime?: string;
+  }): Promise<void>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   createOpenAiCall(options: {
@@ -199,8 +223,12 @@ const voiceOrb = createAndroidVoiceOrb($("#android-orb-host"), syncGeminiMeter);
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
 const taskForm = $("#task-form") as HTMLFormElement;
-const taskInput = $("#task") as HTMLInputElement;
-const sendTaskButton = taskForm.querySelector("button")!;
+const taskInput = $("#task") as HTMLTextAreaElement;
+const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
+const filePicker = $<HTMLInputElement>("#chat-files");
+const selectedFiles = new Set<File>();
+const pickedFiles = $("#picked-files");
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
 const voiceNativeDraft = $("#voice-native-draft");
@@ -290,7 +318,8 @@ const acceptanceOpenAiOracle = {
 };
 let liveSpeaking: LiveSpeakingState | undefined;
 let activeTaskId: string | undefined;
-let latestOperatorReply: { taskId: string; text: string } | undefined;
+let acceptedTaskId: string | undefined;
+let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
 let voiceNativeState = emptyVoiceNativeState();
@@ -455,7 +484,14 @@ function handleVoiceNativeInput(text: string) {
   voiceNativeState = confirmationResult.state;
   if (!command) return;
   void sendCommand(command.type, command.payload, fence.taskId)
-    .then(() => renderVoiceNativeDraft())
+    .then(() => {
+      if (
+        pendingQuestion?.payload.questionId === fence.requestId ||
+        pendingApproval?.approvalId === fence.requestId
+      )
+        showPendingPrompt(null);
+      renderVoiceNativeDraft();
+    })
     .catch(showError);
 }
 
@@ -580,12 +616,7 @@ const deliveryController = createOwningClientDeliveryController({
     );
     if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
       renderedLateOutcomeDeliveries.add(delivery.deliveryId);
-      const automatic = delivery.payload.outcome.presentation === "automatic_reentry";
-      entry(
-        automatic ? "Continuing with completed result" : "Recovered result",
-        information,
-        "operator",
-      );
+      chatTimeline.append({ role: "assistant", text: information });
     }
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     return {
@@ -676,10 +707,21 @@ function updateComposer() {
     lifecycleBusy ||
     !!activeTaskId ||
     (!!thread.target && !thread.ready);
+  const running = !!acceptedTaskId && acceptedTaskId === activeTaskId;
+  sendTaskButton.hidden = running;
   sendTaskButton.disabled = taskInput.disabled || !taskInput.value.trim();
+  cancelButton.hidden = !running;
+  cancelButton.disabled = !running || !thread.ready || stoppingTaskId === activeTaskId;
+  chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
+  operatorPicker.setSession(
+    thread.ready ? thread.identity?.sessionId : undefined,
+    taskInput.disabled || !!voiceCall.ending,
+  );
+  pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
 }
 function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
   document.documentElement.dataset.activity = value;
+  activity.hidden = value === "idle";
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
   voiceToggle.textContent =
     voiceCall.phase === "active"
@@ -687,8 +729,11 @@ function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "
       : voiceCall.phase === "connecting"
         ? "Connecting…"
         : "Start voice";
-  threadVoiceToggle.textContent =
-    voiceCall.phase === "active" ? "End voice in thread" : "Start voice in thread";
+  threadVoiceToggle.setAttribute(
+    "aria-label",
+    voiceCall.phase === "active" ? "End voice call" : "Start voice call",
+  );
+  threadVoiceToggle.setAttribute("aria-pressed", String(voiceCall.phase === "active"));
   const orbActivity: VoiceOrbActivity = value === "connecting" ? "thinking" : value;
   voiceOrb.setState({
     phase: voiceCall.phase === "active" && value === "connecting" ? "starting" : "active",
@@ -697,25 +742,60 @@ function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "
   const states = window.overseerAndroidAcceptance?.states;
   if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }
-function entry(label: string, text: string, tone = "") {
-  const item = document.createElement("article");
-  item.className = `message ${tone}`;
-  const title = document.createElement("strong");
-  title.textContent = label;
-  const body = document.createElement("p");
-  body.textContent = text;
-  item.append(title, body);
-  conversation.append(item);
-  item.scrollIntoView({ block: "nearest" });
+const chatProjection = createChatProjection();
+const assetUrl = (id: string) => {
+  const sessionId = thread.target?.sessionId;
+  if (!sessionId) throw new Error("Open a session to view its media");
+  return `https://overseer-assets.invalid/${encodeURIComponent(sessionId)}/${encodeURIComponent(id)}`;
+};
+const chatTimeline = mountChatTimeline(conversation, {
+  assistantName: "Kate",
+  composer: taskForm,
+  resolveAssetUrl: assetUrl,
+  downloadAsset: (asset) => {
+    const sessionId = thread.target?.sessionId;
+    if (!sessionId) return showError(new Error("Open a session to save its files"));
+    void Native.saveChatAsset({
+      sessionId,
+      assetId: asset.id,
+      filename: asset.title,
+      mime: asset.mime,
+    }).catch(showError);
+  },
+  onPinnedChange: (pinned) => {
+    $("#jump-latest").hidden = pinned;
+  },
+});
+$("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
+
+function clearChat(keepComposer = false) {
+  if (!keepComposer && selectedFiles.size) {
+    selectedFiles.clear();
+    renderSelectedFiles();
+  }
+  chatProjection.clear();
+  chatTimeline.clear();
 }
 
-function setChatDrawer(open: boolean, focus = false) {
-  chatDrawer.dataset.open = String(open);
-  voiceOrb.setDrawerOpen(open);
-  chatDrawerToggle.setAttribute("aria-expanded", String(open));
-  chatDrawerContent.setAttribute("aria-hidden", String(!open));
-  if (open && focus) requestAnimationFrame(() => taskInput.focus());
-}
+const chatDrawerController = mountChatDrawer(
+  chatDrawer,
+  chatDrawerToggle,
+  chatDrawerContent,
+  $(".page-header"),
+  (open) => voiceOrb.setDrawerOpen(open),
+);
+mountChatPreferences($("#chat-preferences"));
+const operatorPicker = mountOperatorPicker($("#operator-picker-root"), {
+  capabilities: (search?: string) => Native.getSettingsCapabilities({ search }),
+  read: (sessionId) => Native.getOperatorModel({ sessionId }),
+  save: (sessionId, choice) => Native.setOperatorModel({ sessionId, ...choice }),
+  ensureSession: async () => {
+    if (!thread.target) await openThread();
+    if (!thread.ready || !thread.identity)
+      throw new Error("Connect to the thread to choose its operator model");
+    return thread.identity.sessionId;
+  },
+});
 
 function retryableDeletion(item: SessionCatalogItem | undefined) {
   const deletion = item?.deletion;
@@ -1078,17 +1158,17 @@ function clearTask(taskId?: string) {
   if (taskId && activeTaskId !== taskId) return;
   if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   activeTaskId = undefined;
-  latestOperatorReply = undefined;
+  acceptedTaskId = undefined;
+  stoppingTaskId = undefined;
   updateComposer();
   pendingApproval = undefined;
   pendingQuestion = undefined;
-  cancelButton.disabled = true;
   approval.hidden = true;
   question.hidden = true;
 }
 
 function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
-  setChatDrawer(true);
+  chatDrawerController.open();
   pendingQuestion = event;
   question.hidden = false;
   questionPrompt.textContent = event.payload.prompt;
@@ -1154,8 +1234,9 @@ function showPendingPrompt(
     pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
     approvalPrompt.textContent = event.payload.prompt;
     approval.hidden = false;
-    setChatDrawer(true);
+    chatDrawerController.open();
   }
+  updateComposer();
 }
 
 function handleEvent(event: EventEnvelope, replay: boolean) {
@@ -1165,59 +1246,25 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   }
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
+  for (const row of chatProjection.rows(event)) chatTimeline.append(row);
   switch (event.type) {
     case "UserTurnFinal":
-      entry("You", event.payload.text);
-      // A spoken turn may confirm or change a pending voice draft.
       if (!replay && voiceCall.phase === "active" && event.source === "openai")
         handleVoiceNativeInput(event.payload.text);
       return;
-    case "AssistantTurnFinal":
-      if (event.source === "operator") {
-        const taskId = event.taskId ?? activeTaskId;
-        if (taskId) latestOperatorReply = { taskId, text: event.payload.text };
-        entry("Operator", event.payload.text, "operator");
-      } else {
-        entry("Voice", event.payload.text, "assistant");
-      }
-      return;
     case "TaskAccepted":
-      activeTaskId = event.taskId;
+      acceptedTaskId = activeTaskId = event.taskId;
       updateComposer();
-      cancelButton.disabled = false;
-      if (event.payload.submission?.text) entry("You", event.payload.submission.text);
-      entry("Task accepted", event.payload.title ?? "Working on it", "operator");
       break;
-    case "TaskProgress":
-      entry("Progress", event.payload.message, "operator");
-      return;
     case "TaskQuestion":
     case "TaskApprovalRequired":
       if (!replay) showPendingPrompt(event);
       break;
     case "TaskCompleted":
-      entry(
-        "Completed",
-        latestOperatorReply &&
-          latestOperatorReply.taskId === event.taskId &&
-          latestOperatorReply.text === event.payload.summary
-          ? "Done"
-          : (event.payload.summary ?? "Done"),
-        "operator",
-      );
-      clearTask(event.taskId);
-      break;
     case "TaskFailed":
-      entry("Failed", event.payload.message, "error");
-      clearTask(event.taskId);
-      break;
     case "TaskCancelled":
-      entry("Cancelled", event.payload.reason ?? "Cancelled", "operator");
       clearTask(event.taskId);
       break;
-    case "SessionError":
-      entry("Session", event.payload.message, "error");
-      return;
     default:
       return;
   }
@@ -1304,7 +1351,7 @@ async function onControlMessage(raw: string) {
       typeof message.commandId !== "string" ||
       !commandReceipts.reject(message.commandId, errorMessage)
     )
-      entry("Control", errorMessage, "error");
+      chatTimeline.append({ role: "error", text: errorMessage });
   }
 }
 
@@ -1439,13 +1486,13 @@ async function startOpenAiMedia(
           setActivity("listening");
         } else if (value.type === "error") {
           const failure = value.error as { message?: unknown } | undefined;
-          entry(
-            "Voice error",
-            typeof failure?.message === "string"
-              ? failure.message
-              : "The voice call reported an error",
-            "error",
-          );
+          chatTimeline.append({
+            role: "error",
+            text:
+              typeof failure?.message === "string"
+                ? failure.message
+                : "The voice call reported an error",
+          });
         }
         if (media.sessionStarted) speaking.handle(value);
       },
@@ -1875,14 +1922,13 @@ async function connectThread(
   const forVoice = voiceCallId !== undefined;
   const sameThread = thread.target?.sessionId === target.sessionId;
   if (!sameThread) {
-    conversation.replaceChildren();
+    clearChat(!thread.target);
     clearTask();
     clearWorkStatus();
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
       acceptanceTaskEvents.clearForNewVoiceSession();
   }
   activeProvider = target.provider;
-  providerChoice.hidden = forVoice || voiceCall.phase === "active";
   connection.textContent = openAiMedia?.sessionStarted
     ? "Voice connected · Reconnecting control"
     : "Connecting";
@@ -1916,13 +1962,12 @@ async function openThread(item?: AndroidThread) {
     if (!item || item.sessionId !== thread.identity?.sessionId || !thread.ready)
       await connectThread(item ? "resume" : "start", item ?? newThread());
     delete document.documentElement.dataset.panel;
-    setChatDrawer(true);
+    chatDrawerController.open();
     void refreshCatalog().catch(showError);
   } catch (error) {
     if (!thread.ready) {
       thread.forget();
       await Native.disconnectControl();
-      providerChoice.hidden = false;
       connection.textContent = "Offline";
     }
     throw error;
@@ -2006,7 +2051,6 @@ async function startVoice() {
   } catch (error) {
     if (!target && !thread.ready && voiceCall.phase === "idle") {
       thread.forget();
-      providerChoice.hidden = false;
     } else await reconnectThread().catch(showError);
     throw error;
   }
@@ -2125,9 +2169,8 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
     };
   geminiControlQueue.length = 0;
   interruptButton.disabled = true;
-  providerChoice.hidden = false;
   connection.textContent = thread.ready ? "Thread connected" : "Offline";
-  if (!nativeBackgroundFence && thread.ready) setChatDrawer(true);
+  if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");
   renderCatalog();
   await refreshCatalog().catch(() => undefined);
@@ -2136,14 +2179,18 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
 
 type HistoryScope = { kind: "session"; sessionId: string } | { kind: "all" };
 
-function lifecycleErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function feedbackMessage(error: unknown): string {
+  if (error instanceof Error && error.name === "ZodError")
+    return "Overseer returned an unexpected response.";
+  const message =
+    typeof error === "object" && error !== null && "message" in error ? error.message : error;
+  return (typeof message === "string" && message.trim()) || "Something went wrong. Try again.";
 }
 
 function showLifecycleError(error: unknown) {
-  const message = lifecycleErrorMessage(error);
+  const message = feedbackMessage(error);
   sessionLifecycleStatus.textContent = message;
-  showError(error);
+  setResult(message);
   void refreshCatalog().catch(() => undefined);
 }
 
@@ -2167,8 +2214,7 @@ async function withLifecycleControl<T>(
       await Native.disconnectControl().catch(() => ({ closed: false }));
       thread.forget();
       clearTask();
-      conversation.replaceChildren();
-      providerChoice.hidden = false;
+      clearChat();
       stagedGeminiSnapshot = undefined;
       lastGeminiContextDelivery = undefined;
       pendingGeminiSessionIdentity = undefined;
@@ -2244,7 +2290,7 @@ async function resetSession(item: SessionCatalogItem) {
     deliveryController.reset();
   }
   clearWorkStatus();
-  conversation.replaceChildren();
+  clearChat();
   sessionLifecycleStatus.textContent = `Generation ${current.threadGeneration} is ready with a verified empty operator thread.`;
 }
 
@@ -2263,7 +2309,7 @@ function finishLocalDeletion(scope: HistoryScope) {
     }
   }
   clearWorkStatus();
-  conversation.replaceChildren();
+  clearChat();
   clearTask();
 }
 
@@ -2405,12 +2451,7 @@ async function deleteHistory(scope: HistoryScope) {
 }
 
 function showError(error: unknown) {
-  const code =
-    typeof error === "object" && error !== null && "code" in error
-      ? String((error as { code: unknown }).code)
-      : undefined;
-  const message = error instanceof Error ? error.message : String(error);
-  setResult(code ? `${message} (${code})` : message);
+  setResult(feedbackMessage(error));
 }
 
 /** Offers Gemini Live for new sessions only when overseerd lists it as a realtime provider. */
@@ -2422,6 +2463,7 @@ function offerProviders(providers: SettingsCapabilities["realtime"]["providers"]
     gemini?.remove();
     newProvider.value = "openai";
   }
+  providerChoice.hidden = newProvider.options.length < 2;
 }
 
 async function loadSettings() {
@@ -2522,10 +2564,16 @@ async function showApp() {
   await Promise.all([refreshCatalog(), loadSettings()]);
 }
 
-$("#scan").addEventListener(
-  "click",
-  () => void Native.scanEnrollment().then(showApp).catch(showError),
-);
+const scanButton = $("#scan");
+scanButton.addEventListener("click", () => {
+  setResult("");
+  void Native.scanEnrollment()
+    .then(showApp, (error) => {
+      if (error?.code === "NO_SCAN_RESULT") scanButton.textContent = "Scan again";
+      else if (error?.code !== "CANCELLED") showError(error);
+    })
+    .catch(showError);
+});
 $("#new-session").addEventListener("click", () => void openThread().catch(showError));
 $("#resume-last-thread").addEventListener("click", () => {
   const target = lastResumableThread();
@@ -2562,53 +2610,6 @@ function toggleVoice() {
 }
 voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
-let drawerDrag:
-  | { pointerId: number; startY: number; startOffset: number; closedOffset: number; moved: boolean }
-  | undefined;
-chatDrawerToggle.addEventListener("pointerdown", (event) => {
-  if (event.button !== 0) return;
-  const closedOffset = chatDrawer.getBoundingClientRect().height - chatDrawerToggle.offsetHeight;
-  drawerDrag = {
-    pointerId: event.pointerId,
-    startY: event.clientY,
-    startOffset: chatDrawer.dataset.open === "true" ? 0 : closedOffset,
-    closedOffset,
-    moved: false,
-  };
-  chatDrawerToggle.setPointerCapture(event.pointerId);
-  chatDrawer.style.transition = "none";
-});
-chatDrawerToggle.addEventListener("pointermove", (event) => {
-  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
-  const delta = event.clientY - drawerDrag.startY;
-  if (Math.abs(delta) > 5) drawerDrag.moved = true;
-  const offset = Math.max(0, Math.min(drawerDrag.closedOffset, drawerDrag.startOffset + delta));
-  chatDrawer.style.transform = `translateY(${offset}px)`;
-});
-function finishDrawerDrag(event: PointerEvent) {
-  if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
-  const drag = drawerDrag;
-  drawerDrag = undefined;
-  chatDrawer.style.removeProperty("transition");
-  chatDrawer.style.removeProperty("transform");
-  if (!drag.moved) {
-    const opening = chatDrawer.dataset.open !== "true";
-    setChatDrawer(opening, opening);
-    return;
-  }
-  const offset = Math.max(
-    0,
-    Math.min(drag.closedOffset, drag.startOffset + event.clientY - drag.startY),
-  );
-  setChatDrawer(offset < drag.closedOffset / 2);
-}
-chatDrawerToggle.addEventListener("pointerup", finishDrawerDrag);
-chatDrawerToggle.addEventListener("pointercancel", finishDrawerDrag);
-chatDrawerToggle.addEventListener("click", (event) => {
-  if (event.detail !== 0) return;
-  const opening = chatDrawer.dataset.open !== "true";
-  setChatDrawer(opening, opening);
-});
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else
@@ -2616,11 +2617,66 @@ interruptButton.addEventListener("click", () => {
     void sendOpenAiAppend("instructions", "Stop speaking now and listen.").catch(showError);
 });
 cancelButton.addEventListener("click", () => {
-  if (activeTaskId)
-    void sendCommand("TaskCancel", { reason: "Cancelled from Android" }, activeTaskId).catch(
-      showError,
-    );
+  if (cancelButton.disabled || !activeTaskId) return;
+  const taskId = activeTaskId;
+  stoppingTaskId = taskId;
+  updateComposer();
+  void sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId).catch((error) => {
+    if (stoppingTaskId === taskId) stoppingTaskId = undefined;
+    updateComposer();
+    showError(error);
+  });
 });
+function renderSelectedFiles() {
+  pickedFiles.replaceChildren();
+  for (const file of selectedFiles) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = file.name + " ×";
+    remove.setAttribute("aria-label", "Remove " + file.name);
+    remove.addEventListener("click", () => {
+      selectedFiles.delete(file);
+      renderSelectedFiles();
+    });
+    remove.disabled = !!activeTaskId;
+    pickedFiles.append(remove);
+  }
+  pickedFiles.hidden = !selectedFiles.size;
+  updateComposer();
+}
+
+pickAttachments.addEventListener("click", () => filePicker.click());
+filePicker.addEventListener("change", () => {
+  const files = [...selectedFiles, ...Array.from(filePicker.files ?? [])];
+  filePicker.value = "";
+  if (
+    files.length > MAX_ATTACHMENT_FILES ||
+    files.some((file) => file.size > MAX_ATTACHMENT_BYTES) ||
+    files.reduce((total, file) => total + file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES
+  ) {
+    setResult("Choose up to five files, 10 MiB each and 20 MiB in total.");
+    return;
+  }
+  for (const file of files) selectedFiles.add(file);
+  renderSelectedFiles();
+});
+
+async function uploadFile(file: File, session: OwningClientSession) {
+  const reader = new FileReader();
+  const base64 = await new Promise<string>((resolve, reject) => {
+    reader.addEventListener("load", () => resolve(String(reader.result).split(",")[1] ?? ""));
+    reader.addEventListener("error", () => reject(new Error("Could not read " + file.name)));
+    reader.readAsDataURL(file);
+  });
+  const { attachment } = await Native.uploadChatAttachment({
+    sessionId: session.sessionId,
+    connectionEpoch: session.connectionEpoch,
+    filename: file.name,
+    base64,
+  });
+  return attachment.id;
+}
+
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void submitTypedTask().catch(showError);
@@ -2631,14 +2687,25 @@ async function submitTypedTask() {
   if (!thread.target) await openThread();
   if (!thread.ready || activeTaskId) return;
   const taskId = crypto.randomUUID();
-  const sessionId = thread.identity?.sessionId;
+  const session = thread.identity;
+  if (!session) return;
+  const files = [...selectedFiles];
   activeTaskId = taskId;
-  cancelButton.disabled = false;
   updateComposer();
   try {
-    await sendCommand("TaskSteer", { instruction }, taskId);
-    if (thread.identity?.sessionId === sessionId && taskInput.value.trim() === instruction)
-      taskInput.value = "";
+    const attachmentIds = [];
+    for (const file of files) attachmentIds.push(await uploadFile(file, session));
+    if (thread.identity !== session) throw new Error("Thread changed while preparing the message");
+    await sendCommand(
+      "TaskSteer",
+      { instruction, ...(attachmentIds.length ? { attachmentIds } : {}) },
+      taskId,
+    );
+    if (thread.identity?.sessionId === session.sessionId) {
+      if (taskInput.value.trim() === instruction) taskInput.value = "";
+      for (const file of files) selectedFiles.delete(file);
+      renderSelectedFiles();
+    }
     updateComposer();
   } catch (error) {
     clearTask(taskId);
@@ -2646,37 +2713,30 @@ async function submitTypedTask() {
   }
 }
 taskInput.addEventListener("input", updateComposer);
-$("#approve").addEventListener("click", () => {
-  if (pendingApproval)
-    void sendCommand(
-      "ApprovalRespond",
-      { approvalId: pendingApproval.approvalId, decision: "approve" },
-      pendingApproval.taskId,
-    )
-      .then(() => {
-        approval.hidden = true;
-        void refreshCatalog().catch(() => undefined);
-      })
-      .catch(showError);
+taskInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    taskForm.requestSubmit();
+  }
 });
-$("#deny").addEventListener("click", () => {
-  if (pendingApproval)
-    void sendCommand(
-      "ApprovalRespond",
-      { approvalId: pendingApproval.approvalId, decision: "deny" },
-      pendingApproval.taskId,
-    )
-      .then(() => {
-        approval.hidden = true;
-        void refreshCatalog().catch(() => undefined);
-      })
-      .catch(showError);
-});
+function respondToApproval(decision: "approve" | "deny") {
+  const pending = pendingApproval;
+  if (!pending) return;
+  void sendCommand("ApprovalRespond", { approvalId: pending.approvalId, decision }, pending.taskId)
+    .then(() => {
+      if (pendingApproval === pending) showPendingPrompt(null);
+      void refreshCatalog().catch(() => undefined);
+    })
+    .catch(showError);
+}
+$("#approve").addEventListener("click", () => respondToApproval("approve"));
+$("#deny").addEventListener("click", () => respondToApproval("deny"));
 questionForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!pendingQuestion?.taskId) return;
+  const pending = pendingQuestion;
+  if (!pending?.taskId) return;
   const data = new FormData(questionForm);
-  const answers = pendingQuestion.payload.questions.map((_, index) => {
+  const answers = pending.payload.questions.map((_, index) => {
     const values = data.getAll(`question-${index}`).map(String);
     const custom = String(data.get(`question-${index}-custom`) ?? "").trim();
     return custom ? [...values, custom] : values;
@@ -2687,11 +2747,11 @@ questionForm.addEventListener("submit", (event) => {
   }
   void sendCommand(
     "QuestionRespond",
-    { questionId: pendingQuestion.payload.questionId, answers },
-    pendingQuestion.taskId,
+    { questionId: pending.payload.questionId, answers },
+    pending.taskId,
   )
     .then(() => {
-      question.hidden = true;
+      if (pendingQuestion === pending) showPendingPrompt(null);
       void refreshCatalog().catch(() => undefined);
     })
     .catch(showError);
@@ -2710,8 +2770,7 @@ revokeButton.addEventListener("click", () => {
     .then(() => {
       thread.forget();
       clearTask();
-      conversation.replaceChildren();
-      providerChoice.hidden = false;
+      clearChat();
       return Native.disconnectControl();
     })
     .then(() => Native.revoke())

@@ -45,6 +45,8 @@ export {
   Trash2,
   LoaderCircle,
   Menu,
+  Mic,
+  Square,
   MessageSquareText,
   MoreHorizontal,
   PanelLeft,

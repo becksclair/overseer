@@ -565,6 +565,8 @@ export const settingsCapabilitiesSchema = z
               .object({
                 instance_id: z.string().min(1).max(128),
                 display_name: z.string().min(1).max(128),
+                driver_kind: z.string().min(1).max(128).optional(),
+                omitted_models: z.number().int().nonnegative().optional(),
                 models: z
                   .array(
                     z
@@ -610,6 +612,18 @@ const OPERATOR_REASONING_OPTION_IDS = new Set([
   "reasoning_effort",
   "variant",
 ]);
+
+/** The only operator settings editable from the chat composer. */
+export const operatorModelChoiceSchema = z.strictObject({
+  instanceId: operatorSettingsSchema.shape.provider_instance_id,
+  model: operatorSettingsSchema.shape.model,
+  effort: z.string().min(1).max(256).optional(),
+});
+export type OperatorModelChoice = z.infer<typeof operatorModelChoiceSchema>;
+
+export function isOperatorReasoningOption(id: string) {
+  return OPERATOR_REASONING_OPTION_IDS.has(id);
+}
 
 /** The selected operator model's reasoning-effort option, as the settings screens offer it. */
 export function operatorReasoningChoice(
@@ -927,11 +941,41 @@ export const MAX_ATTACHMENT_FILES = 5;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
 
+export const attachmentMimeSchema = z.enum([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "audio/wav",
+  "audio/mpeg",
+  "audio/ogg",
+  "audio/flac",
+  "audio/mp4",
+  "audio/webm",
+  "video/mp4",
+  "video/webm",
+  "video/ogg",
+  "video/quicktime",
+  "application/pdf",
+  "text/plain",
+]);
+
+export const displayAssetSchema = z.strictObject({
+  id: z.string().min(1),
+  title: z.string().min(1).max(200),
+  kind: z.enum(["image", "audio", "video", "html", "file"]),
+  height: z.number().int().positive().max(4096).optional(),
+  mime: z.string().min(1),
+});
+export type DisplayAsset = z.infer<typeof displayAssetSchema>;
+export const MAX_DISPLAY_ASSET_BYTES = 32 * 1024 * 1024;
+
 export const attachmentMetadataSchema = z
   .object({
     id: z.string().min(1),
     filename: z.string().min(1).max(200),
-    mime: z.enum(["image/png", "image/jpeg", "image/webp", "application/pdf", "text/plain"]),
+    mime: attachmentMimeSchema,
     sizeBytes: z.number().int().nonnegative().max(MAX_ATTACHMENT_BYTES),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
   })
@@ -984,6 +1028,18 @@ const commandPayloadSchemas = {
   HistoryDeleteAll: z.object({ confirmationToken: z.string().min(1) }).strict(),
 } as const;
 
+const operatorSubagentSchema = z.strictObject({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  status: z.enum(["idle", "pending", "running", "waiting", "completed", "failed", "cancelled"]),
+  startedAt: z.iso.datetime({ offset: true }).optional(),
+  endedAt: z.iso.datetime({ offset: true }).optional(),
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  reasoningEffort: z.string().min(1).optional(),
+});
+export type OperatorSubagent = z.infer<typeof operatorSubagentSchema>;
+
 const eventPayloadSchemas = {
   SessionReady: z.object({
     owner: sessionOwnerSchema,
@@ -992,7 +1048,12 @@ const eventPayloadSchemas = {
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
-  AssistantTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
+  AssistantTurnFinal: z.object({
+    turnId: z.string().min(1),
+    text: z.string(),
+    displayed: z.literal(true).optional(),
+  }),
+  TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({
     title: z.string().min(1).optional(),
     submission: z
@@ -1003,7 +1064,17 @@ const eventPayloadSchemas = {
       .strict()
       .optional(),
   }),
-  TaskProgress: z.object({ message: z.string().min(1) }),
+  TaskProgress: z.object({
+    subagent: operatorSubagentSchema.optional(),
+    message: z.string().min(1),
+    itemId: z.string().min(1).optional(),
+    detail: z
+      .strictObject({
+        kind: z.enum(["command", "diff", "plan"]),
+        text: z.string().min(1).max(8192),
+      })
+      .optional(),
+  }),
   TaskQuestion: z.object({
     questionId: z.string().min(1),
     prompt: z.string().min(1),
@@ -1089,6 +1160,7 @@ export const eventSchema = z.discriminatedUnion("type", [
     type: z.literal("TaskApprovalRequired"),
     payload: eventPayloadSchemas.TaskApprovalRequired,
   }),
+  z.object({ type: z.literal("TaskDisplay"), payload: eventPayloadSchemas.TaskDisplay }),
   z.object({ type: z.literal("TaskArtifact"), payload: eventPayloadSchemas.TaskArtifact }),
   z.object({ type: z.literal("TaskCompleted"), payload: eventPayloadSchemas.TaskCompleted }),
   z.object({ type: z.literal("TaskFailed"), payload: eventPayloadSchemas.TaskFailed }),
@@ -1955,7 +2027,7 @@ export function voiceWorkStatusLabel(status: VoiceWorkStatus | undefined): strin
     case "cancelled":
       return "Cancelled";
     default:
-      return "No active work";
+      return "";
   }
 }
 

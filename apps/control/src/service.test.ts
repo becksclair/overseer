@@ -315,6 +315,49 @@ describe("control service", () => {
     },
   );
 
+  test("keeps composer model changes on the device's own session", async () => {
+    const ledger = new Ledger(":memory:");
+    const owner = crypto.randomUUID();
+    enrollTestDevice(ledger, owner, "a".repeat(43), "Phone");
+    ledger.startSessionConnection(
+      "mobile",
+      "openai",
+      "android",
+      sessionBinding("mobile"),
+      undefined,
+      owner,
+    );
+    const choice = { instanceId: "codex", model: "model", effort: "high" };
+    let writes = 0;
+    const service = createControlService({
+      ledger,
+      authenticate: (req) => ({
+        kind: "device",
+        deviceId: req.headers.get("authorization") === "owner" ? owner : "other-device",
+      }),
+      threadModel: async (id, selection) => {
+        expect(id).toBe("mobile");
+        if (selection) {
+          expect(selection).toEqual(choice);
+          writes++;
+        }
+        return choice;
+      },
+    });
+    try {
+      const url = `http://127.0.0.1:${service.port}/v1/sessions/mobile/operator-model`;
+      const patch = (authorization: string, body: unknown) =>
+        fetch(url, { method: "PATCH", headers: { authorization }, body: JSON.stringify(body) });
+      expect((await patch("other", choice)).status).toBe(403);
+      expect((await patch("owner", { ...choice, options: [] })).status).toBe(400);
+      expect(await (await patch("owner", choice)).json()).toEqual(choice);
+      expect(writes).toBe(1);
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
     ledger.startSessionConnection("settings-session", "openai", "desktop", {
@@ -637,6 +680,85 @@ describe("control service", () => {
       inbox.socket.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("allows an enrolled Android owner to upload and replay media while rejecting another device", async () => {
+    const ledger = new Ledger(":memory:");
+    const owner = "0f6f2a8e-5d1c-4f3b-9a7e-2c4d6b8a1e3f";
+    enrollTestDevice(ledger, owner, "c".repeat(43), "Phone");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === "Bearer phone") return { kind: "device", deviceId: owner };
+        if (token === "Bearer other") return { kind: "device", deviceId: "other" };
+        return false;
+      },
+      prepareSession: async (session) => ({
+        binding: sessionBinding(session.sessionId),
+        commit() {},
+        rollback() {},
+      }),
+      decide: (input) => [
+        {
+          eventId: "submitted-android",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: input.taskId,
+          payload: { title: "Media" },
+        },
+      ],
+    });
+    const base = `127.0.0.1:${service.port}`;
+    const sessionId = "session-1";
+    const headers = { Authorization: "Bearer phone" };
+    try {
+      const inbox = await SocketInbox.open(`ws://${base}/v1/control`, headers);
+      inbox.socket.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "android" }),
+      );
+      const session = await inbox.next("session");
+      await inbox.next("event");
+      const endpoint = `http://${base}/v1/sessions/${sessionId}`;
+      const response = await fetch(endpoint + "/attachments", {
+        method: "POST",
+        headers: {
+          ...headers,
+          "x-connection-epoch": String(session.connectionEpoch),
+          "x-filename-encoded": encodeURIComponent("séance.wav"),
+        },
+        body: Buffer.from("RIFFabcdWAVEtest"),
+      });
+      expect(response.status).toBe(201);
+      const { attachment } = (await response.json()) as {
+        attachment: { id: string; filename: string; mime: string };
+      };
+      expect(attachment).toMatchObject({ filename: "séance.wav", mime: "audio/wav" });
+      const assetUrl = endpoint + "/assets/" + attachment.id;
+      expect((await fetch(assetUrl, { headers })).status).toBe(404);
+      inbox.socket.send(
+        JSON.stringify({
+          ...command(session.connectionEpoch),
+          source: "android",
+          payload: { instruction: "Listen", attachmentIds: [attachment.id] },
+        }),
+      );
+      expect((await inbox.next("event")).event.payload.submission.attachments[0].id).toBe(
+        attachment.id,
+      );
+      expect(
+        await (await fetch(assetUrl, { headers: { ...headers, Range: "bytes=-4" } })).text(),
+      ).toBe("test");
+      expect((await fetch(assetUrl, { headers: { Authorization: "Bearer other" } })).status).toBe(
+        404,
+      );
+      expect((await fetch(assetUrl)).status).toBe(401);
+      inbox.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
     }
   });
 

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="overseer_canvas">#171018</color>
+    <color name="overseer_header">#1f143a</color>
+    <color name="overseer_primary">#a3004c</color>
+</resources>

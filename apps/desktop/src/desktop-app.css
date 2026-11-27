@@ -1,39 +1,13 @@
-:root {
-  color-scheme: light;
-  font-family:
-    Inter Variable,
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
-  font-weight: 500;
-  font-synthesis: none;
+@import "./typography.css";
 
-  --color-canvas: #f5f2f8;
-  --color-surface: rgba(255, 255, 255, 0.82);
-  --color-surface-solid: #fdfcfe;
-  --color-surface-muted: #f3f0f7;
-  --color-text: #2f2838;
-  --color-text-muted: #776f81;
-  --color-text-subtle: #9a92a3;
-  --color-border: #ddd7e5;
-  --color-border-strong: #cbc2d8;
-  --color-accent: #6658d8;
-  --color-accent-strong: #5147bb;
-  --color-accent-soft: #ece9ff;
-  --color-danger: #a94355;
-  --color-danger-soft: #fff0f2;
-  --color-warning: #966d20;
-  --shadow-panel: 0 18px 60px rgba(73, 57, 101, 0.1);
-  --shadow-control: 0 8px 24px rgba(82, 70, 163, 0.16);
+:root {
+  --shadow-panel: 0 18px 60px var(--t3-drawer-shadow);
+  --shadow-control: 0 8px 24px var(--t3-drawer-shadow);
   --radius-panel: 22px;
   --radius-control: 12px;
 
-  background: var(--color-canvas);
-  color: var(--color-text);
+  background: var(--t3-screen);
+  color: var(--t3-foreground);
 }
 
 * {
@@ -43,9 +17,7 @@
 body {
   margin: 0;
   min-height: 100vh;
-  background:
-    radial-gradient(circle at 52% 4%, rgba(115, 101, 224, 0.16), transparent 30rem),
-    linear-gradient(145deg, #f8f6fa 0%, var(--color-canvas) 52%, #f0edf6 100%);
+  background: var(--t3-screen);
 }
 
 button,
@@ -102,13 +74,13 @@ button {
 
 .status,
 .eyebrow {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 12px;
 }
 
 .status[data-online="true"] {
-  color: white;
-  background: var(--color-accent);
+  color: var(--t3-primary-foreground);
+  background: var(--t3-primary);
 }
 
 .eyebrow {
@@ -129,12 +101,11 @@ button {
 #orb-host {
   width: 232px;
   height: 232px;
-  filter: drop-shadow(0 22px 26px rgba(77, 65, 184, 0.13));
 }
 
 .activity-label {
   min-height: 20px;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 13px;
   font-weight: 600;
   text-transform: capitalize;
@@ -142,7 +113,7 @@ button {
 
 .work-status {
   margin: 0.35rem 0 0;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.82rem;
   font-weight: 650;
   letter-spacing: 0.035em;
@@ -150,12 +121,12 @@ button {
 
 .button {
   min-height: 40px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 999px;
   padding: 0 17px;
-  color: var(--color-text);
-  background: rgba(255, 255, 255, 0.72);
-  box-shadow: 0 3px 12px rgba(61, 48, 81, 0.05);
+  color: var(--t3-foreground);
+  background: var(--t3-card);
+  box-shadow: 0 3px 12px var(--t3-drawer-shadow);
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
@@ -167,16 +138,16 @@ button {
 }
 
 .button:hover:not(:disabled) {
-  border-color: var(--color-border-strong);
-  background: var(--color-surface-solid);
-  box-shadow: 0 6px 18px rgba(61, 48, 81, 0.09);
+  border-color: var(--t3-input-border);
+  background: var(--t3-card-alt);
+  box-shadow: 0 6px 18px var(--t3-drawer-shadow);
   transform: translateY(-1px);
 }
 
 .button:focus-visible,
 input:focus-visible,
 select:focus-visible {
-  outline: 3px solid var(--color-accent);
+  outline: 3px solid var(--t3-focus);
   outline-offset: 2px;
 }
 
@@ -187,29 +158,23 @@ select:focus-visible {
 
 .button--primary {
   border-color: transparent;
-  color: #fff;
-  background: linear-gradient(135deg, #7468e5, var(--color-accent));
+  color: var(--t3-primary-foreground);
+  background: var(--t3-primary);
   box-shadow: var(--shadow-control);
 }
 
-.button--primary:hover:not(:disabled) {
-  border-color: transparent;
-  color: #fff;
-  background: linear-gradient(135deg, #6c60dc, var(--color-accent-strong));
-}
-
 .button--danger {
-  color: var(--color-danger);
-  border-color: #efcbd2;
-  background: var(--color-danger-soft);
+  color: var(--t3-danger-foreground);
+  border-color: var(--t3-danger-border);
+  background: var(--t3-danger);
 }
 
 .timeline,
 .session-library,
 .settings-panel {
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: var(--radius-panel);
-  background: var(--color-surface);
+  background: var(--t3-card-translucent);
   box-shadow: var(--shadow-panel);
   backdrop-filter: blur(18px);
 }
@@ -240,7 +205,7 @@ select:focus-visible {
 .session-library__status,
 .lifecycle-dialog p {
   margin: 0;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -257,23 +222,24 @@ select:focus-visible {
   width: 100%;
   display: grid;
   gap: 5px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 14px;
   padding: 11px 12px;
-  color: var(--color-text);
-  background: var(--color-surface-muted);
+  color: var(--t3-foreground);
+  background: var(--t3-grouped-card);
   cursor: pointer;
   text-align: left;
 }
 
 .session-card[aria-selected="true"] {
-  border-color: #bdb4f2;
-  background: var(--color-accent-soft);
-  box-shadow: inset 3px 0 0 var(--color-accent);
+  border-color: var(--t3-input-border);
+  color: var(--t3-thread-selected-foreground);
+  background: var(--t3-thread-selected);
+  box-shadow: inset 3px 0 0 var(--t3-primary);
 }
 
 .session-card:focus-visible {
-  outline: 3px solid var(--color-accent);
+  outline: 3px solid var(--t3-focus);
   outline-offset: 2px;
 }
 
@@ -284,13 +250,13 @@ select:focus-visible {
 
 .session-card__meta,
 .session-card__state {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 11px;
 }
 
 .session-card__state[data-state="failed"],
 .session-card__state[data-state="indeterminate"] {
-  color: var(--color-danger);
+  color: var(--t3-danger-foreground);
 }
 
 .session-library__actions {
@@ -305,16 +271,16 @@ select:focus-visible {
 
 .lifecycle-dialog {
   width: min(92vw, 460px);
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: var(--radius-panel);
   padding: 0;
-  color: var(--color-text);
-  background: var(--color-surface-solid);
-  box-shadow: 0 28px 90px rgba(39, 27, 62, 0.24);
+  color: var(--t3-foreground);
+  background: var(--t3-card-alt);
+  box-shadow: 0 28px 90px var(--t3-drawer-shadow);
 }
 
 .lifecycle-dialog::backdrop {
-  background: rgba(34, 27, 45, 0.32);
+  background: var(--t3-backdrop);
   backdrop-filter: blur(3px);
 }
 
@@ -326,7 +292,7 @@ select:focus-visible {
 
 .lifecycle-dialog__error {
   min-height: 18px;
-  color: var(--color-danger) !important;
+  color: var(--t3-danger-foreground) !important;
 }
 
 .timeline {
@@ -341,43 +307,9 @@ select:focus-visible {
 
 .empty {
   align-self: center;
-  color: var(--color-text-subtle);
+  color: var(--t3-placeholder);
   font-size: 13px;
   text-align: center;
-}
-
-.entry {
-  display: grid;
-  gap: 5px;
-  padding: 11px 13px;
-  border: 1px solid transparent;
-  border-radius: 14px;
-  background: var(--color-surface-muted);
-}
-
-.entry[data-kind="error"] {
-  color: var(--color-danger);
-  border-color: #f0d3d8;
-  background: var(--color-danger-soft);
-}
-
-.entry[data-kind="operator"] {
-  border-color: #d8d2fa;
-  background: var(--color-accent-soft);
-}
-
-.entry__label {
-  color: var(--color-text-muted);
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-.entry__text {
-  font-size: 13px;
-  line-height: 1.5;
-  white-space: pre-wrap;
 }
 
 .composer {
@@ -402,7 +334,7 @@ select:focus-visible {
 
 .settings-heading h2 {
   margin: 4px 0 0;
-  color: var(--color-text);
+  color: var(--t3-foreground);
   font-size: 16px;
   letter-spacing: -0.015em;
 }
@@ -410,12 +342,12 @@ select:focus-visible {
 .settings-status,
 .api-term,
 .settings-note {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 11px;
 }
 
 .api-term {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--t3-font-mono);
 }
 
 .settings-form {
@@ -426,7 +358,7 @@ select:focus-visible {
 .settings-form label {
   display: grid;
   gap: 6px;
-  color: var(--color-text);
+  color: var(--t3-foreground);
   font-size: 12px;
   font-weight: 500;
 }
@@ -436,9 +368,9 @@ select:focus-visible {
 .task-form input,
 .question-custom {
   width: 100%;
-  border: 1px solid var(--color-border);
-  color: var(--color-text);
-  background: var(--color-surface-solid);
+  border: 1px solid var(--t3-border);
+  color: var(--t3-foreground);
+  background: var(--t3-card-alt);
 }
 
 .settings-form select,
@@ -455,9 +387,9 @@ select:focus-visible {
 
 .task-form {
   padding: 7px;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 18px;
-  background: var(--color-surface);
+  background: var(--t3-card-translucent);
   box-shadow: var(--shadow-panel);
 }
 
@@ -472,12 +404,12 @@ select:focus-visible {
 }
 
 .task-form input::placeholder {
-  color: var(--color-text-subtle);
+  color: var(--t3-placeholder);
 }
 
 .task-form input:focus {
-  border-color: #c9c1f5;
-  background: var(--color-surface-solid);
+  border-color: var(--t3-focus);
+  background: var(--t3-card-alt);
 }
 
 .approval,
@@ -485,10 +417,10 @@ select:focus-visible {
   display: none;
   gap: 9px;
   padding: 14px;
-  border: 1px solid #d6cff8;
+  border: 1px solid var(--t3-input-border);
   border-radius: 16px;
-  background: var(--color-accent-soft);
-  box-shadow: 0 10px 30px rgba(73, 57, 101, 0.08);
+  background: var(--t3-grouped-card);
+  box-shadow: 0 10px 30px var(--t3-drawer-shadow);
 }
 
 .approval[data-visible="true"],
@@ -522,7 +454,7 @@ select:focus-visible {
 }
 
 .question-option input {
-  accent-color: var(--color-accent);
+  accent-color: var(--t3-primary);
   margin-top: 3px;
 }
 

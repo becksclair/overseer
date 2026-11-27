@@ -1,66 +1,52 @@
 import { describe, expect, test } from "bun:test";
-import desktopCss from "../../desktop/src/desktop-app.css" with { type: "text" };
+import theme from "../../../packages/ui/src/theme.css" with { type: "text" };
 import css from "./style.css" with { type: "text" };
 
 const androidCss = String(css);
-const desktopThemeCss = String(desktopCss);
-
-const sharedBaseTokens = [
-  "--color-canvas",
-  "--color-surface",
-  "--color-surface-solid",
-  "--color-surface-muted",
-  "--color-text",
-  "--color-text-muted",
-  "--color-border",
-  "--color-accent",
-  "--color-accent-strong",
-  "--shadow-panel",
-  "--shadow-control",
-  "--radius-panel",
-  "--radius-control",
-] as const;
-
-function themeTokens(source: string) {
-  const tokens: Record<string, string> = {};
-  for (const match of source.matchAll(/^\s*(--(?:color|shadow|radius)-[\w-]+):\s*([^;]+);/gm)) {
-    const name = match[1];
-    const value = match[2];
-    if (name && value) tokens[name] = value.trim();
-  }
-  return tokens;
-}
-
-describe("Android light theme", () => {
-  test("bundles Inter Variable and uses its medium weight by default", async () => {
+describe("Android T3 Chat theme", () => {
+  test("bundles the T3 mobile DM Sans family for interface text", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(source).toContain('import "@fontsource-variable/inter"');
-    expect(androidCss).toContain("500 16px/1.5 Inter Variable");
+    expect(source).toContain('import "@fontsource-variable/dm-sans"');
+    expect(androidCss).toContain('--t3-font-sans: "DM Sans Variable"');
+    expect(androidCss).toContain("400 16px/1.5 var(--t3-font-sans)");
     expect(androidCss).toMatch(/button\s*\{[^}]*font-weight:\s*500;/s);
     expect(androidCss).toMatch(/summary\s*\{[^}]*font-weight:\s*500;/s);
   });
 
-  test("matches the shared renderer token vocabulary", () => {
-    const androidTokens = themeTokens(androidCss);
-    const desktopTokens = themeTokens(desktopThemeCss);
-    for (const token of sharedBaseTokens) {
-      expect(androidTokens[token]).toBeDefined();
-      expect(desktopTokens[token]).toBeDefined();
-    }
-    expect(androidTokens).toMatchSnapshot();
-  });
+  test.each([
+    ["light", "values"],
+    ["dark", "values-night"],
+  ])(
+    "matches the %s canvas and header across native and web surfaces",
+    async (appearance, resourceDir) => {
+      const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+      const colors = await Bun.file(
+        new URL(`../android/app/src/main/res/${resourceDir}/colors.xml`, import.meta.url),
+      ).text();
+      const canvas = colors.match(/<color name="overseer_canvas">(#[a-f0-9]{6})<\/color>/)?.[1];
+      expect(canvas).toBeDefined();
+      const [light, dark] = String(theme).split("@media (prefers-color-scheme: dark)");
+      expect(appearance === "dark" ? dark : light).toContain(`--t3-screen: ${canvas};`);
+      const header = colors.match(/<color name="overseer_header">(#[a-f0-9]{6})<\/color>/)?.[1];
+      expect(header).toBeDefined();
+      expect(html).toContain(`media="(prefers-color-scheme: ${appearance})" content="${header}"`);
+    },
+  );
 
   test("keeps touch controls and compact layout fallbacks", () => {
     expect(androidCss).toContain("min-height: 2.75rem");
-    expect(androidCss).toContain("outline: 3px solid var(--color-accent)");
+    expect(androidCss).toContain("outline: 3px solid var(--t3-focus)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
   });
 
-  test("enhances every provider select with the shared shadcn control", async () => {
+  test("keeps the new-session provider picker in Settings", async () => {
     const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(html).toContain('<select id="new-provider">');
+    expect(html.match(/<details id="settings-panel"[\s\S]*?<\/details>/)?.[0]).toContain(
+      '<select id="new-provider">',
+    );
+    expect(html.match(/<section id="voice"[\s\S]*?<\/section>/)?.[0]).not.toContain("new-provider");
     expect(source).toContain('from "@overseer/ui/select-enhancer"');
     expect(source).toContain("enhanceNativeSelects(document)");
     expect(androidCss).not.toContain("appearance: none");

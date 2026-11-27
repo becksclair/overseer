@@ -2,11 +2,24 @@
 // overseerd, the Gemini host, and the IPC the renderer calls. This file is not type-checked; new
 // logic belongs in the checked TypeScript modules it imports.
 // @ts-nocheck
-import { app, BrowserWindow, dialog, ipcMain, session, systemPreferences } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  protocol,
+  session,
+  shell,
+  systemPreferences,
+} from "electron";
+import { registerChatAssets } from "./chat-assets.ts";
+import { createGithubPreviewLookup } from "./github-preview.ts";
 import { createReadStream, readFileSync } from "node:fs";
 import os from "node:os";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
 import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
 import { DesktopGeminiCoordinator, GeminiContextSnapshotStage } from "./gemini-main-coordinator.ts";
@@ -43,12 +56,18 @@ import {
 // from a shell that happened to export one.
 delete process.env.OPENAI_API_KEY;
 
+protocol.registerSchemesAsPrivileged([
+  { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
+]);
+
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 const fieldTrials = app.commandLine.getSwitchValue("force-fieldtrials");
 const warpTrials = withWebRtcWarpTrials(fieldTrials);
 if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
 const controlSockets = new Map();
+// Browsing history disconnects the control socket after replay. Its media stays readable.
+let displayedSessionId;
 const geminiContextStage = new GeminiContextSnapshotStage();
 
 function settlePending(record, result) {
@@ -146,7 +165,7 @@ async function captureConversationDesignQa(window) {
   await window.webContents.executeJavaScript(`(() => {
     const drawerRect = document.querySelector('#chat-drawer').getBoundingClientRect();
     const gripRect = document.querySelector('.chat-drawer__grip').getBoundingClientRect();
-    const firstEntryRect = document.querySelector('.entry').getBoundingClientRect();
+    const firstEntryRect = document.querySelector('.chat-row').getBoundingClientRect();
     window.__overseerHandleGeometry = {
       top: gripRect.top - drawerRect.top,
       bottom: firstEntryRect.top - gripRect.bottom,
@@ -161,14 +180,20 @@ async function captureConversationDesignQa(window) {
           ...base,
           eventId: `overflow-${index}`,
           sequence: 5 + index,
-          type: "TaskProgress",
-          payload: { message: `Earlier progress update ${index + 1}` },
+          type: "AssistantTurnFinal",
+          payload: {
+            turnId: `overflow-turn-${index}`,
+            text: `Earlier reply ${index + 1}. A reader can scroll back to this answer while later work arrives.`,
+          },
         },
       }),
     );
   await new Promise((resolve) => setTimeout(resolve, 50));
   const beforeAppend = await window.webContents.executeJavaScript(`(() => {
     const timeline = document.querySelector('#timeline');
+    document.querySelector('#jump-latest').click();
+    // Exercise the ordering where the next reply reaches React before the scroll listener.
+    timeline.addEventListener('scroll', event => event.stopImmediatePropagation(), { capture: true, once: true });
     timeline.scrollTop = 0;
     return { top: timeline.scrollTop, scrollHeight: timeline.scrollHeight, clientHeight: timeline.clientHeight };
   })()`);
@@ -238,6 +263,10 @@ async function captureConversationDesignQa(window) {
     };
   })()`);
   console.log(JSON.stringify({ output, chatOutput, width, height, interactions }));
+  if (!interactions.preserved || !interactions.jumped)
+    throw new Error(
+      "Chat drawer lost its reading position or failed to return to the latest reply",
+    );
   app.quit();
 }
 
@@ -375,6 +404,11 @@ async function controlHttpRequest(endpointPath, options = {}) {
   return { available: true, body };
 }
 
+// Match the renderer canvas while its stylesheet loads.
+function canvasColor() {
+  return nativeTheme.shouldUseDarkColors ? "#171018" : "#f2e1f4";
+}
+
 function createWindow() {
   const appPath = app.getAppPath();
   const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
@@ -386,7 +420,17 @@ function createWindow() {
     height: 720,
     minWidth: 420,
     minHeight: 600,
-    backgroundColor: "#f5f2f8",
+    ...(process.platform === "darwin"
+      ? {
+          titleBarStyle: "hiddenInset",
+          titleBarOverlay: true,
+          trafficLightPosition: { x: 16, y: 19 },
+        }
+      : {
+          titleBarStyle: "hidden",
+          titleBarOverlay: { color: "#00000000", symbolColor: "#ffffff", height: 52 },
+        }),
+    backgroundColor: canvasColor(),
     icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "preload.cjs"),
@@ -395,8 +439,20 @@ function createWindow() {
       sandbox: true,
     },
   });
+  const updateCanvasColor = () => window.setBackgroundColor(canvasColor());
+  const rendererPage = developmentUrl ?? pathToFileURL(path.join(sourceRoot, "renderer.html")).href;
+  const githubPreview = createGithubPreviewLookup();
+  window.webContents.ipc.handle("github-preview", (event, href) => {
+    const frame = event.senderFrame;
+    if (frame !== window.webContents.mainFrame || frame.url.split(/[?#]/, 1)[0] !== rendererPage)
+      return null;
+    return githubPreview(href);
+  });
+  nativeTheme.on("updated", updateCanvasColor);
+  window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
   const allowClose = installCloseToTray(app, window);
   installMacReleaseUpdater(window, allowClose);
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(window.webContents.id, webContents?.id, permission, requestingOrigin),
   );
@@ -559,6 +615,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       typeof message.sessionId === "string" &&
       Number.isInteger(message.connectionEpoch)
     ) {
+      displayedSessionId = message.sessionId;
       record.identity = {
         sessionId: message.sessionId,
         connectionEpoch: message.connectionEpoch,
@@ -712,6 +769,12 @@ ipcMain.handle("voice-provider", async () => {
 });
 ipcMain.handle("service-health", () => controlHealth());
 
+ipcMain.handle("open-chat-link", (event, value) => {
+  if (event.senderFrame !== event.sender.mainFrame || typeof value !== "string") return;
+  const url = new URL(value);
+  if (["https:", "http:", "mailto:"].includes(url.protocol)) return shell.openExternal(url.href);
+});
+
 ipcMain.handle("attachments-pick", async (event, request) => {
   const record = controlSockets.get(event.sender.id);
   if (
@@ -825,7 +888,23 @@ ipcMain.handle("gemini-close", (event) => {
   return { closed: true };
 });
 
-ipcMain.handle("settings-capabilities", () => controlHttpRequest("/v1/settings/capabilities"));
+ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: unknown) =>
+  controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/operator-model`,
+    choice === undefined
+      ? undefined
+      : {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(choice),
+        },
+  ),
+);
+ipcMain.handle("settings-capabilities", (_event, search?: string) =>
+  controlHttpRequest(
+    "/v1/settings/capabilities" + (search ? `?search=${encodeURIComponent(search)}` : ""),
+  ),
+);
 ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/defaults"));
 ipcMain.handle("settings-defaults-patch", (_event, body) =>
   controlHttpRequest("/v1/settings/defaults", {
@@ -975,5 +1054,8 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
   return { available: true, answerSdp };
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+  createWindow();
+});
 app.on("window-all-closed", () => app.quit());

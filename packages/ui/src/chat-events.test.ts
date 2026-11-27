@@ -1,0 +1,141 @@
+import { expect, test } from "bun:test";
+import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
+import { createChatProjection } from "./chat-events";
+
+function event(type: EventEnvelope["type"], payload: unknown, id = type as string): EventEnvelope {
+  return eventEnvelopeSchema.parse({
+    protocolVersion: 1,
+    provider: "openai",
+    sessionId: "session",
+    taskId: "task",
+    connectionEpoch: 1,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    sequence: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    eventId: id,
+    type,
+    payload,
+  });
+}
+
+test("projects Kate's inline display once while preserving the separate spoken final", () => {
+  const asset = { id: "chart", title: "Chart", kind: "html", mime: "text/html" } as const;
+  const events = [
+    event("TaskAccepted", { title: "Show the chart" }),
+    event("TaskDisplay", { text: "By month", assets: [asset] }),
+    {
+      ...event("AssistantTurnFinal", { text: "Sales rose.", turnId: "turn", displayed: true }),
+      taskId: undefined,
+    },
+    event("TaskCompleted", { summary: "Sales rose." }),
+  ];
+  const feed = createChatProjection();
+  const rows = events.flatMap(feed.rows);
+  expect(rows.map(({ role, text }) => [role, text])).toEqual([
+    ["activity", "Started working"],
+    ["assistant", "By month"],
+    ["activity", "Completed"],
+  ]);
+  expect(rows[1]?.assets).toEqual([asset]);
+  feed.clear();
+  expect(events.flatMap(feed.rows)).toEqual(rows);
+});
+
+test("preserves independent completion text and suppresses accumulated replies already shown", () => {
+  for (const [summary, expected] of [
+    ["First\n\nSecond", "Completed"],
+    ["Final outcome", "Final outcome"],
+  ]) {
+    const feed = createChatProjection();
+    feed.rows(event("TaskAccepted", { title: "Investigate" }));
+    for (const text of ["First", "Second"])
+      feed.rows({
+        ...event("AssistantTurnFinal", { text, turnId: text }, text),
+        taskId: undefined,
+      });
+    expect(feed.rows(event("TaskCompleted", { summary }))[0]?.text).toBe(expected);
+  }
+});
+
+test("associates taskless operator replies only with the current task", () => {
+  const feed = createChatProjection();
+  const reply = {
+    ...event("AssistantTurnFinal", { text: "Done", turnId: "turn" }),
+    taskId: undefined,
+  };
+  const accept = event("TaskAccepted", { title: "Investigate" });
+  feed.rows(accept);
+  expect(feed.rows({ ...reply, source: "openai" })[0]?.taskId).toBeUndefined();
+  expect(feed.rows(reply)[0]?.taskId).toBe("task");
+  for (const terminal of [
+    event("TaskCompleted", { summary: "Done" }),
+    event("TaskCancelled", { reason: "Stopped" }),
+    event("TaskFailed", { code: "operator_failed", message: "Failed", retryable: false }),
+  ]) {
+    feed.rows(accept);
+    feed.rows(terminal);
+    expect(feed.rows(reply)[0]?.taskId).toBeUndefined();
+  }
+  feed.rows(accept);
+  feed.clear();
+  expect(feed.rows(reply)[0]?.taskId).toBeUndefined();
+});
+
+test("running work and its final details update the same row during replay", () => {
+  const feed = createChatProjection();
+  const running = feed.rows(
+    event("TaskProgress", { itemId: "build", message: "Running build" }, "start"),
+  )[0]!;
+  const final = feed.rows(
+    event(
+      "TaskProgress",
+      { itemId: "build", message: "Build", detail: { kind: "command", text: "$ make\nDone" } },
+      "end",
+    ),
+  )[0]!;
+  expect(final.id).toBe(running.id);
+  expect(final.detail?.text).toBe("$ make\nDone");
+});
+
+test("replays one card per subagent and stops live elapsed time when its parent ends", () => {
+  const feed = createChatProjection();
+  const child = {
+    id: "child",
+    title: "Inspect the renderer",
+    provider: "codex",
+    model: "gpt-6.2-astra",
+    reasoningEffort: "xhigh",
+    startedAt: "2025-12-31T23:59:18.000Z",
+  };
+  const progress = (status: string) =>
+    event(
+      "TaskProgress",
+      {
+        message: "Inspecting",
+        itemId: "subagent:child",
+        subagent: {
+          ...child,
+          status,
+          ...(status === "completed" ? { endedAt: "2026-01-01T00:00:00.000Z" } : {}),
+        },
+      },
+      status,
+    );
+  const first = feed.rows(progress("running"))[0]!;
+  expect(first.subagent?.title).toBe(child.title);
+  expect(first.createdAt).toBe("2026-01-01T00:00:00.000Z");
+  const cancelled = feed.rows(event("TaskCancelled", { reason: "Stopped" }));
+  expect(cancelled[0]).toMatchObject({
+    id: first.id,
+    parentEnded: true,
+    subagent: { status: "running" },
+  });
+  feed.clear();
+  expect(feed.rows(progress("running"))[0]).toEqual(first);
+  expect(feed.rows(progress("completed"))[0]).toMatchObject({
+    id: first.id,
+    subagent: { status: "completed", endedAt: "2026-01-01T00:00:00.000Z" },
+  });
+  expect(feed.rows(event("TaskCompleted", { summary: "Done" }))).toHaveLength(1);
+});

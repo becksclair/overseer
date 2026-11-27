@@ -66,7 +66,22 @@ function fakeT3() {
         return { threadId: thread.threadId, projectId: thread.projectId };
       case "t3_thread_read": {
         if (args.view !== "activity") return { thread, items: [] };
-        if (args.itemId) return { thread, items: [] };
+        const textPage = (item: Item) => {
+          const offset = args.textOffset ?? 0;
+          const end = offset + (args.maxCharsPerItem ?? Infinity);
+          if (!item.text || (offset === 0 && item.text.length <= end)) return item;
+          return {
+            ...item,
+            text: item.text.slice(offset, end),
+            textTruncated: item.text.length > end,
+            nextTextOffset: item.text.length > end ? end : null,
+          };
+        };
+        if (args.itemId)
+          return {
+            thread,
+            items: items.filter((item) => item.itemId === args.itemId).map(textPage),
+          };
         if (args.afterPosition === undefined) {
           const older =
             args.beforePosition === undefined
@@ -83,7 +98,10 @@ function fakeT3() {
         const after = items.filter((item) => item.position > args.afterPosition);
         return {
           thread,
-          items: after,
+          recentRuns: thread.latestRunId
+            ? [{ runId: thread.latestRunId, requestedAt: "2026-01-01T00:00:00.000Z" }]
+            : [],
+          items: after.map(textPage),
           nextPosition: after.at(-1)?.position ?? null,
           hasMore: false,
         };
@@ -298,6 +316,48 @@ describe("T3OperatorManager", () => {
     expect(t3.thread.settled).toBe(true);
   });
 
+  test("changes only the chosen model and effort on the bound T3 thread", async () => {
+    const t3 = setup();
+    const existing = { ...MODEL, options: [{ id: "serviceTier", value: "priority" }] };
+    const chosen = { instanceId: "codex", model: "gpt-6.1-terra", effort: "low" };
+    const next = {
+      ...existing,
+      options: [...existing.options, { id: "reasoningEffort", value: "low" }],
+    };
+    t3.override(
+      "t3_thread_configure",
+      () => ({ modelSelection: existing }),
+      (args) => {
+        expect(args).toEqual({ threadId: "thread-1", modelSelection: next });
+        return { sequence: 2 };
+      },
+      () => ({ modelSelection: next }),
+    );
+    expect(await t3.manager().threadModel("thread-1", chosen)).toEqual(chosen);
+    t3.override("t3_thread_configure", () => ({ modelSelection: next }));
+    await expect(
+      t3.manager().threadModel("thread-1", { ...chosen, effort: "unsupported" }),
+    ).rejects.toThrow("Unsupported reasoning effort");
+  });
+
+  test("returns the acknowledged model choice when the subsequent read fails", async () => {
+    const t3 = setup();
+    const chosen = { instanceId: "codex", model: MODEL.model, effort: "low" };
+    t3.override(
+      "t3_thread_configure",
+      () => ({ modelSelection: MODEL }),
+      (args) => {
+        expect(args.modelSelection).toEqual({
+          ...MODEL,
+          options: [{ id: "reasoningEffort", value: "low" }],
+        });
+        return { sequence: 2 };
+      },
+      unavailable,
+    );
+    expect(await t3.manager().threadModel(target.threadId, chosen)).toEqual(chosen);
+  });
+
   test("catalog drops disabled providers", async () => {
     const t3 = setup();
     const catalog = await t3.manager().catalog();
@@ -306,6 +366,60 @@ describe("T3OperatorManager", () => {
       id: "gpt-6.1-terra",
       label: "gpt-6.1-terra",
       options: [{ id: "reasoningEffort", values: ["low"] }],
+    });
+  });
+
+  test("searches a truncated catalog before applying the exact provider instance and model", async () => {
+    const t3 = setup();
+    const wantedModel = { instanceId: "work-pi", model: "labs/special" };
+    const provider = {
+      providerInstanceId: wantedModel.instanceId,
+      driverKind: "pi",
+      displayName: "Work",
+    };
+    const shortlist = { providers: [{ ...provider, models: [], omittedModels: 1 }] };
+    const results = {
+      providers: [
+        { ...provider, providerInstanceId: "other-pi", models: [{ id: wantedModel.model }] },
+        {
+          ...provider,
+          models: [
+            { id: wantedModel.model, options: [{ id: "reasoningEffort", values: ["high"] }] },
+          ],
+        },
+      ],
+    };
+    t3.override(
+      "orchestrator_capabilities",
+      () => shortlist,
+      () => shortlist,
+      () => results,
+    );
+    const manager = t3.manager();
+    expect((await manager.catalog()).providers).toEqual([
+      {
+        instanceId: "work-pi",
+        displayName: "Work",
+        driverKind: "pi",
+        models: [],
+        omittedModels: 1,
+      },
+    ]);
+    const selection = { ...wantedModel, options: [{ id: "reasoningEffort", value: "high" }] };
+    t3.override(
+      "t3_thread_configure",
+      () => ({ modelSelection: MODEL }),
+      () => ({ sequence: 2 }),
+      () => ({ modelSelection: selection }),
+    );
+    const choice = { ...wantedModel, effort: "high" };
+    expect(await manager.threadModel("thread-1", choice)).toEqual(choice);
+    expect(
+      t3.calls.filter((call) => call.tool === "orchestrator_capabilities").map((c) => c.args),
+    ).toEqual([{}, {}, { search: wantedModel.model }]);
+    expect(t3.calls.find((call) => call.args.modelSelection)?.args).toEqual({
+      threadId: "thread-1",
+      modelSelection: selection,
     });
   });
 });
@@ -405,6 +519,291 @@ describe("T3Operator.events", () => {
     const text = seen.find((event) => event.kind === "assistant-text");
     expect(text && "text" in text ? text.text : undefined).toBe("final answer");
     expect(new Set(seen.map((event) => event.eventId)).size).toBe(seen.length);
+  });
+
+  test("revisits running display tools, emits a single visual and completes a display-only turn", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-chart");
+    const pending = t3.item("run-chart", "dynamic_tool", "running");
+    const seen = await collect(events, (rows) => rows.some((row) => row.kind === "progress"));
+    pending.status = "completed";
+    pending.text = JSON.stringify({
+      toolName: "t3-code.html_render",
+      output: {
+        htmlRender: { attachmentId: "chart", title: "Chart", height: 240 },
+      },
+    });
+    t3.finishRun();
+    seen.push(...(await collect(events, (rows) => rows.some((row) => row.kind === "completed"))));
+    abort.abort();
+    expect(seen.map((row) => row.kind)).toEqual([
+      "progress",
+      "display",
+      "assistant-text",
+      "completed",
+    ]);
+    expect(seen[1]).toMatchObject({ assets: [{ type: "t3-attachment", id: "chart" }] });
+    expect(seen[2]).toMatchObject({ displayed: true, displayEventIds: [seen[1]!.eventId] });
+  });
+
+  test("a rich-only final identifies its required display", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-file");
+    t3.item("run-file", "assistant_message", "completed", "![Chart](chart.png)");
+    t3.finishRun();
+    const seen = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    expect(seen[1]).toMatchObject({
+      kind: "assistant-text",
+      text: "The result is in the chat.",
+      displayEventIds: [seen[0]!.eventId],
+    });
+  });
+
+  test("displays a media result after a long tool input", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-image");
+    const base64 = "YWJj".repeat(20_000);
+    const tool = t3.item(
+      "run-image",
+      "dynamic_tool",
+      "completed",
+      JSON.stringify({
+        toolName: "media.generate",
+        input: "x".repeat(21_000),
+        output: [{ type: "image", mimeType: "image/png", data: base64 }],
+      }),
+    );
+    t3.finishRun();
+    const seen = await collect(events, (rows) =>
+      rows.some((row) => row.kind === "completed" || row.kind === "failed"),
+    );
+    abort.abort();
+    expect(seen[0]).toMatchObject({ kind: "display", assets: [{ type: "bytes", base64 }] });
+    expect(
+      t3.calls
+        .filter((call) => call.args.itemId === tool.itemId)
+        .map((call) => call.args.textOffset),
+    ).toEqual([20_000, 40_000, 60_000, 80_000, 100_000]);
+    expect(seen.at(-1)?.kind).toBe("completed");
+  });
+
+  test("examines at most four pages of an unrecognized tool without a media marker", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-log");
+    const tool = t3.item(
+      "run-log",
+      "dynamic_tool",
+      "completed",
+      JSON.stringify({
+        toolName: "read_log",
+        output: "x".repeat(150_000),
+      }),
+    );
+    t3.item("run-log", "assistant_message", "completed", "Done.");
+    t3.finishRun();
+    const seen = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    expect(seen.map((row) => row.kind)).toEqual(["progress", "assistant-text", "completed"]);
+    expect(
+      t3.calls
+        .filter((call) => call.args.itemId === tool.itemId)
+        .map((call) => call.args.textOffset),
+    ).toEqual([20_000, 40_000, 60_000]);
+  });
+
+  test("a persistent display continuation error allows a later reply and completion through", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-chart");
+    const tool = t3.item(
+      "run-chart",
+      "dynamic_tool",
+      "completed",
+      JSON.stringify({
+        toolName: "t3-code.html_render",
+        input: "x".repeat(21_000),
+        output: { htmlRender: { attachmentId: "chart", height: 200, title: "Chart" } },
+      }),
+    );
+    t3.item("run-chart", "assistant_message", "completed", "The totals agree.");
+    t3.finishRun();
+    const failContinuation: Override = (args) =>
+      args.itemId === tool.itemId ? unavailable() : undefined;
+    t3.override("t3_thread_read", ...Array<Override>(20).fill(failContinuation));
+    try {
+      const seen = await collect(
+        events,
+        (rows) => rows.some((row) => row.kind === "completed"),
+        600,
+      );
+      expect(seen.find((row) => row.kind === "assistant-text")).toMatchObject({
+        text: "The totals agree.",
+      });
+      expect(seen.some((row) => row.kind === "display")).toBe(false);
+      const reads = t3.calls.filter((call) => call.args.itemId === tool.itemId).length;
+      expect(reads).toBeGreaterThan(1);
+      expect(reads).toBeLessThan(8);
+    } finally {
+      abort.abort();
+    }
+  });
+
+  test.each(["assistant_message", "dynamic_tool"])(
+    "earlier %s does not complete a newer empty run",
+    async (type) => {
+      const t3 = setup();
+      const operator = await t3.manager().bind(target);
+      const abort = new AbortController();
+      const events = await operator.events(abort.signal);
+      t3.startRun("run-old");
+      const text =
+        type === "assistant_message"
+          ? "An earlier reply"
+          : JSON.stringify({
+              toolName: "send_to_user",
+              output: { sentMessage: "An earlier display" },
+            });
+      t3.item("run-old", type, "completed", text);
+      await collect(events, (rows) =>
+        rows.some((row) => row.kind === "assistant-text" || row.kind === "display"),
+      );
+      t3.startRun("run-new");
+      t3.finishRun();
+      const seen = await collect(events, (rows) =>
+        rows.some((row) => row.kind === "completed" || row.kind === "failed"),
+      );
+      abort.abort();
+      expect(seen).toMatchObject([
+        { kind: "failed", message: "The operator finished without a reply" },
+      ]);
+    },
+  );
+
+  test("replaces a running command with bounded public work detail when it settles", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-work");
+    const command = t3.item("run-work", "command_execution", "running", "$ make");
+    const started = await collect(events, (rows) => rows.some((row) => row.kind === "progress"));
+    command.text = "$ make\n" + "output".repeat(2000);
+    command.status = "completed";
+    t3.item("run-work", "assistant_message", "completed", "Compiled.");
+    t3.finishRun();
+    const finished = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    const detail = finished.find((row) => row.kind === "progress");
+    expect(started[0]).toMatchObject({ kind: "progress", itemId: command.itemId });
+    expect(detail).toMatchObject({ itemId: command.itemId, detail: { kind: "command" } });
+    expect(detail?.detail?.text.length).toBeLessThanOrEqual(8192);
+    expect(detail?.detail?.text.endsWith("…")).toBe(true);
+  });
+
+  test("publishes a native subagent and its terminal snapshot without exposing command output", async () => {
+    const t3 = setup();
+    const abort = new AbortController();
+    const operator = await t3.manager().bind(target);
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-agent");
+    const startedAt = "2026-01-01T00:00:02.000Z";
+    const runningAt = "2026-01-01T00:00:04.000Z";
+    const endedAt = "2026-01-01T00:00:09.000Z";
+    const item = Object.assign(
+      t3.item("run-agent", "subagent", "running", "/bin/zsh -lc a-command"),
+      {
+        title: "/root/desktopproof",
+        subagentId: "node:desktop",
+        updatedAt: runningAt,
+      },
+    );
+    const child = {
+      threadId: "child",
+      projectId: PROJECT,
+      parentThreadId: target.threadId,
+      relationshipToParent: "subagent",
+      createdAt: startedAt,
+      title: item.title,
+      providerInstanceId: "codex",
+      model: "gpt-6.2-astra",
+    };
+    t3.override("t3_thread_list", () => ({
+      threads: [{ ...child, threadId: "other", parentThreadId: "another-parent" }, child],
+      nextCursor: null,
+    }));
+    t3.override("t3_thread_configure", () => ({
+      modelSelection: {
+        instanceId: "codex",
+        model: child.model,
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+      },
+    }));
+    const [started] = await collect(events, (rows) => rows.length > 0);
+    const shared = {
+      id: item.subagentId,
+      title: item.title,
+      startedAt,
+      model: child.model,
+      provider: "codex",
+      reasoningEffort: "xhigh",
+    };
+    expect(started).toMatchObject({
+      kind: "progress",
+      itemId: item.itemId,
+      text: item.title,
+      subagent: { ...shared, status: "running" },
+    });
+    item.status = "completed";
+    item.updatedAt = endedAt;
+    t3.item("run-agent", "assistant_message", "completed", "Verified.");
+    t3.finishRun();
+    const tail = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    expect(tail.filter((row) => row.kind === "progress")).toMatchObject([
+      { itemId: item.itemId, subagent: { ...shared, status: "completed", endedAt } },
+    ]);
+    expect(JSON.stringify([started, ...tail])).not.toContain("a-command");
+    expect(t3.calls.filter((call) => call.tool === "t3_thread_configure")).toEqual([
+      { tool: "t3_thread_configure", args: { threadId: "child" } },
+    ]);
+  });
+
+  test("a settled tool without display content is paged once while earlier work holds the cursor", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-long");
+    t3.item("run-long", "command_execution", "running", "$ make");
+    const tool = t3.item(
+      "run-long",
+      "dynamic_tool",
+      "completed",
+      '{"toolName":"execute","output":"' + "x".repeat(100),
+    );
+    Object.assign(tool, { textTruncated: true, nextTextOffset: 100 });
+    await collect(events, (rows) => rows.filter((row) => row.kind === "progress").length >= 2);
+    await collect(events, () => false, 200).catch(() => {});
+    abort.abort();
+    const pages = t3.calls.filter(
+      (call) => call.tool === "t3_thread_read" && call.args.itemId === tool.itemId,
+    );
+    expect(pages).toHaveLength(1);
   });
 
   test("does not complete while background work is pending", async () => {
@@ -531,7 +930,10 @@ describe("T3Operator.events", () => {
     // Running thread: the interrupted run is the terminal event.
     t3.startRun("run-1");
     await Bun.sleep(20);
-    await operator.dispatch({ kind: "abort", commandId: "a2" });
+    await operator.dispatch({ kind: "abort", commandId: "a2", stopThread: true });
+    expect(
+      t3.calls.filter((call) => call.tool === "t3_thread_interrupt").map((call) => call.args.stop),
+    ).toEqual([undefined, true]);
     t3.finishRun("interrupted");
     const running = await collect(events, (all) => all.length >= 1);
     expect(running[0]).toMatchObject({ kind: "cancelled", eventId: "run-1:cancelled" });

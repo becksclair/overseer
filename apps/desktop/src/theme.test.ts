@@ -2,18 +2,8 @@ import { describe, expect, test } from "bun:test";
 import ambientCss from "./ambient-app.css" with { type: "text" };
 import css from "./desktop-app.css" with { type: "text" };
 
-function themeTokens(source: string) {
-  const tokens: Record<string, string> = {};
-  for (const match of source.matchAll(/^\s*(--(?:color|shadow|radius)-[\w-]+):\s*([^;]+);/gm)) {
-    const name = match[1];
-    const value = match[2];
-    if (name && value) tokens[name] = value.trim();
-  }
-  return tokens;
-}
-
-describe("desktop light theme", () => {
-  test("bundles Inter Variable and uses its medium weight by default", async () => {
+describe("desktop T3 Chat theme", () => {
+  test("uses T3 desktop system typography with locally bundled Inter", async () => {
     const appSource = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
     const shellSource = await Bun.file(new URL("./desktop-shell.tsx", import.meta.url)).text();
     const bubbleSource = await Bun.file(new URL("./bubble-app.ts", import.meta.url)).text();
@@ -24,7 +14,9 @@ describe("desktop light theme", () => {
     expect(appSource).toContain('import "@fontsource-variable/inter"');
     expect(shellSource).toContain('import "@fontsource-variable/inter"');
     expect(bubbleSource).toContain('import "@fontsource-variable/inter"');
-    expect(ambientCss).toContain("500 15px/1.5 Inter Variable");
+    const typography = await Bun.file(new URL("./typography.css", import.meta.url)).text();
+    expect(typography).toMatch(/-apple-system, BlinkMacSystemFont, "Inter Variable"/);
+    expect(ambientCss).toContain("400 15px/1.5 var(--t3-font-sans)");
     expect(css).toContain("font-weight: 500");
     expect(uiCss).toMatch(/\.ui-button\s*\{[^}]*font-weight:\s*500;/s);
     expect(uiCss).toMatch(/\.ui-menu-content\s*\{[^}]*font-weight:\s*500;/s);
@@ -32,8 +24,17 @@ describe("desktop light theme", () => {
     expect(bubbleCss).toMatch(/\.bubble-actions button\s*\{[^}]*font-weight:\s*500;/s);
   });
 
-  test("keeps the semantic token contract stable", () => {
-    expect(themeTokens(css)).toMatchSnapshot();
+  test("matches the native first paint to the shared canvas in both appearances", async () => {
+    const theme = await Bun.file(
+      new URL("../../../packages/ui/src/theme.css", import.meta.url),
+    ).text();
+    const main = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
+    const [light, dark] = [...theme.matchAll(/--t3-screen:\s*(#[\da-f]{6});/g)].map(
+      (match) => match[1],
+    );
+    expect(light).toBeDefined();
+    expect(dark).toBeDefined();
+    expect(main).toContain(`nativeTheme.shouldUseDarkColors ? "${dark}" : "${light}"`);
   });
 
   test("provides wide and compact settings layouts", () => {
@@ -84,7 +85,7 @@ describe("desktop light theme", () => {
     expect(ambientCss).toContain("--drawer-handle-height: 2rem");
     expect(ambientCss).toContain("transform: translateY(calc(100% - var(--drawer-handle-height)))");
     expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
-    expect(ambientCss).not.toContain("border-top: 1px solid rgb(var(--ui-border))");
+    expect(ambientCss).not.toContain("border-top: 1px solid var(--t3-border)");
     expect(ambientCss).toContain("#cancel-task:disabled");
     expect(ambientCss).toContain("--voice-orb-size: 260px !important;");
     expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*width:\s*260px;[^}]*height:\s*260px;/s);
@@ -97,16 +98,16 @@ describe("desktop light theme", () => {
 
   test("keeps keyboard focus indicators visible", () => {
     expect(css).toContain(":focus-visible");
-    expect(css).toContain("outline: 3px solid var(--color-accent)");
+    expect(css).toContain("outline: 3px solid var(--t3-focus)");
     expect(css).not.toContain("outline: none");
   });
 
   test("uses the accent treatment only for confirmed service availability", () => {
     expect(ambientCss).toMatch(
-      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*rgb\(var\(--ui-primary-foreground\)\);[^}]*background:\s*rgb\(var\(--ui-primary\)\);/s,
+      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*var\(--t3-primary-foreground\);[^}]*background:\s*var\(--t3-primary\);/s,
     );
     expect(css).toMatch(
-      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*white;[^}]*background:\s*var\(--color-accent\);/s,
+      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*var\(--t3-primary-foreground\);[^}]*background:\s*var\(--t3-primary\);/s,
     );
   });
 

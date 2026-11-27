@@ -1,10 +1,11 @@
-import type { EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
+import type { DisplayAsset, EventEnvelope, Provider, SessionOwner } from "@overseer/protocol";
 
 export type Turn = {
   id: string;
   role: "user" | "assistant";
   text: string;
   sequence: number;
+  assets?: DisplayAsset[];
 };
 
 export type TaskState = {
@@ -100,10 +101,20 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
       return next;
     case "UserTurnFinal":
     case "AssistantTurnFinal":
+      if (event.type === "AssistantTurnFinal" && event.payload.displayed) return next;
       next.turns.push({
         id: event.payload.turnId,
         role: event.type === "UserTurnFinal" ? "user" : "assistant",
         text: event.payload.text,
+        sequence: event.sequence,
+      });
+      return next;
+    case "TaskDisplay":
+      next.turns.push({
+        id: event.eventId,
+        role: "assistant",
+        text: event.payload.text,
+        assets: event.payload.assets,
         sequence: event.sequence,
       });
       return next;

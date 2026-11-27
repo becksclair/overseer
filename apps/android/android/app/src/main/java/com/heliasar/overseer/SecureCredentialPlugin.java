@@ -1,7 +1,9 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
@@ -10,6 +12,7 @@ import android.media.AudioRecordingConfiguration;
 import android.media.audiofx.AudioEffect;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,12 +23,15 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import androidx.annotation.NonNull;
+import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
+import com.google.mlkit.common.MlKitException;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
@@ -33,6 +39,7 @@ import com.google.mlkit.vision.barcode.common.Barcode;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
 import java.security.KeyStore;
@@ -56,6 +63,7 @@ import okhttp3.ResponseBody;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 @CapacitorPlugin(
@@ -83,6 +91,7 @@ public class SecureCredentialPlugin extends Plugin {
     private final OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
     private final OkHttpClient catalogHttp = http.newBuilder().retryOnConnectionFailure(true).build();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
+    private boolean choosingSaveLocation;
     private final OkHttpClient controlHttp = http.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
     private ConnectivityManager connectivity;
@@ -383,6 +392,125 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void uploadChatAttachment(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        String filename = call.getString("filename");
+        Integer epoch = call.getInt("connectionEpoch");
+        String encoded = call.getString("base64");
+        if (encoded == null || encoded.length() > ((10 * 1024 * 1024 + 2) / 3) * 4 ||
+                filename == null || filename.isBlank() || filename.length() > 255 || epoch == null) {
+            call.reject("Invalid attachment", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, () -> {
+            synchronized (this) {
+                if (!foreground || resume == null || !resume.sessionId.equals(sessionId) || resume.epoch != epoch)
+                    throw new IOException("Control session changed");
+            }
+            DeviceConfig device = config();
+            Request request = new Request.Builder()
+                .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/attachments"))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .header("X-Connection-Epoch", String.valueOf(epoch))
+                .header("X-Filename-Encoded", encodePathComponent(filename))
+                .post(RequestBody.create(Base64.decode(encoded, Base64.NO_WRAP), MediaType.get("application/octet-stream")))
+                .build();
+            try (Response response = http.newCall(request).execute()) {
+                if (!response.isSuccessful() || response.body() == null) throw new IOException("HTTP_" + response.code());
+                return new JSONObject(response.body().string());
+            }
+        });
+    }
+
+    private Response openChatAsset(String sessionId, String assetId, java.util.Map<String, String> headers) throws Exception {
+        synchronized (this) {
+            if (resume == null || !resume.sessionId.equals(sessionId)) throw new IOException("Session changed");
+        }
+        if (assetId == null || !assetId.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid asset");
+        DeviceConfig device = config();
+        Request.Builder request = new Request.Builder()
+            .url(endpoint(device, "/v1/sessions/" + encodePathComponent(sessionId) + "/assets/" + assetId))
+            .header("Authorization", "Bearer " + device.credential())
+            .header("X-Client-Id", "android:" + device.deviceId());
+        headers.forEach((key, value) -> { if (key.equalsIgnoreCase("Range")) request.header("Range", value); });
+        Response response = catalogHttp.newCall(request.build()).execute();
+        ResponseBody body = response.body();
+        if (!response.isSuccessful() || body == null || body.contentType() == null) {
+            response.close();
+            throw new IOException("HTTP_" + response.code());
+        }
+        return response;
+    }
+
+    @PluginMethod
+    public synchronized void saveChatAsset(PluginCall call) {
+        String filename = call.getString("filename");
+        if (filename == null || filename.isBlank() || choosingSaveLocation) {
+            call.reject("Cannot start file save");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(call.getString("mime", "application/octet-stream"))
+            .putExtra(Intent.EXTRA_TITLE, filename);
+        choosingSaveLocation = true;
+        try {
+            startActivityForResult(call, intent, "saveLocationChosen");
+        } catch (RuntimeException error) {
+            choosingSaveLocation = false;
+            call.reject("Unable to open the file picker");
+        }
+    }
+
+    @ActivityCallback
+    private synchronized void saveLocationChosen(PluginCall call, ActivityResult result) {
+        choosingSaveLocation = false;
+        if (call == null) return;
+        if (result.getResultCode() == Activity.RESULT_CANCELED) {
+            call.resolve();
+            return;
+        }
+        Uri destination = result.getData() == null ? null : result.getData().getData();
+        if (result.getResultCode() != Activity.RESULT_OK || destination == null || !"content".equals(destination.getScheme())) {
+            call.reject("Unable to save to the selected location");
+            return;
+        }
+        runHttp(call, () -> {
+            try (Response response = openChatAsset(call.getString("sessionId"), call.getString("assetId"), java.util.Map.of());
+                 OutputStream output = getContext().getContentResolver().openOutputStream(destination, "wt")) {
+                if (output == null) throw new IOException("Unable to open document");
+                InputStream input = response.body().byteStream();
+                byte[] buffer = new byte[8192];
+                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+            }
+            return new JSONObject();
+        });
+    }
+
+    android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
+            java.util.Map<String, String> headers, boolean isolated) throws Exception {
+        Response response = openChatAsset(sessionId, assetId, headers);
+        ResponseBody body = response.body();
+        String mime = body.contentType().type() + "/" + body.contentType().subtype();
+        if (!isolated && mime.equals("text/html")) {
+            response.close();
+            throw new IOException("Isolated frame unavailable");
+        }
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        for (String header : Set.of("Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition")) {
+            String value = response.header(header);
+            if (value != null) out.put(header, value);
+        }
+        out.put("Cache-Control", "no-store");
+        out.put("X-Content-Type-Options", "nosniff");
+        out.put("Referrer-Policy", "no-referrer");
+        out.put("Content-Security-Policy", response.header("Content-Security-Policy", "sandbox; default-src 'none'"));
+        return new android.webkit.WebResourceResponse(mime, mime.startsWith("text/") ? "UTF-8" : null,
+            response.code(), response.code() == 206 ? "Partial Content" : "OK", out, body.byteStream());
+    }
+
+    @PluginMethod
     public void scanEnrollment(PluginCall call) {
         GmsBarcodeScannerOptions options = new GmsBarcodeScannerOptions.Builder()
             .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
@@ -399,7 +527,15 @@ public class SecureCredentialPlugin extends Plugin {
                 enroll(call, payload);
             })
             .addOnCanceledListener(() -> call.reject("Enrollment cancelled", "CANCELLED"))
-            .addOnFailureListener(error -> call.reject("QR scan failed", "SCAN_FAILED", error));
+            .addOnFailureListener(error -> {
+                // System Back can close the Play services scanner without a result intent.
+                // ML Kit 16.1 reports INTERNAL for that exit as well as for internal errors.
+                if (error instanceof MlKitException scan && scan.getErrorCode() == MlKitException.INTERNAL) {
+                    call.reject("No QR code was read", "NO_SCAN_RESULT", error);
+                } else {
+                    call.reject("QR scan failed", "SCAN_FAILED", error);
+                }
+            });
     }
 
     private void enroll(PluginCall call, String payload) {
@@ -536,7 +672,37 @@ public class SecureCredentialPlugin extends Plugin {
         String encoded = encodePathComponent(deletionOperationId);
         runHttp(call, "/v1/history/deletion-operations/" + encoded + "/retry", "POST", new JSONObject());
     }
-    @PluginMethod public void getSettingsCapabilities(PluginCall call) { runHttp(call, "/v1/settings/capabilities", "GET", null); }
+    @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
+    @PluginMethod public void setOperatorModel(PluginCall call) { operatorModel(call, true); }
+
+    private void operatorModel(PluginCall call, boolean update) {
+        String sessionId = call.getString("sessionId");
+        if (sessionId == null || sessionId.isBlank()) {
+            call.reject("Session ID is required", "INVALID_ARGUMENT");
+            return;
+        }
+        String path = "/v1/sessions/" + encodePathComponent(sessionId) + "/operator-model";
+        if (!update) {
+            runHttp(call, path, "GET", null);
+            return;
+        }
+        try {
+            JSONObject selection = new JSONObject();
+            selection.put("instanceId", call.getString("instanceId"));
+            selection.put("model", call.getString("model"));
+            selection.put("effort", call.getString("effort"));
+            runHttp(call, path, "PATCH", selection);
+        } catch (JSONException error) {
+            call.reject("Invalid operator selection", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    @PluginMethod
+    public void getSettingsCapabilities(PluginCall call) {
+        String search = call.getString("search");
+        String query = search == null || search.isEmpty() ? "" : "?search=" + encodePathComponent(search);
+        runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
+    }
     @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
 
     @PluginMethod

@@ -39,6 +39,8 @@ interface Window {
       restart(): void;
       onState(listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void): void;
     };
+    openLink(url: string): Promise<void>;
+    githubPreview(href: string): Promise<import("@overseer/ui/chat").GithubPreview | null>;
     createCall(
       sdp: string,
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
@@ -82,7 +84,11 @@ interface Window {
       onEvent(listener: (message: string) => void): () => void;
     };
     settings: {
-      capabilities(): Promise<SettingsResponse>;
+      operatorModel(
+        sessionId: string,
+        choice?: import("@overseer/protocol").OperatorModelChoice,
+      ): Promise<SettingsResponse>;
+      capabilities(search?: string): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
     };

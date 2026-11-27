@@ -1,27 +1,12 @@
 :root {
-  color-scheme: light;
-  font:
-    500 16px/1.5 Inter Variable,
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    sans-serif;
-  --color-canvas: #f5f2f8;
-  --color-surface: rgba(255, 255, 255, 0.84);
-  --color-surface-solid: #fdfcfe;
-  --color-surface-muted: #f3f0f7;
-  --color-text: #2f2838;
-  --color-text-muted: #776f81;
-  --color-border: #ddd7e5;
-  --color-accent: #6658d8;
-  --color-accent-strong: #5147bb;
-  --shadow-panel: 0 18px 52px rgba(73, 57, 101, 0.1);
-  --shadow-control: 0 9px 24px rgba(82, 70, 163, 0.17);
+  --t3-font-sans: "DM Sans Variable", system-ui, sans-serif;
+  --t3-font-mono: monospace;
+  font: 400 16px/1.5 var(--t3-font-sans);
   --radius-panel: 1.35rem;
   --radius-control: 0.8rem;
   --audio-level: 0;
-  color: var(--color-text);
-  background: var(--color-canvas);
+  color: var(--t3-foreground);
+  background: var(--t3-screen);
 }
 * {
   box-sizing: border-box;
@@ -29,9 +14,7 @@
 body {
   margin: 0;
   min-height: 100vh;
-  background:
-    radial-gradient(circle at 50% 0, rgba(115, 101, 224, 0.18), transparent 26rem),
-    var(--color-canvas);
+  background: var(--t3-screen);
 }
 main {
   width: min(44rem, calc(100% - 1.5rem));
@@ -54,7 +37,7 @@ main {
 }
 .eyebrow {
   margin: 0;
-  color: var(--color-accent-strong);
+  color: var(--t3-primary-text);
   font-size: 0.7rem;
   font-weight: 800;
   letter-spacing: 0.14em;
@@ -74,21 +57,20 @@ p {
 }
 .status-pill {
   padding: 0.38rem 0.7rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 999px;
-  color: var(--color-text-muted);
-  background: var(--color-surface);
+  color: var(--t3-foreground-secondary);
+  background: var(--t3-card-translucent);
   font-size: 0.72rem;
   font-weight: 750;
 }
 .panel {
   margin-top: 0.85rem;
   padding: 1rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: var(--radius-panel);
-  background: var(--color-surface);
-  box-shadow: var(--shadow-panel);
-  backdrop-filter: blur(18px);
+  background: var(--t3-card-translucent);
+  box-shadow: 0 18px 52px var(--t3-drawer-shadow);
 }
 .enrollment {
   text-align: center;
@@ -97,7 +79,7 @@ p {
 .enrollment p {
   margin: 0.5rem auto 1.2rem;
   max-width: 24rem;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
 }
 button,
 input,
@@ -106,11 +88,11 @@ select {
   font: inherit;
 }
 button {
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 999px;
   padding: 0.62rem 1rem;
-  color: var(--color-text);
-  background: var(--color-surface-solid);
+  color: var(--t3-foreground);
+  background: var(--t3-card-alt);
   font-size: 0.8rem;
   font-weight: 500;
 }
@@ -121,17 +103,16 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 summary:focus-visible {
-  outline: 3px solid var(--color-accent);
+  outline: 3px solid var(--t3-focus);
   outline-offset: 2px;
 }
 .button--primary {
   border-color: transparent;
-  color: white;
-  background: linear-gradient(135deg, #7468e5, var(--color-accent));
-  box-shadow: var(--shadow-control);
+  color: var(--t3-primary-foreground);
+  background: var(--t3-primary);
 }
 .danger {
-  color: #9a2740;
+  color: var(--t3-danger-foreground);
 }
 .voice-stage {
   display: grid;
@@ -142,7 +123,7 @@ summary:focus-visible {
 
 .work-status {
   margin: -0.35rem 0 0;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.85rem;
   font-weight: 650;
   letter-spacing: 0.025em;
@@ -189,7 +170,7 @@ summary:focus-visible {
 }
 #activity {
   margin: 0;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.8rem;
   font-weight: 700;
 }
@@ -200,14 +181,14 @@ summary:focus-visible {
   gap: 0.45rem;
 }
 .section-heading p {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.72rem;
 }
 .session-list {
   display: grid;
   gap: 0.45rem;
   margin-top: 0.8rem;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.8rem;
 }
 .session-row {
@@ -222,12 +203,12 @@ summary:focus-visible {
   display: grid;
   gap: 0.4rem;
   padding: 0.45rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: calc(var(--radius-control) + 0.2rem);
-  background: rgba(255, 255, 255, 0.45);
+  background: var(--t3-card-translucent);
 }
 .session-item[data-selected="true"] {
-  border-color: var(--color-accent);
+  border-color: var(--t3-focus);
 }
 .session-item .session-row {
   border: 0;
@@ -238,12 +219,12 @@ summary:focus-visible {
   padding: 0.4rem 0.75rem;
 }
 .session-row span {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.72rem;
 }
 .session-lifecycle-status {
   min-height: 1.2rem;
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
   font-size: 0.75rem;
 }
 .conversation {
@@ -253,49 +234,14 @@ summary:focus-visible {
   gap: 0.55rem;
   margin-top: 0.75rem;
 }
-.message {
-  padding: 0.7rem 0.8rem;
-  border-radius: 1rem;
-  background: var(--color-surface-muted);
-}
-.message.assistant {
-  background: rgba(102, 88, 216, 0.09);
-}
-.message.operator {
-  border-left: 3px solid var(--color-accent);
-}
-.message.error {
-  color: #9a2740;
-}
-.message strong {
-  font-size: 0.7rem;
-  color: var(--color-text-muted);
-}
-.message p {
-  white-space: pre-wrap;
-}
-.task-form {
-  margin-top: 0.9rem;
-}
-.task-form label {
-  display: block;
-  margin-bottom: 0.35rem;
-  font-size: 0.75rem;
-  font-weight: 500;
-}
-.task-form > div {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 0.45rem;
-}
 input,
 select {
   width: 100%;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: var(--radius-control);
   padding: 0 0.75rem;
-  color: var(--color-text);
-  background: var(--color-surface-solid);
+  color: var(--t3-foreground);
+  background: var(--t3-input);
 }
 .action-card > div {
   display: flex;
@@ -307,7 +253,7 @@ fieldset {
   display: grid;
   gap: 0.45rem;
   margin: 0.8rem 0;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--t3-border);
   border-radius: 1rem;
 }
 fieldset label {
@@ -320,7 +266,7 @@ fieldset label {
   gap: 0.1rem;
 }
 .question-option small {
-  color: var(--color-text-muted);
+  color: var(--t3-foreground-secondary);
 }
 fieldset input[type="radio"],
 fieldset input[type="checkbox"] {
@@ -341,12 +287,6 @@ summary {
   gap: 0.3rem;
   font-size: 0.75rem;
   font-weight: 500;
-}
-#result {
-  min-height: 1.3rem;
-  color: var(--color-text-muted);
-  font-size: 0.75rem;
-  text-align: center;
 }
 [hidden] {
   display: none !important;
@@ -379,15 +319,4 @@ summary {
   *::before {
     animation: none !important;
   }
-}
-.provider-choice {
-  display: grid;
-  gap: 0.35rem;
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-.provider-choice select {
-  min-height: 2.5rem;
-  border-radius: 0.75rem;
-  padding: 0 0.75rem;
 }

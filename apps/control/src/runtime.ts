@@ -12,12 +12,14 @@ import {
   type CoordinatorWorkerReport,
   type ContextSnapshot,
   type EventEnvelope,
+  type DisplayAsset,
   type GeminiControlClientMessage,
   type GeminiControlServerMessage,
   type VoiceSettings,
 } from "@overseer/protocol";
 import type {
   OperatorAction,
+  OperatorAssetSource,
   OperatorContract,
   OperatorEvent,
   OperatorManagerContract,
@@ -26,7 +28,7 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { idleAbortEventId, T3McpError } from "@overseer/t3-operator";
+import { idleAbortEventId, localMediaLinks, T3McpError } from "@overseer/t3-operator";
 import {
   Ledger,
   type DurableDelegationSteer,
@@ -51,6 +53,11 @@ import {
 type ActiveTask = TaskDispatch & {
   /** The operator's reply so far. */
   replyText?: string;
+  /** Media already published for this task, including rows replayed after a restart. */
+  displayedAssetIds?: Set<string>;
+  publishedDisplayEvents?: Set<string>;
+  missingDisplayResult?: boolean;
+  generatedPaths?: Set<string>;
   /** More was sent to the operator after the instruction, so its replies add up. */
   accumulate?: boolean;
   /** What the user added while it ran. */
@@ -323,7 +330,7 @@ function decision(
 function controlAction(command: CommandEnvelope): OperatorAction | undefined {
   switch (command.type) {
     case "TaskCancel":
-      return { kind: "abort", commandId: command.commandId };
+      return { kind: "abort", commandId: command.commandId, stopThread: true };
     case "ApprovalRespond":
       return {
         kind: "permission",
@@ -413,7 +420,8 @@ function normalizedTerminalOutput(event: EventEnvelope): GeminiTerminalResult {
 }
 
 function actionFromDurable(action: DurableOperatorAction): OperatorAction {
-  if (action.kind === "abort") return { kind: "abort", commandId: action.commandId };
+  if (action.kind === "abort")
+    return { kind: "abort", commandId: action.commandId, stopThread: true };
   if (!action.requestId) throw new Error(`Operator action ${action.commandId} has no request ID`);
   if (action.kind === "question_reply") {
     if (!action.answers) throw new Error(`Operator action ${action.commandId} has no answers`);
@@ -460,7 +468,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         active.replyText !== event.payload.text
           ? `${active.replyText}\n\n${event.payload.text}`
           : event.payload.text;
-    else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.retry.progress)
+    else if (event.type === "TaskDisplay") {
+      (active.publishedDisplayEvents ??= new Set()).add(event.eventId);
+      for (const asset of event.payload.assets)
+        (active.displayedAssetIds ??= new Set()).add(asset.id);
+    } else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.retry.progress)
       Object.assign(active, { retried: true, accumulate: true, replyText: undefined });
     else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.rest.progress)
       Object.assign(active, { askedForRest: true, accumulate: true });
@@ -852,7 +864,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       try {
         for await (const event of events) {
           if (event.threadId === operator.target.threadId)
-            handleOperatorEvent(event, operator.target.threadId);
+            await handleOperatorEvent(event, operator.target.threadId);
         }
       } catch (error) {
         if (!abort.signal.aborted) options.onError?.(error);
@@ -1131,7 +1143,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
     if (result.kind === "accepted") {
-      active = ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active");
+      // Events and imports can already be using this object while the send is awaiting its ack.
+      Object.assign(
+        active,
+        ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active"),
+      );
       return;
     }
     if (result.kind === "indeterminate") {
@@ -1659,10 +1675,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       prepareReset,
       executeDeletion,
       retryDeletion,
-      operatorCatalog: async () =>
-        (await options.operators.catalog()).providers.map((provider) => ({
+      threadModel: async (sessionId, choice) => {
+        const binding = ledger.operatorBinding(sessionId);
+        if (!binding || !options.operators.threadModel)
+          throw new Error("No configurable operator thread");
+        if (choice && active?.sessionId === sessionId)
+          throw new Error("Wait for the operator to finish before changing models");
+        return options.operators.threadModel(binding.opencodeSessionId, choice);
+      },
+      operatorCatalog: async (search) =>
+        (await options.operators.catalog(search)).providers.map((provider) => ({
           instance_id: provider.instanceId,
           display_name: provider.displayName,
+          driver_kind: provider.driverKind,
+          omitted_models: provider.omittedModels,
           models: provider.models,
         })),
       handleGeminiMessage: handleGeminiControl,
@@ -2120,6 +2146,87 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     completeTask(task, base);
   }
 
+  async function publishDisplay(
+    task: ActiveTask,
+    event: Extract<OperatorEvent, { kind: "display" }>,
+    eventId: string,
+  ) {
+    const assets = new Map<string, DisplayAsset>();
+    const unavailable: string[] = [];
+    let resolvedAsset = false;
+    const resolve = async (source: OperatorAssetSource) => {
+      try {
+        const asset = await service.attachments.importDisplayAsset({
+          sessionId: task.sessionId,
+          threadId: event.threadId,
+          source,
+        });
+        resolvedAsset = true;
+        if (!task.displayedAssetIds?.has(asset.id)) assets.set(asset.id, asset);
+        return asset;
+      } catch {
+        return undefined;
+      }
+    };
+    for (const source of event.assets) {
+      if (!(await resolve(source))) unavailable.push(source.title || "Media");
+    }
+    let text = event.text;
+    let standaloneText = text;
+    const resolvedPaths = new Map<string, DisplayAsset | undefined>();
+    for (const link of localMediaLinks(text).toReversed()) {
+      standaloneText = standaloneText.slice(0, link.start) + standaloneText.slice(link.end);
+      if (!resolvedPaths.has(link.path)) {
+        const source: OperatorAssetSource = {
+          type: "path",
+          path: link.path,
+          title: link.label,
+          ...(task.generatedPaths?.has(link.path) ? { generated: true } : {}),
+        };
+        resolvedPaths.set(link.path, await resolve(source));
+      }
+      const asset = resolvedPaths.get(link.path);
+      const label = link.label.replace(/[[\]\\]/gu, "\\$&");
+      // T3 can append the native generated image to its assistant reply as well.
+      const replacement = !asset
+        ? `${label} (unavailable)`
+        : task.displayedAssetIds?.has(asset.id)
+          ? ""
+          : `${link.image ? "!" : ""}[${label}](overseer-asset:${asset.id})`;
+      text = text.slice(0, link.start) + replacement + text.slice(link.end);
+    }
+    if (
+      !isActive(task) ||
+      ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== event.threadId
+    )
+      return;
+    text = [text.trim(), ...unavailable.map((title) => `${title} (unavailable)`)]
+      .filter(Boolean)
+      .join("\n\n");
+    if (!resolvedAsset && !standaloneText.trim()) {
+      if (text)
+        append(task, {
+          eventId,
+          source: "operator",
+          ingestionPolicy: "exclude",
+          type: "TaskProgress",
+          payload: { message: text },
+        });
+      return;
+    }
+    if (text || assets.size)
+      append(task, {
+        eventId,
+        source: "operator",
+        ingestionPolicy: "exclude",
+        type: "TaskDisplay",
+        payload: { text, assets: [...assets.values()] },
+      });
+    // A repeated asset can already be visible in an earlier row.
+    (task.publishedDisplayEvents ??= new Set()).add(eventId);
+    for (const id of assets.keys()) (task.displayedAssetIds ??= new Set()).add(id);
+  }
+
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
     const task = active;
     if (!task) {
@@ -2133,6 +2240,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
     if (task.state === "indeterminate") return;
     const eventId = `t3:${event.eventId}:${event.kind}`;
+    if (event.kind === "display") {
+      for (const source of event.assets)
+        if (source.type === "path" && source.generated)
+          (task.generatedPaths ??= new Set()).add(source.path);
+    }
     // A recovery replay can repeat events recorded before the restart; the ledger rejects those.
     if (ledger.hasEvent(eventId)) {
       // A question it is still waiting on is remembered again, so her spoken answer reaches it.
@@ -2146,8 +2258,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ingestionPolicy: "eligible" as const,
     };
     switch (event.kind) {
+      case "display":
+        return publishDisplay(task, event, eventId);
       case "progress":
-        append(task, { ...base, type: "TaskProgress", payload: { message: event.text } });
+        append(task, {
+          ...base,
+          type: "TaskProgress",
+          payload: {
+            message: event.text,
+            ...(event.itemId ? { itemId: event.itemId } : {}),
+            ...(event.detail ? { detail: event.detail } : {}),
+            ...(event.subagent ? { subagent: event.subagent } : {}),
+          },
+        });
         break;
       case "question":
         append(task, {
@@ -2169,6 +2292,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         break;
       case "assistant-text":
+        if (
+          event.displayEventIds &&
+          !event.displayEventIds.some((id) => task.publishedDisplayEvents?.has(`t3:${id}:display`))
+        ) {
+          task.missingDisplayResult = true;
+          break;
+        }
         if (options.judgeNarration) {
           // Judged one at a time, so the replies keep their order.
           const judge = options.judgeNarration;
@@ -2190,7 +2320,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ...base,
           type: "AssistantTurnFinal",
           taskId: undefined,
-          payload: { turnId: event.messageID, text: event.text },
+          payload: {
+            turnId: event.messageID,
+            text: event.text,
+            ...(event.displayed ? { displayed: true } : {}),
+          },
         });
         replayDeferredCoordinatorCompletion();
         break;
@@ -2215,7 +2349,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         narrationAsResult(task);
-        if (task.replyText === undefined) return;
+        if (task.replyText === undefined) {
+          if (task.missingDisplayResult) failTask(task, base, "The result could not be displayed.");
+          return;
+        }
         task.finishing = true;
         if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId)) {
           const deferred = ledger.deferCoordinatorParentCompletion({

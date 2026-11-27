@@ -1,0 +1,271 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
+import type { ChatAsset, ChatTimelineOptions } from "./model.ts";
+
+type PreviewImage = { url: string; title: string };
+
+function Viewer({
+  title,
+  close,
+  children,
+  onKey,
+}: {
+  title: string;
+  close: () => void;
+  children: ReactNode;
+  onKey?: (key: string) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const modal = ref.current!;
+    modal.showModal();
+    return () => modal.close();
+  }, []);
+  return createPortal(
+    <dialog
+      ref={ref}
+      className="chat-viewer"
+      aria-label={title}
+      onCancel={(event) => {
+        event.preventDefault();
+        close();
+      }}
+      onClick={(event) => {
+        // Portal events still bubble through the Markdown link that owns this preview.
+        event.stopPropagation();
+        if (event.target === ref.current) close();
+      }}
+      onAuxClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => onKey?.(event.key)}
+    >
+      <header>
+        <span>{title}</span>
+        <button type="button" aria-label="Close preview" onClick={close}>
+          <X />
+        </button>
+      </header>
+      {children}
+    </dialog>,
+    document.body,
+  );
+}
+
+export function PreviewableImage({ url, title, onError }: PreviewImage & { onError?: () => void }) {
+  const [gallery, setGallery] = useState<PreviewImage[]>([]);
+  const [index, setIndex] = useState(0);
+  const selected = gallery[index];
+  function step(delta: number) {
+    setIndex((i) => (i + delta + gallery.length) % gallery.length);
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="chat-image-button"
+        aria-label={`Expand ${title}`}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const button = event.currentTarget;
+          const images = [
+            ...(button
+              .closest("article")
+              ?.querySelectorAll<HTMLImageElement>(".chat-image-button img") ?? []),
+          ];
+          const position = images.indexOf(button.querySelector("img")!);
+          setGallery(
+            position < 0
+              ? [{ url, title }]
+              : images.map((img) => ({ url: img.src, title: img.alt })),
+          );
+          setIndex(Math.max(0, position));
+        }}
+      >
+        <img src={url} alt={title} onError={onError} />
+      </button>
+      {selected && (
+        <Viewer
+          title={selected.title}
+          close={() => setGallery([])}
+          onKey={(key) => {
+            if (key === "ArrowRight") step(1);
+            if (key === "ArrowLeft") step(-1);
+          }}
+        >
+          <img className="chat-viewer-image" src={selected.url} alt={selected.title} />
+          {gallery.length > 1 && (
+            <footer>
+              <button type="button" aria-label="Previous image" onClick={() => step(-1)}>
+                <ChevronLeft />
+              </button>
+              <span>
+                {index + 1} / {gallery.length}
+              </span>
+              <button type="button" aria-label="Next image" onClick={() => step(1)}>
+                <ChevronRight />
+              </button>
+            </footer>
+          )}
+        </Viewer>
+      )}
+    </>
+  );
+}
+
+function HtmlCard({ url, asset }: { url: string; asset: ChatAsset }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  function toggle() {
+    const card = dialog.current!;
+    // Promote the existing frame into the top layer so its interactive state survives.
+    card.close();
+    if (expanded) card.show();
+    else card.showModal();
+    setExpanded(!expanded);
+  }
+  return (
+    <dialog
+      ref={dialog}
+      open
+      className="chat-asset-card"
+      role={expanded ? "dialog" : "group"}
+      aria-label={asset.title}
+      onCancel={(event) => {
+        event.preventDefault();
+        toggle();
+      }}
+    >
+      <span className="chat-block-toolbar">
+        <span>{asset.title}</span>
+        <button
+          type="button"
+          aria-label={expanded ? "Close preview" : `Expand ${asset.title}`}
+          onClick={toggle}
+        >
+          {expanded ? <X /> : <Expand />}
+        </button>
+      </span>
+      <iframe
+        className={expanded ? "chat-viewer-frame" : "chat-artifact-frame"}
+        src={url}
+        title={asset.title}
+        height={Math.max(110, Math.min(900, asset.height ?? 300))}
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+      />
+    </dialog>
+  );
+}
+
+export function Media({
+  source,
+  asset,
+  title,
+  kind,
+  options,
+}: {
+  source?: string;
+  asset?: ChatAsset;
+  title: string;
+  kind: ChatAsset["kind"];
+  options: ChatTimelineOptions;
+}) {
+  const target = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [resource, setResource] = useState<string>();
+  const download = kind === "file" && asset ? options.downloadAsset : undefined;
+  useEffect(() => {
+    const element = target.current!;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "300px" },
+    );
+    observer.observe(element.closest("article") ?? element);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!visible || download) return;
+    try {
+      const url = asset
+        ? options.resolveAssetUrl?.(asset.id)
+        : source && /^https:\/\//i.test(source)
+          ? source
+          : undefined;
+      setResource(url ?? "failed");
+    } catch {
+      setResource("failed");
+    }
+  }, [asset, source, options, attempt, visible, download]);
+
+  const unavailable = () => setResource("failed");
+  let content: ReactNode;
+  if (download && asset)
+    content = (
+      <button type="button" className="chat-file" onClick={() => download(asset)}>
+        <File />
+        {title}
+        <Download />
+      </button>
+    );
+  else if (!resource) content = <span className="chat-asset-placeholder">{title}</span>;
+  else if (resource === "failed")
+    content = (
+      <span className="chat-asset-placeholder">
+        {title} · Unavailable{" "}
+        <button type="button" aria-label={`Retry ${title}`} onClick={() => setAttempt(attempt + 1)}>
+          <RefreshCw />
+        </button>
+      </span>
+    );
+  else if (kind === "html" && asset) content = <HtmlCard url={resource} asset={asset} />;
+  else if (kind === "image")
+    content = <PreviewableImage url={resource} title={title} onError={unavailable} />;
+  else if (kind === "audio" || kind === "video")
+    content = (
+      <span className="chat-player">
+        <span className="chat-media-title">{title}</span>
+        {kind === "audio" ? (
+          <audio
+            src={resource}
+            controls
+            preload="metadata"
+            aria-label={title}
+            onError={unavailable}
+          />
+        ) : (
+          <video
+            src={resource}
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={title}
+            onError={unavailable}
+          />
+        )}
+      </span>
+    );
+  else
+    content = (
+      <a className="chat-file" href={resource} download={title}>
+        <File />
+        {title}
+        <Download />
+      </a>
+    );
+  return (
+    <span ref={target} className={`chat-media chat-media--${kind}`}>
+      {content}
+    </span>
+  );
+}

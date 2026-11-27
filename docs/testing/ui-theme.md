@@ -1,6 +1,6 @@
 # Renderer theme verification
 
-Overseer’s desktop and Android renderers use the same semantic light-theme vocabulary while keeping platform layout rules local to each client. The theme is intentionally blue-violet: the desktop voice orb remains the identity anchor, and surrounding surfaces use warm neutral canvas, muted lavender elevation, dark plum text, hairline borders, and a restrained violet action accent.
+Overseer’s desktop and Android renderers use the T3 Chat pink palette and follow the system appearance. The light variant pairs a blush canvas with plum text. The dark variant pairs an aubergine canvas with pale text and pink actions. The blue-violet voice orb retains its identity on both.
 
 The current ambient layout is deliberately voice-first: the centered orb and one start/stop action are primary, secondary configuration lives behind Browse, and text chat occupies a draggable bottom drawer only when needed. The composer is bottom-pinned inside that drawer, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main and Android orbs are 260 px; the floating surface remains intentionally 240 px.
 
@@ -14,9 +14,9 @@ Closing the desktop window hides it and leaves Electron running. On macOS, click
 choosing **Show Overseer** from the menu bar restores the window. On Linux, left-clicking the tray
 icon restores it. The menu also offers voice-bubble controls and **Quit Overseer**.
 
-Inter Variable is bundled by both applications and weight 500 is the default for application text, menus, dialogs, buttons, and selects. Shared React/shadcn-style primitives provide buttons, dropdown menus, Radix Select, and Radix AlertDialog. Existing imperative forms retain native selects as their value/event compatibility surface and use the shared enhancer to render the visible Radix control; wrapping labels target that visible trigger.
+Android bundles DM Sans. Desktop uses the Apple system font on macOS and bundles Inter Variable for other platforms. Body text uses regular weight and controls use medium weight. Shared React/shadcn-style primitives provide buttons, dropdown menus, Radix Select, and Radix AlertDialog. Existing imperative forms retain native selects as their value/event compatibility surface and use the shared enhancer to render the visible Radix control; wrapping labels target that visible trigger.
 
-The reusable token families are `--color-*`, `--shadow-*`, and `--radius-*`. Both clients keep the same core canvas, surface, text, border, accent, shadow, and radius token names; platform-specific interaction states may extend that core. Desktop owns its application values in `apps/desktop/src/desktop-app.css`, Android owns its values in `apps/android/src/style.css`, and `packages/ui/src/styles.css` defines shared component presentation. Platform layouts remain local even though the controls and semantic vocabulary are shared.
+The shared palette lives in `packages/ui/src/theme.css`. Its `--t3-*` roles use the sRGB values from T3 Code’s mobile light and dark variants, including its contrast-adjusted text colors. Platform styles own layout, shadows, and radii. Shared controls and the chat timeline consume the same palette.
 
 ## Checks
 
@@ -28,16 +28,16 @@ bun run --cwd apps/desktop build
 bun run --cwd apps/android build
 ```
 
-The theme tests snapshot the semantic tokens and assert the responsive layout gates. For visual acceptance, capture both clients at their normal light-mode sizes and check:
+The theme tests match the native launch colors to the shared web canvas and check responsive layouts. For visual acceptance, capture both clients in both system appearances and check:
 
 - the orb stays blue-violet, fixed-size, centered, flush to its contour, and remains the strongest identity element;
 - panels are visibly elevated from the canvas without heavy contrast;
-- primary actions are violet while secondary and destructive actions remain distinguishable;
+- primary actions use the T3 action colors while secondary and destructive actions remain distinguishable;
 - settings labels, API terms, status copy, focus rings, and disabled controls remain legible;
 - session cards and native Reset/deletion confirmations preserve visible keyboard focus, while destructive and retry states remain distinguishable;
 - desktop reflows cleanly down to its 420 px native minimum without resizing the 260 px orb, and Android remains usable at 360 px including safe-area padding;
 - the text drawer exposes only its grip while closed, places content directly below balanced grip padding, and keeps composer actions bottom-aligned with touch-sized hit targets;
-- Inter medium applies to application copy and every shared menu, select, and confirmation surface;
+- body copy uses regular weight and controls use medium weight in the platform font (DM Sans on Android, the Apple system font on macOS, and Inter on other desktop platforms);
 - every enhanced select remains keyboard operable, exposes the correct accessible name, and opens when its wrapping label is activated;
 - the Devices panel keeps its QR clear, its list scrollable, and destructive confirmation keyboard- and touch-operable at 520 × 720 and 420 × 600;
 - desktop, floating-window, and Android orb border/shadow treatments remain visually identical;

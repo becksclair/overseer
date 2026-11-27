@@ -2,20 +2,25 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#f5f2f8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#2f1d50" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1f143a" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' blob: https:; frame-src https://overseer-assets.invalid; connect-src 'self' wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
     />
     <title>Overseer voice</title>
   </head>
   <body>
     <main id="app">
-      <header class="page-header">
+      <header class="page-header nightly-titlebar">
         <div>
-          <p class="eyebrow">OVERSEER</p>
-          <h1>Voice</h1>
+          <p class="eyebrow">Overseer</p>
+          <h1><span class="voice-heading">Voice</span><span id="thread-title">New thread</span></h1>
         </div>
         <div class="page-header__actions">
           <span id="connection" class="status-pill">Offline</span>
@@ -30,17 +35,11 @@
       </section>
 
       <section id="voice" class="voice-stage" hidden aria-label="Voice controls">
-        <label id="provider-choice" class="provider-choice" for="new-provider">
-          New session provider
-          <select id="new-provider">
-            <option value="openai">OpenAI GPT-Live</option>
-          </select>
-        </label>
         <div id="orb" class="orb" aria-hidden="true">
           <span id="android-orb-host"></span>
         </div>
-        <p id="activity" aria-live="polite">Ready</p>
-        <p id="work-status" class="work-status" aria-live="polite">No active work</p>
+        <p id="activity" aria-live="polite" hidden>Ready</p>
+        <p id="work-status" class="work-status" aria-live="polite" hidden></p>
         <button id="voice-toggle" class="button--primary voice-toggle" type="button">
           Start voice
         </button>
@@ -77,34 +76,73 @@
         <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
-      <section id="conversation-panel" class="chat-drawer" data-open="false" hidden>
+      <section
+        id="conversation-panel"
+        class="chat-drawer"
+        aria-label="Chat"
+        data-open="false"
+        hidden
+      >
         <button
           id="chat-drawer-toggle"
           class="chat-drawer__toggle"
           type="button"
           aria-expanded="false"
           aria-controls="chat-drawer-content"
+          aria-label="Open chat"
         >
           <span class="chat-drawer__grip" aria-hidden="true"></span>
-          <span class="chat-drawer__title">Text chat</span>
         </button>
         <div id="chat-drawer-content" class="chat-drawer__content" aria-hidden="true">
-          <div class="thread-heading">
-            <h2 id="thread-title">New thread</h2>
-            <button id="thread-voice-toggle" type="button">Start voice in thread</button>
+          <div class="thread-feed">
+            <div id="conversation" class="conversation" aria-live="polite"></div>
+            <button id="jump-latest" type="button" aria-label="Jump to latest message" hidden>
+              ↓
+            </button>
           </div>
-          <div id="conversation" class="conversation" aria-live="polite"></div>
           <form id="task-form" class="task-form">
-            <label for="task">Ask the operator</label>
-            <div>
-              <input id="task" autocomplete="off" disabled /><button type="submit" disabled>
-                Send
-              </button>
-            </div>
+            <div id="picked-files" aria-live="polite" hidden></div>
+            <button
+              type="button"
+              class="composer-action"
+              id="pick-attachments"
+              aria-label="Attach files"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+            </button>
+            <input type="file" multiple id="chat-files" hidden />
+            <textarea
+              id="task"
+              aria-label="Message Kate"
+              autocomplete="off"
+              placeholder="Ask anything"
+              rows="1"
+              disabled
+            ></textarea>
+            <div id="operator-picker-root"></div>
+            <button
+              type="button"
+              class="composer-action call-wave"
+              id="thread-voice-toggle"
+              aria-label="Start voice call"
+              aria-pressed="false"
+            ></button>
+            <button type="submit" class="composer-action" aria-label="Send message" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
+            </button>
+            <button
+              id="cancel"
+              class="composer-action"
+              type="button"
+              aria-label="Stop agent"
+              hidden
+              disabled
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
           </form>
-          <div class="chat-drawer__task-actions">
-            <button id="cancel" type="button" disabled>Cancel task</button>
-          </div>
         </div>
       </section>
       <button id="interrupt" type="button" hidden aria-hidden="true" disabled></button>
@@ -127,15 +165,22 @@
       </section>
 
       <details id="settings-panel" class="panel" hidden>
-        <summary>Voice defaults &amp; device</summary>
+        <summary>Settings</summary>
         <button class="panel-close" data-close-panel type="button">Close</button>
+        <div id="chat-preferences"></div>
+        <label id="provider-choice" for="new-provider" hidden>
+          New session provider
+          <select id="new-provider">
+            <option value="openai">OpenAI GPT-Live</option>
+          </select>
+        </label>
         <div id="settings"></div>
         <output id="settings-result"></output>
         <button id="revoke" class="danger" type="button">Revoke this phone</button>
       </details>
       <div id="feedback" hidden>
         <span id="result" role="status" aria-live="polite"></span>
-        <button id="dismiss-result" type="button">Dismiss</button>
+        <button id="dismiss-result" type="button" aria-label="Dismiss message">×</button>
       </div>
     </main>
     <script type="module" src="/src/android-shell.tsx"></script>

@@ -364,10 +364,10 @@ const SNAPSHOT = `({
   working:
     document.querySelector("#work-status")?.hidden === false &&
     !["Completed", "Failed", "Cancelled"].includes(document.querySelector("#work-status").textContent),
-  entries: [...document.querySelectorAll("#timeline .entry")].map((entry) => ({
-    label: entry.querySelector(".entry__label")?.textContent ?? "",
-    text: entry.querySelector(".entry__text")?.textContent ?? "",
-    kind: entry.dataset.kind ?? "",
+  entries: [...document.querySelectorAll("#timeline .chat-row")].map((entry) => ({
+    label: entry.getAttribute("aria-label") ?? "",
+    text: entry.querySelector(".chat-prose")?.textContent ?? "",
+    kind: entry.getAttribute("aria-label") === "Error" ? "error" : "voice",
   })),
   errors: window.__selftestErrors ?? [],
 })`;
