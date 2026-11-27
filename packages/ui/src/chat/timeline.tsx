@@ -1,4 +1,5 @@
 import {
+  Component,
   lazy,
   memo,
   Suspense,
@@ -26,12 +27,22 @@ export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } f
 
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
 
-function ChatMarkdown(props: ComponentProps<typeof RichText>) {
-  return (
-    <Suspense fallback={props.row.text}>
-      <RichText {...props} />
-    </Suspense>
-  );
+class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    const text = this.props.row.text;
+    if (this.state.failed) return text;
+    return (
+      <Suspense fallback={text}>
+        <RichText {...this.props} />
+      </Suspense>
+    );
+  }
 }
 
 const Message = memo(function Message({

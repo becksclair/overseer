@@ -43,11 +43,6 @@ public class MainActivity extends BridgeActivity {
                     if (!"true".equals(pending)) firstScreenReady();
                 });
             }
-
-            @Override
-            public void onReceivedError(WebView view) {
-                finishLaunch();
-            }
         });
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(CallAudioPlugin.class);
@@ -60,7 +55,7 @@ public class MainActivity extends BridgeActivity {
         });
         if (bridge != null) {
             bridge.getWebView().setForeground(getDrawable(R.drawable.launch_window));
-            ChatAssetClient.install(bridge);
+            ChatAssetClient.install(bridge, this::finishLaunch);
             bridge.getWebView().setWebChromeClient(new ComposerChromeClient(bridge));
         }
         // Apply after Capacitor queues its initial system-bar appearance.
