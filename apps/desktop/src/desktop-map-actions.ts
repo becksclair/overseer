@@ -10,6 +10,7 @@ export type DesktopMapReply = SessionIdentity & {
 };
 
 interface MacMapHost {
+  systemVersion: string;
   getLocation(): Promise<MacLocationResult>;
   openExternal(url: string): Promise<void>;
   openAppleMaps(url: string): Promise<void>;
@@ -47,15 +48,18 @@ async function performAction(action: unknown, host: MacMapHost): Promise<MapResu
 
   const destination = [latitude, longitude].map(coordinate.format).join(",");
   if (mapsApp === "apple") {
-    const url = new URL("https://maps.apple.com/directions");
     // A coordinate alone can resolve to the neighboring street number in Apple Maps.
-    url.searchParams.set(
-      "destination",
-      typeof action.address === "string" && action.address.trim()
-        ? action.address.trim()
-        : destination,
-    );
-    url.searchParams.set("mode", "walking");
+    const address = typeof action.address === "string" ? action.address.trim() : "";
+    const [major = 0, minor = 0] = host.systemVersion.split(".").map(Number);
+    const url = new URL("https://maps.apple.com");
+    if (major > 15 || (major === 15 && minor >= 4)) {
+      url.pathname = "/directions";
+      url.searchParams.set("destination", address || destination);
+      url.searchParams.set("mode", "walking");
+    } else {
+      url.searchParams.set("daddr", address || destination);
+      url.searchParams.set("dirflg", "w");
+    }
     await host.openAppleMaps(url.href);
   } else {
     const url = new URL("https://www.google.com/maps/dir/");

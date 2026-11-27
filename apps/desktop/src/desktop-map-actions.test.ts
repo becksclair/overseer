@@ -9,13 +9,14 @@ const walking = {
   longitude: -3.703,
 };
 
-function fixture(action: unknown) {
+function fixture(action: unknown, systemVersion = "15.4") {
   const browser: string[] = [];
   const native: string[] = [];
   const replies: DesktopMapReply[] = [];
   const frame = { type: "phone.action", ...session, requestId: "request", action };
   let current: typeof session | undefined = session;
   const host = {
+    systemVersion,
     async openExternal(url: string) {
       browser.push(url);
     },
@@ -90,6 +91,19 @@ describe("Mac operator actions", () => {
       "Calle de Carretas, 21, Madrid",
     );
   });
+  test.each([
+    ["13.0", "Calle de Carretas, 21, Madrid", "Calle de Carretas, 21, Madrid"],
+    ["15.3.2", undefined, "40.41642,-3.703"],
+  ])(
+    "opens a walking route with the Apple Maps URL supported on macOS %s",
+    async (version, address, destination) => {
+      const { run, native } = fixture({ ...walking, mapsApp: "apple", address }, version);
+      await run();
+      const url = new URL(native[0]!);
+      expect(url.origin + url.pathname).toBe("https://maps.apple.com/");
+      expect(Object.fromEntries(url.searchParams)).toEqual({ daddr: destination, dirflg: "w" });
+    },
+  );
   test("opens HTTPS links and obtains location from the current Mac", async () => {
     const link = fixture({ kind: "open_link", url: "https://example.com" });
     await link.run();

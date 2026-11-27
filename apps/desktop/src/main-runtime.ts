@@ -72,6 +72,7 @@ if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials"
 const controlSockets = new Map();
 const openFile = promisify(execFile);
 const macMapHost = {
+  systemVersion: process.getSystemVersion(),
   getLocation: getMacLocation,
   openExternal: (url: string) => shell.openExternal(url),
   openAppleMaps: async (url: string) => {
