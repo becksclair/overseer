@@ -1,42 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { open, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
+import type { OperatorAssetSource } from "@overseer/t3-operator";
+import {
+  localDisplayAssetRoots,
+  importDisplayAsset,
+  mediaMime,
+  safeFilename,
+  sessionAssetResponse,
+  type DisplayAssetRoots,
+} from "./display-assets.ts";
 import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protocol";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
-
-function sniff(prefix: Uint8Array, validText: boolean): AttachmentMetadata["mime"] | undefined {
-  if (
-    prefix.length >= 8 &&
-    prefix.slice(0, 8).every((value, index) => value === [137, 80, 78, 71, 13, 10, 26, 10][index])
-  )
-    return "image/png";
-  if (prefix.length >= 3 && prefix[0] === 0xff && prefix[1] === 0xd8 && prefix[2] === 0xff)
-    return "image/jpeg";
-  if (
-    prefix.length >= 12 &&
-    new TextDecoder().decode(prefix.slice(0, 4)) === "RIFF" &&
-    new TextDecoder().decode(prefix.slice(8, 12)) === "WEBP"
-  )
-    return "image/webp";
-  if (new TextDecoder().decode(prefix.slice(0, 5)) === "%PDF-") return "application/pdf";
-  if (validText) return "text/plain";
-  return undefined;
-}
-
-function safeFilename(value: string): string {
-  const filename = [...basename(value.replaceAll("\\", "/"))]
-    .filter((character) => {
-      const code = character.charCodeAt(0);
-      return code > 31 && code !== 127;
-    })
-    .join("")
-    .trim()
-    .slice(0, 200);
-  if (!filename) throw new Error("Attachment filename is required");
-  return filename;
-}
 
 export class AttachmentStore {
   readonly root: string;
@@ -45,6 +22,7 @@ export class AttachmentStore {
   constructor(
     root: string,
     private readonly ledger: Ledger,
+    private readonly displayRoots: DisplayAssetRoots = localDisplayAssetRoots(),
   ) {
     this.root = root;
     this.ready = this.initialize();
@@ -104,7 +82,9 @@ export class AttachmentStore {
         } catch {
           validText = false;
         }
-      const mime = sniff(prefix.subarray(0, prefixLength), validText);
+      const mime =
+        mediaMime(prefix.subarray(0, prefixLength), input.filename) ??
+        (validText ? "text/plain" : undefined);
       if (!mime) throw new Error("Unsupported attachment type");
       await handle.sync();
       await handle.close();
@@ -139,6 +119,15 @@ export class AttachmentStore {
       await rm(promoted ? finalPath : temporaryPath, { force: true });
       throw error;
     }
+  }
+
+  importDisplayAsset(input: { sessionId: string; threadId: string; source: OperatorAssetSource }) {
+    return importDisplayAsset(this.ledger, this.displayRoots, input);
+  }
+
+  async assetResponse(sessionId: string, id: string, range: string | null) {
+    await this.ready;
+    return sessionAssetResponse(this.ledger, this.root, sessionId, id, range);
   }
 
   async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {

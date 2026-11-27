@@ -1,0 +1,122 @@
+/*! T3 Chat mobile palette, from apps/mobile/generated-uniwind-themes.css in T3 Code.
+ * MIT License
+ *
+ * Copyright (c) 2026 T3 Tools Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+:root {
+  color-scheme: light dark;
+  --t3-screen: #f2e1f4;
+  --t3-sheet-solid: #fdf7fd;
+  --t3-card: #faf3fb;
+  --t3-grouped-card: #f3e6f5;
+  --t3-secondary: #f1c4e6;
+  --t3-card-alt: #fdfafd;
+  --t3-card-translucent: rgba(250, 243, 251, 0.8);
+  --t3-thread-canvas: #fdf7fd;
+  --t3-thread-selected: #f8f8f7;
+  --t3-thread-selected-foreground: #454554;
+  --t3-thread-selected-foreground-muted: #ac1668;
+  --t3-row-hover: #eccfe3;
+  --t3-composer-surface: rgba(243, 230, 245, 0.94);
+  --t3-composer-border: rgba(238, 225, 237, 0.8);
+  --t3-foreground: #501854;
+  --t3-foreground-secondary: #ab1668;
+  --t3-foreground-muted: #8d1255;
+  --t3-border: #eee1ed;
+  --t3-focus: #db2777;
+  --t3-border-subtle: rgba(238, 225, 237, 0.7);
+  --t3-primary: #db2777;
+  --t3-prominent-action: #501854;
+  --t3-prominent-action-foreground: #fdf7fd;
+  --t3-primary-foreground: #ffffff;
+  --t3-primary-text: #aa1e5d;
+  --t3-danger: #fde4f1;
+  --t3-danger-border: rgba(247, 8, 108, 0.32);
+  --t3-danger-foreground: #9d174d;
+  --t3-input: #faf3fb;
+  --t3-input-border: #e7c1dc;
+  --t3-placeholder: #714e76;
+  --t3-header-border: #efbdeb;
+  --t3-md-link: #d62675;
+  --t3-md-code-bg: #f5ecf9;
+  --t3-md-code-text: #673c8b;
+  --t3-md-user-code-text: #492c61;
+  --t3-md-user-fence-bg: rgba(0, 0, 0, 0.16);
+  --t3-user-bubble: #f7def2;
+  --t3-user-bubble-foreground: #492c61;
+  --t3-user-bubble-foreground-muted: rgba(73, 44, 97, 0.78);
+  --t3-user-bubble-skill-foreground: #c12269;
+  --t3-backdrop: rgba(0, 0, 0, 0.22);
+  --t3-drawer: var(--t3-screen);
+  --t3-drawer-foreground: #454554;
+  --t3-drawer-shadow: rgba(0, 0, 0, 0.12);
+  --t3-chevron: rgba(172, 22, 104, 0.42);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --t3-screen: #171018;
+    --t3-sheet-solid: #1f1a24;
+    --t3-card: #29232d;
+    --t3-grouped-card: #29232d;
+    --t3-secondary: #362d3d;
+    --t3-card-alt: #2c2631;
+    --t3-card-translucent: rgba(41, 35, 45, 0.8);
+    --t3-thread-canvas: #1f1a24;
+    --t3-thread-selected: #261922;
+    --t3-thread-selected-foreground: #f4f4f5;
+    --t3-thread-selected-foreground-muted: #e7d0dd;
+    --t3-row-hover: #463753;
+    --t3-composer-surface: rgba(41, 35, 45, 0.9);
+    --t3-composer-border: rgba(39, 36, 44, 0.46);
+    --t3-foreground: #f9f8fb;
+    --t3-foreground-secondary: #e7d0dd;
+    --t3-foreground-muted: #e7d0dd;
+    --t3-border: #27242c;
+    --t3-focus: #db2777;
+    --t3-border-subtle: rgba(39, 36, 44, 0.7);
+    --t3-primary: #a3004c;
+    --t3-prominent-action: #fbd0e8;
+    --t3-prominent-action-foreground: #a3004c;
+    --t3-primary-foreground: #fbd0e8;
+    --t3-primary-text: #d07ea4;
+    --t3-danger: #331a2b;
+    --t3-danger-border: rgba(157, 23, 77, 0.32);
+    --t3-danger-foreground: #fbd0e8;
+    --t3-input: #29232d;
+    --t3-input-border: #302029;
+    --t3-placeholder: #9d94a5;
+    --t3-header-border: #27242c;
+    --t3-md-link: #c66290;
+    --t3-md-code-bg: #1f1a24;
+    --t3-md-code-text: #d8c3ef;
+    --t3-md-user-code-text: #f2ebfa;
+    --t3-md-user-fence-bg: rgba(0, 0, 0, 0.28);
+    --t3-user-bubble: #2b2431;
+    --t3-user-bubble-foreground: #f2ebfa;
+    --t3-user-bubble-foreground-muted: rgba(242, 235, 250, 0.78);
+    --t3-user-bubble-skill-foreground: #cb709a;
+    --t3-backdrop: rgba(0, 0, 0, 0.48);
+    --t3-drawer-foreground: #f4f4f5;
+    --t3-drawer-shadow: rgba(0, 0, 0, 0.32);
+    --t3-chevron: rgba(231, 208, 221, 0.42);
+  }
+}

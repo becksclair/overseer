@@ -16,6 +16,8 @@ import { createRoot } from "react-dom/client";
 type Panel = "sessions" | "settings";
 
 function setPanel(panel?: Panel) {
+  if (panel === "settings")
+    document.querySelector<HTMLDetailsElement>("#settings-panel")!.open = true;
   if (panel) document.documentElement.dataset.panel = panel;
   else delete document.documentElement.dataset.panel;
 }
@@ -35,7 +37,7 @@ function AndroidShell() {
           <History aria-hidden="true" /> Sessions
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setPanel("settings")}>
-          <Settings aria-hidden="true" /> Voice settings
+          <Settings aria-hidden="true" /> Settings
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

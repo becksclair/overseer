@@ -24,7 +24,7 @@ describe("Android renderer CSP", () => {
       "'self'",
       "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained",
     ]);
-    expect(content).not.toContain("https://");
+    expect(policy["frame-src"]).toEqual(["https://overseer-assets.invalid"]);
     expect(content).not.toContain("*");
   });
 

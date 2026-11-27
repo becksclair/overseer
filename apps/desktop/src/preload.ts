@@ -22,6 +22,8 @@ contextBridge.exposeInMainWorld("overseer", {
       ipcRenderer.on("release-update-state", (_event, state) => listener(state));
     },
   },
+  openLink: (url: string) => ipcRenderer.invoke("open-chat-link", url),
+  githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
   createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
     ipcRenderer.invoke("openai-create-call", sdp, dcid),
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
@@ -55,7 +57,9 @@ contextBridge.exposeInMainWorld("overseer", {
     },
   },
   settings: {
-    capabilities: () => ipcRenderer.invoke("settings-capabilities"),
+    operatorModel: (sessionId: string, choice?: unknown) =>
+      ipcRenderer.invoke("session-operator-model", sessionId, choice),
+    capabilities: (search?: string) => ipcRenderer.invoke("settings-capabilities", search),
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),
     updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
   },

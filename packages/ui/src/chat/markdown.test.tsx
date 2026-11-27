@@ -1,0 +1,146 @@
+import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ChatMarkdown } from "./markdown.tsx";
+import { groupRows, type ChatAsset } from "./model.ts";
+
+function render(text: string, assets: ChatAsset[] = []) {
+  return renderToStaticMarkup(
+    <ChatMarkdown row={{ role: "assistant", text, assets }} options={{}} />,
+  );
+}
+
+test("renders Markdown tables, code, and inline and block math", () => {
+  const html = render(
+    [
+      "|Result|Value|",
+      "|---|---|",
+      "|One|$2^2$|",
+      "",
+      "```ts",
+      "const x = 4;",
+      "```",
+      "",
+      "```math",
+      "\\frac{1}{2}",
+      "```",
+    ].join("\n"),
+  );
+  expect(html).toContain("<table>");
+  expect(html).toContain("<msup>");
+  expect(html).toContain("<mfrac>");
+  expect(html).toContain("hljs-keyword");
+  expect(html).toContain('aria-label="Copy code"');
+});
+
+test("reference-style inline media is displayed once and quoted code never consumes an attachment", () => {
+  const assets: ChatAsset[] = [
+    { id: "sent", title: "Generated PNG", kind: "image" },
+    { id: "standalone", title: "Voice note", kind: "audio" },
+  ];
+  const html = render(
+    "![scene][pic]\n\n[pic]: overseer-asset:sent\n\n`[clip](overseer-asset:standalone)`",
+    assets,
+  );
+  expect(html.match(/Generated PNG/g)).toHaveLength(1);
+  expect(html.match(/chat-media--audio/g)).toHaveLength(1);
+  expect(html).toContain("<code>[clip](overseer-asset:standalone)</code>");
+});
+
+test("ignores executable markdown and keeps fenced HTML as code", () => {
+  const html = render(
+    "<script>boom()</script>\n\n[link](javascript:boom)\n\n```html\n<button>text</button>\n```",
+  );
+  expect(html).not.toContain("<script>");
+  expect(html).not.toContain('href="javascript:');
+  expect(html).not.toContain("<iframe");
+  expect(html).toContain("Copy code");
+});
+
+test("activity folds preserve chronology, answers and published visuals", () => {
+  const groups = groupRows([
+    { id: "1", role: "activity", text: "Working", taskId: "a" },
+    { id: "2", role: "activity", text: "Rendering", taskId: "a" },
+    {
+      id: "3",
+      role: "activity",
+      text: "",
+      taskId: "a",
+      assets: [{ id: "chart", kind: "html", title: "Chart" }],
+    },
+    { id: "4", role: "assistant", text: "Ready", taskId: "a" },
+    { id: "5", role: "activity", text: "Completed", taskId: "a" },
+    { id: "6", role: "activity", text: "Working", taskId: "b" },
+  ]);
+  expect(groups.map((item) => item.kind)).toEqual(["work", "row", "row", "work", "work"]);
+});
+
+const child = (id: string, taskId: string) => ({
+  role: "activity" as const,
+  id,
+  taskId,
+  text: id,
+  subagent: { id, title: id, status: "running" as const },
+});
+
+test("groups children by parent task across intervening messages", () => {
+  const groups = groupRows([
+    child("reviewer", "first"),
+    { id: "message", text: "Update", role: "assistant" },
+    child("other", "second"),
+    child("researcher", "first"),
+  ]);
+  expect(
+    groups.map((group) => (group.kind === "row" ? group.row.id : group.rows.map((row) => row.id))),
+  ).toEqual([["reviewer", "researcher"], "message", ["other"]]);
+});
+
+test("GitHub autolinks collapse to PR and issue numbers while keeping the original destination", () => {
+  const pr = "https://github.com/acme/repo/pull/15/files?diff=split#file-7";
+  const issue = "https://github.com/acme/repo/issues/123#café";
+  const html = render(
+    `${pr} and <${issue}>. [the fix](${pr}) www.github.com/acme/repo/pull/9#café`,
+  );
+  expect(html).toContain(`href="${pr}"`);
+  expect(html).toContain(`href="${encodeURI(issue)}"`);
+  expect(html.match(/>PR #15</g)).toHaveLength(1);
+  expect(html).toContain(">Issue #123<");
+  expect(html).toContain(">the fix<");
+  expect(html).toContain(">PR #9<");
+  expect(html).toContain('href="http://www.github.com/acme/repo/pull/9#caf%C3%A9"');
+  expect(html.match(/class="chat-github-link"/g)).toHaveLength(4);
+  expect(html).not.toContain("interestfor");
+});
+
+test("preserves media links, formatted labels, code and mailto while decorating web links", () => {
+  const url = "https://github.com/acme/repo/issues/123";
+  const html = render(
+    `[repo](https://github.com/acme/repo) [docs](https://example.org) [**details**](${url}) [![image](https://example.org/a.png)](${url}) [mail](mailto:me@example.org) \`${url}\``,
+  );
+  expect(html.match(/class="chat-link-icon"/g)).toHaveLength(2);
+  expect(html).toContain("lucide-external-link");
+  expect(html).toContain('title="https://example.org"');
+  expect(html).toContain("<strong>details</strong>");
+  expect(html).toContain("chat-media--image");
+  expect(html).toContain(">mail</a>");
+  expect(html).toContain(`<code>${url}</code>`);
+});
+
+test("preview-capable links request metadata only on interaction and never mark a lookalike host", () => {
+  const item = "https://github.com/acme/repo/pull/15";
+  const text = `[**the *fix***](${item}) [![image](https://example.org/a.png)](${item}) https://github.com.invalid/acme/repo/pull/15 https://github.com/acme/repo/pull/123oops`;
+  const html = renderToStaticMarkup(
+    <ChatMarkdown
+      row={{ role: "user", text }}
+      options={{
+        githubPreview: () => {
+          throw new Error("eager lookup");
+        },
+      }}
+    />,
+  );
+  expect(html).toContain("<strong>the <em>fix</em></strong></a>");
+  expect(html.match(/interestfor="/g)).toHaveLength(1);
+  expect(html.match(/popover="hint"/g)).toHaveLength(1);
+  expect(html).toContain(`href="https://github.com.invalid/acme/repo/pull/15"`);
+  expect(html).not.toContain("PR #");
+});

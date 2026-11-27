@@ -633,6 +633,60 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
 }
 
 describe("operator runtime", () => {
+  test("replays a published display once and keeps only the final conclusion in voice history", async () => {
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "display-test",
+          owner: "desktop",
+          provider: "openai",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify(taskCommand("display-test", session.connectionEpoch, "display-command")),
+      );
+      await until(() => operator.actions.length > 0);
+      const threadId = operator.target.threadId;
+      const display: OperatorEvent = {
+        kind: "display",
+        threadId,
+        eventId: "output-1",
+        text: "| Result | Count |\n| --- | --- |\n| Ready | 3 |",
+        assets: [],
+      };
+      operator.emit(display);
+      operator.emit(display);
+      operator.emit({
+        kind: "assistant-text",
+        threadId,
+        eventId: "reply-1",
+        messageID: "final",
+        text: "All three are ready.",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", threadId, eventId: "done-1" });
+      await until(
+        () => runtime.ledger.replay("display-test", 0).events.at(-1)?.type === "TaskCompleted",
+      );
+      const rows = runtime.ledger.replay("display-test", 0).events;
+      expect(rows.filter((row) => row.type === "TaskDisplay")).toMatchObject([
+        { ingestionPolicy: "exclude", payload: { text: display.text, assets: [] } },
+      ]);
+      expect(rows.at(-1)).toMatchObject({
+        type: "TaskCompleted",
+        payload: { summary: "All three are ready." },
+      });
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("a transient operator bind failure during resume can retry the recorded session", async () => {
     const manager = managerFor(new FakeOperator());
     const bind = manager.bind.bind(manager);
@@ -2486,6 +2540,8 @@ describe("operator runtime", () => {
       operator.emit({
         kind: "progress",
         eventId: "operator-progress",
+        itemId: "agent-item",
+        subagent: { id: "agent-id", title: "Desktop QA", status: "running", model: "astra" },
         threadId: "operator-session",
         messageID: "message-1",
         text: "running",
@@ -2512,6 +2568,10 @@ describe("operator runtime", () => {
         "AssistantTurnFinal",
         "TaskCompleted",
       ]);
+      expect(events[2]?.payload).toMatchObject({
+        itemId: "agent-item",
+        subagent: { id: "agent-id", status: "running", model: "astra" },
+      });
       expect(events.at(-1)?.payload).toEqual({ summary: "Ready" });
       socket.close();
     } finally {
@@ -3109,7 +3169,11 @@ describe("operator runtime", () => {
     const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       await until(() => operator.actions.length === 1);
-      expect(operator.actions[0]).toEqual({ kind: "abort", commandId: "persisted-cancel" });
+      expect(operator.actions[0]).toEqual({
+        kind: "abort",
+        commandId: "persisted-cancel",
+        stopThread: true,
+      });
       await until(() => ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskCancelled");
       expect(ledger.recoverTaskDispatches()).toEqual([]);
       expect(ledger.recoverOperatorActions()).toEqual([]);

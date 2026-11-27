@@ -8,6 +8,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@overseer/protocol": "workspace:*"
+    "@overseer/protocol": "workspace:*",
+    "mdast-util-from-markdown": "2.1.0"
   }
 }

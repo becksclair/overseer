@@ -1,9 +1,14 @@
 package com.heliasar.overseer;
 
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import android.view.Window;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -18,6 +23,32 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
+        if (bridge != null) ChatAssetClient.install(bridge);
+        // Apply after Capacitor queues its initial system-bar appearance.
+        getWindow().getDecorView().post(this::applySystemAppearance);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        applySystemAppearance();
+    }
+
+    private void applySystemAppearance() {
+        int canvas = getColor(R.color.overseer_canvas);
+        if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
+        Window window = getWindow();
+        // Android 15+ draws the WebView behind the transparent system bars.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.setStatusBarColor(getColor(R.color.overseer_header));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) window.setNavigationBarColor(canvas);
+        }
+        // Capacitor retains the resolved icon style when the Activity handles uiMode in place.
+        boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            != Configuration.UI_MODE_NIGHT_YES;
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
+        bars.setAppearanceLightStatusBars(false);
+        bars.setAppearanceLightNavigationBars(light);
     }
 
     @Override

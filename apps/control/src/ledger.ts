@@ -96,6 +96,7 @@ import {
   type AndroidEnrollmentExchange,
   type AndroidEnrollmentTicketRequest,
   type AttachmentMetadata,
+  attachmentMimeSchema,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
 import {
@@ -104,7 +105,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 27;
+const SCHEMA_VERSION = 28;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -928,6 +929,40 @@ export class Ledger {
     if (version < 25) this.migrateT3OperatorSettings();
     if (version < 26) this.migrateLiveVoiceModel();
     if (version < 27) this.migrateRemovedRealtimeAudio();
+    if (version < 28) this.migrateChatAssets();
+  }
+
+  private migrateChatAssets(): void {
+    this.transaction(() => {
+      // Broaden the SQLite MIME constraint while preserving pending upload and dispatch identity.
+      const allowedMime = attachmentMimeSchema.options.map((mime) => `'${mime}'`).join(",");
+      this.database.exec(`
+        CREATE TABLE attachments_v28 (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          owner_id TEXT NOT NULL, connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          filename TEXT NOT NULL, mime TEXT NOT NULL CHECK (mime IN (${allowedMime})),
+          size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0 AND size_bytes <= 10485760),
+          sha256 TEXT NOT NULL CHECK (length(sha256) = 64), created_at INTEGER NOT NULL,
+          bound_command_id TEXT, ordinal INTEGER CHECK (ordinal IS NULL OR (ordinal >= 0 AND ordinal < 5)),
+          terminal_at INTEGER,
+          CHECK ((bound_command_id IS NULL AND ordinal IS NULL) OR (bound_command_id IS NOT NULL AND ordinal IS NOT NULL))
+        ) STRICT;
+        INSERT INTO attachments_v28 SELECT * FROM attachments;
+        DROP TABLE attachments;
+        ALTER TABLE attachments_v28 RENAME TO attachments;
+        CREATE UNIQUE INDEX attachment_command_order ON attachments(bound_command_id, ordinal) WHERE bound_command_id IS NOT NULL;
+        CREATE INDEX attachment_session ON attachments(session_id);
+        CREATE INDEX attachment_expiry ON attachments(bound_command_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS display_assets (
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          id TEXT NOT NULL, mime TEXT NOT NULL, content BLOB NOT NULL,
+          PRIMARY KEY (session_id, id)
+        ) STRICT;
+        PRAGMA user_version = 28;
+      `);
+    });
   }
 
   /**
@@ -3382,12 +3417,10 @@ export class Ledger {
   expireAttachmentRecords(now = Date.now()): AttachmentRecord[] {
     return this.transaction(() => {
       const rows = this.database
-        .query<AttachmentRow, [number, number]>(`
-          SELECT * FROM attachments
-          WHERE (bound_command_id IS NULL AND created_at < ?)
-             OR (terminal_at IS NOT NULL AND terminal_at < ?)
+        .query<AttachmentRow, [number]>(`
+          SELECT * FROM attachments WHERE bound_command_id IS NULL AND created_at < ?
         `)
-        .all(now - 60 * 60 * 1_000, now - 24 * 60 * 60 * 1_000);
+        .all(now - 60 * 60 * 1_000);
       for (const row of rows)
         this.database.query("DELETE FROM attachments WHERE id = ?").run(row.id);
       return rows.map((row) => this.mapAttachment(row));

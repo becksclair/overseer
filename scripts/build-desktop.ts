@@ -69,6 +69,10 @@ export async function buildDesktopRendererArtifacts(
 ): Promise<void> {
   const rendererOutputRoot = resolve(rendererOutputRootInput);
   await mkdir(rendererOutputRoot, { recursive: true });
+  await copyFile(
+    Bun.resolveSync("@fontsource-variable/inter/LICENSE", resolve(projectRoot, "apps/desktop")),
+    resolve(rendererOutputRoot, "Inter-OFL.txt"),
+  );
   run([
     "bun",
     "build",

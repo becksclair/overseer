@@ -1,0 +1,8 @@
+/* Default interface and code stacks used by T3 Code's desktop renderer. */
+:root {
+  --t3-font-sans:
+    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  --t3-font-mono:
+    ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  font-family: var(--t3-font-sans);
+}

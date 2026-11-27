@@ -10,6 +10,7 @@ import type {
   VoiceSettings,
 } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
+import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
@@ -32,6 +33,8 @@ import {
   OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
+  operatorModelChoiceSchema,
+  type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
@@ -101,8 +104,9 @@ export type ControlServiceOptions = {
     result: ReturnType<Ledger["commitCommand"]>,
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
+  threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
   /** Live operator model catalog for the settings capabilities response. */
-  operatorCatalog?: () => Promise<SettingsCapabilities["operator"]["providers"]>;
+  operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   prepareReset?: (
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
@@ -147,6 +151,7 @@ export type ControlServiceOptions = {
   listAndroidDevices?: () => unknown;
   revokeAndroidDevice?: (deviceId: string) => unknown;
   attachmentRoot?: string;
+  displayAssetRoots?: DisplayAssetRoots;
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -362,14 +367,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const databasePath = ledger.database.filename;
   const temporaryAttachmentRoot =
-    !options.attachmentRoot && (!options.ledgerPath || options.ledgerPath === ":memory:");
+    !options.attachmentRoot && (!databasePath || databasePath === ":memory:");
   const attachmentRoot =
     options.attachmentRoot ??
-    (options.ledgerPath && options.ledgerPath !== ":memory:"
-      ? `${options.ledgerPath}.attachments`
-      : join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`));
-  const attachments = new AttachmentStore(attachmentRoot, ledger);
+    (temporaryAttachmentRoot
+      ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
+      : `${databasePath}.attachments`);
+  const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<unknown, SocketData>();
@@ -485,14 +491,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
+      if (assetMatch && request.method === "GET") {
+        try {
+          const sessionId = decodeURIComponent(assetMatch[1]!);
+          if (authenticated.kind === "device")
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          return await attachments.assetResponse(
+            sessionId,
+            assetMatch[2]!,
+            request.headers.get("range"),
+          );
+        } catch {
+          return errorResponse("not_found", "Asset not found", 404);
+        }
+      }
       const attachmentMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/attachments(?:\/([^/]+))?$/,
       );
       if (attachmentMatch && (request.method === "POST" || request.method === "DELETE")) {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Desktop administrator authorization required", 403);
         const sessionId = decodeURIComponent(attachmentMatch[1] ?? "");
-        const clientId = request.headers.get("x-client-id");
+        const clientId =
+          authenticated.kind === "device"
+            ? `android:${authenticated.deviceId}`
+            : request.headers.get("x-client-id");
         const epoch = Number(request.headers.get("x-connection-epoch"));
         if (!clientId || !Number.isInteger(epoch) || epoch < 1)
           return errorResponse(
@@ -501,18 +523,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             401,
           );
         try {
-          const live = [...clients.values()].some(
-            (data) =>
-              data.clientId === clientId &&
-              data.sessionId === sessionId &&
-              data.epoch === epoch &&
-              data.owner === "desktop" &&
-              data.principal.kind === "admin",
-          );
-          if (!live)
+          const isLive = () =>
+            [...clients.values()].some(
+              (data) =>
+                data.clientId === clientId &&
+                data.sessionId === sessionId &&
+                data.epoch === epoch &&
+                (authenticated.kind === "device"
+                  ? data.owner === "android" &&
+                    data.principal.kind === "device" &&
+                    data.principal.deviceId === authenticated.deviceId
+                  : data.owner === "desktop" && data.principal.kind === "admin"),
+            );
+          if (!isLive())
             return errorResponse(
               "forbidden",
-              "Attachment fence is not an active desktop connection",
+              "Attachment fence is not an active client connection",
               403,
             );
           if (request.method === "DELETE") {
@@ -529,18 +555,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ownerId: clientId,
             epoch,
             body: request.body,
-            filename: request.headers.get("x-filename") ?? "attachment",
+            filename: request.headers.has("x-filename-encoded")
+              ? decodeURIComponent(request.headers.get("x-filename-encoded")!)
+              : (request.headers.get("x-filename") ?? "attachment"),
             assertLive: () => {
-              const stillLive = [...clients.values()].some(
-                (data) =>
-                  data.clientId === clientId &&
-                  data.sessionId === sessionId &&
-                  data.epoch === epoch &&
-                  data.owner === "desktop" &&
-                  data.principal.kind === "admin",
-              );
-              if (!stillLive)
-                throw new Error("Attachment fence is no longer an active desktop connection");
+              if (!isLive())
+                throw new Error("Attachment fence is no longer an active client connection");
             },
           });
           return json({ attachment: meta }, 201);
@@ -697,7 +717,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const live = settingsCapabilitiesSchema.shape.operator.safeParse({
               runtime_modes: [...OPERATOR_RUNTIME_MODES],
               available: true,
-              providers: await options.operatorCatalog(),
+              providers: await options.operatorCatalog(url.searchParams.get("search") ?? undefined),
             });
             if (live.success) operator = live.data;
             else
@@ -731,6 +751,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
             code === "revision_conflict" ? 409 : 400,
             code === "revision_conflict" ? ledger.defaultSettings() : undefined,
           );
+        }
+      }
+      const modelMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/operator-model$/);
+      if (modelMatch && (request.method === "GET" || request.method === "PATCH")) {
+        const sessionId = decodeURIComponent(modelMatch[1]!);
+        try {
+          ledger.assertSessionAuthorized(
+            sessionId,
+            authenticated.kind === "device" ? authenticated.deviceId : undefined,
+          );
+        } catch {
+          return errorResponse("forbidden", "This session is unavailable", 403);
+        }
+        if (!options.threadModel)
+          return errorResponse("unavailable", "Operator model selection is unavailable", 503);
+        try {
+          const choice =
+            request.method === "PATCH"
+              ? operatorModelChoiceSchema.parse(
+                  JSON.parse(await readBoundedRequestBody(request, 8192)),
+                )
+              : undefined;
+          return json(await options.threadModel(sessionId, choice));
+        } catch (error) {
+          return errorResponse("model_selection_failed", safeMessage(error));
         }
       }
       const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);

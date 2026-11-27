@@ -1,3 +1,7 @@
+import { mountOperatorPicker } from "@overseer/ui/operator-picker";
+import { operatorModelChoiceSchema } from "@overseer/protocol";
+import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
+import { createChatProjection } from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -31,7 +35,7 @@ import {
   voiceNativeDraftSchema,
 } from "@overseer/protocol";
 import type { ClientDeliveryControlClientMessage, OwningClientSession } from "@overseer/protocol";
-import { ArrowDown, ArrowUp, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
+import { ArrowDown, ArrowUp, Square, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -224,7 +228,7 @@ let sessionCatalogRequestFence = createSessionCatalogRequestFence();
 let renderedContextBoundaryFor: string | undefined;
 const lateOutcomeClient = createLateOutcomeClient({
   storage: localStorage,
-  render: (information) => entry("Recovered result", information, "operator"),
+  render: (information) => entry("assistant", information),
   reenter: (information) => {
     if (voiceProvider === "openai" && identity)
       eventChannel?.send(liveAppendEvent("commentary", information));
@@ -248,7 +252,6 @@ const deliveryController = createOwningClientDeliveryController({
   onLateOutcome: (delivery) => ({ requestId: lateOutcomeClient.apply(delivery) }),
 });
 let deliveryMessageTask: Promise<void> = Promise.resolve();
-const latestTaskText = new Map<string, string>();
 
 const bubbleClient = createVoiceBubbleClient({
   api: window.overseer.bubble,
@@ -443,7 +446,9 @@ function setServiceStatus(online: boolean) {
 }
 
 function setVoiceStatus(text: string) {
-  if (running) activityLabel.textContent = text;
+  if (!running) return;
+  activityLabel.textContent = text;
+  activityLabel.hidden = false;
 }
 
 let serviceHealthCheckPending = false;
@@ -451,7 +456,17 @@ async function refreshServiceStatus() {
   if (serviceHealthCheckPending) return;
   serviceHealthCheckPending = true;
   try {
-    setServiceStatus((await window.overseer.service.health()).online);
+    const { online } = await window.overseer.service.health();
+    setServiceStatus(online);
+    if (online && !identity && activeTaskId && !running) {
+      // An unacknowledged command may already be reconciling over a new socket.
+      const taskId = activeTaskId;
+      await controlCommandTask;
+      if (activeTaskId === taskId && !running && !identity)
+        await ensureComposerControl().catch(() => {
+          // Retry on the next daemon health check while this task still needs its result.
+        });
+    }
   } catch {
     setServiceStatus(false);
   } finally {
@@ -461,47 +476,31 @@ async function refreshServiceStatus() {
 
 function setActivity(next: VoiceOrbActivity) {
   activity = next;
+  activityLabel.hidden = !running || next === "idle";
   activityLabel.textContent = running ? next : "Ready";
   orb.setState({ phase: "active", activity: running ? next : "idle" });
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
 }
 
-function timelinePinned() {
-  return timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 32;
-}
+const chatProjection = createChatProjection();
+const assetUrl = (id: string) =>
+  `overseer-asset://session/${encodeURIComponent(sessionSelection.sessionId)}/${encodeURIComponent(id)}`;
+const chatTimeline = mountChatTimeline(timeline, {
+  composer: taskForm,
+  resolveAssetUrl: assetUrl,
+  githubPreview: (href) => window.overseer.githubPreview(href),
+  assistantName: "Kate",
+  onPinnedChange: (pinned) => {
+    jumpLatestButton.hidden = pinned;
+  },
+  openLink: (url) => {
+    void window.overseer.openLink(url);
+  },
+});
+chatTimeline.clear("Start or resume a session.");
 
-function scrollToLatest() {
-  timeline.scrollTo({ top: timeline.scrollHeight, behavior: "smooth" });
-  jumpLatestButton.hidden = true;
-}
-
-function entry(
-  label: string,
-  text: string,
-  kind: "voice" | "operator" | "error" = "voice",
-  forceScroll = false,
-) {
-  const wasPinned = timelinePinned();
-  timeline.querySelector(".empty")?.remove();
-  const item = document.createElement("article");
-  item.className = "entry";
-  item.dataset.kind = kind;
-  item.dataset.role =
-    label === "You" ? "user" : label === "Voice" || label === "Operator" ? "prose" : "system";
-  const heading = document.createElement("div");
-  heading.className = "entry__label";
-  heading.textContent = label;
-  const content = document.createElement("div");
-  content.className = "entry__text";
-  content.textContent = text;
-  item.append(heading, content);
-  timeline.append(item);
-  if (wasPinned || forceScroll) {
-    timeline.scrollTop = timeline.scrollHeight;
-    jumpLatestButton.hidden = true;
-  } else {
-    jumpLatestButton.hidden = false;
-  }
+function entry(role: ChatTimelineRow["role"], text: string) {
+  chatTimeline.append({ role, text });
   void bubbleClient.setText(text).catch(reportBubblePresentationError);
 }
 
@@ -512,6 +511,28 @@ function mountIcon(selector: string, icon: typeof Plus, size = 19) {
 mountIcon("#add-attachment-icon", Plus, 16);
 mountIcon("#send-task-icon", ArrowUp, 16);
 mountIcon("#jump-latest-icon", ArrowDown);
+mountIcon("#cancel-task-icon", Square, 14);
+const chatMic = element<HTMLButtonElement>("#chat-mic");
+mountChatPreferences(element("#chat-preferences"));
+const operatorPicker = mountOperatorPicker(element("#operator-picker-root"), {
+  ensureSession: async () => (await ensureComposerControl()).sessionId,
+  capabilities: async (search?: string) => {
+    const result = await window.overseer.settings.capabilities(search);
+    if (!result.available) throw new Error(result.reason);
+    return settingsCapabilitiesSchema.parse(result.body);
+  },
+  read: (sessionId) => composerModel(sessionId),
+  save: (sessionId, choice) => composerModel(sessionId, choice),
+});
+async function composerModel(
+  sessionId: string,
+  choice?: import("@overseer/protocol").OperatorModelChoice,
+) {
+  const result = await window.overseer.settings.operatorModel(sessionId, choice);
+  if (!result.available) throw new Error(result.reason);
+  return operatorModelChoiceSchema.parse(result.body);
+}
+chatMic.addEventListener("click", () => startButton.click());
 
 function setChatDrawer(open: boolean, focus = false) {
   chatDrawer.dataset.open = String(open);
@@ -583,7 +604,16 @@ function updateComposerAvailability() {
   const readyCount = [...composerAttachments.values()].filter(
     (item) => item.state === "ready",
   ).length;
-  const canCompose = !!identity && !activeTaskId;
+  const canCompose = !activeTaskId && !selectedCatalogItem()?.deletion;
+  chatTimeline.setThinking(!!activeTaskId && !!identity && !pendingApproval && !pendingQuestion);
+  chatMic.setAttribute("aria-pressed", String(running));
+  chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
+  chatMic.title = chatMic.getAttribute("aria-label")!;
+  sendTaskButton.hidden = !!activeTaskId;
+  operatorPicker.setSession(
+    sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
+    !canCompose,
+  );
   const hasText = taskInput.value.trim().length > 0;
   taskInput.disabled = !canCompose;
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
@@ -667,20 +697,16 @@ function invalidateComposerAttachments(message: string) {
 }
 
 function clearTimeline(message = "Start or resume a voice session.") {
-  timeline.replaceChildren();
-  const empty = document.createElement("div");
-  empty.className = "empty";
-  empty.textContent = message;
-  timeline.append(empty);
+  chatTimeline.clear(message);
+  chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
-  latestTaskText.clear();
   activeTaskId = undefined;
   pendingApproval = undefined;
   pendingQuestion = undefined;
   approval.dataset.visible = "false";
   renderQuestion();
   cancelButton.disabled = true;
-  taskInput.disabled = true;
+  updateComposerAvailability();
   renderedContextBoundaryFor = undefined;
 }
 
@@ -1072,13 +1098,14 @@ function sendCommand(
 }
 
 async function delegate(instruction: string, attachmentIds: string[]) {
+  await ensureComposerControl();
   if (activeTaskId) throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
   activeTaskId = taskId;
   pendingSubmissionTaskId = taskId;
   cancelButton.disabled = false;
   updateComposerAvailability();
-  scrollToLatest();
+  chatTimeline.jumpToLatest();
   try {
     await sendCommand("TaskSteer", { instruction, attachmentIds }, taskId);
   } catch (error) {
@@ -1093,7 +1120,6 @@ async function delegate(instruction: string, attachmentIds: string[]) {
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
-  latestTaskText.delete(taskId);
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
     approval.dataset.visible = "false";
@@ -1109,6 +1135,7 @@ function clearTaskState(taskId: string | undefined) {
 }
 
 function handleControlEvent(event: EventEnvelope) {
+  if (identity && event.sessionId !== identity.sessionId) return;
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
@@ -1118,47 +1145,38 @@ function handleControlEvent(event: EventEnvelope) {
     event.sequence > selected.contextStartSequence &&
     renderedContextBoundaryFor !== event.sessionId
   ) {
-    entry("Session reset", "A new empty operator thread begins here.", "operator");
+    entry("activity", "A new empty operator thread begins here.");
     renderedContextBoundaryFor = event.sessionId;
+  }
+  for (const row of chatProjection.rows(event)) {
+    chatTimeline.append({
+      ...row,
+      forceScroll:
+        row.role === "user" &&
+        event.taskId !== undefined &&
+        event.taskId === pendingSubmissionTaskId,
+    });
+    if (row.text && row.role !== "activity")
+      void bubbleClient.setText(row.text).catch(reportBubblePresentationError);
   }
   switch (event.type) {
     case "UserTurnFinal":
-      entry("You", event.payload.text);
-      // A spoken turn may confirm or change a pending voice draft.
       if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
-      break;
-    case "AssistantTurnFinal":
-      // Spoken turns come from the voice call; the rest are the operator's replies.
-      if (event.source === "openai") {
-        entry("Voice", event.payload.text);
-        break;
-      }
-      if (event.taskId) latestTaskText.set(event.taskId, event.payload.text);
-      entry("Operator", event.payload.text, "operator");
       break;
     case "TaskAccepted":
       activeTaskId = event.taskId;
       cancelButton.disabled = false;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
-        if (event.payload.submission?.text)
-          entry("You", event.payload.submission.text, "voice", true);
         pendingSubmissionTaskId = undefined;
         taskInput.value = "";
         composerAttachments.clear();
         renderAttachments();
         resizeTaskInput();
-      } else if (event.payload.submission?.text) {
-        entry("You", event.payload.submission.text, "voice");
       }
       updateComposerAvailability();
-      entry("Task accepted", "The operator accepted the task", "operator");
-      break;
-    case "TaskProgress":
-      entry("Progress", event.payload.message, "operator");
       break;
     case "TaskQuestion":
       setChatDrawer(true);
-      entry("Question", event.payload.prompt, "operator");
       if (event.taskId) {
         pendingQuestion = {
           questionId: event.payload.questionId,
@@ -1171,35 +1189,19 @@ function handleControlEvent(event: EventEnvelope) {
     case "TaskApprovalRequired":
       setChatDrawer(true);
       if (event.taskId) {
-        pendingApproval = {
-          approvalId: event.payload.approvalId,
-          taskId: event.taskId,
-        };
+        pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
         approvalPrompt.textContent = event.payload.prompt;
         approval.dataset.visible = "true";
       }
       break;
     case "TaskCompleted":
-      if (!event.taskId || event.payload.summary !== latestTaskText.get(event.taskId))
-        entry("Completed", event.payload.summary ?? "Task completed", "operator");
-      else entry("Completed", "Task completed", "operator");
-      clearTaskState(event.taskId);
-      void refreshSessionCatalog().catch(() => {});
-      break;
     case "TaskFailed":
-      entry("Task failed", event.payload.message, "error");
-      clearTaskState(event.taskId);
-      void refreshSessionCatalog().catch(() => {});
-      break;
     case "TaskCancelled":
-      entry("Cancelled", event.payload.reason ?? "Task cancelled", "operator");
       clearTaskState(event.taskId);
       void refreshSessionCatalog().catch(() => {});
-      break;
-    case "SessionError":
-      entry("Session error", event.payload.message, "error");
       break;
   }
+  updateComposerAvailability();
 }
 
 window.overseer.control.onMessage((raw) => {
@@ -1233,10 +1235,10 @@ window.overseer.control.onMessage((raw) => {
         rejectControlReady?.(new Error(messageText));
         return;
       }
-      entry("Control error", messageText, "error");
+      entry("error", messageText);
     }
   } catch {
-    entry("Control error", "Received an invalid control message", "error");
+    entry("error", "Received an invalid control message");
   }
 });
 
@@ -1245,7 +1247,11 @@ window.overseer.control.onStatus(() => {
     new Error("Control disconnected before result recovery completed"),
   );
   void refreshServiceStatus();
-  if (!running) return;
+  if (!running) {
+    identity = undefined;
+    updateComposerAvailability();
+    return;
+  }
   setVoiceStatus("Control disconnected");
   if (voiceProvider === "gemini" && reconnectingCall !== callGeneration) {
     const call = callGeneration;
@@ -1284,9 +1290,9 @@ window.overseer.gemini.onEvent((raw) => {
     } else if (event.type === "audio" && event.data && event.mimeType) {
       playGeminiAudio(event.mimeType, event.data);
     } else if (event.type === "input-transcript" && event.text) {
-      entry("You", event.text);
+      entry("user", event.text);
     } else if (event.type === "output-transcript" && event.text) {
-      entry("Voice", event.text);
+      entry("assistant", event.text);
     } else if (event.type === "turn-complete") {
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
@@ -1321,11 +1327,10 @@ function handleRealtime(raw: string) {
   if (event.type === "error") {
     const liveError = event.error as { message?: unknown } | undefined;
     entry(
-      "Voice error",
+      "error",
       typeof liveError?.message === "string"
         ? liveError.message
         : "The voice call reported an error",
-      "error",
     );
   }
 }
@@ -1343,7 +1348,7 @@ function interruptSpeech() {
 }
 
 async function waitForControl() {
-  if (identity) return;
+  if (identity) return identity;
   await Promise.race([
     new Promise<void>((resolve, reject) => {
       resolveControlReady = resolve;
@@ -1353,9 +1358,13 @@ async function waitForControl() {
       setTimeout(() => reject(new Error("Control session timed out")), 8_000),
     ),
   ]);
+  const connected = identity as OwningClientSession | undefined;
+  if (!connected) throw new Error("Control session did not provide an identity");
+  return connected;
 }
 
 async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
+  identity = undefined;
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");
@@ -1369,10 +1378,42 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
     afterSequence,
   });
   if (!result.available) throw new Error(result.reason);
-  await waitForControl();
-  if (!identity) throw new Error("Control session did not provide an identity");
+  const connected = await waitForControl();
+  if (connected.sessionId !== sessionId || sessionSelection.sessionId !== sessionId)
+    throw new Error("Selected conversation changed");
   setSessionSelection(resumeSessionSelection(sessionId));
-  return identity;
+  updateComposerAvailability();
+  return connected;
+}
+
+let openingComposer: Promise<OwningClientSession> | undefined;
+async function ensureComposerControl() {
+  if (identity?.sessionId === sessionSelection.sessionId) return identity;
+  if (openingComposer) return openingComposer;
+  const selectedId = sessionSelection.sessionId;
+  const connecting = lifecycleTask.then(async () => {
+    if (selectedId !== sessionSelection.sessionId) throw new Error("Selected conversation changed");
+    if (identity?.sessionId === selectedId) return identity;
+    const selected = selectedCatalogItem();
+    if (selected?.deletion) throw new Error("This session is being deleted");
+    if (selected) voiceProvider = selected.provider;
+    else {
+      const configured = await window.overseer.voice.provider();
+      if (!configured.available) throw new Error(configured.reason);
+      voiceProvider = configured.provider;
+    }
+    return startControl();
+  });
+  lifecycleTask = connecting.then(
+    () => {},
+    () => {},
+  );
+  openingComposer = connecting;
+  try {
+    return await connecting;
+  } finally {
+    openingComposer = undefined;
+  }
 }
 
 async function withLifecycleControl<T>(
@@ -1390,7 +1431,7 @@ async function withLifecycleControl<T>(
     await deliveryMessageTask;
     await window.overseer.control.disconnect();
     identity = undefined;
-    taskInput.disabled = true;
+    updateComposerAvailability();
     voiceProvider = "openai";
   }
 }
@@ -1398,7 +1439,8 @@ async function withLifecycleControl<T>(
 async function replaySelectedSession(item: SessionCatalogItem): Promise<void> {
   if (running || selectedCatalogItem()?.sessionId !== item.sessionId) return;
   sessionLibraryStatus.textContent = "Replaying saved session…";
-  await withLifecycleControl(async () => {}, { replayAll: true });
+  voiceProvider = item.provider;
+  await startControl({ replayAll: true });
   await refreshSessionCatalog();
   const selected = selectedCatalogItem();
   if (selected?.sessionId === item.sessionId)
@@ -1739,7 +1781,7 @@ async function stopSession() {
   await window.overseer.control.disconnect();
   identity = undefined;
   voiceProvider = "openai";
-  taskInput.disabled = true;
+  updateComposerAvailability();
   startButton.textContent = "Start voice";
   interruptButton.disabled = true;
   setActivity("idle");
@@ -1754,7 +1796,7 @@ async function stopSession() {
 
 function showError(error: unknown) {
   const message = error instanceof Error ? error.message : "Unexpected desktop error";
-  entry("Error", message, "error");
+  entry("error", message);
   setVoiceStatus("Needs attention");
 }
 
@@ -1775,6 +1817,7 @@ async function toggleSession() {
   running = true;
   callGeneration += 1;
   renderUpdateButton();
+  updateComposerAvailability();
   renderSessionCatalog();
   startButton.textContent = "End voice";
   setVoiceStatus("Connecting…");
@@ -1782,15 +1825,17 @@ async function toggleSession() {
   try {
     const resumeExisting = sessionSelection.mode === "resume";
     const selected = selectedCatalogItem();
-    if (resumeExisting && !selected) throw new Error("Selected session is no longer available");
+    if (resumeExisting && !selected && identity?.sessionId !== sessionSelection.sessionId)
+      throw new Error("Selected session is no longer available");
     if (selected) voiceProvider = selected.provider;
     else {
       const provider = await window.overseer.voice.provider();
       if (!provider.available) throw new Error(provider.reason);
       voiceProvider = provider.provider;
     }
-    if (resumeExisting) clearTimeline("Replaying session history…");
-    const currentIdentity = await startControl({ replayAll: resumeExisting });
+    const connected = identity?.sessionId === sessionSelection.sessionId ? identity : undefined;
+    if (resumeExisting && !connected) clearTimeline("Replaying session history…");
+    const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
     if (voiceProvider === "gemini") {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
@@ -1831,7 +1876,11 @@ newSessionButton.addEventListener("click", () => {
   if (running) return;
   setSessionSelection(createNewSessionSelection());
   clearWorkStatus();
-  clearTimeline("Press Start voice to create a new session and operator thread.");
+  if (identity) {
+    identity = undefined;
+    void window.overseer.control.disconnect();
+  }
+  clearTimeline("Message Kate or start a voice call.");
   renderSessionCatalog();
   startButton.focus();
 });
@@ -1898,10 +1947,14 @@ loadMoreSessionsButton.addEventListener("click", () => {
 
 interruptButton.addEventListener("click", interruptSpeech);
 cancelButton.addEventListener("click", () => {
-  if (activeTaskId)
-    void sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, activeTaskId).catch(
-      showError,
-    );
+  const taskId = activeTaskId;
+  if (!taskId) return;
+  void ensureComposerControl()
+    .then(async () => {
+      if (activeTaskId === taskId)
+        await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
+    })
+    .catch(showError);
 });
 
 taskForm.addEventListener("submit", (event) => {
@@ -1924,12 +1977,15 @@ taskInput.addEventListener("keydown", (event) => {
   if (!sendTaskButton.disabled) taskForm.requestSubmit();
 });
 
-timeline.addEventListener("scroll", () => {
-  if (timelinePinned()) jumpLatestButton.hidden = true;
-});
-jumpLatestButton.addEventListener("click", scrollToLatest);
+jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
 
-addAttachmentButton.addEventListener("click", () => {
+addAttachmentButton.addEventListener("click", async () => {
+  try {
+    await ensureComposerControl();
+  } catch (error) {
+    showError(error);
+    return;
+  }
   const requestId = crypto.randomUUID();
   const ready = [...composerAttachments.values()].flatMap((item) =>
     item.state === "ready" && item.attachment ? [item.attachment] : [],

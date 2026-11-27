@@ -1,0 +1,114 @@
+/* T3 HTML render's document variables, backed by the same palette as the drawer.
+ * Served after T3's bundled :root defaults and before page styles, so pages can still override them. */
+:root {
+  color-scheme: light dark;
+  --background: var(--t3-thread-canvas);
+  --foreground: var(--t3-foreground);
+  --card: var(--t3-card);
+  --card-foreground: var(--foreground);
+  --popover: var(--t3-card-alt);
+  --popover-foreground: var(--foreground);
+  --muted: var(--t3-grouped-card);
+  --muted-foreground: var(--t3-foreground-muted);
+  --secondary: var(--t3-grouped-card);
+  --secondary-foreground: var(--t3-foreground-secondary);
+  --border: var(--t3-border);
+  --input: var(--t3-input-border);
+  --ring: var(--t3-focus);
+  --primary: var(--t3-primary);
+  --primary-foreground: var(--t3-primary-foreground);
+  --accent: var(--primary);
+  --accent-foreground: var(--primary-foreground);
+  --accent-surface: var(--t3-row-hover);
+  --accent-surface-foreground: var(--foreground);
+  --destructive: var(--t3-danger-foreground);
+  --destructive-foreground: var(--t3-danger-foreground);
+  --destructive-surface: var(--t3-danger);
+  --warning: #d97706;
+  --warning-foreground: light-dark(#92400e, #fbbf24);
+  --warning-surface: light-dark(#ffedd5, #451a03);
+  --success: #10b981;
+  --success-foreground: light-dark(#047857, #34d399);
+  --info: #3b82f6;
+  --info-foreground: light-dark(#1d4ed8, #60a5fa);
+  --code-background: var(--t3-md-code-bg);
+  --code-foreground: var(--t3-md-code-text);
+  --chart-1: var(--accent);
+  --chart-2: light-dark(#0d9488, #2dd4bf);
+  --chart-3: light-dark(#d97706, #fbbf24);
+  --chart-4: light-dark(#9333ea, #c084fc);
+  --chart-5: light-dark(#e11d48, #fb7185);
+  --chart-6: light-dark(#65a30d, #a3e635);
+  --radius: 0.625rem;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+:where(html) {
+  accent-color: var(--primary);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+}
+:where(pre, code, kbd, samp) {
+  font-family: var(--font-mono);
+}
+:where(a[href]) {
+  color: var(--t3-md-link);
+}
+
+/* Give native controls a themed baseline while preserving their keyboard and picker behavior. */
+:where(button, input, select, textarea) {
+  font: inherit;
+}
+:where(
+  button,
+  select,
+  textarea,
+  input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="file"],
+    [type="image"],
+    [type="hidden"]
+  )
+) {
+  color: var(--foreground);
+  background-color: var(--t3-input);
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+  padding: 0.35em 0.65em;
+}
+:where(button, input[type="button"], input[type="submit"], input[type="reset"]),
+:where(input)::file-selector-button {
+  color: var(--primary-foreground);
+  background-color: var(--primary);
+  border: 1px solid var(--primary);
+  border-radius: var(--radius);
+  padding: 0.35em 0.75em;
+}
+:where(input)::file-selector-button {
+  margin-inline-end: 0.5em;
+  font: inherit;
+}
+:where(input[type="color"]) {
+  padding: 0.15em;
+}
+:where(option, optgroup, dialog) {
+  color: var(--foreground);
+  background-color: var(--popover);
+}
+:where(dialog) {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+:where(input, textarea)::placeholder {
+  color: var(--t3-placeholder);
+}
+:where(button, input, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+:where(button, input, select, textarea):disabled {
+  opacity: 0.62;
+}

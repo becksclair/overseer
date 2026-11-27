@@ -1,4 +1,5 @@
 import "@fontsource-variable/inter";
+import "@overseer/ui/theme.css";
 import "./bubble-app.css";
 import "@overseer/ui/voice-orb.css";
 import { VoiceOrb } from "@overseer/ui";

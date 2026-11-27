@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
@@ -13,7 +13,7 @@
   </head>
   <body>
     <main class="shell">
-      <header class="topbar">
+      <header class="topbar nightly-titlebar">
         <div class="brand">
           <strong>Overseer</strong>
           <span class="status" id="connection-status">Offline</span>
@@ -59,8 +59,8 @@
 
       <section class="voice-stage" aria-label="Voice session">
         <div id="orb-host"></div>
-        <div class="activity-label" id="activity-label">Ready</div>
-        <p class="work-status" id="work-status" aria-live="polite" hidden>No active work</p>
+        <div class="activity-label" id="activity-label" hidden>Ready</div>
+        <p class="work-status" id="work-status" aria-live="polite" hidden></p>
         <button class="button button--primary voice-toggle" id="start-session" type="button">
           Start voice
         </button>
@@ -117,6 +117,7 @@
               <div class="settings-note">All defaults apply to newly created sessions only.</div>
               <button class="button button--primary" type="submit">Save defaults</button>
             </form>
+            <div id="chat-preferences"></div>
             <button class="settings-link" data-open-devices type="button">
               <span>
                 <strong>Manage devices</strong>
@@ -131,7 +132,7 @@
 
           <section class="composer">
             <form class="question" id="question" data-visible="false">
-              <span class="eyebrow">Operator needs your answer</span>
+              <span class="eyebrow">Kate has a question</span>
               <p id="voice-native-draft" class="voice-native-draft" hidden></p>
               <div id="question-fields"></div>
               <div class="approval-actions">
@@ -141,7 +142,7 @@
               </div>
             </form>
             <div class="approval" id="approval" data-visible="false">
-              <span class="eyebrow">Operator approval required</span>
+              <span class="eyebrow">Approval required</span>
               <p id="approval-prompt"></p>
               <div class="approval-actions">
                 <button class="button button--primary" id="approval-approve" type="button">
@@ -152,23 +153,31 @@
             </div>
             <form class="task-form" id="task-form">
               <div class="attachment-list" id="attachment-list" aria-live="polite"></div>
+              <button
+                class="icon-button icon-button--add"
+                id="add-attachment"
+                type="button"
+                aria-label="Add attachments"
+                disabled
+              >
+                <span id="add-attachment-icon" aria-hidden="true"></span>
+              </button>
               <textarea
                 id="task-input"
-                placeholder="Ask the operator…"
+                placeholder="Message Kate…"
+                aria-label="Message Kate"
                 autocomplete="off"
                 rows="1"
-                disabled
               ></textarea>
               <div class="composer-actions">
+                <span id="operator-picker-root"></span>
                 <button
-                  class="icon-button icon-button--add"
-                  id="add-attachment"
+                  class="icon-button call-wave"
+                  id="chat-mic"
                   type="button"
-                  aria-label="Add attachments"
-                  disabled
-                >
-                  <span id="add-attachment-icon" aria-hidden="true"></span>
-                </button>
+                  aria-label="Start voice call"
+                  aria-pressed="false"
+                ></button>
                 <button
                   class="icon-button icon-button--send"
                   id="send-task"
@@ -178,10 +187,17 @@
                 >
                   <span id="send-task-icon" aria-hidden="true"></span>
                 </button>
+                <button
+                  class="icon-button"
+                  id="cancel-task"
+                  type="button"
+                  aria-label="Stop operator"
+                  title="Stop operator"
+                  disabled
+                >
+                  <span id="cancel-task-icon" aria-hidden="true"></span>
+                </button>
               </div>
-              <button class="button button--danger" id="cancel-task" type="button" disabled>
-                Cancel
-              </button>
             </form>
           </section>
         </div>

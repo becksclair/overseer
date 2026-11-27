@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
@@ -12,7 +12,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function setup() {
+function setup(threadId = "operator-1") {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
   const ledger = new Ledger(join(root, "ledger.sqlite"));
@@ -24,7 +24,7 @@ function setup() {
       voiceSessionId: "session-1",
       threadGeneration: 1,
       contextEpoch: 1,
-      opencodeSessionId: "operator-1",
+      opencodeSessionId: threadId,
       directory: "/project",
       agent: "overseer",
       providerId: "openai",
@@ -74,6 +74,99 @@ function accepted(commandId: string): EventDraft {
 }
 
 describe("daemon attachment spool", () => {
+  test("imports thread-owned charts and media, serves byte ranges after restart, and removes them with the session", async () => {
+    const threadId = "mcp:launch:" + "a".repeat(64);
+    const { ledger, store } = setup(threadId);
+    const base = roots.at(-1)!;
+    const rootsForDisplay = { workspace: base, t3Attachments: base, generatedImages: base };
+    const spool = new AttachmentStore(store.root, ledger, rootsForDisplay);
+    const input = { sessionId: "session-1", threadId };
+    const id = threadId.replaceAll(":", "-") + "-20ae9e7c-a9ea-4a0c-9262-5e346569b146-html";
+    const chart = "<!doctype html><button>Chart</button>";
+    writeFileSync(join(base, id + ".html"), chart);
+    const html = await spool.importDisplayAsset({
+      ...input,
+      source: { type: "t3-attachment", id, mime: "text/html", title: "Chart" },
+    });
+    expect(html.kind).toBe("html");
+    const htmlResponse = await spool.assetResponse(input.sessionId, html.id, null);
+    const rendered = await htmlResponse.text();
+    expect(rendered).toStartWith("<!doctype html><style data-overseer-theme>");
+    expect(rendered).toContain("--background: var(--t3-thread-canvas)");
+    expect(rendered).toContain("@media (prefers-color-scheme: dark)");
+    expect(rendered).toEndWith("<button>Chart</button>");
+    expect(Number(htmlResponse.headers.get("content-length"))).toBe(Buffer.byteLength(rendered));
+    const tail = await spool.assetResponse(input.sessionId, html.id, "bytes=-22");
+    expect(await tail.text()).toBe(rendered.slice(-22));
+    const t3Id = id.replace("b146-html", "b147-html");
+    writeFileSync(
+      join(base, t3Id + ".html"),
+      '<!doctype html><head><style id = "t3-theme">:root{--accent:#346bf1}</style><style>:root{--accent:orange}</style>',
+    );
+    const t3Page = await spool.importDisplayAsset({
+      ...input,
+      source: { type: "t3-attachment", id: t3Id, mime: "text/html", title: "Themed" },
+    });
+    const t3Rendered = await (await spool.assetResponse(input.sessionId, t3Page.id, null)).text();
+    expect(t3Rendered).toStartWith(
+      '<!doctype html><head><style id = "t3-theme">:root{--accent:#346bf1}</style><style data-overseer-theme>',
+    );
+    expect(t3Rendered).toEndWith("</style><style>:root{--accent:orange}</style>");
+    expect(htmlResponse.headers.get("content-security-policy")).toContain("sandbox");
+    const directory = join(base, ".overseer-media", input.threadId);
+    mkdirSync(directory, { recursive: true });
+    const wav = Buffer.from("RIFFabcdWAVEfmt test bytes");
+    writeFileSync(join(directory, "sample.wav"), wav);
+    const asset = await spool.importDisplayAsset({
+      ...input,
+      source: { type: "path", path: "sample.wav", title: "Clip" },
+    });
+    expect(asset.kind).toBe("audio");
+    expect(
+      await spool.importDisplayAsset({
+        ...input,
+        source: { type: "bytes", mime: "audio/wav", base64: wav.toString("base64"), title: "Clip" },
+      }),
+    ).toEqual(asset);
+    await expect(
+      spool.importDisplayAsset({
+        ...input,
+        source: { type: "path", path: join(base, id + ".html"), title: "Outside" },
+      }),
+    ).rejects.toThrow("authorized output");
+    await expect(
+      spool.importDisplayAsset({
+        ...input,
+        source: {
+          type: "t3-attachment",
+          id: "different-" + id,
+          title: "Other",
+          mime: "text/html",
+        },
+      }),
+    ).rejects.toThrow("another thread");
+    await spool.close();
+    await store.close();
+    ledger.close();
+    const reopened = new Ledger(join(base, "ledger.sqlite"));
+    const durable = new AttachmentStore(store.root, reopened, rootsForDisplay);
+    try {
+      const ranged = await durable.assetResponse(input.sessionId, asset.id, "bytes=8-11");
+      expect(ranged.status).toBe(206);
+      expect(ranged.headers.get("content-range")).toBe(`bytes 8-11/${wav.length}`);
+      expect(await ranged.text()).toBe("WAVE");
+      expect((await durable.assetResponse(input.sessionId, asset.id, "bytes=999999-")).status).toBe(
+        416,
+      );
+      expect((await durable.assetResponse("other", asset.id, null)).status).toBe(404);
+      reopened.database.query("DELETE FROM sessions WHERE session_id = ?").run(input.sessionId);
+      expect((await durable.assetResponse(input.sessionId, asset.id, null)).status).toBe(404);
+    } finally {
+      await durable.close();
+      reopened.close();
+    }
+  });
+
   test("normalizes Windows path separators before durable admission", async () => {
     const { ledger, epoch, store } = setup();
     const uploaded = await store.upload({
@@ -170,7 +263,7 @@ describe("daemon attachment spool", () => {
     ledger.close();
   });
 
-  test("rejects unknown binary content and expires only terminal blobs after grace", async () => {
+  test("rejects unknown binary content and retains submitted media for chat replay", async () => {
     const { ledger, epoch, store } = setup();
     await expect(
       store.upload({
@@ -179,6 +272,15 @@ describe("daemon attachment spool", () => {
         epoch,
         filename: "binary.bin",
         body: body(new Uint8Array([0, 255, 0, 254])),
+      }),
+    ).rejects.toThrow("Unsupported attachment type");
+    await expect(
+      store.upload({
+        sessionId: "session-1",
+        ownerId: "desktop-client",
+        epoch,
+        filename: "photo.heic",
+        body: body(Buffer.from("\0\0\0\x24ftypheic\0\0\0\0mif1MiPr", "latin1")),
       }),
     ).rejects.toThrow("Unsupported attachment type");
     const uploaded = await store.upload({
@@ -206,7 +308,7 @@ describe("daemon attachment spool", () => {
     const terminalAt = ledger.attachmentRecord(uploaded.id)?.terminalAt;
     expect(terminalAt).toBeNumber();
     await store.sweep(terminalAt! + 24 * 60 * 60 * 1_000 + 1);
-    expect(ledger.attachmentRecord(uploaded.id)).toBeUndefined();
+    expect(ledger.attachmentRecord(uploaded.id)?.boundCommandId).toBe(command.commandId);
     await store.close();
     ledger.close();
   });

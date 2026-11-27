@@ -42,7 +42,7 @@ Revocation uses the shared Radix AlertDialog with explicit Cancel and destructiv
 
 ## Shared presentation controls
 
-Desktop, its floating voice bubble, and Android bundle Inter Variable and use weight 500 as the application default, including menus, dialogs, and form controls. Native application selects remain the value/event compatibility surface, while the shared DOM enhancer renders Radix Select triggers and portals, mirrors programmatic changes, and retargets wrapping labels to the visible trigger. Shared buttons, menus, selects, and AlertDialog use Overseer's semantic violet, neutral, focus, border, and destructive tokens.
+Desktop and its floating voice bubble use T3’s Apple system font stack with bundled Inter Variable as a fallback. Android bundles DM Sans. Application text uses regular weight and controls use medium weight. Native application selects remain the value/event compatibility surface, while the shared DOM enhancer renders Radix Select triggers and portals, mirrors programmatic changes, and retargets wrapping labels to the visible trigger. Shared buttons, menus, selects, and AlertDialog use Overseer's semantic violet, neutral, focus, border, and destructive tokens.
 
 ## Verification
 

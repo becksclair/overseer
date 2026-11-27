@@ -3,15 +3,25 @@ import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   OPERATOR_RUNTIME_MODES,
+  isOperatorReasoningOption,
+  type OperatorModelChoice,
   coordinatorWorkerReportSchema,
   taskSteerTranscriptTailSchema,
+  type OperatorSubagent,
   type CoordinatorWorkerReport,
   type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
+import {
+  displayInstructions,
+  readDisplayTool,
+  spokenRichReply,
+  type OperatorDisplay,
+} from "./display.ts";
 import { T3McpClient, T3McpError } from "./mcp-client.ts";
 
 export * from "./credential.ts";
 export * from "./mcp-client.ts";
+export * from "./display.ts";
 
 export type OperatorOptionValue = string | number | boolean;
 /** A model on a T3 provider instance, with its model options (for example reasoning effort). */
@@ -47,7 +57,7 @@ export type OperatorAction =
       /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
       delivery?: "queue" | "steer";
     }
-  | { kind: "abort"; commandId: string }
+  | { kind: "abort"; commandId: string; stopThread?: true }
   | {
       kind: "permission";
       requestId: string;
@@ -71,12 +81,16 @@ export type OperatorResult =
   | { kind: "indeterminate"; commandId: string; reason: string };
 
 export type OperatorEvent =
+  | ({ kind: "display"; eventId: string; threadId: string } & OperatorDisplay)
   | {
       kind: "progress";
       eventId: string;
       threadId: string;
       messageID?: string;
       text: string;
+      itemId?: string;
+      detail?: { kind: "command" | "diff" | "plan"; text: string };
+      subagent?: OperatorSubagent;
       /** The run is stopped until someone approves or denies a permission request in T3. */
       approval?: true;
     }
@@ -99,6 +113,7 @@ export type OperatorEvent =
       messageID: string;
       text: string;
       finalized: true;
+      displayed?: true;
     };
 
 /**
@@ -124,6 +139,8 @@ export type OperatorCatalog = {
   providers: Array<{
     instanceId: string;
     displayName: string;
+    driverKind?: string;
+    omittedModels?: number;
     models: Array<{
       id: string;
       label: string;
@@ -169,7 +186,8 @@ export interface OperatorManagerContract {
   discard(operator: OperatorContract): Promise<void>;
   /** Best effort: settle the thread in T3 once its work has finished. Never throws. */
   settleWhenIdle(target: OperatorTarget): void;
-  catalog(): Promise<OperatorCatalog>;
+  catalog(search?: string): Promise<OperatorCatalog>;
+  threadModel?(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice>;
 }
 
 const TRANSCRIPT_TAIL_WARNING =
@@ -292,9 +310,22 @@ type ThreadShell = {
   archived?: boolean;
   settled?: boolean;
 };
+const subagentStatuses: Readonly<Record<string, OperatorSubagent["status"] | undefined>> = {
+  idle: "idle",
+  pending: "pending",
+  running: "running",
+  waiting: "waiting",
+  completed: "completed",
+  failed: "failed",
+  interrupted: "cancelled",
+  cancelled: "cancelled",
+};
+
 type ThreadItem = {
   position: number;
   itemId: string;
+  subagentId?: string;
+  updatedAt?: string;
   runId?: string | null;
   messageId?: string | null;
   type: string;
@@ -306,6 +337,7 @@ type ThreadItem = {
 };
 type ThreadRead = {
   thread: ThreadShell;
+  recentRuns?: { runId: string; requestedAt: string }[];
   items?: ThreadItem[];
   nextPosition?: number | null;
   earlierPosition?: number | null;
@@ -324,6 +356,13 @@ const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "cancelled", "int
 const IGNORED_ITEM_TYPES = new Set(["user_message", "checkpoint"]);
 const READ_PAGE_LIMIT = 100;
 const MAX_TEXT_CHARS = 20_000;
+
+const workDetails: Readonly<Record<string, "command" | "diff" | "plan" | undefined>> = {
+  command_execution: "command",
+  file_change: "diff",
+  proposed_plan: "plan",
+  todo_list: "plan",
+};
 
 /** Whether work is still outstanding: a run, background work, a thread wait or a question. */
 export function threadIsBusy(thread: ThreadShell): boolean {
@@ -356,11 +395,13 @@ type Subscription = {
   /** The operator's dispatch count as of the last poll that read the thread after it. */
   dispatchesSeen: number;
   sawText: boolean;
+  sawDisplay: boolean;
   settledPolls: number;
   knownRequests: Set<string>;
   emitted: Set<string>;
-  /** Unfinished assistant replies by item id, with their positions. */
-  pendingReplies: Map<string, number>;
+  /** Unfinished replies and tool results must be read again at their original positions. */
+  pendingItems: Map<string, number>;
+  subagents: Map<string, { snapshot: OperatorSubagent; retryMetadataAt: number }>;
   /** What the last error item said, and its run, for the failure that run ends in. */
   lastError?: { runId: string | null | undefined; text: string };
 };
@@ -368,9 +409,13 @@ type Subscription = {
 /** Yield an event once per subscription; the ledger rejects duplicate event ids. */
 function* once(state: Subscription, event: OperatorEvent) {
   if (state.emitted.has(event.eventId)) return;
-  state.emitted.add(event.eventId);
-  if (state.emitted.size > 10_000) state.emitted.delete(state.emitted.values().next().value!);
+  remember(state, event.eventId);
   yield event;
+}
+
+function remember(state: Subscription, eventId: string) {
+  state.emitted.add(eventId);
+  if (state.emitted.size > 10_000) state.emitted.delete(state.emitted.values().next().value!);
 }
 
 function operatorQuestion(question: QuestionRead["questions"][number]): OperatorQuestion {
@@ -471,7 +516,11 @@ export class T3Operator implements OperatorContract {
   ): Promise<string | undefined> {
     const uploaded = [];
     for (const attachment of attachments) {
-      const type = attachment.mime.startsWith("image/") ? "image" : "file";
+      // T3's image attachment variant accepts four raster types. Other decodable images
+      // (for example AVIF) travel as file attachments with their original MIME type.
+      const type = ["image/gif", "image/jpeg", "image/png", "image/webp"].includes(attachment.mime)
+        ? "image"
+        : "file";
       const prepared = await this.#client.call<{
         attachmentId: string;
         uploadUrl?: string;
@@ -560,7 +609,11 @@ export class T3Operator implements OperatorContract {
             ? renderTaskSteerTranscriptTail(action.transcriptTail)
             : undefined;
           const attachments = validatedAttachments(action.attachments);
-          const text = tail ? `${action.text}\n\n${tail}` : action.text;
+          // Every new foreground task carries its display contract, including resumed projects with
+          // user-maintained instructions. Steers and explicitly queued background lookups keep theirs.
+          const instructions =
+            action.delivery === undefined ? displayInstructions(this.target.threadId) : undefined;
+          const text = [instructions, action.text, tail].filter(Boolean).join("\n\n");
           const providerMessageId = attachments.length
             ? await this.#sendWithAttachments(text, attachments)
             : await this.#send(text, commandId, action.delivery === "steer" ? "auto" : "queue");
@@ -588,6 +641,7 @@ export class T3Operator implements OperatorContract {
               threadId: this.target.threadId,
               clientRequestId: commandId,
               reason: "Cancelled from Overseer",
+              ...(action.stopThread ? { stop: true } : {}),
             }),
           );
           // The interrupted turn ends as a cancellation even if the provider reports a failure.
@@ -640,15 +694,21 @@ export class T3Operator implements OperatorContract {
     });
   }
 
-  async #fullText(item: ThreadItem): Promise<string> {
+  async #fullText(item: ThreadItem, maxChars = Infinity): Promise<string> {
     let text = item.text ?? "";
     let offset = item.textTruncated ? item.nextTextOffset : undefined;
-    while (offset !== undefined && offset !== null) {
-      const page = await this.#read({ itemId: item.itemId, textOffset: offset });
+    while (offset !== undefined && offset !== null && text.length < maxChars) {
+      const page = await this.#read({
+        itemId: item.itemId,
+        textOffset: offset,
+        maxCharsPerItem: MAX_TEXT_CHARS,
+      });
       const continuation = page.items?.find((entry) => entry.itemId === item.itemId);
       if (!continuation?.text) break;
       text += continuation.text;
-      offset = continuation.textTruncated ? continuation.nextTextOffset : undefined;
+      const next = continuation.textTruncated ? continuation.nextTextOffset : undefined;
+      if (next != null && next <= offset) break;
+      offset = next;
     }
     return text;
   }
@@ -702,6 +762,7 @@ export class T3Operator implements OperatorContract {
       busyPeriod: resume || threadIsBusy(initial.thread),
       dispatchesSeen: dispatches,
       sawText: false,
+      sawDisplay: false,
       settledPolls: 0,
       // Live subscriptions ignore questions already pending; recovery re-delivers them (the
       // runtime drops any it recorded before the restart).
@@ -711,7 +772,8 @@ export class T3Operator implements OperatorContract {
           : [],
       ),
       emitted: new Set(),
-      pendingReplies: new Map(),
+      pendingItems: new Map(),
+      subagents: new Map(),
     };
     return this.#stream(state, signal);
   }
@@ -748,29 +810,122 @@ export class T3Operator implements OperatorContract {
     const page = await this.#readAfter(state.cursor);
     for (const item of page.items) {
       if (IGNORED_ITEM_TYPES.has(item.type)) continue;
-      if (item.type === "assistant_message") {
-        // Only unfinished replies hold the cursor back; they are re-read until they settle.
-        if (!TERMINAL_ITEM_STATUSES.has(item.status)) {
-          state.pendingReplies.set(item.itemId, item.position);
-          continue;
+      const finished = TERMINAL_ITEM_STATUSES.has(item.status);
+      const workKind = workDetails[item.type];
+      if (
+        item.type === "assistant_message" ||
+        item.type === "dynamic_tool" ||
+        item.type === "subagent" ||
+        workKind
+      ) {
+        if (finished) state.pendingItems.delete(item.itemId);
+        else state.pendingItems.set(item.itemId, item.position);
+      }
+      if (item.type === "subagent") {
+        const status = subagentStatuses[item.status];
+        if (!status) continue;
+        const previous = state.subagents.get(item.itemId);
+        const title = item.title?.trim() || "Subagent";
+        const changed = previous?.snapshot.status !== status || previous.snapshot.title !== title;
+        if (!changed && (finished || Date.now() < previous.retryMetadataAt)) continue;
+        // Child configuration can appear shortly after the lifecycle row. Retry it once
+        // while the child is working; further state changes can also enrich the card.
+        const subagent: OperatorSubagent = {
+          ...previous?.snapshot,
+          id: item.subagentId ?? item.itemId,
+          title,
+          status,
+          endedAt: finished ? item.updatedAt : undefined,
+        };
+        if (!subagent.model || !subagent.reasoningEffort) {
+          const runStart = page.recentRuns?.find((run) => run.runId === item.runId)?.requestedAt;
+          Object.assign(subagent, await this.#subagentMetadata(item, runStart));
         }
-        state.pendingReplies.delete(item.itemId);
-        if (item.status !== "completed") continue;
-        state.sawText = true;
-        yield* once(state, {
-          kind: "assistant-text",
-          eventId: `${item.itemId}:text`,
-          threadId,
-          messageID: item.messageId ?? item.itemId,
-          text: await this.#fullText(item),
-          finalized: true,
-        });
-      } else {
-        const errorText = item.type === "error" ? (item.text || item.title)?.trim() : undefined;
-        if (errorText) state.lastError = { runId: item.runId, text: errorText };
+        const retryMetadataAt =
+          !previous && !subagent.reasoningEffort ? Date.now() + 5_000 : Infinity;
+        state.subagents.set(item.itemId, { snapshot: subagent, retryMetadataAt });
+        const fingerprint = createHash("sha256")
+          .update(JSON.stringify(subagent))
+          .digest("hex")
+          .slice(0, 16);
+        if (!changed && JSON.stringify(previous.snapshot) === JSON.stringify(subagent)) continue;
         yield* once(state, {
           kind: "progress",
-          eventId: `${item.itemId}:progress`,
+          eventId: `${item.itemId}:subagent:${item.updatedAt ?? ""}:${fingerprint}`,
+          threadId,
+          itemId: item.itemId,
+          text: title,
+          subagent,
+        });
+        continue;
+      }
+      if (item.type === "assistant_message") {
+        if (item.status !== "completed") continue;
+        state.sawText = true;
+        const eventId = `${item.itemId}:text`;
+        if (state.emitted.has(eventId)) continue;
+        const text = await this.#fullText(item);
+        const spoken = spokenRichReply(text);
+        if (spoken !== undefined) {
+          yield* once(state, {
+            kind: "display",
+            eventId: `${item.itemId}:display`,
+            threadId,
+            text,
+            assets: [],
+          });
+        }
+        yield* once(state, {
+          kind: "assistant-text",
+          eventId,
+          threadId,
+          messageID: item.messageId ?? item.itemId,
+          text: spoken ?? text,
+          finalized: true,
+          ...(spoken !== undefined ? { displayed: true as const } : {}),
+        });
+      } else {
+        if (item.type === "dynamic_tool" && item.status === "completed") {
+          const eventId = `${item.itemId}:display`;
+          if (state.emitted.has(eventId)) continue;
+          // Native image generation and T3 display tools are identifiable before their inputs;
+          // byte-bearing MCP tool blocks carry their media type before the base64 content.
+          const prefix = item.text ?? "";
+          const capture =
+            !item.textTruncated ||
+            /"toolName"\s*:\s*"[^"]*(?:html_render|send_to_user|imagegen|execute)"|"type"\s*:\s*"(?:image|audio|video)"/.test(
+              prefix,
+            );
+          const display = capture
+            ? readDisplayTool(await this.#fullText(item, 48 * 1024 * 1024))
+            : undefined;
+          if (display) {
+            state.sawDisplay = true;
+            yield* once(state, { kind: "display", eventId, threadId, ...display });
+            continue;
+          }
+          // A held cursor re-reads this item; its settled output is not paged again.
+          remember(state, eventId);
+        }
+        const errorText = item.type === "error" ? (item.text || item.title)?.trim() : undefined;
+        if (errorText) state.lastError = { runId: item.runId, text: errorText };
+        // Only T3's public command, change and plan projections are suitable for the work fold.
+        // The final snapshot updates the same visible row after a running item settles.
+        const detail =
+          workKind && finished && item.text?.trim()
+            ? {
+                kind: workKind,
+                text:
+                  item.text.length > 8192 || item.textTruncated
+                    ? item.text.slice(0, 8190) + "\n…"
+                    : item.text,
+              }
+            : undefined;
+        yield* once(state, {
+          kind: "progress",
+          eventId: `${item.itemId}:${detail ? "detail" : "progress"}`,
+          ...(workKind ? { itemId: item.itemId } : {}),
+          ...(detail ? { detail } : {}),
           threadId,
           ...(item.messageId ? { messageID: item.messageId } : {}),
           // Overseer cannot answer T3 permission prompts; they wait for approval in T3's UI.
@@ -780,7 +935,7 @@ export class T3Operator implements OperatorContract {
         });
       }
     }
-    const earliestPending = Math.min(...state.pendingReplies.values());
+    const earliestPending = Math.min(...state.pendingItems.values());
     state.cursor = Number.isFinite(earliestPending)
       ? earliestPending - 1
       : (page.items.at(-1)?.position ?? state.cursor);
@@ -826,14 +981,15 @@ export class T3Operator implements OperatorContract {
       state.settledPolls = 0;
       return;
     }
-    // Let a final reply finish projecting before the terminal event, but never wait forever.
+    // Give final replies and tool results a bounded grace period to finish projecting.
     state.settledPolls += 1;
-    if (state.pendingReplies.size > 0 && state.settledPolls < 8) return;
+    if (state.pendingItems.size > 0 && state.settledPolls < 8) return;
     if (!state.sawText && state.settledPolls < 2) return;
     state.busyPeriod = false;
     state.settledPolls = 0;
     // Abandon unfinished replies and move past them, so they are not re-read forever.
-    state.pendingReplies.clear();
+    state.pendingItems.clear();
+    state.subagents.clear();
     state.cursor = Math.max(state.cursor, page.items.at(-1)?.position ?? state.cursor);
     const runId = thread.latestRunId ?? "thread";
     const interrupted = this.#interruptedRunId !== undefined && this.#interruptedRunId === runId;
@@ -853,7 +1009,19 @@ export class T3Operator implements OperatorContract {
         // The provider's own reason ("Claude API is overloaded"), when the run recorded one.
         message: lastError ?? `T3 run ${thread.status}`,
       });
-    else if (!state.sawText)
+    else if (state.sawDisplay && !state.sawText) {
+      // A visual-only response still completes the task and gives the voice model a speakable result.
+      yield* once(state, {
+        kind: "assistant-text",
+        eventId: `${runId}:display-summary`,
+        threadId,
+        messageID: `${runId}:display-summary`,
+        text: "The result is in the chat.",
+        displayed: true,
+        finalized: true,
+      });
+      yield* once(state, { kind: "completed", eventId: `${runId}:completed`, threadId });
+    } else if (!state.sawText)
       yield* once(state, {
         kind: "failed",
         // Unique: a send that never starts a run ends on the same run id every time.
@@ -863,10 +1031,74 @@ export class T3Operator implements OperatorContract {
       });
     else yield* once(state, { kind: "completed", eventId: `${runId}:completed`, threadId });
     state.sawText = false;
+    state.sawDisplay = false;
     state.lastError = undefined;
   }
 
-  async #readAfter(cursor: number): Promise<{ thread: ThreadShell; items: ThreadItem[] }> {
+  async #subagentMetadata(
+    item: ThreadItem,
+    runStart: string | undefined,
+  ): Promise<Partial<OperatorSubagent>> {
+    // MCP gives lifecycle rows a node ID and child configurations a thread ID. Only
+    // join a unique same-name child of this parent, created during this run.
+    const title = item.title?.trim();
+    const updatedAt = item.updatedAt;
+    if (!title || !runStart || !updatedAt) return {};
+    type Child = {
+      title: string;
+      parentThreadId: string | null;
+      relationshipToParent: string | null;
+      threadId: string;
+      projectId: string;
+      createdAt: string;
+      providerInstanceId: string;
+      model: string;
+    };
+    const metadata: Partial<OperatorSubagent> = {};
+    try {
+      const page = await this.#client.call<{ threads: Child[]; nextCursor: number | null }>(
+        "t3_thread_list",
+        {
+          projectId: this.target.projectId,
+          titleContains: title.slice(0, 72),
+          includeSubagents: true,
+          limit: 100,
+        },
+      );
+      if (page.nextCursor != null) return metadata;
+      const candidates = page.threads.filter(
+        (child) =>
+          child.parentThreadId === this.target.threadId &&
+          child.relationshipToParent === "subagent" &&
+          child.projectId === this.target.projectId &&
+          child.title === title &&
+          child.createdAt >= runStart &&
+          child.createdAt <= updatedAt,
+      );
+      const child = candidates.length === 1 ? candidates[0] : undefined;
+      if (!child) return metadata;
+      metadata.startedAt = child.createdAt;
+      metadata.provider = child.providerInstanceId;
+      if (child.model) metadata.model = child.model;
+      const { modelSelection } = await this.#client.call<{
+        modelSelection: OperatorModelSelection;
+      }>("t3_thread_configure", { threadId: child.threadId });
+      const effort = modelSelection.options?.find((option) => isOperatorReasoningOption(option.id));
+      if (
+        modelSelection.instanceId === child.providerInstanceId &&
+        modelSelection.model === child.model &&
+        typeof effort?.value === "string" &&
+        effort.value
+      )
+        metadata.reasoningEffort = effort.value;
+    } catch (error) {
+      // Configuration is optional. Its failure must not hold the parent reply or cancellation.
+      this.#options.onError?.(error);
+    }
+    return metadata;
+  }
+
+  async #readAfter(cursor: number): Promise<ThreadRead & { items: ThreadItem[] }> {
     const items: ThreadItem[] = [];
     let after = cursor;
     let page: ThreadRead;
@@ -880,7 +1112,7 @@ export class T3Operator implements OperatorContract {
       items.push(...batch);
       after = batch.at(-1)?.position ?? after;
     } while (page.hasMore && (page.items?.length ?? 0) > 0);
-    return { thread: page.thread, items };
+    return { ...page, items };
   }
 }
 
@@ -912,7 +1144,7 @@ This project hosts Overseer voice-session backend threads. Requests arrive from 
 - When a request has separate parts, or a part will take a while (research, builds, test runs, anything slow), hand each such part to its own child thread and keep going. As soon as a part is done, reply with that part straight away, and say in a few words what is still running. Reply with each later part as it finishes.
 - A quick request on its own gets one reply, when it is done.
 - More may be asked while you work. Your reply must answer everything asked since your last reply, not only the latest message. If you could not find part of it, say which part.
-- Keep the reply short and speakable: lead with the answer, no Markdown, code, or long paths unless asked.
+- Put rich text and media in the conversation using the task’s display instructions. Keep the final reply short and speakable. Lead with the answer and omit file paths and source code from speech.
 - If part of the request failed or could not be answered, say what you tried and why it did not work.
 - Anything that leaves this machine or changes what other people see needs her yes first: sending or replying to a message or email, posting, creating, moving or answering calendar invitations, sharing or publishing files. Prepare it as a draft (drafting needs no permission), then reply with the exact draft and where it would go, and ask whether to send it. Act only after she says yes, and if she changes the draft, show her the new one before sending.
 - When what you find suggests something she might want to do (a message waiting for a reply, a free evening for the dinner she was invited to), say so and offer to draft it.
@@ -1058,11 +1290,73 @@ export class T3OperatorManager implements OperatorManagerContract {
     void attempt();
   }
 
-  async catalog(): Promise<OperatorCatalog> {
+  async threadModel(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice> {
+    const read = async () => {
+      const result = await this.#client.call<{ modelSelection: OperatorModelSelection }>(
+        "t3_thread_configure",
+        { threadId },
+      );
+      return result.modelSelection;
+    };
+    let selection = await read();
+    if (choice) {
+      const provider = (await this.catalog()).providers.find(
+        (p) => p.instanceId === choice.instanceId,
+      );
+      let model = provider?.models.find((m) => m.id === choice.model);
+      if (!model && provider?.omittedModels) {
+        const matches = await this.catalog(choice.model);
+        model = matches.providers
+          .find((p) => p.instanceId === choice.instanceId)
+          ?.models.find((m) => m.id === choice.model);
+      }
+      if (!model) throw new Error("This operator model is no longer available");
+      const sameModel =
+        choice.instanceId === selection.instanceId && choice.model === selection.model;
+      const effort = model.options.find((option) => isOperatorReasoningOption(option.id));
+      const value = effort?.values.find((candidate) => String(candidate) === choice.effort);
+      if (choice.effort !== undefined && value === undefined)
+        throw new Error("Unsupported reasoning effort");
+      const options = (selection.options ?? []).filter(
+        (option) =>
+          !isOperatorReasoningOption(option.id) &&
+          (sameModel ||
+            (choice.instanceId === selection.instanceId &&
+              model.options.some(
+                (supported) =>
+                  supported.id === option.id && supported.values.includes(option.value),
+              ))),
+      );
+      if (effort && value !== undefined) {
+        options.push({ id: effort.id, value });
+      }
+      await this.#client.call("t3_thread_configure", {
+        threadId,
+        modelSelection: {
+          instanceId: choice.instanceId,
+          model: choice.model,
+          options,
+        },
+      });
+      selection = await read();
+    }
+    const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
+    return {
+      instanceId: selection.instanceId,
+      model: selection.model,
+      ...(effort ? { effort: String(effort.value) } : {}),
+    };
+  }
+
+  async catalog(search?: string): Promise<OperatorCatalog> {
+    // T3 accepts at most 200 characters, while model ids can be longer.
+    const query = search?.trim().slice(0, 200).trimEnd();
     const capabilities = await this.#client.call<{
       providers?: Array<{
         providerInstanceId: string;
         displayName?: string | null;
+        driverKind?: string;
+        omittedModels?: number;
         models?: Array<{
           id: string;
           label?: string;
@@ -1074,17 +1368,19 @@ export class T3OperatorManager implements OperatorManagerContract {
         }>;
         constraints?: string[];
       }>;
-    }>("orchestrator_capabilities", {});
+    }>("orchestrator_capabilities", query ? { search: query } : {});
     return {
       providers: (capabilities.providers ?? [])
         .filter(
           (provider) =>
             !(provider.constraints ?? []).some((constraint) => /disabled/iu.test(constraint)) &&
-            (provider.models?.length ?? 0) > 0,
+            ((provider.models?.length ?? 0) > 0 || (provider.omittedModels ?? 0) > 0),
         )
         .map((provider) => ({
           instanceId: provider.providerInstanceId,
           displayName: provider.displayName ?? provider.providerInstanceId,
+          driverKind: provider.driverKind,
+          omittedModels: provider.omittedModels,
           models: (provider.models ?? []).map((model) => ({
             id: model.id,
             label: model.label ?? model.id,
