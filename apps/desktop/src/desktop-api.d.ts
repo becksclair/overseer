@@ -34,6 +34,11 @@ type AttachmentUploadUpdate = {
 
 interface Window {
   overseer: {
+    updates: {
+      check(): void;
+      restart(): void;
+      onState(listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void): void;
+    };
     createCall(
       sdp: string,
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],

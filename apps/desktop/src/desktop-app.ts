@@ -163,6 +163,24 @@ let pendingQuestion:
   | undefined;
 let questionSubmitting = false;
 let running = false;
+const updateButton = element<HTMLButtonElement>("#release-update");
+let updateState: import("./mac-release-updater.ts").MacUpdateState | undefined;
+function renderUpdateButton() {
+  if (!updateState) return;
+  const labels = {
+    checking: "Checking for updates…",
+    current: "Up to date · Check again",
+    downloading: "Downloading update…",
+    ready: running ? "Update ready after call" : "Restart to update",
+    failed: "Update check failed · Retry",
+  };
+  updateButton.hidden = false;
+  updateButton.textContent = labels[updateState];
+  updateButton.disabled =
+    updateState === "checking" ||
+    updateState === "downloading" ||
+    (updateState === "ready" && running);
+}
 let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
@@ -1723,6 +1741,7 @@ async function stopSession() {
     sessionLibraryStatus.textContent =
       error instanceof Error ? error.message : "Unable to refresh sessions";
   });
+  renderUpdateButton();
   if (bubbleExitError) throw bubbleExitError;
   if (endCallError) throw endCallError;
 }
@@ -1739,6 +1758,7 @@ async function toggleSession() {
     return;
   }
   running = true;
+  renderUpdateButton();
   renderSessionCatalog();
   startButton.textContent = "End voice";
   setVoiceStatus("Connecting…");
@@ -1769,6 +1789,22 @@ async function toggleSession() {
 
 startButton.addEventListener("click", () => {
   lifecycleTask = lifecycleTask.then(toggleSession).catch(showError);
+});
+
+window.overseer.updates.onState((state) => {
+  updateState = state;
+  renderUpdateButton();
+});
+updateButton.addEventListener("click", () => {
+  if (updateState !== "ready") {
+    window.overseer.updates.check();
+    return;
+  }
+  lifecycleTask = lifecycleTask
+    .then(() => {
+      if (!running) window.overseer.updates.restart();
+    })
+    .catch(showError);
 });
 
 window.overseer.bubble.onEndRequest(() => {

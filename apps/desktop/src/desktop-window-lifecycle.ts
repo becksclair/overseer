@@ -23,14 +23,19 @@ export function showDesktopWindow(window: DesktopWindow): void {
   window.focus();
 }
 
-export function installCloseToTray(application: ApplicationLifecycle, window: DesktopWindow): void {
+export function installCloseToTray(
+  application: ApplicationLifecycle,
+  window: DesktopWindow,
+): () => void {
   let quitting = false;
-  application.on("before-quit", () => {
+  const allowClose = () => {
     quitting = true;
-  });
+  };
+  application.on("before-quit", allowClose);
   window.on("close", (event) => {
     if (quitting) return;
     event.preventDefault();
     window.hide();
   });
+  return allowClose;
 }

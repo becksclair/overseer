@@ -15,6 +15,13 @@ type ControlBootstrap = {
 };
 
 contextBridge.exposeInMainWorld("overseer", {
+  updates: {
+    check: () => ipcRenderer.send("release-update-check"),
+    restart: () => ipcRenderer.send("release-update-install"),
+    onState: (listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void) => {
+      ipcRenderer.on("release-update-state", (_event, state) => listener(state));
+    },
+  },
   createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
     ipcRenderer.invoke("openai-create-call", sdp, dcid),
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),

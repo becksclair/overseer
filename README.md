@@ -24,6 +24,8 @@ The KDE desktop now includes a transparent foreground voice bubble backed by the
 
 Project delivery uses one direct build/install path plus proof through the real consumer. Release candidates, staging generations, provenance inventories, completion attestations, promotion machinery, and rollback frameworks are not part of the project plan and must not be reintroduced without an explicit request for a concrete external release operation.
 
+The macOS and Android release apps update from Vesper over the tailnet. To publish a tagged version and verify it through both installed clients, see [Publishing Overseer to Vesper](docs/vesper-updates.md).
+
 The runtime now admits one bounded coordinator-originated child coding/project task at a time. Every child is joined to its parent delegation and coordinator thread generation/context, and may return only semantically sanitized, capability- and principal-authorized status, completion, blocker, and decision reports. Durable report admission/recovery feeds the bounded projection back to the same OpenCode coordinator thread; only that coordinator can emit user-facing progress, structured questions, or the parent terminal result. This introduces neither a consult runtime nor a generic worker swarm.
 
 ## Architecture

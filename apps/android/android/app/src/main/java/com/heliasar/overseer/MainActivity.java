@@ -16,10 +16,12 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         SecureCredentialPlugin.foregroundChanged(true);
+        if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this);
     }
 
     @Override
     public void onPause() {
+        if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         SecureCredentialPlugin.foregroundChanged(false);
         super.onPause();
     }

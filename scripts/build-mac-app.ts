@@ -7,9 +7,13 @@
  * failing that, "Apple Development" (free account) identity, else an ad-hoc signature. A real
  * identity keeps macOS privacy grants such as microphone access across rebuilds; ad-hoc does not.
  *
- * Usage: bun run release:mac [--output dist/mac]
+ * --publishable enables the release feed and requires a persistent signing identity. On Svartal
+ * it selects the dedicated personal release keychain by default.
+ *
+ * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 
@@ -72,8 +76,31 @@ async function writeIcon(appRoot: string): Promise<void> {
   await rm(iconset, { recursive: true, force: true });
 }
 
-export async function buildMacApp(outputRoot: string): Promise<string> {
+export async function buildMacApp(outputRoot: string, publishable = false): Promise<string> {
   if (process.platform !== "darwin") throw new Error("Overseer.app can only be built on macOS");
+  const signingDirectory = join(homedir(), "Library/Application Support/Overseer Release Signing");
+  const personalKeychain = join(signingDirectory, "signing.keychain-db");
+  const explicit = process.env.OVERSEER_MAC_SIGNING_IDENTITY;
+  const keychain =
+    process.env.OVERSEER_MAC_SIGNING_KEYCHAIN ??
+    (publishable && !explicit ? personalKeychain : undefined);
+  if (keychain === personalKeychain) {
+    const password = (await readFile(join(signingDirectory, "unlock"), "utf8")).trimEnd();
+    // The provisioned unlock token is hex. Send it over stdin, never in argv or build logs.
+    if (!/^[0-9a-f]+$/i.test(password)) throw new Error("Invalid Overseer release unlock token");
+    const unlocked = Bun.spawnSync(["security", "-i"], {
+      stdin: Buffer.from(`unlock-keychain -p ${password} ${JSON.stringify(personalKeychain)}\n`),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (!unlocked.success) throw new Error("Unable to unlock the Overseer release keychain");
+  }
+  const { identity, label } = chooseSigningIdentity(
+    explicit ?? (publishable ? "Overseer Personal Release" : undefined),
+    run(["security", "find-identity", "-v", "-p", "codesigning"], { quiet: true }),
+  );
+  if (publishable && (!identity.trim() || identity === "-"))
+    throw new Error("Publishing requires a persistent code-signing identity");
   const version = (
     JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8")) as {
       version: string;
@@ -93,7 +120,7 @@ export async function buildMacApp(outputRoot: string): Promise<string> {
     await cp(join(projectRoot, "apps/desktop", page), join(payload, page));
   await writeFile(
     join(payload, "package.json"),
-    `${JSON.stringify({ name: "overseer", productName: "Overseer", version, main: "dist/main.cjs" }, null, 2)}\n`,
+    `${JSON.stringify({ name: "overseer", productName: "Overseer", version, main: "dist/main.cjs", overseerReleaseUpdates: publishable }, null, 2)}\n`,
   );
 
   // Identity: rename the executable and set what macOS shows and asks permission for.
@@ -114,12 +141,19 @@ export async function buildMacApp(outputRoot: string): Promise<string> {
     run(["plutil", "-replace", key, "-string", value, plist], { quiet: true });
   await rm(join(contents, "Resources/electron.icns"), { force: true });
 
-  const { identity, label } = chooseSigningIdentity(
-    process.env.OVERSEER_MAC_SIGNING_IDENTITY,
-    run(["security", "find-identity", "-v", "-p", "codesigning"], { quiet: true }),
-  );
   console.log(`Signing with ${label}`);
-  run(["codesign", "--force", "--deep", "--sign", identity, appRoot], { quiet: true });
+  run(
+    [
+      "codesign",
+      "--force",
+      "--deep",
+      ...(keychain ? ["--keychain", keychain] : []),
+      "--sign",
+      identity,
+      appRoot,
+    ],
+    { quiet: true },
+  );
   run(["codesign", "--verify", "--deep", "--strict", appRoot], { quiet: true });
 
   const archive = join(outputRoot, `Overseer-${version}-mac-${process.arch}.zip`);
@@ -132,5 +166,8 @@ export async function buildMacApp(outputRoot: string): Promise<string> {
 if (import.meta.main) {
   const index = process.argv.indexOf("--output");
   const output = index >= 0 ? process.argv[index + 1] : undefined;
-  await buildMacApp(resolve(projectRoot, output ?? "dist/mac"));
+  await buildMacApp(
+    resolve(projectRoot, output ?? "dist/mac"),
+    process.argv.includes("--publishable"),
+  );
 }
