@@ -44,6 +44,20 @@ async function sha256(stream: ReadableStream<Uint8Array>) {
   return hash.digest("hex");
 }
 
+/** SDK 37 labels certificates by signature scheme; the same key can occur more than once. */
+export function readApkSigner(output: string): string {
+  const fingerprints = new Set(
+    Array.from(
+      output.matchAll(
+        /^(?:Signer #\d+|V[\d.]+ Signer(?: #\d+)?:) certificate SHA-256 digest: ([a-f0-9]{64})$/gim,
+      ),
+      (match) => match[1]!.toLowerCase(),
+    ),
+  );
+  if (fingerprints.size !== 1) throw new Error("Expected one APK release signing certificate");
+  return [...fingerprints][0]!;
+}
+
 async function build(identity: AndroidReleaseIdentity) {
   const { versionName, versionCode, releaseTag, sourceCommit } = identity;
   const output = join(root, "dist/releases", releaseTag);
@@ -77,10 +91,7 @@ async function build(identity: AndroidReleaseIdentity) {
   const certificates = (
     await $`mise exec -- ${tool("apksigner")} verify --print-certs ${apk}`.cwd(root).quiet()
   ).text();
-  const androidSigner = /^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$/m.exec(
-    certificates,
-  )?.[1];
-  if (!androidSigner) throw new Error("APK release signing certificate missing");
+  const androidSigner = readApkSigner(certificates);
   const badging = (await $`${tool("aapt")} dump badging ${apk}`.quiet()).text();
   if (
     !badging.startsWith(

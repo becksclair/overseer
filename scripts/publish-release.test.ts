@@ -4,6 +4,23 @@ import { mkdtemp, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { readApkSigner } from "./publish-release";
+
+test("reads the APK signing identity from both installed Android SDK output formats", () => {
+  const digest = "a".repeat(64);
+  const other = "b".repeat(64);
+  const certificate = (label: string, value = digest) =>
+    label + " certificate SHA-256 digest: " + value;
+  expect(readApkSigner(certificate("Signer #1"))).toBe(digest);
+  expect(readApkSigner([certificate("V2 Signer:"), certificate("V3 Signer:")].join("\n"))).toBe(
+    digest,
+  );
+  expect(() =>
+    readApkSigner([certificate("Signer #1"), certificate("Signer #2", other)].join("\n")),
+  ).toThrow();
+  expect(() => readApkSigner("")).toThrow();
+});
+
 const commit = "b".repeat(40);
 const script = join(import.meta.dir, "release-channel.py");
 
