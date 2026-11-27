@@ -2611,8 +2611,13 @@ function showApp() {
 
 function finishInitialScreen() {
   if (!document.documentElement.hasAttribute("data-launch-pending")) return;
-  document.documentElement.removeAttribute("data-launch-pending");
-  void Native.firstScreenReady().catch(showError);
+  // Let the WebView compositor receive the controls before native uncovers this frame.
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      document.documentElement.removeAttribute("data-launch-pending");
+      void Native.firstScreenReady().catch(showError);
+    }),
+  );
 }
 
 async function displayApp(status: EnrollmentStatus) {
