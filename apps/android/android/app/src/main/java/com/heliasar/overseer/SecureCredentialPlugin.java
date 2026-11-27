@@ -610,6 +610,13 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void firstScreenReady(PluginCall call) {
+        MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(activity::firstScreenReady);
+        call.resolve();
+    }
+
+    @PluginMethod
     public void status(PluginCall call) {
         JSObject result = new JSObject();
         try {

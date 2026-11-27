@@ -39,16 +39,9 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onPageLoaded(WebView view) {
                 if (pageReady) return;
-                view.postVisualStateCallback(0, new WebView.VisualStateCallback() {
-                    @Override
-                    public void onComplete(long requestId) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
-                            view.getViewTreeObserver().registerFrameCommitCallback(MainActivity.this::finishLaunch);
-                            view.invalidate();
-                        } else {
-                            view.postOnAnimation(MainActivity.this::finishLaunch);
-                        }
-                    }
+                // A document that failed before starting the app still needs to surface its error.
+                view.evaluateJavascript("document.documentElement.hasAttribute('data-launch-pending')", pending -> {
+                    if (!"true".equals(pending)) firstScreenReady();
                 });
             }
 
@@ -69,6 +62,22 @@ public class MainActivity extends BridgeActivity {
         }
         // Apply after Capacitor queues its initial system-bar appearance.
         getWindow().getDecorView().post(this::applySystemAppearance);
+    }
+
+    void firstScreenReady() {
+        if (pageReady || bridge == null) return;
+        WebView view = bridge.getWebView();
+        view.postVisualStateCallback(0, new WebView.VisualStateCallback() {
+            @Override
+            public void onComplete(long requestId) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
+                    view.getViewTreeObserver().registerFrameCommitCallback(MainActivity.this::finishLaunch);
+                    view.invalidate();
+                } else {
+                    view.postOnAnimation(MainActivity.this::finishLaunch);
+                }
+            }
+        });
     }
 
     private void finishLaunch() {
