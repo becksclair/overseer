@@ -97,7 +97,7 @@ import { AndroidGeminiHost } from "./gemini-host.ts";
 import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
-import { readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
+import { isPointInsideOrb, readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
@@ -223,10 +223,11 @@ const connection = $("#connection");
 const activity = $("#activity");
 const workStatusLabel = $("#work-status");
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
+const voiceToggleLabel = voiceToggle.querySelector<HTMLElement>(".voice-toggle__label")!;
 const threadVoiceToggle = $("#thread-voice-toggle") as HTMLButtonElement;
 const chatDrawer = $("#conversation-panel");
 const chatDrawerToggle = $("#chat-drawer-toggle") as HTMLButtonElement;
-const chatDrawerContent = $("#chat-drawer-content");
+const chatThreadFeed = $(".thread-feed");
 const voiceOrb = createAndroidVoiceOrb($("#android-orb-host"), syncGeminiMeter);
 const interruptButton = $("#interrupt") as HTMLButtonElement;
 const cancelButton = $("#cancel") as HTMLButtonElement;
@@ -764,7 +765,7 @@ function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "
   document.documentElement.dataset.activity = value;
   activity.hidden = value === "idle";
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
-  voiceToggle.textContent =
+  voiceToggleLabel.textContent =
     voiceCall.phase === "active"
       ? "End voice"
       : voiceCall.phase === "connecting"
@@ -821,7 +822,7 @@ function clearChat(keepComposer = false) {
 const chatDrawerController = mountChatDrawer(
   chatDrawer,
   chatDrawerToggle,
-  chatDrawerContent,
+  chatThreadFeed,
   $(".page-header"),
   (open) => voiceOrb.setDrawerOpen(open),
 );
@@ -946,8 +947,11 @@ function renderCatalog() {
     ? libraryRowText(currentThread).title
     : "New thread";
   const resumeLast = $("#resume-last-thread") as HTMLButtonElement;
-  resumeLast.hidden = !!thread.target || !lastResumableThread();
+  const resumable = lastResumableThread();
+  resumeLast.hidden = !!thread.target || !resumable;
   resumeLast.disabled = voiceCall.phase !== "idle" || lifecycleBusy;
+  const resumeTitle = resumeLast.querySelector<HTMLElement>(".resume-chip__title");
+  if (resumeTitle) resumeTitle.textContent = resumable ? libraryRowText(resumable).title : "";
   voiceToggle.disabled =
     lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
   threadVoiceToggle.disabled = voiceToggle.disabled;
@@ -2660,6 +2664,11 @@ function toggleVoice() {
 }
 voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
+const orbElement = $("#orb");
+orbElement.addEventListener("click", (event) => {
+  if (isPointInsideOrb(orbElement, event)) toggleVoice();
+});
+taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else
@@ -2695,7 +2704,10 @@ function renderSelectedFiles() {
   updateComposer();
 }
 
-pickAttachments.addEventListener("click", () => filePicker.click());
+pickAttachments.addEventListener("click", () => {
+  chatDrawerController.open();
+  filePicker.click();
+});
 filePicker.addEventListener("change", () => {
   const files = [...selectedFiles, ...Array.from(filePicker.files ?? [])];
   filePicker.value = "";
@@ -2729,6 +2741,7 @@ async function uploadFile(file: File, session: OwningClientSession) {
 
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  chatDrawerController.open();
   void submitTypedTask().catch(showError);
 });
 async function submitTypedTask() {

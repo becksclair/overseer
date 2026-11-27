@@ -1,8 +1,32 @@
 @import "./theme.css";
 
 :root {
+  -webkit-tap-highlight-color: transparent;
   --overseer-titlebar-sky: url("./nightly-sky.svg");
   --ui-radius: 0.7rem;
+  --overseer-voice-cta-bg: linear-gradient(180deg, #d62675 0%, #9f1258 100%);
+  --overseer-voice-cta-bg-hover: linear-gradient(180deg, #df2d7d 0%, #ad1661 100%);
+  --overseer-voice-cta-fg: #fff9fc;
+  --overseer-voice-cta-shadow:
+    0 12px 28px -8px rgb(171 22 104 / 46%), inset 0 1px 0 rgb(255 255 255 / 28%);
+  --overseer-stage-glow-primary: rgb(219 39 119 / 17%);
+  --overseer-stage-glow-secondary: rgb(192 132 252 / 14%);
+  --overseer-glass-pill-bg: rgb(255 255 255 / 14%);
+  --overseer-glass-pill-border: rgb(255 255 255 / 24%);
+  --overseer-glass-pill-fg: #fff8fc;
+  --overseer-sheet-border: rgb(219 39 119 / 16%);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --overseer-voice-cta-bg: linear-gradient(180deg, #fbd0e8 0%, #f3a8d2 100%);
+    --overseer-voice-cta-bg-hover: linear-gradient(180deg, #fde0f0 0%, #f7b8db 100%);
+    --overseer-voice-cta-fg: #6b0839;
+    --overseer-voice-cta-shadow:
+      0 12px 28px -8px rgb(219 39 119 / 34%), inset 0 1px 0 rgb(255 255 255 / 36%);
+    --overseer-stage-glow-primary: rgb(219 39 119 / 24%);
+    --overseer-stage-glow-secondary: rgb(147 51 234 / 16%);
+    --overseer-sheet-border: rgb(251 208 232 / 12%);
+  }
 }
 
 .ui-button {
@@ -75,14 +99,17 @@
   color: white;
 }
 .nightly-titlebar :where(#app-chrome-root, .app-chrome) > .ui-button {
-  border-color: transparent;
+  border-color: rgb(255 255 255 / 18%);
+  border-radius: 999px;
   color: inherit;
-  background: transparent;
+  background: rgb(255 255 255 / 11%);
+  backdrop-filter: blur(8px);
 }
 .nightly-titlebar
   :where(#app-chrome-root, .app-chrome)
   > .ui-button:is(:hover, [data-state="open"]) {
-  background: rgb(255 255 255 / 16%);
+  border-color: rgb(255 255 255 / 30%);
+  background: rgb(255 255 255 / 22%);
 }
 .nightly-titlebar :where(#app-chrome-root, .app-chrome) > .ui-button:focus-visible {
   outline-color: white;
@@ -368,19 +395,38 @@
 }
 
 .operator-picker-trigger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.22rem;
-  height: 2.6rem;
-  min-width: 2.7rem;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 2.35rem;
+  min-width: 2.35rem;
+  height: var(--composer-row-height, 2.5rem);
+  min-height: var(--composer-row-height, 2.5rem);
   border: 0;
-  border-radius: 999px;
+  border-radius: 50%;
+  padding: 0;
   background: transparent;
   color: var(--t3-foreground);
   cursor: pointer;
 }
-.operator-picker-trigger:hover {
+.operator-picker-trigger::before {
+  content: "";
+  grid-area: 1 / 1;
+  width: 1.94rem;
+  height: 1.94rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 50%;
+  background: var(--t3-grouped-card);
+  transition: background-color 120ms ease;
+}
+.operator-picker-trigger .chat-provider-icon {
+  grid-area: 1 / 1;
+  position: relative;
+  z-index: 1;
+  width: 1.12rem;
+  height: 1.12rem;
+}
+.operator-picker-trigger:hover::before {
   background: var(--t3-row-hover);
 }
 

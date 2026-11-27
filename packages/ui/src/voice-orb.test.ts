@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { VoiceOrb } from "./voice-orb.ts";
+import { CODEX_FRAGMENT_SHADER } from "./voice-orb-shaders.ts";
 
 type FrameCallback = (timeMs: number) => void;
 
@@ -239,6 +240,7 @@ class FakeCanvas extends FakeElement {
   clientHeight = 240;
   readonly contextKinds: string[] = [];
   readonly context2d = new FakeCanvas2d();
+  private boundContextKind: string | null = null;
 
   constructor(readonly webgl: FakeWebGl | null) {
     super();
@@ -246,8 +248,15 @@ class FakeCanvas extends FakeElement {
 
   getContext(kind: string) {
     this.contextKinds.push(kind);
-    if (kind === "webgl") return this.webgl;
-    if (kind === "2d") return this.context2d;
+    if (this.boundContextKind && this.boundContextKind !== kind) return null;
+    if (kind === "webgl") {
+      if (this.webgl) this.boundContextKind = "webgl";
+      return this.webgl;
+    }
+    if (kind === "2d") {
+      this.boundContextKind = "2d";
+      return this.context2d;
+    }
     return null;
   }
 }
@@ -434,17 +443,51 @@ describe("VoiceOrb", () => {
     ]);
   });
 
-  test("falls back to 2D when WebGL shader initialization fails", () => {
+  test("falls back to 2D on the effect canvas when WebGL shader initialization fails", () => {
     const failedWebgl = new FakeWebGl(false);
     const harness = installDomHarness({ webgl: failedWebgl });
     const orb = new VoiceOrb();
 
-    expect(harness.createdCanvases[1]?.contextKinds).toEqual(["webgl", "2d"]);
+    expect(harness.createdCanvases[1]?.contextKinds).toEqual(["webgl"]);
     orb.setState({ phase: "active", activity: "listening", previewTimeMs: 500 });
 
-    const canvas = orb.canvas as unknown as FakeCanvas;
-    expect(canvas.context2d.calls).toContain("createLinearGradient");
-    expect(canvas.context2d.calls).toContain("arc");
-    expect(canvas.context2d.calls).toContain("fill");
+    const effectCanvas = harness.createdCanvases[0]!;
+    expect(effectCanvas.context2d.calls).toContain("createLinearGradient");
+    expect(effectCanvas.context2d.calls).toContain("arc");
+    expect(effectCanvas.context2d.calls).toContain("fill");
+  });
+
+  test("advances standby idle time more slowly than active voice states", () => {
+    const idleWebgl = new FakeWebGl();
+    const idleHarness = installDomHarness({ webgl: idleWebgl });
+    const idleOrb = new VoiceOrb();
+    idleOrb.setState({ phase: "active", activity: "idle" });
+    idleWebgl.calls.length = 0;
+    const baseMs = performance.now();
+    idleHarness.flush(baseMs + 50);
+    const idleTime = uniform1fValue(idleWebgl, "u_time");
+    restoreDomHarness();
+
+    const speakWebgl = new FakeWebGl();
+    const speakHarness = installDomHarness({ webgl: speakWebgl });
+    const speakOrb = new VoiceOrb();
+    speakOrb.setState({ phase: "active", activity: "speaking" });
+    speakWebgl.calls.length = 0;
+    const speakBaseMs = performance.now();
+    speakHarness.flush(speakBaseMs + 50);
+    const speakTime = uniform1fValue(speakWebgl, "u_time");
+
+    expect(idleTime).toBeGreaterThan(0.75);
+    expect(idleTime - 0.75).toBeLessThan((speakTime - 0.75) * 0.75);
+  });
+
+  test("guards pow(0, y) and avoids sin-based lattice hashing in the fragment shader", () => {
+    expect(CODEX_FRAGMENT_SHADER).toContain("float safePow(");
+    const nonHelperPowCalls = CODEX_FRAGMENT_SHADER.replace(
+      /pow\(max\(base,[^)]+\), exponent\)/,
+      "",
+    );
+    expect(nonHelperPowCalls).not.toMatch(/\bpow\(/);
+    expect(CODEX_FRAGMENT_SHADER).not.toContain("43758.5453");
   });
 });

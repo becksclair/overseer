@@ -172,15 +172,40 @@ try {
     }
   };
   if (!(await evaluate(socket, "Boolean(window.overseerAndroidAcceptance)"))) {
+    const controlsReadyEnd = Date.now() + 30_000;
+    while (Date.now() < controlsReadyEnd) {
+      if (
+        await evaluate(
+          socket,
+          `(() => {
+            const provider = document.querySelector("#new-provider");
+            const voiceToggle = document.querySelector("#voice-toggle");
+            return (
+              provider instanceof HTMLSelectElement &&
+              Array.from(provider.options).some((option) => option.value === "gemini") &&
+              voiceToggle instanceof HTMLButtonElement &&
+              !voiceToggle.disabled
+            );
+          })()`,
+        )
+      )
+        break;
+      await Bun.sleep(100);
+    }
     await evaluate(
       socket,
       `(() => {
         const provider = document.querySelector("#new-provider");
-        const orb = document.querySelector("#orb");
-        if (!(provider instanceof HTMLSelectElement) || !(orb instanceof HTMLButtonElement))
+        const voiceToggle = document.querySelector("#voice-toggle");
+        if (
+          !(provider instanceof HTMLSelectElement) ||
+          !Array.from(provider.options).some((option) => option.value === "gemini") ||
+          !(voiceToggle instanceof HTMLButtonElement) ||
+          voiceToggle.disabled
+        )
           throw new Error("Android voice controls are unavailable");
         provider.value = "gemini";
-        orb.click();
+        voiceToggle.click();
       })()`,
     );
     const startupEnd = Date.now() + 45_000;
