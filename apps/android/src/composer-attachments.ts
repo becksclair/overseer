@@ -9,6 +9,14 @@ export function mountComposerAttachments(form: HTMLFormElement, addFiles: (files
   let cameraGeneration = 0;
   let pendingPicker: HTMLInputElement | undefined;
 
+  // The popovers are fixed to the viewport and need the full draft height, including attachments.
+  new ResizeObserver(() => {
+    form.style.setProperty(
+      "--attachment-composer-height",
+      form.getBoundingClientRect().height + "px",
+    );
+  }).observe(form, { box: "border-box" });
+
   function close() {
     menu.hidePopover();
     sheet.hidePopover();

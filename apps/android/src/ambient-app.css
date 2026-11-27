@@ -433,12 +433,14 @@ button:active:not(:disabled) {
   background: color-mix(in srgb, var(--t3-chevron) 52%, transparent);
 }
 .chat-drawer__content {
+  --drawer-content-left: max(0.7rem, env(safe-area-inset-left));
+  --drawer-content-right: max(0.7rem, env(safe-area-inset-right));
+  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
   min-height: 0;
   flex: 1;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  padding: 0 max(0.7rem, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 0.5rem)
-    max(0.7rem, env(safe-area-inset-left));
+  padding: 0 var(--drawer-content-right) var(--drawer-content-bottom) var(--drawer-content-left);
 }
 .chat-drawer:not([data-dragging]) .thread-feed[aria-hidden="true"] {
   visibility: hidden;
@@ -458,7 +460,6 @@ button:active:not(:disabled) {
 }
 .task-form {
   --composer-row-height: 2.5rem;
-  anchor-name: --chat-composer;
   grid-area: 1 / 1;
   align-self: end;
   z-index: 1;
@@ -727,12 +728,16 @@ button:active:not(:disabled) {
 }
 
 .attachment-popup {
+  --attachment-bottom: calc(
+    var(--drawer-content-bottom) + var(--attachment-composer-height, var(--composer-row-height)) +
+      0.4rem
+  );
   position: fixed;
-  position-anchor: --chat-composer;
   inset: auto;
-  bottom: calc(anchor(top) + 0.4rem);
-  left: anchor(left);
-  max-height: calc(100dvh - anchor-size(height) - var(--titlebar-height) - 1.5rem);
+  bottom: var(--attachment-bottom);
+  left: calc(var(--drawer-content-left) + 1px);
+  max-width: calc(100% - var(--drawer-content-left) - var(--drawer-content-right) - 2px);
+  max-height: calc(100dvh - var(--attachment-bottom) - var(--titlebar-height) - 0.5rem);
   overflow: auto;
   margin: 0;
   padding: 0.5rem;
@@ -744,7 +749,7 @@ button:active:not(:disabled) {
 }
 
 #attachment-menu {
-  width: min(14rem, anchor-size(width));
+  width: 14rem;
 }
 
 #attachment-menu button {
@@ -778,7 +783,7 @@ button:active:not(:disabled) {
 }
 
 #camera-sheet {
-  width: min(24rem, anchor-size(width));
+  width: 24rem;
   padding: 0.55rem;
 }
 
