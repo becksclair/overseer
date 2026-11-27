@@ -18,13 +18,35 @@ export function snapDrawer(start: Detent, delta: number, heights: Record<Detent,
 export function mountChatDrawer(
   panel: HTMLElement,
   grip: HTMLButtonElement,
-  content: HTMLElement,
+  feed: HTMLElement,
   header: HTMLElement,
   onOpen: (open: boolean) => void,
 ) {
   let detent: Detent = "closed";
+  let closedHeight = 0;
   let drag: { id: number; y: number; start: number; heights: Record<Detent, number> } | undefined;
   let suppressClick = false;
+
+  const isHeightTransitioning = () =>
+    panel.getAnimations?.().some((animation) => animation.playState === "running") ?? false;
+
+  const syncClosedHeight = () => {
+    if (
+      detent === "closed" &&
+      !panel.style.height &&
+      panel.offsetHeight > 0 &&
+      !isHeightTransitioning()
+    ) {
+      closedHeight = panel.offsetHeight;
+    }
+  };
+
+  const measureClosedHeight = () => {
+    syncClosedHeight();
+    if (closedHeight > 0) return closedHeight;
+    const composer = panel.querySelector<HTMLElement>(".task-form");
+    return Math.max(grip.offsetHeight, grip.offsetHeight + (composer?.offsetHeight ?? 0) + 12);
+  };
 
   function settle(next: Detent) {
     detent = next;
@@ -37,8 +59,8 @@ export function mountChatDrawer(
       "aria-label",
       next === "closed" ? "Open chat" : next === "open" ? "Maximize chat" : "Close chat",
     );
-    content.inert = !open;
-    content.setAttribute("aria-hidden", String(!open));
+    feed.inert = !open;
+    feed.setAttribute("aria-hidden", String(!open));
     onOpen(open);
   }
 
@@ -55,12 +77,14 @@ export function mountChatDrawer(
   measureDrawer();
   // The WebView may supply its safe-area padding after the first layout.
   new ResizeObserver(measureDrawer).observe(header, { box: "border-box" });
+  new ResizeObserver(syncClosedHeight).observe(panel, { box: "border-box" });
+  panel.addEventListener("transitionend", syncClosedHeight);
   window.addEventListener("resize", measureDrawer);
   settle("closed");
 
   grip.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || drag) return;
-    const heights = { closed: grip.offsetHeight, ...measureDrawer() };
+    const heights = { closed: measureClosedHeight(), ...measureDrawer() };
     drag = { id: event.pointerId, y: event.clientY, start: panel.offsetHeight, heights };
     suppressClick = false;
     grip.setPointerCapture(event.pointerId);

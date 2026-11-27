@@ -45,6 +45,13 @@ body,
   --voice-orb-size: 240px !important;
 }
 
+#orb-host .voice-orb__canvas,
+#orb-host .voice-orb__effect {
+  /* Fade the expanded corona between the 82px speaking orb rim (39%) and the 93.5px top window edge (44%). */
+  -webkit-mask-image: radial-gradient(circle closest-side at center, #000 39%, transparent 44%);
+  mask-image: radial-gradient(circle closest-side at center, #000 39%, transparent 44%);
+}
+
 .presentation-pill {
   position: absolute;
   top: 168px;

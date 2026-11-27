@@ -20,10 +20,7 @@ export function mountOperatorPicker(container: HTMLElement, host: PickerHost) {
   const icon = document.createElement("span");
   icon.className = "chat-provider-icon";
   icon.setAttribute("aria-hidden", "true");
-  const chevron = document.createElement("span");
-  chevron.textContent = "⌄";
-  chevron.setAttribute("aria-hidden", "true");
-  button.append(icon, chevron);
+  button.append(icon);
   container.append(button);
 
   const dialog = document.createElement("dialog");

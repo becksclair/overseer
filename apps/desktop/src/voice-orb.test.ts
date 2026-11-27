@@ -50,7 +50,7 @@ describe("shared voice orb presentation", () => {
     expect(bubbleCss).not.toContain("filter: drop-shadow");
     expect(ambientCss).toMatch(/#orb-host\s*\{[^}]*filter:\s*none;/s);
     expect(sharedSource).toMatch(
-      /else if \(this\.frame === null\) \{\s*const now = performance\.now\(\) \/ 1000;\s*this\.render\(now, 0\.016\);/s,
+      /else if \(this\.frame === null\) \{\s*const now = performance\.now\(\) \/ 1000;\s*this\.render\(this\.elapsed, 0\.016\);/s,
     );
     expect(sharedSource).toMatch(
       /this\.updateGeometry\(time\);\s*this\.renderEffect\(\);\s*if \(!this\.gl \|\| !this\.program\) return this\.renderFallback\(\);/s,

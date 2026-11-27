@@ -40,7 +40,13 @@ import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
-import { VoiceOrb, type VoiceOrbActivity, readVoiceOrbBands } from "@overseer/ui";
+import {
+  VoiceOrb,
+  type VoiceOrbActivity,
+  type VoiceOrbPhase,
+  isPointInsideOrb,
+  readVoiceOrbBands,
+} from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
@@ -95,6 +101,8 @@ function element<T extends Element>(selector: string): T {
 }
 
 const startButton = element<HTMLButtonElement>("#start-session");
+const startButtonLabel = element<HTMLElement>("#start-session .voice-toggle__label");
+const orbHost = element<HTMLElement>("#orb-host");
 const interruptButton = element<HTMLButtonElement>("#interrupt-speech");
 const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
@@ -109,7 +117,7 @@ const attachmentList = element<HTMLElement>("#attachment-list");
 const jumpLatestButton = element<HTMLButtonElement>("#jump-latest");
 const chatDrawer = element<HTMLElement>("#chat-drawer");
 const chatDrawerToggle = element<HTMLButtonElement>("#chat-drawer-toggle");
-const chatDrawerContent = element<HTMLElement>("#chat-drawer-content");
+const conversationContainer = element<HTMLElement>(".conversation");
 const settingsPanel = element<HTMLElement>(".settings-panel");
 document.body.append(settingsPanel);
 const questionForm = element<HTMLFormElement>("#question");
@@ -120,10 +128,13 @@ const approvalPrompt = element<HTMLElement>("#approval-prompt");
 const voiceNativeDraft = element<HTMLElement>("#voice-native-draft");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
 const denyButton = element<HTMLButtonElement>("#approval-deny");
-const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(
-  element("#orb-host"),
-);
-orb.setState({ phase: "active", activity: "idle" });
+const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
+orbHost.addEventListener("pointermove", (event) => {
+  orbHost.style.cursor = isPointInsideOrb(orbHost, event) ? "pointer" : "";
+});
+orbHost.addEventListener("click", (event) => {
+  if (isPointInsideOrb(orbHost, event)) startButton.click();
+});
 const defaultsForm = element<HTMLFormElement>("#defaults-settings-form");
 const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
@@ -474,11 +485,86 @@ async function refreshServiceStatus() {
   }
 }
 
+const DESKTOP_ORB_STANDBY_PAUSE_MS = 45_000;
+let desktopWindowFocused = document.hasFocus();
+let desktopOrbPhase: VoiceOrbPhase = "active";
+let desktopOrbStandbyPaused = false;
+let desktopOrbIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearDesktopOrbIdleTimer() {
+  if (desktopOrbIdleTimer !== undefined) {
+    clearTimeout(desktopOrbIdleTimer);
+    desktopOrbIdleTimer = undefined;
+  }
+}
+
+function scheduleDesktopOrbStandbyPause() {
+  clearDesktopOrbIdleTimer();
+  if (
+    running ||
+    activity !== "idle" ||
+    document.hidden ||
+    !desktopWindowFocused ||
+    chatDrawer.dataset.open === "true"
+  ) {
+    return;
+  }
+  desktopOrbIdleTimer = setTimeout(() => {
+    desktopOrbIdleTimer = undefined;
+    if (!running && activity === "idle") {
+      desktopOrbStandbyPaused = true;
+      syncDesktopOrb();
+    }
+  }, DESKTOP_ORB_STANDBY_PAUSE_MS);
+}
+
+function syncDesktopOrb() {
+  const drawerOpen = chatDrawer.dataset.open === "true";
+  const paused =
+    document.hidden ||
+    !desktopWindowFocused ||
+    drawerOpen ||
+    (desktopOrbStandbyPaused && !running && activity === "idle");
+  orb.setState({
+    phase: desktopOrbPhase,
+    activity: running || desktopOrbPhase === "starting" ? activity : "idle",
+    ...(paused ? { reduceMotion: true } : {}),
+  });
+  if (paused) clearDesktopOrbIdleTimer();
+  else scheduleDesktopOrbStandbyPause();
+}
+
+function wakeDesktopOrbStandby() {
+  const wasPaused = desktopOrbStandbyPaused;
+  desktopOrbStandbyPaused = false;
+  if (wasPaused) syncDesktopOrb();
+  else scheduleDesktopOrbStandbyPause();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) desktopOrbStandbyPaused = false;
+  syncDesktopOrb();
+});
+window.addEventListener("blur", () => {
+  desktopWindowFocused = false;
+  syncDesktopOrb();
+});
+window.addEventListener("focus", () => {
+  desktopWindowFocused = true;
+  desktopOrbStandbyPaused = false;
+  syncDesktopOrb();
+});
+for (const eventName of ["pointerdown", "keydown"] as const) {
+  window.addEventListener(eventName, wakeDesktopOrbStandby, { passive: true });
+}
+
 function setActivity(next: VoiceOrbActivity) {
+  desktopOrbPhase = "active";
   activity = next;
+  if (running || next !== "idle") desktopOrbStandbyPaused = false;
   activityLabel.hidden = !running || next === "idle";
   activityLabel.textContent = running ? next : "Ready";
-  orb.setState({ phase: "active", activity: running ? next : "idle" });
+  syncDesktopOrb();
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
 }
 
@@ -534,55 +620,116 @@ async function composerModel(
 }
 chatMic.addEventListener("click", () => startButton.click());
 
+let closedDrawerHeight = 0;
+
+function isDrawerHeightTransitioning() {
+  return (
+    chatDrawer.getAnimations?.().some((animation) => animation.playState === "running") ?? false
+  );
+}
+
+function syncClosedDrawerHeight() {
+  if (
+    chatDrawer.dataset.open !== "true" &&
+    !chatDrawer.style.height &&
+    chatDrawer.offsetHeight > 0 &&
+    !isDrawerHeightTransitioning()
+  ) {
+    closedDrawerHeight = chatDrawer.offsetHeight;
+  }
+}
+
+function measureDrawerBounds() {
+  syncClosedDrawerHeight();
+  const closedHeight =
+    closedDrawerHeight > 0
+      ? closedDrawerHeight
+      : Math.max(
+          chatDrawerToggle.offsetHeight,
+          chatDrawerToggle.offsetHeight + taskForm.offsetHeight + 12,
+        );
+  const openHeight =
+    window.innerWidth <= 620
+      ? Math.round(window.innerHeight * 0.78)
+      : Math.min(Math.round(window.innerHeight * 0.72), 620);
+  return { closedHeight, openHeight: Math.max(closedHeight, openHeight) };
+}
+
 function setChatDrawer(open: boolean, focus = false) {
   chatDrawer.dataset.open = String(open);
   chatDrawerToggle.setAttribute("aria-expanded", String(open));
-  chatDrawerContent.setAttribute("aria-hidden", String(!open));
+  conversationContainer.inert = !open;
+  conversationContainer.setAttribute("aria-hidden", String(!open));
+  syncDesktopOrb();
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
 
+setChatDrawer(false);
+new ResizeObserver(syncClosedDrawerHeight).observe(chatDrawer, { box: "border-box" });
+chatDrawer.addEventListener("transitionend", syncClosedDrawerHeight);
+taskInput.addEventListener("focus", () => {
+  if (chatDrawer.dataset.open !== "true") setChatDrawer(true);
+});
+
 let drawerDrag:
-  | { pointerId: number; startY: number; startOffset: number; closedOffset: number; moved: boolean }
+  | {
+      pointerId: number;
+      startY: number;
+      startHeight: number;
+      closedHeight: number;
+      openHeight: number;
+      moved: boolean;
+    }
   | undefined;
 
 chatDrawerToggle.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
-  const closedOffset = chatDrawer.getBoundingClientRect().height - chatDrawerToggle.offsetHeight;
+  const { closedHeight, openHeight } = measureDrawerBounds();
   drawerDrag = {
     pointerId: event.pointerId,
     startY: event.clientY,
-    startOffset: chatDrawer.dataset.open === "true" ? 0 : closedOffset,
-    closedOffset,
+    startHeight: chatDrawer.getBoundingClientRect().height,
+    closedHeight,
+    openHeight,
     moved: false,
   };
   chatDrawerToggle.setPointerCapture(event.pointerId);
-  chatDrawer.style.transition = "none";
 });
 
 chatDrawerToggle.addEventListener("pointermove", (event) => {
   if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
-  const delta = event.clientY - drawerDrag.startY;
-  if (Math.abs(delta) > 5) drawerDrag.moved = true;
-  const offset = Math.max(0, Math.min(drawerDrag.closedOffset, drawerDrag.startOffset + delta));
-  chatDrawer.style.transform = `translateY(${offset}px)`;
+  const delta = drawerDrag.startY - event.clientY;
+  if (!drawerDrag.moved) {
+    if (Math.abs(delta) < 5) return;
+    drawerDrag.moved = true;
+    chatDrawer.dataset.dragging = "true";
+    chatDrawer.style.transition = "none";
+  }
+  const height = Math.max(
+    drawerDrag.closedHeight,
+    Math.min(drawerDrag.openHeight, drawerDrag.startHeight + delta),
+  );
+  chatDrawer.style.height = `${height}px`;
 });
 
 function finishDrawerDrag(event: PointerEvent) {
   if (!drawerDrag || drawerDrag.pointerId !== event.pointerId) return;
   const drag = drawerDrag;
   drawerDrag = undefined;
+  delete chatDrawer.dataset.dragging;
   chatDrawer.style.removeProperty("transition");
-  chatDrawer.style.removeProperty("transform");
+  chatDrawer.style.removeProperty("height");
+  if (event.type === "pointercancel") return;
   if (!drag.moved) {
     const opening = chatDrawer.dataset.open !== "true";
     setChatDrawer(opening, opening);
     return;
   }
-  const offset = Math.max(
-    0,
-    Math.min(drag.closedOffset, drag.startOffset + event.clientY - drag.startY),
+  const height = Math.max(
+    drag.closedHeight,
+    Math.min(drag.openHeight, drag.startHeight + drag.startY - event.clientY),
   );
-  setChatDrawer(offset < drag.closedOffset / 2);
+  setChatDrawer(height > (drag.closedHeight + drag.openHeight) / 2);
 }
 
 chatDrawerToggle.addEventListener("pointerup", finishDrawerDrag);
@@ -1782,7 +1929,7 @@ async function stopSession() {
   identity = undefined;
   voiceProvider = "openai";
   updateComposerAvailability();
-  startButton.textContent = "Start voice";
+  startButtonLabel.textContent = "Start voice";
   interruptButton.disabled = true;
   setActivity("idle");
   await refreshSessionCatalog().catch((error) => {
@@ -1819,9 +1966,12 @@ async function toggleSession() {
   renderUpdateButton();
   updateComposerAvailability();
   renderSessionCatalog();
-  startButton.textContent = "End voice";
+  startButtonLabel.textContent = "End voice";
   setVoiceStatus("Connecting…");
-  orb.setState({ phase: "starting", activity: "thinking" });
+  desktopOrbPhase = "starting";
+  activity = "thinking";
+  desktopOrbStandbyPaused = false;
+  syncDesktopOrb();
   try {
     const resumeExisting = sessionSelection.mode === "resume";
     const selected = selectedCatalogItem();
@@ -1959,6 +2109,7 @@ cancelButton.addEventListener("click", () => {
 
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  setChatDrawer(true);
   const instruction = taskInput.value.trim();
   if (!instruction) return;
   const attachmentIds = [...composerAttachments.values()].flatMap((item) =>
@@ -1980,6 +2131,7 @@ taskInput.addEventListener("keydown", (event) => {
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
 
 addAttachmentButton.addEventListener("click", async () => {
+  setChatDrawer(true);
   try {
     await ensureComposerControl();
   } catch (error) {

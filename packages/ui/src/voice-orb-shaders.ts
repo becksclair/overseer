@@ -1,5 +1,4 @@
-// Extracted from the Codex Desktop renderer shipped in this workspace.
-// Keep this source byte-equivalent to upstream GLSL apart from this export wrapper.
+// Adapted from the Codex Desktop renderer voice orb shader with a T3 Pink palette.
 export const CODEX_VERTEX_SHADER = `
 attribute vec2 a_position;
 varying vec2 v_uv;
@@ -29,13 +28,17 @@ uniform vec4 u_cumulativeAudio;
 #define NUM_OCTAVES 5
 
 float rand(vec2 n) {
-  return fract(sin(dot(n, vec2(12.9898, 4.1414))) * 43758.5453);
+  vec2 p = mod(floor(n + 0.5), 289.0);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
 }
 
 float noise(vec2 p) {
-  vec2 ip = floor(p);
-  vec2 u = fract(p);
-  u = u * u * (3.0 - 2.0 * u);
+  vec2 wrapped = mod(p, 289.0);
+  vec2 ip = floor(wrapped);
+  vec2 u = fract(wrapped);
+  u = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
 
   float res = mix(
     mix(rand(ip), rand(ip + vec2(1.0, 0.0)), u.x),
@@ -63,6 +66,10 @@ vec3 blendLinearBurn(vec3 base, vec3 blend, float opacity) {
   return burned * opacity + base * (1.0 - opacity);
 }
 
+float safePow(float base, float exponent) {
+  return base <= 0.00001 ? 0.0 : pow(max(base, 0.00001), exponent);
+}
+
 vec4 permute(vec4 x) {
   return mod((x * 34.0 + 1.0) * x, 289.0);
 }
@@ -76,11 +83,10 @@ vec3 fade(vec3 t) {
 }
 
 float cnoise(vec3 point) {
-  vec3 cell0 = floor(point);
-  vec3 cell1 = cell0 + vec3(1.0);
-  cell0 = mod(cell0, 289.0);
-  cell1 = mod(cell1, 289.0);
-  vec3 offset0 = fract(point);
+  vec3 wrapped = mod(point, 289.0);
+  vec3 cell0 = floor(wrapped);
+  vec3 cell1 = mod(cell0 + vec3(1.0), 289.0);
+  vec3 offset0 = fract(wrapped);
   vec3 offset1 = offset0 - vec3(1.0);
   vec4 x = vec4(cell0.x, cell1.x, cell0.x, cell1.x);
   vec4 y = vec4(cell0.yy, cell1.yy);
@@ -160,7 +166,8 @@ void main() {
   float outputEnergy = smoothstep(0.04, 0.46, u_outputLevel);
   float breath = sin(u_time * PI * 0.34) * 0.5 + 0.5;
   float entry = smoothstep(0.0, 0.9, stateAmount);
-  float maxDrawableRadius = min(0.36, min(0.5, 0.5 * u_resolution.x / u_resolution.y) - 0.16);
+  float maxDrawableRadius =
+    min(0.36, min(0.5, 0.5 * u_resolution.x / u_resolution.y) - 0.16) / 1.75;
   float baseRadius = mix(maxDrawableRadius * 0.88, maxDrawableRadius * 0.94, thinking);
   float radius = baseRadius * mix(0.82, 1.0, entry);
   float outputExpansion = outputEnergy * maxDrawableRadius * 0.12;
@@ -169,155 +176,245 @@ void main() {
     (1.0 - outputEnergy) *
     breath *
     maxDrawableRadius *
-    0.01;
+    0.028;
   radius = min(maxDrawableRadius, radius + outputExpansion + restingBreath);
 
-  float horizontalDrift = sin(u_time * 0.43) * 0.0028;
-  float verticalDrift = sin(u_time * 0.36 + 1.7) * 0.0035;
+  float horizontalDrift = sin(u_time * 0.43) * 0.0028 / 1.75;
+  float verticalDrift = sin(u_time * 0.36 + 1.7) * 0.0035 / 1.75;
   vec2 lifted = st - vec2(horizontalDrift, verticalDrift);
-  float dist = length(lifted) - radius;
-  float edgeWidth = max(1.25 / min(u_resolution.x, u_resolution.y), 0.0014);
-  if (dist > edgeWidth) {
+  float radialLength = length(lifted);
+  float outerLimit = min(0.495, 0.495 * u_resolution.x / u_resolution.y);
+  if (radialLength > outerLimit) {
     discard;
   }
-  float edge = 1.0 - smoothstep(-edgeWidth, edgeWidth, dist);
+  float dist = radialLength - radius;
+  float edgeWidth = max(1.25 / min(u_resolution.x, u_resolution.y), 0.001);
+  // Soft atmospheric rim so the orb melts seamlessly into the dense inner corona like a star.
+  float softRimWidth = max(edgeWidth * 2.5, 0.014);
+  float edge = 1.0 - smoothstep(-softRimWidth * 0.7, softRimWidth, dist);
 
-  vec2 uv = lifted / (2.0 * radius) + 0.5;
+  vec3 mainColor = mix(vec3(1.0, 0.945, 0.98), vec3(1.0, 0.975, 0.992), u_micLevel);
+  vec3 lowColor = mix(vec3(0.76, 0.14, 0.48), vec3(0.56, 0.19, 0.66), thinking * 0.72);
+  vec3 midColor = mix(vec3(0.97, 0.54, 0.78), vec3(1.0, 0.84, 0.94), u_micLevel);
+  vec3 highColor = vec3(1.0, 0.975, 0.992);
+
+  float time = u_time * 0.62;
   float overallSoundScale = 1.0 + audioEnergy * 0.22;
-  float time = u_time * 0.34;
-  float noiseX = cnoise(vec3(
-    uv + vec2(0.0, 74.8572),
-    (time + u_cumulativeAudio.x * 0.05 * overallSoundScale) * 0.3
-  ));
-  float noiseY = cnoise(vec3(
-    uv + vec2(203.91282, 10.0),
-    (time + u_cumulativeAudio.z * 0.05 * overallSoundScale) * 0.3
-  ));
-  uv += vec2(noiseX * 2.0, noiseY) * 0.19;
-  float voiceWarpX = cnoise(vec3(
-    uv * 3.1 + vec2(0.0, 17.3),
-    u_cumulativeAudio.x * 0.085 + u_cumulativeAudio.z * 0.035
-  ));
-  float voiceWarpY = cnoise(vec3(
-    uv * 3.4 + vec2(31.7, 0.0),
-    u_cumulativeAudio.y * 0.075 + u_cumulativeAudio.w * 0.045
-  ));
-  uv += vec2(voiceWarpX, voiceWarpY) * audioEnergy * 0.04;
-  uv.y +=
-    sin(uv.x * 5.4 + u_cumulativeAudio.w * 0.19) *
-    audioEnergy *
-    0.016;
-  float watercolorNoise =
-    cnoise(vec3(uv * 18.0 + vec2(344.91282, 0.0), time * 0.3)) +
-    cnoise(vec3(uv * 39.6 + vec2(723.937, 0.0), time * 0.4)) * 0.5;
-  uv += watercolorNoise * 0.006;
-  float textureNoiseA = noise(
-    uv * 22.0 + vec2(time * 0.08, u_cumulativeAudio.x * 0.025)
-  );
-  float textureNoiseB = noise(
-    vec2(1.0 - uv.x, uv.y) * 41.0 +
-    vec2(u_cumulativeAudio.z * 0.018, -time * 0.11)
-  );
-  float textureDisplacement =
-    mix(
+
+  vec3 orbColor = mainColor;
+  if (edge > 0.001) {
+    vec2 uv = lifted / (2.0 * radius) + 0.5;
+    float noiseX = cnoise(vec3(
+      uv + vec2(0.0, 74.8572),
+      (time + u_cumulativeAudio.x * 0.05 * overallSoundScale) * 0.3
+    ));
+    float noiseY = cnoise(vec3(
+      uv + vec2(203.91282, 10.0),
+      (time + u_cumulativeAudio.z * 0.05 * overallSoundScale) * 0.3
+    ));
+    uv += vec2(noiseX * 2.0, noiseY) * 0.19;
+    float voiceWarpX = cnoise(vec3(
+      uv * 3.1 + vec2(0.0, 17.3),
+      u_cumulativeAudio.x * 0.085 + u_cumulativeAudio.z * 0.035
+    ));
+    float voiceWarpY = cnoise(vec3(
+      uv * 3.4 + vec2(31.7, 0.0),
+      u_cumulativeAudio.y * 0.075 + u_cumulativeAudio.w * 0.045
+    ));
+    uv += vec2(voiceWarpX, voiceWarpY) * audioEnergy * 0.04;
+    uv.y +=
+      sin(uv.x * 5.4 + u_cumulativeAudio.w * 0.19) *
+      audioEnergy *
+      0.016;
+    float watercolorNoise =
+      cnoise(vec3(uv * 16.0 + vec2(344.91282, 0.0), time * 0.28)) +
+      cnoise(vec3(uv * 34.0 + vec2(723.937, 0.0), time * 0.36)) * 0.45;
+    uv += watercolorNoise * 0.0035;
+    float textureNoiseA = cnoise(
+      vec3(uv * 11.0 + vec2(19.3, 47.1), time * 0.14 + u_cumulativeAudio.x * 0.02)
+    );
+    float textureNoiseB = cnoise(
+      vec3(vec2(1.0 - uv.x, uv.y) * 21.0 + vec2(83.7, 12.4), -time * 0.18 + u_cumulativeAudio.z * 0.016)
+    );
+    float textureDisplacement = mix(
       textureNoiseA,
       textureNoiseB,
       sin(time + u_cumulativeAudio.w * 0.12) * 0.5 + 0.5
-    ) -
-    0.5;
-  uv += textureDisplacement * (0.012 + audioEnergy * 0.004);
-  uv.y = 1.0 - uv.y;
-  vec2 rotatedUv = uv - 0.5;
-  float gradientAngle = -0.16;
-  uv = mat2(
-    cos(gradientAngle), -sin(gradientAngle),
-    sin(gradientAngle), cos(gradientAngle)
-  ) * rotatedUv + 0.5;
-  uv.y -= 0.03;
+    );
+    uv += textureDisplacement * (0.0038 + audioEnergy * 0.0022);
+    uv.y = 1.0 - uv.y;
+    vec2 rotatedUv = uv - 0.5;
+    float gradientAngle = -0.16;
+    uv = mat2(
+      cos(gradientAngle), -sin(gradientAngle),
+      sin(gradientAngle), cos(gradientAngle)
+    ) * rotatedUv + 0.5;
+    uv.y -= 0.03;
 
-  vec2 stNoise = uv * 1.25;
-  vec2 q = vec2(0.0);
-  q.x = fbm(
-    stNoise * 0.5 +
-    0.075 * (time + u_cumulativeAudio.w * 0.175 * overallSoundScale)
-  );
-  q.y = fbm(
-    stNoise * 0.5 +
-    0.075 * (time + u_cumulativeAudio.x * 0.136 * overallSoundScale)
-  );
-  vec2 r = vec2(
-    fbm(
-      stNoise +
-      q +
-      vec2(0.3, 9.2) +
-      0.15 * (time + u_cumulativeAudio.y * 0.234 * overallSoundScale)
-    ),
-    fbm(
-      stNoise +
-      q +
-      vec2(8.3, 0.8) +
-      0.126 * (time + u_cumulativeAudio.z * 0.165 * overallSoundScale)
-    )
-  );
-  float f = fbm(stNoise + r - q);
-  float fullFbm = pow(((f + 0.6 * f * f + 0.7 * f) + 0.5) * 0.5, 0.55);
+    vec2 stNoise = uv * 1.25;
+    vec2 q = vec2(0.0);
+    q.x = fbm(
+      stNoise * 0.5 +
+      0.075 * (time + u_cumulativeAudio.w * 0.175 * overallSoundScale)
+    );
+    q.y = fbm(
+      stNoise * 0.5 +
+      0.075 * (time + u_cumulativeAudio.x * 0.136 * overallSoundScale)
+    );
+    vec2 r = vec2(
+      fbm(
+        stNoise +
+        q +
+        vec2(0.3, 9.2) +
+        0.15 * (time + u_cumulativeAudio.y * 0.234 * overallSoundScale)
+      ),
+      fbm(
+        stNoise +
+        q +
+        vec2(8.3, 0.8) +
+        0.126 * (time + u_cumulativeAudio.z * 0.165 * overallSoundScale)
+      )
+    );
+    float f = fbm(stNoise + r - q);
+    float fullFbm = safePow(((f + 0.6 * f * f + 0.7 * f) + 0.5) * 0.5, 0.55);
 
-  vec3 mainColor = mix(vec3(0.94, 0.965, 1.0), vec3(1.0, 0.99, 0.96), u_micLevel);
-  vec3 lowColor = vec3(0.36, 0.34, 0.96);
-  vec3 midColor = mix(vec3(0.57, 0.64, 1.0), vec3(0.96, 0.92, 1.0), u_micLevel);
-  vec3 highColor = vec3(1.0, 0.99, 0.97);
+    vec3 sinOffsets = vec3(
+      u_cumulativeAudio.x * 0.15 * overallSoundScale,
+      -u_cumulativeAudio.y * 0.5 * overallSoundScale,
+      u_cumulativeAudio.z * 1.5 * overallSoundScale
+    );
 
-  vec3 sinOffsets = vec3(
-    u_cumulativeAudio.x * 0.15 * overallSoundScale,
-    -u_cumulativeAudio.y * 0.5 * overallSoundScale,
-    u_cumulativeAudio.z * 1.5 * overallSoundScale
-  );
+    vec2 snUv = uv + vec2((fullFbm - 0.5) * 1.2, 0.025);
+    float sn = noise(snUv * 2.0 + vec2(sin(sinOffsets.x * 0.25), time * 0.5 + sinOffsets.x)) * 2.0;
+    float sn2 = smoothstep(
+      sn - 1.8,
+      sn + 1.8,
+      ((snUv.y - 0.5) * (5.0 - u_audio.x * 0.05 * overallSoundScale)) + 0.5
+    );
 
-  vec2 snUv = uv + vec2((fullFbm - 0.5) * 1.2, 0.025);
-  float sn = noise(snUv * 2.0 + vec2(sin(sinOffsets.x * 0.25), time * 0.5 + sinOffsets.x)) * 2.0;
-  float sn2 = smoothstep(
-    sn - 1.8,
-    sn + 1.8,
-    ((snUv.y - 0.5) * (5.0 - u_audio.x * 0.05 * overallSoundScale)) + 0.5
-  );
+    vec2 snUvBis = uv + vec2((fullFbm - 0.5) * 0.85, 0.025);
+    float snBis = noise(snUvBis * 4.0 + vec2(sin(sinOffsets.y * 0.15) * 2.4 + 293.0, time + sinOffsets.y * 0.5)) * 2.0;
+    float sn2Bis = smoothstep(
+      snBis - ((0.9 + u_audio.y * 0.4) * 1.5),
+      snBis + ((0.9 + u_audio.y * 0.8) * 1.5),
+      ((snUvBis.y - 0.6) * (5.0 - u_audio.y * 0.75)) + 0.5
+    );
 
-  vec2 snUvBis = uv + vec2((fullFbm - 0.5) * 0.85, 0.025);
-  float snBis = noise(snUvBis * 4.0 + vec2(sin(sinOffsets.y * 0.15) * 2.4 + 293.0, time + sinOffsets.y * 0.5)) * 2.0;
-  float sn2Bis = smoothstep(
-    snBis - ((0.9 + u_audio.y * 0.4) * 1.5),
-    snBis + ((0.9 + u_audio.y * 0.8) * 1.5),
-    ((snUvBis.y - 0.6) * (5.0 - u_audio.y * 0.75)) + 0.5
-  );
+    vec2 snUvThird = uv + vec2((fullFbm - 0.5) * 1.1);
+    float snThird = noise(snUvThird * 6.0 + vec2(sin(sinOffsets.z * 0.1) * 2.4 + 153.0, time * 1.2 + sinOffsets.z * 0.8)) * 2.0;
+    float sn2Third = smoothstep(
+      snThird - 1.05,
+      snThird + 1.05,
+      ((snUvThird.y - 0.9) * 6.0) + 0.5
+    );
 
-  vec2 snUvThird = uv + vec2((fullFbm - 0.5) * 1.1);
-  float snThird = noise(snUvThird * 6.0 + vec2(sin(sinOffsets.z * 0.1) * 2.4 + 153.0, time * 1.2 + sinOffsets.z * 0.8)) * 2.0;
-  float sn2Third = smoothstep(
-    snThird - 1.05,
-    snThird + 1.05,
-    ((snUvThird.y - 0.9) * 6.0) + 0.5
-  );
+    sn2 = safePow(sn2, 0.8);
+    sn2Bis = safePow(sn2Bis, 0.9);
 
-  sn2 = pow(sn2, 0.8);
-  sn2Bis = pow(sn2Bis, 0.9);
+    vec3 color = blendLinearBurn(mainColor, lowColor, 1.0 - sn2);
+    color = blendLinearBurn(color, mix(mainColor, midColor, 1.0 - sn2Bis), sn2);
+    color = mix(color, mix(mainColor, highColor, 1.0 - sn2Third), sn2 * sn2Bis);
+    float fineColorNoise = fbm(
+      uv * 12.0 + vec2(time * 0.13, -time * 0.09) + r * 0.4
+    );
+    color = mix(
+      color,
+      highColor,
+      smoothstep(0.58, 0.9, fineColorNoise) * (0.035 + audioEnergy * 0.025)
+    );
+    color = mix(
+      color,
+      lowColor,
+      (1.0 - smoothstep(0.12, 0.42, fineColorNoise)) * 0.018
+    );
+    orbColor = color;
+  }
 
-  vec3 color = blendLinearBurn(mainColor, lowColor, 1.0 - sn2);
-  color = blendLinearBurn(color, mix(mainColor, midColor, 1.0 - sn2Bis), sn2);
-  color = mix(color, mix(mainColor, highColor, 1.0 - sn2Third), sn2 * sn2Bis);
-  float fineColorNoise = fbm(
-    uv * 12.0 + vec2(time * 0.13, -time * 0.09) + r * 0.4
-  );
-  color = mix(
-    color,
-    highColor,
-    smoothstep(0.58, 0.9, fineColorNoise) * (0.035 + audioEnergy * 0.025)
-  );
-  color = mix(
-    color,
-    lowColor,
-    smoothstep(0.42, 0.12, fineColorNoise) * 0.018
-  );
+  float coreAlpha = edge * smoothstep(0.0, 0.18, stateAmount + 0.3);
 
-  float orbAlpha = edge * smoothstep(0.0, 0.18, stateAmount + 0.3);
-  gl_FragColor = vec4(color, orbAlpha);
+  float coronaAlpha = 0.0;
+  vec3 coronaColor = midColor;
+  float rimOverlap = smoothstep(-softRimWidth * 2.2, softRimWidth * 0.35, dist);
+  if (rimOverlap > 0.001) {
+    float radialDist = max(dist, 0.0);
+    vec2 dir = lifted / max(radialLength, 0.0001);
+    float energy = clamp(audioEnergy * 0.72 + outputEnergy * 0.65 + stateAmount * 0.14, 0.0, 1.0);
+    float driftT = u_time * 0.44 + u_cumulativeAudio.x * 0.024;
+
+    // Broad spherical fluctuation around the full 360° circumference (no cardinal emitter gaps).
+    float lobeA = cnoise(vec3(dir * 0.88 + vec2(3.1, -2.4), driftT * 0.28));
+    float lobeB = cnoise(vec3(dir * 1.65 + vec2(-5.7, 4.9), driftT * 0.42 + 1.7));
+    float lobeC = cnoise(vec3(dir * 2.75 + vec2(8.4, 2.2), driftT * 0.54 + 4.3));
+    float lobeShape = smoothstep(
+      0.14,
+      0.88,
+      clamp(lobeA * 0.56 + lobeB * 0.30 + lobeC * 0.14 + 0.5, 0.0, 1.0)
+    );
+
+    vec2 broadCoord = lifted * 4.1;
+    vec2 lightWarp = vec2(
+      cnoise(vec3(broadCoord * 0.56 + vec2(11.3, 4.7), driftT * 0.52)),
+      cnoise(vec3(broadCoord * 0.56 + vec2(27.1, 19.4), driftT * 0.52 + 3.1))
+    );
+    vec2 slowDrift = vec2(sin(driftT * 0.48), cos(driftT * 0.37)) * 0.72;
+    float lightPool = fbm(broadCoord + lightWarp * 0.85 + slowDrift);
+    float shimmerField = fbm(broadCoord * 1.72 - lightWarp * 0.58 - slowDrift * 0.82);
+    float outerVeilNoise =
+      cnoise(vec3(broadCoord * 0.82 + lightWarp * 0.68, driftT * 0.40 + 6.4)) * 0.5 + 0.5;
+
+    float poolMask = smoothstep(0.16, 0.60, lightPool);
+    float shimmerMask = smoothstep(0.24, 0.68, shimmerField);
+    float veilPatch = smoothstep(0.28, 0.80, outerVeilNoise);
+
+    // 1) Dense, continuous inner solar corona totally surrounding and softening the orb's edge.
+    float innerReach = 0.038 + 0.032 * lobeShape + breath * 0.011 + energy * 0.024;
+    float innerEnvelope = exp(-safePow(radialDist / innerReach, 1.32) * 1.52);
+    float innerCorona =
+      innerEnvelope * (0.76 + 0.24 * poolMask) * (0.84 + breath * 0.08 + energy * 0.14);
+
+    // 2) Progressive transition outward: continuity near the limb dissolves into irregular, patchy outer light veils.
+    float outerReach =
+      0.082 + 0.185 * lobeShape + 0.068 * veilPatch + breath * 0.018 + energy * 0.068;
+    float outerRadialFade = exp(-safePow(radialDist / outerReach, 1.24) * 1.58);
+    float nearLimbUnity = exp(-radialDist * 16.0);
+    float irregularMod = mix(0.08 + 0.92 * poolMask, 0.82 + 0.18 * poolMask, nearLimbUnity);
+
+    float midCorona = outerRadialFade * irregularMod * (0.62 + energy * 0.30);
+    float lightPockets =
+      exp(-safePow(radialDist / (outerReach * 0.96), 1.36) * 1.52) *
+      shimmerMask *
+      (0.46 + energy * 0.28);
+    float floatingGlow =
+      exp(-safePow(radialDist / (outerReach * 1.24), 1.15) * 1.72) *
+      veilPatch *
+      poolMask *
+      (0.38 + energy * 0.22);
+
+    float edgeGuard = 1.0 - smoothstep(outerLimit - 0.11, outerLimit, radialLength);
+    coronaAlpha = clamp(
+      (innerCorona + midCorona + lightPockets + floatingGlow) * edgeGuard * rimOverlap,
+      0.0,
+      0.95
+    );
+
+    // Match inner rim hue to the orb's upper-dark / lower-bright lighting so the edge blurs organically.
+    float lightBias = clamp(dot(dir, normalize(vec2(0.42, -0.90))) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 coronaDeep = mix(vec3(0.77, 0.14, 0.49), vec3(0.56, 0.21, 0.74), thinking * 0.72);
+    vec3 coronaMid = mix(vec3(0.98, 0.52, 0.79), vec3(0.80, 0.54, 0.95), thinking * 0.45);
+    vec3 coronaHot = vec3(1.0, 0.92, 0.97);
+
+    vec3 rimMatchedColor = mix(coronaDeep, coronaHot, smoothstep(0.18, 0.86, lightBias));
+    vec3 outerLightColor = mix(
+      mix(coronaDeep, coronaMid, clamp(lightBias * 0.45 + poolMask * 0.55, 0.0, 1.0)),
+      coronaHot,
+      clamp(shimmerMask * 0.58 + lightBias * 0.28, 0.0, 1.0) * 0.58
+    );
+    coronaColor = mix(outerLightColor, rimMatchedColor, exp(-radialDist * 20.0) * 0.85);
+  }
+
+  float outAlpha = clamp(coreAlpha + coronaAlpha * (1.0 - coreAlpha), 0.0, 1.0);
+  vec3 outColor =
+    (orbColor * coreAlpha + coronaColor * coronaAlpha * (1.0 - coreAlpha)) / max(outAlpha, 0.0001);
+  gl_FragColor = vec4(outColor, outAlpha);
 }
 `;
