@@ -3,6 +3,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
+function shellQuote(value: string) {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
 /** Install a standalone T3 provider binary with the real Bun and Codex paths resolved. */
 export async function installPhoneOperator(out: string, executable = "codex") {
   const codex = Bun.which(executable);
@@ -10,13 +14,17 @@ export async function installPhoneOperator(out: string, executable = "codex") {
   const build = await Bun.build({
     entrypoints: [join(import.meta.dir, "phone-operator.ts")],
     target: "bun",
-    banner: `#!${process.execPath}`,
     define: { "process.env.OVERSEER_WRAPPED_CODEX": JSON.stringify(codex) },
   });
   if (!build.success || !build.outputs[0])
     throw new Error("Could not build phone operator launcher");
   await mkdir(dirname(out), { recursive: true });
-  await writeFile(out, await build.outputs[0].text());
+  const program = await build.outputs[0].text();
+  // Supply the launcher name as argv[1] when executing the bundle with -e.
+  await writeFile(
+    out,
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} -e ${shellQuote(program)} -- "$0" "$@"\n`,
+  );
   await chmod(out, 0o755);
 }
 
