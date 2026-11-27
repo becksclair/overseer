@@ -1,5 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -106,7 +107,7 @@ const sessionBinding = (sessionId: string) => ({
   variant: "low",
 });
 
-function callOpenLink(base: string, key: string, thread: string, signedAs = thread) {
+function phoneRpc(base: string, key: string, thread: string, rpc: object, signedAs = thread) {
   return fetch(`http://${base}/v1/phone/mcp`, {
     method: "POST",
     headers: {
@@ -115,13 +116,21 @@ function callOpenLink(base: string, key: string, thread: string, signedAs = thre
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
     },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...rpc }),
+  });
+}
+
+function callOpenLink(base: string, key: string, thread: string, signedAs = thread) {
+  return phoneRpc(
+    base,
+    key,
+    thread,
+    {
       method: "tools/call",
       params: { name: "open_link", arguments: { url: "https://example.org/" } },
-    }),
-  });
+    },
+    signedAs,
+  );
 }
 
 function enrollTestDevice(
@@ -405,7 +414,7 @@ describe("control service", () => {
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 4 }),
-        expect.objectContaining({ id: "sky", revision: 6 }),
+        expect.objectContaining({ id: "sky", revision: 7 }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
       expect(await defaults.json()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
@@ -731,6 +740,7 @@ describe("control service", () => {
         type: "start" | "resume",
         clientOwner: "android" | "desktop",
         modern = true,
+        intentActions = true,
       ) => {
         const client = await SocketInbox.open(`ws://${base}/v1/control`, {
           Authorization: clientOwner === "android" ? "Bearer phone" : "Bearer desktop",
@@ -742,7 +752,11 @@ describe("control service", () => {
             provider: "openai",
             owner: clientOwner,
             ...(modern
-              ? { [clientOwner === "android" ? "phoneActions" : "desktopMapActions"]: 1 }
+              ? {
+                  [clientOwner === "android" ? "phoneActions" : "desktopMapActions"]: 1,
+                  callLocality: 1,
+                  ...(intentActions ? { intentActions: 1 } : {}),
+                }
               : {}),
           }),
         );
@@ -759,6 +773,112 @@ describe("control service", () => {
         );
         expect((await call(threadId, "wrong-thread")).status).toBe(401);
         expect((await call("background-thread")).status).toBe(403);
+
+        const id = crypto.randomUUID();
+        const intentCall = (name: string, args: Record<string, unknown>) =>
+          phoneRpc(base, key, threadId, {
+            method: "tools/call",
+            params: { name, arguments: args },
+          });
+        const find = () => intentCall("find_android_intents", { app: "Music" });
+        const cancel = () => intentCall("cancel_after_call_playback", {});
+        const run = () =>
+          intentCall("run_android_intent", {
+            candidateId: id,
+            mediaType: "playlist",
+            query: "My Mix",
+          });
+        const intentNames = async () => {
+          const list = await phoneRpc(base, key, threadId, { method: "tools/list" });
+          return (await list.json()).result.tools
+            .map((tool: { name: string }) => tool.name)
+            .filter(
+              (name: string) =>
+                name.includes("android_intent") || name === "cancel_after_call_playback",
+            );
+        };
+        expect(await intentNames()).toEqual(
+          owner === "android"
+            ? ["find_android_intents", "run_android_intent", "cancel_after_call_playback"]
+            : [],
+        );
+        expect(service.conversationDeviceContext(sessionId).includes("find_android_intents")).toBe(
+          owner === "android",
+        );
+        if (owner === "android") {
+          const reply = async (pending: Promise<Response>, action: object, result: object) => {
+            const request = await client.next("phone.action");
+            expect(request.action).toEqual(action);
+            client.socket.send(
+              JSON.stringify({
+                type: "phone.result",
+                sessionId,
+                connectionEpoch: request.connectionEpoch,
+                requestId: request.requestId,
+                result,
+              }),
+            );
+            return (await (await pending).json()).result;
+          };
+          const discover = { kind: "find_intents", app: "Music" };
+          const candidate = {
+            id,
+            app: "Music",
+            label: "Play",
+            action: "play_from_search",
+            description: "Request playback",
+          };
+          for (const candidates of [[], [candidate]]) {
+            const result = { status: "intents", candidates };
+            expect(await reply(find(), discover, result)).toMatchObject({
+              isError: false,
+              structuredContent: result,
+            });
+          }
+          for (const candidates of [
+            [{ ...candidate, id: "invalid" }],
+            [{ ...candidate, action: "other" }],
+            [{ ...candidate, description: "x".repeat(321) }],
+            Array.from({ length: 33 }, () => candidate),
+          ]) {
+            expect(await reply(find(), discover, { status: "intents", candidates })).toMatchObject({
+              isError: true,
+              structuredContent: { status: "unavailable" },
+            });
+          }
+          for (const status of [
+            "requested",
+            "after_call",
+            "opened",
+            "awaiting_tap",
+            "unavailable",
+            "playing",
+            "cancelled",
+          ]) {
+            const result = await reply(
+              run(),
+              { kind: "run_intent", candidateId: id, mediaType: "playlist", query: "My Mix" },
+              { status },
+            );
+            const rejected = status === "playing" || status === "cancelled";
+            expect(result).toMatchObject({
+              isError: status === "unavailable" || rejected,
+              structuredContent: { status: rejected ? "unavailable" : status },
+            });
+          }
+          for (const status of ["cancelled", "unavailable", "after_call", "requested", "opened"]) {
+            expect(
+              await reply(cancel(), { kind: "cancel_after_call_playback" }, { status }),
+            ).toMatchObject({
+              isError: status !== "cancelled",
+              structuredContent: { status: status === "cancelled" ? "cancelled" : "unavailable" },
+            });
+          }
+        } else {
+          expect((await (await find()).json()).error.code).toBe(-32602);
+          expect((await (await run()).json()).error.code).toBe(-32602);
+          expect((await (await cancel()).json()).error.code).toBe(-32602);
+        }
 
         const response = call(threadId);
         const action = await client.next("phone.action");
@@ -781,22 +901,59 @@ describe("control service", () => {
         client.socket.send(JSON.stringify({ ...receipt, result: { status: "opened" } }));
         expect((await (await response).json()).result.structuredContent.status).toBe("opened");
 
+        const locality = service.callLocality(sessionId, 1);
+        const request = await client.next("phone.action");
+        expect(request.action).toEqual({ kind: "local_context" });
+        const observedAt = new Date().toISOString();
+        client.socket.send(
+          JSON.stringify({
+            ...receipt,
+            requestId: request.requestId,
+            result: {
+              status: "local_context",
+              locality: "Test City",
+              observedAt,
+              latitude: 1.23456,
+              longitude: 2.34567,
+              weatherCenter: { latitude: 1.23456, longitude: 2.34567 },
+            },
+          }),
+        );
+        expect(await locality).toEqual({
+          locality: "Test City",
+          observedAt,
+          weatherCenter: { latitude: 1.2, longitude: 2.3 },
+        });
+
         const interrupted = call(threadId);
         await client.next("phone.action");
         expect(service.conversationDeviceContext(sessionId)).toContain(
           owner === "android" ? "Android phone" : "Mac (macOS)",
         );
+        expect(service.conversationDeviceContext(sessionId)).toContain(
+          "find_nearby_place without a center",
+        );
         const olderClient = await connect(sessionId, "resume", owner, false);
+        expect(service.conversationDeviceContext(sessionId)).not.toContain("find_nearby_place");
         expect(service.conversationDeviceContext(sessionId)).toContain(
           owner === "android" ? "Android phone" : "desktop computer",
         );
         expect((await (await interrupted).json()).result.structuredContent.status).toBe(
           "unavailable",
         );
+        expect(await service.callLocality(sessionId, 2)).toBeUndefined();
         const unsupported = await call(threadId);
         if (owner === "desktop") expect(unsupported.status).toBe(403);
         else expect((await unsupported.json()).result.structuredContent.status).toBe("unavailable");
         expect(await olderClient.hasQueued("phone.action")).toBe(false);
+        if (owner === "android") {
+          const previousVersion = await connect(sessionId, "resume", owner, true, false);
+          expect(await intentNames()).toEqual([]);
+          expect((await (await find()).json()).error.code).toBe(-32602);
+          expect((await (await run()).json()).error.code).toBe(-32602);
+          expect((await (await cancel()).json()).error.code).toBe(-32602);
+          expect(await previousVersion.hasQueued("phone.action")).toBe(false);
+        }
         for (const nextOwner of ["none", owner === "android" ? "desktop" : "android"] as const) {
           const capable = await connect(sessionId, "resume", owner);
           const pending = call(threadId);
@@ -1634,12 +1791,12 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 6, displayName: "Kate" },
+          persona: { id: "sky", revision: 7, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;
           expect(instructions).toStartWith(
-            `${persona.effective.live}\n\nOverseer conversation device: Android phone.`,
+            `${persona.effective.live}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: Android phone.`,
           );
           expect(instructions).not.toContain("Apple Maps");
           expect(session.livePersona).toEqual({

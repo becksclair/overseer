@@ -8,7 +8,9 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import androidx.activity.OnBackPressedCallback;
 import androidx.lifecycle.Lifecycle;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -30,7 +32,25 @@ public final class CallAudioPlugin extends Plugin {
     private CallAudioDevices devices;
     private boolean interrupted;
 
-    @Override public void load() { current = this; }
+    private final OnBackPressedCallback outputMenuBack = new OnBackPressedCallback(false) {
+        @Override public void handleOnBackPressed() {
+            setEnabled(false);
+            getBridge().triggerWindowJSEvent("overseerDismissAudioOutput");
+        }
+    };
+
+    @Override public void load() {
+        current = this;
+        getActivity().getOnBackPressedDispatcher().addCallback(getActivity(), outputMenuBack);
+    }
+
+    @PluginMethod public void setOutputMenuOpen(PluginCall call) {
+        main.post(() -> {
+            if (ownsCall(call.getString("id")))
+                outputMenuBack.setEnabled(call.getBoolean("open", false));
+            call.resolve();
+        });
+    }
 
     static boolean protectsVoice() {
         CallAudioPlugin owner = current;
@@ -74,6 +94,7 @@ public final class CallAudioPlugin extends Plugin {
                 call.reject("Microphone access is required for call audio");
                 return;
             }
+            ((MainActivity) getActivity()).phoneActions.discardPlayback();
             callId = id;
             pendingStart = call;
             try {
@@ -97,9 +118,7 @@ public final class CallAudioPlugin extends Plugin {
             owner.service = service;
             owner.devices = new CallAudioDevices(service, change -> {
                 if (id.equals(owner.callId)) owner.focusChanged(change);
-            }, () -> {
-                if (id.equals(owner.callId)) owner.emitState();
-            });
+            }, owner::emitState);
             owner.devices.start();
             JSObject initial = owner.state();
             PluginCall started = owner.pendingStart;
@@ -112,7 +131,8 @@ public final class CallAudioPlugin extends Plugin {
 
     @PluginMethod public void offerNotifications(PluginCall call) {
         main.post(() -> {
-            if (Build.VERSION.SDK_INT < 33 ||
+            if ((getActivity() instanceof MainActivity activity && activity.phoneActions.permissionDialog) ||
+                Build.VERSION.SDK_INT < 33 ||
                 getContext().checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
                 getContext().getSharedPreferences("call-audio", 0).getBoolean("offered-notifications", false)) {
                 call.resolve();
@@ -128,35 +148,58 @@ public final class CallAudioPlugin extends Plugin {
         call.resolve();
     }
 
+    @PluginMethod public void stop(PluginCall call) {
+        main.post(() -> {
+            String id = call.getString("id");
+            if (id != null && id.equals(awaitingRendererStop)) awaitingRendererStop = null;
+            var actions = ((MainActivity) getActivity()).phoneActions;
+            boolean play = id != null && id.equals(callId) && Boolean.TRUE.equals(call.getBoolean("playAfterCall"))
+                && actions.hasPlayback(id);
+            if (id != null && id.equals(callId)) release("Call ended while starting audio", play);
+            call.resolve(new JSObject().put("pendingPlayback", play));
+        });
+    }
+
+    @PluginMethod public void playAfterCall(PluginCall call) {
+        main.post(() -> {
+            if (callId != null) {
+                call.reject("A new call is active");
+                return;
+            }
+            var result = ((MainActivity) getActivity()).phoneActions.playAfterCall(call.getString("id"));
+            if ("unavailable".equals(result.getString("status"))) call.reject(result.getString("message"));
+            else call.resolve();
+        });
+    }
+
     @PluginMethod public void selectRoute(PluginCall call) {
         main.post(() -> {
-            if (callId == null || !callId.equals(call.getString("id")) || devices == null) {
-                call.reject("Call audio has ended");
+            if (devices == null || !ownsCall(call.getString("id"))) {
+                call.reject("Call audio is no longer active");
                 return;
             }
             try {
-                devices.select(call.getString("route"));
+                devices.selectRoute(call.getString("route"));
                 call.resolve(state());
             } catch (RuntimeException error) {
-                emitState();
                 call.reject(error.getMessage());
             }
         });
     }
 
-    @PluginMethod public void stop(PluginCall call) {
-        main.post(() -> {
-            String id = call.getString("id");
-            if (id != null && id.equals(awaitingRendererStop)) awaitingRendererStop = null;
-            if (id != null && id.equals(callId)) release("Call ended while starting audio");
-            call.resolve();
-        });
-    }
-
     private JSObject state() {
-        JSObject result = devices.snapshot();
+        JSObject result = new JSObject();
         result.put("id", callId);
         result.put("interrupted", interrupted);
+        JSArray routes = new JSArray();
+        devices.routes().forEach((id, label) -> {
+            JSObject route = new JSObject();
+            route.put("id", id);
+            route.put("label", label);
+            routes.put(route);
+        });
+        result.put("routes", routes);
+        result.put("selection", devices.selection());
         return result;
     }
 
@@ -169,6 +212,7 @@ public final class CallAudioPlugin extends Plugin {
             endExternally();
         } else {
             interrupted = change != AudioManager.AUDIOFOCUS_GAIN;
+            devices.setFocused(!interrupted);
             NativeOpenAiMediaPlugin.focusChanged(callId);
             emitState();
         }
@@ -198,8 +242,12 @@ public final class CallAudioPlugin extends Plugin {
         }, 3000);
     }
 
-    private void release(String reason) {
+    private void release(String reason) { release(reason, false); }
+
+    private void release(String reason, boolean keepPlayback) {
+        if (!keepPlayback && getActivity() instanceof MainActivity activity) activity.phoneActions.discardPlayback();
         String endedId = callId;
+        outputMenuBack.setEnabled(false);
         NativeOpenAiMediaPlugin.endFromAudio(endedId);
         callId = null;
         interrupted = false;

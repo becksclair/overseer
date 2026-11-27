@@ -13,7 +13,17 @@ type ActionOwner = "android" | "desktop";
 
 export type PhoneAction =
   | { kind: "open_link"; url: string }
+  | { kind: "find_intents"; app: string; query?: string }
+  | { kind: "cancel_after_call_playback" }
+  | {
+      kind: "run_intent";
+      candidateId: string;
+      query?: string;
+      mediaType?: "artist" | "track" | "playlist";
+      artist?: string;
+    }
   | { kind: "location" }
+  | { kind: "local_context" }
   | {
       kind: "walk_to";
       latitude: number;
@@ -24,8 +34,29 @@ export type PhoneAction =
       address?: string;
     };
 
+export type IntentCandidate = {
+  id: string;
+  app: string;
+  label: string;
+  action: "launch" | "play_from_search" | "search" | "view";
+  description: string;
+};
+
 export type PhoneResult = {
-  status: "opened" | "awaiting_tap" | "location" | "unavailable";
+  status:
+    | "opened"
+    | "awaiting_tap"
+    | "requested"
+    | "after_call"
+    | "cancelled"
+    | "intents"
+    | "location"
+    | "local_context"
+    | "unavailable";
+  candidates?: IntentCandidate[];
+  locality?: string;
+  observedAt?: string;
+  weatherCenter?: { latitude: number; longitude: number };
   message?: string;
   latitude?: number;
   longitude?: number;
@@ -120,6 +151,48 @@ const toolsByOwner = {
   ],
 };
 
+const intentTools = [
+  {
+    name: "find_android_intents",
+    description:
+      "Discover actions the named Android app offers on this phone. Optionally describe the desired action in query. Choose a matching candidate.",
+    inputSchema: {
+      type: "object",
+      properties: { app: boundedText, query: boundedText },
+      required: ["app"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_android_intent",
+    description:
+      "Run an Android intent candidate from this conversation. For play_from_search, query is the media name. Optionally set mediaType and, for a track, artist. Launch and view take only candidateId. Receipts distinguish an activity opened, a request sent, playback scheduled for after_call, or a notification awaiting a tap.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        candidateId: { type: "string", format: "uuid" },
+        query: boundedText,
+        mediaType: { type: "string", enum: ["artist", "track", "playlist"] },
+        artist: boundedText,
+      },
+      required: ["candidateId"],
+      dependentRequired: { mediaType: ["query"], artist: ["mediaType"] },
+      dependentSchemas: { artist: { properties: { mediaType: { const: "track" } } } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cancel_after_call_playback",
+    description:
+      "Cancel the music request scheduled for the end of this call. A cancelled receipt confirms the phone cleared the pending request.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+];
+
+export function isIntentCandidateId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -140,8 +213,8 @@ function androidWalkingLabel(name: string) {
   );
 }
 
-function shortText(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= 200;
+export function shortText(value: unknown, maxLength = 200): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
 }
 
 function toolResult(value: Record<string, unknown>, isError = false) {
@@ -202,6 +275,50 @@ export function createPhoneMcpHandler(options: {
     signal: AbortSignal,
   ) {
     switch (name) {
+      case "cancel_after_call_playback": {
+        if (Object.keys(args).length) return failure("Cancellation takes no arguments.");
+        const result = await options.dispatch(sessionId, { kind: "cancel_after_call_playback" });
+        return toolResult(result, result.status === "unavailable");
+      }
+      case "find_android_intents": {
+        if (
+          !shortText(args.app) ||
+          (args.query !== undefined && !shortText(args.query)) ||
+          Object.keys(args).some((key) => key !== "app" && key !== "query")
+        )
+          return failure("Supply an app name and an optional search query.");
+        const result = await options.dispatch(sessionId, {
+          kind: "find_intents",
+          app: args.app.trim(),
+          ...(args.query ? { query: args.query.trim() } : {}),
+        });
+        return toolResult(result, result.status === "unavailable");
+      }
+      case "run_android_intent": {
+        const { mediaType } = args;
+        if (
+          !isIntentCandidateId(args.candidateId) ||
+          (args.query !== undefined && !shortText(args.query)) ||
+          (mediaType !== undefined &&
+            (args.query === undefined ||
+              (mediaType !== "artist" && mediaType !== "track" && mediaType !== "playlist"))) ||
+          (args.artist !== undefined && (mediaType !== "track" || !shortText(args.artist))) ||
+          Object.keys(args).some(
+            (key) => !["candidateId", "query", "mediaType", "artist"].includes(key),
+          )
+        )
+          return failure(
+            "Supply a discovered candidateId. For typed media, supply its name as query and choose artist, track or playlist. Only a track accepts an additional artist name.",
+          );
+        const result = await options.dispatch(sessionId, {
+          kind: "run_intent",
+          candidateId: args.candidateId,
+          ...(args.query ? { query: args.query.trim() } : {}),
+          ...(mediaType ? { mediaType } : {}),
+          ...(args.artist ? { artist: args.artist.trim() } : {}),
+        });
+        return toolResult(result, result.status === "unavailable");
+      }
       case "open_link": {
         if (!hasKeys(args, ["url"]) || typeof args.url !== "string" || args.url.length > 4096)
           return failure("Supply an HTTPS URL.");
@@ -339,6 +456,7 @@ export function createPhoneMcpHandler(options: {
     request: Request,
     sessionId: string,
     owner: ActionOwner = "android",
+    intentActions = false,
   ): Promise<Response> => {
     // This endpoint is for the native operator client. It accepts no browser origins.
     if (request.headers.has("origin")) return new Response(null, { status: 403 });
@@ -376,6 +494,10 @@ export function createPhoneMcpHandler(options: {
     const version = request.headers.get("mcp-protocol-version");
     if (version && version !== MCP_PROTOCOL_VERSION && version !== "2025-11-25")
       return rpcError(-32600, "Unsupported MCP protocol version", 400);
+    const deviceTools =
+      owner === "android" && intentActions
+        ? [...toolsByOwner.android, ...intentTools]
+        : toolsByOwner[owner];
     switch (rpc.method) {
       case "initialize":
         if (!record(rpc.params) || typeof rpc.params.protocolVersion !== "string")
@@ -389,13 +511,13 @@ export function createPhoneMcpHandler(options: {
       case "ping":
         return reply({});
       case "tools/list":
-        return reply({ tools: toolsByOwner[owner] });
+        return reply({ tools: deviceTools });
       case "tools/call": {
         const params = rpc.params;
         if (
           !record(params) ||
           typeof params.name !== "string" ||
-          !toolsByOwner[owner].some((tool) => tool.name === params.name)
+          !deviceTools.some((tool) => tool.name === params.name)
         )
           return rpcError(-32602, "Unknown device tool");
         const args = params.arguments ?? {};

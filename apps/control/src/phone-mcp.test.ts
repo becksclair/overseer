@@ -39,11 +39,17 @@ function harness(
         : { status: "opened" };
     },
   });
-  async function call(name: string, args: Record<string, unknown>, caller = session) {
+  async function call(
+    name: string,
+    args: Record<string, unknown>,
+    caller = session,
+    intentActions = false,
+  ) {
     const response = await handler(
       body({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
       caller,
       owner,
+      intentActions,
     );
     return (await response.json()).result;
   }
@@ -103,6 +109,55 @@ describe("operator phone tools", () => {
     ).toBe("opened");
     expect(actions).toEqual([
       { sessionId: session, action: { kind: "open_link", url: "https://example.com/path" } },
+    ]);
+  });
+
+  test("Android intent tools validate discovery and media requests before dispatch", async () => {
+    const { call, actions } = harness();
+    const id = crypto.randomUUID();
+    const find = (args: Record<string, unknown>) =>
+      call("find_android_intents", args, session, true);
+    const run = (args: Record<string, unknown>) => call("run_android_intent", args, session, true);
+    const cancel = (args: Record<string, unknown>) =>
+      call("cancel_after_call_playback", args, session, true);
+    for (const invalid of [
+      {},
+      { app: "   " },
+      { app: "Music", query: false },
+      { app: "x".repeat(201) },
+      { app: "Music", action: "other" },
+    ])
+      expect((await find(invalid)).isError).toBe(true);
+    for (const invalid of [
+      {},
+      { candidateId: "Music" },
+      { candidateId: id, uri: "foo://bar" },
+      { candidateId: id, mediaType: "artist" },
+      { candidateId: id, query: "  " },
+      { candidateId: id, mediaType: "album", query: "Album" },
+      { candidateId: id, artist: "Björk" },
+      { candidateId: id, query: "Mix", mediaType: "playlist", artist: "Björk" },
+      { candidateId: id, query: "x".repeat(201) },
+      { candidateId: id, query: "Song", mediaType: "track", artist: 42 },
+    ])
+      expect((await run(invalid)).isError).toBe(true);
+    expect((await cancel({ candidateId: id })).isError).toBe(true);
+    expect(actions).toHaveLength(0);
+    await find({ app: "  Music  ", query: " play music " });
+    await run({ candidateId: id });
+    await run({ candidateId: id, query: "  Dancing  " });
+    await run({ candidateId: id, mediaType: "artist", query: " Björk " });
+    await run({ candidateId: id, mediaType: "track", query: "  Jóga  ", artist: " Björk " });
+    await run({ candidateId: id, mediaType: "playlist", query: " Sunday Mix " });
+    await cancel({});
+    expect(actions.map(({ action }) => action)).toEqual([
+      { kind: "find_intents", app: "Music", query: "play music" },
+      { kind: "run_intent", candidateId: id },
+      { kind: "run_intent", candidateId: id, query: "Dancing" },
+      { kind: "run_intent", candidateId: id, query: "Björk", mediaType: "artist" },
+      { kind: "run_intent", candidateId: id, query: "Jóga", mediaType: "track", artist: "Björk" },
+      { kind: "run_intent", candidateId: id, query: "Sunday Mix", mediaType: "playlist" },
+      { kind: "cancel_after_call_playback" },
     ]);
   });
 

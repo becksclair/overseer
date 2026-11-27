@@ -1,6 +1,12 @@
 import type { ServerWebSocket } from "bun";
 import { isCoordinates } from "./phone-places.ts";
-import type { PhoneAction, PhoneResult } from "./phone-mcp.ts";
+import {
+  isIntentCandidateId,
+  shortText,
+  type IntentCandidate,
+  type PhoneAction,
+  type PhoneResult,
+} from "./phone-mcp.ts";
 
 type WireSocket = Pick<ServerWebSocket, "send">;
 type Pending = {
@@ -20,12 +26,59 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
     const result = value as PhoneResult;
     if (
       result.status === "unavailable" ||
-      (kind !== "location" && (result.status === "opened" || result.status === "awaiting_tap"))
+      (kind === "run_intent" &&
+        (result.status === "requested" || result.status === "after_call")) ||
+      (kind === "cancel_after_call_playback" && result.status === "cancelled") ||
+      ((kind === "open_link" || kind === "walk_to" || kind === "run_intent") &&
+        (result.status === "opened" || result.status === "awaiting_tap"))
     ) {
       return {
         status: result.status,
         ...(typeof result.message === "string" ? { message: result.message.slice(0, 320) } : {}),
       };
+    }
+    if (kind === "find_intents" && result.status === "intents") {
+      if (!Array.isArray(result.candidates) || result.candidates.length > 32) return uncertain();
+      const candidates: IntentCandidate[] = [];
+      for (const candidate of result.candidates) {
+        if (
+          !candidate ||
+          !isIntentCandidateId(candidate.id) ||
+          !shortText(candidate.app) ||
+          !shortText(candidate.label) ||
+          !shortText(candidate.description, 320) ||
+          !["launch", "play_from_search", "search", "view"].includes(candidate.action)
+        )
+          return uncertain();
+        const { id, app, label, description, action } = candidate;
+        candidates.push({ id, app, label, description, action });
+      }
+      return { status: "intents", candidates };
+    }
+    if (kind === "local_context" && result.status === "local_context") {
+      const locality = typeof result.locality === "string" && result.locality.trim();
+      const time = typeof result.observedAt === "string" ? Date.parse(result.observedAt) : NaN;
+      if (
+        locality &&
+        locality.length <= 256 &&
+        !/[\r\n]/u.test(locality) &&
+        Number.isFinite(time)
+      ) {
+        const center = result.weatherCenter;
+        return {
+          status: "local_context",
+          locality,
+          observedAt: new Date(time).toISOString(),
+          ...(center && isCoordinates(center)
+            ? {
+                weatherCenter: {
+                  latitude: Math.round(center.latitude * 10) / 10,
+                  longitude: Math.round(center.longitude * 10) / 10,
+                },
+              }
+            : {}),
+        };
+      }
     }
     if (kind === "location" && result.status === "location" && isCoordinates(result)) {
       return {
@@ -62,7 +115,7 @@ export class PhoneActions {
       };
       const timeout = setTimeout(
         () => finish(uncertain()),
-        action.kind === "location" ? 40_000 : 10_000,
+        action.kind === "location" || action.kind === "local_context" ? 40_000 : 10_000,
       );
       this.#pending.set(requestId, { socket, sessionId, epoch, kind: action.kind, finish });
       try {

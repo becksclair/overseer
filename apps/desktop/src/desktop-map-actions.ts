@@ -11,7 +11,7 @@ export type DesktopMapReply = SessionIdentity & {
 
 interface MacMapHost {
   systemVersion: string;
-  getLocation(): Promise<MacLocationResult>;
+  getLocation(kind: "location" | "local_context"): Promise<MacLocationResult>;
   openExternal(url: string): Promise<void>;
   openAppleMaps(url: string): Promise<void>;
 }
@@ -25,7 +25,8 @@ const coordinate = new Intl.NumberFormat("en-US", { useGrouping: false, maximumF
 
 async function performAction(action: unknown, host: MacMapHost): Promise<MapResult> {
   if (!isRecord(action)) return { status: "unavailable", message: "Invalid Mac action." };
-  if (action.kind === "location") return host.getLocation();
+  if (action.kind === "location" || action.kind === "local_context")
+    return host.getLocation(action.kind);
   if (action.kind === "open_link") {
     const url = typeof action.url === "string" && URL.parse(action.url);
     if (!url || url.protocol !== "https:" || url.username || url.password)

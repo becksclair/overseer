@@ -1,0 +1,117 @@
+// Match direct signoffs, including greetings exchanged after a short thank-you.
+const signoff =
+  /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:talk to|see|catch) (?:you|ya) later|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u;
+const courtesy =
+  /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
+const goodbyeInReply =
+  /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu;
+
+function callerSignedOff(text: string): boolean {
+  if (text.includes("?")) return false;
+  // Live transcripts can include a remark before the trailing “Thanks. Bye.”
+  // Keep quoted or dictated speech together, even when it spans several sentences.
+  const thanks = /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu.exec(text);
+  if (
+    thanks &&
+    !/["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu.test(
+      text,
+    )
+  )
+    text = text.slice(thanks.index + thanks[0].length);
+  let rest = text
+    .toLowerCase()
+    .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*\]/gu, " ")
+    .replace(/\b[a-z][-–]\s+/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\b(that s|that is) \1\b/gu, "$1")
+    .replace(/^(?:nope|nah|no)\b\s*/u, "");
+  let found = false;
+  while (rest) {
+    const closing = signoff.exec(rest);
+    const phrase = closing ?? courtesy.exec(rest);
+    if (!phrase) return false;
+    found ||= !!closing;
+    rest = rest.slice(phrase[0].length).trimStart();
+  }
+  return found;
+}
+
+/** One instance per live media connection. A new caller turn can interrupt a pending goodbye. */
+export class SpokenFarewell {
+  #caller = "";
+  #reply = "";
+  #lastInput = 0;
+  #lastOutput = 0;
+  #lastAudible = 0;
+  #closed = false;
+  #pending = false;
+  #answeredWrapUp = false;
+  #timer?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly endCall: () => void,
+    private readonly isPlaybackActive: () => boolean = () => false,
+  ) {}
+
+  get pending() {
+    return this.#pending;
+  }
+
+  hear(role: "user" | "assistant", delta: string) {
+    if (this.#closed || !delta) return;
+    const now = Date.now();
+    if (role === "user") {
+      // The two transcript streams overlap. A reply often arrives before the
+      // caller's last word. Use the quiet gap between caller fragments to split turns.
+      if (this.#reply && now - this.#lastInput > 1600 && /[\p{L}\p{N}]/u.test(delta)) {
+        const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
+        this.reset();
+        this.#answeredWrapUp = wrapUp;
+      }
+      this.#lastInput = now;
+      // Keep the beginning rather than the tail: a long quotation is still a quotation.
+      this.#caller = (this.#caller + delta).slice(0, 513);
+      const decline =
+        this.#answeredWrapUp &&
+        /^\s*(?:(?:uh|um)[ ,]+)?(?:no|nope|nah)(?:[ ,]+(?:thanks|thank you|that[’']s (?:all|it)))?[.! ]*$/iu.test(
+          this.#caller,
+        );
+      this.#pending = this.#caller.length <= 512 && (callerSignedOff(this.#caller) || decline);
+    } else {
+      if (!this.#caller) return;
+      this.#lastOutput = now;
+      this.#reply = (this.#reply + delta).slice(-512);
+    }
+
+    clearTimeout(this.#timer);
+    if (this.#pending && goodbyeInReply.test(this.#reply) && !this.#reply.includes("?"))
+      this.#finishWhenQuiet();
+  }
+
+  #finishWhenQuiet() {
+    if (this.#closed || !this.#pending) return;
+    const now = Date.now();
+    if (this.isPlaybackActive()) this.#lastAudible = now;
+    if (now - Math.max(this.#lastOutput, this.#lastInput) < 1600 || now - this.#lastAudible < 500) {
+      this.#timer = setTimeout(() => this.#finishWhenQuiet(), 100);
+      return;
+    }
+    this.close();
+    this.endCall();
+  }
+
+  reset() {
+    clearTimeout(this.#timer);
+    this.#caller = "";
+    this.#reply = "";
+    this.#lastAudible = 0;
+    this.#pending = false;
+    this.#answeredWrapUp = false;
+  }
+
+  close() {
+    this.reset();
+    this.#closed = true;
+  }
+}

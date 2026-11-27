@@ -295,6 +295,20 @@ describe("OpenAiLiveGateway", () => {
     });
   });
 
+  test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
+    const live = harness();
+    await live.start();
+    const summary = "I’ve queued your selection for when we hang up. Anything else?";
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "local",
+      output: { status: "completed", summary },
+    });
+    expect(live.appends("thinking").at(-1)?.content).toContain("wait silently");
+    expect(live.appends("commentary").at(-1)?.content).toBe(summary);
+  });
+
   test("a result the socket fails to send is reported as not delivered", async () => {
     const live = harness();
     await live.start();

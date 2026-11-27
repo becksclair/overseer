@@ -5,6 +5,8 @@ import CoreLocation
 final class LocationRequest: NSObject, CLLocationManagerDelegate {
     let manager = CLLocationManager()
     var requestedPermission = false
+    let localityOnly = CommandLine.arguments.dropFirst().first == "local_context"
+    let geocoder = CLGeocoder()
 
     func start() {
         manager.delegate = self
@@ -14,6 +16,7 @@ final class LocationRequest: NSObject, CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         switch manager.authorizationStatus {
         case .notDetermined:
+            if localityOnly { finish(["status": "unavailable", "message": "Mac location permission has not been granted."]) }
             guard !requestedPermission else { return }
             requestedPermission = true
             NSApp.activate(ignoringOtherApps: true)
@@ -31,6 +34,24 @@ final class LocationRequest: NSObject, CLLocationManagerDelegate {
         guard let fix = locations.last, fix.horizontalAccuracy >= 0,
               abs(fix.timestamp.timeIntervalSinceNow) <= 60,
               CLLocationCoordinate2DIsValid(fix.coordinate) else { return }
+        if localityOnly {
+            guard !geocoder.isGeocoding else { return }
+            manager.stopUpdatingLocation()
+            geocoder.reverseGeocodeLocation(fix) { places, _ in
+                guard let place = places?.first, let town = place.locality ?? place.subAdministrativeArea else {
+                    self.finish(["status": "unavailable", "message": "Could not resolve a locality."])
+                }
+                var parts = [town]
+                for part in [place.administrativeArea, place.country].compactMap({ $0 }) where !parts.contains(part) {
+                    parts.append(part)
+                }
+                self.finish(["status": "local_context", "locality": parts.joined(separator: ", "),
+                             "observedAt": ISO8601DateFormatter().string(from: fix.timestamp),
+                             "weatherCenter": ["latitude": (fix.coordinate.latitude * 10).rounded() / 10,
+                                               "longitude": (fix.coordinate.longitude * 10).rounded() / 10]])
+            }
+            return
+        }
         finish(["status": "location", "latitude": fix.coordinate.latitude,
                 "longitude": fix.coordinate.longitude, "accuracyMeters": fix.horizontalAccuracy])
     }

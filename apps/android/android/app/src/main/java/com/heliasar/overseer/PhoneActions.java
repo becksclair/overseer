@@ -7,20 +7,22 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.location.Location;
 import android.location.LocationManager;
 import android.os.Build;
-import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
-import androidx.core.location.LocationManagerCompat;
 import com.getcapacitor.JSObject;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import org.json.JSONArray;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -30,16 +32,62 @@ final class PhoneActions {
     private final MainActivity activity;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LinkedHashMap<String, JSObject> completed = new LinkedHashMap<>();
+    private record IntentChoice(String session, long expires, AndroidIntentCatalog.Candidate candidate) {}
+    private record PendingPlayback(String callId, String sessionId, String requestId, Intent destination, String title) {}
+    private PendingPlayback pendingPlayback;
+    private final LinkedHashMap<String, IntentChoice> intentChoices = new LinkedHashMap<>();
+    private final ExecutorService intentDiscovery = Executors.newSingleThreadExecutor();
+    private final CallLocality locality;
+    private final ArrayList<Consumer<JSObject>> startupOffers = new ArrayList<>();
     private LocationRequest location;
     // A timed-out dialog may still deliver a permission result; don't assign it to a new request.
     boolean permissionDialog;
     boolean resumed;
     private boolean permissionReturned;
 
-    PhoneActions(MainActivity activity) { this.activity = activity; }
+    PhoneActions(MainActivity activity) {
+        this.activity = activity;
+        this.locality = new CallLocality(activity, main);
+    }
 
-    void run(String sessionId, PhoneAction action, BooleanSupplier current, Consumer<JSObject> reply) {
+    private SharedPreferences preferences() { return activity.getSharedPreferences("phone-location", 0); }
+
+    private boolean contextEnabled() { return preferences().getBoolean("during-calls", true); }
+
+    JSObject locationPreferences() {
+        return new JSObject().put("enabled", contextEnabled()).put("permission",
+            granted(Manifest.permission.ACCESS_FINE_LOCATION) ? "precise" : hasLocationPermission() ? "approximate" : "off");
+    }
+
+    JSObject enableCallLocation(boolean enabled) {
+        preferences().edit().putBoolean("during-calls", enabled).apply();
+        if (!enabled) locality.clear();
+        return locationPreferences();
+    }
+
+    void offerCallLocation(Consumer<JSObject> done) {
+        startupOffers.add(done);
+        resumeLocationIfReady();
+    }
+
+    void stopped() {
+        // A late geocoder callback must never deliver a result for a departed activity.
+        locality.clear();
+    }
+
+    void run(String sessionId, String voiceCallId, PhoneAction action, BooleanSupplier current, Consumer<JSObject> reply) {
         if (!current.getAsBoolean()) return;
+        if ("local_context".equals(action.kind())) {
+            if (!contextEnabled() || !hasLocationPermission() || !canOpenActivity()) {
+                reply.accept(unavailable("Foreground call location is unavailable."));
+                return;
+            }
+            locality.get(result -> {
+                if (current.getAsBoolean()) reply.accept(contextEnabled() && hasLocationPermission() && canOpenActivity()
+                    ? result : unavailable("Foreground call location is unavailable."));
+            });
+            return;
+        }
         String key = sessionId + ":" + action.id();
         JSObject previous = completed.get(key);
         if (previous != null) {
@@ -51,9 +99,38 @@ final class PhoneActions {
             if (completed.size() > 128) completed.remove(completed.keySet().iterator().next());
             if (current.getAsBoolean()) reply.accept(result);
         };
+        if ("cancel_after_call_playback".equals(action.kind())) {
+            if (!hasPlayback(voiceCallId) || !pendingPlayback.sessionId().equals(sessionId)) {
+                finish.accept(unavailable("There is no playback waiting for this call to end."));
+            } else {
+                pendingPlayback = null;
+                finish.accept(new JSObject().put("status", "cancelled"));
+            }
+            return;
+        }
+        if ("find_intents".equals(action.kind())) {
+            if (intentDiscovery.isShutdown()) {
+                finish.accept(unavailable("The phone activity closed."));
+                return;
+            }
+            var request = action.intentRequest();
+            intentDiscovery.execute(() -> {
+                try {
+                    var candidates = AndroidIntentCatalog.find(activity.getApplicationContext(), request.app(), request.query());
+                    main.post(() -> {
+                        if (!intentDiscovery.isShutdown() && current.getAsBoolean()) finish.accept(rememberIntents(sessionId, candidates));
+                    });
+                } catch (Exception failure) {
+                    main.post(() -> {
+                        if (current.getAsBoolean()) finish.accept(unavailable("Could not read the app’s available actions."));
+                    });
+                }
+            });
+            return;
+        }
         if (!"location".equals(action.kind())) {
             try {
-                finish.accept(open(action));
+                finish.accept("run_intent".equals(action.kind()) ? runIntent(sessionId, voiceCallId, action) : open(action));
             } catch (ActivityNotFoundException | SecurityException error) {
                 finish.accept(unavailable("No permitted app can open this destination."));
             }
@@ -88,14 +165,90 @@ final class PhoneActions {
             && !activity.isFinishing() && !activity.isDestroyed();
     }
 
+    private JSObject rememberIntents(String sessionId, List<AndroidIntentCatalog.Candidate> candidates) {
+        long now = SystemClock.elapsedRealtime();
+        intentChoices.values().removeIf(choice -> choice.expires() <= now);
+        JSONArray items = new JSONArray();
+        for (var candidate : candidates) {
+            String id = UUID.randomUUID().toString();
+            intentChoices.put(id, new IntentChoice(sessionId, now + 15 * 60_000L, candidate));
+            items.put(new JSObject().put("id", id).put("app", candidate.app()).put("label", candidate.label())
+                .put("action", candidate.action()).put("description", candidate.description()));
+        }
+        while (intentChoices.size() > 256) intentChoices.remove(intentChoices.keySet().iterator().next());
+        return new JSObject().put("status", "intents").put("candidates", items);
+    }
+
+    private JSObject runIntent(String sessionId, String voiceCallId, PhoneAction action) {
+        var request = action.intentRequest();
+        var choice = intentChoices.get(request.candidateId());
+        if (choice == null || !sessionId.equals(choice.session()) || choice.expires() <= SystemClock.elapsedRealtime())
+            return unavailable("Search this phone for the app action again.");
+        var candidate = choice.candidate();
+        Intent destination;
+        try {
+            destination = candidate.intent(request.query(), request.mediaType(), request.artist());
+        } catch (IllegalArgumentException invalid) {
+            return unavailable("Those arguments do not match the selected app action.");
+        }
+        if (destination.resolveActivity(activity.getPackageManager()) == null)
+            return unavailable("The app no longer offers that action.");
+        boolean playback = "play_from_search".equals(candidate.action());
+        String title = (playback ? "Play in " : "Open ") + candidate.label();
+        if (playback && voiceCallId != null) {
+            if (!CallAudioPlugin.ownsCall(voiceCallId)) return unavailable("The voice call is no longer active.");
+            pendingPlayback = new PendingPlayback(voiceCallId, sessionId, action.id(), destination, title);
+            return new JSObject().put("status", "after_call");
+        }
+        return playback ? requestPlayback(action.id(), destination, title, false)
+            : launch(action.id(), destination, title, "opened");
+    }
+
+    boolean hasPlayback(String callId) {
+        return callId != null && pendingPlayback != null && callId.equals(pendingPlayback.callId());
+    }
+
+    void discardPlayback() { pendingPlayback = null; }
+
+    JSObject playAfterCall(String callId) {
+        if (!hasPlayback(callId)) return unavailable("No playback is waiting for that call.");
+        PendingPlayback playback = pendingPlayback;
+        pendingPlayback = null;
+        try {
+            return requestPlayback(playback.requestId(), playback.destination(), playback.title(), true);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            return unavailable("The music app could not open the request.");
+        }
+    }
+
+    private JSObject requestPlayback(String requestId, Intent destination, String title, boolean afterCall) {
+        boolean foreground = canOpenActivity();
+        if ((foreground || afterCall) && MusicPlaybackAccess.playFromSearch(activity, destination)) {
+            if (foreground) {
+                try {
+                    Intent launcher = activity.getPackageManager().getLaunchIntentForPackage(destination.getPackage());
+                    if (launcher != null) activity.startActivity(launcher);
+                } catch (ActivityNotFoundException | SecurityException ignored) {
+                    // Playback was already requested. Opening the player is optional.
+                }
+            }
+            return new JSObject().put("status", "requested");
+        }
+        return launch(requestId, destination, title, "requested");
+    }
+
     private JSObject open(PhoneAction action) {
         Intent destination = action.webIntent();
         boolean walking = "walk_to".equals(action.kind());
         if (walking && action.mapsIntent().resolveActivity(activity.getPackageManager()) != null)
             destination = action.mapsIntent();
+        return launch(action.id(), destination, walking ? "Walk to " + action.label() : "Open link on " + action.label(), "opened");
+    }
+
+    private JSObject launch(String requestId, Intent destination, String title, String status) {
         if (canOpenActivity()) {
             activity.startActivity(destination);
-            return new JSObject().put("status", "opened");
+            return new JSObject().put("status", status);
         }
         if (destination.resolveActivity(activity.getPackageManager()) == null)
             return unavailable("No app is available to open the destination.");
@@ -108,11 +261,11 @@ final class PhoneActions {
             if (notifications.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE)
                 return unavailable("Enable notifications for requested phone actions.");
         }
-        PendingIntent open = PendingIntent.getActivity(activity, action.id().hashCode(), destination,
+        PendingIntent open = PendingIntent.getActivity(activity, requestId.hashCode(), destination,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
-        notifications.notify(action.id(), 1, new NotificationCompat.Builder(activity, CHANNEL)
+        notifications.notify(requestId, 1, new NotificationCompat.Builder(activity, CHANNEL)
             .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle(walking ? "Walk to " + action.label() : "Open link on " + action.label())
+            .setContentTitle(title)
             .setContentText("Tap to open").setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(open).setAutoCancel(true).setTimeoutAfter(5 * 60_000L).build());
         return new JSObject().put("status", "awaiting_tap");
@@ -128,20 +281,41 @@ final class PhoneActions {
 
     void permissionResult() {
         permissionDialog = false;
-        permissionReturned = location != null;
+        permissionReturned = true;
         resumeLocationIfReady();
     }
 
     void resumeLocationIfReady() {
-        if (!permissionReturned || !resumed) return;
-        permissionReturned = false;
-        if (location == null) return;
-        if (hasLocationPermission() && location.current.getAsBoolean()) location.find();
-        else location.end(unavailable("Foreground location permission is unavailable."));
+        if (!resumed || permissionDialog) return;
+        if (permissionReturned) {
+            permissionReturned = false;
+            if (location != null) {
+                if (hasLocationPermission() && location.current.getAsBoolean()) location.find();
+                else location.end(unavailable("Foreground location permission is unavailable."));
+            }
+        }
+        if (startupOffers.isEmpty()) return;
+        if (contextEnabled() && !hasLocationPermission() && !preferences().getBoolean("offered", false)
+                && canOpenActivity()) {
+            preferences().edit().putBoolean("offered", true).apply();
+            permissionDialog = true;
+            activity.requestPhoneLocation();
+            return;
+        }
+        if (contextEnabled() && hasLocationPermission() && canOpenActivity()) locality.get(null);
+        var waiting = new ArrayList<>(startupOffers);
+        startupOffers.clear();
+        for (var done : waiting) done.accept(locationPreferences());
     }
 
     void destroy() {
+        discardPlayback();
+        intentDiscovery.shutdownNow();
+        intentChoices.clear();
         if (location != null) location.end(unavailable("The phone activity closed."));
+        locality.destroy();
+        for (var done : startupOffers) done.accept(locationPreferences());
+        startupOffers.clear();
     }
 
     private final class LocationRequest {
@@ -149,9 +323,14 @@ final class PhoneActions {
         final BooleanSupplier current;
         final Consumer<JSObject> finish;
         final long deadline = SystemClock.elapsedRealtime() + 30_000;
-        final ArrayList<CancellationSignal> signals = new ArrayList<>();
         final Runnable timeout = () -> end(unavailable("Timed out waiting for a current phone location."));
-        int remaining;
+        final PhoneLocationFix fix = new PhoneLocationFix(main, (value, error) -> {
+            if (value == null) { end(unavailable(error)); return; }
+            JSObject result = new JSObject().put("status", "location").put("latitude", value.getLatitude())
+                .put("longitude", value.getLongitude());
+            if (value.hasAccuracy()) result.put("accuracyMeters", (double) value.getAccuracy());
+            end(result);
+        });
         LocationRequest(String id, BooleanSupplier current, Consumer<JSObject> finish) {
             this.id = id;
             this.current = current;
@@ -159,31 +338,8 @@ final class PhoneActions {
         }
         void find() {
             main.removeCallbacks(timeout);
-            main.postDelayed(timeout, Math.max(0, Math.min(15_000, deadline - SystemClock.elapsedRealtime())));
-            LocationManager manager = activity.getSystemService(LocationManager.class);
-            for (String provider : manager.getProviders(true)) {
-                if (!(LocationManager.NETWORK_PROVIDER.equals(provider) || LocationManager.GPS_PROVIDER.equals(provider)
-                    || "fused".equals(provider))) continue;
-                try {
-                    CancellationSignal cancel = new CancellationSignal();
-                    LocationManagerCompat.getCurrentLocation(manager, provider, cancel, main::post, this::received);
-                    signals.add(cancel);
-                    remaining++;
-                } catch (SecurityException | IllegalArgumentException ignored) {
-                    // An approximate-only grant or a provider disabled during dispatch can reduce the set.
-                }
-            }
-            if (remaining == 0) end(unavailable("No location provider is available. Check Android location settings."));
-        }
-        void received(Location fix) {
-            if (location != this) return;
-            long age = fix == null ? Long.MAX_VALUE : SystemClock.elapsedRealtimeNanos() - fix.getElapsedRealtimeNanos();
-            if (fix != null && age >= 0 && age <= TimeUnit.SECONDS.toNanos(60)) {
-                JSObject result = new JSObject().put("status", "location").put("latitude", fix.getLatitude())
-                    .put("longitude", fix.getLongitude());
-                if (fix.hasAccuracy()) result.put("accuracyMeters", (double) fix.getAccuracy());
-                end(result);
-            } else if (--remaining == 0) end(unavailable("No fresh location fix was available."));
+            fix.start(activity.getSystemService(LocationManager.class),
+                Math.max(0, Math.min(15_000, deadline - SystemClock.elapsedRealtime())));
         }
         void end(JSObject result) {
             if (location != this) return;
@@ -192,9 +348,8 @@ final class PhoneActions {
         }
         void cancel() {
             location = null;
-            permissionReturned = false;
             main.removeCallbacks(timeout);
-            for (CancellationSignal signal : signals) signal.cancel();
+            fix.cancel();
         }
     }
 }

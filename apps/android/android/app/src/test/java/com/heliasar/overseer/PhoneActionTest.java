@@ -14,6 +14,33 @@ public class PhoneActionTest {
     }
 
     @Test
+    public void callLocalityUsesOnlyNamedAreasAndCoarseWeatherCoordinates() throws Exception {
+        assertEquals("local_context", parse(new JSONObject().put("kind", "local_context")).kind());
+        assertEquals("Example, Spain", CallLocality.localityName("Example", "district", "Example", "Spain"));
+        assertEquals("District, Spain", CallLocality.localityName(null, "District", "", "Spain"));
+        assertEquals("", CallLocality.localityName(null, null, null, "Spain"));
+        JSONObject weather = CallLocality.weatherCenter(41.4567, -2.3456);
+        assertEquals(41.5, weather.getDouble("latitude"), 0);
+        assertEquals(-2.3, weather.getDouble("longitude"), 0);
+    }
+
+    @Test
+    public void intentRequestsAcceptDiscoveredIdsAndStructuredMediaOnly() throws Exception {
+        var find = new JSONObject().put("kind", "find_intents").put("app", " Music ").put("query", "my tracks");
+        assertEquals("Music", parse(find).intentRequest().app());
+        assertThrows(IllegalArgumentException.class, () -> parse(find.put("component", "example/private")));
+        var run = new JSONObject().put("kind", "run_intent").put("candidateId", UUID.randomUUID().toString())
+            .put("mediaType", "track").put("query", "Levitating").put("artist", "Dua Lipa");
+        assertEquals("Dua Lipa", parse(run).intentRequest().artist());
+        assertThrows(IllegalArgumentException.class, () -> parse(run.put("mediaType", "playlist")));
+        run.remove("artist");
+        assertEquals("playlist", parse(run).intentRequest().mediaType());
+        String id = UUID.randomUUID().toString();
+        assertEquals(id, parse(run.put("candidateId", id.toUpperCase(java.util.Locale.ROOT))).intentRequest().candidateId());
+        assertThrows(IllegalArgumentException.class, () -> parse(run.put("candidateId", "intent://test")));
+    }
+
+    @Test
     public void openLinkPreservesExactHttpsDestination() throws Exception {
         String url = "https://example.org/a%2Fb?x=a%26b#anchor";
         PhoneAction action = parse(new JSONObject().put("kind", "open_link").put("url", url));

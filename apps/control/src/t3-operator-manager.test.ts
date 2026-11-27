@@ -1,0 +1,67 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { provisionMusicSkill } from "./t3-operator-manager.ts";
+
+test("fresh agents see updated source content and existing project skills remain intact", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-operator-skill-"));
+  try {
+    const source = join(root, "shipped");
+    const workspace = join(root, "operator");
+    await mkdir(source);
+    await mkdir(workspace);
+    await writeFile(join(source, "SKILL.md"), "first");
+    await Promise.all([
+      provisionMusicSkill(workspace, source),
+      provisionMusicSkill(workspace, source),
+    ]);
+    const installed = join(workspace, ".agents", "skills", "music-playback");
+    expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("first");
+    await writeFile(join(source, "SKILL.md"), "updated");
+    expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("updated");
+
+    await rm(installed);
+    await mkdir(installed);
+    await writeFile(join(installed, "SKILL.md"), "user override");
+    await provisionMusicSkill(workspace, source);
+    expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("user override");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a shared skills directory is outside the operator installation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-shared-skills-"));
+  try {
+    const shared = join(root, "shared");
+    const workspace = join(root, "operator");
+    await mkdir(shared);
+    await mkdir(join(workspace, ".agents"), { recursive: true });
+    await symlink(shared, join(workspace, ".agents", "skills"), "dir");
+    await provisionMusicSkill(workspace);
+    expect(await readdir(shared)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a link left by a removed checkout is repointed at the current one", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-stale-skill-"));
+  try {
+    const removed = join(root, "removed");
+    const current = join(root, "current");
+    const workspace = join(root, "operator");
+    await mkdir(removed);
+    await mkdir(current);
+    await mkdir(workspace);
+    await writeFile(join(current, "SKILL.md"), "current");
+    await provisionMusicSkill(workspace, removed);
+    await rm(removed, { recursive: true });
+    await provisionMusicSkill(workspace, current);
+    const installed = join(workspace, ".agents", "skills", "music-playback");
+    expect(await readFile(join(installed, "SKILL.md"), "utf8")).toBe("current");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

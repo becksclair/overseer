@@ -616,6 +616,37 @@ public class SecureCredentialPlugin extends Plugin {
         call.resolve(result);
     }
 
+    @PluginMethod public void musicPlaybackAccess(PluginCall call) {
+        controlTimer.post(() -> {
+            if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
+                Activity activity = getActivity();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                        || !MusicPlaybackAccess.openSettings(activity)) {
+                    call.reject("Android notification access settings could not be opened.");
+                    return;
+                }
+            }
+            call.resolve(new JSObject().put("enabled", MusicPlaybackAccess.enabled(getContext())));
+        });
+    }
+
+    @PluginMethod public void callLocation(PluginCall call) {
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity) || activity.isDestroyed()) {
+                call.reject("Open Overseer to manage location.");
+                return;
+            }
+            if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
+                activity.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", activity.getPackageName(), null)));
+            }
+            Boolean enabled = call.getBoolean("enabled");
+            if (enabled != null) activity.phoneActions.enableCallLocation(enabled);
+            if (Boolean.TRUE.equals(call.getBoolean("offer"))) activity.phoneActions.offerCallLocation(call::resolve);
+            else call.resolve(activity.phoneActions.locationPreferences());
+        });
+    }
+
     @PluginMethod
     public void revoke(PluginCall call) {
         io.execute(() -> {
@@ -1057,7 +1088,7 @@ public class SecureCredentialPlugin extends Plugin {
             MainActivity activity = (MainActivity) getActivity();
             activity.runOnUiThread(() -> {
                 synchronized (this) {
-                    activity.phoneActions.run(target.sessionId, action,
+                    activity.phoneActions.run(target.sessionId, target.voiceCallId, action,
                         () -> currentPhoneAction(socket, generation, target, epoch), reply);
                 }
             });
@@ -1077,6 +1108,8 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
             bootstrap.put("phoneActions", 1);
+            bootstrap.put("intentActions", 1);
+            bootstrap.put("callLocality", 1);
             bootstrap.put("afterSequence", target.sequence);
             if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
             else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);

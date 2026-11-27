@@ -1,16 +1,19 @@
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
-import { refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 
 export type CallAudioState = {
   id: string;
-  selection: string;
-  routes: { id: string; label: string }[];
   interrupted: boolean;
+  routes: { id: string; label: string }[];
+  selection: string;
 };
 type NativeCallAudio = {
   start(options: { id: string }): Promise<CallAudioState>;
-  stop(options: { id: string }): Promise<void>;
   selectRoute(options: { id: string; route: string }): Promise<CallAudioState>;
+  stop(options: {
+    id: string;
+    playAfterCall?: boolean;
+  }): Promise<{ pendingPlayback: boolean } | void>;
+  playAfterCall(options: { id: string }): Promise<void>;
   offerNotifications(): Promise<void>;
   addListener(
     event: "state",
@@ -22,22 +25,31 @@ type NativeCallAudio = {
   ): Promise<PluginListenerHandle>;
 };
 
-const bridge = registerPlugin<NativeCallAudio>("CallAudio");
+const bridge = registerPlugin<
+  NativeCallAudio & {
+    setOutputMenuOpen(options: { id: string; open: boolean }): Promise<void>;
+  }
+>("CallAudio");
+
+export function setOutputMenuOpen(id: string, open: boolean) {
+  return bridge.setOutputMenuOpen({ id, open });
+}
 
 export function createCallAudioControls(
   options: {
     controls: HTMLElement;
     mute: HTMLButtonElement;
-    route: HTMLSelectElement;
+    renderOutput: (state?: CallAudioState) => void;
     microphone: () => MediaStream | undefined;
     setNativeInputEnabled: (enabled: boolean) => Promise<void>;
     playbackInterrupted: (interrupted: boolean) => void;
     ended: () => void;
     error: (error: unknown) => void;
   },
-  native = bridge,
+  native: NativeCallAudio = bridge,
 ) {
   let id: string | undefined;
+  let latestState: CallAudioState | undefined;
   let muted = false;
   let interrupted = false;
   let listeners: Promise<unknown> | undefined;
@@ -45,22 +57,18 @@ export function createCallAudioControls(
   function applyMute() {
     for (const track of options.microphone()?.getAudioTracks() ?? [])
       track.enabled = !muted && !interrupted;
-    options.mute.textContent = muted ? "Unmute microphone" : "Mute microphone";
     options.mute.setAttribute("aria-pressed", String(muted));
   }
 
   function update(state: CallAudioState) {
     if (state.id !== id) return;
+    latestState = state;
+    if (!options.controls.hidden) options.renderOutput(state);
     if (interrupted !== state.interrupted) {
       interrupted = state.interrupted;
       options.playbackInterrupted(interrupted);
       applyMute();
     }
-    options.route.replaceChildren(
-      ...state.routes.map((route) => new Option(route.label, route.id)),
-    );
-    options.route.value = state.selection;
-    refreshEnhancedSelect(options.route);
   }
 
   options.mute.addEventListener("click", () => {
@@ -69,18 +77,23 @@ export function createCallAudioControls(
     applyMute();
     void options.setNativeInputEnabled(!muted).catch(options.error);
   });
-  options.route.addEventListener("change", () => {
-    if (id)
-      void native.selectRoute({ id, route: options.route.value }).then(update).catch(options.error);
-  });
 
-  async function stop() {
+  function hideControls() {
+    options.controls.hidden = true;
+    options.renderOutput();
+  }
+
+  async function stop(playAfterCall = false) {
     const ending = id;
     id = undefined;
-    options.controls.hidden = true;
+    latestState = undefined;
+    hideControls();
     muted = false;
     interrupted = false;
-    if (ending) await native.stop({ id: ending });
+    if (ending) {
+      const result = await native.stop({ id: ending, ...(playAfterCall ? { playAfterCall } : {}) });
+      if (result?.pendingPlayback) return () => native.playAfterCall({ id: ending });
+    }
   }
   return {
     offerNotifications: () => native.offerNotifications(),
@@ -88,9 +101,20 @@ export function createCallAudioControls(
     get inputEnabled() {
       return !muted;
     },
+    async selectRoute(route: string) {
+      const selecting = id;
+      if (!selecting || options.controls.hidden) return;
+      try {
+        update(await native.selectRoute({ id: selecting, route }));
+      } catch (error) {
+        if (selecting === id && !options.controls.hidden) options.error(error);
+      }
+    },
+    hideControls,
     showControls() {
       if (!id) return;
       options.controls.hidden = false;
+      options.renderOutput(latestState);
       void native.offerNotifications().catch(options.error);
     },
     async start(starting: string = crypto.randomUUID()) {

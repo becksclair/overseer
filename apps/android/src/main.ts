@@ -7,6 +7,7 @@ import {
   type PluginListenerHandle,
 } from "@capacitor/core";
 import {
+  SpokenFarewell,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
@@ -94,6 +95,7 @@ import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
+import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
@@ -109,7 +111,14 @@ type EnrollmentStatus = {
   displayName?: string;
   origin?: string;
 };
+type CallLocationPreferences = { enabled: boolean; permission: "precise" | "approximate" | "off" };
 type NativeBridge = {
+  musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
+  callLocation(options: {
+    enabled?: boolean;
+    offer?: boolean;
+    settings?: boolean;
+  }): Promise<CallLocationPreferences>;
   checkPermissions(): Promise<{ microphone: string }>;
   requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
   scanEnrollment(): Promise<EnrollmentStatus>;
@@ -360,6 +369,7 @@ const acceptanceOpenAiOracle = {
   terminalResultSpoken: false,
 };
 let liveSpeaking: LiveSpeakingState | undefined;
+let spokenFarewell: SpokenFarewell | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
 let stoppingTaskId: string | undefined;
@@ -376,8 +386,10 @@ const voiceCall = new AndroidVoiceLifecycle(renderCatalog);
 const pendingMedia = new PendingCleanup();
 const callAudio = createCallAudioControls({
   controls: $("#call-audio"),
-  mute: $("#mute-microphone") as HTMLButtonElement,
-  route: $("#audio-route") as HTMLSelectElement,
+  mute: $("#mute-microphone"),
+  renderOutput: mountCallOutputPicker($("#call-output-picker"), (route) =>
+    callAudio.selectRoute(route),
+  ),
   microphone: () => microphone,
   async setNativeInputEnabled(enabled) {
     const media = openAiMedia;
@@ -391,6 +403,7 @@ const callAudio = createCallAudioControls({
     }
   },
   playbackInterrupted: (held) => {
+    if (held) spokenFarewell?.reset();
     if (activeProvider !== "gemini") return;
     const change = ++focusChange;
     if (audioContext) void (held ? audioContext.suspend() : audioContext.resume()).catch(showError);
@@ -1421,14 +1434,15 @@ function syncGeminiMeter() {
   }
 }
 
-function startOpenAiMeter(media: AndroidOpenAiMedia) {
+function startOpenAiMeter(media: AndroidOpenAiMedia, farewell: SpokenFarewell) {
   let reading = false;
   openAiMeterTimer = window.setInterval(async () => {
-    if (reading || !media.sessionStarted || !voiceOrb.visible) return;
+    if (reading || !media.sessionStarted || (!voiceOrb.visible && !farewell.pending)) return;
     reading = true;
     try {
       const stats = await media.stats();
       if (!media.sessionStarted) return;
+      if (!voiceOrb.visible) return;
       const level =
         document.documentElement.dataset.activity === "speaking"
           ? stats.outputLevel
@@ -1494,6 +1508,16 @@ type OpenAiMediaStage = {
   remoteAudioDirection: string | null;
 };
 
+function startSpokenFarewell(generation: number, isPlaybackActive: () => boolean) {
+  spokenFarewell?.close();
+  const farewell = new SpokenFarewell(() => {
+    if (voiceCall.isCurrent(generation) && spokenFarewell === farewell)
+      void finishConversation().catch(showError);
+  }, isPlaybackActive);
+  spokenFarewell = farewell;
+  return farewell;
+}
+
 async function startOpenAiMedia(
   current: OwningClientSession,
   generation: number,
@@ -1544,10 +1568,18 @@ async function startOpenAiMedia(
                 ? failure.message
                 : "The voice call reported an error",
           });
+        } else if (value.type === "session.closed") farewell.close();
+        if (media.sessionStarted) {
+          speaking.handle(value);
+          if (typeof value.delta === "string") {
+            if (value.type === "session.input_transcript.delta") farewell.hear("user", value.delta);
+            if (value.type === "session.output_transcript.delta")
+              farewell.hear("assistant", value.delta);
+          }
         }
-        if (media.sessionStarted) speaking.handle(value);
       },
       disconnected() {
+        farewell.close();
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
           setSessionConnection("Reconnecting voice");
@@ -1580,8 +1612,12 @@ async function startOpenAiMedia(
     undefined,
     callId,
   );
+  const farewell = startSpokenFarewell(generation, () => media.playbackActive);
   openAiMedia = media;
-  const cleanup = () => media.close();
+  const cleanup = () => {
+    farewell.close();
+    return media.close();
+  };
   pendingMedia.install(cleanup);
   try {
     const enabled = callAudio.inputEnabled;
@@ -1610,7 +1646,7 @@ async function startOpenAiMedia(
         requestLateOutcome,
       };
     }
-    startOpenAiMeter(media);
+    startOpenAiMeter(media, farewell);
     return media;
   } catch (error) {
     await cleanup();
@@ -1689,7 +1725,9 @@ async function startGeminiMedia(
   let nextMeter: AnalyserNode | undefined;
   let nextProcessor: ScriptProcessorNode | undefined;
   let nextHost: AndroidGeminiHost | undefined;
+  let farewell: SpokenFarewell | undefined;
   const cleanup = async () => {
+    farewell?.close();
     nextHost?.close();
     nextHost = undefined;
     nextProcessor?.disconnect();
@@ -1778,19 +1816,28 @@ async function startGeminiMedia(
       onEvent(event) {
         if (!voiceCall.isCurrent(startupGeneration)) return;
         if (event.type === "ready") {
+          farewell = startSpokenFarewell(
+            startupGeneration,
+            () => !!nextHost?.awaitingOutputCompletion || geminiSources.size > 0,
+          );
           setSessionConnection("Connected");
           setActivity("listening");
         } else if (event.type === "reconnecting") {
+          farewell?.close();
           setSessionConnection("Reconnecting");
           setActivity("connecting");
         } else if (event.type === "interrupted") {
+          farewell?.reset();
           voiceNativePlaybackActive = false;
           voiceNativePlaybackTurn = undefined;
           voiceNativeState = clearVoiceNativeState();
           renderVoiceNativeDraft();
           stopGeminiPlayback();
           setActivity("listening");
+        } else if (event.type === "transcript") {
+          farewell?.hear(event.role, event.text);
         } else if (event.type === "closed") {
+          farewell?.close();
           void stopVoice(false)
             .then(() => showError(new Error(event.reason)))
             .catch(showError);
@@ -2112,7 +2159,18 @@ function stopVoice(signal = true, nativeBackgroundFence = false): Promise<void> 
   return voiceCall.end(() => releaseVoice(signal, nativeBackgroundFence));
 }
 
-async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
+function finishConversation() {
+  return voiceCall.end(() => releaseVoice(true, false, true));
+}
+
+async function releaseVoice(
+  signal: boolean,
+  nativeBackgroundFence: boolean,
+  playAfterCall = false,
+) {
+  spokenFarewell?.close();
+  spokenFarewell = undefined;
+  callAudio.hideControls();
   pendingOutcomeSpeech.clear();
   const repair = mediaRecovery;
   clearTimeout(repair?.retry);
@@ -2171,10 +2229,13 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
   }
   stopGeminiPlayback();
   microphone?.getTracks().forEach((track) => track.stop());
-  await callAudio.stop().catch((error: unknown) => {
+  const play = await callAudio.stop(playAfterCall).catch((error: unknown) => {
     endError ??= error;
   });
-  await audioContext?.close().catch(() => undefined);
+  await audioContext?.close().catch((error: unknown) => {
+    endError ??= error;
+  });
+  const playbackAfterRelease = endError ? undefined : play;
   microphone = undefined;
   audioContext = undefined;
   analyser = undefined;
@@ -2225,6 +2286,11 @@ async function releaseVoice(signal: boolean, nativeBackgroundFence: boolean) {
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");
   renderCatalog();
+  // Once local audio is released, a signaling failure must not strand the queued selection.
+  if (playbackAfterRelease)
+    await playbackAfterRelease().catch((error: unknown) => {
+      endError ??= error;
+    });
   await refreshCatalog().catch(() => undefined);
   if (endError) throw endError;
 }
@@ -2603,6 +2669,29 @@ function labelled(text: string, control: HTMLElement) {
   return label;
 }
 
+const callLocationEnabled = $<HTMLInputElement>("#call-location-enabled");
+const locationPermission = $<HTMLButtonElement>("#location-permission");
+function renderCallLocation(value: CallLocationPreferences) {
+  callLocationEnabled.checked = value.enabled;
+  locationPermission.textContent = `Android location permission · ${value.permission}`;
+}
+callLocationEnabled.addEventListener("change", () => {
+  const enabled = callLocationEnabled.checked;
+  void Native.callLocation({ enabled, offer: enabled }).then(renderCallLocation).catch(showError);
+});
+locationPermission.addEventListener("click", () => {
+  void Native.callLocation({ settings: true }).catch(showError);
+});
+
+const musicPlaybackAccess = $<HTMLButtonElement>("#music-playback-access");
+async function refreshMusicPlaybackAccess() {
+  const { enabled } = await Native.musicPlaybackAccess({});
+  musicPlaybackAccess.textContent = `Hands-free music playback · ${enabled ? "on" : "off"}`;
+}
+musicPlaybackAccess.addEventListener("click", () => {
+  void Native.musicPlaybackAccess({ settings: true }).catch(showError);
+});
+
 async function showApp() {
   const status = await Native.status();
   androidDeviceId = status.deviceId;
@@ -2614,13 +2703,19 @@ async function showApp() {
   settingsPanel.hidden = !status.enrolled;
   serviceOrigin = enrolled ? status.origin : undefined;
   syncHealthPolling();
+  // Resolve after the permission sheet closes and the activity resumes, before foreground HTTP or another prompt.
+  await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
   if (!enrolled) {
     setSessionConnection();
     return;
   }
   renderConnectionBadge();
   // The permission sheet pauses the activity. Finish foreground requests before presenting it.
-  await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
+  await Promise.all([
+    refreshCatalog().catch(showError),
+    loadSettings().catch(showError),
+    refreshMusicPlaybackAccess().catch(showError),
+  ]);
   await callAudio.offerNotifications();
 }
 
@@ -2655,18 +2750,20 @@ function toggleVoice() {
     lifecycleBusy
   )
     return;
-  void (voiceCall.phase === "active" ? stopVoice() : startVoice()).catch(showError).finally(() => {
-    renderCatalog();
-    if (voiceCall.phase === "active" && activeProvider === "openai") {
-      setActivity(
-        openAiMedia?.sessionStarted
-          ? document.documentElement.dataset.activity === "speaking"
-            ? "speaking"
-            : "listening"
-          : "connecting",
-      );
-    } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
-  });
+  void (voiceCall.phase === "active" ? finishConversation() : startVoice())
+    .catch(showError)
+    .finally(() => {
+      renderCatalog();
+      if (voiceCall.phase === "active" && activeProvider === "openai") {
+        setActivity(
+          openAiMedia?.sessionStarted
+            ? document.documentElement.dataset.activity === "speaking"
+              ? "speaking"
+              : "listening"
+            : "connecting",
+        );
+      } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
+    });
 }
 voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
@@ -2677,9 +2774,11 @@ orbElement.addEventListener("click", (event) => {
 taskInput.addEventListener("focus", () => chatDrawerController.open());
 interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
-  else
+  else {
+    spokenFarewell?.reset();
     // A Live call has no stop command; an appended instruction cuts the speech short.
     void sendOpenAiAppend("instructions", "Stop speaking now and listen.").catch(showError);
+  }
 });
 cancelButton.addEventListener("click", () => {
   if (cancelButton.disabled || !activeTaskId) return;
@@ -2926,6 +3025,8 @@ void Native.addListener("foregroundLost", () => {
 });
 void Native.addListener("foregroundReady", (event) => {
   suspended = false;
+  void Native.callLocation({}).then(renderCallLocation).catch(showError);
+  if (enrolled) void refreshMusicPlaybackAccess().catch(showError);
   syncHealthPolling();
   // The active service owns this socket even across an Activity resume.
   if (voiceCall.phase === "active" || event.resuming) return;

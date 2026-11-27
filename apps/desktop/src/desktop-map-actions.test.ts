@@ -23,7 +23,15 @@ function fixture(action: unknown, systemVersion = "15.4") {
     async openAppleMaps(url: string) {
       native.push(url);
     },
-    async getLocation() {
+    async getLocation(kind: "location" | "local_context") {
+      if (kind === "local_context")
+        return {
+          status: "local_context" as const,
+          locality: "Test City",
+          observedAt: "2026-01-01T10:00:00.000Z",
+          weatherCenter: { latitude: 1.2, longitude: 3.4 },
+        };
+
       return { status: "location" as const, latitude: 1, longitude: 2, accuracyMeters: 4 };
     },
   };
@@ -115,6 +123,16 @@ describe("Mac operator actions", () => {
       latitude: 1,
       longitude: 2,
       accuracyMeters: 4,
+    });
+  });
+  test("requests coarse locality independently from a Maps location fix", async () => {
+    const context = fixture({ kind: "local_context" });
+    await context.run();
+    expect(context.replies[0]?.result).toEqual({
+      status: "local_context",
+      locality: "Test City",
+      observedAt: "2026-01-01T10:00:00.000Z",
+      weatherCenter: { latitude: 1.2, longitude: 3.4 },
     });
   });
   test("refuses unknown apps, invalid coordinates, and non-web or credential-bearing links", async () => {

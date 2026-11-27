@@ -1,3 +1,4 @@
+import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
@@ -51,6 +52,8 @@ type SocketData = {
   clientId: string;
   principal: AuthPrincipal;
   actionProvider?: Provider;
+  callLocality?: boolean;
+  intentActions?: boolean;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
@@ -312,7 +315,11 @@ function handleClientDeliveryMessage(
   socket.send(JSON.stringify(response));
 }
 
-function describeConversationDevice(owner: SessionOwner | null, hasMapActions: boolean): string {
+function describeConversationDevice(
+  owner: SessionOwner | null,
+  hasMapActions: boolean,
+  intentActions = false,
+): string {
   if (owner !== "desktop" && owner !== "android")
     return "Overseer has no current conversation device. A device action needs a connected owner.";
   const device =
@@ -321,7 +328,13 @@ function describeConversationDevice(owner: SessionOwner | null, hasMapActions: b
     hasMapActions && owner === "desktop"
       ? "For walking directions on this Mac, default to Google Maps in the browser. Use the native Apple Maps app when requested. Only send walking directions to the enrolled Android phone when explicitly asked. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it."
       : "For directions, use the current device when it supports the requested action.";
-  return `Overseer conversation device: ${device}. ${directions} Report an open only when the device confirms it.`;
+  const nearby = hasMapActions
+    ? " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId."
+    : "";
+  const intents = intentActions
+    ? " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate."
+    : "";
+  return `Overseer conversation device: ${device}. ${directions}${nearby}${intents}${owner === "desktop" ? " Report an open only when the device confirms it." : ""}`;
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
@@ -425,7 +438,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const owner = latestSessionOwner(ledger.database, sessionId);
     const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
     const target = threadId ? actionTarget(threadId) : undefined;
-    return describeConversationDevice(owner, !!target?.socket && target.session.owner === owner);
+    return describeConversationDevice(
+      owner,
+      !!target?.socket && target.session.owner === owner,
+      owner === "android" && target?.socket?.data.intentActions,
+    );
+  }
+  async function callLocality(sessionId: string, epoch: number) {
+    const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
+    if (!threadId) return;
+    const target = actionTarget(threadId);
+    if (!target?.socket?.data.callLocality || target.session.epoch !== epoch) return;
+    const result = await phoneActions.send(target.socket, sessionId, epoch, {
+      kind: "local_context",
+    });
+    if (
+      result.status === "local_context" &&
+      result.locality &&
+      result.observedAt &&
+      actionTarget(threadId)?.socket === target.socket
+    )
+      return {
+        locality: result.locality,
+        observedAt: result.observedAt,
+        weatherCenter: result.weatherCenter,
+      };
   }
   const phoneMcp = createPhoneMcpHandler({
     handoff: async (threadId, action) => {
@@ -440,6 +477,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return {
           status: "unavailable",
           message: "Open this conversation in a supported Overseer app.",
+        };
+      if (
+        (action.kind === "find_intents" ||
+          action.kind === "run_intent" ||
+          action.kind === "cancel_after_call_playback") &&
+        !target.socket.data.intentActions
+      )
+        return {
+          status: "unavailable",
+          message: "This device does not support Android app intents.",
         };
       const result = await phoneActions.send(
         target.socket,
@@ -600,6 +647,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }),
           threadId,
           target.session.owner,
+          target.socket?.data.intentActions,
         );
       }
       const authenticated = principal(await authenticate(request));
@@ -1171,8 +1219,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (data.principal.kind === "admin" &&
                 init.owner === "desktop" &&
                 value.desktopMapActions === 1)
-            )
+            ) {
               data.actionProvider = init.provider;
+              data.callLocality = value.callLocality === 1;
+              data.intentActions = init.owner === "android" && value.intentActions === 1;
+            }
             for (const [previous, prior] of clients)
               if (
                 previous !== socket &&
@@ -1183,7 +1234,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const persona = ledger.personaSnapshot(init.sessionId);
             const geminiInstructions =
               init.provider === "gemini"
-                ? `${persona.effective.live}\n\n${describeConversationDevice(data.owner, !!data.actionProvider)}`
+                ? `${persona.effective.live}\n\n${SPOKEN_FAREWELL_RULE}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions)}`
                 : undefined;
             socket.send(
               JSON.stringify({
@@ -1435,6 +1486,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     server,
     ledger,
     conversationDeviceContext,
+    callLocality,
     get port() {
       return server.port;
     },

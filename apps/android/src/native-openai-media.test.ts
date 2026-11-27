@@ -1,5 +1,9 @@
-import { expect, jest, mock, test } from "bun:test";
-import { AndroidOpenAiMedia, type NativeOpenAiBridge } from "./native-openai-media.ts";
+import { expect, jest, mock, spyOn, test } from "bun:test";
+import {
+  AndroidOpenAiMedia,
+  type NativeMediaStats,
+  type NativeOpenAiBridge,
+} from "./native-openai-media.ts";
 
 function harness(dcid?: 4, serviceId?: string) {
   let state!: (event: { id: string; state: "open" | "closed" | "failed" }) => void;
@@ -17,7 +21,7 @@ function harness(dcid?: 4, serviceId?: string) {
     send: mock(async () => {}),
     close: mock(async () => {}),
     setAudio: mock(async () => {}),
-    stats: mock(async () => {
+    stats: mock(async (): Promise<NativeMediaStats> => {
       throw new Error("Unrequested stats");
     }),
   } satisfies NativeOpenAiBridge;
@@ -194,14 +198,41 @@ test("terminal native state cancels queued messages and native release failures 
   expect(removed).toHaveBeenCalledTimes(2);
 });
 
+test("recent audible inbound audio holds playback active through short gaps but silence expires", async () => {
+  const { media, native, connectReady } = harness();
+  await connectReady(false);
+  const clock = spyOn(performance, "now").mockReturnValue(1000);
+  try {
+    const output = (level: number) =>
+      native.stats.mockResolvedValue({ outputLevel: level } as NativeMediaStats);
+    output(0.001);
+    await media.stats();
+    expect(media.playbackActive).toBeFalse();
+    output(0.1);
+    await media.stats();
+    expect(media.playbackActive).toBeTrue();
+    output(0);
+    await media.stats();
+    clock.mockReturnValue(1300);
+    expect(media.playbackActive).toBeTrue();
+    clock.mockReturnValue(1800);
+    expect(media.playbackActive).toBeFalse();
+  } finally {
+    clock.mockRestore();
+    await media.close();
+  }
+});
+
 test("established media carries events and interrupts through control loss and follows the resumed hangup epoch", async () => {
   const { media, native, hooks, event, control, session, connectReady } = harness(4);
   await connectReady(false);
   control.session = undefined;
   expect(media.survivesControlDisconnect).toBe(true);
   expect(media.sessionStarted).toBe(true);
-  event({ id: "call", message: '{"type":"session.output_transcript.delta"}' });
-  expect(hooks.event).toHaveBeenCalledWith({ type: "session.output_transcript.delta" });
+  for (const type of ["session.input_transcript.delta", "session.output_transcript.delta"]) {
+    event({ id: "call", message: JSON.stringify({ type, delta: "Bye!" }) });
+    expect(hooks.event).toHaveBeenCalledWith({ type, delta: "Bye!" });
+  }
   expect(await media.send({ type: "session.instructions.append" })).toBe(true);
   expect(native.send).toHaveBeenCalledTimes(1);
   expect(media.signalingIdentity).toEqual({ sessionId: "thread", connectionEpoch: 7 });
