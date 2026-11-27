@@ -72,7 +72,7 @@ public final class CallAudioPlugin extends Plugin {
         CallAudioPlugin owner = current;
         if (id != null && owner != null)
             owner.main.post(() -> {
-                if (current == owner && id.equals(owner.callId)) owner.endExternally();
+                if (current == owner && id.equals(owner.callId)) owner.endExternally(false);
             });
     }
 
@@ -151,10 +151,11 @@ public final class CallAudioPlugin extends Plugin {
     @PluginMethod public void stop(PluginCall call) {
         main.post(() -> {
             String id = call.getString("id");
-            if (id != null && id.equals(awaitingRendererStop)) awaitingRendererStop = null;
+            boolean rendererAcknowledged = id != null && id.equals(awaitingRendererStop);
+            if (rendererAcknowledged) awaitingRendererStop = null;
             var actions = ((MainActivity) getActivity()).phoneActions;
-            boolean play = id != null && id.equals(callId) && Boolean.TRUE.equals(call.getBoolean("playAfterCall"))
-                && actions.hasPlayback(id);
+            boolean play = actions.hasPlayback(id) && (rendererAcknowledged ||
+                (id.equals(callId) && Boolean.TRUE.equals(call.getBoolean("playAfterCall"))));
             if (id != null && id.equals(callId)) release("Call ended while starting audio", play);
             call.resolve(new JSObject().put("pendingPlayback", play));
         });
@@ -209,7 +210,7 @@ public final class CallAudioPlugin extends Plugin {
 
     private void focusChanged(int change) {
         if (change == AudioManager.AUDIOFOCUS_LOSS) {
-            endExternally();
+            endExternally(false);
         } else {
             interrupted = change != AudioManager.AUDIOFOCUS_GAIN;
             devices.setFocused(!interrupted);
@@ -219,18 +220,18 @@ public final class CallAudioPlugin extends Plugin {
     }
 
     static void endFromSystem(VoiceCallService service, String id) {
-        if (owns(service) && id != null && id.equals(current.callId)) current.endExternally();
+        if (owns(service) && id != null && id.equals(current.callId)) current.endExternally(true);
     }
 
     static void serviceLost(VoiceCallService service) {
-        if (owns(service)) current.endExternally();
+        if (owns(service)) current.endExternally(false);
     }
 
-    private void endExternally() {
+    private void endExternally(boolean fromEndButton) {
         String endedId = callId;
         if (endedId == null) return;
         awaitingRendererStop = endedId;
-        release("Call ended by Android");
+        release("Call ended by Android", fromEndButton);
         SecureCredentialPlugin.endVoiceFromSystem();
         JSObject result = new JSObject();
         result.put("id", endedId);

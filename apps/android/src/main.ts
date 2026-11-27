@@ -2191,6 +2191,7 @@ async function releaseVoice(
   const endingAudioContext = audioContext;
   const acceptanceEnabled = import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1";
   let controlQueueDrained = activeProvider !== "gemini";
+  let controlDrainError: unknown;
   liveSpeaking?.close();
   liveSpeaking = undefined;
   if (analyserFrame !== undefined) cancelAnimationFrame(analyserFrame);
@@ -2224,18 +2225,19 @@ async function releaseVoice(
         // no longer be delivered and must not survive into a later connection.
         geminiControlQueue.length = 0;
         controlQueueDrained = true;
-      } else endError = error;
+      } else controlDrainError = error;
     }
   }
   stopGeminiPlayback();
   microphone?.getTracks().forEach((track) => track.stop());
-  const play = await callAudio.stop(playAfterCall).catch((error: unknown) => {
+  const play = await callAudio.stop(playAfterCall && !endError).catch((error: unknown) => {
     endError ??= error;
   });
   await audioContext?.close().catch((error: unknown) => {
     endError ??= error;
   });
   const playbackAfterRelease = endError ? undefined : play;
+  endError ??= controlDrainError;
   microphone = undefined;
   audioContext = undefined;
   analyser = undefined;

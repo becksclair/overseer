@@ -214,8 +214,8 @@ let reconnectingCall: number | undefined;
 const MAX_GEMINI_AUDIO_IPC_IN_FLIGHT = 4;
 const geminiAudioGate = new GenerationInFlightGate(MAX_GEMINI_AUDIO_IPC_IN_FLIGHT);
 const geminiPlayback = new PcmPlaybackTimeline();
-const geminiSources = new Set<AudioBufferSourceNode>();
 let geminiReplyInProgress = false;
+const geminiSources = new Set<AudioBufferSourceNode>();
 let analyserFrame: number | undefined;
 let resolveControlReady: (() => void) | undefined;
 let rejectControlReady: ((error: Error) => void) | undefined;
@@ -1432,6 +1432,7 @@ window.overseer.gemini.onEvent((raw) => {
       data?: string;
       text?: string;
       reason?: string;
+      serverComplete?: boolean;
     };
     if (event.type === "ready") {
       geminiReplyInProgress = false;
@@ -1442,19 +1443,19 @@ window.overseer.gemini.onEvent((raw) => {
       closeFarewell();
       setVoiceStatus("Voice reconnecting…");
     } else if (event.type === "audio" && event.data && event.mimeType) {
-      geminiReplyInProgress = true;
       playGeminiAudio(event.mimeType, event.data);
     } else if (event.type === "input-transcript" && event.text) {
       farewell?.hear("user", event.text);
       entry("user", event.text);
     } else if (event.type === "output-transcript" && event.text) {
-      geminiReplyInProgress = true;
+      if (/[\p{L}\p{N}]/u.test(event.text)) geminiReplyInProgress = !event.serverComplete;
       farewell?.hear("assistant", event.text);
       entry("assistant", event.text);
-    } else if (event.type === "turn-complete") {
+    } else if (event.type === "output-complete" || event.type === "turn-complete") {
       geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
+      geminiReplyInProgress = false;
       farewell?.reset();
       stopGeminiPlayback();
       setActivity("listening");

@@ -64,17 +64,18 @@ export class SpokenFarewell {
     if (role === "user") {
       // The two transcript streams overlap. A reply often arrives before the
       // caller's last word. Use the quiet gap between caller fragments to split turns.
-      if (this.#reply && now - this.#lastInput > 1600 && /[\p{L}\p{N}]/u.test(delta)) {
+      const hasWords = /[\p{L}\p{N}]/u.test(delta);
+      if (this.#reply && now - this.#lastInput > 1600 && hasWords) {
         const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
         this.reset();
         this.#answeredWrapUp = wrapUp;
       }
-      this.#lastInput = now;
+      if (hasWords) this.#lastInput = now;
       // Keep the beginning rather than the tail: a long quotation is still a quotation.
       this.#caller = (this.#caller + delta).slice(0, 513);
       const decline =
         this.#answeredWrapUp &&
-        /^\s*(?:(?:uh|um)[ ,]+)?(?:no|nope|nah)(?:[ ,]+(?:thanks|thank you|that[’']s (?:all|it)))?[.! ]*$/iu.test(
+        /^\s*(?:(?:uh|um)[ ,]+)?(?:(?:no|nope|nah)(?:[ ,]+(?:thanks|thank you|i[’']m good|that[’']s (?:all|it)))?|nothing else|that[’']s all)[.! ]*$/iu.test(
           this.#caller,
         );
       this.#pending = this.#caller.length <= 512 && (callerSignedOff(this.#caller) || decline);

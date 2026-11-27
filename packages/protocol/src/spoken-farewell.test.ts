@@ -112,6 +112,10 @@ test("a backchannel cannot turn a quoted goodbye into a caller signoff", () => {
 
 test.each([
   ["Anything else before we hang up?", "No, thanks.", 1],
+  ["Anything else?", "No, I’m good.", 1],
+  ["Anything else?", "Nothing else.", 1],
+  ["Anything else?", "That’s all.", 1],
+  ["Anything else?", "That's all for music. Put on maps.", 0],
   ["Need anything else?", "No. Actually, wait.", 0],
   ["Would you prefer the live version?", "No.", 0],
 ])("recognizes a decline only after a wrap-up offer: %s", (offer, reply, count) => {
@@ -124,4 +128,18 @@ test.each([
   call.hear("assistant", "Goodbye!");
   jest.advanceTimersByTime(2000);
   expect(ended).toBe(count);
+});
+
+test("a punctuation delta after the offer leaves the next caller turn separate", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "Play my playlist.");
+  call.hear("assistant", "Anything else?");
+  jest.advanceTimersByTime(3000);
+  call.hear("user", " ");
+  jest.advanceTimersByTime(50);
+  call.hear("user", "No, thanks.");
+  call.hear("assistant", "Goodbye!");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
 });

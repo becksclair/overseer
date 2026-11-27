@@ -174,6 +174,22 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
     ]);
   });
 
+  test("signals the end of spoken output before turn release and identifies a late transcript", async () => {
+    const value = fixture();
+    const socket = await ready(value);
+    value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+    socket.message({ serverContent: { outputTranscription: { text: "Goodbye" } } });
+    socket.message({ serverContent: { turnComplete: true } });
+    socket.message({ serverContent: { outputTranscription: { text: " for now." } } });
+    expect(value.events.slice(-3)).toEqual([
+      { type: "output-transcript", text: "Goodbye", serverComplete: false },
+      { type: "output-complete" },
+      { type: "output-transcript", text: " for now.", serverComplete: true },
+    ]);
+    expect(value.events.some((event) => event.type === "turn-complete")).toBe(false);
+    value.host.close();
+  });
+
   test("releases an explicitly interrupted terminal turn without generation completion", async () => {
     const value = fixture(0);
     const socket = await ready(value);

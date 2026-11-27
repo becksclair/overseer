@@ -22,7 +22,9 @@ export type DesktopGeminiEvent =
   | { type: "ready"; generation: number; resumed: boolean }
   | { type: "reconnecting"; generation: number }
   | { type: "audio"; mimeType: string; data: string }
-  | { type: "input-transcript" | "output-transcript"; text: string }
+  | { type: "input-transcript"; text: string }
+  | { type: "output-transcript"; text: string; serverComplete: boolean }
+  | { type: "output-complete" }
   | { type: "turn-complete"; turnNumber: number }
   | { type: "interrupted" }
   | { type: "closed"; reconnectable: boolean; reason: string };
@@ -213,7 +215,13 @@ export class DesktopGeminiHost {
       return;
     }
     if (event.kind === "input-transcript" || event.kind === "output-transcript") {
-      this.#emit({ type: event.kind, text: event.text });
+      if (event.kind === "input-transcript") this.#emit({ type: event.kind, text: event.text });
+      else
+        this.#emit({
+          type: event.kind,
+          text: event.text,
+          serverComplete: event.turn.serverComplete,
+        });
       this.#scheduleTurnRelease(event.turn.turn);
       return;
     }
@@ -229,6 +237,7 @@ export class DesktopGeminiHost {
     if (event.kind === "server-content") {
       for (const audio of event.audio)
         this.#emit({ type: "audio", mimeType: audio.mimeType, data: audio.data });
+      if (event.turnComplete && !this.#turnComplete) this.#emit({ type: "output-complete" });
       this.#generationComplete ||= event.generationComplete;
       this.#turnComplete ||= event.turnComplete;
       this.#interrupted ||= event.interrupted;
