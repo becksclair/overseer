@@ -236,7 +236,7 @@ const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLTextAreaElement;
 const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
-const composerAttachments = mountComposerAttachments(taskForm, addSelectedFiles);
+const composerAttachments = mountComposerAttachments(taskForm, chatDrawer, addSelectedFiles);
 const selectedFiles = new Set<File>();
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
@@ -2707,8 +2707,6 @@ function renderSelectedFiles() {
   pickedFiles.hidden = !selectedFiles.size;
   updateComposer();
 }
-
-pickAttachments.addEventListener("click", () => chatDrawerController.open());
 
 function addSelectedFiles(added: File[]) {
   const files = [...selectedFiles, ...added];
