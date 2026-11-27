@@ -6,6 +6,7 @@ import {
   app,
   BrowserWindow,
   dialog,
+  globalShortcut,
   ipcMain,
   nativeTheme,
   protocol,
@@ -20,6 +21,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { getMacLocation } from "./mac-location.ts";
+import { captureMacWindowSnapshot, parsePolicyFromEnv } from "./mac-snapshot.ts";
 import os from "node:os";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -474,19 +476,117 @@ function createWindow() {
       permitsDesktopMedia(window.webContents.id, webContents.id, permission, details.requestingUrl),
     ),
   );
-  installVoiceBubble({
+  let bubbleController;
+  let snapshotClearTimer;
+  const setBubbleSnapshot = (state, autoHideMs) => {
+    if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+    snapshotClearTimer = undefined;
+    bubbleController?.setSnapshotState(state);
+    if (autoHideMs) {
+      snapshotClearTimer = setTimeout(() => {
+        snapshotClearTimer = undefined;
+        bubbleController?.setSnapshotState({ active: false });
+      }, autoHideMs);
+    }
+  };
+  const triggerGestureSnapshot = async () => {
+    const record = controlSockets.get(window.webContents.id);
+    if (!record?.identity) {
+      setBubbleSnapshot({ active: false, message: "Start a voice session first" }, 3_500);
+      return { available: false, reason: "control session is not ready" };
+    }
+    const identity = { ...record.identity };
+    const captured = await captureMacWindowSnapshot({
+      bundleRoot,
+      excludePid: process.pid,
+      allowMessaging: true,
+      policy: parsePolicyFromEnv(process.env),
+    });
+    if (captured.status !== "captured") {
+      setBubbleSnapshot({ active: false, message: captured.message }, 4_500);
+      return { available: false, reason: captured.message };
+    }
+    const current = controlSockets.get(window.webContents.id);
+    if (
+      current !== record ||
+      current.identity?.sessionId !== identity.sessionId ||
+      current.identity?.connectionEpoch !== identity.connectionEpoch
+    ) {
+      return { available: false, reason: "control session changed during capture" };
+    }
+    const uploaded = await controlHttpRequest(
+      `/v1/sessions/${encodeURIComponent(identity.sessionId)}/snapshots`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Client-Id": record.clientId,
+          "X-Connection-Epoch": String(identity.connectionEpoch),
+        },
+        body: JSON.stringify({
+          pngBase64: captured.png.toString("base64"),
+          imageWidth: captured.imageWidth,
+          imageHeight: captured.imageHeight,
+          window: captured.window,
+          axText: captured.axText,
+          axTruncated: captured.axTruncated,
+          pointer: captured.pointer,
+          capturedAt: captured.capturedAt,
+        }),
+      },
+    );
+    if (!uploaded.available) {
+      setBubbleSnapshot({ active: false, message: uploaded.reason }, 4_500);
+      return { available: false, reason: uploaded.reason };
+    }
+    setBubbleSnapshot({ active: true, appName: captured.window.ownerName });
+    return { available: true };
+  };
+  const clearActiveSnapshot = async () => {
+    const record = controlSockets.get(window.webContents.id);
+    setBubbleSnapshot({ active: false });
+    if (!record?.identity) return { available: true };
+    return controlHttpRequest(
+      `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/snapshots`,
+      {
+        method: "DELETE",
+        headers: {
+          "X-Client-Id": record.clientId,
+          "X-Connection-Epoch": String(record.identity.connectionEpoch),
+        },
+      },
+    );
+  };
+  bubbleController = installVoiceBubble({
     desktopWindow: window,
     bundleRoot,
     sourceRoot,
     developmentUrl: developmentRendererPage("bubble.html"),
+    onSnapshotCapture: triggerGestureSnapshot,
+    onSnapshotClear: clearActiveSnapshot,
     onOwnerDestroyed: () => {
+      if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
       closeGemini(window.webContents.id);
       closeControl(window.webContents.id);
     },
     onOwnerRendererGone: () => {
+      if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
       closeGemini(window.webContents.id);
       closeControl(window.webContents.id);
     },
+  });
+  const snapshotShortcut = process.env.OVERSEER_SNAPSHOT_SHORTCUT || "CommandOrControl+Alt+Shift+S";
+  if (process.platform === "darwin" && snapshotShortcut !== "off") {
+    try {
+      globalShortcut.register(snapshotShortcut, () => {
+        void triggerGestureSnapshot();
+      });
+    } catch {
+      // Shortcut collision is non-fatal; bubble Snap button and tray menu remain available.
+    }
+  }
+  app.once("will-quit", () => {
+    globalShortcut.unregisterAll();
   });
   window.webContents.once("did-finish-load", () => {
     window.webContents.on("will-navigate", (event, target) => {

@@ -16,9 +16,14 @@
       <div class="presentation-pill" data-bubble-hit-region="true">
         <p id="bubble-text" aria-live="polite">Listening…</p>
         <div class="bubble-actions" aria-label="Background voice controls">
+          <button id="bubble-snap" type="button">Snap</button>
           <button id="bubble-hide" type="button">Hide</button>
           <button id="bubble-end" type="button">End</button>
         </div>
+      </div>
+      <div id="bubble-snapshot-pill" class="snapshot-pill" data-bubble-hit-region="true" hidden>
+        <span id="bubble-snapshot-label">Snapshot active</span>
+        <button id="bubble-snapshot-clear" type="button">Clear</button>
       </div>
     </main>
     <script type="module" src="./dist/bubble-app.js"></script>

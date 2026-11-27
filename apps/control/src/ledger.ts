@@ -6003,6 +6003,7 @@ export class Ledger {
         SELECT envelope_json FROM session_events
         WHERE session_id = ? AND sequence > ? AND sequence <= ?
           AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         ORDER BY sequence DESC
         LIMIT ?
       `)
@@ -6017,13 +6018,15 @@ export class Ledger {
         (
           event,
         ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-          event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+          event.ingestionPolicy !== "exclude",
       );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
         SELECT COUNT(*) AS count FROM session_events
         WHERE session_id = ? AND sequence > ? AND sequence <= ?
           AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
       `)
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");

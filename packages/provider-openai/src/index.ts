@@ -100,6 +100,16 @@ export type LiveTurn = {
   text: string;
   startMs: number;
   endMs: number;
+  /** True for visual Q&A turns that must stay excluded from operator dialogue tails and lookups. */
+  visual?: boolean;
+};
+
+export type VisualQuestion = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  turnId: string;
+  question: string;
+  delegationId?: string;
 };
 
 const DEFAULT_TIMING = {
@@ -129,6 +139,8 @@ const DEFAULT_TIMING = {
 export type LiveGatewayOptions = {
   apiKey: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
+  /** Exclusive tool-free visual inspection route for armed or deictic screen turns. */
+  onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
   /** Every finished turn of either speaker, for the session record. */
   onTurn?: (turn: LiveTurn) => void;
   /** The instruction of the work running for a voice session, if any is. */
@@ -169,8 +181,14 @@ export type LiveGatewayOptions = {
 };
 
 type Timer = ReturnType<typeof setTimeout>;
-type DialogueTurn = { role: "user" | "assistant"; text: string };
+type DialogueTurn = { role: "user" | "assistant"; text: string; visual?: boolean };
 type Dialogue = DialogueTurn[];
+type VisualTurnState = {
+  turnId: string;
+  delegationIds: Set<string>;
+  answered: boolean;
+  answer?: string;
+};
 type OpenTurn = {
   text: string;
   startMs: number;
@@ -179,6 +197,10 @@ type OpenTurn = {
   delegationId?: string;
   /** Further delegations raised for the same words; they are closed with its work. */
   folded?: string[];
+  /** True when a screen capture was armed while this user turn was in progress. */
+  armedVisual?: boolean;
+  /** True for an assistant turn open at, or started after, a visual answer's delivery. */
+  visualAnswer?: boolean;
 };
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue };
@@ -208,6 +230,13 @@ type ActiveCall = {
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
+  /** Capture-armed window for exclusive visual routing (Phase 1a). */
+  visualArm?: { armedUntil: number };
+  /** Visual turns tracked separately from operator `work` so late delegations never fold into `work`. */
+  visualTurns: WeakMap<DialogueTurn, VisualTurnState>;
+  visualTurnsById: Map<string, VisualTurnState>;
+  /** True while the next assistant turn to start is expected to speak a visual answer. */
+  expectVisualAssistantTurn?: boolean;
   /** Settles once the latest work start has returned, so its task is visible. */
   starting?: Promise<void>;
   /** The work in progress: its call id, later delegations folded into it, and its updates. */
@@ -231,6 +260,11 @@ const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 // fills a gap it believes was answered.
 const FOLDED =
   "This was passed to the same work as the earlier request. Its answer is known only if that result states it.";
+const VISUAL_ARMED_NOTE =
+  "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.";
+const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer active.";
+const VISUAL_ALREADY_ANSWERED =
+  "That visual question was already handled by the screen inspection lane.";
 /**
  * What the voice model is told while work runs, one per update. They state the same fact in
  * different words so that what she says in between does not repeat itself.
@@ -535,6 +569,8 @@ export class OpenAiLiveGateway {
         delegations: new Set(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
+        visualTurns: new WeakMap(),
+        visualTurnsById: new Map(),
         appends: 0,
         register: { current: "friendly", userTurns: 0, applied: 0 },
         background: [],
@@ -751,11 +787,17 @@ export class OpenAiLiveGateway {
 
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
-    const turn = (call.open[role] ??= {
-      text: "",
-      startMs: Number(event.start_ms) || 0,
-      endMs: 0,
-    });
+    let turn = call.open[role];
+    if (!turn) {
+      turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0 };
+      if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil)
+        turn.armedVisual = true;
+      if (role === "assistant" && call.expectVisualAssistantTurn) {
+        turn.visualAnswer = true;
+        call.expectVisualAssistantTurn = false;
+      }
+      call.open[role] = turn;
+    }
     turn.text += event.delta;
     turn.endMs = Number(event.end_ms) || turn.endMs;
     if (role === "user" && call.orphan) {
@@ -787,8 +829,17 @@ export class OpenAiLiveGateway {
     clearTimeout(turn.timer);
     const text = turn.text.trim();
     if (!text) return;
-    const context = call.dialogue.slice(-6);
-    const finished = { role, text };
+    const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
+    const armedVisual =
+      role === "user" &&
+      route &&
+      Boolean(turn.armedVisual || (call.visualArm && Date.now() <= call.visualArm.armedUntil));
+    const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
+    const finished: DialogueTurn = {
+      role,
+      text,
+      ...(armedVisual || isVisualAssistant ? { visual: true } : {}),
+    };
     call.dialogue.push(finished);
     if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
     this.opts.onTurn?.({
@@ -798,7 +849,33 @@ export class OpenAiLiveGateway {
       text,
       startMs: turn.startMs,
       endMs: turn.endMs,
+      ...(finished.visual ? { visual: true } : {}),
     });
+    if (armedVisual) {
+      call.visualArm = undefined;
+      call.claimed.add(finished);
+      const turnId = crypto.randomUUID();
+      const delegationIds = new Set<string>();
+      if (turn.delegationId) delegationIds.add(turn.delegationId);
+      for (const id of turn.folded ?? []) delegationIds.add(id);
+      const state: VisualTurnState = { turnId, delegationIds, answered: false };
+      call.visualTurns.set(finished, state);
+      call.visualTurnsById.set(turnId, state);
+      if (call.visualTurnsById.size > 32) {
+        const oldest = call.visualTurnsById.keys().next().value;
+        if (oldest) call.visualTurnsById.delete(oldest);
+      }
+      void Promise.resolve(
+        this.opts.onVisualQuestion?.({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          turnId,
+          question: text,
+          ...(turn.delegationId ? { delegationId: turn.delegationId } : {}),
+        }),
+      ).catch((error) => this.opts.onError?.(error));
+      return;
+    }
     if (role === "user" && route) {
       const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
       void this.judgeRegister(call);
@@ -884,8 +961,19 @@ export class OpenAiLiveGateway {
         if (!turn) return;
         const held = call.heldBack.get(turn);
         if (held) return void this.append(call, "thinking", delegationId, held);
+        const visual = call.visualTurns.get(turn);
+        if (visual) {
+          if (visual.answered) {
+            this.append(call, "thinking", delegationId, VISUAL_ALREADY_ANSWERED);
+          } else {
+            visual.delegationIds.add(delegationId);
+          }
+          return;
+        }
         if (call.claimed.has(turn)) return this.fold(call, delegationId);
-        const context = call.dialogue.slice(Math.max(0, index - 6), index);
+        const context = call.dialogue
+          .slice(Math.max(0, index - 6), index)
+          .filter((entry) => !entry.visual);
         void this.route(call, { turn, context }, delegationId);
       }, this.timing.orphanDelegationMs),
     };
@@ -1031,15 +1119,63 @@ export class OpenAiLiveGateway {
   /** Ask, in the background, for what is worth knowing about what she just mentioned. */
   private prepare(call: ActiveCall, dialogue: Dialogue): void {
     const conversation = dialogue
+      .filter((entry) => !entry.visual)
       .slice(-6)
       .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
       .join("\n");
+    if (!conversation) return;
     void this.emit(
       call,
       "prepare_context",
       undefined,
       conversation.slice(-MAX_STEER_INSTRUCTION_CHARS),
     );
+  }
+
+  /** Arm the active Live call for an exclusive tool-free visual inspection turn. */
+  armVisualSnapshot(input: { voiceSessionId: string; armedUntil: number }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed) return false;
+    call.visualArm = { armedUntil: input.armedUntil };
+    if (call.open.user) call.open.user.armedVisual = true;
+    this.append(call, "thinking", undefined, VISUAL_ARMED_NOTE);
+    return true;
+  }
+
+  /** Disarm an active capture and notify Live transiently without mutating standing instructions. */
+  clearVisualSnapshot(input: { voiceSessionId: string }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed) return false;
+    call.visualArm = undefined;
+    if (call.open.user) call.open.user.armedVisual = false;
+    this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+    return true;
+  }
+
+  /** Deliver a grounded visual inspection answer into Live, closing any live delegation IDs. */
+  deliverVisualAnswer(input: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    turnId: string;
+    summary: string;
+  }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
+    const state = call.visualTurnsById.get(input.turnId);
+    if (!state) return false;
+    const ids = [...state.delegationIds];
+    const primaryId = ids[0];
+    if (!this.append(call, "commentary", primaryId, input.summary)) return false;
+    state.answered = true;
+    state.answer = input.summary;
+    // The answer may be spoken in a turn already open (an acknowledgement) or the next one, so
+    // both are kept out of operator context; over-excluding one unrelated turn is the safe side.
+    if (call.open.assistant) call.open.assistant.visualAnswer = true;
+    call.expectVisualAssistantTurn = true;
+    for (const extraId of ids.slice(1)) {
+      this.append(call, "thinking", extraId, VISUAL_ALREADY_ANSWERED);
+    }
+    return true;
   }
 
   /**

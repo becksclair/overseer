@@ -18,6 +18,7 @@ import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
+import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -148,6 +149,9 @@ export type ControlServiceOptions = {
     owner: SessionOwner;
     connectionEpoch: number;
   }) => void;
+  snapshots?: SnapshotStore;
+  onSnapshotArmed?: (meta: SnapshotMetadata) => void;
+  onSnapshotCleared?: (sessionId: string) => void;
   handleGeminiMessage?: (input: {
     sessionId: string;
     connectionEpoch: number;
@@ -411,6 +415,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
       : `${databasePath}.attachments`);
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
+  const snapshots = options.snapshots ?? new SnapshotStore();
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
@@ -725,6 +730,89 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           });
           return json({ attachment: meta }, 201);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshots$/);
+      if (snapshotMatch && (request.method === "POST" || request.method === "DELETE")) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        const sessionId = decodeURIComponent(snapshotMatch[1] ?? "");
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        const isLiveDesktop = () =>
+          [...clients.values()].some(
+            (data) =>
+              data.clientId === clientId &&
+              data.sessionId === sessionId &&
+              data.epoch === epoch &&
+              data.owner === "desktop" &&
+              data.principal.kind === "admin",
+          );
+        if (!isLiveDesktop())
+          return errorResponse(
+            "forbidden",
+            "Snapshot fence is not an active desktop connection",
+            403,
+          );
+        if (request.method === "DELETE") {
+          snapshots.clear(sessionId);
+          options.onSnapshotCleared?.(sessionId);
+          return json({ ok: true });
+        }
+        try {
+          const bodyText = await readBoundedRequestBody(request, 12 * 1024 * 1024);
+          const payload = JSON.parse(bodyText) as Record<string, unknown>;
+          if (typeof payload.pngBase64 !== "string" || !payload.pngBase64)
+            throw new Error("pngBase64 is required");
+          const win = payload.window as Record<string, unknown> | undefined;
+          if (!win || typeof win !== "object") throw new Error("window metadata is required");
+          if (!isLiveDesktop())
+            return errorResponse(
+              "forbidden",
+              "Snapshot fence is no longer an active desktop connection",
+              403,
+            );
+          const pointer =
+            payload.pointer && typeof payload.pointer === "object"
+              ? {
+                  x: Number((payload.pointer as Record<string, unknown>).x),
+                  y: Number((payload.pointer as Record<string, unknown>).y),
+                  insideWindow: Boolean((payload.pointer as Record<string, unknown>).insideWindow),
+                }
+              : undefined;
+          const meta = snapshots.put({
+            sessionId,
+            ownerId: clientId,
+            connectionEpoch: epoch,
+            png: Buffer.from(payload.pngBase64, "base64"),
+            imageWidth: Number(payload.imageWidth),
+            imageHeight: Number(payload.imageHeight),
+            window: {
+              id: Number(win.id),
+              title: typeof win.title === "string" ? win.title : "",
+              ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
+              ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
+              pid: Number(win.pid),
+            },
+            ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
+            ...(typeof payload.axTruncated === "boolean"
+              ? { axTruncated: payload.axTruncated }
+              : {}),
+            ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
+              ? { pointer }
+              : {}),
+            ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
+          });
+          options.onSnapshotArmed?.(meta);
+          return json({ snapshot: meta }, 201);
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -1131,8 +1219,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
         clients.set(socket, socket.data);
       },
       close(socket) {
+        const closedData = socket.data;
         clients.delete(socket);
         phoneActions.disconnect(socket);
+        if (
+          closedData.sessionId &&
+          closedData.epoch &&
+          snapshots.clearByConnection(closedData.sessionId, closedData.epoch)
+        ) {
+          options.onSnapshotCleared?.(closedData.sessionId);
+        }
       },
       async message(socket, raw) {
         if (closed) return;
@@ -1495,6 +1591,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     publish,
     attachments,
+    snapshots,
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
@@ -1613,6 +1710,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      snapshots.clearAll();
       server.stop(true);
       await attachments.close();
       if (ownsLedger) ledger.close();

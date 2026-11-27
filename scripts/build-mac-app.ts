@@ -131,6 +131,10 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
     join(payload, "dist", "Overseer Location.app"),
     join(helpers, "Overseer Location.app"),
   );
+  await rename(
+    join(payload, "dist", "overseer-snapshot"),
+    join(contents, "MacOS/overseer-snapshot"),
+  );
   run(["mv", join(contents, "MacOS/Electron"), join(contents, "MacOS/Overseer")]);
   await writeIcon(appRoot);
   const plist = join(contents, "Info.plist");

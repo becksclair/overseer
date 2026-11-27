@@ -37,6 +37,18 @@ export async function buildDesktopMainArtifacts(outputRootInput: string): Promis
       executable,
     ]);
     run(["codesign", "--force", "--sign", "-", helper]);
+    const snapshotSource = resolve(projectRoot, "apps/desktop/native/mac-snapshot/SnapShot.swift");
+    const snapshotBin = resolve(outputRoot, "overseer-snapshot");
+    run([
+      "xcrun",
+      "swiftc",
+      "-O",
+      "-target",
+      `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macos13.0`,
+      snapshotSource,
+      "-o",
+      snapshotBin,
+    ]);
   }
   await copyFile(
     resolve(projectRoot, "assets/branding/overseer-orb-icon.png"),

@@ -6,10 +6,24 @@ import { VoiceOrb } from "@overseer/ui";
 import { collectBubbleHitRegions } from "./voice-bubble-regions.ts";
 
 const text = document.querySelector<HTMLElement>("#bubble-text");
+const snapButton = document.querySelector<HTMLButtonElement>("#bubble-snap");
 const hideButton = document.querySelector<HTMLButtonElement>("#bubble-hide");
 const endButton = document.querySelector<HTMLButtonElement>("#bubble-end");
+const snapshotPill = document.querySelector<HTMLElement>("#bubble-snapshot-pill");
+const snapshotLabel = document.querySelector<HTMLElement>("#bubble-snapshot-label");
+const snapshotClearButton = document.querySelector<HTMLButtonElement>("#bubble-snapshot-clear");
 const orbHost = document.querySelector<HTMLElement>("#orb-host");
-if (!text || !hideButton || !endButton || !orbHost) throw new Error("Bubble DOM is incomplete");
+if (
+  !text ||
+  !snapButton ||
+  !hideButton ||
+  !endButton ||
+  !snapshotPill ||
+  !snapshotLabel ||
+  !snapshotClearButton ||
+  !orbHost
+)
+  throw new Error("Bubble DOM is incomplete");
 
 const orb = new VoiceOrb({ size: 240, label: "Overseer voice activity" }).mount(orbHost);
 let active = false;
@@ -17,7 +31,9 @@ let regionTask = Promise.resolve();
 
 async function publishRegions() {
   if (!active) return;
-  const controls = document.querySelectorAll<HTMLElement>("[data-bubble-hit-region='true']");
+  const controls = [
+    ...document.querySelectorAll<HTMLElement>("[data-bubble-hit-region='true']"),
+  ].filter((el) => !el.hidden);
   const result = await window.overseerBubble.regions(collectBubbleHitRegions(controls));
   if (!result.available) throw new Error(result.reason ?? "Bubble input regions failed");
   document.documentElement.dataset.regionGeneration = String(result.generation ?? 0);
@@ -36,9 +52,21 @@ window.overseerBubble.onPresentation((presentation) => {
   text.textContent = presentation.text || "Listening…";
   orb.setAudioBands(presentation.audio);
   orb.setState({ phase: active ? "active" : "inactive", activity: presentation.activity });
-  if (needsRegions) scheduleRegions();
+  const snap = presentation.snapshot;
+  const showSnap = Boolean(snap && (snap.active || snap.message));
+  const visibilityChanged = snapshotPill.hidden === showSnap;
+  snapshotPill.hidden = !showSnap;
+  if (showSnap && snap) {
+    snapshotLabel.textContent = snap.active
+      ? `Looking at ${snap.appName || "window"}`
+      : (snap.message ?? "Snapshot unavailable");
+    snapshotClearButton.hidden = !snap.active;
+  }
+  if (needsRegions || visibilityChanged) scheduleRegions();
 });
 
+snapButton.addEventListener("click", () => void window.overseerBubble.snap());
+snapshotClearButton.addEventListener("click", () => void window.overseerBubble.clearSnapshot());
 hideButton.addEventListener("click", () => void window.overseerBubble.hide());
 endButton.addEventListener("click", () => void window.overseerBubble.end());
 document.addEventListener("keydown", (event) => {

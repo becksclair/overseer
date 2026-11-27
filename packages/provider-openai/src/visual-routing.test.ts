@@ -1,0 +1,340 @@
+import { describe, expect, test } from "bun:test";
+import {
+  OpenAiLiveGateway,
+  type FunctionCall,
+  type LiveTurn,
+  type VisualQuestion,
+} from "./index.ts";
+
+class FakeSocket {
+  readonly sent: Array<Record<string, unknown>> = [];
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  readyState = 1;
+
+  send(raw: string): void {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+  close(): void {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  emit(event: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+}
+
+async function setupCall(
+  options: {
+    activeTask?: () => string | undefined;
+    judgeBackground?: () => Promise<boolean>;
+  } = {},
+) {
+  const socket = new FakeSocket();
+  const functionCalls: FunctionCall[] = [];
+  const visualQuestions: VisualQuestion[] = [];
+  const turns: LiveTurn[] = [];
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    activeTask: options.activeTask,
+    classify: async () => "delegate",
+    judgeBackground: options.judgeBackground ?? (async () => true),
+    onFunctionCall: (call) => {
+      functionCalls.push(call);
+    },
+    onVisualQuestion: (question) => {
+      visualQuestions.push(question);
+    },
+    onTurn: (turn) => {
+      turns.push(turn);
+    },
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          session: { id: "live_vis_1" },
+          transport: { sdp: "v=0\r\n" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+    timing: {
+      userTurnGapMs: 20,
+      delegatedTurnGapMs: 15,
+      assistantTurnGapMs: 15,
+      missedDelegationMs: 25,
+      orphanDelegationMs: 25,
+    },
+  });
+
+  await gateway.createCall({
+    voiceSessionId: "sess-vis",
+    sdp: "v=0\r\n",
+    persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+  });
+
+  return { gateway, socket, functionCalls, visualQuestions, turns };
+}
+
+describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
+  test("idle call with Live delegation_id claims visual turn exclusively with zero operator or prepare_context calls", async () => {
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall();
+    expect(
+      gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 }),
+    ).toBe(true);
+    // Transient thinking signal, never cumulative instructions.
+    expect(socket.sent.some((m) => m.type === "session.thinking.append")).toBe(true);
+    expect(socket.sent.some((m) => m.type === "session.instructions.append")).toBe(false);
+
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "e1",
+      delta: "What do you think of this?",
+      start_ms: 100,
+      end_ms: 400,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "e2",
+      delegation: { id: "del_vis_1", type: "client" },
+    });
+    await Bun.sleep(60);
+
+    expect(visualQuestions).toHaveLength(1);
+    expect(visualQuestions[0]?.delegationId).toBe("del_vis_1");
+    expect(functionCalls).toHaveLength(0);
+    expect(turns[0]?.visual).toBe(true);
+
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: visualQuestions[0]!.turnId,
+        summary: "The left card padding is cramped.",
+      }),
+    ).toBe(true);
+    const commentary = socket.sent.find((m) => m.type === "session.commentary.append");
+    expect(commentary?.delegation_id).toBe("del_vis_1");
+    expect(commentary?.content).toContain("left card padding");
+
+    gateway.closeAll();
+  });
+
+  test("idle call without Live delegation_id delivers via delegation_id: null with zero operator or prepare_context calls", async () => {
+    const { gateway, socket, functionCalls, visualQuestions } = await setupCall();
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "e1",
+      delta: "Does that look aligned?",
+      start_ms: 100,
+      end_ms: 300,
+    });
+    await Bun.sleep(80);
+
+    expect(visualQuestions).toHaveLength(1);
+    expect(visualQuestions[0]?.delegationId).toBeUndefined();
+    expect(functionCalls).toHaveLength(0);
+
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      turnId: visualQuestions[0]!.turnId,
+      summary: "It sits four pixels low.",
+    });
+    const commentary = socket.sent.find((m) => m.type === "session.commentary.append");
+    expect(commentary?.delegation_id).toBeNull();
+    gateway.closeAll();
+  });
+
+  test("busy operator call with duplicate and late delegation_id after finalization never steers or folds into operator work", async () => {
+    let busy = true;
+    const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+      activeTask: () => (busy ? "Run full workspace test suite" : undefined),
+    });
+
+    // Establish an active operator task on the gateway so `call.work` is populated.
+    busy = false;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "op1",
+      delta: "Run the workspace test suite.",
+      start_ms: 10,
+      end_ms: 50,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "op2",
+      delegation: { id: "del_op_1", type: "client" },
+    });
+    await Bun.sleep(60);
+    expect(functionCalls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
+    busy = true;
+
+    // Now arm a snapshot while that operator task is actively running.
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "v1",
+      delta: "What is wrong with this button?",
+      start_ms: 200,
+      end_ms: 400,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "v2",
+      delegation: { id: "del_vis_a", type: "client" },
+    });
+    await Bun.sleep(45);
+
+    expect(visualQuestions).toHaveLength(1);
+    // Zero steer_operator or prepare_context emitted!
+    expect(functionCalls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
+
+    // Deliver visual answer, THEN simulate a late duplicate delegation_id arriving after finalization.
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      turnId: visualQuestions[0]!.turnId,
+      summary: "The submit button is clipped on the right.",
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "v3_late",
+      delegation: { id: "del_vis_late", type: "client" },
+    });
+    await Bun.sleep(60);
+
+    // Late delegation was closed immediately as visual-already-answered, NOT folded into operator work!
+    const lateClose = socket.sent.find(
+      (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_late",
+    );
+    expect(lateClose).toBeDefined();
+    expect(String(lateClose?.content)).toContain("screen inspection");
+
+    // Completing operator task must NOT emit FOLDED for `del_vis_late`.
+    await gateway.sendFunctionOutput({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      providerCallId: "del_op_1",
+      output: { status: "completed", summary: "Tests passed." },
+    });
+    const foldedForLate = socket.sent.filter(
+      (m) =>
+        m.type === "session.thinking.append" &&
+        m.delegation_id === "del_vis_late" &&
+        String(m.content).includes("same work"),
+    );
+    expect(foldedForLate).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  test("canary phrase in visual answer never leaks into subsequent prepare_context lookups after Clear", async () => {
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall({
+      judgeBackground: async () => true,
+    });
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "u1",
+      delta: "Check this screen",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      turnId: visualQuestions[0]!.turnId,
+      summary: "Canary token ZEBRA-9941 is visible.",
+    });
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "a1",
+      delta: "I see canary token ZEBRA-9941 right there.",
+      start_ms: 300,
+      end_ms: 500,
+    });
+    await Bun.sleep(45);
+    expect(turns.find((t) => t.role === "assistant")?.visual).toBe(true);
+
+    gateway.clearVisualSnapshot({ voiceSessionId: "sess-vis" });
+
+    // Next unrelated non-visual turn triggers prepare_context (background lookup).
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "u2",
+      delta: "My sister's birthday dinner is tomorrow.",
+      start_ms: 600,
+      end_ms: 800,
+    });
+    await Bun.sleep(80);
+
+    const prep = functionCalls.find((c) => c.name === "prepare_context");
+    expect(prep).toBeDefined();
+    expect(prep?.instruction).not.toContain("ZEBRA-9941");
+    expect(prep?.instruction).not.toContain("Check this screen");
+    gateway.closeAll();
+  });
+
+  test("visual answer spoken after an acknowledgement still open at delivery stays out of prepare_context", async () => {
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall();
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "u1",
+      delta: "What's on my screen?",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+
+    // Live is still acknowledging when the vision answer arrives.
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "a1",
+      delta: "Let me take a look.",
+      start_ms: 250,
+      end_ms: 300,
+    });
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      turnId: visualQuestions[0]!.turnId,
+      summary: "Canary token OTTER-5512 is visible.",
+    });
+    await Bun.sleep(45);
+    socket.emit({
+      type: "session.output_transcript.delta",
+      event_id: "a2",
+      delta: "I see canary token OTTER-5512.",
+      start_ms: 400,
+      end_ms: 500,
+    });
+    await Bun.sleep(45);
+    expect(turns.filter((t) => t.role === "assistant").map((t) => t.visual)).toEqual([true, true]);
+
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "u2",
+      delta: "My sister's birthday dinner is tomorrow.",
+      start_ms: 600,
+      end_ms: 800,
+    });
+    await Bun.sleep(80);
+
+    const prep = functionCalls.find((c) => c.name === "prepare_context");
+    expect(prep).toBeDefined();
+    expect(prep?.instruction).not.toContain("OTTER-5512");
+    gateway.closeAll();
+  });
+});

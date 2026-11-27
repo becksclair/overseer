@@ -19,14 +19,26 @@ import {
 import { permitsDevelopmentNavigation } from "./development-renderer-url.ts";
 import { showDesktopWindow } from "./desktop-window-lifecycle.ts";
 
+export interface BubbleSnapshotState {
+  active: boolean;
+  appName?: string;
+  message?: string;
+}
+
+export interface VoiceBubbleController {
+  setSnapshotState(state: BubbleSnapshotState): void;
+}
+
 export function installVoiceBubble(options: {
   desktopWindow: BrowserWindow;
   bundleRoot: string;
   sourceRoot: string;
   developmentUrl?: string;
+  onSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
+  onSnapshotClear?: () => Promise<{ available: boolean; reason?: string }>;
   onOwnerDestroyed(): void;
   onOwnerRendererGone(): void;
-}): void {
+}): VoiceBubbleController {
   const { desktopWindow, bundleRoot, sourceRoot } = options;
   const bubbleWindow = new BrowserWindow({
     width: 451,
@@ -95,6 +107,7 @@ export function installVoiceBubble(options: {
     text: "Listening…",
     audio: { low: 0, mid: 0, high: 0, overall: 0 },
   };
+  let snapshotState: BubbleSnapshotState = { active: false };
 
   const sendPresentation = () => {
     if (!bubbleWindow.webContents.isDestroyed())
@@ -102,6 +115,7 @@ export function installVoiceBubble(options: {
         ...presentation,
         active: host.active(),
         visible: host.visible(),
+        snapshot: snapshotState,
       });
   };
   const ownsDesktop = (event: IpcMainInvokeEvent) =>
@@ -137,6 +151,19 @@ export function installVoiceBubble(options: {
         click: () => {
           host.hide();
           sendPresentation();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "Capture window snapshot",
+        click: () => {
+          void options.onSnapshotCapture?.();
+        },
+      },
+      {
+        label: "Clear snapshot",
+        click: () => {
+          void options.onSnapshotClear?.();
         },
       },
       { type: "separator" },
@@ -191,6 +218,7 @@ export function installVoiceBubble(options: {
   });
   ipcMain.handle("voice-bubble-exit", async (event) => {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
+    snapshotState = { active: false };
     const exited = await host.exit();
     sendPresentation();
     return exited;
@@ -231,6 +259,16 @@ export function installVoiceBubble(options: {
     desktopWindow.webContents.send("voice-bubble-end-request");
     return { available: true };
   });
+  ipcMain.handle("voice-bubble-snap", async (event) => {
+    if (!ownsBubble(event) || !options.onSnapshotCapture)
+      return { available: false, reason: "snapshot capture is unavailable" };
+    return await options.onSnapshotCapture();
+  });
+  ipcMain.handle("voice-bubble-clear-snapshot", async (event) => {
+    if (!ownsBubble(event) || !options.onSnapshotClear)
+      return { available: false, reason: "snapshot clear is unavailable" };
+    return await options.onSnapshotClear();
+  });
 
   desktopWindow.webContents.once("destroyed", () => {
     options.onOwnerDestroyed();
@@ -268,4 +306,11 @@ export function installVoiceBubble(options: {
   });
   if (options.developmentUrl) void bubbleWindow.loadURL(options.developmentUrl);
   else void bubbleWindow.loadFile(path.join(sourceRoot, "bubble.html"));
+
+  return {
+    setSnapshotState(state: BubbleSnapshotState) {
+      snapshotState = state;
+      sendPresentation();
+    },
+  };
 }

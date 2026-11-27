@@ -4,6 +4,7 @@ import type {
   FunctionCall,
   NarrationJudge,
   ReplyJudge,
+  VisualQuestion,
 } from "@overseer/provider-openai";
 import {
   GEMINI_CONTROL_LIMITS,
@@ -30,6 +31,8 @@ import type {
 } from "@overseer/t3-operator";
 import { idleAbortEventId, localMediaLinks, T3McpError } from "@overseer/t3-operator";
 import { latestSessionOwner } from "./ledger-projections.ts";
+import { SnapshotStore } from "./snapshot-store.ts";
+import type { createVisionLane } from "./vision-lane.ts";
 import {
   fetchLocalWeather,
   isCurrentObservation,
@@ -239,7 +242,17 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
+    armVisualSnapshot?(input: { voiceSessionId: string; armedUntil: number }): boolean;
+    clearVisualSnapshot?(input: { voiceSessionId: string }): boolean;
+    deliverVisualAnswer?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      turnId: string;
+      summary: string;
+    }): boolean;
   };
+  visionLane?: ReturnType<typeof createVisionLane>;
+  snapshots?: SnapshotStore;
   /** Judges whether an operator reply covers the request; a partial one is sent back once. */
   judgeReply?: ReplyJudge;
   /** Matches a spoken answer to the choices of an operator question. */
@@ -926,6 +939,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       binding,
       commit() {
         sessionOperators.set(command.sessionId, operator);
+        if (snapshots.clear(command.sessionId))
+          options.openAiRealtime?.clearVisualSnapshot?.({ voiceSessionId: command.sessionId });
         committed = true;
       },
       async rollback() {
@@ -1115,7 +1130,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
     connection.pendingMediaReplacement = recovering;
-    if (!recovering) settleOnHangup(sessionId);
+    if (!recovering) {
+      snapshots.clear(sessionId);
+      settleOnHangup(sessionId);
+    }
     const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
     if (eligible?.terminalEventSequence) {
       const terminal = ledger
@@ -1761,10 +1779,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     await dispatchPending(pending);
   };
 
+  const snapshots = options.snapshots ?? new SnapshotStore();
   try {
     service = createControlService({
       ...options,
       ledger,
+      snapshots,
+      onSnapshotArmed: (meta) => {
+        options.openAiRealtime?.armVisualSnapshot?.({
+          voiceSessionId: meta.sessionId,
+          armedUntil: meta.armedUntil,
+        });
+      },
+      onSnapshotCleared: (sessionId) => {
+        options.openAiRealtime?.clearVisualSnapshot?.({ voiceSessionId: sessionId });
+      },
       prepareSession,
       prepareReset,
       executeDeletion,
@@ -3001,6 +3030,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       role: "user" | "assistant";
       text: string;
       startMs: number;
+      visual?: boolean;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
@@ -3012,12 +3042,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         {
           eventId: turnId,
           source: "openai",
-          ingestionPolicy: "eligible",
+          ingestionPolicy: turn.visual ? "exclude" : "eligible",
           type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
           payload: { turnId, text: turn.text },
         },
         service.publish,
       );
+    },
+    /** Handle a capture-armed visual turn strictly through the tool-free vision lane (fail closed). */
+    async handleVisualQuestion(question: VisualQuestion): Promise<void> {
+      const activeSnapshots = snapshots.list(question.voiceSessionId);
+      if (!options.visionLane || activeSnapshots.length === 0) {
+        options.openAiRealtime?.deliverVisualAnswer?.({
+          voiceSessionId: question.voiceSessionId,
+          providerSessionId: question.providerSessionId,
+          turnId: question.turnId,
+          summary:
+            activeSnapshots.length === 0
+              ? "There is no active screen capture to look at right now."
+              : "Visual inspection is unavailable right now.",
+        });
+        return;
+      }
+      const result = await options.visionLane.inspect({
+        question: question.question,
+        snapshots: activeSnapshots,
+      });
+      options.openAiRealtime?.deliverVisualAnswer?.({
+        voiceSessionId: question.voiceSessionId,
+        providerSessionId: question.providerSessionId,
+        turnId: question.turnId,
+        summary: result.ok ? result.summary : result.message,
+      });
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
       const task = active;
