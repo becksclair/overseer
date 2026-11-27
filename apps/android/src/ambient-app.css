@@ -197,6 +197,7 @@ h2 {
 
 .voice-stage {
   position: relative;
+  isolation: isolate;
   display: grid;
   align-content: center;
   justify-items: center;
@@ -206,6 +207,53 @@ h2 {
   min-height: calc(100vh - 4.5rem);
   padding: 1rem 0.75rem 7.75rem;
   overflow: clip;
+}
+.voice-stage::before,
+.voice-stage::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  z-index: -1;
+  border-radius: 50%;
+  filter: blur(44px);
+  opacity: var(--overseer-aurora-opacity);
+  pointer-events: none;
+}
+.voice-stage::before {
+  top: 52%;
+  width: min(21rem, 86vw);
+  height: 15.5rem;
+  transform: translate(-52%, -6%);
+  background: radial-gradient(
+    circle,
+    var(--overseer-aurora-primary) 0%,
+    var(--overseer-aurora-primary-soft) 68%,
+    transparent 76%
+  );
+  animation: overseer-aurora-primary 9s ease-in-out infinite alternate;
+}
+.voice-stage::after {
+  top: 57%;
+  width: min(19rem, 78vw);
+  height: 14rem;
+  transform: translate(-44%, -4%);
+  background: radial-gradient(
+    circle,
+    var(--overseer-aurora-secondary) 0%,
+    var(--overseer-aurora-secondary-soft) 68%,
+    transparent 76%
+  );
+  animation: overseer-aurora-secondary 11s ease-in-out infinite alternate;
+}
+:root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
+  .voice-stage::before {
+  opacity: 1;
+  animation-duration: 3.8s;
+}
+:root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
+  .voice-stage::after {
+  opacity: 0.95;
+  animation-duration: 4.6s;
 }
 .voice-stage > :not(.orb) {
   position: relative;
@@ -260,11 +308,13 @@ h2 {
 .work-status {
   min-height: 1.8rem;
   margin: 0;
-  border: 1px solid var(--t3-border);
+  border: 1px solid var(--overseer-resume-glass-border);
   border-radius: 999px;
   padding: 0.25rem 0.65rem;
   color: var(--t3-foreground-secondary);
-  background: var(--t3-card-translucent);
+  background: var(--overseer-resume-glass-bg);
+  backdrop-filter: blur(18px) saturate(155%);
+  box-shadow: var(--overseer-resume-glass-shadow);
   font-size: 0.75rem;
 }
 .work-status[hidden] {
@@ -275,9 +325,10 @@ h2 {
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
-  border: 0;
+  border: 1px solid var(--overseer-voice-cta-border);
   color: var(--overseer-voice-cta-fg);
   background: var(--overseer-voice-cta-bg);
+  backdrop-filter: blur(20px) saturate(165%);
   box-shadow: var(--overseer-voice-cta-shadow);
   min-width: 10.75rem;
   min-height: 2.9rem;
@@ -287,6 +338,21 @@ h2 {
   font-size: 0.9rem;
   font-weight: 600;
   letter-spacing: -0.01em;
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms ease,
+    border-color 200ms ease;
+}
+@media (hover: hover) {
+  .voice-stage .voice-toggle:hover:not(:disabled) {
+    border-color: var(--overseer-voice-cta-border-hover);
+    background: var(--overseer-voice-cta-bg-hover);
+    box-shadow: var(--overseer-voice-cta-shadow-hover);
+  }
+}
+.voice-stage .voice-toggle:active:not(:disabled) {
+  opacity: 0.94;
+  transform: scale(0.975);
 }
 .voice-toggle__icon {
   width: 1.05rem;
@@ -302,23 +368,38 @@ h2 {
   min-height: 2.35rem;
   margin-top: 0.15rem;
   padding: 0.4rem 0.9rem;
-  border: 1px solid var(--overseer-sheet-border);
+  border: 1px solid var(--overseer-resume-glass-border);
   border-radius: 999px;
-  background: var(--t3-card-translucent);
-  backdrop-filter: blur(8px);
+  background: var(--overseer-resume-glass-bg);
+  backdrop-filter: blur(20px) saturate(155%);
+  box-shadow: var(--overseer-resume-glass-shadow);
   color: var(--t3-foreground);
   font-size: 0.78rem;
   font-weight: 500;
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease,
+    box-shadow 200ms ease,
+    border-color 200ms ease;
+}
+@media (hover: hover) {
+  #resume-last-thread:hover:not(:disabled) {
+    background: var(--overseer-resume-glass-bg-hover);
+  }
+}
+#resume-last-thread:active:not(:disabled) {
+  opacity: 0.92;
+  transform: scale(0.975);
 }
 .resume-chip__icon {
   width: 0.88rem;
   height: 0.88rem;
   flex: none;
-  color: var(--t3-primary-text);
+  color: var(--overseer-resume-glass-accent);
 }
 .resume-chip__action {
   flex: none;
-  color: var(--t3-primary-text);
+  color: var(--overseer-resume-glass-accent);
   font-weight: 600;
 }
 .resume-chip__title {
@@ -345,9 +426,16 @@ h2 {
   gap: 0.4rem;
   font-size: 0.8rem;
 }
+#mute-microphone {
+  border-color: var(--overseer-resume-glass-border);
+  border-radius: 999px;
+  background: var(--overseer-resume-glass-bg);
+  backdrop-filter: blur(18px) saturate(155%);
+  box-shadow: var(--overseer-resume-glass-shadow);
+}
 #mute-microphone[aria-pressed="true"] {
-  border-color: var(--t3-primary-text);
-  color: var(--t3-primary-text);
+  border-color: var(--overseer-resume-glass-accent);
+  color: var(--overseer-resume-glass-accent);
 }
 
 button,
@@ -692,8 +780,14 @@ button:active:not(:disabled) {
 
 @media (prefers-reduced-motion: reduce) {
   :root,
-  .chat-drawer:not([hidden]) {
+  .chat-drawer:not([hidden]),
+  .voice-stage .voice-toggle,
+  #resume-last-thread {
     transition: none;
+  }
+  .voice-stage::before,
+  .voice-stage::after {
+    animation: none;
   }
   * {
     scroll-behavior: auto !important;

@@ -174,17 +174,26 @@ select {
 }
 .button.voice-toggle {
   gap: 0.5rem;
-  border: 0;
+  border: 1px solid var(--overseer-voice-cta-border);
   color: var(--overseer-voice-cta-fg);
   background: var(--overseer-voice-cta-bg);
+  backdrop-filter: blur(20px) saturate(165%);
   box-shadow: var(--overseer-voice-cta-shadow);
   font-size: 0.9rem;
   font-weight: 600;
   letter-spacing: -0.01em;
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms ease,
+    border-color 200ms ease;
 }
 .button.voice-toggle:hover:not(:disabled) {
+  border-color: var(--overseer-voice-cta-border-hover);
   background: var(--overseer-voice-cta-bg-hover);
-  box-shadow: var(--overseer-voice-cta-shadow);
+  box-shadow: var(--overseer-voice-cta-shadow-hover);
+}
+.button.voice-toggle:active:not(:disabled) {
+  transform: scale(0.975);
 }
 .voice-toggle__icon {
   width: 1.05rem;
@@ -199,6 +208,8 @@ select {
 }
 
 .voice-stage {
+  position: relative;
+  isolation: isolate;
   grid-area: voice;
   display: grid;
   align-content: center;
@@ -208,6 +219,43 @@ select {
   gap: 0.55rem;
   min-height: 0;
   padding: 1rem 0 7rem;
+}
+.voice-stage::before,
+.voice-stage::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  z-index: -1;
+  border-radius: 50%;
+  filter: blur(48px);
+  opacity: var(--overseer-aurora-opacity);
+  pointer-events: none;
+}
+.voice-stage::before {
+  top: 52%;
+  width: min(26rem, 78vw);
+  height: 18rem;
+  transform: translate(-52%, -6%);
+  background: radial-gradient(
+    circle,
+    var(--overseer-aurora-primary) 0%,
+    var(--overseer-aurora-primary-soft) 68%,
+    transparent 76%
+  );
+  animation: overseer-aurora-primary 9s ease-in-out infinite alternate;
+}
+.voice-stage::after {
+  top: 57%;
+  width: min(23rem, 70vw);
+  height: 16rem;
+  transform: translate(-44%, -4%);
+  background: radial-gradient(
+    circle,
+    var(--overseer-aurora-secondary) 0%,
+    var(--overseer-aurora-secondary-soft) 68%,
+    transparent 76%
+  );
+  animation: overseer-aurora-secondary 11s ease-in-out infinite alternate;
 }
 .voice-stage > :not(#orb-host) {
   position: relative;
@@ -242,11 +290,13 @@ select {
   align-items: center;
   min-height: 1.9rem;
   margin: 0.15rem 0 0;
-  border: 1px solid var(--t3-border);
+  border: 1px solid var(--overseer-resume-glass-border);
   border-radius: 999px;
   padding: 0.3rem 0.7rem;
   color: var(--t3-foreground-secondary);
-  background: var(--t3-card-translucent);
+  background: var(--overseer-resume-glass-bg);
+  backdrop-filter: blur(18px) saturate(155%);
+  box-shadow: var(--overseer-resume-glass-shadow);
   font-size: 0.78rem;
   font-weight: 550;
 }
@@ -1035,7 +1085,12 @@ select {
   .session-library,
   .settings-panel,
   .devices-panel,
-  .chat-drawer {
+  .chat-drawer,
+  .button.voice-toggle {
     transition: none;
+  }
+  .voice-stage::before,
+  .voice-stage::after {
+    animation: none;
   }
 }
