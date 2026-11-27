@@ -41,6 +41,8 @@ function callerSignedOff(text: string): boolean {
 export class SpokenFarewell {
   #caller = "";
   #reply = "";
+  #turnComplete = false;
+  #replyEndMs?: number;
   #lastInput = 0;
   #lastOutput = 0;
   #lastAudible = 0;
@@ -58,14 +60,29 @@ export class SpokenFarewell {
     return this.#pending;
   }
 
-  hear(role: "user" | "assistant", delta: string) {
+  completeTurn() {
+    this.#turnComplete = !!this.#reply;
+  }
+
+  /** GPT-Live supplies the caller's audio start or the assistant's audio end, in session time. */
+  hear(role: "user" | "assistant", delta: string, audioTimeMs?: unknown) {
     if (this.#closed || !delta) return;
     const now = Date.now();
     if (role === "user") {
-      // The two transcript streams overlap. A reply often arrives before the
-      // caller's last word. Use the quiet gap between caller fragments to split turns.
+      // The transcript streams overlap. A word delivered after the reply may have been
+      // spoken before it. Use Gemini's settled turn or GPT-Live's audio order when available.
       const hasWords = /[\p{L}\p{N}]/u.test(delta);
-      if (this.#reply && now - this.#lastInput > 1600 && hasWords) {
+      const followsReply =
+        typeof audioTimeMs === "number" &&
+        this.#replyEndMs !== undefined &&
+        audioTimeMs >= this.#replyEndMs &&
+        /[.!?]\s*$/u.test(this.#caller) &&
+        /[.!?]\s*$/u.test(this.#reply);
+      if (
+        hasWords &&
+        this.#reply &&
+        (this.#turnComplete || followsReply || now - this.#lastInput > 1600)
+      ) {
         const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
         this.reset();
         this.#answeredWrapUp = wrapUp;
@@ -83,6 +100,7 @@ export class SpokenFarewell {
       if (!this.#caller) return;
       this.#lastOutput = now;
       this.#reply = (this.#reply + delta).slice(-512);
+      if (typeof audioTimeMs === "number") this.#replyEndMs = audioTimeMs;
     }
 
     clearTimeout(this.#timer);
@@ -106,6 +124,8 @@ export class SpokenFarewell {
     clearTimeout(this.#timer);
     this.#caller = "";
     this.#reply = "";
+    this.#turnComplete = false;
+    this.#replyEndMs = undefined;
     this.#lastAudible = 0;
     this.#pending = false;
     this.#answeredWrapUp = false;

@@ -1452,6 +1452,7 @@ window.overseer.gemini.onEvent((raw) => {
       farewell?.hear("assistant", event.text);
       entry("assistant", event.text);
     } else if (event.type === "output-complete" || event.type === "turn-complete") {
+      if (event.type === "turn-complete") farewell?.completeTurn();
       geminiReplyInProgress = false;
       if (geminiSources.size === 0) setActivity("listening");
     } else if (event.type === "interrupted") {
@@ -1486,8 +1487,10 @@ function handleRealtime(raw: string) {
     setActivity("listening");
   }
   if (typeof event.delta === "string") {
-    if (event.type === "session.input_transcript.delta") farewell?.hear("user", event.delta);
-    if (event.type === "session.output_transcript.delta") farewell?.hear("assistant", event.delta);
+    if (event.type === "session.input_transcript.delta")
+      farewell?.hear("user", event.delta, event.start_ms);
+    if (event.type === "session.output_transcript.delta")
+      farewell?.hear("assistant", event.delta, event.end_ms);
   }
   liveSpeaking?.handle(event);
   if (event.type === "session.closed") closeFarewell();

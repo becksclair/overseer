@@ -75,6 +75,7 @@ export class AndroidOpenAiMedia {
   #closed = false;
   #closing?: Promise<void>;
   #lastAudiblePlayback = -Infinity;
+  #lastPlaybackSample = -Infinity;
   #resolveReady!: () => void;
   #ready = new Promise<void>((resolve) => {
     this.#resolveReady = resolve;
@@ -220,14 +221,25 @@ export class AndroidOpenAiMedia {
   }
 
   get playbackActive() {
-    return this.sessionStarted && performance.now() - this.#lastAudiblePlayback < 750;
+    const now = performance.now();
+    // A missing or stale sample cannot establish that playout has gone quiet.
+    return (
+      this.sessionStarted &&
+      (now - this.#lastPlaybackSample >= 750 || now - this.#lastAudiblePlayback < 750)
+    );
   }
 
   async stats() {
-    const stats = await this.native.stats({ id: this.id });
-    // Match the native playout probe's -48 dBFS threshold and bridge gaps between meter samples.
-    if (stats.outputLevel > 0.004) this.#lastAudiblePlayback = performance.now();
-    return stats;
+    try {
+      const stats = await this.native.stats({ id: this.id });
+      this.#lastPlaybackSample = performance.now();
+      // Match the native playout probe's -48 dBFS threshold and bridge gaps between meter samples.
+      if (stats.outputLevel > 0.004) this.#lastAudiblePlayback = this.#lastPlaybackSample;
+      return stats;
+    } catch (error) {
+      this.#lastPlaybackSample = -Infinity;
+      throw error;
+    }
   }
 
   close() {

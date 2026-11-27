@@ -364,8 +364,9 @@ async function attach(debugPort: number) {
   };
 }
 
+const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended")`;
 const SNAPSHOT = `({
-  farewellEnded: !!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended"),
+  farewellEnded: ${FAREWELL_ENDED},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
   // The status line stays up showing the outcome after a task ends.
   working:
@@ -713,8 +714,13 @@ async function main() {
     for (const [index, line] of lines.entries()) {
       if (line.afterMs !== undefined) await Bun.sleep(line.afterMs);
       else startedAt = Date.now();
+      if (await page.evaluate<boolean>(FAREWELL_ENDED))
+        throw new Error("Call ended before the remaining scripted turns");
       const clip = await synthesize(line.text, join(scratch, `say-${index}.wav`), selected.voice);
-      await page.evaluate(`window.overseerSyntheticMic.speak(${JSON.stringify(clip)})`);
+      await page.evaluate(`(() => {
+        if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
+        return window.overseerSyntheticMic.speak(${JSON.stringify(clip)});
+      })()`);
       said.push(line.text);
       // A timed next line is spoken into this turn, so the turn is not over yet.
       if (lines[index + 1]?.afterMs !== undefined) continue;

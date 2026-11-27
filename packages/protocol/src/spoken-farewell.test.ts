@@ -98,6 +98,35 @@ test("a late caller fragment can finish a signoff after Kate starts or finishes 
   }
 });
 
+test.each(["released turn", "audio timestamps"])(
+  "a quick goodbye starts a new turn using %s",
+  (boundary) => {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "What time is it?");
+    call.hear("assistant", "It's noon.", boundary === "audio timestamps" ? 550 : undefined);
+    if (boundary === "released turn") call.completeTurn();
+    jest.advanceTimersByTime(850);
+    call.hear("user", "Bye", boundary === "audio timestamps" ? 850 : undefined);
+    call.hear("user", ".");
+    call.hear("assistant", "Goodbye!");
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(1);
+  },
+);
+
+test("a late fragment spoken before the reply stays with the original caller turn", () => {
+  const call = new SpokenFarewell(() => {
+    throw new Error("unexpected hangup");
+  });
+  call.hear("user", "What should I write?");
+  call.hear("assistant", "Mm.", 750);
+  call.hear("user", " Goodbye.", 600);
+  call.hear("assistant", "You can say goodbye.");
+  jest.advanceTimersByTime(2000);
+  expect(call.pending).toBeFalse();
+});
+
 test("a backchannel cannot turn a quoted goodbye into a caller signoff", () => {
   const call = new SpokenFarewell(() => {
     throw new Error("unexpected hangup");

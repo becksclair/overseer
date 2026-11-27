@@ -1444,11 +1444,7 @@ function startOpenAiMeter(media: AndroidOpenAiMedia, farewell: SpokenFarewell) {
           : stats.inputLevel;
       voiceOrb.setAudioBands({ low: level, mid: level, high: level, overall: level });
     } catch (error) {
-      if (media.sessionStarted) {
-        clearInterval(openAiMeterTimer);
-        openAiMeterTimer = undefined;
-        showError(error);
-      }
+      if (media.sessionStarted) showError(error);
     } finally {
       reading = false;
     }
@@ -1567,9 +1563,10 @@ async function startOpenAiMedia(
         if (media.sessionStarted) {
           speaking.handle(value);
           if (typeof value.delta === "string") {
-            if (value.type === "session.input_transcript.delta") farewell.hear("user", value.delta);
+            if (value.type === "session.input_transcript.delta")
+              farewell.hear("user", value.delta, value.start_ms);
             if (value.type === "session.output_transcript.delta")
-              farewell.hear("assistant", value.delta);
+              farewell.hear("assistant", value.delta, value.end_ms);
           }
         }
       },
@@ -1771,6 +1768,7 @@ async function startGeminiMedia(
       voice: current.livePersona.provider === "gemini" ? current.livePersona.voice : "",
       sendControl: sendGeminiControl,
       onProviderEvent: (event) => {
+        if (event.kind === "turn-released") farewell?.completeTurn();
         if (event.kind === "input-transcript") handleVoiceNativeInput(event.text);
         if (
           event.kind === "server-content" &&

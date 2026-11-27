@@ -216,7 +216,30 @@ test("recent audible inbound audio holds playback active through short gaps but 
     clock.mockReturnValue(1300);
     expect(media.playbackActive).toBeTrue();
     clock.mockReturnValue(1800);
+    await media.stats();
     expect(media.playbackActive).toBeFalse();
+  } finally {
+    clock.mockRestore();
+    await media.close();
+  }
+});
+
+test("unknown playout holds a farewell until the meter observes silence again", async () => {
+  const { media, native, connectReady } = harness();
+  await connectReady(false);
+  const clock = spyOn(performance, "now").mockReturnValue(1000);
+  try {
+    expect(media.playbackActive).toBeTrue();
+    native.stats.mockResolvedValue({ outputLevel: 0 } as NativeMediaStats);
+    await media.stats();
+    expect(media.playbackActive).toBeFalse();
+    native.stats.mockRejectedValueOnce(new Error("sample unavailable"));
+    await expect(media.stats()).rejects.toThrow("sample unavailable");
+    expect(media.playbackActive).toBeTrue();
+    await media.stats();
+    expect(media.playbackActive).toBeFalse();
+    clock.mockReturnValue(1900);
+    expect(media.playbackActive).toBeTrue();
   } finally {
     clock.mockRestore();
     await media.close();
