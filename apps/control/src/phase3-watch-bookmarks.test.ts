@@ -1,0 +1,309 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type {
+  OperatorContract,
+  OperatorManagerContract,
+  T3ReadOnlyInspector,
+} from "@overseer/t3-operator";
+import { createOperatorRuntime } from "./runtime.ts";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+function mkOperator(threadId: string): OperatorContract {
+  return {
+    target: {
+      projectId: "proj-1",
+      threadId,
+      model: { instanceId: "inst-1", model: "gpt-5", options: [] },
+    },
+    dispatch: async (action) => ({ kind: "accepted", commandId: action.commandId }),
+    reconcile: async (commandId) => ({ kind: "accepted", commandId }),
+    events: async () => ({
+      [Symbol.asyncIterator]: () => ({ next: async () => new Promise(() => {}) }),
+    }),
+  };
+}
+
+function createFakeOperators(inspector?: T3ReadOnlyInspector): OperatorManagerContract {
+  let seq = 0;
+  return {
+    projectId: "proj-1",
+    create: async () => mkOperator(`thread-${++seq}`),
+    bind: async (target) => mkOperator(target.threadId),
+    discard: async () => {},
+    settleWhenIdle: () => {},
+    deleteTarget: async (target) => ({ kind: "verified-absent", target }),
+    catalog: async () => ({ providers: [] }),
+    ...(inspector ? { readOnlyInspector: () => inspector } : {}),
+  };
+}
+
+async function openDesktopWs(port: number, sessionId: string, clientId: string) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
+    headers: { "x-client-id": clientId },
+  } as any);
+  const ready = Promise.withResolvers<{ connectionEpoch: number }>();
+  ws.addEventListener("open", () => {
+    ws.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+  });
+  ws.addEventListener("message", (event) => {
+    const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+    if (msg.type === "session" && typeof msg.connectionEpoch === "number") {
+      ready.resolve({ connectionEpoch: msg.connectionEpoch });
+    }
+  });
+  const { connectionEpoch } = await ready.promise;
+  cleanups.push(() => ws.close());
+  return { ws, connectionEpoch };
+}
+
+describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place bookmarks", () => {
+  test("watch rules route T3 & build events to idle nudges on-call and badges off-call, while connectors fail closed without backgroundInstance", async () => {
+    const nudges: Array<{ voiceSessionId: string; content: string }> = [];
+    const backgrounds: Array<{ voiceSessionId: string; brief: string }> = [];
+    const inspector: T3ReadOnlyInspector = {
+      listThreads: async () => ({
+        threads: [
+          {
+            threadId: "thr-build",
+            title: "Release build",
+            status: "running",
+            updatedAt: "2026-11-27T10:00:00Z",
+          },
+        ],
+      }),
+      readThreadActivity: async (threadId) => ({
+        thread: { threadId, title: "Release build", status: "running" },
+        items: [],
+      }),
+      listPendingQuestions: async () => ({ requestIds: [] }),
+      readPendingQuestion: async () => ({}),
+    };
+
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      operators: createFakeOperators(inspector),
+      openAiRealtime: {
+        createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId: "live-p3-1" }),
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+        closeCall: () => {},
+        closeAll: () => {},
+        addBackground: ({ voiceSessionId, brief }) => {
+          backgrounds.push({ voiceSessionId, brief });
+        },
+        enqueueIdleNudge: ({ voiceSessionId, content }) => {
+          nudges.push({ voiceSessionId, content });
+          return true;
+        },
+      },
+    });
+    cleanups.push(() => runtime.close());
+    const base = `http://127.0.0.1:${runtime.port}`;
+
+    // 1. Connector event fails closed (403) because backgroundInstance is unset.
+    const connectorRes = await fetch(`${base}/v1/watch-events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "connector",
+        kind: "github_ci",
+        title: "PR #99",
+        summary: "CI passed",
+      }),
+    });
+    expect(connectorRes.status).toBe(403);
+
+    // 2. Add a deterministic build nudge rule.
+    const ruleRes = await fetch(`${base}/v1/watch-rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Release failures",
+        source: "build",
+        kinds: ["failed"],
+        action: "nudge",
+      }),
+    });
+    expect(ruleRes.status).toBe(201);
+
+    // Off-call: nudge falls back to unread badge inbox instead of being dropped silently.
+    const offCallEvent = await fetch(`${base}/v1/watch-events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        eventId: "build-offcall-1",
+        source: "build",
+        kind: "failed",
+        title: "Desktop build",
+        summary: "Typecheck failed in mac-snapshot.ts",
+      }),
+    });
+    expect(offCallEvent.status).toBe(201);
+    expect(nudges).toHaveLength(0);
+    const rulesState = (await (await fetch(`${base}/v1/watch-rules`)).json()) as {
+      rules: unknown[];
+      unread: Array<{ eventId: string }>;
+    };
+    expect(rulesState.unread.map((u) => u.eventId)).toEqual(["build-offcall-1"]);
+
+    // Clear unread badges.
+    expect((await fetch(`${base}/v1/watch-rules/unread`, { method: "DELETE" })).status).toBe(200);
+
+    // 3. Connect desktop session + OpenAI call -> build nudge delivers via enqueueIdleNudge!
+    const { connectionEpoch } = await openDesktopWs(runtime.port!, "sess-p3", "desk-p3");
+    const callRes = await fetch(`${base}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId: "sess-p3",
+        connectionEpoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+    expect(callRes.status).toBe(200);
+
+    const onCallEvent = await fetch(`${base}/v1/watch-events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        eventId: "build-oncall-2",
+        source: "build",
+        kind: "failed",
+        title: "Desktop build",
+        summary: "Swift compile error",
+      }),
+    });
+    expect(onCallEvent.status).toBe(201);
+    expect(nudges).toHaveLength(1);
+    expect(nudges[0]?.content).toContain("Swift compile error");
+
+    // 4. Default unmatched T3 event flows silently into background (preserving Phase 2 behavior).
+    const t3Res = await fetch(`${base}/v1/watch-events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        eventId: "t3-done-1",
+        source: "t3",
+        kind: "completed",
+        title: "Release build",
+        summary: "Completed cleanly",
+      }),
+    });
+    expect(t3Res.status).toBe(201);
+    expect(backgrounds).toHaveLength(1);
+    expect(backgrounds[0]?.brief).toContain("Completed cleanly");
+  });
+
+  test("place bookmarks auto-inherit active snapshot window text metadata (never pixels) and clear on Reset", async () => {
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      operators: createFakeOperators(),
+    });
+    cleanups.push(() => runtime.close());
+    const base = `http://127.0.0.1:${runtime.port}`;
+    const { ws, connectionEpoch } = await openDesktopWs(runtime.port!, "sess-bm", "desk-bm");
+
+    // Upload a snapshot so latest window metadata exists in SnapshotStore.
+    const snapRes = await fetch(`${base}/v1/sessions/sess-bm/snapshots`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-client-id": "desk-bm",
+        "x-connection-epoch": String(connectionEpoch),
+      },
+      body: JSON.stringify({
+        pngBase64: Buffer.from([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        ]).toString("base64"),
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 10, title: "runtime.ts — Zed", ownerName: "Zed", pid: 500 },
+      }),
+    });
+    expect(snapRes.status).toBe(201);
+
+    // Save a text-only bookmark without specifying appName/windowTitle -> inherits text metadata only.
+    const saveRes = await fetch(`${base}/v1/sessions/sess-bm/bookmarks`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-client-id": "desk-bm",
+        "x-connection-epoch": String(connectionEpoch),
+      },
+      body: JSON.stringify({
+        t3ThreadId: "thr-42",
+        t3ThreadTitle: "Refactor voice routing",
+        decisionSummary: "Decided to gate connector watches behind OVERSEER_BACKGROUND_INSTANCE.",
+      }),
+    });
+    expect(saveRes.status).toBe(201);
+    const saved = (await saveRes.json()) as {
+      bookmark: Record<string, unknown>;
+      recall: string;
+    };
+    expect(saved.bookmark.appName).toBe("Zed");
+    expect(saved.bookmark.windowTitle).toBe("runtime.ts — Zed");
+    expect("png" in saved.bookmark).toBe(false);
+    expect("pngBase64" in saved.bookmark).toBe(false);
+    expect(saved.recall).toContain("Zed (runtime.ts — Zed)");
+    expect(saved.recall).toContain('T3 thread "Refactor voice routing"');
+
+    // Reset session via WebSocket -> clears bookmarks for that session.
+    const resetAck = Promise.withResolvers<void>();
+    const onMessage = (event: MessageEvent) => {
+      const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+      if (msg.type === "command" && msg.commandId === "cmd-reset-bm") resetAck.resolve();
+    };
+    ws.addEventListener("message", onMessage);
+    ws.send(
+      JSON.stringify({
+        protocolVersion: 1,
+        sessionId: "sess-bm",
+        provider: "openai",
+        connectionEpoch,
+        eventId: "ev-reset-bm",
+        commandId: "cmd-reset-bm",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+      }),
+    );
+    await resetAck.promise;
+    ws.removeEventListener("message", onMessage);
+
+    const afterReset = (await (await fetch(`${base}/v1/sessions/sess-bm/bookmarks`)).json()) as {
+      bookmarks: unknown[];
+      latest: unknown;
+      recall: unknown;
+    };
+    expect(afterReset.bookmarks).toEqual([]);
+    expect(afterReset.latest).toBeNull();
+    expect(afterReset.recall).toBeNull();
+  });
+
+  test("a malformed bookmark id on DELETE is rejected with 400", async () => {
+    const runtime = await createOperatorRuntime({ port: 0, operators: createFakeOperators() });
+    cleanups.push(() => runtime.close());
+    const { connectionEpoch } = await openDesktopWs(runtime.port!, "sess-bad-id", "desk-bad-id");
+    const res = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/sess-bad-id/bookmarks/%E0%A4%A`,
+      {
+        method: "DELETE",
+        headers: { "x-client-id": "desk-bad-id", "x-connection-epoch": String(connectionEpoch) },
+      },
+    );
+    expect(res.status).toBe(400);
+  });
+});

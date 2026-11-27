@@ -171,6 +171,63 @@ export function selectFocusSafeWindow<T extends { pid: number; id: number }>(
   return eligible[0];
 }
 
+export interface MacRegionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export function rectsIntersect(a: MacRegionRect, b: MacRegionRect): boolean {
+  return (
+    a.width > 0 &&
+    a.height > 0 &&
+    b.width > 0 &&
+    b.height > 0 &&
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+/**
+ * Pure region-capture policy evaluation mirroring `SnapShot.swift capture-region`:
+ * EVERY on-screen window overlapping the selected rectangle must satisfy denylist,
+ * messaging-gesture, browser-origin, and TOCTOU invariants (fail closed).
+ */
+export function evaluateRegionEligibility(
+  rect: MacRegionRect,
+  windows: readonly (Omit<MacSnapshotEligibilityInput, "allowMessaging" | "policy"> & {
+    pid: number;
+    bounds: MacRegionRect;
+  })[],
+  options: { excludePid: number; allowMessaging: boolean; policy?: MacSnapshotPolicy },
+): { allowed: true } | { allowed: false; reason: string; message: string } {
+  if (rect.width < 8 || rect.height < 8) {
+    return {
+      allowed: false,
+      reason: "invalid_rect",
+      message: "Region rect must have width and height of at least 8 pixels.",
+    };
+  }
+  for (const win of windows) {
+    if (win.pid === options.excludePid) continue;
+    if (!rectsIntersect(rect, win.bounds)) continue;
+    const verdict = evaluateSnapshotEligibility({
+      bundleId: win.bundleId,
+      ownerName: win.ownerName,
+      title: win.title,
+      allowMessaging: options.allowMessaging,
+      preCaptureOriginHost: win.preCaptureOriginHost,
+      postCaptureOriginHost: win.postCaptureOriginHost,
+      policy: options.policy,
+    });
+    if (!verdict.allowed) return verdict;
+  }
+  return { allowed: true };
+}
+
 function splitCsvEnv(value?: string): string[] {
   return (value ?? "")
     .split(",")
@@ -192,6 +249,68 @@ export function resolveMacSnapshotHelperPath(bundleRoot: string): string | undef
     path.resolve(bundleRoot, "overseer-snapshot"),
   ];
   return candidates.find((candidate) => existsSync(candidate));
+}
+
+function invokeMacSnapshotCapture(
+  helper: string,
+  args: string[],
+  timeoutMs: number,
+  fallbackError: string,
+): Promise<MacSnapshotCaptureResult> {
+  return new Promise((resolve) => {
+    execFile(
+      helper,
+      args,
+      {
+        timeout: timeoutMs,
+        maxBuffer: 24 * 1024 * 1024,
+      },
+      (error, stdout) => {
+        if (error && !stdout.trim()) {
+          resolve({
+            status: "unavailable",
+            reason: "helper_error",
+            message: fallbackError,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as Record<string, unknown>;
+          if (parsed.status === "captured" && typeof parsed.pngBase64 === "string") {
+            resolve({
+              status: "captured",
+              window: parsed.window as MacSnapshotWindow,
+              imageWidth: Number(parsed.imageWidth),
+              imageHeight: Number(parsed.imageHeight),
+              png: Buffer.from(parsed.pngBase64, "base64"),
+              ...(typeof parsed.axText === "string" && parsed.axText
+                ? { axText: parsed.axText, axTruncated: Boolean(parsed.axTruncated) }
+                : {}),
+              ...(parsed.pointer && typeof parsed.pointer === "object"
+                ? { pointer: parsed.pointer as MacSnapshotPointer }
+                : {}),
+              capturedAt:
+                typeof parsed.capturedAt === "string"
+                  ? parsed.capturedAt
+                  : new Date().toISOString(),
+            });
+            return;
+          }
+          resolve({
+            status: "unavailable",
+            reason: typeof parsed.reason === "string" ? parsed.reason : "capture_failed",
+            message: typeof parsed.message === "string" ? parsed.message : fallbackError,
+          });
+        } catch {
+          resolve({
+            status: "unavailable",
+            reason: "invalid_helper_output",
+            message: "Mac snapshot helper returned malformed output.",
+          });
+        }
+      },
+    );
+  });
 }
 
 export function captureMacWindowSnapshot(options: {
@@ -227,64 +346,57 @@ export function captureMacWindowSnapshot(options: {
     args.push("--denied-titles", options.policy.deniedTitles.join(","));
   if (options.policy?.deniedDomains?.length)
     args.push("--denied-domains", options.policy.deniedDomains.join(","));
+  return invokeMacSnapshotCapture(
+    helper,
+    args,
+    options.timeoutMs ?? 12_000,
+    "Could not capture the active window.",
+  );
+}
 
-  return new Promise((resolve) => {
-    execFile(
-      helper,
-      args,
-      {
-        timeout: options.timeoutMs ?? 12_000,
-        maxBuffer: 24 * 1024 * 1024,
-      },
-      (error, stdout) => {
-        if (error && !stdout.trim()) {
-          resolve({
-            status: "unavailable",
-            reason: "helper_error",
-            message: "Could not capture the active window.",
-          });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout) as Record<string, unknown>;
-          if (parsed.status === "captured" && typeof parsed.pngBase64 === "string") {
-            resolve({
-              status: "captured",
-              window: parsed.window as MacSnapshotWindow,
-              imageWidth: Number(parsed.imageWidth),
-              imageHeight: Number(parsed.imageHeight),
-              png: Buffer.from(parsed.pngBase64, "base64"),
-              ...(typeof parsed.axText === "string" && parsed.axText
-                ? { axText: parsed.axText, axTruncated: Boolean(parsed.axTruncated) }
-                : {}),
-              ...(parsed.pointer && typeof parsed.pointer === "object"
-                ? { pointer: parsed.pointer as MacSnapshotPointer }
-                : {}),
-              capturedAt:
-                typeof parsed.capturedAt === "string"
-                  ? parsed.capturedAt
-                  : new Date().toISOString(),
-            });
-            return;
-          }
-          resolve({
-            status: "unavailable",
-            reason: typeof parsed.reason === "string" ? parsed.reason : "capture_failed",
-            message:
-              typeof parsed.message === "string"
-                ? parsed.message
-                : "Could not capture the active window.",
-          });
-        } catch {
-          resolve({
-            status: "unavailable",
-            reason: "invalid_helper_output",
-            message: "Mac snapshot helper returned malformed output.",
-          });
-        }
-      },
+export function captureMacRegionSnapshot(options: {
+  bundleRoot: string;
+  excludePid: number;
+  rect?: MacRegionRect;
+  allowMessaging: boolean;
+  policy?: MacSnapshotPolicy;
+  timeoutMs?: number;
+}): Promise<MacSnapshotCaptureResult> {
+  if (process.platform !== "darwin") {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "unsupported_platform",
+      message: "Region snapshots are currently supported on macOS only.",
+    });
+  }
+  const helper = resolveMacSnapshotHelperPath(options.bundleRoot);
+  if (!helper) {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "helper_missing",
+      message: "Mac snapshot helper binary is unavailable.",
+    });
+  }
+  const args = ["capture-region", "--exclude-pid", String(options.excludePid)];
+  if (options.rect) {
+    args.push(
+      "--rect",
+      `${Math.round(options.rect.x)},${Math.round(options.rect.y)},${Math.round(options.rect.width)},${Math.round(options.rect.height)}`,
     );
-  });
+  }
+  if (options.allowMessaging) args.push("--allow-messaging");
+  if (options.policy?.deniedBundles?.length)
+    args.push("--denied-bundles", options.policy.deniedBundles.join(","));
+  if (options.policy?.deniedTitles?.length)
+    args.push("--denied-titles", options.policy.deniedTitles.join(","));
+  if (options.policy?.deniedDomains?.length)
+    args.push("--denied-domains", options.policy.deniedDomains.join(","));
+  return invokeMacSnapshotCapture(
+    helper,
+    args,
+    options.timeoutMs ?? 60_000,
+    "Could not capture the selected screen region.",
+  );
 }
 
 export type MacSelectionResult =

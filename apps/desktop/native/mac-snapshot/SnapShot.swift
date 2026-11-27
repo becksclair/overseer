@@ -135,6 +135,182 @@ func bundleIdForPid(_ pid: Int32) -> String? {
     NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
 }
 
+/// Windows overlapping `rect`. `forPolicy` keeps every visible window at any layer, because
+/// `screencapture -R` captures every pixel in the rectangle; otherwise only app-level windows
+/// suitable for labelling the snapshot are returned.
+func listOnScreenWindowsIntersecting(_ rect: CGRect, excludePid: Int32, forPolicy: Bool) -> [WindowMeta] {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let ownPid = ProcessInfo.processInfo.processIdentifier
+    var hits: [WindowMeta] = []
+    for entry in list {
+        guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+              pid != excludePid, pid != ownPid,
+              let layer = entry[kCGWindowLayer as String] as? Int,
+              forPolicy || (layer >= 0 && layer <= 100),
+              let windowId = entry[kCGWindowNumber as String] as? Int,
+              let alpha = entry[kCGWindowAlpha as String] as? Double,
+              alpha > 0,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let bx = boundsDict["X"] as? Double,
+              let by = boundsDict["Y"] as? Double,
+              let bw = boundsDict["Width"] as? Double,
+              let bh = boundsDict["Height"] as? Double,
+              bw >= 1, bh >= 1 else { continue }
+        let winRect = CGRect(x: bx, y: by, width: bw, height: bh)
+        if !winRect.intersects(rect) { continue }
+        let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forPolicy && title == "Window" && bw < 110 && bh < 32 { continue }
+        let ownerName = (entry[kCGWindowOwnerName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forPolicy && ownerName.isEmpty { continue }
+        let bundleId = bundleIdForPid(pid)
+        hits.append(WindowMeta(
+            id: windowId,
+            title: title,
+            bundleId: bundleId,
+            ownerName: ownerName,
+            pid: pid,
+            bounds: Bounds(x: bx, y: by, width: bw, height: bh)
+        ))
+    }
+    return hits
+}
+
+func parseRectFlag(_ raw: String?) -> CGRect? {
+    guard let raw, !raw.isEmpty else { return nil }
+    let parts = raw.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+    guard parts.count == 4, parts.allSatisfy({ $0.isFinite }), parts[2] >= 8, parts[3] >= 8 else {
+        return nil
+    }
+    return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+}
+
+/// Borderless windows cannot become key by default, so Escape would never reach the overlay.
+final class RegionOverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
+final class RegionOverlayView: NSView {
+    var dragStart: NSPoint?
+    var dragCurrent: NSPoint?
+    var onComplete: ((NSRect?) -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            onComplete?(nil)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStart = convert(event.locationInWindow, from: nil)
+        dragCurrent = dragStart
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        dragCurrent = convert(event.locationInWindow, from: nil)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let start = dragStart else {
+            onComplete?(nil)
+            return
+        }
+        let end = convert(event.locationInWindow, from: nil)
+        let localRect = NSRect(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        )
+        guard localRect.width >= 8, localRect.height >= 8, let window else {
+            onComplete?(nil)
+            return
+        }
+        onComplete?(window.convertToScreen(localRect))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.22).setFill()
+        bounds.fill()
+        guard let start = dragStart, let current = dragCurrent else { return }
+        let selection = NSRect(
+            x: min(start.x, current.x),
+            y: min(start.y, current.y),
+            width: abs(current.x - start.x),
+            height: abs(current.y - start.y)
+        )
+        NSColor.clear.setFill()
+        selection.fill(using: .copy)
+        NSColor.white.withAlphaComponent(0.95).setStroke()
+        let border = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 1.5
+        border.stroke()
+    }
+}
+
+func selectRegionInteractively() -> CGRect? {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    guard let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
+    var windows: [NSWindow] = []
+    var selectedScreenRect: NSRect?
+    let finish: (NSRect?) -> Void = { rect in
+        selectedScreenRect = rect
+        for win in windows {
+            win.orderOut(nil)
+            win.close()
+        }
+        windows.removeAll()
+        app.stop(nil)
+        let dummy = NSEvent.otherEvent(
+            with: .applicationDefined,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 0,
+            data1: 0,
+            data2: 0
+        )
+        if let dummy { app.postEvent(dummy, atStart: true) }
+    }
+    for screen in NSScreen.screens {
+        let win = RegionOverlayWindow(
+            contentRect: screen.frame,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false,
+            screen: screen
+        )
+        win.level = .screenSaver
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let view = RegionOverlayView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        view.onComplete = finish
+        win.contentView = view
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(view)
+        windows.append(win)
+    }
+    app.activate(ignoringOtherApps: true)
+    app.run()
+    // Let the compositor remove the scrim before screencapture reads the framebuffer.
+    RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+    guard let rect = selectedScreenRect, rect.width >= 8, rect.height >= 8 else { return nil }
+    let quartzY = Double(primaryHeight) - Double(rect.origin.y + rect.height)
+    return CGRect(x: Double(rect.origin.x), y: quartzY, width: Double(rect.width), height: Double(rect.height))
+}
+
 func resolveTargetWindow(excludePid: Int32, preferredPid: Int32?) -> WindowMeta? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var candidates: [WindowMeta] = []
@@ -375,7 +551,7 @@ func computePointer(target: WindowMeta, imageWidth: Int, imageHeight: Int) -> Po
     return PointerCoord(x: px, y: py, insideWindow: inside)
 }
 
-func captureWindowPng(windowId: Int) -> (png: Data, width: Int, height: Int)? {
+func runScreencapture(arguments: [String]) -> (png: Data, width: Int, height: Int)? {
     let tempUrl = FileManager.default.temporaryDirectory
         .appendingPathComponent("overseer-snap-\(UUID().uuidString).png")
     FileManager.default.createFile(atPath: tempUrl.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -384,7 +560,7 @@ func captureWindowPng(windowId: Int) -> (png: Data, width: Int, height: Int)? {
     }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    proc.arguments = ["-l", String(windowId), "-o", "-x", "-t", "png", tempUrl.path]
+    proc.arguments = arguments + [tempUrl.path]
     do {
         try proc.run()
         proc.waitUntilExit()
@@ -424,6 +600,18 @@ func captureWindowPng(windowId: Int) -> (png: Data, width: Int, height: Int)? {
         return (rawData, width, height)
     }
     return (png, targetW, targetH)
+}
+
+func captureWindowPng(windowId: Int) -> (png: Data, width: Int, height: Int)? {
+    runScreencapture(arguments: ["-l", String(windowId), "-o", "-x", "-t", "png"])
+}
+
+func captureRegionPng(rect: CGRect) -> (png: Data, width: Int, height: Int)? {
+    let rx = Int(rect.origin.x.rounded())
+    let ry = Int(rect.origin.y.rounded())
+    let rw = max(1, Int(rect.width.rounded()))
+    let rh = max(1, Int(rect.height.rounded()))
+    return runScreencapture(arguments: ["-R", "\(rx),\(ry),\(rw),\(rh)", "-x", "-t", "png"])
 }
 
 let (command, flags, bools) = parseArgs()
@@ -499,6 +687,98 @@ case "capture-window":
         axText: ax.text,
         axTruncated: ax.truncated,
         pointer: pointer,
+        capturedAt: ISO8601DateFormatter().string(from: Date())
+    ))
+
+case "capture-region":
+    guard CGPreflightScreenCaptureAccess() else {
+        fail("screen_recording_denied", "Allow Screen Recording for Overseer in System Settings.")
+    }
+    let excludePid = Int32(flags["--exclude-pid"] ?? "") ?? ProcessInfo.processInfo.processIdentifier
+    let allowMessaging = bools.contains("--allow-messaging")
+    let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
+    let deniedTitles = splitCsv(flags["--denied-titles"])
+    let deniedDomains = splitCsv(flags["--denied-domains"])
+
+    let regionRect: CGRect
+    if let rawRect = flags["--rect"] {
+        guard let parsed = parseRectFlag(rawRect) else {
+            fail("invalid_rect", "Region rect must be x,y,w,h with width and height at least 8.")
+        }
+        regionRect = parsed
+    } else {
+        guard let selected = selectRegionInteractively() else {
+            fail("cancelled", "Region capture cancelled.")
+        }
+        regionRect = selected
+    }
+
+    let validateIntersecting: ([WindowMeta], [Int: String]?) -> [Int: String] = { windows, expectedHosts in
+        var hosts: [Int: String] = [:]
+        for win in windows {
+            let bundleLower = win.bundleId?.lowercased() ?? ""
+            if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
+                fail("denied_app", "Region capture is blocked because it overlaps \(win.ownerName).")
+            }
+            if !allowMessaging && messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
+                fail("denied_messaging", "Region capture over \(win.ownerName) requires an explicit capture gesture.")
+            }
+            let titleLower = win.title.lowercased()
+            if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
+                fail("denied_title", "Region capture is blocked by your window-title denylist.")
+            }
+            let isBrowser = browserBundles.contains(where: { $0.lowercased() == bundleLower })
+            if isBrowser && !deniedDomains.isEmpty {
+                guard let host = readBrowserActiveHost(pid: win.pid, target: win) else {
+                    fail("unverified_browser_origin", "Could not verify an overlapping browser domain; declined fail-closed.")
+                }
+                if hostMatchesDenied(host, deniedDomains: deniedDomains) {
+                    fail("denied_domain", "Region capture is blocked for domain \(host).")
+                }
+                if let expectedHosts, let prev = expectedHosts[win.id], prev != host {
+                    fail("origin_changed_during_capture", "An overlapping browser tab changed during region capture; discarded fail-closed.")
+                }
+                hosts[win.id] = host
+            }
+        }
+        return hosts
+    }
+
+    let preIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true)
+    let preHosts = validateIntersecting(preIntersecting, nil)
+    let labelWindows = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: false)
+
+    guard let captured = captureRegionPng(rect: regionRect) else {
+        fail("capture_failed", "Could not capture the selected screen region.")
+    }
+
+    // TOCTOU post-capture check across EVERY window overlapping the region.
+    let postIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true)
+    _ = validateIntersecting(postIntersecting, preHosts)
+
+    let systemChromeOwners: Set<String> = ["Dock", "Window Server", "SystemUIServer", "Control Center", "Wallpaper"]
+    let primaryWindow =
+        labelWindows.first(where: { !systemChromeOwners.contains($0.ownerName) && $0.bounds.width >= 80 && $0.bounds.height >= 60 }) ??
+        labelWindows.first(where: { !systemChromeOwners.contains($0.ownerName) }) ??
+        labelWindows.first
+    let meta = WindowMeta(
+        id: primaryWindow?.id ?? 0,
+        title: primaryWindow?.title.isEmpty == false ? "\(primaryWindow!.title) (region)" : "Selected region",
+        bundleId: primaryWindow?.bundleId,
+        ownerName: primaryWindow?.ownerName ?? "Region",
+        pid: primaryWindow?.pid ?? 0,
+        bounds: Bounds(x: Double(regionRect.origin.x), y: Double(regionRect.origin.y), width: Double(regionRect.width), height: Double(regionRect.height))
+    )
+
+    writeJson(CaptureSuccess(
+        status: "captured",
+        window: meta,
+        imageWidth: captured.width,
+        imageHeight: captured.height,
+        pngBase64: captured.png.base64EncodedString(),
+        axText: nil,
+        axTruncated: false,
+        pointer: nil,
         capturedAt: ISO8601DateFormatter().string(from: Date())
     ))
 
