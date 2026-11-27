@@ -36,8 +36,11 @@ public final class HandoffWorker extends Worker {
     private static final String CHANNEL = "walking_directions";
     private static final String LIST = "list";
     private static final String TOKEN = "token";
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
-        .callTimeout(15, TimeUnit.SECONDS).build();
+    // Scheduling a handoff should not initialize TLS on the Activity's main thread.
+    private static final class Network {
+        static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
+            .callTimeout(15, TimeUnit.SECONDS).build();
+    }
 
     public HandoffWorker(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -78,16 +81,16 @@ public final class HandoffWorker extends Worker {
                         PhoneAction.mapsIntent("google.navigation:q=0,0&mode=w").resolveActivity(context.getPackageManager()) != null) {
                     token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 15, TimeUnit.SECONDS);
                 }
-                request(HTTP, device, DEVICE + "/handoff-token", "PUT", new JSONObject().put("token", token));
+                request(Network.HTTP, device, DEVICE + "/handoff-token", "PUT", new JSONObject().put("token", token));
             } else if (enabled && LIST.equals(operation)) {
-                JSONArray ids = request(HTTP, device, HANDOFFS, "GET", null).getJSONArray("ids");
+                JSONArray ids = request(Network.HTTP, device, HANDOFFS, "GET", null).getJSONArray("ids");
                 for (int i = 0; i < ids.length(); i++) {
                     String id = ids.optString(i);
                     // This successful fetch supersedes any older attempt waiting for network backoff.
                     if (PhoneAction.validId(id)) enqueue(context, id, false, ExistingWorkPolicy.REPLACE);
                 }
             } else if (enabled) {
-                deliver(HTTP, device, operation, handoff -> post(context, handoff));
+                deliver(Network.HTTP, device, operation, handoff -> post(context, handoff));
             }
             return Result.success();
         } catch (SecureCredentialPlugin.HttpStatusException status) {
