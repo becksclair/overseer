@@ -49,7 +49,7 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 4 },
-      { id: "sky", revision: 6 },
+      { id: "sky", revision: 7 },
     ]);
     const base = registry.get("base");
     const sky = registry.get("sky");
