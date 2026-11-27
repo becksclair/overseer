@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3McpClient } from "@overseer/t3-operator";
+import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
 import { createT3OperatorManager, provisionMusicSkill } from "./t3-operator-manager.ts";
 
 test("fresh agents see updated source content and existing project skills remain intact", async () => {
@@ -50,6 +50,7 @@ test("a shared skills directory is outside the operator installation", async () 
     await mkdir(join(workspace, ".agents"), { recursive: true });
     await symlink(shared, join(workspace, ".agents", "skills"), "dir");
     await provisionMusicSkill(workspace);
+    await expect(ensureLearningSkill(workspace)).rejects.toThrow("project-local");
     expect(await readdir(shared)).toEqual([]);
   } finally {
     await rm(root, { recursive: true, force: true });

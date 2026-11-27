@@ -2814,6 +2814,7 @@ describe("operator runtime", () => {
         {
           kind: "prompt",
           text: "Inspect readiness",
+          ingestionPolicy: "eligible",
           deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
           commandId: expect.any(String),
           transcriptTail: expect.objectContaining({ tag: "task_steer_transcript_tail", items: [] }),
@@ -2930,6 +2931,7 @@ describe("operator runtime", () => {
       expect(operator.actions[1]).toEqual({
         kind: "prompt",
         text: steerCall.instruction,
+        ingestionPolicy: "eligible",
         deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
         commandId: expect.any(String),
         delivery: "steer",
@@ -3131,6 +3133,7 @@ describe("operator runtime", () => {
       expect(operator.actions[0]).toEqual({
         kind: "prompt",
         text: "Report readiness",
+        ingestionPolicy: "eligible",
         deviceContext: expect.stringContaining("Overseer conversation device: desktop computer."),
         commandId: "steer-command",
       });
@@ -3736,6 +3739,27 @@ describe("operator runtime", () => {
       });
       expect(operator.actions).toEqual([]);
       inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("recovers the receipt's learning exclusion for a pending task and its retry", async () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", binding("voice-1"));
+    ledger.commitCommand({
+      ...taskCommand("voice-1", epoch, "persisted-command"),
+      ingestionPolicy: "exclude",
+    });
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    try {
+      await until(() => runtime.activeTaskInstruction("voice-1") !== undefined);
+      expect(operator.actions[0]).toMatchObject({ kind: "prompt", ingestionPolicy: "exclude" });
+      operatorFail(operator, "first:failed");
+      await until(() => operator.actions.length === 2);
+      expect(operator.actions[1]).toMatchObject({ delivery: "queue", ingestionPolicy: "exclude" });
     } finally {
       await runtime.close();
       ledger.close();

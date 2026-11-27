@@ -1,12 +1,13 @@
-import { lstat, mkdir, realpath, stat, symlink, unlink } from "node:fs/promises";
-import { homedir } from "node:os";
+import { lstat, stat, symlink, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   T3CredentialError,
   T3McpClient,
   T3OperatorManager,
   defaultT3CredentialPath,
+  ensureLearningSkill,
   ensureT3OperatorProject,
+  operatorSkillsDirectory,
   readT3Credential,
   t3AccessToken,
 } from "@overseer/t3-operator";
@@ -16,11 +17,8 @@ export async function provisionMusicSkill(
   workspaceRoot: string,
   source = resolve(import.meta.dir, "../../../.agents/skills/music-playback"),
 ) {
-  const root = await realpath(workspaceRoot);
-  if (root === (await realpath(homedir()))) return;
-  const skills = join(root, ".agents", "skills");
-  await mkdir(skills, { recursive: true });
-  if ((await realpath(skills)) !== skills) return;
+  const skills = await operatorSkillsDirectory(workspaceRoot);
+  if (!skills) return;
   const installed = join(skills, "music-playback");
   const link = () =>
     symlink(source, installed, "dir").catch((error: NodeJS.ErrnoException) => {
@@ -78,10 +76,17 @@ export async function createT3OperatorManager(options: {
     workspaceRoot = project.workspaceRoot;
     projectId = options.projectId;
   } else projectId = await ensureT3OperatorProject(client, options.workspaceRoot);
-  await provisionMusicSkill(workspaceRoot).catch((error: unknown) => {
+  const installs = await Promise.allSettled([
+    provisionMusicSkill(workspaceRoot),
+    ensureLearningSkill(workspaceRoot),
+  ]);
+  const failures = installs.filter((install) => install.status === "rejected");
+  if (failures.length)
     options.onError?.(
-      new Error("Could not install the operator music-playback skill", { cause: error }),
+      new AggregateError(
+        failures.map((failure) => failure.reason),
+        "Could not install the operator skills",
+      ),
     );
-  });
   return new T3OperatorManager({ client, projectId, onError: options.onError });
 }
