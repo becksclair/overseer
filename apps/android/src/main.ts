@@ -78,6 +78,7 @@ import {
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { mountOperatorPicker } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
+import { mountComposerAttachments } from "./composer-attachments.ts";
 import { createChatProjection } from "@overseer/ui/chat-events";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
@@ -234,7 +235,7 @@ const taskForm = $("#task-form") as HTMLFormElement;
 const taskInput = $("#task") as HTMLTextAreaElement;
 const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
-const filePicker = $<HTMLInputElement>("#chat-files");
+const composerAttachments = mountComposerAttachments(taskForm, addSelectedFiles);
 const selectedFiles = new Set<File>();
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
@@ -759,6 +760,7 @@ function updateComposer() {
     taskInput.disabled || !!voiceCall.ending,
   );
   pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
+  if (!enrolled || activeTaskId || lifecycleBusy) composerAttachments.close();
 }
 function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
   document.documentElement.dataset.activity = value;
@@ -810,6 +812,7 @@ const chatTimeline = mountChatTimeline(conversation, {
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 
 function clearChat(keepComposer = false) {
+  if (!keepComposer) composerAttachments.reset();
   if (!keepComposer && selectedFiles.size) {
     selectedFiles.clear();
     renderSelectedFiles();
@@ -823,7 +826,10 @@ const chatDrawerController = mountChatDrawer(
   chatDrawerToggle,
   chatDrawerContent,
   $(".page-header"),
-  (open) => voiceOrb.setDrawerOpen(open),
+  (open) => {
+    voiceOrb.setDrawerOpen(open);
+    if (!open) composerAttachments.close();
+  },
 );
 mountChatPreferences($("#chat-preferences"));
 const operatorPicker = mountOperatorPicker($("#operator-picker-root"), {
@@ -2693,10 +2699,8 @@ function renderSelectedFiles() {
   updateComposer();
 }
 
-pickAttachments.addEventListener("click", () => filePicker.click());
-filePicker.addEventListener("change", () => {
-  const files = [...selectedFiles, ...Array.from(filePicker.files ?? [])];
-  filePicker.value = "";
+function addSelectedFiles(added: File[]) {
+  const files = [...selectedFiles, ...added];
   if (
     files.length > MAX_ATTACHMENT_FILES ||
     files.some((file) => file.size > MAX_ATTACHMENT_BYTES) ||
@@ -2705,9 +2709,9 @@ filePicker.addEventListener("change", () => {
     setResult("Choose up to five files, 10 MiB each and 20 MiB in total.");
     return;
   }
-  for (const file of files) selectedFiles.add(file);
+  for (const file of added) selectedFiles.add(file);
   renderSelectedFiles();
-});
+}
 
 async function uploadFile(file: File, session: OwningClientSession) {
   const reader = new FileReader();
