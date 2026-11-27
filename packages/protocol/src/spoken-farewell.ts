@@ -39,6 +39,7 @@ function closingKind(text: string): "signoff" | "courtesy" | undefined {
 export class SpokenFarewell {
   #caller = "";
   #reply = "";
+  #unconfirmedReply = "";
   #turnPhase: "open" | "settling" | "awaiting-release" | "awaiting-caller" | "released" = "open";
   #replyEndMs?: number;
   #lastInput = 0;
@@ -59,6 +60,7 @@ export class SpokenFarewell {
   }
 
   completeTurn() {
+    this.#unconfirmedReply = "";
     if (this.#turnPhase === "awaiting-caller") return;
     this.#turnPhase = this.#reply ? "released" : "open";
   }
@@ -68,11 +70,14 @@ export class SpokenFarewell {
   }
 
   resumeOutput() {
+    const reply = this.#unconfirmedReply;
+    this.#unconfirmedReply = "";
     if (this.#turnPhase === "awaiting-release") this.#turnPhase = "open";
     else if (this.#canStartDuringSettle()) {
       this.#startTurn();
       this.#turnPhase = "awaiting-caller";
-    }
+    } else return;
+    if (reply) this.hear("assistant", reply);
   }
 
   /** GPT-Live supplies the caller's audio start or the assistant's audio end, in session time. */
@@ -102,8 +107,7 @@ export class SpokenFarewell {
           followsReply ||
           now - this.#lastInput > 1600)
       ) {
-        this.#startTurn();
-        if (duringSettle) this.#turnPhase = "awaiting-release";
+        this.#startTurn(duringSettle);
       }
       if (hasWords) this.#lastInput = now;
       // Keep the beginning rather than the tail: a long quotation is still a quotation.
@@ -116,11 +120,13 @@ export class SpokenFarewell {
       this.#pending =
         this.#caller.length <= 512 && (closingKind(this.#caller) === "signoff" || decline);
     } else {
-      if (
-        (!this.#caller && this.#turnPhase !== "awaiting-caller") ||
-        this.#turnPhase === "awaiting-release"
-      )
+      // Transcripts can lead their audio. Keep these fragments provisional until
+      // new model audio arrives; releasing the old turn alone discards them.
+      if (this.#turnPhase === "awaiting-release" || this.#canStartDuringSettle()) {
+        this.#unconfirmedReply = (this.#unconfirmedReply + delta).slice(-512);
         return;
+      }
+      if (!this.#caller && this.#turnPhase !== "awaiting-caller") return;
       this.#lastOutput = now;
       this.#reply = (this.#reply + delta).slice(-512);
       if (typeof audioTimeMs === "number") this.#replyEndMs = audioTimeMs;
@@ -145,9 +151,14 @@ export class SpokenFarewell {
     );
   }
 
-  #startTurn() {
+  #startTurn(awaitingRelease = false) {
     const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
+    const reply = this.#unconfirmedReply;
     this.reset();
+    if (awaitingRelease) {
+      this.#turnPhase = "awaiting-release";
+      this.#unconfirmedReply = reply;
+    }
     this.#answeredWrapUp = wrapUp;
   }
 
@@ -167,6 +178,7 @@ export class SpokenFarewell {
     clearTimeout(this.#timer);
     this.#caller = "";
     this.#reply = "";
+    this.#unconfirmedReply = "";
     this.#turnPhase = "open";
     this.#replyEndMs = undefined;
     this.#lastAudible = 0;

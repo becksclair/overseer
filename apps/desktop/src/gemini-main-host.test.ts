@@ -201,6 +201,32 @@ describe.skipIf(!geminiEnabled(process.env))("DesktopGeminiHost", () => {
     value.host.close();
   });
 
+  test("forwards a reciprocal transcript before audio resumes in a separate frame", async () => {
+    const value = fixture();
+    try {
+      const socket = await ready(value);
+      value.host.sendAudio({ mimeType: "audio/pcm;rate=16000", data: "AQI=" });
+      socket.message({ serverContent: { turnComplete: true, generationComplete: true } });
+      socket.message({ serverContent: { inputTranscription: { text: "Bye." } } });
+      socket.message({ serverContent: { outputTranscription: { text: "Goodbye!" } } });
+      socket.message({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AwQ=" } }],
+          },
+        },
+      });
+      expect(value.events.slice(-4).map((event) => event.type)).toEqual([
+        "input-transcript",
+        "output-transcript",
+        "output-resumed",
+        "audio",
+      ]);
+    } finally {
+      value.host.close();
+    }
+  });
+
   test("releases an explicitly interrupted terminal turn without generation completion", async () => {
     const value = fixture(0);
     const socket = await ready(value);

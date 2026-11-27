@@ -177,22 +177,30 @@ test("a punctuated courtesy and its late signoff retain the reciprocal goodbye",
 
 test.each([
   ["caller", "audio", "reply"],
+  ["caller", "reply", "audio"],
   ["audio", "caller", "reply"],
   ["audio", "reply", "caller"],
+  ["reply", "caller", "audio"],
+  ["reply", "audio", "caller"],
 ])("Gemini can reciprocate before local release with %s → %s → %s", (...order) => {
-  let ended = 0;
-  const call = new SpokenFarewell(() => ended++);
-  call.hear("user", "What time is it?");
-  call.hear("assistant", "It's noon.");
-  call.completeOutput();
-  for (const event of order) {
-    if (event === "caller") call.hear("user", "Bye.");
-    if (event === "audio") call.resumeOutput();
-    if (event === "reply") call.hear("assistant", "Goodbye!");
+  for (const [question, answer, closing] of [
+    ["What time is it?", "It's noon.", "Bye."],
+    ["Play my playlist.", "Anything else?", "No, thanks."],
+  ] as const) {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", question);
+    call.hear("assistant", answer);
+    call.completeOutput();
+    for (const event of order) {
+      if (event === "caller") call.hear("user", closing);
+      if (event === "audio") call.resumeOutput();
+      if (event === "reply") call.hear("assistant", "Goodbye!");
+    }
+    call.completeTurn();
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(1);
   }
-  call.completeTurn();
-  jest.advanceTimersByTime(2000);
-  expect(ended).toBe(1);
 });
 
 test("a backchannel cannot turn a quoted goodbye into a caller signoff", () => {
