@@ -15,9 +15,10 @@ test("requests only a coarse weather area and returns timestamped conditions wit
     return response(current);
   };
   const center = { latitude: 12.30123, longitude: -4.60045 };
-  expect(await fetchLocalWeather(center, fetcher)).toBe(
-    `Open-Meteo current conditions at ${new Date(time * 1000).toISOString()}: 17 °C (feels like 16 °C), light rain.`,
-  );
+  expect(await fetchLocalWeather(center, fetcher)).toEqual({
+    observedAt: time * 1000,
+    brief: `Open-Meteo current conditions at ${new Date(time * 1000).toISOString()}: 17 °C (feels like 16 °C), light rain.`,
+  });
   expect(
     await fetchLocalWeather(center, async () => response({ ...current, time: time - 7200 })),
   ).toBeUndefined();

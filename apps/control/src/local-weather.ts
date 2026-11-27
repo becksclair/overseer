@@ -32,11 +32,17 @@ const conditions: Record<number, string> = {
   99: "thunderstorms with heavy hail",
 };
 
+export type WeatherObservation = { brief: string; observedAt: number };
+
+export function isCurrentObservation(observedAt: number, now = Date.now()) {
+  return Math.abs(now - observedAt) <= 60 * 60_000;
+}
+
 /** Current model estimate for a coarse area. The summary contains no coordinates. */
 export async function fetchLocalWeather(
   center: Coordinates,
   fetcher: (url: URL, options: RequestInit) => Promise<Response> = fetch,
-): Promise<string | undefined> {
+): Promise<WeatherObservation | undefined> {
   if (!isCoordinates(center)) return;
   const url = new URL("https://api.open-meteo.com/v1/forecast");
   url.search = new URLSearchParams({
@@ -60,9 +66,12 @@ export async function fetchLocalWeather(
     )
       return;
     const time = current.time * 1_000;
-    if (Math.abs(Date.now() - time) > 60 * 60_000) return;
+    if (!isCurrentObservation(time)) return;
     const condition = conditions[current.weather_code];
-    return `Open-Meteo current conditions at ${new Date(time).toISOString()}: ${current.temperature_2m} °C (feels like ${current.apparent_temperature} °C)${condition ? ", " + condition : ""}.`;
+    return {
+      observedAt: time,
+      brief: `Open-Meteo current conditions at ${new Date(time).toISOString()}: ${current.temperature_2m} °C (feels like ${current.apparent_temperature} °C)${condition ? ", " + condition : ""}.`,
+    };
   } catch {
     // Weather enrichment is best effort. Network errors can include the request coordinates.
     return;
