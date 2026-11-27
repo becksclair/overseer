@@ -1,11 +1,4 @@
-import {
-  Capacitor,
-  registerPlugin,
-  SystemBars,
-  SystemBarsStyle,
-  SystemBarType,
-  type PluginListenerHandle,
-} from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -2954,10 +2947,6 @@ void Native.addListener("foregroundReady", (event) => {
 
 if (initialEnrollment) {
   document.documentElement.setAttribute("data-launch-pending", "");
-  // The sky behind the status bar is dark in both themes.
-  void SystemBars.setStyle({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Dark }).catch(
-    showError,
-  );
   void initialEnrollment.then(displayApp).catch((error) => {
     showError(error);
     finishInitialScreen();

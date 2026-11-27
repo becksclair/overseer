@@ -11,7 +11,6 @@ import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.splashscreen.SplashScreen;
-import androidx.core.splashscreen.SplashScreenViewProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
@@ -54,7 +53,11 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
-        splash.setOnExitAnimationListener(SplashScreenViewProvider::remove);
+        splash.setOnExitAnimationListener(provider -> {
+            provider.remove();
+            // Android 12 reapplies the activity theme immediately before this callback.
+            applySystemAppearance();
+        });
         if (bridge != null) {
             bridge.getWebView().setForeground(getDrawable(R.drawable.launch_window));
             ChatAssetClient.install(bridge);
@@ -84,7 +87,6 @@ public class MainActivity extends BridgeActivity {
         if (pageReady) return;
         pageReady = true;
         if (bridge != null) bridge.getWebView().setForeground(null);
-        getWindow().setBackgroundDrawableResource(R.color.overseer_canvas);
         applySystemAppearance();
     }
 
@@ -98,9 +100,10 @@ public class MainActivity extends BridgeActivity {
         int canvas = getColor(R.color.overseer_canvas);
         if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
         Window window = getWindow();
+        int plum = getColor(R.color.overseer_header);
+        window.getDecorView().setBackgroundColor(pageReady ? canvas : plum);
         // Android 15+ draws the WebView behind the transparent system bars.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            int plum = getColor(R.color.overseer_header);
             int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
             window.setStatusBarColor(plum);
             window.setNavigationBarColor(pageReady ? appNavigation : plum);
