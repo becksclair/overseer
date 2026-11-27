@@ -177,6 +177,6 @@ async function publish(tag: string) {
 
 if (import.meta.main) {
   const [tag, ...extra] = process.argv.slice(2);
-  if (!tag || extra.length) throw new Error("Usage: bun run scripts/publish-release.ts vX.Y.Z");
+  if (!tag || extra.length) throw new Error("Usage: bun run release:publish vX.Y.Z");
   await publish(tag);
 }

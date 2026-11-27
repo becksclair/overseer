@@ -4,7 +4,7 @@ The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and u
 
 ## Choose the version
 
-Review the changes since the last release published to Vesper. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
+Read the `tag` in Vesper’s [stable release record](https://vesper.example.ts.net/overseer/updates/stable/release.json). Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
 
 | Bump  | When to use it                                                                                                            | Example starting from `0.1.26` |
 | ----- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
@@ -15,7 +15,7 @@ Review the changes since the last release published to Vesper. Both platforms us
 ## Publish a version
 
 1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
-2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. The Android SDK and the repository's pinned mise tools must be available.
+2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
 3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
 
 ```sh
@@ -26,7 +26,9 @@ The command builds both clients and checks the signed APK's package and version.
 
 ## First installation and verification
 
-Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify both installed versions, existing enrollment and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
+Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json` and the APK from `url` in `stable/android.json`. Extract the app from the ZIP before installing it.
+
+On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify both installed versions, existing enrollment and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
 
 On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
 
