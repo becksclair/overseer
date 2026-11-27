@@ -47,7 +47,6 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     private static MainActivity foreground;
     private static AlertDialog updatePrompt;
     private static boolean checking;
-    private static int committed = -1;
     private static boolean systemInstallerOpen;
     private static final Runnable CHECK = ReleaseUpdates::check;
 
@@ -63,7 +62,25 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (updatePrompt != null) updatePrompt.dismiss();
     }
 
-    static boolean installInProgress() { return committed != -1 || systemInstallerOpen; }
+    static boolean installInProgress(Context context) {
+        if (systemInstallerOpen) return true;
+        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+        for (PackageInstaller.SessionInfo info : installer.getMySessions()) {
+            if (context.getPackageName().equals(info.getAppPackageName()) && sealed(installer, info)) return true;
+        }
+        return false;
+    }
+
+    private static boolean sealed(PackageInstaller installer, PackageInstaller.SessionInfo info) {
+        if (Build.VERSION.SDK_INT >= 26) return info.isSealed();
+        // Android 7 permits getNames() only on uncommitted sessions.
+        try (PackageInstaller.Session session = installer.openSession(info.getSessionId())) {
+            session.getNames();
+            return false;
+        } catch (SecurityException | IOException unavailable) {
+            return installer.getSessionInfo(info.getSessionId()) != null;
+        }
+    }
 
     private static void schedule(long delay) {
         MAIN.removeCallbacks(CHECK);
@@ -71,7 +88,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     }
 
     private static void check() {
-        if (foreground == null || checking || installInProgress() || updatePrompt != null) return;
+        if (foreground == null || checking || installInProgress(foreground) || updatePrompt != null) return;
         long snooze = foreground.getSharedPreferences("release-updates", 0)
             .getLong("remind-after", 0) - System.currentTimeMillis();
         if (snooze > 0) {
@@ -285,11 +302,9 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             Intent callback = new Intent(context, ReleaseUpdates.class);
             int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
             PendingIntent status = PendingIntent.getBroadcast(context, id, callback, flags);
-            committed = id;
             session.commit(status.getIntentSender());
             Log.i(LOG, "Committed verified update session " + id);
         } catch (Exception e) {
-            committed = -1;
             installer.abandonSession(id);
             Log.w(LOG, "Could not commit update", e);
             schedule(60_000);
@@ -302,15 +317,12 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (foreground != null && !CallAudioPlugin.callInProgress() && confirm != null) {
-                committed = id;
                 foreground.startActivity(confirm);
             } else {
                 context.getPackageManager().getPackageInstaller().abandonSession(id);
-                if (committed == id) committed = -1;
             }
             return;
         }
-        if (committed == id) committed = -1;
         Log.i(LOG, "PackageInstaller status " + status + " for session " + id);
         if (status != PackageInstaller.STATUS_SUCCESS && foreground != null)
             Toast.makeText(foreground, "Overseer update was not installed", Toast.LENGTH_SHORT).show();

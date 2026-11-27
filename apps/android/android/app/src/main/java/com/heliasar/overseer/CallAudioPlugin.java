@@ -60,7 +60,7 @@ public final class CallAudioPlugin extends Plugin {
 
     @PluginMethod public void start(PluginCall call) {
         main.post(() -> {
-            if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress()) {
+            if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
                 call.reject("Overseer is installing an update");
                 return;
             }

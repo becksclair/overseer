@@ -87,7 +87,12 @@ async function build(identity: AndroidReleaseIdentity) {
     .cwd(root)
     .env({ ...process.env, OVERSEER_ANDROID_SIGNING_PROPERTIES: properties });
 
-  const apk = join(root, "apps/android/android/app/build/outputs/apk/release/app-release.apk");
+  const apkName = `Overseer-${versionName}.apk`;
+  const apk = join(files, apkName);
+  await copyFile(
+    join(root, "apps/android/android/app/build/outputs/apk/release/app-release.apk"),
+    apk,
+  );
   const certificates = (
     await $`mise exec -- ${tool("apksigner")} verify --print-certs ${apk}`.cwd(root).quiet()
   ).text();
@@ -100,9 +105,7 @@ async function build(identity: AndroidReleaseIdentity) {
   )
     throw new Error("APK package or version differs from the tagged release");
   const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
-  const apkName = `Overseer-${versionName}.apk`;
   await copyFile(join(mac, zipName), join(files, zipName));
-  await copyFile(apk, join(files, apkName));
 
   const record: ReleaseRecord = {
     tag: releaseTag,
