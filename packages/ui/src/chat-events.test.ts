@@ -22,17 +22,22 @@ function event(type: EventEnvelope["type"], payload: unknown, id = type as strin
 test("projects Kate's inline display once while preserving the separate spoken final", () => {
   const asset = { id: "chart", title: "Chart", kind: "html", mime: "text/html" } as const;
   const events = [
+    event("TaskAccepted", { title: "Show the chart" }),
     event("TaskDisplay", { text: "By month", assets: [asset] }),
-    event("AssistantTurnFinal", { text: "Sales rose.", turnId: "turn", displayed: true }),
+    {
+      ...event("AssistantTurnFinal", { text: "Sales rose.", turnId: "turn", displayed: true }),
+      taskId: undefined,
+    },
     event("TaskCompleted", { summary: "Sales rose." }),
   ];
   const feed = createChatProjection();
   const rows = events.flatMap(feed.rows);
   expect(rows.map(({ role, text }) => [role, text])).toEqual([
+    ["activity", "Started working"],
     ["assistant", "By month"],
     ["activity", "Completed"],
   ]);
-  expect(rows[0]?.assets).toEqual([asset]);
+  expect(rows[1]?.assets).toEqual([asset]);
   feed.clear();
   expect(events.flatMap(feed.rows)).toEqual(rows);
 });
@@ -43,10 +48,38 @@ test("preserves independent completion text and suppresses accumulated replies a
     ["Final outcome", "Final outcome"],
   ]) {
     const feed = createChatProjection();
+    feed.rows(event("TaskAccepted", { title: "Investigate" }));
     for (const text of ["First", "Second"])
-      feed.rows(event("AssistantTurnFinal", { text, turnId: text }, text));
+      feed.rows({
+        ...event("AssistantTurnFinal", { text, turnId: text }, text),
+        taskId: undefined,
+      });
     expect(feed.rows(event("TaskCompleted", { summary }))[0]?.text).toBe(expected);
   }
+});
+
+test("associates taskless operator replies only with the current task", () => {
+  const feed = createChatProjection();
+  const reply = {
+    ...event("AssistantTurnFinal", { text: "Done", turnId: "turn" }),
+    taskId: undefined,
+  };
+  const accept = event("TaskAccepted", { title: "Investigate" });
+  feed.rows(accept);
+  expect(feed.rows({ ...reply, source: "openai" })[0]?.taskId).toBeUndefined();
+  expect(feed.rows(reply)[0]?.taskId).toBe("task");
+  for (const terminal of [
+    event("TaskCompleted", { summary: "Done" }),
+    event("TaskCancelled", { reason: "Stopped" }),
+    event("TaskFailed", { code: "operator_failed", message: "Failed", retryable: false }),
+  ]) {
+    feed.rows(accept);
+    feed.rows(terminal);
+    expect(feed.rows(reply)[0]?.taskId).toBeUndefined();
+  }
+  feed.rows(accept);
+  feed.clear();
+  expect(feed.rows(reply)[0]?.taskId).toBeUndefined();
 });
 
 test("running work and its final details update the same row during replay", () => {

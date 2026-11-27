@@ -3,10 +3,13 @@ import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
+  let activeTaskId: string | undefined;
   const replies = new Map<string, string[]>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
-  function stopWatchingChildren(taskId?: string): ChatTimelineRow[] {
+  function finishTask(taskId?: string): ChatTimelineRow[] {
     if (!taskId) return [];
+    if (activeTaskId === taskId) activeTaskId = undefined;
+    replies.delete(taskId);
     const children = activeChildren.get(taskId);
     activeChildren.delete(taskId);
     const final: ChatTimelineRow[] = [];
@@ -20,19 +23,22 @@ export function createChatProjection() {
     switch (event.type) {
       case "UserTurnFinal":
         return [{ ...key, role: "user", text: event.payload.text }];
-      case "AssistantTurnFinal":
-        if (event.taskId) {
-          const parts = replies.get(event.taskId);
+      case "AssistantTurnFinal": {
+        const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
+        if (taskId) {
+          const parts = replies.get(taskId);
           if (parts) parts.push(event.payload.text);
-          else replies.set(event.taskId, [event.payload.text]);
+          else replies.set(taskId, [event.payload.text]);
         }
         if (event.payload.displayed) return [];
-        return [{ ...key, role: "assistant", text: event.payload.text }];
+        return [{ ...key, taskId, role: "assistant", text: event.payload.text }];
+      }
       case "TaskDisplay":
         return [
           { ...key, role: "assistant", text: event.payload.text, assets: event.payload.assets },
         ];
       case "TaskAccepted": {
+        activeTaskId = event.taskId;
         const submission = event.payload.submission;
         const accepted = activity("Started working");
         if (!submission || (!submission.text && !submission.attachments.length)) return [accepted];
@@ -89,24 +95,18 @@ export function createChatProjection() {
         return [{ ...key, role: "assistant", text: event.payload.prompt }];
       case "TaskCompleted": {
         const reply = event.taskId ? replies.get(event.taskId) : undefined;
-        if (event.taskId) replies.delete(event.taskId);
         const summary = event.payload.summary;
         const completion: ChatTimelineRow =
           summary && !reply?.includes(summary) && summary !== reply?.join("\n\n")
             ? { ...key, role: "assistant", text: summary }
             : activity("Completed");
-        return [...stopWatchingChildren(event.taskId), completion];
+        return [...finishTask(event.taskId), completion];
       }
       case "TaskCancelled":
-        if (event.taskId) replies.delete(event.taskId);
-        return [
-          ...stopWatchingChildren(event.taskId),
-          activity(event.payload.reason || "Cancelled"),
-        ];
+        return [...finishTask(event.taskId), activity(event.payload.reason || "Cancelled")];
       case "TaskFailed":
-        if (event.taskId) replies.delete(event.taskId);
         return [
-          ...stopWatchingChildren(event.taskId),
+          ...finishTask(event.taskId),
           { ...key, role: "error", text: event.payload.message },
         ];
       case "SessionError":
@@ -119,6 +119,7 @@ export function createChatProjection() {
   return {
     rows,
     clear() {
+      activeTaskId = undefined;
       replies.clear();
       activeChildren.clear();
     },
