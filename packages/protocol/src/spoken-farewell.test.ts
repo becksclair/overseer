@@ -175,15 +175,21 @@ test("a punctuated courtesy and its late signoff retain the reciprocal goodbye",
   expect(ended).toBe(1);
 });
 
-test("a fresh spoken reply can reciprocate before Gemini releases the retained turn", () => {
+test.each([
+  ["caller", "audio", "reply"],
+  ["audio", "caller", "reply"],
+  ["audio", "reply", "caller"],
+])("Gemini can reciprocate before local release with %s → %s → %s", (...order) => {
   let ended = 0;
   const call = new SpokenFarewell(() => ended++);
   call.hear("user", "What time is it?");
   call.hear("assistant", "It's noon.");
   call.completeOutput();
-  call.hear("user", "Bye.");
-  call.resumeOutput();
-  call.hear("assistant", "Goodbye!");
+  for (const event of order) {
+    if (event === "caller") call.hear("user", "Bye.");
+    if (event === "audio") call.resumeOutput();
+    if (event === "reply") call.hear("assistant", "Goodbye!");
+  }
   call.completeTurn();
   jest.advanceTimersByTime(2000);
   expect(ended).toBe(1);

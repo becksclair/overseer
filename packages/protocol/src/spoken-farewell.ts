@@ -39,7 +39,7 @@ function closingKind(text: string): "signoff" | "courtesy" | undefined {
 export class SpokenFarewell {
   #caller = "";
   #reply = "";
-  #turnPhase: "open" | "settling" | "awaiting-release" | "released" = "open";
+  #turnPhase: "open" | "settling" | "awaiting-release" | "awaiting-caller" | "released" = "open";
   #replyEndMs?: number;
   #lastInput = 0;
   #lastOutput = 0;
@@ -59,6 +59,7 @@ export class SpokenFarewell {
   }
 
   completeTurn() {
+    if (this.#turnPhase === "awaiting-caller") return;
     this.#turnPhase = this.#reply ? "released" : "open";
   }
 
@@ -68,6 +69,10 @@ export class SpokenFarewell {
 
   resumeOutput() {
     if (this.#turnPhase === "awaiting-release") this.#turnPhase = "open";
+    else if (this.#canStartDuringSettle()) {
+      this.#startTurn();
+      this.#turnPhase = "awaiting-caller";
+    }
   }
 
   /** GPT-Live supplies the caller's audio start or the assistant's audio end, in session time. */
@@ -86,14 +91,10 @@ export class SpokenFarewell {
         sentenceEnded.test(this.#reply);
       // Gemini holds a completed turn briefly for late transcripts. Keep a new
       // caller utterance, but only the next turn can supply its reciprocal goodbye.
-      const duringSettle =
-        this.#turnPhase === "settling" &&
-        !this.#pending &&
-        sentenceEnded.test(this.#caller) &&
-        sentenceEnded.test(this.#reply) &&
-        !quotedSpeech.test(this.#caller) &&
-        !(closingKind(this.#caller) === "courtesy" && this.#hasGoodbyeReply());
-      if (
+      const duringSettle = this.#canStartDuringSettle();
+      if (this.#turnPhase === "awaiting-caller") {
+        if (hasWords) this.#turnPhase = "open";
+      } else if (
         hasWords &&
         this.#reply &&
         (this.#turnPhase === "released" ||
@@ -101,10 +102,8 @@ export class SpokenFarewell {
           followsReply ||
           now - this.#lastInput > 1600)
       ) {
-        const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
-        this.reset();
+        this.#startTurn();
         if (duringSettle) this.#turnPhase = "awaiting-release";
-        this.#answeredWrapUp = wrapUp;
       }
       if (hasWords) this.#lastInput = now;
       // Keep the beginning rather than the tail: a long quotation is still a quotation.
@@ -117,7 +116,11 @@ export class SpokenFarewell {
       this.#pending =
         this.#caller.length <= 512 && (closingKind(this.#caller) === "signoff" || decline);
     } else {
-      if (!this.#caller || this.#turnPhase === "awaiting-release") return;
+      if (
+        (!this.#caller && this.#turnPhase !== "awaiting-caller") ||
+        this.#turnPhase === "awaiting-release"
+      )
+        return;
       this.#lastOutput = now;
       this.#reply = (this.#reply + delta).slice(-512);
       if (typeof audioTimeMs === "number") this.#replyEndMs = audioTimeMs;
@@ -129,6 +132,23 @@ export class SpokenFarewell {
 
   #hasGoodbyeReply() {
     return goodbyeInReply.test(this.#reply) && !this.#reply.includes("?");
+  }
+
+  #canStartDuringSettle() {
+    return (
+      this.#turnPhase === "settling" &&
+      !this.#pending &&
+      sentenceEnded.test(this.#caller) &&
+      sentenceEnded.test(this.#reply) &&
+      !quotedSpeech.test(this.#caller) &&
+      !(closingKind(this.#caller) === "courtesy" && this.#hasGoodbyeReply())
+    );
+  }
+
+  #startTurn() {
+    const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
+    this.reset();
+    this.#answeredWrapUp = wrapUp;
   }
 
   #finishWhenQuiet() {
