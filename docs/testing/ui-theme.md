@@ -37,7 +37,7 @@ The theme tests match the native launch colors to the shared web canvas and chec
 - session cards and native Reset/deletion confirmations preserve visible keyboard focus, while destructive and retry states remain distinguishable;
 - desktop reflows cleanly down to its 420 px native minimum without resizing the 260 px orb, and Android remains usable at 360 px including safe-area padding;
 - the text drawer exposes only its grip while closed, places content directly below balanced grip padding, and keeps composer actions bottom-aligned with touch-sized hit targets;
-- Inter medium applies to application copy and every shared menu, select, and confirmation surface;
+- body copy uses regular weight and controls use medium weight in the platform font (DM Sans on Android, the Apple system font on macOS, and Inter on other desktop platforms);
 - every enhanced select remains keyboard operable, exposes the correct accessible name, and opens when its wrapping label is activated;
 - the Devices panel keeps its QR clear, its list scrollable, and destructive confirmation keyboard- and touch-operable at 520 × 720 and 420 × 600;
 - desktop, floating-window, and Android orb border/shadow treatments remain visually identical;

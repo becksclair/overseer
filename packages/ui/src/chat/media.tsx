@@ -32,8 +32,11 @@ function Viewer({
         close();
       }}
       onClick={(event) => {
+        // Portal events still bubble through the Markdown link that owns this preview.
+        event.stopPropagation();
         if (event.target === ref.current) close();
       }}
+      onAuxClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => onKey?.(event.key)}
     >
       <header>
@@ -62,6 +65,8 @@ export function PreviewableImage({ url, title, onError }: PreviewImage & { onErr
         className="chat-image-button"
         aria-label={`Expand ${title}`}
         onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
           const button = event.currentTarget;
           const images = [
             ...(button

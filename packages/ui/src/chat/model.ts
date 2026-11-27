@@ -79,6 +79,7 @@ export function groupRows(rows: readonly IdentifiedRow[]): FeedItem[] {
 }
 
 export function mediaKind(source: string): ChatAsset["kind"] | undefined {
+  if (!/^https:\/\//i.test(source)) return;
   const path = source.split(/[?#]/, 1)[0] ?? "";
   if (/\.(avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(path)) return "image";
   if (/\.(aac|aiff?|flac|m4a|midi?|mp3|oga|ogg|opus|wav)$/i.test(path)) return "audio";

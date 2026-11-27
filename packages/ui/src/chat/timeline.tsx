@@ -50,11 +50,25 @@ const Message = memo(function Message({
   );
 });
 
-function WorkEntry({ row, options }: { row: IdentifiedRow; options: ChatTimelineOptions }) {
+function WorkEntry({
+  row,
+  options,
+  onToggle,
+}: {
+  row: IdentifiedRow;
+  options: ChatTimelineOptions;
+  onToggle?: (open: boolean) => void;
+}) {
   const [open, setOpen] = useState(false);
   if (!row.detail) return row.text;
   return (
-    <details className="chat-work-detail" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details
+      className="chat-work-detail"
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+        onToggle?.(event.currentTarget.open);
+      }}
+    >
       <summary>
         <ChevronRight />
         {row.text}
@@ -69,6 +83,33 @@ function WorkEntry({ row, options }: { row: IdentifiedRow; options: ChatTimeline
             <code>{row.detail.text}</code>
           </pre>
         ))}
+    </details>
+  );
+}
+
+function WorkGroup({ rows, options }: { rows: IdentifiedRow[]; options: ChatTimelineOptions }) {
+  const [expanded, setExpanded] = useState(false);
+  const single = rows.length === 1;
+  return (
+    <details
+      className="chat-work"
+      data-single={single || undefined}
+      open={single || expanded}
+      onToggle={(event) => {
+        if (!single && event.target === event.currentTarget) setExpanded(event.currentTarget.open);
+      }}
+    >
+      <summary hidden={single}>
+        <ChevronRight />
+        Work · {rows.length} updates
+      </summary>
+      <ul>
+        {rows.map((row) => (
+          <li key={row.id}>
+            <WorkEntry row={row} options={options} onToggle={single ? setExpanded : undefined} />
+          </li>
+        ))}
+      </ul>
     </details>
   );
 }
@@ -137,24 +178,8 @@ function Feed({
               copy={preferences.copy}
               timestamps={preferences.timestamps}
             />
-          ) : item.rows.length === 1 ? (
-            <div key={item.rows[0]!.id} className="chat-work">
-              <WorkEntry row={item.rows[0]!} options={options} />
-            </div>
           ) : (
-            <details key={item.rows[0]!.id} className="chat-work">
-              <summary>
-                <ChevronRight />
-                Work · {item.rows.length} updates
-              </summary>
-              <ul>
-                {item.rows.map((row) => (
-                  <li key={row.id}>
-                    <WorkEntry row={row} options={options} />
-                  </li>
-                ))}
-              </ul>
-            </details>
+            <WorkGroup key={item.rows[0]!.id} rows={item.rows} options={options} />
           ),
         )}
         {thinking && preferences.thinking && (

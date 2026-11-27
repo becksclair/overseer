@@ -141,6 +141,13 @@ test("preserves media links, formatted labels, code and mailto while decorating 
   expect(html).toContain(`<code>${url}</code>`);
 });
 
+test("keeps HTTP media links navigable and embeds HTTPS media", () => {
+  const html = render("[photo](http://example.org/image.png) [clip](https://example.org/clip.mp4)");
+  expect(html).toContain('href="http://example.org/image.png"');
+  expect(html).not.toContain("chat-media--image");
+  expect(html).toContain("chat-media--video");
+});
+
 test("preview-capable links request metadata only on interaction and never mark a lookalike host", () => {
   const item = "https://github.com/acme/repo/pull/15";
   const text = `[**the *fix***](${item}) [![image](https://example.org/a.png)](${item}) https://github.com.invalid/acme/repo/pull/15 https://github.com/acme/repo/pull/123oops`;

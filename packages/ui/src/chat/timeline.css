@@ -377,6 +377,9 @@
 .chat-work summary::-webkit-details-marker {
   display: none;
 }
+.chat-work > summary[hidden] {
+  display: none;
+}
 .chat-work summary svg {
   flex: none;
   width: 0.8rem;
@@ -396,14 +399,20 @@
 }
 .chat-work ul {
   list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.chat-work:not([data-single]) > ul {
   border-inline-start: 1px solid var(--t3-border);
   margin: 0.35rem 0 0.15rem 0.4rem;
   padding: 0 0 0 0.7rem;
 }
 .chat-work li {
-  padding: 0.16rem 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+.chat-work:not([data-single]) > ul > li {
+  padding: 0.16rem 0;
 }
 .chat-viewer {
   box-sizing: border-box;
