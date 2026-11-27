@@ -36,6 +36,11 @@ public final class CallAudioPlugin extends Plugin {
         CallAudioPlugin owner = current;
         return owner != null && owner.service != null;
     }
+    static boolean callInProgress() {
+        CallAudioPlugin owner = current;
+        return owner != null && (owner.callId != null || owner.awaitingRendererStop != null);
+    }
+
     static boolean owns(VoiceCallService service) { return current != null && current.service == service; }
 
     static boolean ownsCall(String id) {
@@ -55,6 +60,10 @@ public final class CallAudioPlugin extends Plugin {
 
     @PluginMethod public void start(PluginCall call) {
         main.post(() -> {
+            if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
+                call.reject("Overseer is installing an update");
+                return;
+            }
             String id = call.getString("id");
             if (id == null || id.isBlank() || callId != null || awaitingRendererStop != null ||
                 !getActivity().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {

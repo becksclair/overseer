@@ -163,6 +163,25 @@ let pendingQuestion:
   | undefined;
 let questionSubmitting = false;
 let running = false;
+let callGeneration = 0;
+const updateButton = element<HTMLButtonElement>("#release-update");
+let updateState: import("./mac-release-updater.ts").MacUpdateState | undefined;
+function renderUpdateButton() {
+  if (!updateState) return;
+  const labels = {
+    checking: "Checking for updates…",
+    current: "Up to date · Check again",
+    downloading: "Downloading update…",
+    ready: running ? "Update ready after call" : "Restart to update",
+    failed: "Update check failed · Retry",
+  };
+  updateButton.hidden = false;
+  updateButton.textContent = labels[updateState];
+  updateButton.disabled =
+    updateState === "checking" ||
+    updateState === "downloading" ||
+    (updateState === "ready" && running);
+}
 let bubbleRestoreFailure: Error | undefined;
 let activity: VoiceOrbActivity = "idle";
 let peer: RTCPeerConnection | undefined;
@@ -174,7 +193,7 @@ let micAnalyser: AnalyserNode | undefined;
 let outputAnalyser: AnalyserNode | undefined;
 let geminiCapture: AudioWorkletNode | undefined;
 let voiceProvider: "openai" | "gemini" = "openai";
-let controlReconnectTask: Promise<void> | undefined;
+let reconnectingCall: number | undefined;
 const MAX_GEMINI_AUDIO_IPC_IN_FLIGHT = 4;
 const geminiAudioGate = new GenerationInFlightGate(MAX_GEMINI_AUDIO_IPC_IN_FLIGHT);
 const geminiPlayback = new PcmPlaybackTimeline();
@@ -1228,16 +1247,21 @@ window.overseer.control.onStatus(() => {
   void refreshServiceStatus();
   if (!running) return;
   setVoiceStatus("Control disconnected");
-  if (voiceProvider === "gemini" && !controlReconnectTask) {
+  if (voiceProvider === "gemini" && reconnectingCall !== callGeneration) {
+    const call = callGeneration;
+    reconnectingCall = call;
     identity = undefined;
-    controlReconnectTask = startControl({ reconnect: true })
-      .then(() => setVoiceStatus("Voice connected"))
-      .catch(async (error) => {
+    void startControl({ reconnect: true })
+      .then(() => {
+        if (running && call === callGeneration) setVoiceStatus("Voice connected");
+      })
+      .catch((error) => {
+        if (!running || call !== callGeneration) return;
         showError(error);
-        await stopSession();
+        return queueSessionStop(call);
       })
       .finally(() => {
-        controlReconnectTask = undefined;
+        if (reconnectingCall === call) reconnectingCall = undefined;
       });
   }
 });
@@ -1270,11 +1294,11 @@ window.overseer.gemini.onEvent((raw) => {
       setActivity("listening");
     } else if (event.type === "closed") {
       showError(new Error(event.reason ?? "Gemini voice disconnected"));
-      void stopSession().catch(showError);
+      queueSessionStop();
     }
   } catch (error) {
     showError(error instanceof Error ? error : new Error("Received an invalid Gemini host event"));
-    void stopSession().catch(showError);
+    queueSessionStop();
   }
 });
 
@@ -1723,6 +1747,7 @@ async function stopSession() {
     sessionLibraryStatus.textContent =
       error instanceof Error ? error.message : "Unable to refresh sessions";
   });
+  renderUpdateButton();
   if (bubbleExitError) throw bubbleExitError;
   if (endCallError) throw endCallError;
 }
@@ -1733,12 +1758,23 @@ function showError(error: unknown) {
   setVoiceStatus("Needs attention");
 }
 
+function queueSessionStop(call = callGeneration) {
+  lifecycleTask = lifecycleTask
+    .then(() => {
+      if (running && call === callGeneration) return stopSession();
+    })
+    .catch(showError);
+  return lifecycleTask;
+}
+
 async function toggleSession() {
   if (running) {
     await stopSession();
     return;
   }
   running = true;
+  callGeneration += 1;
+  renderUpdateButton();
   renderSessionCatalog();
   startButton.textContent = "End voice";
   setVoiceStatus("Connecting…");
@@ -1771,8 +1807,24 @@ startButton.addEventListener("click", () => {
   lifecycleTask = lifecycleTask.then(toggleSession).catch(showError);
 });
 
+window.overseer.updates.onState((state) => {
+  updateState = state;
+  renderUpdateButton();
+});
+updateButton.addEventListener("click", () => {
+  if (updateState !== "ready") {
+    window.overseer.updates.check();
+    return;
+  }
+  lifecycleTask = lifecycleTask
+    .then(() => {
+      if (!running) window.overseer.updates.restart();
+    })
+    .catch(showError);
+});
+
 window.overseer.bubble.onEndRequest(() => {
-  if (running) lifecycleTask = lifecycleTask.then(stopSession).catch(showError);
+  if (running) queueSessionStop();
 });
 
 newSessionButton.addEventListener("click", () => {

@@ -1,6 +1,6 @@
 {
   "name": "overseer",
-  "version": "0.1.22",
+  "version": "0.1.26",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -10,6 +10,7 @@
   "scripts": {
     "build": "bun run --filter '*' build",
     "release:mac": "bun run scripts/build-mac-app.ts",
+    "release:publish": "mkdir -p dist && lockf -k -t 0 dist/.publish.lock bun run scripts/publish-release.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test",
     "test": "bun test scripts spikes apps packages vendor",
     "format": "oxfmt -c .oxfmtrc.json .",

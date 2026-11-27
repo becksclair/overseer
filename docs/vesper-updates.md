@@ -1,0 +1,35 @@
+# Publishing Overseer to Vesper
+
+The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and update feeds under its tailnet HTTPS path `/overseer/updates/`. The SSH account for `vesper` needs write access to `/srv/overseer-updates`. The static server needs read access to the directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
+
+## Choose the version
+
+Read the `tag` in Vesper’s [stable release record](https://vesper.example.ts.net/overseer/updates/stable/release.json). Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
+
+| Bump  | When to use it                                                                                                            | Example starting from `0.1.26` |
+| ----- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Major | A substantial new capability, such as adding video calls to the voice client.                                             | `1.0.0`                        |
+| Minor | A smaller new feature, such as letting users rename a saved session.                                                      | `0.2.0`                        |
+| Patch | Bug fixes, dependency updates, maintenance, and small tweaks to existing behavior, such as correcting a microphone label. | `0.1.27`                       |
+
+## Publish a version
+
+1. Set `version` in the root `package.json` to the chosen `X.Y.Z`. Commit that change and tag the exact commit `vX.Y.Z`. The publisher checks that the tag, HEAD and package version agree and that the checkout is clean.
+2. On the configured Mac the publisher selects the dedicated `Overseer Personal Release` identity in `~/Library/Application Support/Overseer Release Signing/signing.keychain-db` and the owner-only `~/.config/overseer/releases/android-signing.properties`. Set `OVERSEER_MAC_SIGNING_IDENTITY` or `OVERSEER_ANDROID_SIGNING_PROPERTIES` to override those defaults. Keep both signing keys on the release Mac. Set `ANDROID_HOME` to the Android SDK and make the repository’s pinned mise tools available.
+3. From the repository root on Svartal, run the publisher with that tag. The configured shell supplies the pinned Bun, and the publisher invokes mise for the Android tools.
+
+```sh
+bun run release:publish vX.Y.Z
+```
+
+The command builds both clients and checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
+
+## First installation and verification
+
+Install `dist/releases/vX.Y.Z/mac/Overseer.app` and the signed APK in `dist/releases/vX.Y.Z/channel/` once to bootstrap the release clients. If the artifacts are absent locally, download the Mac ZIP from `releases[0].updateTo.url` in `stable/mac-arm64.json` and the APK from `url` in `stable/android.json`. Extract the app from the ZIP before installing it.
+
+On later publishes, let the installed clients discover the new version over Tailscale. End any active call before accepting installation. Verify both installed versions, existing enrollment and microphone access after relaunch. Installing the second version by hand skips the updater and cannot verify the release channel.
+
+On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
+
+The stable feeds are `stable/mac-arm64.json` on Apple silicon and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.

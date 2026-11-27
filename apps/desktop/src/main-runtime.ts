@@ -22,6 +22,7 @@ import {
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
 import { installCloseToTray } from "./desktop-window-lifecycle.ts";
+import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
@@ -394,7 +395,8 @@ function createWindow() {
       sandbox: true,
     },
   });
-  installCloseToTray(app, window);
+  const allowClose = installCloseToTray(app, window);
+  installMacReleaseUpdater(window, allowClose);
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(window.webContents.id, webContents?.id, permission, requestingOrigin),
   );
