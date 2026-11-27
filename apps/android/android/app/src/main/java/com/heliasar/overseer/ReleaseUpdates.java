@@ -75,10 +75,14 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (Build.VERSION.SDK_INT >= 26) return info.isSealed();
         // Android 7 permits getNames() only on uncommitted sessions.
         try (PackageInstaller.Session session = installer.openSession(info.getSessionId())) {
-            session.getNames();
-            return false;
+            try {
+                session.getNames();
+                return false;
+            } catch (SecurityException sealedOrGone) {
+                return installer.getSessionInfo(info.getSessionId()) != null;
+            }
         } catch (SecurityException | IOException unavailable) {
-            return installer.getSessionInfo(info.getSessionId()) != null;
+            return false;
         }
     }
 
