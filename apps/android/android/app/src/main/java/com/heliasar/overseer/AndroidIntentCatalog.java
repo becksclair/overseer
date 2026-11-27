@@ -106,12 +106,15 @@ final class AndroidIntentCatalog {
         candidates.sort(Comparator.comparingInt((Candidate c) -> relevance(c, terms)).reversed());
         var supported = new ArrayList<Candidate>();
         for (Candidate candidate : candidates) {
-            ResolveInfo match = pm.resolveActivity(candidate.template(), PackageManager.MATCH_DEFAULT_ONLY);
-            if (match == null) continue;
-            ActivityInfo target = match.activityInfo;
-            if (!target.exported || !candidate.app().equals(target.packageName) || (target.permission != null
-                    && context.checkSelfPermission(target.permission) != PackageManager.PERMISSION_GRANTED)) continue;
-            supported.add(candidate);
+            Intent template = candidate.template();
+            for (ResolveInfo match : pm.queryIntentActivities(template, PackageManager.MATCH_DEFAULT_ONLY)) {
+                ActivityInfo target = match.activityInfo;
+                if (!target.exported || !candidate.app().equals(target.packageName) || (target.permission != null
+                        && context.checkSelfPermission(target.permission) != PackageManager.PERMISSION_GRANTED)) continue;
+                template.setClassName(target.packageName, target.name);
+                supported.add(candidate);
+                break;
+            }
             if (supported.size() == MAX_RESULTS) break;
         }
         return supported;

@@ -8,11 +8,21 @@ import android.app.SearchManager;
 import android.content.Intent;
 import android.provider.MediaStore;
 import android.util.Xml;
+import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.StringReader;
 import java.util.Set;
 import org.junit.Test;
 
 public class AndroidIntentCatalogTest {
+    @Test
+    public void searchWithTwoMatchingActivitiesTargetsTheSelectedApp() {
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        String pkg = instrumentation.getContext().getPackageName();
+        var choices = AndroidIntentCatalog.find(instrumentation.getTargetContext(), pkg, "search");
+        var search = choices.stream().filter(candidate -> candidate.action().equals("search")).findFirst().orElseThrow();
+        assertEquals(pkg, search.intent("hello", null, null).getComponent().getPackageName());
+    }
+
     @Test
     public void discoverableLinksRequireTheSameActivityFilterAndConcreteHostAndPath() throws Exception {
         String filter = """
