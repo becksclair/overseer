@@ -12,6 +12,8 @@ export function CopyButton({ label, value }: { label: string; value: () => strin
   return (
     <button
       type="button"
+      className="chat-copy-button"
+      data-state={state}
       aria-label={description}
       title={description}
       onClick={async () => {
@@ -23,7 +25,9 @@ export function CopyButton({ label, value }: { label: string; value: () => strin
         }
       }}
     >
-      {state === "copied" ? <Check /> : <Copy />}
+      <span className="chat-copy-icon" aria-hidden="true">
+        {state === "copied" ? <Check /> : <Copy />}
+      </span>
       {state === "failed" && "Copy failed"}
     </button>
   );

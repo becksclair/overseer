@@ -340,7 +340,7 @@ select {
   border-radius: 1.5rem 1.5rem 0 0;
   background: var(--t3-thread-canvas);
   box-shadow: 0 -14px 48px var(--t3-drawer-shadow);
-  transition: height 220ms ease;
+  transition: height 260ms var(--t3-ease-drawer);
 }
 .chat-drawer[data-open="true"] {
   --drawer-handle-height: 1.38rem;
@@ -461,6 +461,20 @@ select {
   background: var(--t3-card);
   box-shadow: 0 8px 26px var(--t3-drawer-shadow);
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    transform 140ms var(--t3-ease-drawer),
+    box-shadow 180ms ease;
+}
+.jump-latest:not([hidden]) {
+  animation: desktop-float-in 180ms var(--t3-ease-drawer);
+}
+.jump-latest:hover {
+  background: var(--t3-card-alt);
+  transform: translateY(-1px);
+}
+.jump-latest:active {
+  transform: scale(0.94);
 }
 .jump-latest[hidden] {
   display: none;
@@ -489,6 +503,9 @@ select {
   border: 1px solid var(--t3-composer-border);
   border-radius: 1.65rem;
   padding: 0.2rem 0.22rem;
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms ease;
 }
 .task-form:focus-within {
   border-color: var(--t3-focus);
@@ -547,6 +564,14 @@ select {
   cursor: pointer;
   color: var(--t3-foreground);
   background: transparent;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 120ms ease,
+    opacity 140ms ease;
+}
+.icon-button:active:not(:disabled) {
+  transform: scale(0.93);
 }
 .icon-button span {
   display: grid;
@@ -592,6 +617,9 @@ select {
   color: var(--t3-foreground);
   background: var(--t3-card);
   font-size: 0.72rem;
+}
+.attachment-chip[data-entering="true"] {
+  animation: desktop-float-in 180ms var(--t3-ease-drawer);
 }
 .attachment-chip[data-state="failed"] {
   border-color: var(--t3-danger-border);
@@ -647,6 +675,7 @@ select {
   padding: 1rem;
   background: var(--t3-card);
   box-shadow: 0 18px 52px var(--t3-drawer-shadow);
+  animation: desktop-float-in 200ms var(--t3-ease-drawer);
 }
 .approval[data-visible="false"],
 .question[data-visible="false"] {
@@ -686,8 +715,8 @@ select {
   visibility: hidden;
   pointer-events: none;
   transition:
-    transform 180ms ease,
-    visibility 0s linear 180ms;
+    transform 240ms var(--t3-ease-drawer),
+    visibility 0s linear 240ms;
 }
 .session-library {
   left: 0;
@@ -1093,16 +1122,30 @@ select {
   }
 }
 
+@keyframes desktop-float-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .session-library,
   .settings-panel,
   .devices-panel,
   .chat-drawer,
-  .button.voice-toggle {
+  .button.voice-toggle,
+  .jump-latest,
+  .task-form,
+  .icon-button {
     transition: none;
   }
   .voice-stage::before,
-  .voice-stage::after {
+  .voice-stage::after,
+  .jump-latest:not([hidden]),
+  .attachment-chip[data-entering="true"],
+  .approval,
+  .question {
     animation: none;
   }
 }

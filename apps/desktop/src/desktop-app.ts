@@ -181,6 +181,8 @@ type ComposerAttachment = {
 };
 const composerAttachments = new Map<string, ComposerAttachment>();
 let attachmentRoots: Root[] = [];
+// renderAttachments rebuilds every chip; only chips not shown before animate in.
+let renderedAttachmentIds = new Set<string>();
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion:
   | {
@@ -803,6 +805,7 @@ function renderAttachments() {
     const chip = document.createElement("div");
     chip.className = "attachment-chip";
     chip.dataset.state = item.state;
+    if (!renderedAttachmentIds.has(item.uploadId)) chip.dataset.entering = "true";
     chip.title = item.error ?? item.filename;
     const icon = document.createElement("span");
     icon.className = "attachment-chip__icon";
@@ -835,6 +838,7 @@ function renderAttachments() {
     chip.append(icon, name, state, remove);
     attachmentList.append(chip);
   }
+  renderedAttachmentIds = new Set(composerAttachments.keys());
   attachmentList.hidden = composerAttachments.size === 0;
   updateComposerAvailability();
 }
