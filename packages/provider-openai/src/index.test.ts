@@ -424,6 +424,27 @@ describe("OpenAiLiveGateway", () => {
     expect(spoken[1]).toContain("CI is green.");
   });
 
+  test("state restated after a compaction is read when it is sent, not when it was queued", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Count the files";
+    live.reply("Let's seeee.");
+    for (const ratio of [0.92, 0.3])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    expect(live.appends("instructions")).toHaveLength(0);
+    live.state.activeTask = undefined;
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "overseer_b",
+      output: { status: "completed", summary: "There are 67 files." },
+    });
+    await Bun.sleep(80);
+    const [reseed] = live.appends("instructions");
+    expect(reseed?.content).toContain("No work is in progress.");
+    expect(reseed?.content).toContain("There are 67 files.");
+  });
+
   test("LiveContextMeter reports a compaction only for a large drop from near the limit", () => {
     const meter = new LiveContextMeter();
     const at = (ratio: unknown) =>
