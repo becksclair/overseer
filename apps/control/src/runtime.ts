@@ -3150,6 +3150,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const wantsComparison = /\b(better|worse|compare|before|after|diff(?:erence)?)\b/iu.test(
           question.question,
         );
+        const chronologicalSameEpoch = () =>
+          snapshots
+            .list(question.voiceSessionId)
+            .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch)
+            .toSorted((a, b) => {
+              const aParsed = Date.parse(a.capturedAt);
+              const bParsed = Date.parse(b.capturedAt);
+              const aTime = Number.isFinite(aParsed) ? aParsed : a.createdAt;
+              const bTime = Number.isFinite(bParsed) ? bParsed : b.createdAt;
+              return (
+                aTime - bTime ||
+                a.createdAt - b.createdAt ||
+                a.snapshotId.localeCompare(b.snapshotId)
+              );
+            });
         let chosen;
         // A spoken question is about the screen now, so it always adds a fresh capture and binds
         // strictly to the returned snapshotId and current desktop epoch.
@@ -3175,18 +3190,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             deliver("There is no active screen capture to look at right now.");
             return;
           }
-          const sameEpoch = snapshots
-            .list(question.voiceSessionId)
-            .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch);
+          const sameEpoch = chronologicalSameEpoch();
           const targetIndex = sameEpoch.findIndex(
             (entry) => entry.snapshotId === targetSnap.snapshotId,
           );
           const bounded = targetIndex >= 0 ? sameEpoch.slice(0, targetIndex + 1) : [targetSnap];
           chosen = wantsComparison && bounded.length >= 2 ? bounded : [targetSnap];
         } else {
-          const sameEpoch = snapshots
-            .list(question.voiceSessionId)
-            .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch);
+          const sameEpoch = chronologicalSameEpoch();
           if (sameEpoch.length === 0) {
             deliver("There is no active screen capture to look at right now.");
             return;
