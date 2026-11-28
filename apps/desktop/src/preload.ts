@@ -72,7 +72,8 @@ contextBridge.exposeInMainWorld("overseer", {
   settings: {
     operatorModel: (sessionId: string, choice?: unknown) =>
       ipcRenderer.invoke("session-operator-model", sessionId, choice),
-    capabilities: (search?: string) => ipcRenderer.invoke("settings-capabilities", search),
+    capabilities: (search?: string, includeFavorites?: boolean) =>
+      ipcRenderer.invoke("settings-capabilities", search, includeFavorites),
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),
     updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
   },

@@ -1474,11 +1474,13 @@ ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: un
         },
   ),
 );
-ipcMain.handle("settings-capabilities", (_event, search?: string) =>
-  controlHttpRequest(
-    "/v1/settings/capabilities" + (search ? `?search=${encodeURIComponent(search)}` : ""),
-  ),
-);
+ipcMain.handle("settings-capabilities", (_event, search?: string, includeFavorites?: boolean) => {
+  const params = new URLSearchParams();
+  if (search) params.set("search", search);
+  if (includeFavorites) params.set("includeFavorites", "1");
+  const query = params.toString();
+  return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
+});
 ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/defaults"));
 ipcMain.handle("settings-defaults-patch", (_event, body) =>
   controlHttpRequest("/v1/settings/defaults", {

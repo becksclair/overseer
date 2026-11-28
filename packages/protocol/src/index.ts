@@ -575,6 +575,7 @@ export const settingsCapabilitiesSchema = z
                       .object({
                         id: z.string().min(1).max(256),
                         label: z.string().min(1).max(256),
+                        favorite: z.literal(true).optional(),
                         options: z
                           .array(
                             z

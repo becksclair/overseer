@@ -32,27 +32,78 @@ function modelKey(instanceId: string, model: string) {
   return JSON.stringify([instanceId, model]);
 }
 
+function readCatalogPreference(name: string): Set<string> {
+  try {
+    const stored: unknown = JSON.parse(
+      localStorage.getItem("overseer.operatorCatalog." + name) ?? "[]",
+    );
+    return new Set(Array.isArray(stored) ? stored.filter((v) => typeof v === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeCatalogPreference(name: string, next: Set<string>) {
+  try {
+    localStorage.setItem("overseer.operatorCatalog." + name, JSON.stringify([...next]));
+  } catch {
+    // The active picker still works if this host cannot persist preferences.
+  }
+}
+
 function useCatalogPreference(name: string) {
-  const key = "overseer.operatorCatalog." + name;
-  const [keys, setKeys] = useState<Set<string>>(() => {
-    try {
-      const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-      return new Set(Array.isArray(stored) ? stored.filter((v) => typeof v === "string") : []);
-    } catch {
-      return new Set();
-    }
-  });
+  const [keys, setKeys] = useState<Set<string>>(() => readCatalogPreference(name));
   function toggle(id: string) {
     const next = new Set(keys);
     if (!next.delete(id)) next.add(id);
     setKeys(next);
-    try {
-      localStorage.setItem(key, JSON.stringify([...next]));
-    } catch {
-      // The active picker still works if this host cannot persist preferences.
-    }
+    writeCatalogPreference(name, next);
   }
   return [keys, toggle] as const;
+}
+
+export type FavoritePreferences = {
+  favorites: Set<string>;
+  unfavorited: Set<string>;
+};
+
+export function isModelFavorite(
+  key: string,
+  fromCatalog: boolean | undefined,
+  preferences: FavoritePreferences,
+) {
+  return fromCatalog ? !preferences.unfavorited.has(key) : preferences.favorites.has(key);
+}
+
+export function toggleFavoritePreference(
+  preferences: FavoritePreferences,
+  key: string,
+  fromCatalog: boolean | undefined,
+): FavoritePreferences {
+  const favorites = new Set(preferences.favorites);
+  const unfavorited = new Set(preferences.unfavorited);
+  if (isModelFavorite(key, fromCatalog, preferences)) {
+    favorites.delete(key);
+    if (fromCatalog) unfavorited.add(key);
+  } else {
+    unfavorited.delete(key);
+    if (!fromCatalog) favorites.add(key);
+  }
+  return { favorites, unfavorited };
+}
+
+function useFavoritePreferences() {
+  const [preferences, setPreferences] = useState<FavoritePreferences>(() => ({
+    favorites: readCatalogPreference("favorites"),
+    unfavorited: readCatalogPreference("unfavorited"),
+  }));
+  function toggle(key: string, fromCatalog?: boolean) {
+    const next = toggleFavoritePreference(preferences, key, fromCatalog);
+    setPreferences(next);
+    writeCatalogPreference("favorites", next.favorites);
+    writeCatalogPreference("unfavorited", next.unfavorited);
+  }
+  return [preferences, toggle] as const;
 }
 
 // Search results extend the opening catalog so a selected model remains editable after clearing search.
@@ -100,7 +151,7 @@ export function OperatorModelPage({
   const [query, setQuery] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [manageHidden, setManageHidden] = useState(false);
-  const [favorites, toggleFavorite] = useCatalogPreference("favorites");
+  const [favoritePreferences, toggleFavorite] = useFavoritePreferences();
   const [hidden, toggleHidden] = useCatalogPreference("hidden");
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const [reasoning, setReasoning] = useState(false);
@@ -116,7 +167,7 @@ export function OperatorModelPage({
     const terms = new Set<string>();
     if (search && providers.some((provider) => provider.omitted_models)) terms.add(search);
     if (!search && favoritesOnly) {
-      for (const key of favorites) {
+      for (const key of favoritePreferences.favorites) {
         const model = favoriteModel(key, providers);
         if (model) terms.add(model.slice(0, 200));
       }
@@ -141,7 +192,7 @@ export function OperatorModelPage({
       active = false;
       clearTimeout(timer);
     };
-  }, [search, favoritesOnly, favorites, providers, searchCatalog]);
+  }, [search, favoritesOnly, favoritePreferences.favorites, providers, searchCatalog]);
   const selected = catalog
     .find((p) => p.instance_id === draft?.instanceId)
     ?.models.find((m) => m.id === draft?.model);
@@ -158,7 +209,7 @@ export function OperatorModelPage({
           (manageHidden ||
             !hidden.has(key) ||
             (draft?.instanceId === provider.instance_id && draft.model === model.id)) &&
-          (!favoritesOnly || favorites.has(key)) &&
+          (!favoritesOnly || isModelFavorite(key, model.favorite, favoritePreferences)) &&
           searchWords.every((term) =>
             [
               provider.display_name,
@@ -304,7 +355,7 @@ export function OperatorModelPage({
                     {models.map((model) => {
                       const key = modelKey(id, model.id);
                       const checked = draft?.instanceId === id && draft.model === model.id;
-                      const favorite = favorites.has(key);
+                      const favorite = isModelFavorite(key, model.favorite, favoritePreferences);
                       return (
                         <div className="picker-model-row" data-selected={checked} key={model.id}>
                           <label className="picker-model">
@@ -322,7 +373,7 @@ export function OperatorModelPage({
                             className="picker-star"
                             aria-pressed={favorite}
                             aria-label={(favorite ? "Unfavorite " : "Favorite ") + model.label}
-                            onClick={() => toggleFavorite(key)}
+                            onClick={() => toggleFavorite(key, model.favorite)}
                           >
                             <Star fill={favorite ? "currentColor" : "none"} />
                           </button>

@@ -94,7 +94,7 @@ interface Window {
         sessionId: string,
         choice?: import("@overseer/protocol").OperatorModelChoice,
       ): Promise<SettingsResponse>;
-      capabilities(search?: string): Promise<SettingsResponse>;
+      capabilities(search?: string, includeFavorites?: boolean): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
     };
