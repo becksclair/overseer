@@ -199,6 +199,7 @@ final class RegionOverlayView: NSView {
     var onComplete: ((NSRect?) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
@@ -295,6 +296,7 @@ func selectRegionInteractively() -> CGRect? {
             defer: false,
             screen: screen
         )
+        win.isReleasedWhenClosed = false
         win.level = .screenSaver
         win.isOpaque = false
         win.backgroundColor = .clear
