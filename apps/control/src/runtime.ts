@@ -3051,7 +3051,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** Handle a capture-armed visual turn strictly through the tool-free vision lane (fail closed). */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
-      const activeSnapshots = snapshots.list(question.voiceSessionId);
+      const current = ledger.currentSessionConnection(question.voiceSessionId);
+      const activeSnapshots =
+        current?.owner === "desktop"
+          ? snapshots
+              .list(question.voiceSessionId)
+              .filter((snap) => snap.connectionEpoch === current.connectionEpoch)
+          : [];
       if (!options.visionLane || activeSnapshots.length === 0) {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,

@@ -36,6 +36,7 @@ export function installVoiceBubble(options: {
   developmentUrl?: string;
   onSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onSnapshotClear?: () => Promise<{ available: boolean; reason?: string }>;
+  onBubbleExit?: () => void;
   onOwnerDestroyed(): void;
   onOwnerRendererGone(): void;
 }): VoiceBubbleController {
@@ -219,6 +220,7 @@ export function installVoiceBubble(options: {
   ipcMain.handle("voice-bubble-exit", async (event) => {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
     snapshotState = { active: false };
+    options.onBubbleExit?.();
     const exited = await host.exit();
     sendPresentation();
     return exited;

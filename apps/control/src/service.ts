@@ -738,7 +738,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (snapshotMatch && (request.method === "POST" || request.method === "DELETE")) {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Desktop authorization required", 403);
-        const sessionId = decodeURIComponent(snapshotMatch[1] ?? "");
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(snapshotMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
         const clientId = request.headers.get("x-client-id");
         const epoch = Number(request.headers.get("x-connection-epoch"));
         if (!clientId || !Number.isInteger(epoch) || epoch < 1)
@@ -1233,7 +1239,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (
           closedData.sessionId &&
           closedData.epoch &&
-          snapshots.clearByConnection(closedData.sessionId, closedData.epoch)
+          snapshots.clearByConnection(closedData.sessionId, closedData.epoch) &&
+          !snapshots.hasActive(closedData.sessionId)
         ) {
           options.onSnapshotCleared?.(closedData.sessionId);
         }
@@ -1335,6 +1342,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               )
                 phoneActions.disconnect(previous);
+            if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
             const geminiInstructions =
               init.provider === "gemini"

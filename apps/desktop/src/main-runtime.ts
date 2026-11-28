@@ -72,6 +72,7 @@ const warpTrials = withWebRtcWarpTrials(fieldTrials);
 if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
 const controlSockets = new Map();
+const snapshotResetByWindow = new Map();
 const openFile = promisify(execFile);
 const macMapHost = {
   systemVersion: process.getSystemVersion(),
@@ -297,6 +298,7 @@ function closeControl(webContentsId) {
   });
   if (record.socket.readyState < WebSocketClient.CLOSING)
     record.socket.close(1000, "client closed");
+  snapshotResetByWindow.get(webContentsId)?.();
 }
 
 function closeGemini(webContentsId) {
@@ -479,6 +481,7 @@ function createWindow() {
   let bubbleController;
   let snapshotClearTimer;
   let retainedSnapshotAppName;
+  let snapshotGeneration = 0;
   const setBubbleSnapshot = (state, autoHideMs) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
     snapshotClearTimer = undefined;
@@ -496,6 +499,13 @@ function createWindow() {
       }, autoHideMs);
     }
   };
+  const resetWindowSnapshotUi = () => {
+    snapshotGeneration += 1;
+    retainedSnapshotAppName = undefined;
+    setBubbleSnapshot({ active: false });
+  };
+  snapshotResetByWindow.set(window.webContents.id, resetWindowSnapshotUi);
+  window.once("closed", () => snapshotResetByWindow.delete(window.webContents.id));
   const showSnapshotFailure = (message, autoHideMs = 4_500) => {
     setBubbleSnapshot(
       retainedSnapshotAppName
@@ -511,12 +521,16 @@ function createWindow() {
       return { available: false, reason: "control session is not ready" };
     }
     const identity = { ...record.identity };
+    const startGen = snapshotGeneration;
     const captured = await captureMacWindowSnapshot({
       bundleRoot,
       excludePid: process.pid,
       allowMessaging: true,
       policy: parsePolicyFromEnv(process.env),
     });
+    if (snapshotGeneration !== startGen) {
+      return { available: false, reason: "snapshot cleared during capture" };
+    }
     if (captured.status !== "captured") {
       showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
@@ -550,6 +564,22 @@ function createWindow() {
         }),
       },
     );
+    if (snapshotGeneration !== startGen) {
+      // Clear ran while the upload was in flight; ensure the server drops the stale upload too.
+      if (uploaded.available) {
+        void controlHttpRequest(
+          `/v1/sessions/${encodeURIComponent(identity.sessionId)}/snapshots`,
+          {
+            method: "DELETE",
+            headers: {
+              "X-Client-Id": record.clientId,
+              "X-Connection-Epoch": String(identity.connectionEpoch),
+            },
+          },
+        );
+      }
+      return { available: false, reason: "snapshot cleared during upload" };
+    }
     if (!uploaded.available) {
       showSnapshotFailure(uploaded.reason, 4_500);
       return { available: false, reason: uploaded.reason };
@@ -558,10 +588,13 @@ function createWindow() {
     return { available: true };
   };
   const clearActiveSnapshot = async () => {
+    snapshotGeneration += 1;
     const record = controlSockets.get(window.webContents.id);
-    setBubbleSnapshot({ active: false });
-    if (!record?.identity) return { available: true };
-    return controlHttpRequest(
+    if (!record?.identity) {
+      setBubbleSnapshot({ active: false });
+      return { available: true };
+    }
+    const deleted = await controlHttpRequest(
       `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/snapshots`,
       {
         method: "DELETE",
@@ -571,6 +604,12 @@ function createWindow() {
         },
       },
     );
+    if (!deleted.available) {
+      showSnapshotFailure(deleted.reason || "Could not clear snapshot", 4_500);
+      return deleted;
+    }
+    setBubbleSnapshot({ active: false });
+    return deleted;
   };
   bubbleController = installVoiceBubble({
     desktopWindow: window,
@@ -579,6 +618,7 @@ function createWindow() {
     developmentUrl: developmentRendererPage("bubble.html"),
     onSnapshotCapture: triggerGestureSnapshot,
     onSnapshotClear: clearActiveSnapshot,
+    onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
       closeGemini(window.webContents.id);
@@ -810,6 +850,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     });
     if (isCurrentControlRecord(controlSockets.get(event.sender.id), record)) {
       controlSockets.delete(event.sender.id);
+      snapshotResetByWindow.get(event.sender.id)?.();
       if (record.identity)
         geminiCoordinator.controlDisconnected(event.sender.id, record.identity.connectionEpoch);
       if (!event.sender.isDestroyed())

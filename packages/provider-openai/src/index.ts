@@ -835,8 +835,9 @@ export class OpenAiLiveGateway {
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
     const armedVisual =
       role === "user" &&
-      route &&
-      Boolean(turn.armedVisual || (call.visualArm && Date.now() <= call.visualArm.armedUntil));
+      Boolean(
+        turn.armedVisual || (route && call.visualArm && Date.now() <= call.visualArm.armedUntil),
+      );
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
     const finished: DialogueTurn = {
       role,
@@ -857,6 +858,7 @@ export class OpenAiLiveGateway {
     if (armedVisual) {
       call.visualArm = undefined;
       call.claimed.add(finished);
+      if (!route) return;
       const turnId = crypto.randomUUID();
       const delegationIds = new Set<string>();
       if (turn.delegationId) delegationIds.add(turn.delegationId);
@@ -904,7 +906,7 @@ export class OpenAiLiveGateway {
     const userTurn = ++state.userTurns;
     const started = Date.now();
     try {
-      const verdict = await judge(call.dialogue.slice(-6));
+      const verdict = await judge(call.dialogue.filter((entry) => !entry.visual).slice(-6));
       // A later turn's verdict already applied wins over this one.
       if (!verdict || call.closed || userTurn < state.applied) return;
       state.applied = userTurn;
@@ -966,7 +968,9 @@ export class OpenAiLiveGateway {
         if (held) return void this.append(call, "thinking", delegationId, held);
         const visual = call.visualTurns.get(turn);
         if (visual) {
-          if (visual.answered) {
+          if (visual.cleared) {
+            this.append(call, "thinking", delegationId, VISUAL_CLEARED_NOTE);
+          } else if (visual.answered) {
             this.append(call, "thinking", delegationId, VISUAL_ALREADY_ANSWERED);
           } else {
             visual.delegationIds.add(delegationId);

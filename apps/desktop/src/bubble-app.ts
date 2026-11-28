@@ -57,9 +57,9 @@ window.overseerBubble.onPresentation((presentation) => {
   const visibilityChanged = snapshotPill.hidden === showSnap;
   snapshotPill.hidden = !showSnap;
   if (showSnap && snap) {
-    snapshotLabel.textContent = snap.active
-      ? `Looking at ${snap.appName || "window"}`
-      : (snap.message ?? "Snapshot unavailable");
+    snapshotLabel.textContent =
+      snap.message ??
+      (snap.active ? `Looking at ${snap.appName || "window"}` : "Snapshot unavailable");
     snapshotClearButton.hidden = !snap.active;
   }
   if (needsRegions || visibilityChanged) scheduleRegions();

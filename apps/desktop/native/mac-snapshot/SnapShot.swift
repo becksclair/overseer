@@ -190,25 +190,24 @@ func matchAxWindow(pid: Int32, target: WindowMeta) -> AXUIElement? {
         return nil
     }
     let targetRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
-    // Prefer exact bounds + title match, then tight bounds match, strictly within the target PID.
-    if let exact = rawWindows.first(where: { win in
+    let boundsMatch: (AXUIElement, Double) -> Bool = { win, tol in
         guard let frame = axFrame(win) else { return false }
-        let title = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return abs(frame.origin.x - targetRect.origin.x) <= 4 &&
-            abs(frame.origin.y - targetRect.origin.y) <= 4 &&
-            abs(frame.width - targetRect.width) <= 4 &&
-            abs(frame.height - targetRect.height) <= 4 &&
-            (target.title.isEmpty || title == target.title)
-    }) {
-        return exact
+        return abs(frame.origin.x - targetRect.origin.x) <= tol &&
+            abs(frame.origin.y - targetRect.origin.y) <= tol &&
+            abs(frame.width - targetRect.width) <= tol &&
+            abs(frame.height - targetRect.height) <= tol
     }
-    return rawWindows.first(where: { win in
-        guard let frame = axFrame(win) else { return false }
-        return abs(frame.origin.x - targetRect.origin.x) <= 8 &&
-            abs(frame.origin.y - targetRect.origin.y) <= 8 &&
-            abs(frame.width - targetRect.width) <= 8 &&
-            abs(frame.height - targetRect.height) <= 8
-    })
+    let titleMatches: (AXUIElement) -> Bool = { win in
+        guard !target.title.isEmpty else { return true }
+        let title = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return title == target.title
+    }
+    // Require a unique match whose title never conflicts with target.title; refuse ambiguous siblings.
+    let exactMatches = rawWindows.filter { boundsMatch($0, 4) && titleMatches($0) }
+    if exactMatches.count == 1 { return exactMatches[0] }
+    if exactMatches.count > 1 { return nil }
+    let tightMatches = rawWindows.filter { boundsMatch($0, 8) && titleMatches($0) }
+    return tightMatches.count == 1 ? tightMatches[0] : nil
 }
 
 func extractOriginHost(from raw: String) -> String? {
@@ -313,10 +312,18 @@ func readVisibleAxText(pid: Int32, target: WindowMeta) -> (text: String?, trunca
         for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
             if let str = axAttribute(node, attr) as? String { appendClean(str) }
         }
-        // For text controls that can hold offscreen content, read only verified visible character ranges.
+        // For editable/scrollable text controls (including horizontally scrolled text fields),
+        // require a verified visible character range; otherwise fall back to pixels.
+        let textInputRoles: Set<String> = [
+            kAXTextAreaRole as String,
+            kAXTextFieldRole as String,
+            kAXComboBoxRole as String,
+            "AXSearchField",
+            "AXWebArea",
+        ]
         if let visibleStr = axVisibleString(node) {
             appendClean(visibleStr)
-        } else if rawRole != (kAXTextAreaRole as String) && rawRole != "AXWebArea" {
+        } else if !textInputRoles.contains(rawRole) {
             // Only accept AXValue on non-scrollable controls whose entire frame fits inside the viewport.
             if clipRect.contains(frame), let str = axAttribute(node, kAXValueAttribute) as? String {
                 appendClean(str)

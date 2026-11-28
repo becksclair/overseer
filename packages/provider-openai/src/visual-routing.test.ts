@@ -448,4 +448,104 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(replayed).toBeDefined();
     gateway.closeAll();
   });
+
+  test("hangup preserves visual classification on open armed turn, register judge excludes visual turns, and late orphan delegation closes after Clear", async () => {
+    const registerSlices: Array<readonly { role: string; text: string }[]> = [];
+    const turns: LiveTurn[] = [];
+    const visualQuestions: VisualQuestion[] = [];
+    const socket = new FakeSocket();
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      classify: async () => "none",
+      judgeRegister: async (dialogue) => {
+        registerSlices.push(dialogue);
+        return { register: "friendly", confidence: 0.9 };
+      },
+      onFunctionCall: () => {},
+      onVisualQuestion: (q) => {
+        visualQuestions.push(q);
+      },
+      onTurn: (t) => {
+        turns.push(t);
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            session: { id: "live_r1_1" },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+      timing: {
+        userTurnGapMs: 25,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 25,
+        orphanDelegationMs: 25,
+      },
+    });
+    await gateway.createCall({
+      voiceSessionId: "sess-r1",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+
+    // 1. Visual Q&A + Clear + late orphan delegation arriving after Clear closes cleanly.
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-r1", armedUntil: Date.now() + 10_000 });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "r1_u1",
+      delta: "Secret bank screen?",
+      start_ms: 10,
+      end_ms: 20,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+    gateway.clearVisualSnapshot({ voiceSessionId: "sess-r1" });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "r1_late_del",
+      delegation: { id: "del_after_clear", type: "client" },
+    });
+    await Bun.sleep(50);
+    expect(
+      socket.sent.some(
+        (m) =>
+          m.type === "session.thinking.append" &&
+          m.delegation_id === "del_after_clear" &&
+          String(m.content).includes("cleared"),
+      ),
+    ).toBe(true);
+
+    // 2. Subsequent ordinary turn invokes judgeRegister without leaking the prior visual turn.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "r1_u2",
+      delta: "Anyway how was your day?",
+      start_ms: 100,
+      end_ms: 140,
+    });
+    await Bun.sleep(50);
+    expect(registerSlices.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(registerSlices)).not.toContain("Secret bank screen");
+
+    // 3. Armed open turn flushed on hangup stays visual:true without dispatching vision.
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-r1", armedUntil: Date.now() + 10_000 });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "r1_u3",
+      delta: "Check this private dialog",
+      start_ms: 200,
+      end_ms: 240,
+    });
+    gateway.closeCall("sess-r1");
+    const flushed = turns.find((t) => t.text.includes("private dialog"));
+    expect(flushed?.visual).toBe(true);
+    expect(visualQuestions).toHaveLength(1);
+    gateway.closeAll();
+  });
 });
