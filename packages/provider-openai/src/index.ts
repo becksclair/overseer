@@ -215,6 +215,7 @@ type OpenTurn = {
   /** True when a screen capture was armed while this user turn was in progress. */
   armedVisual?: boolean;
   armedGeneration?: number;
+  visualCleared?: boolean;
   /** True for an assistant turn open at, or started after, a visual answer's delivery. */
   visualAnswer?: boolean;
 };
@@ -880,7 +881,7 @@ export class OpenAiLiveGateway {
     });
     if (armedVisual) {
       const snapshotGeneration = turn.armedGeneration ?? call.visualArm?.generation;
-      call.visualArm = undefined;
+      if (!turn.visualCleared) call.visualArm = undefined;
       call.claimed.add(finished);
       if (!route) return;
       this.claimVisualTurn(
@@ -890,6 +891,7 @@ export class OpenAiLiveGateway {
         turn.delegationId,
         turn.folded,
         snapshotGeneration,
+        turn.visualCleared,
       );
       return;
     }
@@ -1181,6 +1183,7 @@ export class OpenAiLiveGateway {
     delegationId?: string,
     folded?: string[],
     snapshotGeneration?: number,
+    cleared = false,
   ): void {
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
@@ -1212,6 +1215,10 @@ export class OpenAiLiveGateway {
     if (call.visualTurnsById.size > 32) {
       const oldest = call.visualTurnsById.keys().next().value;
       if (oldest) call.visualTurnsById.delete(oldest);
+    }
+    if (cleared) {
+      this.invalidateVisualTurn(call, state);
+      return;
     }
     void Promise.resolve(
       this.opts.onVisualQuestion?.({
@@ -1299,7 +1306,7 @@ export class OpenAiLiveGateway {
       armedUntil: input.armedUntil,
       ...(input.generation !== undefined ? { generation: input.generation } : {}),
     };
-    if (call.open.user) {
+    if (call.open.user && !call.open.user.visualCleared) {
       call.open.user.armedVisual = true;
       call.open.user.armedGeneration = input.generation;
     }
@@ -1316,31 +1323,28 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     const minGen = input.minClientGeneration;
-    if (!input.preserveArm) {
-      if (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen) {
-        call.visualArm = undefined;
-      }
-      if (
-        call.open.user &&
-        (minGen === undefined || (call.open.user.armedGeneration ?? -1) < minGen)
-      ) {
-        call.open.user.armedVisual = false;
-        call.open.user.armedGeneration = undefined;
-      }
-    }
+    if (!input.preserveArm && (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen))
+      call.visualArm = undefined;
+    const open = call.open.user;
+    if (open?.armedVisual && (minGen === undefined || (open.armedGeneration ?? -1) < minGen))
+      open.visualCleared = true;
     for (const state of call.visualTurnsById.values()) {
       if (state.answered || state.cleared) continue;
       if (minGen !== undefined && (state.snapshotGeneration ?? -1) >= minGen) continue;
-      state.cleared = true;
-      state.pendingSummary = undefined;
-      for (const id of state.delegationIds) {
-        if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
-          (state.pendingClearDelegations ??= new Set()).add(id);
-        }
-      }
+      this.invalidateVisualTurn(call, state);
     }
     if (!input.preserveArm) this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
     return true;
+  }
+
+  private invalidateVisualTurn(call: ActiveCall, state: VisualTurnState): void {
+    state.cleared = true;
+    state.pendingSummary = undefined;
+    for (const id of state.delegationIds) {
+      if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
+        (state.pendingClearDelegations ??= new Set()).add(id);
+      }
+    }
   }
 
   /** Deliver a grounded visual inspection answer into Live, closing any live delegation IDs (retrying on reconnect). */
