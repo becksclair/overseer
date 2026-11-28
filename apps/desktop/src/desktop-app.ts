@@ -36,7 +36,16 @@ import {
   voiceNativeDraftSchema,
 } from "@overseer/protocol";
 import type { ClientDeliveryControlClientMessage, OwningClientSession } from "@overseer/protocol";
-import { ArrowDown, ArrowUp, Square, FileText, LoaderCircle, Plus, X } from "@overseer/ui";
+import {
+  ArrowDown,
+  ArrowUp,
+  Square,
+  FileText,
+  LoaderCircle,
+  Plus,
+  X,
+  mountProblemReporter,
+} from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -608,13 +617,24 @@ mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
 const chatMic = element<HTMLButtonElement>("#chat-mic");
 mountChatPreferences(element("#chat-preferences"));
+async function readOperatorCapabilities(search?: string) {
+  const result = await window.overseer.settings.capabilities(search);
+  if (!result.available) throw new Error(result.reason);
+  return settingsCapabilitiesSchema.parse(result.body);
+}
+mountProblemReporter({
+  button: element<HTMLButtonElement>("#report-problem"),
+  host: element("#problem-report-root"),
+  getSessionId: () => (sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined),
+  getDefaultModel: () => window.overseer.problemReports.defaultModel(),
+  getProviders: async (search) => (await readOperatorCapabilities(search)).operator.providers,
+  send: (report) => window.overseer.problemReports.send(report),
+  openThread: (link) => window.overseer.openLink(link),
+  platform: "desktop",
+});
 const operatorPicker = mountOperatorPicker(element("#operator-picker-root"), {
   ensureSession: async () => (await ensureComposerControl()).sessionId,
-  capabilities: async (search?: string) => {
-    const result = await window.overseer.settings.capabilities(search);
-    if (!result.available) throw new Error(result.reason);
-    return settingsCapabilitiesSchema.parse(result.body);
-  },
+  capabilities: readOperatorCapabilities,
   read: (sessionId) => composerModel(sessionId),
   save: (sessionId, choice) => composerModel(sessionId, choice),
 });

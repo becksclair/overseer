@@ -389,6 +389,19 @@ h2 {
   height: 1.05rem;
   flex: none;
 }
+#report-problem {
+  min-height: 2.75rem;
+  padding: 0.35rem 1rem;
+  border: 0;
+  border-radius: 999px;
+  color: var(--t3-foreground-secondary);
+  background: transparent;
+  box-shadow: none;
+  font-size: 0.85rem;
+}
+#report-problem:active {
+  background: var(--t3-row-hover);
+}
 #resume-last-thread {
   display: inline-flex;
   align-items: center;

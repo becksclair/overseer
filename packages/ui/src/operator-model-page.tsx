@@ -22,6 +22,7 @@ type PageProps = {
   dialog: HTMLDialogElement;
   providers: Provider[];
   current?: OperatorModelChoice;
+  allowInitialChoice?: boolean;
   message: string;
   searchCatalog(query: string): Promise<Provider[]>;
   save(choice: OperatorModelChoice): Promise<void>;
@@ -90,6 +91,7 @@ export function OperatorModelPage({
   dialog,
   providers,
   current,
+  allowInitialChoice,
   message,
   searchCatalog,
   save,
@@ -145,7 +147,7 @@ export function OperatorModelPage({
     ?.models.find((m) => m.id === draft?.model);
   const effort = selected?.options.find((o) => isOperatorReasoningOption(o.id));
   const values = effort?.values.map(String) ?? [];
-  const ready = Boolean(current);
+  const ready = Boolean(current || (allowInitialChoice && providers.length));
   const searchWords = search.split(/\s+/).filter(Boolean);
   const groups = catalog
     .map((provider) => ({

@@ -40,6 +40,12 @@ interface Window {
       onState(listener: (state: import("./mac-release-updater.ts").MacUpdateState) => void): void;
     };
     openLink(url: string): Promise<void>;
+    problemReports: {
+      defaultModel(): Promise<import("@overseer/protocol").OperatorModelChoice>;
+      send(
+        report: import("@overseer/protocol").ProblemReportRequest,
+      ): Promise<import("@overseer/protocol").ProblemReportResult>;
+    };
     githubPreview(href: string): Promise<import("@overseer/ui/chat").GithubPreview | null>;
     createCall(
       sdp: string,

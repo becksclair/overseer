@@ -10,6 +10,30 @@ type PickerHost = {
   save(sessionId: string, choice: OperatorModelChoice): Promise<OperatorModelChoice>;
 };
 
+type Providers = SettingsCapabilities["operator"]["providers"];
+
+export async function includeCurrentModel(
+  providers: Providers,
+  current: OperatorModelChoice | undefined,
+  catalog: (search: string) => Promise<Providers>,
+): Promise<Providers> {
+  const provider = providers.find((item) => item.instance_id === current?.instanceId);
+  if (
+    current &&
+    provider?.omitted_models &&
+    !provider.models.some((model) => model.id === current.model)
+  ) {
+    const match = (await catalog(current.model.slice(0, 200)))
+      .find((item) => item.instance_id === current.instanceId)
+      ?.models.find((model) => model.id === current.model);
+    if (match)
+      return providers.map((item) =>
+        item === provider ? { ...item, models: [...item.models, match] } : item,
+      );
+  }
+  return providers;
+}
+
 export function mountOperatorPicker(container: HTMLElement, host: PickerHost) {
   const button = document.createElement("button");
   button.type = "button";
@@ -93,22 +117,8 @@ export function mountOperatorPicker(container: HTMLElement, host: PickerHost) {
       display(current);
       if (!providers.some((provider) => provider.models.length || provider.omitted_models))
         throw new Error("No operator models available.");
-      const provider = providers.find((p) => p.instance_id === current.instanceId);
-      if (provider?.omitted_models && !provider.models.some((m) => m.id === current.model)) {
-        const match = (await catalog(current.model.slice(0, 200)))
-          .find((p) => p.instance_id === current.instanceId)
-          ?.models.find((m) => m.id === current.model);
-        if (!active()) return;
-        if (match) {
-          render(
-            "",
-            providers.map((p) => (p === provider ? { ...p, models: [...p.models, match] } : p)),
-            current,
-          );
-          return;
-        }
-      }
-      render("", providers, current);
+      const complete = await includeCurrentModel(providers, current, catalog);
+      if (active()) render("", complete, current);
     } catch (error) {
       if (active()) render(error instanceof Error ? error.message : "Unable to load models.");
     }

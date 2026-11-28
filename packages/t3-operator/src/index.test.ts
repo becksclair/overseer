@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { $ } from "bun";
 import {
   T3McpClient,
   T3OperatorManager,
@@ -55,6 +59,7 @@ function fakeT3() {
   const questions = new Map<string, unknown[]>();
   const calls: Call[] = [];
   const overrides = new Map<string, Override[]>();
+  const uploads: Array<{ mime: string | null; bytes: Buffer }> = [];
   let position = 0;
 
   const handle = async (tool: string, args: Record<string, any>): Promise<Reply> => {
@@ -62,6 +67,8 @@ function fakeT3() {
     const overridden = await override?.(args);
     if (overridden) return overridden;
     switch (tool) {
+      case "t3_attachment_prepare_upload":
+        return { attachmentId: `pending-${uploads.length}`, relativeUrl: "/upload" };
       case "t3_thread_launch":
         return { threadId: thread.threadId, projectId: thread.projectId };
       case "t3_thread_read": {
@@ -152,6 +159,13 @@ function fakeT3() {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      if (new URL(request.url).pathname === "/upload") {
+        uploads.push({
+          mime: request.headers.get("content-type"),
+          bytes: Buffer.from(await request.arrayBuffer()),
+        });
+        return new Response(null, { status: 204 });
+      }
       const message = (await request.json()) as {
         id?: number;
         method: string;
@@ -182,6 +196,7 @@ function fakeT3() {
     thread,
     calls,
     questions,
+    uploads,
     stop: () => server.stop(true),
     override(tool: string, ...replies: Override[]) {
       overrides.set(tool, [...(overrides.get(tool) ?? []), ...replies]);
@@ -280,6 +295,139 @@ describe("T3OperatorManager", () => {
     await expect(t3.manager().create("voice-1", 1, MODEL, "full-access")).rejects.toThrow(
       "not empty",
     );
+  });
+
+  test("launches one report from the source project's remote default with images, full evidence and chosen effort", async () => {
+    const t3 = setup();
+    const scratch = await mkdtemp(join(tmpdir(), "overseer-report-"));
+    const project = await realpath(scratch);
+    const development = join(scratch, "development");
+    const previousProject = process.env.OVERSEER_PROJECT_DIR;
+    const previousT3 = process.env.T3CODE_HOME;
+    try {
+      await $`git init -b trunk ${scratch}`.quiet();
+      await $`git -C ${scratch} -c user.name=Test -c user.email=test@example.test -c commit.gpgsign=false commit --allow-empty -m initial`.quiet();
+      // A local remote with its HEAD at trunk; the daemon runs in a linked development worktree.
+      await $`git -C ${scratch} remote add origin ${scratch}`.quiet();
+      await $`git -C ${scratch} worktree add -b development ${development}`.quiet();
+      process.env.OVERSEER_PROJECT_DIR = development;
+      process.env.T3CODE_HOME = join(scratch, "t3");
+      const settings = join(process.env.T3CODE_HOME, "userdata");
+      await mkdir(settings, { recursive: true });
+      const defaultModel = {
+        ...MODEL,
+        options: [
+          { id: "reasoningEffort", value: "high" },
+          { id: "serviceTier", value: "priority" },
+        ],
+      };
+      await writeFile(
+        join(settings, "settings.json"),
+        JSON.stringify({ defaultModelSelection: defaultModel }),
+      );
+      const source = { id: "source", workspaceRoot: project, defaultModelSelection: null };
+      const list = () => ({ projects: [source], nextCursor: null });
+      t3.override(
+        "t3_project_list",
+        () => ({
+          projects: [{ id: PROJECT, title: "Overseer", workspaceRoot: "/voice-operator" }],
+          nextCursor: 1,
+        }),
+        list,
+        list,
+        list,
+        list,
+      );
+      const manager = t3.manager();
+      expect(await manager.reportDefaultModel()).toEqual({
+        instanceId: MODEL.instanceId,
+        model: MODEL.model,
+        effort: "high",
+      });
+
+      const receipt = {
+        projectId: source.id,
+        threadId: "repair",
+        link: "https://app.t3.codes/threads/local/repair",
+      };
+      t3.override(
+        "t3_thread_launch",
+        unavailable,
+        () => receipt,
+        () => receipt,
+        () => receipt,
+      );
+      const request = {
+        requestId: "session-report",
+        title: "Report",
+        message: "x".repeat(120_001),
+        choice: { instanceId: MODEL.instanceId, model: MODEL.model, effort: "low" },
+        images: [
+          {
+            name: "broken.png",
+            mime: "image/png",
+            dataBase64: Buffer.from([11, 29]).toString("base64"),
+          },
+        ],
+      };
+      expect(await manager.launchProblemReport(request)).toEqual({
+        threadId: receipt.threadId,
+        link: receipt.link,
+      });
+      const launches = t3.calls.filter((call) => call.tool === "t3_thread_launch");
+      expect(launches).toHaveLength(2);
+      expect(launches[1]!.args).toEqual(launches[0]!.args);
+      expect(launches[0]!.args).toMatchObject({
+        clientRequestId: "overseer-report:session-report",
+        projectId: source.id,
+        interactionMode: "default",
+        workspaceStrategy: { type: "worktree", baseRef: "origin/trunk", startFromOrigin: true },
+        modelSelection: {
+          ...MODEL,
+          options: [
+            { id: "serviceTier", value: "priority" },
+            { id: "reasoningEffort", value: "low" },
+          ],
+        },
+        attachments: [
+          { type: "image", id: "pending-0", name: "broken.png" },
+          { type: "file", id: "pending-1", name: "overseer-report.txt" },
+        ],
+      });
+      expect(launches[0]!.args.runtimeMode).toBeUndefined();
+      expect(t3.uploads).toEqual([
+        { mime: "image/png", bytes: Buffer.from([11, 29]) },
+        { mime: "text/plain", bytes: Buffer.from(request.message) },
+      ]);
+      // A daemon restarted after acceptance has no upload handles. The durable launch key
+      // names the same T3 thread and first turn even when it prepares fresh attachments.
+      expect(await t3.manager().launchProblemReport(request)).toEqual({
+        threadId: receipt.threadId,
+        link: receipt.link,
+      });
+      const replay = t3.calls.at(-1)!.args;
+      expect(replay.clientRequestId).toBe(launches[0]!.args.clientRequestId);
+      expect(replay.attachments.map((file: { id: string }) => file.id)).toEqual([
+        "pending-2",
+        "pending-3",
+      ]);
+      await manager.launchProblemReport({
+        ...request,
+        requestId: "next",
+        images: [],
+        message: "A small report",
+        choice: undefined,
+      });
+      const last = t3.calls.at(-1)!.args;
+      expect(last.message).toBe("A small report");
+      expect(last.modelSelection).toBeUndefined();
+    } finally {
+      if (previousProject === undefined) delete process.env.OVERSEER_PROJECT_DIR;
+      else process.env.OVERSEER_PROJECT_DIR = previousProject;
+      if (previousT3 === undefined) delete process.env.T3CODE_HOME;
+      else process.env.T3CODE_HOME = previousT3;
+      await rm(scratch, { recursive: true, force: true });
+    }
   });
 
   test("binds by project and thread only", async () => {

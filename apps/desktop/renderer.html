@@ -75,6 +75,14 @@
           </svg>
           <span class="voice-toggle__label">Start voice</span>
         </button>
+        <button
+          class="button report-problem"
+          id="report-problem"
+          type="button"
+          aria-haspopup="dialog"
+        >
+          Report problem
+        </button>
       </section>
 
       <section class="chat-drawer" id="chat-drawer" data-open="false" aria-label="Text chat">
@@ -229,6 +237,7 @@
         </form>
       </dialog>
     </main>
+    <div id="problem-report-root"></div>
     <script type="module" src="./dist/desktop-shell.js"></script>
     <script type="module" src="./dist/desktop-app.js"></script>
   </body>

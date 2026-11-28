@@ -48,6 +48,7 @@ import java.security.SecureRandom;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -93,6 +94,7 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient REQUEST = new OkHttpClient.Builder().retryOnConnectionFailure(false).build();
         static final OkHttpClient CATALOG = REQUEST.newBuilder().retryOnConnectionFailure(true).build();
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
+        static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -421,7 +423,11 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void runHttp(PluginCall call, Callable<JSONObject> request) {
-        io.execute(() -> {
+        runHttp(call, io, request);
+    }
+
+    private void runHttp(PluginCall call, Executor executor, Callable<JSONObject> request) {
+        executor.execute(() -> {
             try {
                 call.resolve(JSObject.fromJSONObject(request.call()));
             } catch (Exception error) {
@@ -799,6 +805,21 @@ public class SecureCredentialPlugin extends Plugin {
     }
     @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
     @PluginMethod public void setOperatorModel(PluginCall call) { operatorModel(call, true); }
+
+    @PluginMethod public void getProblemReportDefaultModel(PluginCall call) {
+        runHttp(call, "/v1/problem-reports/default-model", "GET", null);
+    }
+
+    @PluginMethod public void sendProblemReport(PluginCall call) {
+        JSObject report = call.getData();
+        report.put("platform", "android");
+        report.put("appVersion", BuildConfig.OVERSEER_RELEASE_TAG);
+        // Worktree preparation can take time. Keep the voice signaling queue available.
+        runHttp(call, Clients.REPORT.dispatcher().executorService(), () -> {
+            if (!foreground) throw new IllegalStateException("Open Overseer to report a problem");
+            return executeRequest(Clients.REPORT, config(), "/v1/problem-reports", "POST", report, null);
+        });
+    }
 
     private void operatorModel(PluginCall call, boolean update) {
         String sessionId = call.getString("sessionId");

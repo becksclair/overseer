@@ -21,6 +21,16 @@ import {
   type OperatorDisplay,
 } from "./display.ts";
 import { T3McpClient, T3McpError } from "./mcp-client.ts";
+import {
+  findRegisteredProject,
+  reportProject,
+  reportWorkspaceStrategy,
+  savedDefaultModel,
+  type ProblemReportLaunch,
+} from "./problem-report.ts";
+import { uploadAttachments } from "./upload.ts";
+
+export type { ProblemReportLaunch } from "./problem-report.ts";
 
 export * from "./credential.ts";
 export * from "./mcp-client.ts";
@@ -243,6 +253,8 @@ export interface OperatorManagerContract {
   settleWhenIdle(target: OperatorTarget): void;
   catalog(search?: string): Promise<OperatorCatalog>;
   threadModel?(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice>;
+  reportDefaultModel?(): Promise<OperatorModelChoice>;
+  launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
   readOnlyInspector?(): T3ReadOnlyInspector;
 }
 
@@ -583,47 +595,7 @@ export class T3Operator implements OperatorContract {
     message: string,
     attachments: ReturnType<typeof validatedAttachments>,
   ): Promise<string | undefined> {
-    const uploaded = [];
-    for (const attachment of attachments) {
-      // T3's image attachment variant accepts four raster types. Other decodable images
-      // (for example AVIF) travel as file attachments with their original MIME type.
-      const type = ["image/gif", "image/jpeg", "image/png", "image/webp"].includes(attachment.mime)
-        ? "image"
-        : "file";
-      const prepared = await this.#client.call<{
-        attachmentId: string;
-        uploadUrl?: string;
-        relativeUrl?: string;
-      }>("t3_attachment_prepare_upload", {
-        upload: {
-          type,
-          name: attachment.filename,
-          mimeType: attachment.mime,
-          sizeBytes: attachment.bytes.length,
-        },
-      });
-      const url =
-        prepared.uploadUrl ??
-        (prepared.relativeUrl ? new URL(prepared.relativeUrl, this.#client.origin).href : "");
-      if (!url) throw new T3McpError("attachment upload: T3 returned no upload URL", "definite");
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": attachment.mime },
-        body: new Uint8Array(attachment.bytes),
-        signal: AbortSignal.timeout(60_000),
-      }).catch((error: unknown) => {
-        throw new T3McpError(`attachment upload: ${reason(error)}`, "definite");
-      });
-      if (!response.ok)
-        throw new T3McpError(`attachment upload: HTTP ${response.status}`, "definite");
-      uploaded.push({
-        type,
-        id: prepared.attachmentId,
-        name: attachment.filename,
-        mimeType: attachment.mime,
-        sizeBytes: attachment.bytes.length,
-      });
-    }
+    const uploaded = await uploadAttachments(this.#client, attachments);
     // T3 has no retry key for attachment sends, so an ambiguous failure is not retried.
     const sent = await this.#client.call<{ messageId?: string; runId?: string | null }>(
       "t3_thread_send_attachments",
@@ -1262,6 +1234,15 @@ This project hosts Overseer voice-session backend threads. Requests arrive from 
 - End with the next step when there is a real one: offer the fix for what you found, name what is worth checking next, or ask for the one decision you need. One short sentence, and never a generic offer of more help.
 `;
 
+function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {
+  const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
+  return {
+    instanceId: selection.instanceId,
+    model: selection.model,
+    ...(effort ? { effort: String(effort.value) } : {}),
+  };
+}
+
 export type T3OperatorManagerOptions = {
   client: T3McpClient;
   projectId: string;
@@ -1437,6 +1418,91 @@ export class T3OperatorManager implements OperatorManagerContract {
     void attempt();
   }
 
+  async reportDefaultModel(): Promise<OperatorModelChoice> {
+    const selection = await savedDefaultModel(await reportProject(this.#client));
+    if (!selection)
+      throw new Error("Choose a model for this report; T3 has no default thread model");
+    return modelChoice(selection);
+  }
+
+  async launchProblemReport(
+    input: ProblemReportLaunch,
+  ): Promise<{ threadId: string; link: string }> {
+    const project = await reportProject(this.#client);
+    const workspaceStrategy = await reportWorkspaceStrategy(project.workspaceRoot);
+    const modelSelection = input.choice
+      ? await this.#applyModelChoice(await savedDefaultModel(project), input.choice)
+      : undefined;
+    let message = input.message;
+    const files = input.images.map(({ name, mime, dataBase64 }) => ({
+      filename: name,
+      mime,
+      bytes: Buffer.from(dataBase64, "base64"),
+    }));
+    // T3 allows 120,000 characters in a first message. Keep longer sessions complete and private.
+    if (message.length > 120_000) {
+      files.push({
+        filename: "overseer-report.txt",
+        mime: "text/plain",
+        bytes: Buffer.from(message),
+      });
+      message =
+        "Read overseer-report.txt in full. It contains the report, requested workflow and session evidence.";
+    }
+    const attachments = await uploadAttachments(this.#client, files);
+    const result = await retryAmbiguous(() =>
+      this.#client.call<{ projectId: string; threadId: string; link: string }>("t3_thread_launch", {
+        clientRequestId: `overseer-report:${input.requestId}`,
+        projectId: project.id,
+        title: input.title,
+        interactionMode: "default",
+        message,
+        workspaceStrategy,
+        ...(modelSelection ? { modelSelection } : {}),
+        ...(attachments.length ? { attachments } : {}),
+      }),
+    );
+    if (result.projectId !== project.id || !result.threadId || !result.link)
+      throw new Error("T3 did not return the report thread in the Overseer source project");
+    return { threadId: result.threadId, link: result.link };
+  }
+
+  async #applyModelChoice(
+    selection: OperatorModelSelection | undefined,
+    choice: OperatorModelChoice,
+  ) {
+    const provider = (await this.catalog()).providers.find(
+      (p) => p.instanceId === choice.instanceId,
+    );
+    let model = provider?.models.find((m) => m.id === choice.model);
+    if (!model && provider?.omittedModels) {
+      const matches = await this.catalog(choice.model);
+      model = matches.providers
+        .find((p) => p.instanceId === choice.instanceId)
+        ?.models.find((m) => m.id === choice.model);
+    }
+    if (!model) throw new Error("This model is no longer available");
+    const sameModel =
+      choice.instanceId === selection?.instanceId && choice.model === selection?.model;
+    const effort = model.options.find((option) => isOperatorReasoningOption(option.id));
+    const value = effort?.values.find((candidate) => String(candidate) === choice.effort);
+    if (choice.effort !== undefined && value === undefined)
+      throw new Error("Unsupported reasoning effort");
+    const options = (selection?.options ?? []).filter(
+      (option) =>
+        !isOperatorReasoningOption(option.id) &&
+        (sameModel ||
+          (choice.instanceId === selection?.instanceId &&
+            model.options.some(
+              (supported) => supported.id === option.id && supported.values.includes(option.value),
+            ))),
+    );
+    if (effort && value !== undefined) {
+      options.push({ id: effort.id, value });
+    }
+    return { instanceId: choice.instanceId, model: choice.model, options };
+  }
+
   async threadModel(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice> {
     const read = async () => {
       const result = await this.#client.call<{ modelSelection: OperatorModelSelection }>(
@@ -1447,43 +1513,9 @@ export class T3OperatorManager implements OperatorManagerContract {
     };
     let selection = await read();
     if (choice) {
-      const provider = (await this.catalog()).providers.find(
-        (p) => p.instanceId === choice.instanceId,
-      );
-      let model = provider?.models.find((m) => m.id === choice.model);
-      if (!model && provider?.omittedModels) {
-        const matches = await this.catalog(choice.model);
-        model = matches.providers
-          .find((p) => p.instanceId === choice.instanceId)
-          ?.models.find((m) => m.id === choice.model);
-      }
-      if (!model) throw new Error("This operator model is no longer available");
-      const sameModel =
-        choice.instanceId === selection.instanceId && choice.model === selection.model;
-      const effort = model.options.find((option) => isOperatorReasoningOption(option.id));
-      const value = effort?.values.find((candidate) => String(candidate) === choice.effort);
-      if (choice.effort !== undefined && value === undefined)
-        throw new Error("Unsupported reasoning effort");
-      const options = (selection.options ?? []).filter(
-        (option) =>
-          !isOperatorReasoningOption(option.id) &&
-          (sameModel ||
-            (choice.instanceId === selection.instanceId &&
-              model.options.some(
-                (supported) =>
-                  supported.id === option.id && supported.values.includes(option.value),
-              ))),
-      );
-      if (effort && value !== undefined) {
-        options.push({ id: effort.id, value });
-      }
       await this.#client.call("t3_thread_configure", {
         threadId,
-        modelSelection: {
-          instanceId: choice.instanceId,
-          model: choice.model,
-          options,
-        },
+        modelSelection: await this.#applyModelChoice(selection, choice),
       });
       try {
         selection = await read();
@@ -1493,12 +1525,7 @@ export class T3OperatorManager implements OperatorManagerContract {
         return choice;
       }
     }
-    const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
-    return {
-      instanceId: selection.instanceId,
-      model: selection.model,
-      ...(effort ? { effort: String(effort.value) } : {}),
-    };
+    return modelChoice(selection);
   }
 
   async catalog(search?: string): Promise<OperatorCatalog> {
@@ -1592,16 +1619,8 @@ export async function ensureT3OperatorProject(
   }).catch((error: { code?: string }) => {
     if (error.code !== "EEXIST") throw error;
   });
-  let cursor: number | undefined;
-  do {
-    const page = await client.call<{
-      projects: Array<{ id: string; workspaceRoot: string }>;
-      nextCursor?: number | null;
-    }>("t3_project_list", cursor === undefined ? {} : { cursor });
-    const match = page.projects.find((project) => project.workspaceRoot === workspaceRoot);
-    if (match) return match.id;
-    cursor = page.nextCursor ?? undefined;
-  } while (cursor !== undefined);
+  const existing = await findRegisteredProject(client, workspaceRoot);
+  if (existing) return existing.id;
   const created = await client.call<{ projectId?: string; id?: string }>("t3_project_create", {
     title,
     workspaceRoot,

@@ -221,8 +221,12 @@
   top: 50%;
   left: 50%;
   z-index: 101;
-  width: min(28rem, calc(100vw - 2rem));
   transform: translate(-50%, -50%);
+  animation: ui-alert-dialog-in 140ms ease-out;
+}
+.problem-report-dialog,
+.ui-alert-dialog-content {
+  width: min(28rem, calc(100vw - 2rem));
   border: 1px solid var(--t3-border);
   border-radius: calc(var(--ui-radius) + 0.2rem);
   padding: 1.25rem;
@@ -231,7 +235,6 @@
   font-family: inherit;
   font-weight: 500;
   box-shadow: 0 24px 80px var(--t3-drawer-shadow);
-  animation: ui-alert-dialog-in 140ms ease-out;
 }
 
 .ui-alert-dialog-header {
@@ -790,4 +793,101 @@
   .picker-group-heading > svg:last-child {
     transition: transform 140ms ease;
   }
+}
+
+.problem-report-dialog {
+  max-height: 85dvh;
+  margin: auto;
+}
+.problem-report-dialog::backdrop {
+  background: var(--t3-backdrop);
+  backdrop-filter: blur(3px);
+}
+.problem-report-dialog > header,
+.report-actions,
+.report-composer li {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.problem-report-dialog > header {
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+.report-composer {
+  padding: 0.4rem;
+  border: 1px solid var(--t3-composer-border);
+  border-radius: 1.6rem;
+}
+.problem-report-dialog .report-composer:focus-within {
+  border-color: var(--t3-focus);
+}
+.report-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 5rem;
+  resize: none;
+  border: 0;
+  padding: 0.55rem 0.6rem;
+  color: var(--t3-foreground);
+  background: transparent;
+  font: inherit;
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+.report-composer textarea:focus {
+  outline: none;
+}
+.report-composer textarea::placeholder {
+  color: var(--t3-placeholder);
+}
+.report-composer .ui-button {
+  border-radius: 999px;
+}
+.report-actions .ui-button--icon {
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+}
+.report-choice {
+  min-width: 0;
+}
+.report-choice span:last-child,
+.report-composer li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.report-send {
+  margin-inline-start: auto;
+}
+.problem-report-dialog form > p,
+.problem-report-dialog > p {
+  margin: 0.65rem 0 0;
+  font-size: 0.85rem;
+  color: var(--t3-foreground-muted);
+}
+.problem-report-dialog > [role="alert"] {
+  color: var(--t3-danger-foreground);
+}
+.report-composer ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  list-style: none;
+  padding: 0 0.4rem;
+  margin: 0.35rem 0;
+}
+.report-composer li {
+  max-width: 100%;
+  border: 1px solid var(--t3-border);
+  border-radius: 999px;
+  padding-inline: 0.6rem 0.15rem;
+  background: var(--t3-card);
+  font-size: 0.82rem;
+}
+.report-composer li button {
+  flex: none;
+  width: 1.8rem;
+  min-height: 1.8rem;
 }

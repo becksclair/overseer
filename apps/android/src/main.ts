@@ -10,7 +10,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  operatorModelChoiceSchema,
   operatorReasoningChoice,
+  problemReportResultSchema,
   settingsCapabilitiesSchema,
   withOperatorOption,
   voiceWorkStatusLabel,
@@ -30,6 +32,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
   type OperatorModelChoice,
+  type ProblemReportRequest,
   type SessionCatalogItem,
   type SessionCatalogPage,
   type SessionCatalogStatus,
@@ -108,7 +111,12 @@ import {
 } from "./assistant-screen.ts";
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
-import { isPointInsideOrb, readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
+import {
+  isPointInsideOrb,
+  mountProblemReporter,
+  readVoiceOrbBands,
+  type VoiceOrbActivity,
+} from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
@@ -145,6 +153,8 @@ type NativeBridge = {
   }): Promise<DeletionPreviewResponse>;
   retryHistoryDeletion(options: { deletionOperationId: string }): Promise<SessionDeletionStatus>;
   getSettingsCapabilities(options?: { search?: string }): Promise<SettingsCapabilities>;
+  getProblemReportDefaultModel(): Promise<unknown>;
+  sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
   setOperatorModel(
     options: { sessionId: string } & OperatorModelChoice,
@@ -905,6 +915,29 @@ const chatDrawerController = mountChatDrawer(
   },
 );
 mountChatPreferences($("#chat-preferences"));
+mountProblemReporter({
+  button: $<HTMLButtonElement>("#report-problem"),
+  host: $("#problem-reporter"),
+  platform: "android",
+  getSessionId: () => thread.target?.sessionId,
+  getDefaultModel: async () =>
+    operatorModelChoiceSchema.parse(await Native.getProblemReportDefaultModel()),
+  getProviders: async (search) =>
+    settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities({ search })).operator
+      .providers,
+  send: async (report) => problemReportResultSchema.parse(await Native.sendProblemReport(report)),
+  openThread: (link) => {
+    const url = new URL(link);
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.hostname === location.hostname ||
+      !/^\/threads\/[^/]+\/[^/]+$/.test(url.pathname)
+    )
+      throw new Error("Invalid T3 thread link");
+    // Capacitor opens external web URLs with Android's ACTION_VIEW.
+    location.assign(url.href);
+  },
+});
 const operatorPicker = mountOperatorPicker($("#operator-picker-root"), {
   capabilities: (search?: string) => Native.getSettingsCapabilities({ search }),
   read: (sessionId) => Native.getOperatorModel({ sessionId }),
