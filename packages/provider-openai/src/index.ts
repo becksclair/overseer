@@ -858,7 +858,7 @@ export class OpenAiLiveGateway {
     const canInspect =
       Boolean(this.opts.onVisualQuestion) &&
       (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
-    const provisionalVisual = role === "user" && !armedVisual && route && canInspect;
+    const provisionalVisual = role === "user" && !armedVisual && canInspect;
     const finished: DialogueTurn = {
       role,
       text,
@@ -1039,7 +1039,7 @@ export class OpenAiLiveGateway {
             this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
             return;
           }
-          this.promoteNonVisualTurn(call, request.turn);
+          if (intent !== "unsure") this.promoteNonVisualTurn(call, request.turn);
           for (const id of folded) this.fold(call, id);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
@@ -1067,7 +1067,7 @@ export class OpenAiLiveGateway {
           this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
           return;
         }
-        this.promoteNonVisualTurn(call, request.turn);
+        if (intent !== "unsure") this.promoteNonVisualTurn(call, request.turn);
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1127,7 +1127,8 @@ export class OpenAiLiveGateway {
         (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
       const intent = await this.classify({ dialogue, allowVisual });
       if (intent !== "delegate" && intent !== "visual") {
-        if (!call.closed && !call.claimed.has(request.turn)) {
+        // Preserve provisional exclusion when classification is unsure; promote only confirmed non-visual turns.
+        if (intent !== "unsure" && !call.closed && !call.claimed.has(request.turn)) {
           this.promoteNonVisualTurn(call, request.turn);
         }
         return;

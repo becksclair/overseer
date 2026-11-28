@@ -753,6 +753,38 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
+  test("unsure classification and mid-turn hangup preserve fail-closed provisional exclusion on screen-capable calls", async () => {
+    const { gateway, socket, visualQuestions, turns } = await setupCall({
+      classify: async () => "unsure",
+    });
+
+    // 1) No-delegation turn classified as "unsure" remains excluded (never re-emitted visual:false).
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "unsure1",
+      delta: "Read the text on screen",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    await Bun.sleep(90);
+    const unsureEvents = turns.filter((t) => t.startMs === 100);
+    expect(unsureEvents.map((t) => t.visual)).toEqual([true]);
+
+    // 2) Open unarmed user turn flushed at hangup keeps visual:true and does not dispatch vision.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "hangup1",
+      delta: "Read the selected text",
+      start_ms: 500,
+      end_ms: 550,
+    });
+    gateway.closeCall("sess-vis");
+    const hangupEvents = turns.filter((t) => t.startMs === 500);
+    expect(hangupEvents.map((t) => t.visual)).toEqual([true]);
+    expect(visualQuestions).toHaveLength(0);
+    gateway.closeAll();
+  });
+
   test("Android and non-snapshot calls keep visual intent disabled and route normally to the operator", async () => {
     const seenAllowVisual: Array<boolean | undefined> = [];
     const socket = new FakeSocket();

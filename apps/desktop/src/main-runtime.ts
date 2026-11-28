@@ -791,6 +791,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                         "Content-Type": "application/json",
                         "X-Client-Id": record.clientId,
                         "X-Connection-Epoch": String(currentIdentity.connectionEpoch),
+                        ...(startGen !== undefined
+                          ? { "X-Snapshot-Generation": String(startGen) }
+                          : {}),
                       },
                       body: JSON.stringify({
                         arm: false,
@@ -807,18 +810,8 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                   );
                   const postGen = snapshotGenerationByWindow.get(event.sender.id)?.();
                   if (startGen !== undefined && postGen !== startGen) {
-                    if (uploaded.available) {
-                      void controlHttpRequest(
-                        `/v1/sessions/${encodeURIComponent(currentIdentity.sessionId)}/snapshots`,
-                        {
-                          method: "DELETE",
-                          headers: {
-                            "X-Client-Id": record.clientId,
-                            "X-Connection-Epoch": String(currentIdentity.connectionEpoch),
-                          },
-                        },
-                      );
-                    }
+                    // Clear already fenced out startGen on the server via X-Snapshot-Generation; do
+                    // not send a session-wide DELETE that could wipe a newer capture started after Clear.
                     result = {
                       status: "unavailable",
                       message: "Snapshot cleared during upload.",
