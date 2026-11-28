@@ -24,6 +24,10 @@ Task admission validates the ordered attachment IDs and transactionally binds th
 
 Unbound uploads are removed when explicitly discarded or after one hour of inactivity. Admitted bytes remain until the task is terminal and are then retained for a 24-hour recovery grace before purge. History deletion removes remaining session blobs. Reuse requires choosing the file again.
 
+## Browser domain filtering for desktop awareness
+
+`OVERSEER_SNAPSHOT_DENIED_DOMAINS` checks the host of the active top-level browser document. Content inside an embedded frame is covered by the enclosing page’s host. When **Read Selection** checks the domain policy, the selected text must come from the same browser window whose top-level document was checked.
+
 ## Enrollment QR and device management
 
 The daemon's `--qr` interface is unchanged, but rendering is fully bundled through `qrcode@1.5.4`. With no output path it prints a UTF-8 terminal QR. `OVERSEER_ENROLLMENT_QR_OUTPUT` produces a PNG. Origin validation and discovery use the canonical `OVERSEER_PUBLIC_ORIGIN` or exactly one matching Tailscale Serve HTTPS handler; discovery ambiguity fails closed. No `qrencode` subprocess or system package is required.
