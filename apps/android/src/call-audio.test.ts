@@ -187,3 +187,12 @@ test("normal hangup can finish pending playback after teardown, an interrupted c
   await audio.start("second");
   expect(await audio.stop()).toBeUndefined();
 });
+
+test("assistant-launched calls can show controls without prompting for notifications", async () => {
+  const { audio, controls, notifications } = setup();
+  await audio.start("assist-call");
+  audio.showControls(true);
+  expect(controls.hidden).toBe(false);
+  expect(notifications).toEqual([]);
+  await audio.stop();
+});

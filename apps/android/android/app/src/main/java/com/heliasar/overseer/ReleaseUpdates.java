@@ -55,6 +55,11 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         check();
     }
 
+    static void resumeDeferred(MainActivity activity) {
+        foreground = activity;
+        schedule(15_000);
+    }
+
     static void pause(MainActivity activity) {
         if (foreground != activity) return;
         foreground = null;
@@ -91,6 +96,12 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         if (foreground != null) MAIN.postDelayed(CHECK, delay);
     }
 
+    private static boolean voiceOrAssistantBusy(MainActivity activity) {
+        return CallAudioPlugin.callInProgress()
+            || SecureCredentialPlugin.isVoiceConnecting()
+            || (activity != null && activity.hasPendingAssistantLaunch());
+    }
+
     private static void check() {
         if (foreground == null || checking || installInProgress(foreground) || updatePrompt != null) return;
         long snooze = foreground.getSharedPreferences("release-updates", 0)
@@ -99,7 +110,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             schedule(Math.min(snooze, INTERVAL));
             return;
         }
-        if (CallAudioPlugin.callInProgress()) {
+        if (voiceOrAssistantBusy(foreground)) {
             schedule(15_000);
             return;
         }
@@ -159,7 +170,11 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     private static void offerPermission(String version) {
         finished(INTERVAL);
         MainActivity activity = foreground;
-        if (activity == null || CallAudioPlugin.callInProgress()) return;
+        if (activity == null) return;
+        if (voiceOrAssistantBusy(activity)) {
+            schedule(15_000);
+            return;
+        }
         updatePrompt = new AlertDialog.Builder(activity)
             .setTitle("Overseer " + version + " is available")
             .setMessage("Allow Overseer to install signed updates from Vesper on this device.")
@@ -181,7 +196,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     private static void offerSystemInstaller(File apk, String version) {
         finished(INTERVAL);
         MainActivity activity = foreground;
-        if (activity == null || CallAudioPlugin.callInProgress()) {
+        if (activity == null || voiceOrAssistantBusy(activity)) {
             apk.delete();
             schedule(15_000);
             return;
@@ -192,7 +207,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
             .setOnCancelListener(dialog -> snooze(activity))
             .setNegativeButton("Later", (dialog, which) -> snooze(activity))
             .setPositiveButton("Update", (dialog, which) -> {
-                if (foreground != activity || CallAudioPlugin.callInProgress()) return;
+                if (foreground != activity || voiceOrAssistantBusy(activity)) return;
                 // Keep one private file readable for the lifetime of the installer's URI grant.
                 File ready = installerApk(activity);
                 try {
@@ -297,7 +312,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     private static void install(Context context, int id) {
         checking = false;
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
-        if (foreground == null || CallAudioPlugin.callInProgress()) {
+        if (foreground == null || voiceOrAssistantBusy(foreground)) {
             installer.abandonSession(id);
             schedule(15_000);
             return;
@@ -320,7 +335,7 @@ public final class ReleaseUpdates extends BroadcastReceiver {
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (foreground != null && !CallAudioPlugin.callInProgress() && confirm != null) {
+            if (foreground != null && !voiceOrAssistantBusy(foreground) && confirm != null) {
                 foreground.startActivity(confirm);
             } else {
                 context.getPackageManager().getPackageInstaller().abandonSession(id);
