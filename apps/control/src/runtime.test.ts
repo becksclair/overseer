@@ -1152,20 +1152,24 @@ describe("local context at call startup", () => {
         model: { instanceId: "codexo" },
         runtimeMode: "approval-required",
       });
-      expect(worker.actions[0]).toMatchObject({
-        kind: "prompt",
-        text: expect.stringContaining("whatsapp_get_unread_messages"),
-      });
+      const unreadPrompt = worker.actions[0];
+      expect(unreadPrompt?.kind).toBe("prompt");
+      if (unreadPrompt?.kind !== "prompt") throw new Error("Missing startup unread prompt");
+      expect(unreadPrompt.text).toContain("whatsapp_get_unread_messages");
+      expect(unreadPrompt.text).toContain("(WhatsApp voice note)");
+      expect(unreadPrompt.text).toContain("(WhatsApp voice note, pending)");
+      expect(unreadPrompt.text).toContain("(WhatsApp voice note, partial)");
+      expect(unreadPrompt.text).toContain("(WhatsApp voice note, unavailable)");
       operatorReply(
         worker,
         "unread-result",
-        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp)",
+        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
       );
       operatorFinish(worker, "unread-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
       expect(gateway.backgrounds[0]!.brief).toContain(
-        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp)",
+        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
       );
       expect(gateway.outputs).toHaveLength(0);
 
@@ -1181,7 +1185,9 @@ describe("local context at call startup", () => {
       if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
       expect(delegated.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
       expect(delegated.text).toContain("Unread WhatsApp messages (checked ");
-      expect(delegated.text).toContain("asked whether dinner is still at 8pm");
+      expect(delegated.text).toContain(
+        "asked whether dinner is still at 8pm (WhatsApp voice note)",
+      );
     } finally {
       await fixture.close();
     }
