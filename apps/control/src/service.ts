@@ -1,7 +1,12 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
-import { Ledger, type EventDraft, type OperatorBinding } from "./ledger.ts";
+import {
+  Ledger,
+  SessionAuthorizationError,
+  type EventDraft,
+  type OperatorBinding,
+} from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -1689,6 +1694,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }),
           );
         } catch (error) {
+          if (error instanceof SessionAuthorizationError)
+            return errorResponse("forbidden", "This session is unavailable", 403);
           return errorResponse("invalid_request", safeMessage(error));
         }
       }

@@ -2288,19 +2288,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ended: false,
               localityRequest: requestLocality(session.sessionId, session.connectionEpoch),
             });
-          else if (!intent.ended) {
+          else {
+            // A lost final hangup acknowledgement may be retried across a same-call resume.
             intent.connectionEpoch = session.connectionEpoch;
             // A result can become durable while control is offline, before there is a delivery to replay.
-            for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
-              session.sessionId,
-            )) {
-              if (closedOpenAiCalls.get(providerSessionId)?.recoveryIntent === intent)
-                tryReentry({
-                  ...candidate,
-                  voiceSessionId: session.sessionId,
-                  connectionEpoch: session.connectionEpoch,
-                });
-            }
+            if (!intent.ended)
+              for (const { providerSessionId, ...candidate } of ledger.hiddenLateOutcomeReentries(
+                session.sessionId,
+              )) {
+                if (closedOpenAiCalls.get(providerSessionId)?.recoveryIntent === intent)
+                  tryReentry({
+                    ...candidate,
+                    voiceSessionId: session.sessionId,
+                    connectionEpoch: session.connectionEpoch,
+                  });
+              }
           }
           const connection = openAiConnections.get(session.sessionId);
           if (

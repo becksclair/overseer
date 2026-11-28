@@ -1592,6 +1592,43 @@ describe("operator runtime", () => {
     }
   });
 
+  test("a saved final hangup retries after a same-call text resume without reopening media", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    const callId = crypto.randomUUID();
+    try {
+      const epoch = await control("start", callId);
+      expect((await call("POST", epoch, callId)).status).toBe(200);
+      expect(await (await call("DELETE", epoch, callId)).json()).toEqual({ closed: true });
+      const resumed = await control("resume", callId);
+      expect(resumed).toBeGreaterThan(epoch);
+      const retry = await call("DELETE", epoch, callId);
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toEqual({ closed: false });
+      expect((await call("POST", resumed, callId)).ok).toBeFalse();
+      expect((await call("DELETE", resumed + 1, callId)).ok).toBeFalse();
+      expect(gateway.closedCalls).toEqual(["voice-1"]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a saved final hangup gets a terminal denial for missing and foreign sessions", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    const callId = crypto.randomUUID();
+    try {
+      const missing = await call("DELETE", 1, callId);
+      const epoch = await control("start", callId);
+      expect((await call("POST", epoch, callId)).status).toBe(200);
+      const foreign = await call("DELETE", epoch, callId, { device: "other" });
+      expect([missing.status, foreign.status]).toEqual([403, 403]);
+      expect(await missing.json()).toEqual(await foreign.json());
+      expect(gateway.activeSessions.has("voice-1")).toBeTrue();
+      expect(gateway.closedCalls).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
   test.each(["same", "different", "silent"] as const)(
     "a device resume during signaling is fenced to the voice call (%s)",
     async (resuming) => {

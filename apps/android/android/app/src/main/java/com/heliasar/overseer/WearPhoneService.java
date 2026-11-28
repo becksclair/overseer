@@ -195,14 +195,15 @@ public final class WearPhoneService extends WearableListenerService {
         JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
         if (!available(item) || !session.equals(item.getString("sessionId")))
             throw new WristError("This thread is unavailable for OpenAI voice.");
+        WearCallBinding opening = new WearCallBinding(node, session, call, 0);
         WearCallBinding previous = binding(c);
         if (previous != null) {
-            if (!previous.node().equals(node) || previous.call().equals(call))
+            monitorIfNeeded(c, previous);
+            if (!previous.node().equals(node) || previous.call().equals(call) || !watchReportsActive(c, opening))
                 throw new WristError("A watch call is already in progress.");
-            // The same watch starting a new logical call retires a call left by its previous process.
+            // Only the call currently displayed on this watch may replace its abandoned binding.
             finish(c, device, previous);
         }
-        WearCallBinding opening = new WearCallBinding(node, session, call, 0);
         save(c, opening);
         negotiatingSession = session;
         WearCallBinding live = opening;
@@ -222,6 +223,7 @@ public final class WearPhoneService extends WearableListenerService {
             checkLater(c, live, 0);
             return result;
         } catch (Exception failure) {
+            closeControl(call);
             try {
                 finish(c, device, live);
             } catch (Exception cleanup) {
@@ -238,7 +240,14 @@ public final class WearPhoneService extends WearableListenerService {
     private static JSONObject end(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
                                   String session, String call) throws Exception {
         WearCallBinding saved = binding(c);
-        if (saved != null && saved.matches(node, session, call)) finish(c, device, saved);
+        if (saved != null && saved.matches(node, session, call)) {
+            try {
+                finish(c, device, saved);
+            } catch (Exception failure) {
+                monitorIfNeeded(c, saved);
+                throw failure;
+            }
+        }
         return new JSONObject().put("closed", true);
     }
 
@@ -268,6 +277,16 @@ public final class WearPhoneService extends WearableListenerService {
             throw new IOException("Could not save watch call");
     }
 
+    private static boolean watchReportsActive(Context c, WearCallBinding saved) throws Exception {
+        byte[] reply = Tasks.await(Wearable.getMessageClient(c).sendRequest(saved.node(), WearProtocol.STATUS,
+            bytes(saved.identity())), 8, TimeUnit.SECONDS);
+        return new JSONObject(new String(reply, StandardCharsets.UTF_8)).getBoolean("active");
+    }
+
+    private static void monitorIfNeeded(Context c, WearCallBinding saved) {
+        if (!saved.call().equals(monitored)) checkLater(c, saved, 0);
+    }
+
     private static void checkLater(Context c, WearCallBinding saved, int missed) {
         monitored = saved.call();
         Network.IO.schedule(() -> checkWatch(c, saved, missed), 30, TimeUnit.SECONDS);
@@ -277,9 +296,7 @@ public final class WearPhoneService extends WearableListenerService {
         if (!saved.equals(binding(c))) return;
         boolean active;
         try {
-            byte[] reply = Tasks.await(Wearable.getMessageClient(c).sendRequest(saved.node(), WearProtocol.STATUS,
-                bytes(saved.identity())), 8, TimeUnit.SECONDS);
-            active = new JSONObject(new String(reply, StandardCharsets.UTF_8)).getBoolean("active");
+            active = watchReportsActive(c, saved);
         } catch (Exception unreachable) {
             if (missed == 0) {
                 checkLater(c, saved, 1);
@@ -287,8 +304,20 @@ public final class WearPhoneService extends WearableListenerService {
             }
             active = false;
         }
-        if (active) checkLater(c, saved, 0);
+        if (active && (control != null || !enrollmentRevoked(c))) checkLater(c, saved, 0);
         else endAndNotify(c, saved);
+    }
+
+    // A detached bootstrap cannot receive the daemon's device-revoked close frame.
+    private static boolean enrollmentRevoked(Context c) {
+        try {
+            request(SecureCredentialPlugin.config(c), "/v1/android/devices/self", "GET", null);
+        } catch (SecureCredentialPlugin.HttpStatusException status) {
+            return status.code == 401 || status.code == 403;
+        } catch (Exception unavailable) {
+            // A temporary control-path outage can leave direct watch audio healthy.
+        }
+        return false;
     }
 
     private static void endAndNotify(Context c, WearCallBinding saved) {
@@ -387,14 +416,19 @@ public final class WearPhoneService extends WearableListenerService {
         }
 
         @Override public void onClosing(WebSocket ws, int code, String reason) { ws.close(1000, null); }
-        @Override public void onClosed(WebSocket ws, int code, String reason) { disconnected(); }
-        @Override public void onFailure(WebSocket ws, Throwable t, Response response) { disconnected(); }
+        @Override public void onClosed(WebSocket ws, int code, String reason) { disconnected(code == 4003); }
+        @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
+            disconnected(response != null && (response.code() == 401 || response.code() == 403));
+        }
 
-        private void disconnected() {
+        private void disconnected(boolean revoked) {
             gate.countDown();
             Network.IO.execute(() -> {
+                if (control != this) return;
+                control = null;
+                if (!revoked) return;
                 WearCallBinding saved = binding(context);
-                if (control == this && saved != null && call.equals(saved.call())) endAndNotify(context, saved);
+                if (saved != null && call.equals(saved.call())) endAndNotify(context, saved);
             });
         }
     }

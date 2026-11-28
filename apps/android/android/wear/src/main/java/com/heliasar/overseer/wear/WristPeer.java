@@ -71,7 +71,6 @@ final class WristPeer extends OpenAiRtcPeer {
             switch (new JSONObject(message).optString("type")) {
                 case "session.started" -> listener.connected();
                 case "session.closed" -> listener.finished("");
-                case "error" -> listener.finished("OpenAI reported a voice error.");
             }
         } catch (JSONException ignored) {}
     }

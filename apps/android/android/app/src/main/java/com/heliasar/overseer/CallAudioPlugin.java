@@ -26,7 +26,7 @@ public final class CallAudioPlugin extends Plugin {
     private static volatile CallAudioPlugin current;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile String callId;
-    private String awaitingRendererStop;
+    private volatile String awaitingRendererStop;
     private PluginCall pendingStart;
     private volatile VoiceCallService service;
     private CallAudioDevices devices;

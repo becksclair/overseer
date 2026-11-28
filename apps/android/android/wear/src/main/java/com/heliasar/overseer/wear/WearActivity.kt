@@ -138,8 +138,9 @@ class WearActivity : ComponentActivity() {
                 val desiredId = pinnedId ?: if (cursor.isEmpty()) result.selectedId else selected?.id
                 selected = threads.firstOrNull { it.id == desiredId }
                 // Restore a wrist-selected thread even when it has moved beyond the first page.
-                if (pinnedId != null && selected == null && !choosing && nextCursor.isNotEmpty()) {
-                    loadPage(nextCursor)
+                if (pinnedId != null && selected == null) {
+                    if (result.nextCursor.isEmpty()) preferences.edit().remove(result.nodeId).apply()
+                    else if (!choosing && nextCursor.isNotEmpty()) loadPage(nextCursor)
                 }
             } else {
                 val message = task.exception?.localizedMessage ?: getString(R.string.phone_unavailable_detail)
