@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DEFAULT_CONTROL_PORT, resolveControlToken } from "./control-token.ts";
 
 /** Resolve and publish, as the daemon does once its listener is bound. */
@@ -53,8 +53,25 @@ describe("control token", () => {
       port: DEFAULT_CONTROL_PORT,
       path,
     });
-    expect(await start({ environmentToken: "worktree", port: 18787, path })).toBe("worktree");
+    const worktreePath = join(dirname(path), "control-token-18787");
+    expect(await start({ environmentToken: "worktree", port: 18787, path: worktreePath })).toBe(
+      "worktree",
+    );
     expect((await readFile(path, "utf8")).trim()).toBe(shared);
+    expect((await readFile(worktreePath, "utf8")).trim()).toBe("worktree");
+  });
+
+  test("seeds a custom listener's first token from the legacy shared credential", async () => {
+    const legacyPath = tokenPath();
+    const legacy = await start({
+      environmentToken: undefined,
+      port: DEFAULT_CONTROL_PORT,
+      path: legacyPath,
+    });
+    const path = join(dirname(legacyPath), "control-token-18787");
+    expect(await start({ environmentToken: undefined, port: 18787, path })).toBe(legacy);
+    expect((await readFile(path, "utf8")).trim()).toBe(legacy);
+    expect((await readFile(legacyPath, "utf8")).trim()).toBe(legacy);
   });
 
   test("tightens an existing token file's permissions", async () => {

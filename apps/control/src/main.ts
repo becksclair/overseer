@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
@@ -13,12 +14,12 @@ import {
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
-import type { AuthPrincipal } from "./service.ts";
+import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
-import { overseerProjectDirectory } from "./project-directory.ts";
+import { overseerLedgerPath } from "./project-directory.ts";
 import { createT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
@@ -55,12 +56,82 @@ function bearerMatches(request: Request, expected: string): boolean {
 }
 
 export async function main(): Promise<void> {
-  if (process.argv.length === 3 && process.argv[2] === "--version") {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--version") {
     console.log(`overseerd ${projectPackage.version}`);
     return;
   }
-  const enrollmentQr = parseEnrollmentQrArgs(process.argv.slice(2));
-  const directory = await overseerProjectDirectory(process.env);
+  const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
+  const signIn = args.length === 1 && args[0] === "--t3-sign-in";
+  let close: (() => Promise<void>) | undefined;
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    // T3 or a client can be unresponsive while an active session is shutting down.
+    if (desktopOwned) setTimeout(() => process.exit(0), 3000).unref();
+    try {
+      await close?.();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  if (desktopOwned) {
+    // Electron owns the write end. EOF also covers crashes and SIGKILL during startup.
+    process.stdin.once("end", stop);
+    process.stdin.once("error", stop);
+    process.stdin.resume();
+  }
+  if (desktopOwned || signIn) {
+    try {
+      const values = parseEnv(await readFile(join(homedir(), ".overseer", "daemon.env"), "utf8"));
+      for (const [name, value] of Object.entries(values)) {
+        // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
+        if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
+          process.env[name] = value;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  if (signIn) {
+    await import("./t3-sign-in.ts");
+    return;
+  }
+  const enrollmentQr = desktopOwned ? undefined : parseEnrollmentQrArgs(args);
+  const address = controlListener(process.env);
+  let listener: ReturnType<typeof reserveControlListener>;
+  try {
+    listener = reserveControlListener(address);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    throw new StartupError(
+      `Port ${address.port} is already in use. Check for a running overseerd.`,
+      {
+        cause: error,
+      },
+    );
+  }
+  try {
+    close = await startDaemon(
+      listener,
+      enrollmentQr,
+      desktopOwned && process.platform === "darwin",
+    );
+  } catch (error) {
+    listener.stop(true);
+    throw error;
+  }
+}
+
+async function startDaemon(
+  listener: ReturnType<typeof reserveControlListener>,
+  enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
+  macAppOwned: boolean,
+) {
+  const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   const operators = await createT3OperatorManager({
     credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
     origin: process.env.OVERSEER_T3_ORIGIN,
@@ -69,7 +140,6 @@ export async function main(): Promise<void> {
     onError: (error) =>
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
-  const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
@@ -155,7 +225,8 @@ export async function main(): Promise<void> {
     gemini && process.env.GEMINI_API_KEY
       ? createGeminiEphemeralTokenIssuer({ apiKey: process.env.GEMINI_API_KEY })
       : undefined;
-  const { hostname, port } = controlListener(process.env);
+  const hostname = listener.hostname!;
+  const port = listener.port!;
   const { token, publish: publishControlToken } = await resolveControlToken({
     environmentToken: process.env.OVERSEER_CONTROL_TOKEN,
     port,
@@ -190,6 +261,7 @@ export async function main(): Promise<void> {
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     ledger,
+    listener,
     hostname,
     port,
     phoneMcpKey: phoneAccess.key,
@@ -231,13 +303,10 @@ export async function main(): Promise<void> {
   await publishControlToken();
   await phoneAccess.publish();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
-  const stop = async () => {
+  return async () => {
     await runtime.close();
     ledger.close();
-    process.exit(0);
   };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
 }
 
 if (import.meta.main)

@@ -77,6 +77,30 @@ test("a link left by a removed checkout is repointed at the current one", async 
   }
 });
 
+test("the packaged app takes over the default checkout link and preserves a custom link", async () => {
+  const root = await mkdtemp(join(tmpdir(), "overseer-packaged-skill-"));
+  try {
+    const packaged = join(root, "app", "music-playback");
+    const legacy = join(root, "projects/overseer/.agents/skills/music-playback");
+    const custom = join(root, "my-skills", "music-playback");
+    for (const directory of [packaged, legacy, custom]) await mkdir(directory, { recursive: true });
+    for (const [project, original, expected] of [
+      ["migrated", legacy, packaged],
+      ["custom", custom, custom],
+    ] as const) {
+      const workspace = join(root, project);
+      const skills = join(workspace, ".agents", "skills");
+      await mkdir(skills, { recursive: true });
+      const link = join(skills, "music-playback");
+      await symlink(original, link);
+      await provisionMusicSkill(workspace, packaged, legacy);
+      expect(await readlink(link)).toBe(expected);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a symlink lookup error preserves the operator's original entry", async () => {
   const root = await mkdtemp(join(tmpdir(), "overseer-skill-link-"));
   try {

@@ -82,7 +82,13 @@ Raw audio never traverses `overseerd` or OpenCode. The two providers share a nor
 
 The operator backend is T3 Code, running on the same Mac as `overseerd`. Each voice session gets its own thread in a dedicated T3 project, **Overseer**, rooted at `~/.overseer/operator`. The project's `AGENTS.md` holds the operator's standing instructions. The thread inherits the global agent configuration (persona, skills, MCP servers). `operator.runtime_mode` sets its T3 permission mode: `full-access` (the default) asks for nothing, and `auto-accept-edits` accepts file edits but holds other steps (for example network commands) for approval. Overseer cannot answer those prompts: approve them in T3 Code, while Overseer shows the task as waiting for approval. Structured questions still flow through Overseer.
 
-`overseerd` talks to T3 as an approved MCP client. To sign it in once, run this and approve **Overseer** in T3 Code with Full access:
+`overseerd` talks to T3 as an approved MCP client. On a Mac with Overseer installed in Applications, run the bundled sign-in command and approve **Overseer** in T3 Code with Full access.
+
+```sh
+/Applications/Overseer.app/Contents/Helpers/overseerd --t3-sign-in
+```
+
+For a source installation, run the equivalent command from the checkout.
 
 ```sh
 bun run t3:sign-in
@@ -103,7 +109,8 @@ its description. Learned skills carry the `metadata.author: kate-learning` marke
 remove or restore a learned skill to move it out of or back into the active catalog.
 
 For scheduled learning, run `bun run learning:install` on the daemon host. Set `--workspace`
-and `--database` when the operator project or live daemon ledger uses a custom location. This
+when the operator project uses a custom location. Set `--database` to the live ledger path
+for a packaged Mac app or a standalone daemon with a custom database path. This
 installs the authoring skill and a standalone history reader in the operator workspace, so
 future reviews can run independently of this checkout. Create one daily T3 scheduled task in
 the operator project with the prompt printed by the installer, an unbound thread, and a fresh
@@ -372,13 +379,31 @@ A left click on the Overseer tray icon restores and focuses the main window. The
 voice-bubble controls separate and provides explicit **Show Overseer** and **Quit Overseer**
 actions; only explicit application quit tears down the desktop process.
 
-The desktop app, packaged or not, talks only to the `overseerd` on the same machine
-(`ws://127.0.0.1:8787/v1/control` by default; `OVERSEER_CONTROL_URL` may name another loopback
-port, and remote URLs are rejected). The admin token comes from `OVERSEER_CONTROL_TOKEN`, or else
-from the owner-only `~/.overseer/control-token` that `overseerd` creates on first start, so a
-Finder-launched app pairs with the local daemon without configuration. Use a distinct loopback
-port per checkout during development. Android retains its explicit, Keystore-protected enrollment
-origin.
+### Running the control service
+
+Choose one owner per host.
+
+- **Personal Mac.** The packaged Overseer app starts the copy of `overseerd` inside its bundle.
+  Closing the window keeps the service available from the menu bar. Quitting the app or losing
+  its main process takes the service offline, including for Android. The Mac updater replaces
+  the app and daemon together. A port conflict is a startup error.
+- **Headless server.** Run `bun run apps/control/src/main.ts` from the checkout under your service
+  manager with the daemon's environment. The server can serve enrolled phones without Electron.
+  Update this installation when upgrading the server.
+
+For a Finder launch, put the daemon settings in `~/.overseer/daemon.env` (mode `0600`).
+The Mac app creates new databases at `~/Library/Application Support/Overseer/overseer.sqlite`.
+If that file is absent, the app falls back to an existing checkout database.
+Set `OVERSEER_DATABASE` to use a specific file.
+Set `OPENAI_API_KEY` there and sign in to T3 as described above. The default listener is
+`127.0.0.1:8787`. Use `OVERSEER_PORT` to select another port. The packaged app follows its
+helper's listener and reads the local admin token. When using `bun run android:enroll:qr` with
+a custom port, export the same `OVERSEER_PORT` in the shell that runs the command.
+Source development continues to use a separately started daemon and a distinct loopback port
+per checkout. Set `OVERSEER_CONTROL_URL` to override the local route or
+`OVERSEER_CONTROL_TOKEN` to override the token in a source-launched desktop app.
+
+For an existing Mac LaunchAgent, follow the [one-time switch to app ownership](docs/vesper-updates.md#switch-an-existing-mac-to-the-bundled-daemon).
 
 ## Documentation
 

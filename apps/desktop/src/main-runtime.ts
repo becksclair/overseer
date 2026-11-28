@@ -46,13 +46,15 @@ import {
   developmentRendererPage,
   permitsDevelopmentNavigation,
 } from "./development-renderer-url.ts";
-import { installCloseToTray } from "./desktop-window-lifecycle.ts";
+import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
+import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import { attachmentSelectionError } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
+  type DesktopControlRoute,
   BoundedResponseTooLargeError,
   readBoundedResponseText,
   resolveDesktopControlRoute,
@@ -67,8 +69,15 @@ import {
   type ClientDeliveryReceipt,
 } from "@overseer/protocol";
 
-// OpenAI credentials belong exclusively to overseerd, even if the desktop was launched
-// from a shell that happened to export one.
+const ownsDaemon = process.platform === "darwin" && app.isPackaged;
+const primaryInstance = !ownsDaemon || app.requestSingleInstanceLock();
+const daemonDirectory = path.join(os.homedir(), ".overseer");
+let daemonEnvironment = ownsDaemon && primaryInstance ? { ...process.env } : undefined;
+let daemon: OwnedDaemon | undefined;
+let ownedRoute: DesktopControlRoute | undefined;
+let quitting = false;
+
+// Pass shell credentials only to the daemon. Chromium and renderer subprocesses inherit the scrubbed environment.
 delete process.env.OPENAI_API_KEY;
 
 protocol.registerSchemesAsPrivileged([
@@ -355,13 +364,23 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
 });
 
 function controlRoute() {
-  return resolveDesktopControlRoute(process.env, readControlTokenFile);
+  if (ownsDaemon) {
+    if (!ownedRoute) throw new Error("The bundled overseerd is unavailable.");
+    return ownedRoute;
+  }
+  return resolveDesktopControlRoute(
+    process.env,
+    (port) =>
+      readControlTokenFile(ownedControlTokenPath(daemonDirectory, port)) || readControlTokenFile(),
+  );
 }
 
 /** The daemon's owner-only control token, shared with this app for a Finder launch. */
-function readControlTokenFile(): string | undefined {
+function readControlTokenFile(
+  tokenPath = path.join(daemonDirectory, "control-token"),
+): string | undefined {
   try {
-    return readFileSync(path.join(os.homedir(), ".overseer", "control-token"), "utf8").trim();
+    return readFileSync(tokenPath, "utf8").trim();
   } catch {
     return undefined;
   }
@@ -518,8 +537,9 @@ function createWindow() {
   });
   nativeTheme.on("updated", updateCanvasColor);
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
+  if (ownsDaemon) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
-  installMacReleaseUpdater(window, allowClose);
+  installMacReleaseUpdater(window, allowClose, stopDaemon);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) =>
     permitsDesktopMedia(ownerWebContentsId, webContents?.id, permission, requestingOrigin),
@@ -1608,8 +1628,55 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
   return { available: true, answerSdp };
 });
 
-app.whenReady().then(() => {
-  registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
-  createWindow();
-});
+async function stopDaemon() {
+  quitting = true;
+  ownedRoute = undefined;
+  await daemon?.stop();
+  daemon = undefined;
+}
+
+function daemonFailed(message: string) {
+  ownedRoute = undefined;
+  if (!quitting) dialog.showErrorBox("Overseer service unavailable", message);
+  app.quit();
+}
+
+if (!primaryInstance) {
+  app.quit();
+} else {
+  if (ownsDaemon) {
+    app.on("before-quit", (event) => {
+      if (!daemon) {
+        quitting = true;
+        return;
+      }
+      event.preventDefault();
+      if (!quitting) void stopDaemon().then(() => app.quit());
+    });
+  }
+  app.whenReady().then(async () => {
+    if (quitting) return;
+    if (ownsDaemon) {
+      try {
+        daemon = startOwnedDaemon({
+          executable: path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
+          directory: daemonDirectory,
+          environment: daemonEnvironment,
+          onUnexpectedExit: daemonFailed,
+        });
+        daemonEnvironment = undefined;
+        const port = await daemon.ready;
+        if (quitting) return;
+        const token = readControlTokenFile(ownedControlTokenPath(daemonDirectory, port));
+        if (!token) throw new Error("Could not read the bundled service's control token.");
+        ownedRoute = { url: `ws://127.0.0.1:${port}/v1/control`, token };
+      } catch (error) {
+        if (!quitting) daemonFailed(error.message);
+        return;
+      }
+    }
+    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+    createWindow();
+  });
+}
 app.on("window-all-closed", () => app.quit());

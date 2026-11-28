@@ -118,6 +118,7 @@ class SnapshotBindingRefused extends Error {}
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
+  listener?: Bun.Server<SocketData>;
   ledger?: Ledger;
   ledgerPath?: string;
   authenticate?: AuthPredicate;
@@ -434,6 +435,14 @@ function bootstrap(input: unknown): SessionBootstrap {
   };
 }
 
+/** Claim the socket before operator provisioning and ledger recovery can change shared state. */
+export function reserveControlListener(address: { hostname: string; port: number }) {
+  return Bun.serve<SocketData>({
+    ...address,
+    fetch: () => new Response("overseerd is starting", { status: 503 }),
+  });
+}
+
 export function createControlService(options: ControlServiceOptions = {}) {
   const traceControl = process.env.OVERSEER_ACCEPTANCE_TRACE_CONTROL === "1";
   let traceBudget = 64;
@@ -651,7 +660,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
-  const server = Bun.serve<SocketData>({
+  const handlers: Bun.Serve.Options<SocketData> = {
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     fetch: async (request, bunServer) => {
@@ -2150,7 +2159,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       },
     },
-  });
+  };
+  const server = options.listener ? options.listener.reload(handlers) : Bun.serve(handlers);
 
   return {
     server,

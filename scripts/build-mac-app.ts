@@ -12,9 +12,9 @@
  *
  * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
-import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -76,6 +76,38 @@ async function writeIcon(appRoot: string): Promise<void> {
   await rm(iconset, { recursive: true, force: true });
 }
 
+async function buildBundledDaemon(contents: string): Promise<string> {
+  const executable = join(contents, "Helpers/overseerd");
+  await mkdir(dirname(executable), { recursive: true });
+  run([
+    process.execPath,
+    "--no-env-file",
+    "build",
+    "--compile",
+    "--env=disable",
+    "--no-compile-autoload-dotenv",
+    "--no-compile-autoload-bunfig",
+    "--outfile",
+    executable,
+    "apps/control/src/main.ts",
+  ]);
+
+  // Only these shipped assets belong in a release. Operator workspaces and credentials are local.
+  const assets: Array<[string, string]> = [
+    [".agents/skills/music-playback/SKILL.md", "skills/music-playback/SKILL.md"],
+    ["packages/t3-operator/skills/kate-learn/SKILL.md", "skills/kate-learn/SKILL.md"],
+  ];
+  for (const persona of ["base", "sky"])
+    for (const name of ["persona.json", "live.md", "operator.md"])
+      assets.push([`packages/personas/personas/${persona}/${name}`, `personas/${persona}/${name}`]);
+  for (const [source, destination] of assets) {
+    const target = join(contents, "Resources/overseerd", destination);
+    await mkdir(dirname(target), { recursive: true });
+    await copyFile(join(projectRoot, source), target);
+  }
+  return executable;
+}
+
 export async function buildMacApp(outputRoot: string, publishable = false): Promise<string> {
   if (process.platform !== "darwin") throw new Error("Overseer.app can only be built on macOS");
   const signingDirectory = join(homedir(), "Library/Application Support/Overseer Release Signing");
@@ -126,7 +158,7 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
   // Identity: rename the executable and set what macOS shows and asks permission for.
   const contents = join(appRoot, "Contents");
   const helpers = join(contents, "Helpers");
-  await mkdir(helpers, { recursive: true });
+  const daemon = await buildBundledDaemon(contents);
   await rename(
     join(payload, "dist", "Overseer Location.app"),
     join(helpers, "Overseer Location.app"),
@@ -173,6 +205,8 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
     { quiet: true },
   );
   run(["codesign", "--verify", "--deep", "--strict", appRoot], { quiet: true });
+  if (run([daemon, "--version"], { quiet: true }).trim() !== `overseerd ${version}`)
+    throw new Error("Bundled overseerd version does not match the app");
 
   const archive = join(outputRoot, `Overseer-${version}-mac-${process.arch}.zip`);
   await rm(archive, { force: true });
