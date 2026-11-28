@@ -1235,7 +1235,9 @@ export class OpenAiLiveGateway {
       state.failed = true;
       state.pendingSummary = undefined;
       for (const id of state.delegationIds) {
-        this.append(call, "thinking", id, VISUAL_FAILED_NOTE);
+        if (!this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
+          (state.pendingFailDelegations ??= new Set()).add(id);
+        }
       }
       if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     };

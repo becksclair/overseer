@@ -1240,5 +1240,73 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       ),
     ).toBe(true);
     failGw.closeAll();
+
+    // 5) Visual-handler failure during a transient sideband disconnect replays delegation closure on reconnect.
+    const reconnectSockets: FakeSocket[] = [];
+    let rejectHandler!: (err: Error) => void;
+    const reconnGw = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      classify: async () => "none",
+      onFunctionCall: () => {},
+      onVisualQuestion: () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectHandler = reject;
+        }),
+      onError: () => {},
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            session: { id: "live_vis_fail_reconn" },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        const s = new FakeSocket();
+        reconnectSockets.push(s);
+        setTimeout(() => s.onopen?.(), 0);
+        return s;
+      },
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 15,
+        idleNudgeQuietMs: 25,
+        reconnectMinMs: 20,
+        reconnectMaxMs: 40,
+      },
+    });
+    await reconnGw.createCall({
+      voiceSessionId: "sess-vis-fail-reconn",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+    reconnGw.armVisualSnapshot({
+      voiceSessionId: "sess-vis-fail-reconn",
+      armedUntil: Date.now() + 10_000,
+    });
+    reconnectSockets[0]!.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vfr1",
+      delta: "Check this tab.",
+      start_ms: 10,
+      end_ms: 20,
+    });
+    reconnectSockets[0]!.emit({
+      type: "session.delegation.created",
+      event_id: "vfr2",
+      delegation: { id: "del_vis_fail_reconn", type: "client" },
+    });
+    await Bun.sleep(40);
+    // Drop sideband BEFORE visual handler rejects -> closure is queued and replayed after reconnect.
+    reconnectSockets[0]!.close();
+    rejectHandler(new Error("vision lane crashed while disconnected"));
+    await Bun.sleep(90);
+    expect(reconnectSockets.length).toBeGreaterThanOrEqual(2);
+    expect(
+      reconnectSockets[1]!.sent.some(
+        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_fail_reconn",
+      ),
+    ).toBe(true);
+    reconnGw.closeAll();
   });
 });
