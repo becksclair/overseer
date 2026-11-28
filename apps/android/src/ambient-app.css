@@ -215,35 +215,39 @@ h2 {
   left: 50%;
   z-index: -1;
   border-radius: 50%;
-  filter: blur(44px);
   opacity: var(--overseer-aurora-opacity);
   pointer-events: none;
+  will-change: transform;
 }
 .voice-stage::before {
-  top: 52%;
-  width: min(21rem, 86vw);
-  height: 15.5rem;
+  top: 48%;
+  width: min(29rem, 118vw);
+  height: 22rem;
   transform: translate(-52%, -6%);
   background: radial-gradient(
-    circle,
+    ellipse at center,
     var(--overseer-aurora-primary) 0%,
-    var(--overseer-aurora-primary-soft) 68%,
-    transparent 76%
+    var(--overseer-aurora-primary-soft) 38%,
+    transparent 72%
   );
   animation: overseer-aurora-primary 9s ease-in-out infinite alternate;
 }
 .voice-stage::after {
-  top: 57%;
-  width: min(19rem, 78vw);
-  height: 14rem;
+  top: 53%;
+  width: min(26rem, 108vw);
+  height: 20rem;
   transform: translate(-44%, -4%);
   background: radial-gradient(
-    circle,
+    ellipse at center,
     var(--overseer-aurora-secondary) 0%,
-    var(--overseer-aurora-secondary-soft) 68%,
-    transparent 76%
+    var(--overseer-aurora-secondary-soft) 38%,
+    transparent 72%
   );
   animation: overseer-aurora-secondary 11s ease-in-out infinite alternate;
+}
+:root[data-ambient-paused="true"] .voice-stage::before,
+:root[data-ambient-paused="true"] .voice-stage::after {
+  animation-play-state: paused;
 }
 :root:is([data-activity="listening"], [data-activity="thinking"], [data-activity="speaking"])
   .voice-stage::before {
