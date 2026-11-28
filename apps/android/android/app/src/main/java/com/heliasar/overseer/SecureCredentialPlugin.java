@@ -293,13 +293,14 @@ public class SecureCredentialPlugin extends Plugin {
     private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
         WearPhoneService.clearEnrollment(getContext(), device, () -> {
             if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
-            closeControl();
             preferences().edit().remove(VALUE).commit();
-            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null);
-            if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
             return null;
         });
+        // The credential and its watch binding are already retired if key deletion fails.
+        closeControl();
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
     }
 
     private static String credential() {

@@ -201,10 +201,10 @@ public final class WearPhoneService extends WearableListenerService {
             // Only the call currently displayed on this watch may replace its abandoned binding.
             finish(c, device, previous);
         }
-        save(c, opening);
-        negotiatingSession = session;
         WearCallBinding live = opening;
         try {
+            save(c, opening);
+            negotiatingSession = session;
             if (!SecureCredentialPlugin.pauseForWatch(session))
                 throw new WristError("Finish the call or connection on your phone first.");
             control = new Bootstrap(c, device, opening, item.getInt("lastSequence"));
