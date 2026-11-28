@@ -46,6 +46,7 @@ test("a silent thread waits for replay and resumes without projecting the same i
   const original = owner("one", 1);
   const next = owner("one", 2);
   const opened = thread.connect({ ...original, mode: "resume", afterSequence: 0 }, noop);
+  expect(thread.confirmedSessionId).toBeUndefined();
   expect(thread.acceptSession(owner("wrong", 1))).toBeFalse();
   expect(thread.acceptSession(original)).toBeTrue();
   expect(thread.acceptEvent(readyEvent(original, 1), true)).toBeTrue();
@@ -53,8 +54,9 @@ test("a silent thread waits for replay and resumes without projecting the same i
   expect(thread.acceptEvent(readyEvent(original, 2), false)).toBeTrue();
   await expect(opened).resolves.toEqual(original);
   thread.disconnect();
-  expect(thread.target?.sessionId).toBe("one");
+  expect(thread.confirmedSessionId).toBe("one");
   const resumed = thread.connect({ ...next, mode: "resume", afterSequence: thread.sequence }, noop);
+  expect(thread.confirmedSessionId).toBe("one");
   thread.acceptSession(next);
   expect(thread.acceptEvent(readyEvent(original, 2), true)).toBeFalse();
   thread.acceptEvent(readyEvent(next, 3), false);

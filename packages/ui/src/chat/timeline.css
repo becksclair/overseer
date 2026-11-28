@@ -755,7 +755,8 @@ summary.chat-agent-heading::-webkit-details-marker {
   padding-bottom: calc(var(--chat-composer-height, 0px) + 0.8rem);
 }
 
-.chat-drawer .task-form {
+.chat-drawer .task-form,
+.report-composer {
   --glass-surface: oklch(0.988235 0.005049 325.615);
   --glass-filter: blur(12px) saturate(1.14);
   border-color: oklch(0.856784 0.082879 328.911);
@@ -763,14 +764,16 @@ summary.chat-agent-heading::-webkit-details-marker {
   box-shadow: 0 1px 3px var(--t3-drawer-shadow);
 }
 @media (prefers-color-scheme: dark) {
-  .chat-drawer .task-form {
+  .chat-drawer .task-form,
+  .report-composer {
     --glass-surface: oklch(0.279864 0.021572 309.532);
     --glass-filter: blur(16px) saturate(1.08);
     border-color: #241e28;
   }
 }
 @supports (backdrop-filter: blur(1px)) {
-  .chat-drawer .task-form {
+  .chat-drawer .task-form,
+  .report-composer {
     background: color-mix(in srgb, var(--glass-surface) 80%, transparent);
     backdrop-filter: var(--glass-filter);
   }

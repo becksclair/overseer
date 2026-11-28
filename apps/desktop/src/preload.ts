@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { OwningClientSession } from "@overseer/protocol";
+import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
@@ -14,6 +14,14 @@ type ControlBootstrap = {
   afterSequence: number;
 };
 
+async function problemReportReply(
+  pending: Promise<{ available: boolean; reason?: string; body?: unknown }>,
+) {
+  const result = await pending;
+  if (!result.available) throw new Error(result.reason);
+  return result.body;
+}
+
 contextBridge.exposeInMainWorld("overseer", {
   updates: {
     check: () => ipcRenderer.send("release-update-check"),
@@ -23,6 +31,11 @@ contextBridge.exposeInMainWorld("overseer", {
     },
   },
   openLink: (url: string) => ipcRenderer.invoke("open-chat-link", url),
+  problemReports: {
+    defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
+    send: (report: ProblemReportRequest) =>
+      problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
+  },
   githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
   createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
     ipcRenderer.invoke("openai-create-call", sdp, dcid),

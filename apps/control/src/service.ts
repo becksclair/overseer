@@ -17,6 +17,7 @@ import { PhoneActions } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
+import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
@@ -47,6 +48,8 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
+  problemReportRequestSchema,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -126,6 +129,8 @@ export type ControlServiceOptions = {
     result: ReturnType<Ledger["commitCommand"]>,
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
+  launchProblemReport?: LaunchReport;
+  reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
@@ -439,6 +444,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const reports =
+    options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
   const temporaryAttachmentRoot =
     !options.attachmentRoot && (!databasePath || databasePath === ":memory:");
@@ -1515,6 +1522,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
             code === "revision_conflict" ? 409 : 400,
             code === "revision_conflict" ? ledger.defaultSettings() : undefined,
           );
+        }
+      }
+      if (url.pathname === "/v1/problem-reports/default-model" && request.method === "GET") {
+        if (!options.reportDefaultModel)
+          return errorResponse("unavailable", "T3 reporting is unavailable", 503);
+        try {
+          return json(operatorModelChoiceSchema.parse(await options.reportDefaultModel()));
+        } catch (error) {
+          return errorResponse("model_unavailable", safeMessage(error), 503);
+        }
+      }
+      if (url.pathname === "/v1/problem-reports" && request.method === "POST") {
+        if (!reports) return errorResponse("unavailable", "T3 reporting is unavailable", 503);
+        // Worktree checkout and image staging can outlast Bun's default idle timeout.
+        bunServer.timeout(request, 0);
+        try {
+          const body = await readBoundedRequestBody(
+            request,
+            4 * Math.ceil(MAX_ATTACHMENT_TOTAL_BYTES / 3) + 128 * 1024,
+          );
+          const parsed = problemReportRequestSchema.safeParse(JSON.parse(body));
+          if (!parsed.success) return errorResponse("invalid_request", "Invalid problem report.");
+          return json(
+            await reports.submit(
+              parsed.data,
+              authenticated.kind === "device" ? authenticated.deviceId : undefined,
+            ),
+            201,
+          );
+        } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", error.message, 413);
+          if (error instanceof SyntaxError)
+            return errorResponse("invalid_request", "Invalid JSON.");
+          if (error instanceof ReportRequestError)
+            return errorResponse("invalid_report", error.message, error.status);
+          return errorResponse("report_failed", safeMessage(error), 502);
         }
       }
       const modelMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/operator-model$/);

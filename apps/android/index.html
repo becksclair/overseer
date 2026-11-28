@@ -59,6 +59,7 @@
           </svg>
           <span class="voice-toggle__label">Start voice</span>
         </button>
+        <button id="report-problem" type="button" aria-haspopup="dialog">Report problem</button>
         <div id="call-audio" hidden>
           <button
             id="mute-microphone"
@@ -338,6 +339,7 @@
         <button id="dismiss-result" type="button" aria-label="Dismiss message">×</button>
       </div>
     </main>
+    <div id="problem-reporter"></div>
     <script type="module" src="/src/android-shell.tsx"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>

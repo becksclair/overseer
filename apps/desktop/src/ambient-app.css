@@ -315,6 +315,14 @@ select {
   border-radius: 999px;
 }
 
+.button.report-problem {
+  min-height: 2rem;
+  border-color: transparent;
+  border-radius: 999px;
+  color: var(--t3-foreground-secondary);
+  background: transparent;
+}
+
 .chat-drawer {
   --drawer-handle-height: 1.25rem;
   --drawer-closed-height: 4.95rem;

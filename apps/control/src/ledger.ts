@@ -105,7 +105,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 29;
+const SCHEMA_VERSION = 30;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -946,6 +946,22 @@ export class Ledger {
           ) STRICT;
           CREATE INDEX IF NOT EXISTS android_handoffs_expiry ON android_handoffs(expires_at);
           PRAGMA user_version = 29;
+        `);
+      });
+    if (version < 30)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS problem_reports (
+            report_key TEXT PRIMARY KEY,
+            request_hash TEXT NOT NULL,
+            session_id TEXT REFERENCES sessions(session_id) ON DELETE CASCADE,
+            context_start INTEGER NOT NULL,
+            through_sequence INTEGER NOT NULL,
+            operator_thread TEXT,
+            captured_at TEXT NOT NULL,
+            receipt_json TEXT
+          ) STRICT;
+          PRAGMA user_version = 30;
         `);
       });
   }

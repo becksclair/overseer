@@ -1,0 +1,105 @@
+import { expect, test } from "bun:test";
+import type { ProblemReportLaunch } from "@overseer/t3-operator";
+import { createControlService, Ledger } from "./service.ts";
+
+test("report retries send the original conversation once and return its receipt after restart", async () => {
+  const ledger = new Ledger(":memory:");
+  const epoch = ledger.startSessionConnection("session", "openai", "desktop", {
+    voiceSessionId: "session",
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId: "operator-thread",
+    directory: "/operator",
+    agent: "overseer",
+    providerId: "test",
+    modelId: "test",
+    variant: "",
+  });
+  function say(text: string) {
+    ledger.appendEvent("session", epoch, {
+      eventId: crypto.randomUUID(),
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      type: "UserTurnFinal",
+      payload: { turnId: crypto.randomUUID(), text },
+    });
+  }
+  const calls: ProblemReportLaunch[] = [];
+  const choice = { instanceId: "codex", model: "chosen", effort: "high" };
+  const receipt = { threadId: "repair", link: "https://t3.example/threads/env/repair" };
+  const start = () =>
+    createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.has("x-device") ? { kind: "device", deviceId: "other" } : true,
+      reportDefaultModel: async () => choice,
+      launchProblemReport: async (input) => {
+        calls.push(input);
+        if (calls.length === 1) throw new Error("T3 response lost");
+        await Bun.sleep(10);
+        return receipt;
+      },
+    });
+  let service = start();
+  const report = {
+    requestId: crypto.randomUUID(),
+    sessionId: "session",
+    description: "Correct the reply",
+    platform: "desktop",
+    appVersion: "1.2.3",
+    choice,
+    images: [{ name: " example.png", mime: "image/png", dataBase64: "iVBORw0KGgo=" }],
+  };
+  function post(body: unknown, device = false) {
+    return fetch(`http://localhost:${service.port}/v1/problem-reports`, {
+      method: "POST",
+      headers: device ? { "x-device": "1" } : {},
+      body: JSON.stringify(body),
+    });
+  }
+  try {
+    const defaults = await fetch(
+      `http://localhost:${service.port}/v1/problem-reports/default-model`,
+    );
+    expect(await defaults.json()).toEqual(choice);
+    say("Before send");
+    expect((await post(report, true)).status).toBe(403);
+    expect(
+      (await post({ ...report, images: [{ ...report.images[0], dataBase64: "bm90IGFuIGltYWdl" }] }))
+        .status,
+    ).toBe(400);
+    expect(calls).toHaveLength(0);
+    expect((await post(report)).status).toBe(502);
+    say("After send");
+    await service.close();
+    service = start();
+    const [first, second] = await Promise.all([post(report), post(report)]);
+    expect(first.status).toBe(201);
+    expect(await first.json()).toEqual(receipt);
+    expect(await second.json()).toEqual(receipt);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[0]!.message).toContain("full-send skill");
+    expect(calls[0]!.message).toContain("GitHub issue");
+    expect(calls[0]!.message).toContain("Closes #<issue-number>");
+    expect(calls[0]!.message).toContain("draft PR");
+    expect(calls[0]!.message).toContain("Before send");
+    expect(calls[0]!.message).toContain("operator-thread");
+    expect(calls[0]!.message).not.toContain("After send");
+    expect(calls[0]!.choice).toEqual(choice);
+    expect(calls[0]!.images).toEqual([{ ...report.images[0]!, name: "example.png" }]);
+    await service.close();
+    service = start();
+    expect(await (await post(report)).json()).toEqual(receipt);
+    expect((await post({ ...report, description: "Different request" })).status).toBe(409);
+    expect(calls).toHaveLength(2);
+    expect(
+      (await post({ ...report, requestId: crypto.randomUUID(), sessionId: undefined, images: [] }))
+        .status,
+    ).toBe(201);
+    expect(calls.at(-1)!.message).not.toContain("Before send");
+  } finally {
+    await service.close();
+    ledger.close();
+  }
+});

@@ -963,6 +963,42 @@ export const attachmentMimeSchema = z.enum([
   "text/plain",
 ]);
 
+export const problemImageMimeSchema = attachmentMimeSchema.extract([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+export const problemReportRequestSchema = z.strictObject({
+  requestId: z.string().uuid(),
+  sessionId: z.string().min(1).max(512).optional(),
+  description: z.string().trim().min(1).max(16000),
+  platform: z.enum(["desktop", "android"]),
+  appVersion: z.string().min(1).max(100).optional(),
+  choice: operatorModelChoiceSchema.optional(),
+  images: z
+    .array(
+      z.strictObject({
+        name: z.string().trim().min(1).max(200),
+        mime: problemImageMimeSchema,
+        dataBase64: z
+          .string()
+          .min(4)
+          .max(4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3)),
+      }),
+    )
+    .max(MAX_ATTACHMENT_FILES),
+});
+export type ProblemReportRequest = z.infer<typeof problemReportRequestSchema>;
+
+export const problemReportResultSchema = z.strictObject({
+  threadId: z.string().min(1),
+  link: z.httpUrl(),
+});
+export type ProblemReportResult = z.infer<typeof problemReportResultSchema>;
+
 export const displayAssetSchema = z.strictObject({
   id: z.string().min(1),
   title: z.string().min(1).max(200),

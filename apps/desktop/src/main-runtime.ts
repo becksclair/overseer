@@ -15,6 +15,7 @@ import {
   systemPreferences,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import { version as appVersion } from "../../../package.json";
 import { createGithubPreviewLookup } from "./github-preview.ts";
 import { createReadStream, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
@@ -58,6 +59,9 @@ import {
 } from "./control-routing.ts";
 import {
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
+  operatorModelChoiceSchema,
+  problemReportRequestSchema,
+  problemReportResultSchema,
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryReceipt,
@@ -410,7 +414,7 @@ async function controlHttpRequest(endpointPath, options = {}, onUnconfirmed) {
     response = await fetch(url, {
       ...options,
       headers: { Authorization: `Bearer ${token}`, ...options.headers },
-      signal: AbortSignal.timeout(10_000),
+      signal: options.signal ?? AbortSignal.timeout(10_000),
     });
     text = await response.text();
   } catch (error) {
@@ -475,12 +479,42 @@ function createWindow() {
   const ownerWebContentsId = window.webContents.id;
   const updateCanvasColor = () => window.setBackgroundColor(canvasColor());
   const rendererPage = developmentUrl ?? pathToFileURL(path.join(sourceRoot, "renderer.html")).href;
+  const fromDesktopPage = (event) =>
+    event.senderFrame === window.webContents.mainFrame &&
+    event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
   const githubPreview = createGithubPreviewLookup();
   window.webContents.ipc.handle("github-preview", (event, href) => {
-    const frame = event.senderFrame;
-    if (frame !== window.webContents.mainFrame || frame.url.split(/[?#]/, 1)[0] !== rendererPage)
-      return null;
+    if (!fromDesktopPage(event)) return null;
     return githubPreview(href);
+  });
+  // Return failures as values: errors thrown from a handler reach the renderer prefixed with
+  // Electron's "Error invoking remote method" text.
+  const notFromDesktop = { available: false, reason: "Report must come from the desktop window" };
+  const unexpectedReply = { available: false, reason: "Overseer returned an unexpected reply" };
+  window.webContents.ipc.handle("problem-report-default-model", async (event) => {
+    if (!fromDesktopPage(event)) return notFromDesktop;
+    const result = await controlHttpRequest("/v1/problem-reports/default-model");
+    if (!result.available) return result;
+    const parsed = operatorModelChoiceSchema.safeParse(result.body);
+    return parsed.success ? { available: true, body: parsed.data } : unexpectedReply;
+  });
+  window.webContents.ipc.handle("problem-report-send", async (event, input) => {
+    if (!fromDesktopPage(event)) return notFromDesktop;
+    const report = problemReportRequestSchema.safeParse({
+      ...input,
+      platform: "desktop",
+      appVersion,
+    });
+    if (!report.success) return { available: false, reason: "Invalid problem report." };
+    const result = await controlHttpRequest("/v1/problem-reports", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(report.data),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!result.available) return result;
+    const parsed = problemReportResultSchema.safeParse(result.body);
+    return parsed.success ? { available: true, body: parsed.data } : unexpectedReply;
   });
   nativeTheme.on("updated", updateCanvasColor);
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));

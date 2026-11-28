@@ -21,6 +21,10 @@ export class AndroidThreadConnection {
     return this.#pending !== undefined;
   }
 
+  get confirmedSessionId() {
+    return this.#epoch > 0 ? this.target?.sessionId : undefined;
+  }
+
   async connect(
     request: Bootstrap,
     connectNative: (request: Bootstrap) => Promise<unknown>,

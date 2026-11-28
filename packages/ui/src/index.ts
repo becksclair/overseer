@@ -56,3 +56,5 @@ export {
   SlidersHorizontal,
   X,
 } from "lucide-react";
+
+export { mountProblemReporter } from "./problem-reporter";

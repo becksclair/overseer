@@ -2069,6 +2069,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       prepareReset,
       executeDeletion,
       retryDeletion,
+      launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
+      reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         const binding = ledger.operatorBinding(sessionId);
         if (!binding || !options.operators.threadModel)
