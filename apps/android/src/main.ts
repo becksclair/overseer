@@ -919,7 +919,7 @@ mountProblemReporter({
   button: $<HTMLButtonElement>("#report-problem"),
   host: $("#problem-reporter"),
   platform: "android",
-  getSessionId: () => thread.target?.sessionId,
+  getSessionId: () => thread.confirmedSessionId,
   getDefaultModel: async () =>
     operatorModelChoiceSchema.parse(await Native.getProblemReportDefaultModel()),
   getProviders: async (search) =>

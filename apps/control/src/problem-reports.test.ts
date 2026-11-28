@@ -48,7 +48,7 @@ test("report retries send the original conversation once and return its receipt 
     platform: "desktop",
     appVersion: "1.2.3",
     choice,
-    images: [{ name: "example.png", mime: "image/png", dataBase64: "iVBORw0KGgo=" }],
+    images: [{ name: " example.png", mime: "image/png", dataBase64: "iVBORw0KGgo=" }],
   };
   function post(body: unknown, device = false) {
     return fetch(`http://localhost:${service.port}/v1/problem-reports`, {
@@ -87,7 +87,7 @@ test("report retries send the original conversation once and return its receipt 
     expect(calls[0]!.message).toContain("operator-thread");
     expect(calls[0]!.message).not.toContain("After send");
     expect(calls[0]!.choice).toEqual(choice);
-    expect(calls[0]!.images).toEqual(report.images);
+    expect(calls[0]!.images).toEqual([{ ...report.images[0]!, name: "example.png" }]);
     await service.close();
     service = start();
     expect(await (await post(report)).json()).toEqual(receipt);

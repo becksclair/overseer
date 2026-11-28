@@ -981,7 +981,7 @@ export const problemReportRequestSchema = z.strictObject({
   images: z
     .array(
       z.strictObject({
-        name: z.string().min(1).max(200),
+        name: z.string().trim().min(1).max(200),
         mime: problemImageMimeSchema,
         dataBase64: z
           .string()
