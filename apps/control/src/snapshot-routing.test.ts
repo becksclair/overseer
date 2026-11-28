@@ -317,14 +317,18 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
   test("server-side X-Snapshot-Generation fence rejects delayed pre-Clear uploads and preserves newer captures", async () => {
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     const armed: string[] = [];
-    const cleared: string[] = [];
+    const cleared: Array<{
+      sessionId: string;
+      preserveArm?: boolean;
+      minClientGeneration?: number;
+    }> = [];
     const service = createControlService({
       port: 0,
       snapshots,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
       onSnapshotArmed: (meta) => armed.push(meta.window.title),
-      onSnapshotCleared: (sessionId) => cleared.push(sessionId),
+      onSnapshotCleared: (sessionId, opts) => cleared.push({ sessionId, ...opts }),
     });
     const baseUrl = `http://127.0.0.1:${service.port}`;
     try {
@@ -430,6 +434,67 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       });
       expect(clear2.status).toBe(200);
       expect(snapshots.hasActive(sessionId)).toBe(false);
+
+      // Generation-4 capture arriving BEFORE its DELETE advances the floor immediately so delayed
+      // generation-3 uploads are rejected 409 (cannot evict gen-4) and older turns get invalidated.
+      const clearedBeforeGen4 = cleared.length;
+      const postGen4 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "Content-Type": "application/json",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "4",
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 4, title: "Capture Gen4", ownerName: "Zed", pid: 40 },
+        }),
+      });
+      expect(postGen4.status).toBe(201);
+      expect(cleared.slice(clearedBeforeGen4)).toEqual([
+        { sessionId, preserveArm: true, minClientGeneration: 4 },
+      ]);
+      for (let i = 0; i < 3; i += 1) {
+        const delayedGen3 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer admin-secret",
+            "Content-Type": "application/json",
+            "x-client-id": "desk-gen",
+            "x-connection-epoch": String(connectionEpoch),
+            "x-snapshot-generation": "3",
+          },
+          body: JSON.stringify({
+            pngBase64: VALID_PNG.toString("base64"),
+            imageWidth: 320,
+            imageHeight: 200,
+            window: { id: 30 + i, title: `Delayed Gen3 ${i}`, ownerName: "Old", pid: 30 },
+          }),
+        });
+        expect(delayedGen3.status).toBe(409);
+      }
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture Gen4");
+
+      // Delayed DELETE@4 still emits onSnapshotCleared with preserveArm:true while keeping Capture Gen4.
+      const clearedBeforeDel4 = cleared.length;
+      const del4 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "4",
+        },
+      });
+      expect(del4.status).toBe(200);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture Gen4");
+      expect(cleared.slice(clearedBeforeDel4)).toEqual([
+        { sessionId, preserveArm: true, minClientGeneration: 4 },
+      ]);
       ws.close();
     } finally {
       await service.close();

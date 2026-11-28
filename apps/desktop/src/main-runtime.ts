@@ -482,11 +482,16 @@ function createWindow() {
   let snapshotClearTimer;
   let retainedSnapshotAppName;
   let snapshotGeneration = 0;
+  let snapshotUiVersion = 0;
   const setBubbleSnapshot = (state, autoHideMs) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
     snapshotClearTimer = undefined;
-    if (state.active && state.appName) retainedSnapshotAppName = state.appName;
-    else if (!state.active && !autoHideMs) retainedSnapshotAppName = undefined;
+    if (state.active && state.appName) {
+      retainedSnapshotAppName = state.appName;
+      snapshotUiVersion += 1;
+    } else if (!state.active && !autoHideMs) {
+      retainedSnapshotAppName = undefined;
+    }
     bubbleController?.setSnapshotState(state);
     if (autoHideMs) {
       snapshotClearTimer = setTimeout(() => {
@@ -579,6 +584,7 @@ function createWindow() {
   };
   const clearActiveSnapshot = async () => {
     const clearGen = ++snapshotGeneration;
+    const uiBeforeClear = snapshotUiVersion;
     const record = controlSockets.get(window.webContents.id);
     if (!record?.identity) {
       setBubbleSnapshot({ active: false });
@@ -595,6 +601,10 @@ function createWindow() {
         },
       },
     );
+    if (snapshotGeneration !== clearGen || snapshotUiVersion !== uiBeforeClear) {
+      // A newer capture or Clear superseded this request while DELETE was in flight.
+      return deleted;
+    }
     if (!deleted.available) {
       showSnapshotFailure(deleted.reason || "Could not clear snapshot", 4_500);
       return deleted;

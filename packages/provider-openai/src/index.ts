@@ -188,6 +188,8 @@ type VisualTurnState = {
   delegationIds: Set<string>;
   answered: boolean;
   cleared?: boolean;
+  snapshotGeneration?: number;
+  pendingClearDelegations?: Set<string>;
   pendingSummary?: string;
   answer?: string;
 };
@@ -201,6 +203,7 @@ type OpenTurn = {
   folded?: string[];
   /** True when a screen capture was armed while this user turn was in progress. */
   armedVisual?: boolean;
+  armedGeneration?: number;
   /** True for an assistant turn open at, or started after, a visual answer's delivery. */
   visualAnswer?: boolean;
 };
@@ -233,7 +236,7 @@ type ActiveCall = {
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
-  visualArm?: { armedUntil: number };
+  visualArm?: { armedUntil: number; generation?: number };
   /** Visual turns tracked separately from operator `work` so late delegations never fold into `work`. */
   visualTurns: WeakMap<DialogueTurn, VisualTurnState>;
   visualTurnsById: Map<string, VisualTurnState>;
@@ -793,8 +796,10 @@ export class OpenAiLiveGateway {
     let turn = call.open[role];
     if (!turn) {
       turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0 };
-      if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil)
+      if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedVisual = true;
+        turn.armedGeneration = call.visualArm.generation;
+      }
       if (role === "assistant" && call.expectVisualAssistantTurn) {
         turn.visualAnswer = true;
         call.expectVisualAssistantTurn = false;
@@ -856,6 +861,7 @@ export class OpenAiLiveGateway {
       ...(finished.visual ? { visual: true } : {}),
     });
     if (armedVisual) {
+      const snapshotGeneration = turn.armedGeneration ?? call.visualArm?.generation;
       call.visualArm = undefined;
       call.claimed.add(finished);
       if (!route) return;
@@ -863,7 +869,12 @@ export class OpenAiLiveGateway {
       const delegationIds = new Set<string>();
       if (turn.delegationId) delegationIds.add(turn.delegationId);
       for (const id of turn.folded ?? []) delegationIds.add(id);
-      const state: VisualTurnState = { turnId, delegationIds, answered: false };
+      const state: VisualTurnState = {
+        turnId,
+        delegationIds,
+        answered: false,
+        ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
+      };
       call.visualTurns.set(finished, state);
       call.visualTurnsById.set(turnId, state);
       if (call.visualTurnsById.size > 32) {
@@ -1140,30 +1151,58 @@ export class OpenAiLiveGateway {
   }
 
   /** Arm the active Live call for an exclusive tool-free visual inspection turn. */
-  armVisualSnapshot(input: { voiceSessionId: string; armedUntil: number }): boolean {
+  armVisualSnapshot(input: {
+    voiceSessionId: string;
+    armedUntil: number;
+    generation?: number;
+  }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
-    call.visualArm = { armedUntil: input.armedUntil };
-    if (call.open.user) call.open.user.armedVisual = true;
+    call.visualArm = {
+      armedUntil: input.armedUntil,
+      ...(input.generation !== undefined ? { generation: input.generation } : {}),
+    };
+    if (call.open.user) {
+      call.open.user.armedVisual = true;
+      call.open.user.armedGeneration = input.generation;
+    }
     this.append(call, "thinking", undefined, VISUAL_ARMED_NOTE);
     return true;
   }
 
-  /** Disarm an active capture and invalidate any pending visual turns so delayed results never speak after Clear. */
-  clearVisualSnapshot(input: { voiceSessionId: string }): boolean {
+  /** Disarm an active capture and invalidate pending visual turns older than `minClientGeneration` (or all when omitted). */
+  clearVisualSnapshot(input: {
+    voiceSessionId: string;
+    preserveArm?: boolean;
+    minClientGeneration?: number;
+  }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
-    call.visualArm = undefined;
-    if (call.open.user) call.open.user.armedVisual = false;
+    const minGen = input.minClientGeneration;
+    if (!input.preserveArm) {
+      if (minGen === undefined || (call.visualArm?.generation ?? -1) < minGen) {
+        call.visualArm = undefined;
+      }
+      if (
+        call.open.user &&
+        (minGen === undefined || (call.open.user.armedGeneration ?? -1) < minGen)
+      ) {
+        call.open.user.armedVisual = false;
+        call.open.user.armedGeneration = undefined;
+      }
+    }
     for (const state of call.visualTurnsById.values()) {
       if (state.answered || state.cleared) continue;
+      if (minGen !== undefined && (state.snapshotGeneration ?? -1) >= minGen) continue;
       state.cleared = true;
       state.pendingSummary = undefined;
       for (const id of state.delegationIds) {
-        this.append(call, "thinking", id, VISUAL_CLEARED_NOTE);
+        if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
+          (state.pendingClearDelegations ??= new Set()).add(id);
+        }
       }
     }
-    this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+    if (!input.preserveArm) this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
     return true;
   }
 
@@ -1205,6 +1244,15 @@ export class OpenAiLiveGateway {
   private flushPendingVisualAnswers(call: ActiveCall): void {
     if (call.closed || !call.connected || !call.socket) return;
     for (const state of call.visualTurnsById.values()) {
+      if (state.cleared && state.pendingClearDelegations?.size) {
+        const pendingIds = Array.from(state.pendingClearDelegations);
+        for (const id of pendingIds) {
+          if (this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
+            state.pendingClearDelegations.delete(id);
+          }
+        }
+        continue;
+      }
       if (state.cleared || state.answered || !state.pendingSummary) continue;
       this.sendVisualAnswer(call, state, state.pendingSummary);
     }

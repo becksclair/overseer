@@ -151,7 +151,10 @@ export type ControlServiceOptions = {
   }) => void;
   snapshots?: SnapshotStore;
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
-  onSnapshotCleared?: (sessionId: string) => void;
+  onSnapshotCleared?: (
+    sessionId: string,
+    options?: { preserveArm?: boolean; minClientGeneration?: number },
+  ) => void;
   handleGeminiMessage?: (input: {
     sessionId: string;
     connectionEpoch: number;
@@ -806,10 +809,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (clientGen !== undefined) {
             fence.minClientGen = Math.max(fence.minClientGen, clientGen);
             snapshots.clearBeforeGeneration(sessionId, fence.minClientGen);
+            options.onSnapshotCleared?.(sessionId, {
+              preserveArm: snapshots.hasActive(sessionId),
+              minClientGeneration: fence.minClientGen,
+            });
           } else {
             snapshots.clear(sessionId);
+            options.onSnapshotCleared?.(sessionId);
           }
-          if (!snapshots.hasActive(sessionId)) options.onSnapshotCleared?.(sessionId);
           return json({ ok: true });
         }
         const fenceBefore = snapshotFenceFor(sessionId, epoch);
@@ -840,6 +847,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
               "Snapshot upload was superseded by a newer clear",
               409,
             );
+          }
+          if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
+            // A post-Clear capture arrived before its DELETE: advance the floor immediately so
+            // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
+            fenceAfter.minClientGen = clientGen;
+            snapshots.clearBeforeGeneration(sessionId, clientGen);
+            options.onSnapshotCleared?.(sessionId, {
+              preserveArm: true,
+              minClientGeneration: clientGen,
+            });
           }
           const pointer =
             payload.pointer && typeof payload.pointer === "object"
@@ -1775,6 +1792,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       snapshots.clearAll();
+      snapshotFence.clear();
       server.stop(true);
       await attachments.close();
       if (ownsLedger) ledger.close();

@@ -242,8 +242,16 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
-    armVisualSnapshot?(input: { voiceSessionId: string; armedUntil: number }): boolean;
-    clearVisualSnapshot?(input: { voiceSessionId: string }): boolean;
+    armVisualSnapshot?(input: {
+      voiceSessionId: string;
+      armedUntil: number;
+      generation?: number;
+    }): boolean;
+    clearVisualSnapshot?(input: {
+      voiceSessionId: string;
+      preserveArm?: boolean;
+      minClientGeneration?: number;
+    }): boolean;
     deliverVisualAnswer?(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -1789,10 +1797,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.openAiRealtime?.armVisualSnapshot?.({
           voiceSessionId: meta.sessionId,
           armedUntil: meta.armedUntil,
+          ...(meta.clientGeneration !== undefined ? { generation: meta.clientGeneration } : {}),
         });
       },
-      onSnapshotCleared: (sessionId) => {
-        options.openAiRealtime?.clearVisualSnapshot?.({ voiceSessionId: sessionId });
+      onSnapshotCleared: (sessionId, clearOpts) => {
+        options.openAiRealtime?.clearVisualSnapshot?.({
+          voiceSessionId: sessionId,
+          ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
+          ...(clearOpts?.minClientGeneration !== undefined
+            ? { minClientGeneration: clearOpts.minClientGeneration }
+            : {}),
+        });
       },
       prepareSession,
       prepareReset,

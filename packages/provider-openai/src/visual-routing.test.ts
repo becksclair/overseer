@@ -548,4 +548,73 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(visualQuestions).toHaveLength(1);
     gateway.closeAll();
   });
+
+  test("generation-fenced clearVisualSnapshot invalidates older pending visual turns while preserving a newer armed capture", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall();
+    // Capture A at generation 0 starts a pending visual turn.
+    gateway.armVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      armedUntil: Date.now() + 10_000,
+      generation: 0,
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "g0_u",
+      delta: "Describe capture A",
+      start_ms: 10,
+      end_ms: 30,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+    const turnA = visualQuestions[0]!.turnId;
+
+    // Post-Clear Capture B at generation 1 arrives before DELETE@1 -> clears gen<1 while keeping B armed.
+    gateway.clearVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      preserveArm: true,
+      minClientGeneration: 1,
+    });
+    gateway.armVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      armedUntil: Date.now() + 10_000,
+      generation: 1,
+    });
+    // Delayed DELETE@1 arrives after B is already armed -> must NOT disarm B, and turn A stays rejected.
+    gateway.clearVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      preserveArm: true,
+      minClientGeneration: 1,
+    });
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: turnA,
+        summary: "Cleared capture A secret",
+      }),
+    ).toBe(false);
+
+    // Capture B's turn still works and delivers cleanly.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "g1_u",
+      delta: "Describe capture B",
+      start_ms: 100,
+      end_ms: 120,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(2);
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: visualQuestions[1]!.turnId,
+        summary: "Capture B looks clean.",
+      }),
+    ).toBe(true);
+    expect(socket.sent.some((m) => String(m.content ?? "").includes("Capture B looks clean"))).toBe(
+      true,
+    );
+    gateway.closeAll();
+  });
 });
