@@ -626,7 +626,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
 
   test("voice-triggered visual intent routes exclusively on idle, busy, and no-delegation recovery turns (Phase 1b)", async () => {
     let busy = false;
-    const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall({
       activeTask: () => (busy ? "Build desktop bundle" : undefined),
       classify: async () => "visual",
     });
@@ -683,6 +683,8 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(visualQuestions[2]?.trigger).toBe("voice");
     expect(visualQuestions[2]?.delegationId).toBeUndefined();
     expect(functionCalls).toHaveLength(0);
+    // Voice-triggered visual turns re-emit onTurn with visual:true so the ledger excludes them.
+    expect(turns.filter((t) => t.visual === true).map((t) => t.startMs)).toEqual([100, 400, 800]);
     gateway.closeAll();
   });
 

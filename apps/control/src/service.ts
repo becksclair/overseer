@@ -1683,13 +1683,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
     attachments,
     snapshots,
     hasDesktopSnapshotCapability(sessionId: string): boolean {
+      const current = ledger.currentSessionConnection(sessionId);
+      if (!current || current.owner !== "desktop") return false;
       return [...clients.entries()].some(
         ([socket, data]) =>
           data.sessionId === sessionId &&
+          data.epoch === current.connectionEpoch &&
           data.owner === "desktop" &&
           data.principal.kind === "admin" &&
           data.desktopSnapshotActions === true &&
-          data.epoch !== undefined &&
           (socket as any).readyState === 1,
       );
     },
@@ -1699,22 +1701,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
         | { kind: "capture_window_snapshot"; allowMessaging: false }
         | { kind: "read_selection" },
     ) {
-      const target = [...clients.entries()].find(
-        ([socket, data]) =>
-          data.sessionId === sessionId &&
-          data.owner === "desktop" &&
-          data.principal.kind === "admin" &&
-          data.desktopSnapshotActions === true &&
-          data.epoch !== undefined &&
-          (socket as any).readyState === 1,
-      );
+      const currentTarget = () => {
+        const current = ledger.currentSessionConnection(sessionId);
+        if (!current || current.owner !== "desktop") return undefined;
+        return [...clients.entries()].find(
+          ([socket, data]) =>
+            data.sessionId === sessionId &&
+            data.epoch === current.connectionEpoch &&
+            data.owner === "desktop" &&
+            data.principal.kind === "admin" &&
+            data.desktopSnapshotActions === true &&
+            (socket as any).readyState === 1,
+        );
+      };
+      const target = currentTarget();
       if (!target)
         return {
           status: "unavailable" as const,
           message: "Desktop snapshot capture is unavailable on this session.",
         };
       const [socket, data] = target;
-      return await phoneActions.send(socket, sessionId, data.epoch!, action);
+      const result = await phoneActions.send(socket, sessionId, data.epoch!, action);
+      if (currentTarget()?.[0] !== socket)
+        return {
+          status: "unavailable" as const,
+          message: "The owning desktop connection changed before the snapshot action completed.",
+        };
+      return result;
     },
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(

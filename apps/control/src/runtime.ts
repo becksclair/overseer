@@ -3050,7 +3050,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
       const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
-      if (ledger.hasEvent(turnId)) return;
+      if (ledger.hasEvent(turnId)) {
+        if (turn.visual) ledger.excludeEvent(turnId);
+        return;
+      }
       ledger.appendEvent(
         turn.voiceSessionId,
         connection.connectionEpoch,

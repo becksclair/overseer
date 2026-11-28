@@ -572,6 +572,38 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
         appName: "Code",
       });
       expect(receivedActions).toHaveLength(2);
+
+      // Resuming on a newer desktop connection without snapshot capability disables capability
+      // and prevents dispatching to the superseded socket.
+      const ws2 = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desktop-new",
+        },
+      } as never);
+      const ready2 = new Promise<void>((resolve) => {
+        ws2.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") resolve();
+        });
+      });
+      await new Promise((resolve) => ws2.addEventListener("open", resolve, { once: true }));
+      ws2.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "snap-action-sess",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await ready2;
+      expect(service.hasDesktopSnapshotCapability(sessionId)).toBe(false);
+      const staleDispatch = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "read_selection",
+      });
+      expect(staleDispatch.status).toBe("unavailable");
+      expect(receivedActions).toHaveLength(2);
+      ws2.close();
       ws.close();
     } finally {
       await service.close();

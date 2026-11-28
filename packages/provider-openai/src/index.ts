@@ -184,7 +184,13 @@ export type LiveGatewayOptions = {
 };
 
 type Timer = ReturnType<typeof setTimeout>;
-type DialogueTurn = { role: "user" | "assistant"; text: string; visual?: boolean };
+type DialogueTurn = {
+  role: "user" | "assistant";
+  text: string;
+  visual?: boolean;
+  startMs?: number;
+  endMs?: number;
+};
 type Dialogue = DialogueTurn[];
 type VisualTurnState = {
   turnId: string;
@@ -850,6 +856,8 @@ export class OpenAiLiveGateway {
     const finished: DialogueTurn = {
       role,
       text,
+      startMs: turn.startMs,
+      endMs: turn.endMs,
       ...(armedVisual || isVisualAssistant ? { visual: true } : {}),
     };
     call.dialogue.push(finished);
@@ -1134,8 +1142,20 @@ export class OpenAiLiveGateway {
     folded?: string[],
     snapshotGeneration?: number,
   ): void {
+    const wasVisual = Boolean(turn.visual);
     turn.visual = true;
     call.claimed.add(turn);
+    if (!wasVisual && turn.startMs !== undefined) {
+      this.opts.onTurn?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        role: turn.role,
+        text: turn.text,
+        startMs: turn.startMs,
+        endMs: turn.endMs ?? turn.startMs,
+        visual: true,
+      });
+    }
     const turnId = crypto.randomUUID();
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);

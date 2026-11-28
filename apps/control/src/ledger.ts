@@ -2025,6 +2025,15 @@ export class Ledger {
     );
   }
 
+  /** Retroactively mark a persisted voice turn as excluded once async routing classifies it visual. */
+  excludeEvent(eventId: string): void {
+    this.database
+      .query(
+        "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude') WHERE event_id = ?",
+      )
+      .run(eventId);
+  }
+
   private transaction<T>(operation: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try {

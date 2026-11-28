@@ -77,6 +77,8 @@ if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials"
 
 const controlSockets = new Map();
 const snapshotResetByWindow = new Map();
+const bubbleSnapshotUpdaters = new Map();
+const snapshotGenerationByWindow = new Map();
 const openFile = promisify(execFile);
 const macMapHost = {
   systemVersion: process.getSystemVersion(),
@@ -514,7 +516,13 @@ function createWindow() {
     setBubbleSnapshot({ active: false });
   };
   snapshotResetByWindow.set(window.webContents.id, resetWindowSnapshotUi);
-  window.once("closed", () => snapshotResetByWindow.delete(window.webContents.id));
+  bubbleSnapshotUpdaters.set(window.webContents.id, setBubbleSnapshot);
+  snapshotGenerationByWindow.set(window.webContents.id, () => snapshotGeneration);
+  window.once("closed", () => {
+    snapshotResetByWindow.delete(window.webContents.id);
+    bubbleSnapshotUpdaters.delete(window.webContents.id);
+    snapshotGenerationByWindow.delete(window.webContents.id);
+  });
   const showSnapshotFailure = (message, autoHideMs = 4_500) => {
     setBubbleSnapshot(
       retainedSnapshotAppName
@@ -784,13 +792,18 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                       }),
                     },
                   );
-                  result =
-                    uploaded.available && uploaded.body?.snapshot?.snapshotId
-                      ? { status: "captured", snapshotId: uploaded.body.snapshot.snapshotId }
-                      : {
-                          status: "unavailable",
-                          message: uploaded.available ? "Snapshot upload failed." : uploaded.reason,
-                        };
+                  if (uploaded.available && uploaded.body?.snapshot?.snapshotId) {
+                    bubbleSnapshotUpdaters.get(event.sender.id)?.({
+                      active: true,
+                      appName: captured.window.ownerName,
+                    });
+                    result = { status: "captured", snapshotId: uploaded.body.snapshot.snapshotId };
+                  } else {
+                    result = {
+                      status: "unavailable",
+                      message: uploaded.available ? "Snapshot upload failed." : uploaded.reason,
+                    };
+                  }
                 }
               }
             } catch (error) {
