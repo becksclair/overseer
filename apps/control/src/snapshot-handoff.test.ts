@@ -311,6 +311,7 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       });
       expect(upload.status).toBe(201);
 
+      const commandId = "9e6e2b72-ddb6-4fd5-a4cf-bebd1cfbcef4";
       const indetRes = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots/handoff`, {
         method: "POST",
         headers: {
@@ -318,12 +319,15 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
           "Content-Type": "application/json",
           "x-client-id": "desktop-indet",
           "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-handoff-id": commandId,
         },
         body: JSON.stringify({ instruction: "Inspect this error" }),
       });
       expect(indetRes.status).toBe(202);
-      const body = (await indetRes.json()) as { status: string };
+      const body = (await indetRes.json()) as { status: string; commandId: string };
       expect(body.status).toBe("indeterminate");
+      expect(body.commandId).toBe(commandId);
+      expect(ledger.taskDispatchForCommand(commandId)?.state).toBe("indeterminate");
       ws.close();
     } finally {
       await runtime.close();

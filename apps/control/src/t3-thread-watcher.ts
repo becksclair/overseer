@@ -1,4 +1,4 @@
-import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { threadIsBusy, type T3ReadOnlyInspector } from "@overseer/t3-operator";
 
 export type T3WatchEventKind = "waiting_approval" | "waiting_question" | "completed" | "failed";
 
@@ -7,6 +7,7 @@ export interface T3WatchEntry {
   label?: string;
   addedAt: string;
   lastStatus?: string;
+  lastBusy?: boolean;
   lastRunId?: string | null;
   lastCheckedAt?: string;
 }
@@ -137,8 +138,11 @@ export class T3ThreadWatcher {
           const displayTitle = entry.label || thread.title || entry.threadId;
           const observedAt = new Date(this.now()).toISOString();
           const prevStatus = entry.lastStatus;
+          const prevBusy = entry.lastBusy;
+          const busy = !TERMINAL_FAILURE_STATUSES.has(thread.status) && threadIsBusy(thread);
           const prevRunId = entry.lastRunId;
           entry.lastStatus = thread.status;
+          entry.lastBusy = busy;
           entry.lastRunId = runId;
           entry.lastCheckedAt = observedAt;
 
@@ -196,16 +200,11 @@ export class T3ThreadWatcher {
           const runChanged = prevRunId !== undefined && runId !== "none" && prevRunId !== runId;
           const terminalChanged =
             prevStatus !== undefined && (prevStatus !== thread.status || runChanged);
-          const wasNonTerminalActive =
-            prevStatus !== undefined &&
-            prevStatus !== "idle" &&
-            prevStatus !== "completed" &&
-            !TERMINAL_FAILURE_STATUSES.has(prevStatus);
-          if (
-            terminalChanged &&
-            (thread.status === "completed" ||
-              ((wasNonTerminalActive || runChanged) && thread.status === "idle"))
-          ) {
+          const finished =
+            !busy &&
+            ((thread.status === "completed" && (terminalChanged || prevBusy === true)) ||
+              (thread.status === "idle" && (runChanged || prevBusy === true)));
+          if (finished) {
             const ev = this.recordIfNew(`${entry.threadId}:${runId}:completed`, {
               threadId: entry.threadId,
               title: displayTitle,
@@ -221,7 +220,7 @@ export class T3ThreadWatcher {
               thread.status === "error" ||
               thread.status === "rolled_back")
           ) {
-            const errorItem = (read.items ?? []).findLast(
+            const errorItem = (read.items ?? []).find(
               (item) =>
                 item.type === "error" &&
                 (item.runId == null || runId === "none" || item.runId === runId),

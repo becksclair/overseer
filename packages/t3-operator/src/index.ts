@@ -205,6 +205,9 @@ export interface T3ReadOnlyInspector {
       title: string;
       status: string;
       latestRunId?: string | null;
+      activeRunId?: string | null;
+      pendingBackgroundTasks?: unknown[];
+      blockedOnThreadWait?: boolean;
       pendingRequestCount?: number;
       archived?: boolean;
       settled?: boolean;
@@ -421,7 +424,16 @@ const workDetails: Readonly<Record<string, "command" | "diff" | "plan" | undefin
 };
 
 /** Whether work is still outstanding: a run, background work, a thread wait or a question. */
-export function threadIsBusy(thread: ThreadShell): boolean {
+export function threadIsBusy(
+  thread: Pick<
+    ThreadShell,
+    | "status"
+    | "activeRunId"
+    | "pendingBackgroundTasks"
+    | "blockedOnThreadWait"
+    | "pendingRequestCount"
+  >,
+): boolean {
   return (
     !SETTLED_THREAD_STATUSES.has(thread.status) ||
     !!thread.activeRunId ||

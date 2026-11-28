@@ -164,6 +164,7 @@ export type ControlServiceOptions = {
     clientId: string;
     connectionEpoch: number;
     instruction: string;
+    commandId?: string;
     snapshotId?: string;
     diagnosis?: string;
     assertLive?: () => void;
@@ -990,11 +991,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.diagnosis === "string" && body.diagnosis.trim()
               ? body.diagnosis.trim().slice(0, 2_000)
               : undefined;
+          const commandId = request.headers.get("x-snapshot-handoff-id");
+          if (
+            commandId !== null &&
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(commandId)
+          )
+            throw new Error("Snapshot handoff ID must be a UUID");
           const result = await options.handoffSnapshotToT3({
             sessionId,
             clientId,
             connectionEpoch: epoch,
             instruction,
+            ...(commandId ? { commandId } : {}),
             ...(snapshotId ? { snapshotId } : {}),
             ...(diagnosis ? { diagnosis } : {}),
             assertLive: () => {
