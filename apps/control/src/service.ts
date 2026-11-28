@@ -55,6 +55,7 @@ type SocketData = {
   actionProvider?: Provider;
   callLocality?: boolean;
   intentActions?: boolean;
+  desktopSnapshotActions?: boolean;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
@@ -104,6 +105,8 @@ export type GeminiEphemeralTokenRequest = {
   connectionEpoch: number;
 };
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
+class SnapshotBindingRefused extends Error {}
+
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -150,6 +153,7 @@ export type ControlServiceOptions = {
     connectionEpoch: number;
   }) => void;
   snapshots?: SnapshotStore;
+  onSnapshotTurnBound?: (sessionId: string, turnId: string, generation: number) => boolean;
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
@@ -418,7 +422,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
       : `${databasePath}.attachments`);
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
-  const snapshots = options.snapshots ?? new SnapshotStore();
+  const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
   const snapshotFence = new Map<
     string,
@@ -866,16 +870,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               "Snapshot upload was superseded by a newer capture",
               409,
             );
-          if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
-            // A post-Clear capture arrived before its DELETE: advance the floor immediately so
-            // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
-            fenceAfter.minClientGen = clientGen;
-            snapshots.clearBeforeGeneration(sessionId, clientGen);
-            options.onSnapshotCleared?.(sessionId, {
-              preserveArm: true,
-              minClientGeneration: clientGen,
-            });
-          }
+          const visualTurnId =
+            typeof payload.visualTurnId === "string" && payload.visualTurnId
+              ? payload.visualTurnId
+              : undefined;
           const pointer =
             payload.pointer && typeof payload.pointer === "object"
               ? {
@@ -884,34 +882,59 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   insideWindow: Boolean((payload.pointer as Record<string, unknown>).insideWindow),
                 }
               : undefined;
-          const meta = snapshots.put({
-            sessionId,
-            ownerId: clientId,
-            connectionEpoch: epoch,
-            ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
-            png: Buffer.from(payload.pngBase64, "base64"),
-            imageWidth: Number(payload.imageWidth),
-            imageHeight: Number(payload.imageHeight),
-            window: {
-              id: Number(win.id),
-              title: typeof win.title === "string" ? win.title : "",
-              ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
-              ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
-              pid: Number(win.pid),
+          const meta = snapshots.put(
+            {
+              sessionId,
+              ownerId: clientId,
+              connectionEpoch: epoch,
+              ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
+              png: Buffer.from(payload.pngBase64, "base64"),
+              imageWidth: Number(payload.imageWidth),
+              imageHeight: Number(payload.imageHeight),
+              window: {
+                id: Number(win.id),
+                title: typeof win.title === "string" ? win.title : "",
+                ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
+                ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
+                pid: Number(win.pid),
+              },
+              ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
+              ...(typeof payload.axTruncated === "boolean"
+                ? { axTruncated: payload.axTruncated }
+                : {}),
+              ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
+                ? { pointer }
+                : {}),
+              ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
             },
-            ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
-            ...(typeof payload.axTruncated === "boolean"
-              ? { axTruncated: payload.axTruncated }
-              : {}),
-            ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
-              ? { pointer }
-              : {}),
-            ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
-          });
+            () => {
+              if (
+                visualTurnId &&
+                (clientGen === undefined ||
+                  !options.onSnapshotTurnBound?.(sessionId, visualTurnId, clientGen))
+              ) {
+                throw new SnapshotBindingRefused(
+                  "Snapshot upload no longer has an active visual turn",
+                );
+              }
+              if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
+                // A post-Clear capture arrived before its DELETE: advance the floor immediately so
+                // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
+                fenceAfter.minClientGen = clientGen;
+                snapshots.clearBeforeGeneration(sessionId, clientGen);
+                options.onSnapshotCleared?.(sessionId, {
+                  preserveArm: true,
+                  minClientGeneration: clientGen,
+                });
+              }
+            },
+          );
           if (captureSequence !== undefined) fenceAfter.captureSequence = captureSequence;
-          options.onSnapshotArmed?.(meta);
+          if (payload.arm !== false) options.onSnapshotArmed?.(meta);
           return json({ snapshot: meta }, 201);
         } catch (error) {
+          if (error instanceof SnapshotBindingRefused)
+            return errorResponse("conflict", error.message, 409);
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
       }
@@ -1419,6 +1442,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.callLocality = value.callLocality === 1;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
             }
+            if (
+              data.principal.kind === "admin" &&
+              init.owner === "desktop" &&
+              value.desktopSnapshotActions === 1
+            ) {
+              data.desktopSnapshotActions = true;
+            }
             for (const [previous, prior] of clients)
               if (
                 previous !== socket &&
@@ -1520,7 +1550,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (value?.type === "phone.result") {
-            if (data.actionProvider) phoneActions.receive(socket, value);
+            if (data.actionProvider || data.desktopSnapshotActions)
+              phoneActions.receive(socket, value);
             return;
           }
           if (
@@ -1692,6 +1723,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
     publish,
     attachments,
     snapshots,
+    hasDesktopSnapshotCapability(sessionId: string): boolean {
+      const current = ledger.currentSessionConnection(sessionId);
+      if (!current || current.owner !== "desktop") return false;
+      return [...clients.entries()].some(
+        ([socket, data]) =>
+          data.sessionId === sessionId &&
+          data.epoch === current.connectionEpoch &&
+          data.owner === "desktop" &&
+          data.principal.kind === "admin" &&
+          data.desktopSnapshotActions === true &&
+          (socket as any).readyState === 1,
+      );
+    },
+    async dispatchDesktopSnapshotAction(
+      sessionId: string,
+      action:
+        | { kind: "capture_window_snapshot"; allowMessaging: false; turnId?: string }
+        | { kind: "read_selection" },
+    ) {
+      const currentTarget = () => {
+        const current = ledger.currentSessionConnection(sessionId);
+        if (!current || current.owner !== "desktop") return undefined;
+        return [...clients.entries()].find(
+          ([socket, data]) =>
+            data.sessionId === sessionId &&
+            data.epoch === current.connectionEpoch &&
+            data.owner === "desktop" &&
+            data.principal.kind === "admin" &&
+            data.desktopSnapshotActions === true &&
+            (socket as any).readyState === 1,
+        );
+      };
+      const target = currentTarget();
+      if (!target)
+        return {
+          status: "unavailable" as const,
+          message: "Desktop snapshot capture is unavailable on this session.",
+        };
+      const [socket, data] = target;
+      const result = await phoneActions.send(socket, sessionId, data.epoch!, action);
+      if (currentTarget()?.[0] !== socket)
+        return {
+          status: "unavailable" as const,
+          message: "The owning desktop connection changed before the snapshot action completed.",
+        };
+      return result;
+    },
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>

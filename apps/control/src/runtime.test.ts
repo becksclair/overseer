@@ -26,6 +26,7 @@ import {
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
+import { SnapshotStore } from "./snapshot-store.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -2041,6 +2042,147 @@ describe("operator runtime", () => {
       await close();
     }
   });
+
+  test("armed desktop vision stops its comparison at the named capture", async () => {
+    const gateway = new FakeOpenAiRealtime();
+    const snapshots = new SnapshotStore({ maxPerSession: 3 });
+    const inspected: string[][] = [];
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime: gateway,
+      snapshots,
+      visionLane: {
+        model: "test",
+        inspect: async ({ snapshots: images, selectedText }) => {
+          inspected.push(images.map((entry) => entry.window.title).concat(selectedText ?? []));
+          return { ok: true, summary: "Sample answer", model: "test", latencyMs: 0 };
+        },
+      },
+    });
+    const base = `http://127.0.0.1:${runtime.port}`;
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          desktopSnapshotActions: 1,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const call = (method: string) =>
+        fetch(`${base}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
+        });
+      expect((await call("POST")).status).toBe(200);
+      const capture = (id: number, title: string) =>
+        snapshots.put({
+          sessionId: "voice-1",
+          connectionEpoch,
+          ownerId: "desktop",
+          png: Buffer.from("89504e470d0a1a0a", "hex"),
+          imageWidth: 100,
+          imageHeight: 100,
+          window: { id, title, ownerName: "Fixture", pid: 1 },
+          capturedAt: new Date(id * 1000).toISOString(),
+        });
+      capture(1, "first");
+      const armed = capture(2, "shared");
+      capture(3, "later private capture");
+      const question = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        trigger: "armed" as const,
+        turnId: "ask-about-shared",
+        snapshotId: armed.snapshotId,
+        question: "Compare this snapshot with the previous one",
+      };
+      await runtime.handleVisualQuestion(question);
+      expect(inspected).toEqual([["first", "shared"]]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test.each(["hangup", "Reset"])(
+    "a selected-text result arriving after %s cannot reach the vision lane",
+    async (operation) => {
+      const gateway = new FakeOpenAiRealtime();
+      const inspected: string[] = [];
+      const runtime = await createOperatorRuntime({
+        operators: managerFor(new FakeOperator()),
+        openAiRealtime: gateway,
+        visionLane: {
+          model: "test",
+          inspect: async ({ selectedText }) => {
+            if (selectedText) inspected.push(selectedText);
+            return { ok: true, summary: "Sample answer", model: "test", latencyMs: 0 };
+          },
+        },
+      });
+      const base = `http://127.0.0.1:${runtime.port}`;
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+            desktopSnapshotActions: 1,
+          }),
+        );
+        const { connectionEpoch } = await inbox.type("session");
+        const call = (method: string) =>
+          fetch(`${base}/v1/openai/calls`, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
+          });
+        expect((await call("POST")).status).toBe(200);
+        const reading = runtime.handleVisualQuestion({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          trigger: "voice",
+          turnId: "late-selection",
+          question: "Read what I’ve highlighted",
+        });
+        const ask = await inbox.type("phone.action");
+        expect(ask.action.kind).toBe("read_selection");
+        if (operation === "hangup") {
+          expect((await call("DELETE")).status).toBe(200);
+        } else {
+          inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+          expect(await inbox.type("command")).toMatchObject({
+            outcome: { reset: { contextEpoch: 2 } },
+          });
+        }
+        inbox.socket.send(
+          JSON.stringify({
+            type: "phone.result",
+            requestId: ask.requestId,
+            connectionEpoch,
+            sessionId: "voice-1",
+            result: {
+              status: "selected_text",
+              text: "private synthetic selection",
+              appName: "Fixture",
+            },
+          }),
+        );
+        await reading;
+        expect(inspected).toEqual([]);
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   test("recaptures current context when a call is recreated on the same control epoch", async () => {
     const operator = new FakeOperator();

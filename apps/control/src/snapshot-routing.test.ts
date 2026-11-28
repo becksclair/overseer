@@ -322,12 +322,17 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       preserveArm?: boolean;
       minClientGeneration?: number;
     }> = [];
+    const bound: string[] = [];
     const service = createControlService({
       port: 0,
       snapshots,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
       onSnapshotArmed: (meta) => armed.push(meta.window.title),
+      onSnapshotTurnBound: (_sessionId, turnId) => {
+        bound.push(turnId);
+        return turnId === "accepted";
+      },
       onSnapshotCleared: (sessionId, opts) => cleared.push({ sessionId, ...opts }),
     });
     const baseUrl = `http://127.0.0.1:${service.port}`;
@@ -516,9 +521,223 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect((await uploadCapture(2)).status).toBe(201);
       expect((await uploadCapture(1)).status).toBe(409);
       expect(snapshots.latest(sessionId)?.window.title).toBe("Capture 2");
+      const uploadForTurn = (visualTurnId: string, pngBase64: string) =>
+        fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer admin-secret",
+            "Content-Type": "application/json",
+            "x-client-id": "desk-gen",
+            "x-connection-epoch": String(connectionEpoch),
+            "x-snapshot-generation": "5",
+          },
+          body: JSON.stringify({
+            arm: false,
+            visualTurnId,
+            pngBase64,
+            imageWidth: 320,
+            imageHeight: 200,
+            window: { id: 5, title: "Voice capture", ownerName: "App", pid: 40 },
+          }),
+        });
+      const clearsBeforeTurnUploads = cleared.length;
+      expect((await uploadForTurn("accepted", "not-a-png")).status).toBe(400);
+      expect(bound).toEqual([]);
+      expect((await uploadForTurn("expired", VALID_PNG.toString("base64"))).status).toBe(409);
+      expect(bound).toEqual(["expired"]);
+      expect(cleared).toHaveLength(clearsBeforeTurnUploads);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture 2");
+      expect((await uploadForTurn("accepted", VALID_PNG.toString("base64"))).status).toBe(201);
+      expect(bound).toEqual(["expired", "accepted"]);
+      expect(cleared).toHaveLength(clearsBeforeTurnUploads + 1);
+      expect(snapshots.list(sessionId).map((entry) => entry.window.title)).toEqual([
+        "Voice capture",
+      ]);
       ws.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("session-scoped desktopSnapshotActions dispatches capture_window_snapshot and read_selection without exposing them on phoneMcp (Phase 1b)", async () => {
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
+    });
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desktop-snap",
+        },
+      } as never);
+      const receivedActions: Array<Record<string, unknown>> = [];
+      const ready = new Promise<{ sessionId: string; connectionEpoch: number }>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            resolve({
+              sessionId: String(msg.sessionId),
+              connectionEpoch: Number(msg.connectionEpoch),
+            });
+          } else if (msg.type === "phone.action") {
+            receivedActions.push(msg);
+            const action = msg.action as { kind?: string };
+            ws.send(
+              JSON.stringify({
+                type: "phone.result",
+                requestId: msg.requestId,
+                sessionId: msg.sessionId,
+                connectionEpoch: msg.connectionEpoch,
+                result:
+                  action.kind === "read_selection"
+                    ? {
+                        status: "selected_text",
+                        text: "a".repeat(7_999) + "😀",
+                        appName: "Code",
+                      }
+                    : { status: "captured", snapshotId: "snap-123" },
+              }),
+            );
+          }
+        });
+      });
+      await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "snap-action-sess",
+          provider: "openai",
+          owner: "desktop",
+          desktopSnapshotActions: 1,
+        }),
+      );
+      const { sessionId } = await ready;
+
+      const cap = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "capture_window_snapshot",
+        allowMessaging: false,
+      });
+      expect(cap).toEqual({ status: "captured", snapshotId: "snap-123" });
+
+      const sel = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "read_selection",
+      });
+      expect(sel).toEqual({
+        status: "selected_text",
+        text: "a".repeat(7_999),
+        appName: "Code",
+      });
+      expect(receivedActions.map((message) => message.action)).toEqual([
+        { kind: "capture_window_snapshot", allowMessaging: false },
+        { kind: "read_selection" },
+      ]);
+
+      // Resuming on a newer desktop connection without snapshot capability disables capability
+      // and prevents dispatching to the superseded socket.
+      const ws2 = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desktop-new",
+        },
+      } as never);
+      const ready2 = new Promise<void>((resolve) => {
+        ws2.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") resolve();
+        });
+      });
+      await new Promise((resolve) => ws2.addEventListener("open", resolve, { once: true }));
+      ws2.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "snap-action-sess",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await ready2;
+      expect(service.hasDesktopSnapshotCapability(sessionId)).toBe(false);
+      const staleDispatch = await service.dispatchDesktopSnapshotAction(sessionId, {
+        kind: "read_selection",
+      });
+      expect(staleDispatch.status).toBe("unavailable");
+      expect(receivedActions).toHaveLength(2);
+      ws2.close();
+      ws.close();
+    } finally {
+      await service.close();
+    }
+  });
+
+  test("Ledger.setEventIngestionPolicy supports provisional exclude-then-eligible promotion and SnapshotStore.remove removes by exact snapshotId", () => {
+    const ledger = new Ledger(":memory:");
+    const snapshots = new SnapshotStore({ maxPerSession: 3 });
+    try {
+      const epoch = ledger.startSessionConnection("sess-promo", "openai", "desktop", {
+        voiceSessionId: "sess-promo",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-promo-1",
+        directory: "/tmp",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+        agent: "overseer",
+      });
+      ledger.appendEvent("sess-promo", epoch, {
+        eventId: "u-prov",
+        source: "openai",
+        ingestionPolicy: "exclude",
+        type: "UserTurnFinal",
+        payload: { turnId: "u-prov", text: "Deploy the worker" },
+      });
+      // Provisionally excluded -> absent from context snapshot before promotion.
+      const before = ledger.captureContextSnapshot({
+        snapshotId: "ctx-before",
+        voiceSessionId: "sess-promo",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      });
+      expect(JSON.stringify(before.snapshot.dialogue)).not.toContain("Deploy the worker");
+
+      // Promoted to eligible -> now included in context snapshot.
+      ledger.setEventIngestionPolicy("u-prov", "eligible");
+      const after = ledger.captureContextSnapshot({
+        snapshotId: "ctx-after",
+        voiceSessionId: "sess-promo",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      });
+      expect(JSON.stringify(after.snapshot.dialogue)).toContain("Deploy the worker");
+
+      // SnapshotStore.remove deletes only the targeted snapshotId.
+      const s1 = snapshots.put({
+        sessionId: "sess-promo",
+        ownerId: "desktop-1",
+        connectionEpoch: epoch,
+        png: VALID_PNG,
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 1, title: "A", ownerName: "AppA", pid: 10 },
+      });
+      const s2 = snapshots.put({
+        sessionId: "sess-promo",
+        ownerId: "desktop-1",
+        connectionEpoch: epoch,
+        png: VALID_PNG,
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 2, title: "B", ownerName: "AppB", pid: 20 },
+      });
+      expect(snapshots.remove("sess-promo", s1.snapshotId)).toBe(true);
+      expect(snapshots.get("sess-promo", s1.snapshotId)).toBeUndefined();
+      expect(snapshots.get("sess-promo", s2.snapshotId)?.window.title).toBe("B");
+    } finally {
+      ledger.close();
     }
   });
 });

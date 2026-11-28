@@ -242,10 +242,17 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
+    bindVisualTurnGeneration?(input: {
+      voiceSessionId: string;
+      turnId: string;
+      generation: number;
+    }): boolean;
     armVisualSnapshot?(input: {
       voiceSessionId: string;
       armedUntil: number;
       generation?: number;
+      snapshotId?: string;
+      connectionEpoch?: number;
     }): boolean;
     clearVisualSnapshot?(input: {
       voiceSessionId: string;
@@ -947,8 +954,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       binding,
       commit() {
         sessionOperators.set(command.sessionId, operator);
-        if (snapshots.clear(command.sessionId))
-          options.openAiRealtime?.clearVisualSnapshot?.({ voiceSessionId: command.sessionId });
+        snapshots.clear(command.sessionId);
+        clearVisualContext(command.sessionId);
         committed = true;
       },
       async rollback() {
@@ -1787,28 +1794,44 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     await dispatchPending(pending);
   };
 
-  const snapshots = options.snapshots ?? new SnapshotStore();
+  const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
+  const snapshotClearGeneration = new Map<string, number>();
+  const clearVisualContext: NonNullable<ControlServiceOptions["onSnapshotCleared"]> = (
+    sessionId,
+    clearOpts,
+  ) => {
+    if (!clearOpts?.preserveArm) {
+      snapshotClearGeneration.set(sessionId, (snapshotClearGeneration.get(sessionId) ?? 0) + 1);
+    }
+    options.openAiRealtime?.clearVisualSnapshot?.({
+      voiceSessionId: sessionId,
+      ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
+      ...(clearOpts?.minClientGeneration !== undefined
+        ? { minClientGeneration: clearOpts.minClientGeneration }
+        : {}),
+    });
+  };
   try {
     service = createControlService({
       ...options,
       ledger,
       snapshots,
+      onSnapshotTurnBound: (sessionId, turnId, generation) =>
+        options.openAiRealtime?.bindVisualTurnGeneration?.({
+          voiceSessionId: sessionId,
+          turnId,
+          generation,
+        }) ?? false,
       onSnapshotArmed: (meta) => {
         options.openAiRealtime?.armVisualSnapshot?.({
           voiceSessionId: meta.sessionId,
           armedUntil: meta.armedUntil,
+          snapshotId: meta.snapshotId,
+          connectionEpoch: meta.connectionEpoch,
           ...(meta.clientGeneration !== undefined ? { generation: meta.clientGeneration } : {}),
         });
       },
-      onSnapshotCleared: (sessionId, clearOpts) => {
-        options.openAiRealtime?.clearVisualSnapshot?.({
-          voiceSessionId: sessionId,
-          ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
-          ...(clearOpts?.minClientGeneration !== undefined
-            ? { minClientGeneration: clearOpts.minClientGeneration }
-            : {}),
-        });
-      },
+      onSnapshotCleared: clearVisualContext,
       prepareSession,
       prepareReset,
       executeDeletion,
@@ -3047,10 +3070,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
     }) {
+      const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
+      if (ledger.hasEvent(turnId)) {
+        if (typeof turn.visual === "boolean") {
+          ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
+        }
+        return;
+      }
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
-      const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
-      if (ledger.hasEvent(turnId)) return;
       ledger.appendEvent(
         turn.voiceSessionId,
         connection.connectionEpoch,
@@ -3064,37 +3092,136 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         service.publish,
       );
     },
-    /** Handle a capture-armed visual turn strictly through the tool-free vision lane (fail closed). */
+    /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
-      const current = ledger.currentSessionConnection(question.voiceSessionId);
-      const activeSnapshots =
-        current?.owner === "desktop"
-          ? snapshots
-              .list(question.voiceSessionId)
-              .filter((snap) => snap.connectionEpoch === current.connectionEpoch)
-          : [];
-      if (!options.visionLane || activeSnapshots.length === 0) {
+      const deliver = (summary: string) => {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,
           providerSessionId: question.providerSessionId,
           turnId: question.turnId,
-          summary:
-            activeSnapshots.length === 0
-              ? "There is no active screen capture to look at right now."
-              : "Visual inspection is unavailable right now.",
+          summary,
         });
-        return;
+      };
+      try {
+        if (!options.visionLane) {
+          deliver("Visual inspection is unavailable right now.");
+          return;
+        }
+        const voice = openAiConnections.get(question.voiceSessionId);
+        if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
+          return;
+        const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
+        if (!currentConn || currentConn.owner !== "desktop") {
+          deliver("There is no active desktop screen connection right now.");
+          return;
+        }
+        if (
+          question.connectionEpoch !== undefined &&
+          question.connectionEpoch !== currentConn.connectionEpoch
+        ) {
+          deliver("The desktop screen connection changed before I could finish looking.");
+          return;
+        }
+        const startClearGen = snapshotClearGeneration.get(question.voiceSessionId) ?? 0;
+        const isStillValid = () => {
+          if (openAiConnections.get(question.voiceSessionId) !== voice || voice.state !== "ready")
+            return false;
+          if ((snapshotClearGeneration.get(question.voiceSessionId) ?? 0) !== startClearGen) {
+            return false;
+          }
+          const latestConn = ledger.currentSessionConnection(question.voiceSessionId);
+          return Boolean(
+            latestConn &&
+            latestConn.owner === "desktop" &&
+            latestConn.connectionEpoch === currentConn.connectionEpoch,
+          );
+        };
+        const abortIfInvalid = () => {
+          if (isStillValid()) return false;
+          // No-op if Clear already invalidated the turn; otherwise resolves an epoch/owner change cleanly.
+          deliver("The desktop screen connection changed before I could finish looking.");
+          return true;
+        };
+        const wantsSelection =
+          question.trigger === "voice" &&
+          /\b(?:(?:selected|highlighted)\s+text|(?:text|what)\s+i(?:['’]ve|\s+have)?\s+(?:highlighted|selected))\b/iu.test(
+            question.question,
+          );
+        if (wantsSelection) {
+          const selected = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
+            kind: "read_selection",
+          });
+          if (abortIfInvalid()) return;
+          if (selected.status !== "selected_text" || !selected.text) {
+            deliver(selected.message ?? "I couldn't read any highlighted text right now.");
+            return;
+          }
+          const result = await options.visionLane.inspect({
+            question: question.question,
+            snapshots: [],
+            selectedText: selected.text,
+          });
+          if (abortIfInvalid()) return;
+          deliver(result.ok ? result.summary : result.message);
+          return;
+        }
+
+        const wantsComparison = /\b(better|worse|compare|before|after|diff(?:erence)?)\b/iu.test(
+          question.question,
+        );
+        const chronologicalSameEpoch = () =>
+          snapshots
+            .list(question.voiceSessionId)
+            .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch)
+            .toSorted((a, b) => {
+              const aParsed = Date.parse(a.capturedAt);
+              const bParsed = Date.parse(b.capturedAt);
+              const aTime = Number.isFinite(aParsed) ? aParsed : a.createdAt;
+              const bTime = Number.isFinite(bParsed) ? bParsed : b.createdAt;
+              return (
+                aTime - bTime ||
+                a.createdAt - b.createdAt ||
+                a.snapshotId.localeCompare(b.snapshotId)
+              );
+            });
+        let snapshotId = question.snapshotId;
+        if (question.trigger === "voice") {
+          const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
+            kind: "capture_window_snapshot",
+            allowMessaging: false,
+            turnId: question.turnId,
+          });
+          if (!isStillValid()) {
+            if (captured.status === "captured" && captured.snapshotId)
+              snapshots.remove(question.voiceSessionId, captured.snapshotId);
+            deliver("The desktop screen connection changed before I could finish looking.");
+            return;
+          }
+          if (captured.status !== "captured" || !captured.snapshotId) {
+            deliver(captured.message ?? "I couldn't capture the active window right now.");
+            return;
+          }
+          snapshotId = captured.snapshotId;
+        }
+        const sameEpoch = chronologicalSameEpoch();
+        const targetIndex = sameEpoch.findIndex((entry) => entry.snapshotId === snapshotId);
+        if (targetIndex < 0) {
+          deliver("There is no active screen capture to look at right now.");
+          return;
+        }
+        const chosen = wantsComparison
+          ? sameEpoch.slice(0, targetIndex + 1)
+          : [sameEpoch[targetIndex]!];
+        const result = await options.visionLane.inspect({
+          question: question.question,
+          snapshots: chosen,
+        });
+        if (abortIfInvalid()) return;
+        deliver(result.ok ? result.summary : result.message);
+      } catch (error) {
+        options.onError?.(error);
+        deliver("Visual inspection is unavailable right now.");
       }
-      const result = await options.visionLane.inspect({
-        question: question.question,
-        snapshots: activeSnapshots,
-      });
-      options.openAiRealtime?.deliverVisualAnswer?.({
-        voiceSessionId: question.voiceSessionId,
-        providerSessionId: question.providerSessionId,
-        turnId: question.turnId,
-        summary: result.ok ? result.summary : result.message,
-      });
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
       const task = active;

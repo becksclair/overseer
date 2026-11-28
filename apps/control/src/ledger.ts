@@ -2025,6 +2025,20 @@ export class Ledger {
     );
   }
 
+  /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
+  setEventIngestionPolicy(eventId: string, policy: "eligible" | "exclude"): void {
+    this.database
+      .query(
+        "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?",
+      )
+      .run(policy, eventId);
+  }
+
+  /** Retroactively mark a persisted voice turn as excluded once async routing classifies it visual. */
+  excludeEvent(eventId: string): void {
+    this.setEventIngestionPolicy(eventId, "exclude");
+  }
+
   private transaction<T>(operation: () => T): T {
     this.database.exec("BEGIN IMMEDIATE");
     try {

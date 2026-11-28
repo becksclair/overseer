@@ -80,6 +80,22 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
         };
       }
     }
+    if (kind === "capture_window_snapshot" && result.status === "captured") {
+      const snapshotId = typeof result.snapshotId === "string" && result.snapshotId.trim();
+      if (snapshotId && snapshotId.length <= 128) return { status: "captured", snapshotId };
+    }
+    if (kind === "read_selection" && result.status === "selected_text") {
+      const text = typeof result.text === "string" ? result.text.trim() : "";
+      if (text) {
+        return {
+          status: "selected_text",
+          text: text.slice(0, 8_000).replace(/[\uD800-\uDBFF]$/u, ""),
+          ...(typeof result.appName === "string" && result.appName.trim()
+            ? { appName: result.appName.trim().slice(0, 160) }
+            : {}),
+        };
+      }
+    }
     if (kind === "location" && result.status === "location" && isCoordinates(result)) {
       return {
         status: "location",
@@ -115,7 +131,11 @@ export class PhoneActions {
       };
       const timeout = setTimeout(
         () => finish(uncertain()),
-        action.kind === "location" || action.kind === "local_context" ? 40_000 : 10_000,
+        action.kind === "location" || action.kind === "local_context"
+          ? 40_000
+          : action.kind === "capture_window_snapshot"
+            ? 25_000
+            : 10_000,
       );
       this.#pending.set(requestId, { socket, sessionId, epoch, kind: action.kind, finish });
       try {
