@@ -1153,19 +1153,92 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(visualQuestions).toHaveLength(1);
     expect(socket.sent.some((m) => String(m.content ?? "").includes("PR #99"))).toBe(false);
 
-    // 3) Visual answer delivers -> once quiet beat passes, nudge delivers cleanly.
+    // 3) Visual answer delivers -> must wait a full quiet beat (not delay=0) before emitting the nudge.
     gateway.deliverVisualAnswer({
       voiceSessionId: "sess-vis-nudge",
       providerSessionId: "live_vis_nudge",
       turnId: visualQuestions[0]!.turnId,
       summary: "The right margin is 4px wider.",
     });
-    await Bun.sleep(70);
+    await Bun.sleep(5);
+    expect(
+      socket.sent.some(
+        (m) => m.type === "session.commentary.append" && String(m.content ?? "").includes("PR #99"),
+      ),
+    ).toBe(false);
+    await Bun.sleep(60);
     expect(
       socket.sent.some(
         (m) => m.type === "session.commentary.append" && String(m.content ?? "").includes("PR #99"),
       ),
     ).toBe(true);
     gateway.closeAll();
+
+    // 4) Failed visual handler unblocks queued nudges and closes open delegation IDs.
+    const failSocket = new FakeSocket();
+    const errors: unknown[] = [];
+    const failGw = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      classify: async () => "none",
+      onFunctionCall: () => {},
+      onVisualQuestion: async () => {
+        throw new Error("vision lane crashed");
+      },
+      onError: (err) => errors.push(err),
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ session: { id: "live_vis_fail" }, transport: { sdp: "v=0\r\n" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        setTimeout(() => failSocket.onopen?.(), 0);
+        return failSocket;
+      },
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 15,
+        idleNudgeQuietMs: 25,
+      },
+    });
+    await failGw.createCall({
+      voiceSessionId: "sess-vis-fail",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+    failGw.armVisualSnapshot({
+      voiceSessionId: "sess-vis-fail",
+      armedUntil: Date.now() + 10_000,
+    });
+    failGw.enqueueIdleNudge({
+      voiceSessionId: "sess-vis-fail",
+      providerSessionId: "live_vis_fail",
+      content: "PR #100 checks green.",
+    });
+    failSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vf1",
+      delta: "Look at this.",
+      start_ms: 10,
+      end_ms: 20,
+    });
+    failSocket.emit({
+      type: "session.delegation.created",
+      event_id: "vf2",
+      delegation: { id: "del_vis_fail", type: "client" },
+    });
+    await Bun.sleep(80);
+    expect(errors).toHaveLength(1);
+    expect(
+      failSocket.sent.some(
+        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_fail",
+      ),
+    ).toBe(true);
+    expect(
+      failSocket.sent.some(
+        (m) =>
+          m.type === "session.commentary.append" && String(m.content ?? "").includes("PR #100"),
+      ),
+    ).toBe(true);
+    failGw.closeAll();
   });
 });

@@ -199,11 +199,12 @@ type Dialogue = DialogueTurn[];
 type VisualTurnState = {
   turnId: string;
   delegationIds: Set<string>;
-  createdAt: number;
   answered: boolean;
   cleared?: boolean;
+  failed?: boolean;
   snapshotGeneration?: number;
   pendingClearDelegations?: Set<string>;
+  pendingFailDelegations?: Set<string>;
   pendingSummary?: string;
   answer?: string;
 };
@@ -287,6 +288,7 @@ const FOLDED =
 const VISUAL_ARMED_NOTE =
   "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.";
 const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer active.";
+const VISUAL_FAILED_NOTE = "Visual inspection failed and is no longer active.";
 const VISUAL_ALREADY_ANSWERED =
   "That visual question was already handled by the screen inspection lane.";
 /**
@@ -1003,6 +1005,8 @@ export class OpenAiLiveGateway {
         if (visual) {
           if (visual.cleared) {
             this.append(call, "thinking", delegationId, VISUAL_CLEARED_NOTE);
+          } else if (visual.failed) {
+            this.append(call, "thinking", delegationId, VISUAL_FAILED_NOTE);
           } else if (visual.answered) {
             this.append(call, "thinking", delegationId, VISUAL_ALREADY_ANSWERED);
           } else {
@@ -1217,7 +1221,6 @@ export class OpenAiLiveGateway {
     const state: VisualTurnState = {
       turnId,
       delegationIds,
-      createdAt: Date.now(),
       answered: false,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
     };
@@ -1227,16 +1230,35 @@ export class OpenAiLiveGateway {
       const oldest = call.visualTurnsById.keys().next().value;
       if (oldest) call.visualTurnsById.delete(oldest);
     }
-    void Promise.resolve(
-      this.opts.onVisualQuestion?.({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        turnId,
-        question: turn.text,
-        trigger,
-        ...(delegationId ? { delegationId } : {}),
-      }),
-    ).catch((error) => this.opts.onError?.(error));
+    const failVisualTurn = () => {
+      if (state.answered || state.cleared || state.failed) return;
+      state.failed = true;
+      state.pendingSummary = undefined;
+      for (const id of state.delegationIds) {
+        this.append(call, "thinking", id, VISUAL_FAILED_NOTE);
+      }
+      if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+    };
+    const handler = this.opts.onVisualQuestion;
+    if (!handler) {
+      failVisualTurn();
+      return;
+    }
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          turnId,
+          question: turn.text,
+          trigger,
+          ...(delegationId ? { delegationId } : {}),
+        }),
+      )
+      .catch((error) => {
+        failVisualTurn();
+        this.opts.onError?.(error);
+      });
   }
 
   /**
@@ -1343,7 +1365,7 @@ export class OpenAiLiveGateway {
       }
     }
     for (const state of call.visualTurnsById.values()) {
-      if (state.answered || state.cleared) continue;
+      if (state.answered || state.cleared || state.failed) continue;
       if (minGen !== undefined && (state.snapshotGeneration ?? -1) >= minGen) continue;
       state.cleared = true;
       state.pendingSummary = undefined;
@@ -1368,7 +1390,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
     const state = call.visualTurnsById.get(input.turnId);
-    if (!state || state.cleared || state.answered) return false;
+    if (!state || state.cleared || state.answered || state.failed) return false;
     if (this.sendVisualAnswer(call, state, input.summary)) return true;
     // Retain the answer for sideband reconnect delivery while the call and turn stay valid.
     state.pendingSummary = input.summary;
@@ -1376,7 +1398,7 @@ export class OpenAiLiveGateway {
   }
 
   private sendVisualAnswer(call: ActiveCall, state: VisualTurnState, summary: string): boolean {
-    if (call.closed || state.cleared || state.answered) return false;
+    if (call.closed || state.cleared || state.answered || state.failed) return false;
     const ids = [...state.delegationIds];
     const primaryId = ids[0];
     if (!this.append(call, "commentary", primaryId, summary)) return false;
@@ -1390,6 +1412,9 @@ export class OpenAiLiveGateway {
     for (const extraId of ids.slice(1)) {
       this.append(call, "thinking", extraId, VISUAL_ALREADY_ANSWERED);
     }
+    // Wait a full quiet beat after delivering a visual answer so queued watch nudges never
+    // collide at delay=0 before Live starts speaking the answer.
+    call.lastTranscriptAt = Date.now();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     return true;
   }
@@ -1397,6 +1422,15 @@ export class OpenAiLiveGateway {
   private flushPendingVisualAnswers(call: ActiveCall): void {
     if (call.closed || !call.connected || !call.socket) return;
     for (const state of call.visualTurnsById.values()) {
+      if (state.failed && state.pendingFailDelegations?.size) {
+        const pendingIds = Array.from(state.pendingFailDelegations);
+        for (const id of pendingIds) {
+          if (this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
+            state.pendingFailDelegations.delete(id);
+          }
+        }
+        continue;
+      }
       if (state.cleared && state.pendingClearDelegations?.size) {
         const pendingIds = Array.from(state.pendingClearDelegations);
         for (const id of pendingIds) {
@@ -1406,7 +1440,7 @@ export class OpenAiLiveGateway {
         }
         continue;
       }
-      if (state.cleared || state.answered || !state.pendingSummary) continue;
+      if (state.cleared || state.answered || state.failed || !state.pendingSummary) continue;
       this.sendVisualAnswer(call, state, state.pendingSummary);
     }
   }
@@ -1513,11 +1547,10 @@ export class OpenAiLiveGateway {
   }
 
   private isIdleNudgeBlocked(call: ActiveCall): boolean {
-    const now = Date.now();
-    const visualArmed = Boolean(call.visualArm && now <= call.visualArm.armedUntil);
+    const visualArmed = Boolean(call.visualArm && Date.now() <= call.visualArm.armedUntil);
     let visualPending = false;
     for (const state of call.visualTurnsById.values()) {
-      if (!state.answered && !state.cleared && now - state.createdAt < 15_000) {
+      if (!state.answered && !state.cleared && !state.failed) {
         visualPending = true;
         break;
       }
