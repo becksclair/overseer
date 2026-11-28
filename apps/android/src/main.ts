@@ -2877,8 +2877,8 @@ function assistantStarter(refreshCatalogOnError = false) {
       if (active) screenShare.bind(captureId, active);
       void refreshScreen().catch(showError);
     }
+    delete document.documentElement.dataset.panel;
     if (!active) {
-      delete document.documentElement.dataset.panel;
       void startVoice({ assistant: true, captureId })
         .catch((error) => {
           showError(error);

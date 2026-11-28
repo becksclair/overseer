@@ -54,6 +54,9 @@ final class AssistantScreenText {
         if (node == null || node.isAssistBlocked() || node.getVisibility() != View.VISIBLE
                 || !(node.getAlpha() > 0) || sensitive(node)) return;
 
+        // Layout bounds alone cannot locate transformed content or its children on screen.
+        var transform = node.getTransformation();
+        if (transform != null && !transform.isIdentity()) return;
         int left = parentX + node.getLeft();
         int top = parentY + node.getTop();
         Rect visible = new Rect(left, top, left + node.getWidth(), top + node.getHeight());

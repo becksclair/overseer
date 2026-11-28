@@ -1559,6 +1559,55 @@ function speakWithDelegation(socket: FakeSocket, text: string, id: string) {
 }
 
 describe("Android assist screen offer", () => {
+  test.each(["", " "])(
+    "withdrawing an offer before speech releases Live (delta %j)",
+    async (delta) => {
+      const { gateway, socket, visualQuestions } = await setupCall({
+        canInspectScreen: () => false,
+      });
+      try {
+        const capture = androidScreenOffer();
+        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+        if (delta)
+          socket.emit({ type: "session.input_transcript.delta", event_id: "blank", delta });
+        capture.finish();
+        expect(socket.sent.at(-1)).toMatchObject({
+          type: "session.thinking.append",
+          delegation_id: null,
+          content: expect.stringContaining("no longer active"),
+        });
+        socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "question",
+          delta: "What is this?",
+        });
+        await Bun.sleep(80);
+        expect(visualQuestions).toHaveLength(0);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+  test("a failed phone reader releases a screen turn without a delegation", async () => {
+    const { gateway, socket } = await setupCall({
+      classify: async () => "visual",
+      onVisualQuestion: () => {
+        throw new Error("reader unavailable");
+      },
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", androidScreenOffer());
+      socket.emit({ type: "session.input_transcript.delta", event_id: "ask", delta: "Read this" });
+      await Bun.sleep(80);
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.thinking.append",
+        delegation_id: null,
+        content: expect.stringContaining("inspection failed"),
+      });
+    } finally {
+      gateway.closeAll();
+    }
+  });
   test.each([
     "What’s this?",
     "Okay, what does this mean?",

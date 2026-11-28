@@ -2043,7 +2043,7 @@ describe("operator runtime", () => {
     }
   });
 
-  test.each(["answer", "clear", "hangup"])(
+  test.each(["answer", "clear", "hangup", "oversize"])(
     "Android screen read is bound to the paired socket through %s",
     async (end) => {
       const offered = Promise.withResolvers<AndroidScreenOffer>();
@@ -2132,6 +2132,14 @@ describe("operator runtime", () => {
         expect(read).toMatchObject({ sessionId, connectionEpoch, captureId });
         frame("result", { requestId: "wrong", text: "wrong response" });
         frame("result", { requestId: read.requestId, captureId: "wrong", text: "wrong capture" });
+        if (end === "oversize") {
+          frame("result", { requestId: read.requestId, text: "界".repeat(3000) });
+          await reading;
+          expect(received).toEqual([]);
+          expect(answers).toEqual(["I couldn't read any text from that screen."]);
+          inbox.socket.close();
+          return;
+        }
         frame("result", { requestId: read.requestId, text: "Screen-canary on the phone" });
         await inspecting.promise;
         if (end === "clear") frame("clear");

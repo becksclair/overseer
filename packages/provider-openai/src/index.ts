@@ -964,15 +964,15 @@ export class OpenAiLiveGateway {
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
-      if (role === "user" && call.androidScreenOffer && !call.androidScreenOffer.signal.aborted) {
-        turn.androidScreen = call.androidScreenOffer;
-        call.androidScreenOffer = undefined;
-      }
       if (role === "assistant" && call.expectVisualAssistantTurn) {
         turn.visualAnswer = true;
         call.expectVisualAssistantTurn = false;
       }
       call.open[role] = turn;
+    }
+    if (role === "user" && call.androidScreenOffer && !turn.androidScreen && event.delta.trim()) {
+      turn.androidScreen = call.androidScreenOffer;
+      call.androidScreenOffer = undefined;
     }
     turn.text += event.delta;
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -1004,11 +1004,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     clearTimeout(turn.timer);
     const text = turn.text.trim();
-    if (!text) {
-      if (turn.androidScreen && !turn.androidScreen.signal.aborted)
-        call.androidScreenOffer ??= turn.androidScreen;
-      return;
-    }
+    if (!text) return;
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
     const armedCapture =
       role === "user"
@@ -1455,6 +1451,8 @@ export class OpenAiLiveGateway {
       state.failed = true;
       turn.androidScreen?.finish();
       state.pendingSummary = undefined;
+      if (state.androidScreen && state.delegationIds.size === 0)
+        this.append(call, "thinking", undefined, VISUAL_FAILED_NOTE);
       for (const id of state.delegationIds) {
         if (!this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
           (state.pendingFailDelegations ??= new Set()).add(id);
@@ -1555,9 +1553,27 @@ export class OpenAiLiveGateway {
     offer: AndroidScreenOffer,
   ): boolean {
     const call = this.calls.get(voiceSessionId);
-    if (!call || call.closed || call.providerSessionId !== providerSessionId) return false;
-    if (call.open.user && !call.open.user.androidScreen) call.open.user.androidScreen = offer;
-    else call.androidScreenOffer = offer;
+    if (
+      !call ||
+      call.closed ||
+      call.providerSessionId !== providerSessionId ||
+      offer.signal.aborted
+    )
+      return false;
+    if (call.open.user?.text.trim() && !call.open.user.androidScreen) {
+      call.open.user.androidScreen = offer;
+    } else {
+      call.androidScreenOffer = offer;
+      offer.signal.addEventListener(
+        "abort",
+        () => {
+          if (call.androidScreenOffer !== offer) return;
+          call.androidScreenOffer = undefined;
+          if (!call.closed) this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+        },
+        { once: true },
+      );
+    }
     this.append(
       call,
       "thinking",

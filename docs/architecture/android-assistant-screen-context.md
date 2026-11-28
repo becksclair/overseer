@@ -1,12 +1,12 @@
 # Android assistant screen context
 
-An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. One invocation supplies context for one screen-dependent spoken question in the current OpenAI call. Ordinary speech continues through the existing voice and operator routes.
+An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the next spoken user turn in the current OpenAI call. A screen-dependent question can use the text. A greeting or unrelated request discards the offer unread and follows the ordinary voice or operator route.
 
 ## Capture and lifetime
 
 The system-bound voice interaction session opens MainActivity in the app’s normal task. This delivers the invocation to the existing WebView and voice call when the app is already running. Its assist callback may arrive before or after the activity resumes. A process-local invocation identity ties the original focused activity to the accepted launch. The activity-only assistant entry remains available on earlier releases. Intent extras supplied to the exported activity cannot register a capture. On Android 17 an upgrade from the activity-only assistant can retain the selected role with no active voice service. When this happens, the app opens assistant settings and directs the user to choose None and then Overseer again.
 
-Only the focused activity contributes text. Extraction is limited to 256 view nodes and 8,000 bytes of UTF-8. Sensitive and editable fields, hidden nodes, arbitrary app bundles, clip data and executable intents are excluded. A web origin may accompany usable text. Protected or missing content leaves the call available for voice. Pixels are outside this contract.
+Only the focused activity contributes text. Extraction is limited to 256 view nodes and 8,000 bytes of UTF-8. Sensitive and editable fields, hidden nodes, and subtrees with nonidentity view transforms are excluded. The extractor ignores arbitrary app bundles, clip data and executable intents. A web origin may accompany usable text. Protected or missing content leaves the call available for voice. Pixels are outside this contract.
 
 The native process holds the text for at most 30 seconds from invocation. The app displays the source and offers Clear. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
 

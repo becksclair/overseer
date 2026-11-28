@@ -55,7 +55,9 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
 
   receive(requestId: unknown, text: unknown) {
     if (!this.#read || this.#read.id !== requestId || this.signal.aborted) return;
-    this.#read.resolve(typeof text === "string" && text.length <= 8_000 ? text.trim() : "");
+    this.#read.resolve(
+      typeof text === "string" && Buffer.byteLength(text, "utf8") <= 8_000 ? text.trim() : "",
+    );
     this.#read = undefined;
   }
 }
