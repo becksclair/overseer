@@ -1,0 +1,344 @@
+/**
+ * Check that a task dispatch is handed to the operator at most once, including
+ * across a crash after the claim is saved.
+ *
+ * TLC 1.7.4 explores every order of the steps in specs/task-dispatch. A second
+ * run of that model, with the quarantine removed, must find a second handoff.
+ * The traces below then run those crash states through the real ledger and
+ * the real runtime startup gate.
+ *
+ * Usage: bun run verify:task-dispatch
+ */
+import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir, homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type {
+  OperatorAction,
+  OperatorCatalog,
+  OperatorContract,
+  OperatorEvent,
+  OperatorManagerContract,
+  OperatorModelSelection,
+  OperatorResult,
+  OperatorTarget,
+  OperatorThreadMode,
+} from "@overseer/t3-operator";
+import { Ledger, type EventDraft, type OperatorBinding } from "../apps/control/src/ledger.ts";
+import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
+
+const TLA_VERSION = "1.7.4";
+const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
+const TLA_URL = `https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar`;
+
+const SESSION = "voice-1";
+const COMMAND = "dispatch-command";
+const TASK = "task-1";
+const THREAD = "operator-session";
+
+const root = resolve(import.meta.dir, "..");
+const specDir = join(root, "specs/task-dispatch");
+
+function binding(): OperatorBinding {
+  return {
+    voiceSessionId: SESSION,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId: THREAD,
+    directory: "/project",
+    agent: "t3",
+    providerId: "codex",
+    modelId: "gpt-6.1-terra",
+    variant: "[]",
+  };
+}
+
+function steer(commandId: string, taskId: string, epoch: number) {
+  return {
+    protocolVersion: 1 as const,
+    sessionId: SESSION,
+    provider: "openai" as const,
+    connectionEpoch: epoch,
+    eventId: `event-${commandId}`,
+    commandId,
+    taskId,
+    source: "desktop" as const,
+    ingestionPolicy: "eligible" as const,
+    createdAt: "2026-07-27T12:00:00.000Z",
+    type: "TaskSteer" as const,
+    payload: { instruction: "Check the gate" },
+  };
+}
+
+function accepted(commandId: string, taskId: string): EventDraft {
+  return {
+    eventId: `accepted:${commandId}`,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    taskId,
+    type: "TaskAccepted",
+    payload: { title: "Check the gate" },
+  };
+}
+
+class CountingOperator implements OperatorContract {
+  readonly prompts: OperatorAction[] = [];
+  readonly target: OperatorTarget = {
+    projectId: "/project",
+    threadId: THREAD,
+    model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
+  };
+
+  constructor(private readonly kind: OperatorResult["kind"]) {}
+
+  async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    this.prompts.push(action);
+    if (this.kind === "accepted") return { kind: "accepted", commandId: action.commandId };
+    if (this.kind === "rejected")
+      return { kind: "rejected", commandId: action.commandId, reason: "refused" };
+    return {
+      kind: "indeterminate",
+      commandId: action.commandId,
+      reason: "lost the reply",
+    };
+  }
+
+  async reconcile(): Promise<OperatorResult | undefined> {
+    return undefined;
+  }
+
+  async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          async next(): Promise<IteratorResult<OperatorEvent>> {
+            if (signal && !signal.aborted)
+              await new Promise<void>((resolveWake) => {
+                signal.addEventListener("abort", () => resolveWake(), { once: true });
+              });
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
+  }
+}
+
+class CountingManager implements OperatorManagerContract {
+  readonly projectId = "/project";
+
+  constructor(private readonly operator: CountingOperator) {}
+
+  async create(
+    _voiceSessionId: string,
+    _threadGeneration: number,
+    _model: OperatorModelSelection,
+    _runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract> {
+    return this.operator;
+  }
+
+  async bind(target: OperatorTarget): Promise<OperatorContract> {
+    if (target.projectId !== this.projectId || target.threadId !== THREAD)
+      throw new Error(`recovered binding ${target.projectId} ${target.threadId} is not this task`);
+    return this.operator;
+  }
+
+  async deleteTarget(target: OperatorTarget) {
+    return { kind: "verified-absent" as const, target };
+  }
+
+  async discard(): Promise<void> {}
+
+  settleWhenIdle(): void {}
+
+  async catalog(): Promise<OperatorCatalog> {
+    return { providers: [] };
+  }
+}
+
+async function sha256(path: string): Promise<string> {
+  const data = await readFile(path);
+  return createHash("sha256").update(data).digest("hex");
+}
+
+async function tlaJar(): Promise<string> {
+  const jar = join(homedir(), ".cache", "overseer", `tla2tools-${TLA_VERSION}.jar`);
+  let present = false;
+  try {
+    await access(jar);
+    present = (await sha256(jar)) === TLA_SHA256;
+  } catch {
+    present = false;
+  }
+  if (!present) {
+    await mkdir(join(homedir(), ".cache", "overseer"), { recursive: true });
+    const response = await fetch(TLA_URL);
+    if (!response.ok) throw new Error(`could not download TLC ${TLA_VERSION}: ${response.status}`);
+    await writeFile(jar, Buffer.from(await response.arrayBuffer()));
+    const got = await sha256(jar);
+    if (got !== TLA_SHA256) throw new Error(`TLC jar hash ${got} does not match ${TLA_SHA256}`);
+  }
+  return jar;
+}
+
+function tlc(jar: string, config: string): { code: number; output: string } {
+  const result = Bun.spawnSync({
+    cmd: [
+      "java",
+      "-XX:+UseParallelGC",
+      "-cp",
+      jar,
+      "tlc2.TLC",
+      "-workers",
+      "1",
+      "-config",
+      config,
+      "TaskDispatch.tla",
+    ],
+    cwd: specDir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const output = `${result.stdout.toString()}\n${result.stderr.toString()}`;
+  return { code: result.exitCode, output };
+}
+
+function stateCount(output: string): string {
+  const match = output.match(/(\d+) distinct states found/);
+  return match?.[1] ?? "an unknown number of";
+}
+
+async function seed(path: string): Promise<void> {
+  const ledger = new Ledger(path);
+  try {
+    const epoch = ledger.startSessionConnection(SESSION, "openai", "desktop", binding());
+    ledger.commitCommand(steer(COMMAND, TASK, epoch), () => [accepted(COMMAND, TASK)]);
+    const stored = ledger.taskDispatchForCommand(COMMAND);
+    if (stored?.state !== "pending") throw new Error("accepting the task did not leave it pending");
+    let refused = false;
+    try {
+      ledger.commitCommand(steer("other-command", "task-2", epoch), () => [
+        accepted("other-command", "task-2"),
+      ]);
+    } catch {
+      refused = true;
+    }
+    if (!refused || ledger.taskDispatchForCommand("other-command"))
+      throw new Error("a second task was stored while the first was still pending");
+  } finally {
+    ledger.close();
+  }
+}
+
+function claimWithoutSending(path: string): void {
+  const ledger = new Ledger(path);
+  try {
+    const claimed = ledger.claimTaskDispatch(COMMAND);
+    if (claimed?.state !== "dispatching")
+      throw new Error("the claim did not become dispatching before the crash");
+  } finally {
+    ledger.close();
+  }
+}
+
+async function boot(path: string, kind: OperatorResult["kind"]) {
+  const operator = new CountingOperator(kind);
+  const errors: unknown[] = [];
+  const runtime = await createOperatorRuntime({
+    ledgerPath: path,
+    operators: new CountingManager(operator),
+    onError: (error) => errors.push(error),
+  });
+  return { runtime, operator, errors };
+}
+
+async function expectHandoffs(
+  path: string,
+  kind: OperatorResult["kind"],
+  expected: { state: string; prompts: number },
+): Promise<void> {
+  const { runtime, operator, errors } = await boot(path, kind);
+  try {
+    const deadline = Date.now() + 2000;
+    let state: string | undefined;
+    for (;;) {
+      state = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
+      if (operator.prompts.length > expected.prompts)
+        throw new Error(
+          `the operator was handed the task ${operator.prompts.length} times; expected ${expected.prompts}`,
+        );
+      if (state === expected.state && operator.prompts.length === expected.prompts) break;
+      if (Date.now() > deadline) {
+        const detail = errors.map((error) =>
+          error instanceof Error ? error.message : String(error),
+        );
+        throw new Error(
+          `dispatch ended ${state ?? "missing"} after ${operator.prompts.length} handoffs; expected ${expected.state} after ${expected.prompts}${detail.length ? ` (${detail.join("; ")})` : ""}`,
+        );
+      }
+      await Bun.sleep(10);
+    }
+    const held = new Set(["pending", "dispatching", "active", "indeterminate"]);
+    if (!held.has(expected.state)) return;
+    const epoch = runtime.ledger.taskDispatchForCommand(COMMAND)?.connectionEpoch;
+    if (epoch === undefined) throw new Error("the dispatch has no connection epoch");
+    let refused = false;
+    try {
+      runtime.ledger.commitCommand(steer("other-command", "task-2", epoch), () => [
+        accepted("other-command", "task-2"),
+      ]);
+    } catch {
+      refused = true;
+    }
+    if (!refused) throw new Error(`a second task was stored while the first was ${expected.state}`);
+  } finally {
+    await runtime.close();
+  }
+}
+
+async function realTraces(): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-task-dispatch-"));
+  try {
+    const pending = join(directory, "pending.sqlite");
+    await seed(pending);
+    await expectHandoffs(pending, "accepted", { state: "active", prompts: 1 });
+    await expectHandoffs(pending, "accepted", { state: "active", prompts: 0 });
+
+    const claimed = join(directory, "claimed.sqlite");
+    await seed(claimed);
+    claimWithoutSending(claimed);
+    await expectHandoffs(claimed, "accepted", { state: "indeterminate", prompts: 0 });
+    await expectHandoffs(claimed, "accepted", { state: "indeterminate", prompts: 0 });
+
+    const ambiguous = join(directory, "ambiguous.sqlite");
+    await seed(ambiguous);
+    await expectHandoffs(ambiguous, "indeterminate", { state: "indeterminate", prompts: 1 });
+    await expectHandoffs(ambiguous, "accepted", { state: "indeterminate", prompts: 0 });
+
+    const refused = join(directory, "refused.sqlite");
+    await seed(refused);
+    await expectHandoffs(refused, "rejected", { state: "failed", prompts: 1 });
+    await expectHandoffs(refused, "accepted", { state: "failed", prompts: 0 });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function fail(title: string, output: string): never {
+  process.stderr.write(`${title}\n${output}\n`);
+  process.exit(1);
+}
+
+const jar = await tlaJar();
+const sound = tlc(jar, "TaskDispatch.cfg");
+if (sound.code !== 0 || !sound.output.includes("No error has been found"))
+  fail("the dispatch model failed", sound.output);
+const broken = tlc(jar, "TaskDispatchBroken.cfg");
+if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is violated"))
+  fail("removing the quarantine did not fail the check", broken.output);
+await realTraces();
+
+process.stdout.write(
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, and removing that quarantine makes the model fail.\n`,
+);
