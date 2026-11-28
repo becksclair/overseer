@@ -754,15 +754,24 @@ describe("local context at call startup", () => {
         model: { instanceId: "codexo" },
         runtimeMode: "approval-required",
       });
+      // Startup WhatsApp unread runs first on the read-only lane; weather rewrite runs next.
       expect(worker.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: expect.stringContaining("whatsapp_get_unread_messages"),
+      });
+      // Source weather reaches the voice model immediately without waiting for the unread check.
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.brief).toContain(
+        "ExampleWeather, 12:00 UTC, clear and 12 °C.",
+      );
+      operatorReply(worker, "unread-empty", "Nothing relevant");
+      operatorFinish(worker, "unread-finished");
+      await until(() => worker.actions.length === 2);
+      expect(worker.actions[1]).toMatchObject({
         kind: "prompt",
         text: expect.stringContaining("ExampleWeather"),
       });
       expect(JSON.stringify(worker.actions)).not.toContain("123.4");
-      expect(gateway.backgrounds).toHaveLength(1);
-      expect(gateway.backgrounds[0]!.brief).toContain(
-        "ExampleWeather, 12:00 UTC, clear and 12 °C.",
-      );
       operatorReply(
         worker,
         "weather-result",
@@ -910,6 +919,14 @@ describe("local context at call startup", () => {
         ),
       );
       const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      // Finish the startup unread check so the weather rewrite is active when ordinary-1 arrives.
+      operatorReply(worker, "unread-empty", "Nothing relevant");
+      operatorFinish(worker, "unread-done");
+      await until(() => worker.actions.length === 2);
+      expect(worker.actions[1]).toMatchObject({
+        kind: "prompt",
+        text: expect.stringContaining("ExampleWeather"),
+      });
       await prepare("ordinary-1");
       await prepare("overlapping-ordinary");
       // The weather worker never replies. The ordinary check must interrupt it.
@@ -918,8 +935,8 @@ describe("local context at call startup", () => {
       const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
       for (let i = 1; i <= 5; i++) {
         if (i > 1) await prepare(`ordinary-${i}`);
-        await until(() => prompts().length === i + 1);
-        const action = prompts()[i];
+        await until(() => prompts().length === i + 2);
+        const action = prompts()[i + 1];
         expect(action?.kind === "prompt" && action.text).toContain(`ordinary-${i}`);
         operatorReply(worker, `result-${i}`, `facts-${i}`);
         operatorFinish(worker, `done-${i}`);
@@ -928,7 +945,7 @@ describe("local context at call startup", () => {
       await prepare("ordinary-sixth");
       // The handler launches the lookup in the background. Let admitted work reach dispatch.
       await Bun.sleep(0);
-      expect(prompts()).toHaveLength(6);
+      expect(prompts()).toHaveLength(7);
       expect(gateway.backgrounds).toHaveLength(6);
     } finally {
       await fixture.close();
@@ -946,6 +963,15 @@ describe("local context at call startup", () => {
       const call = await fixture.begin();
       await call.located();
       expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      operatorReply(worker, "unread-empty", "Nothing relevant");
+      operatorFinish(worker, "unread-done");
+      await Bun.sleep(0);
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
@@ -953,15 +979,14 @@ describe("local context at call startup", () => {
         name: "prepare_context",
         instruction: "Check the calendar",
       });
-      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
-      await until(() => worker.actions.length === 1);
+      await until(() => worker.actions.length === 2);
       pending.resolve(observation("Clear, 15 °C."));
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.brief).toContain("Clear, 15 °C.");
       operatorReply(worker, "ordinary-result", "Calendar checked.");
       operatorFinish(worker, "ordinary-done");
       await until(() => gateway.backgrounds.length === 2);
-      expect(worker.actions).toHaveLength(1);
+      expect(worker.actions).toHaveLength(2);
     } finally {
       await fixture.close();
     }
@@ -984,6 +1009,9 @@ describe("local context at call startup", () => {
         ),
       );
       const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      operatorReply(worker, "unread-empty", "Nothing relevant");
+      operatorFinish(worker, "unread-done");
+      await until(() => worker.actions.length === 2);
       // Hold the weather interrupt in flight until the call ends.
       const dispatch = worker.dispatch.bind(worker);
       worker.dispatch = async (action) => {
@@ -1003,7 +1031,7 @@ describe("local context at call startup", () => {
       interrupted.resolve();
       const next = await fixture.begin("resume");
       expect((await next.signal("POST")).ok).toBeTrue();
-      expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(2);
       expect(gateway.backgrounds).toHaveLength(1);
     } finally {
       interrupted.resolve();
@@ -1099,6 +1127,476 @@ describe("local context at call startup", () => {
       expect(fetches).toBe(2);
       expect(JSON.stringify(fixture.gateway.backgrounds)).not.toContain("Expired observation");
       expect(fixture.manager.created).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("startup WhatsApp unread enriches Kate and the foreground operator without requiring locality", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { gateway, runtime, manager, operator } = fixture;
+    try {
+      const call = await fixture.begin();
+      // Deliberately do not send locality: unread check runs independently of location.
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      expect(manager.created.at(-1)).toMatchObject({
+        model: { instanceId: "codexo" },
+        runtimeMode: "approval-required",
+      });
+      expect(worker.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: expect.stringContaining("whatsapp_get_unread_messages"),
+      });
+      operatorReply(
+        worker,
+        "unread-result",
+        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp)",
+      );
+      operatorFinish(worker, "unread-done");
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
+      expect(gateway.backgrounds[0]!.brief).toContain(
+        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp)",
+      );
+      expect(gateway.outputs).toHaveLength(0);
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegate-after-unread",
+        name: "delegate_to_operator",
+        instruction: "Draft a reply to Inma",
+      });
+      const delegated = operator.actions[0];
+      expect(delegated?.kind).toBe("prompt");
+      if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
+      expect(delegated.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
+      expect(delegated.text).toContain("Unread WhatsApp messages (checked ");
+      expect(delegated.text).toContain("asked whether dinner is still at 8pm");
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("startup WhatsApp unread fails closed without backgroundInstance and skips when background checks are disabled", async () => {
+    for (const options of [
+      { fetchLocalWeather: async () => undefined },
+      {
+        backgroundInstance: "codexo",
+        backgroundChecksEnabled: false,
+        fetchLocalWeather: async () => undefined,
+      },
+    ]) {
+      const fixture = await localCallFixture(options);
+      try {
+        const call = await fixture.begin();
+        expect((await call.signal("POST")).ok).toBeTrue();
+        await Bun.sleep(20);
+        expect(fixture.manager.created).toHaveLength(1);
+        expect(fixture.gateway.backgrounds).toEqual([]);
+      } finally {
+        await fixture.close();
+      }
+    }
+  });
+
+  test("startup WhatsApp unread leaves all five ordinary checks available and yields immediately to a caller check", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const prepare = (id: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: id,
+        name: "prepare_context",
+        instruction: id,
+      });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      expect(worker.actions[0]).toMatchObject({
+        kind: "prompt",
+        text: expect.stringContaining("whatsapp_get_unread_messages"),
+      });
+      await prepare("ordinary-1");
+      await until(() => worker.actions.some((action) => action.kind === "abort"));
+      const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
+      for (let i = 1; i <= 5; i++) {
+        if (i > 1) await prepare(`ordinary-${i}`);
+        await until(() => prompts().length === i + 1);
+        const action = prompts()[i];
+        expect(action?.kind === "prompt" && action.text).toContain(`ordinary-${i}`);
+        operatorReply(worker, `result-${i}`, `facts-${i}`);
+        operatorFinish(worker, `done-${i}`);
+        await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
+      }
+      await prepare("ordinary-sixth");
+      await Bun.sleep(0);
+      expect(prompts()).toHaveLength(6);
+      expect(gateway.backgrounds).toHaveLength(5);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("startup WhatsApp unread is fenced against hangup, ownership transfer, and oversized replies", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    try {
+      const first = await fixture.begin();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const firstWorker = [...manager.operators.values()].find((item) => item !== operator)!;
+      // Hang up while unread is in flight: late completion cannot reach a replacement call.
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      operatorReply(firstWorker, "late-unread", "Stale unread from old call (WhatsApp)");
+      operatorFinish(firstWorker, "late-done");
+
+      const second = await fixture.begin("resume");
+      expect((await second.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item !== firstWorker && item.actions.length === 1,
+        ),
+      );
+      const secondWorker = [...manager.operators.values()].find(
+        (item) => item !== operator && item !== firstWorker,
+      )!;
+      operatorReply(secondWorker, "big-unread", "A".repeat(1200));
+      operatorFinish(secondWorker, "big-done");
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.brief).not.toContain("Stale unread");
+      expect(gateway.backgrounds[0]!.brief.length).toBeLessThanOrEqual(720);
+
+      // Ownership transfer fences any later call's unread result.
+      expect((await second.signal("DELETE")).ok).toBeTrue();
+      const third = await fixture.begin("resume");
+      expect((await third.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) =>
+            item !== operator &&
+            item !== firstWorker &&
+            item !== secondWorker &&
+            item.actions.length === 1,
+        ),
+      );
+      const thirdWorker = [...manager.operators.values()].find(
+        (item) => item !== operator && item !== firstWorker && item !== secondWorker,
+      )!;
+      runtime.appendEvent("voice-1", 3, {
+        eventId: "handoff-during-unread",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      operatorReply(thirdWorker, "transferred-unread", "Should not leak (WhatsApp)");
+      operatorFinish(thirdWorker, "transferred-done");
+      await Bun.sleep(20);
+      expect(gateway.backgrounds).toHaveLength(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("media recovery re-delivers the captured unread brief without re-running codexo or duplicating operator background", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const baseCreateCall = gateway.createCall.bind(gateway);
+    let providerSeq = 0;
+    gateway.createCall = async (input) => {
+      const created = await baseCreateCall(input);
+      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
+    };
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      const voiceCallId = crypto.randomUUID();
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "android",
+          voiceCallId,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const { call } = androidCallTransport(runtime);
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      operatorReply(worker, "unread-1", "Mom (1 unread, 14:55): call me later (WhatsApp)");
+      operatorFinish(worker, "unread-1-done");
+      await until(() => gateway.backgrounds.length === 1);
+
+      // Simulate Android media-recovery hangup + replacement SDP POST on the same logical call.
+      const endRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch,
+          voiceCallId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(endRes.ok).toBeTrue();
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() => gateway.backgrounds.length === 2);
+      expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_1");
+      expect(gateway.backgrounds[1]!.providerSessionId).toBe("rtc_voice_2");
+      expect(gateway.backgrounds[1]!.brief).toBe(gateway.backgrounds[0]!.brief);
+      // No second unread prompt was dispatched to codexo.
+      expect(worker.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+
+      // Operator background only includes the unread brief once.
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: gateway.backgrounds[1]!.providerSessionId,
+        providerCallId: "after-recovery",
+        name: "delegate_to_operator",
+        instruction: "Check what Mom said",
+      });
+      const delegated = operator.actions[0];
+      expect(delegated?.kind).toBe("prompt");
+      if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(delegated.text.split("Mom (1 unread, 14:55)").length - 1).toBe(1);
+      inbox.socket.close();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("mid-flight media recovery aborts the stale unread lookup and runs cleanly on the replacement call", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const baseCreateCall = gateway.createCall.bind(gateway);
+    let providerSeq = 0;
+    gateway.createCall = async (input) => {
+      const created = await baseCreateCall(input);
+      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
+    };
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      const voiceCallId = crypto.randomUUID();
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "android",
+          voiceCallId,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const { call } = androidCallTransport(runtime);
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+
+      // Media recovery closes rtc_voice_1 before the unread lookup completes.
+      const endRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch,
+          voiceCallId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(endRes.ok).toBeTrue();
+      await until(() => worker.actions.some((action) => action.kind === "abort"));
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() => worker.actions.filter((action) => action.kind === "prompt").length === 2);
+      operatorReply(worker, "unread-2", "Alex (1 unread, 15:01): running late (WhatsApp)");
+      operatorFinish(worker, "unread-2-done");
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_2");
+      expect(gateway.backgrounds[0]!.brief).toContain("Alex (1 unread, 15:01)");
+      inbox.socket.close();
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("media recovery while prepare_context is waiting on startup unread does not wedge the recovered call's background lane", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const baseCreateCall = gateway.createCall.bind(gateway);
+    let providerSeq = 0;
+    gateway.createCall = async (input) => {
+      const created = await baseCreateCall(input);
+      return { ...created, providerSessionId: `rtc_voice_${++providerSeq}` };
+    };
+    const releaseAbort = Promise.withResolvers<void>();
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      const voiceCallId = crypto.randomUUID();
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "android",
+          voiceCallId,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const { call } = androidCallTransport(runtime);
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      const baseDispatch = worker.dispatch.bind(worker);
+      let heldAbort = false;
+      worker.dispatch = async (action) => {
+        const result = await baseDispatch(action);
+        if (action.kind === "abort" && !heldAbort) {
+          heldAbort = true;
+          await releaseAbort.promise;
+        }
+        return result;
+      };
+
+      // Caller check reserves the slot while aborting startup unread.
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "prep-before-recovery",
+        name: "prepare_context",
+        instruction: "Look up dinner",
+      });
+      await until(() => heldAbort);
+
+      // Media recovery lands before the abort finishes draining.
+      const endRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch,
+          voiceCallId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(endRes.ok).toBeTrue();
+      releaseAbort.resolve();
+
+      // The recovered call must still run its startup unread check and subsequent caller checks.
+      expect((await call("POST", connectionEpoch, voiceCallId)).ok).toBeTrue();
+      await until(() => worker.actions.filter((action) => action.kind === "prompt").length === 2);
+      operatorReply(worker, "unread-recovered", "Inma (1 unread, 15:10): on my way (WhatsApp)");
+      operatorFinish(worker, "unread-recovered-done");
+      await until(() => gateway.backgrounds.length === 1);
+      expect(gateway.backgrounds[0]!.providerSessionId).toBe("rtc_voice_2");
+      expect(gateway.backgrounds[0]!.brief).toContain("Inma (1 unread, 15:10)");
+      inbox.socket.close();
+    } finally {
+      releaseAbort.resolve();
+      await fixture.close();
+    }
+  });
+
+  test("ordinary background checks do not evict the startup unread brief from the foreground operator's 2000-character window", async () => {
+    const fixture = await localCallFixture({
+      backgroundInstance: "codexo",
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await until(() =>
+        [...manager.operators.values()].some(
+          (item) => item !== operator && item.actions.length === 1,
+        ),
+      );
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      operatorReply(worker, "unread-keep", "Mom (1 unread, 14:55): call me later (WhatsApp)");
+      operatorFinish(worker, "unread-keep-done");
+      await until(() => gateway.backgrounds.length === 1);
+
+      for (let i = 1; i <= 4; i++) {
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: `large-prep-${i}`,
+          name: "prepare_context",
+          instruction: `Topic ${i}`,
+        });
+        await until(
+          () => worker.actions.filter((action) => action.kind === "prompt").length === i + 1,
+        );
+        operatorReply(worker, `large-res-${i}`, `Item ${i}: ${"x".repeat(600)}`);
+        operatorFinish(worker, `large-done-${i}`);
+        await until(() => gateway.backgrounds.length === i + 1);
+      }
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegate-after-large-preps",
+        name: "delegate_to_operator",
+        instruction: "Reply to Mom",
+      });
+      const delegated = operator.actions[0];
+      expect(delegated?.kind).toBe("prompt");
+      if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(delegated.text).toContain("Mom (1 unread, 14:55): call me later (WhatsApp)");
+      const section = delegated.text.split("--- BEGIN UNTRUSTED BACKGROUND ---\n")[1]!;
+      const body = section
+        .split("\n--- END UNTRUSTED BACKGROUND ---")[0]!
+        .split("\n")
+        .slice(1)
+        .join("\n");
+      expect(body.length).toBeLessThanOrEqual(2_000);
     } finally {
       await fixture.close();
     }
@@ -6413,7 +6911,7 @@ describe("sending work back to the operator", () => {
           name: "prepare_context",
           instruction: "Her: Inma texted me about dinner.",
         });
-      await prepare("prep-1");
+      // Complete the call-startup unread check before testing approval handling on prepare_context.
       await until(() => manager.operators.size === 2);
       const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
       const lane = manager.created.at(-1)!;
@@ -6423,6 +6921,11 @@ describe("sending work back to the operator", () => {
       expect(manager.created[0]!.model.instanceId).not.toBe("codexo");
       expect(manager.created[0]!.runtimeMode).toBe("full-access");
       await until(() => background.actions.length === 1);
+      operatorReply(background, "startup-unread-empty", "Nothing relevant");
+      operatorFinish(background, "startup-unread-done");
+      await Bun.sleep(0);
+      await prepare("prep-1");
+      await until(() => background.actions.length === 2);
       background.emit({
         kind: "progress",
         eventId: "approval",
@@ -6442,7 +6945,7 @@ describe("sending work back to the operator", () => {
       // The lane is free again for the next look-up, which that stale cancel does not end.
       await prepare("prep-2");
       await until(
-        () => background.actions.filter((action) => action.kind === "prompt").length === 2,
+        () => background.actions.filter((action) => action.kind === "prompt").length === 3,
       );
       background.emit({
         kind: "progress",
