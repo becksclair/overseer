@@ -84,6 +84,11 @@ public final class CallAudioPlugin extends Plugin {
                 call.reject("Overseer is installing an update");
                 return;
             }
+            if (WearPhoneService.binding(getContext()) != null) {
+                WearPhoneService.recover(getContext());
+                call.reject("End the call on your watch first.");
+                return;
+            }
             String id = call.getString("id");
             if (id == null || id.isBlank() || callId != null || awaitingRendererStop != null ||
                 !getActivity().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {

@@ -11,13 +11,12 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.Consumer;
-import livekit.org.webrtc.PeerConnectionFactory;
+import com.heliasar.overseer.media.OpenAiRtcPeer;
 
 /** Media ownership follows the foreground call service. All ownership changes run on its main looper. */
 @CapacitorPlugin(name = "NativeOpenAiMedia")
 public final class NativeOpenAiMediaPlugin extends Plugin {
     private static NativeOpenAiMediaPlugin current;
-    private static boolean initialized;
     private final Handler main = new Handler(Looper.getMainLooper());
     private OpenAiMediaPeer active;
     private final Set<String> closedPeers = new HashSet<>();
@@ -40,11 +39,7 @@ public final class NativeOpenAiMediaPlugin extends Plugin {
                 return;
             }
             try {
-                if (!initialized) {
-                    PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getContext())
-                        .createInitializationOptions());
-                    initialized = true;
-                }
+                OpenAiRtcPeer.initialize(getContext());
                 active = new OpenAiMediaPeer(id, callId, this, main, dcid != null, startedAt);
                 active.offer(getContext(), call, call.getBoolean("sendOnly", false));
             } catch (RuntimeException | UnsatisfiedLinkError error) {

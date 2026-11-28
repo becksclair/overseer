@@ -1575,6 +1575,23 @@ describe("operator runtime", () => {
     }
   });
 
+  test("reconciles a saved Android hangup when no call remains", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    const previousCall = crypto.randomUUID();
+    try {
+      const epoch = await control("start");
+      expect((await call("DELETE", epoch, previousCall, { device: "other" })).ok).toBeFalse();
+      const absent = await call("DELETE", epoch, previousCall);
+      expect(absent.status).toBe(200);
+      expect(await absent.json()).toEqual({ closed: false });
+      const nextEpoch = await control("resume", crypto.randomUUID());
+      expect((await call("DELETE", nextEpoch, previousCall)).ok).toBeFalse();
+      expect(gateway.closedCalls).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
   test.each(["same", "different", "silent"] as const)(
     "a device resume during signaling is fenced to the voice call (%s)",
     async (resuming) => {

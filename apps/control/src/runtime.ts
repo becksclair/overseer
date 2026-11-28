@@ -2227,6 +2227,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const connection = openAiConnections.get(sessionId);
             const intent = androidCallIntents.get(sessionId);
             const target = creation?.owner ?? connection;
+            // A phone can retry its saved final hangup after the daemon has restarted.
+            if (voiceCallId && !reason && !target && !intent) return { closed: false };
             const ownsTarget = target
               ? voiceCallId === target.voiceCallId
               : !voiceCallId && !intent;
