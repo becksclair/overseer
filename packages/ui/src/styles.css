@@ -754,6 +754,7 @@
   height: 1rem;
 }
 .picker-toggle {
+  position: relative;
   display: flex;
   flex: none;
   align-items: center;
@@ -772,12 +773,15 @@
   background: var(--t3-foreground-muted);
 }
 .picker-option[aria-checked="true"] .picker-toggle {
-  justify-content: flex-end;
   border-color: var(--t3-primary);
   background: var(--t3-primary);
 }
 .picker-option[aria-checked="true"] .picker-toggle::before {
+  transform: translateX(1.05rem);
   background: var(--t3-primary-foreground);
+}
+.picker-option:dir(rtl)[aria-checked="true"] .picker-toggle::before {
+  transform: translateX(-1.05rem);
 }
 
 @media (hover: hover) {
@@ -791,7 +795,26 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .picker-group-heading > svg:last-child {
-    transition: transform 140ms ease;
+    transition: transform 180ms var(--t3-ease-drawer);
+  }
+  .picker-toggle {
+    transition:
+      background-color 180ms ease,
+      border-color 180ms ease;
+  }
+  .picker-toggle::before {
+    transition:
+      transform 200ms var(--t3-ease-drawer),
+      background-color 180ms ease;
+  }
+  .operator-picker-dialog[open] {
+    transition:
+      opacity 180ms ease,
+      transform 220ms var(--t3-ease-drawer);
+    @starting-style {
+      opacity: 0;
+      transform: translateY(10px);
+    }
   }
 }
 

@@ -69,6 +69,9 @@
   --t3-drawer-foreground: #454554;
   --t3-drawer-shadow: rgba(0, 0, 0, 0.12);
   --t3-chevron: rgba(172, 22, 104, 0.42);
+  --t3-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --t3-audio-accent: oklch(0.47 0.115 237);
+  --t3-user-quote-bg: rgb(0 0 0 / 10%);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -118,5 +121,7 @@
     --t3-drawer-foreground: #f4f4f5;
     --t3-drawer-shadow: rgba(0, 0, 0, 0.32);
     --t3-chevron: rgba(231, 208, 221, 0.42);
+    --t3-audio-accent: oklch(0.74 0.125 237);
+    --t3-user-quote-bg: rgb(0 0 0 / 35%);
   }
 }

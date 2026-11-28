@@ -550,7 +550,7 @@ button:active:not(:disabled) {
   background: var(--t3-thread-canvas);
   box-shadow: 0 -10px 36px
     color-mix(in srgb, var(--t3-drawer-shadow), transparent var(--drawer-dock));
-  transition: height 200ms ease;
+  transition: height 260ms var(--t3-ease-drawer);
 }
 .chat-drawer[data-dragging] {
   transition: none;
@@ -619,6 +619,9 @@ button:active:not(:disabled) {
   padding: 0.2rem 0.22rem;
   border: 1px solid var(--t3-composer-border);
   border-radius: 1.6rem;
+  transition:
+    border-color 160ms ease,
+    box-shadow 180ms ease;
 }
 .task-form:focus-within {
   border-color: var(--t3-focus);
@@ -660,6 +663,14 @@ button:active:not(:disabled) {
   border-radius: 50%;
   color: var(--t3-foreground);
   background: transparent;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 120ms ease,
+    opacity 140ms ease;
+}
+.task-form .composer-action:active:not(:disabled) {
+  transform: scale(0.92);
 }
 .task-form #pick-attachments {
   width: 2.15rem;
@@ -795,6 +806,7 @@ button:active:not(:disabled) {
     max(1rem, env(safe-area-inset-left));
   background: var(--t3-sheet-solid);
   box-shadow: 0 -18px 60px var(--t3-drawer-shadow);
+  animation: android-sheet-in 220ms var(--t3-ease-drawer);
 }
 .action-card p {
   color: var(--t3-foreground-secondary);
@@ -842,22 +854,6 @@ button:active:not(:disabled) {
   background: var(--t3-row-hover);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  :root,
-  .chat-drawer:not([hidden]),
-  .voice-stage .voice-toggle,
-  #resume-last-thread {
-    transition: none;
-  }
-  .voice-stage::before,
-  .voice-stage::after {
-    animation: none;
-  }
-  * {
-    scroll-behavior: auto !important;
-  }
-}
-
 .thread-feed {
   grid-area: 1 / 1;
   min-height: 0;
@@ -873,11 +869,18 @@ button:active:not(:disabled) {
 #jump-latest:not([hidden]) {
   position: absolute;
   left: 50%;
-  transform: translateX(-50%);
+  translate: -50% 0;
   bottom: calc(var(--chat-composer-height, 0px) + 0.4rem);
   z-index: 1;
   border-radius: 100%;
   box-shadow: 0 2px 8px var(--t3-drawer-shadow);
+  animation: android-jump-in 180ms var(--t3-ease-drawer);
+  transition:
+    background-color 140ms ease,
+    transform 120ms ease;
+}
+#jump-latest:not([hidden]):active {
+  transform: scale(0.92);
 }
 
 #picked-files:not([hidden]) {
@@ -1011,9 +1014,52 @@ button:active:not(:disabled) {
   font-size: 0.875rem;
 }
 
+.attachment-popup:popover-open,
+.call-output-popup:popover-open {
+  animation: android-jump-in 180ms var(--t3-ease-drawer);
+}
+
+@keyframes android-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(1rem);
+  }
+}
+
+@keyframes android-jump-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.94);
+  }
+}
+
 @keyframes camera-sheet-in {
   from {
     opacity: 0;
     transform: translateY(1.5rem);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  .chat-drawer:not([hidden]),
+  .voice-stage .voice-toggle,
+  #resume-last-thread,
+  .task-form,
+  .task-form .composer-action,
+  #jump-latest:not([hidden]) {
+    transition: none;
+  }
+  .voice-stage::before,
+  .voice-stage::after,
+  .action-card:not([hidden]),
+  #jump-latest:not([hidden]),
+  .attachment-popup:popover-open,
+  .call-output-popup:popover-open,
+  #camera-sheet:popover-open {
+    animation: none;
+  }
+  * {
+    scroll-behavior: auto !important;
   }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
+import { AudioChip } from "./audio-chip.tsx";
 import type { ChatAsset, ChatTimelineOptions } from "./model.ts";
 
 type PreviewImage = { url: string; title: string };
@@ -209,6 +210,10 @@ export function Media({
   }, [asset, source, options, attempt, visible, download]);
 
   const unavailable = () => setResource("failed");
+  const retry = () => {
+    setResource(undefined);
+    setAttempt((current) => current + 1);
+  };
   let content: ReactNode;
   if (download && asset)
     content = (
@@ -218,12 +223,23 @@ export function Media({
         <Download />
       </button>
     );
+  else if (kind === "audio")
+    content = (
+      <AudioChip
+        key={`${attempt}:${resource ?? ""}`}
+        name={title}
+        src={resource && resource !== "failed" ? resource : undefined}
+        failed={resource === "failed"}
+        onRetry={retry}
+        onError={unavailable}
+      />
+    );
   else if (!resource) content = <span className="chat-asset-placeholder">{title}</span>;
   else if (resource === "failed")
     content = (
       <span className="chat-asset-placeholder">
         {title} · Unavailable{" "}
-        <button type="button" aria-label={`Retry ${title}`} onClick={() => setAttempt(attempt + 1)}>
+        <button type="button" aria-label={`Retry ${title}`} onClick={retry}>
           <RefreshCw />
         </button>
       </span>
@@ -231,28 +247,18 @@ export function Media({
   else if (kind === "html" && asset) content = <HtmlCard url={resource} asset={asset} />;
   else if (kind === "image")
     content = <PreviewableImage url={resource} title={title} onError={unavailable} />;
-  else if (kind === "audio" || kind === "video")
+  else if (kind === "video")
     content = (
       <span className="chat-player">
         <span className="chat-media-title">{title}</span>
-        {kind === "audio" ? (
-          <audio
-            src={resource}
-            controls
-            preload="metadata"
-            aria-label={title}
-            onError={unavailable}
-          />
-        ) : (
-          <video
-            src={resource}
-            controls
-            playsInline
-            preload="metadata"
-            aria-label={title}
-            onError={unavailable}
-          />
-        )}
+        <video
+          src={resource}
+          controls
+          playsInline
+          preload="metadata"
+          aria-label={title}
+          onError={unavailable}
+        />
       </span>
     );
   else
