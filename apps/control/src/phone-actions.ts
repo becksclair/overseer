@@ -89,7 +89,7 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
       if (text) {
         return {
           status: "selected_text",
-          text: text.slice(0, 8_000),
+          text: text.slice(0, 8_000).replace(/[\uD800-\uDBFF]$/u, ""),
           ...(typeof result.appName === "string" && result.appName.trim()
             ? { appName: result.appName.trim().slice(0, 160) }
             : {}),
