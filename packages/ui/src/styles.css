@@ -851,6 +851,7 @@
 }
 .report-choice {
   min-width: 0;
+  line-height: 1.35;
 }
 .report-choice span:last-child,
 .report-composer li > span {
