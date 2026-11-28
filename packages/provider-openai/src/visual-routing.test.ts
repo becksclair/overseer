@@ -1095,4 +1095,77 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(String(nudge?.content).match(/watch>>>/g)).toHaveLength(1);
     gateway.closeAll();
   });
+
+  test("idle-beat watch nudges stay blocked while a visual capture is armed or visual inspection is pending, then deliver once resolved (Phase 3)", async () => {
+    const socket = new FakeSocket();
+    const visualQuestions: VisualQuestion[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      classify: async () => "none",
+      onFunctionCall: () => {},
+      onVisualQuestion: (q) => {
+        visualQuestions.push(q);
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ session: { id: "live_vis_nudge" }, transport: { sdp: "v=0\r\n" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        idleNudgeQuietMs: 25,
+      },
+    });
+    await gateway.createCall({
+      voiceSessionId: "sess-vis-nudge",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+
+    // 1) Armed snapshot blocks idle nudge.
+    gateway.armVisualSnapshot({
+      voiceSessionId: "sess-vis-nudge",
+      armedUntil: Date.now() + 10_000,
+    });
+    gateway.enqueueIdleNudge({
+      voiceSessionId: "sess-vis-nudge",
+      providerSessionId: "live_vis_nudge",
+      content: "PR #99 needs review.",
+    });
+    await Bun.sleep(60);
+    expect(socket.sent.some((m) => String(m.content ?? "").includes("PR #99"))).toBe(false);
+
+    // 2) User speaks visual question -> arm clears, pending visual turn still blocks nudge.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vn1",
+      delta: "Check this spacing.",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    await Bun.sleep(60);
+    expect(visualQuestions).toHaveLength(1);
+    expect(socket.sent.some((m) => String(m.content ?? "").includes("PR #99"))).toBe(false);
+
+    // 3) Visual answer delivers -> once quiet beat passes, nudge delivers cleanly.
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis-nudge",
+      providerSessionId: "live_vis_nudge",
+      turnId: visualQuestions[0]!.turnId,
+      summary: "The right margin is 4px wider.",
+    });
+    await Bun.sleep(70);
+    expect(
+      socket.sent.some(
+        (m) => m.type === "session.commentary.append" && String(m.content ?? "").includes("PR #99"),
+      ),
+    ).toBe(true);
+    gateway.closeAll();
+  });
 });

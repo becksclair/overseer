@@ -199,6 +199,7 @@ type Dialogue = DialogueTurn[];
 type VisualTurnState = {
   turnId: string;
   delegationIds: Set<string>;
+  createdAt: number;
   answered: boolean;
   cleared?: boolean;
   snapshotGeneration?: number;
@@ -1216,6 +1217,7 @@ export class OpenAiLiveGateway {
     const state: VisualTurnState = {
       turnId,
       delegationIds,
+      createdAt: Date.now(),
       answered: false,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
     };
@@ -1352,6 +1354,7 @@ export class OpenAiLiveGateway {
       }
     }
     if (!input.preserveArm) this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+    if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     return true;
   }
 
@@ -1387,6 +1390,7 @@ export class OpenAiLiveGateway {
     for (const extraId of ids.slice(1)) {
       this.append(call, "thinking", extraId, VISUAL_ALREADY_ANSWERED);
     }
+    if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
     return true;
   }
 
@@ -1509,11 +1513,22 @@ export class OpenAiLiveGateway {
   }
 
   private isIdleNudgeBlocked(call: ActiveCall): boolean {
+    const now = Date.now();
+    const visualArmed = Boolean(call.visualArm && now <= call.visualArm.armedUntil);
+    let visualPending = false;
+    for (const state of call.visualTurnsById.values()) {
+      if (!state.answered && !state.cleared && now - state.createdAt < 15_000) {
+        visualPending = true;
+        break;
+      }
+    }
     return Boolean(
       !call.connected ||
       call.open.user ||
       call.open.assistant ||
       call.work ||
+      visualArmed ||
+      visualPending ||
       this.opts.activeTask?.(call.voiceSessionId) !== undefined,
     );
   }

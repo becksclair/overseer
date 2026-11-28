@@ -135,27 +135,31 @@ func bundleIdForPid(_ pid: Int32) -> String? {
     NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
 }
 
-/// Windows overlapping `rect`. `forPolicy` keeps every visible window at any layer, because
-/// `screencapture -R` captures every pixel in the rectangle; otherwise only app-level windows
-/// suitable for labelling the snapshot are returned.
-func listOnScreenWindowsIntersecting(_ rect: CGRect, excludePid: Int32, forPolicy: Bool) -> [WindowMeta] {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+/// Windows overlapping `rect`. `forPolicy` keeps every visible window at any layer (including the
+/// caller's Electron app, since `screencapture -R` captures its pixels too) and returns `nil` if
+/// CoreGraphics fails so callers fail closed; otherwise only app-level windows suitable for
+/// labelling the snapshot are returned.
+func listOnScreenWindowsIntersecting(_ rect: CGRect, excludePid: Int32, forPolicy: Bool) -> [WindowMeta]? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
     let ownPid = ProcessInfo.processInfo.processIdentifier
     var hits: [WindowMeta] = []
     for entry in list {
         guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
-              pid != excludePid, pid != ownPid,
+              pid != ownPid,
+              forPolicy || pid != excludePid,
               let layer = entry[kCGWindowLayer as String] as? Int,
               forPolicy || (layer >= 0 && layer <= 100),
               let windowId = entry[kCGWindowNumber as String] as? Int,
-              let alpha = entry[kCGWindowAlpha as String] as? Double,
-              alpha > 0,
               let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
               let bx = boundsDict["X"] as? Double,
               let by = boundsDict["Y"] as? Double,
               let bw = boundsDict["Width"] as? Double,
               let bh = boundsDict["Height"] as? Double,
               bw >= 1, bh >= 1 else { continue }
+        let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? (forPolicy ? 1.0 : 0.0)
+        if alpha <= 0 { continue }
         let winRect = CGRect(x: bx, y: by, width: bw, height: bh)
         if !winRect.intersects(rect) { continue }
         let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -283,8 +287,9 @@ func selectRegionInteractively() -> CGRect? {
         if let dummy { app.postEvent(dummy, atStart: true) }
     }
     for screen in NSScreen.screens {
+        // `NSWindow(contentRect:..., screen:)` interprets `contentRect` relative to `screen.frame.origin`.
         let win = RegionOverlayWindow(
-            contentRect: screen.frame,
+            contentRect: NSRect(origin: .zero, size: screen.frame.size),
             styleMask: .borderless,
             backing: .buffered,
             defer: false,
@@ -723,9 +728,16 @@ case "capture-region":
             if !allowMessaging && messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
                 fail("denied_messaging", "Region capture over \(win.ownerName) requires an explicit capture gesture.")
             }
-            let titleLower = win.title.lowercased()
-            if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
-                fail("denied_title", "Region capture is blocked by your window-title denylist.")
+            if !deniedTitles.isEmpty {
+                var effectiveTitle = win.title
+                if effectiveTitle.isEmpty && AXIsProcessTrusted(),
+                   let axWin = matchAxWindow(pid: win.pid, target: win) {
+                    effectiveTitle = (axAttribute(axWin, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let titleLower = effectiveTitle.lowercased()
+                if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
+                    fail("denied_title", "Region capture is blocked by your window-title denylist.")
+                }
             }
             let isBrowser = browserBundles.contains(where: { $0.lowercased() == bundleLower })
             if isBrowser && !deniedDomains.isEmpty {
@@ -744,16 +756,20 @@ case "capture-region":
         return hosts
     }
 
-    let preIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true)
+    guard let preIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true) else {
+        fail("window_list_unavailable", "Could not enumerate overlapping windows for policy verification; declined fail-closed.")
+    }
     let preHosts = validateIntersecting(preIntersecting, nil)
-    let labelWindows = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: false)
+    let labelWindows = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: false) ?? []
 
     guard let captured = captureRegionPng(rect: regionRect) else {
         fail("capture_failed", "Could not capture the selected screen region.")
     }
 
     // TOCTOU post-capture check across EVERY window overlapping the region.
-    let postIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true)
+    guard let postIntersecting = listOnScreenWindowsIntersecting(regionRect, excludePid: excludePid, forPolicy: true) else {
+        fail("window_list_unavailable", "Could not re-verify overlapping windows after region capture; discarded fail-closed.")
+    }
     _ = validateIntersecting(postIntersecting, preHosts)
 
     let systemChromeOwners: Set<String> = ["Dock", "Window Server", "SystemUIServer", "Control Center", "Wallpaper"]
