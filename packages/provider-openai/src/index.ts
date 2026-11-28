@@ -1508,6 +1508,16 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  private isIdleNudgeBlocked(call: ActiveCall): boolean {
+    return Boolean(
+      !call.connected ||
+      call.open.user ||
+      call.open.assistant ||
+      call.work ||
+      this.opts.activeTask?.(call.voiceSessionId) !== undefined,
+    );
+  }
+
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
@@ -1516,7 +1526,7 @@ export class OpenAiLiveGateway {
       0,
       this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
     );
-    const busy = Boolean(call.open.user || call.open.assistant || call.work || !call.connected);
+    const busy = this.isIdleNudgeBlocked(call);
     const delay = Math.max(
       minDelayMs,
       busy ? Math.max(quietRemaining, this.timing.idleNudgeQuietMs) : quietRemaining,
@@ -1530,7 +1540,7 @@ export class OpenAiLiveGateway {
   private flushIdleNudge(call: ActiveCall): void {
     if (call.closed || call.idleNudges.length === 0) return;
     const quietEnough = Date.now() - call.lastTranscriptAt >= this.timing.idleNudgeQuietMs;
-    if (!call.connected || call.open.user || call.open.assistant || call.work || !quietEnough) {
+    if (this.isIdleNudgeBlocked(call) || !quietEnough) {
       this.scheduleIdleNudge(call);
       return;
     }

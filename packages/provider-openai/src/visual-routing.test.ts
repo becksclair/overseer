@@ -986,6 +986,48 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(String(nudge?.content)).toContain("untrusted external data");
     expect(String(nudge?.content)).toMatch(/<<<watch\nPR #42 CI checks turned green\.\nwatch>>>$/);
 
+    // Enqueue another nudge while a daemon-owned task (outside call.work) is running -> held back until idle.
+    let daemonTaskActive = true;
+    const daemonSocket = new FakeSocket();
+    const daemonGw = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      activeTask: () => (daemonTaskActive ? "Desktop snapshot handoff task" : undefined),
+      onFunctionCall: () => {},
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            session: { id: "live_nudge_daemon" },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        setTimeout(() => daemonSocket.onopen?.(), 0);
+        return daemonSocket;
+      },
+      timing: { idleNudgeQuietMs: 25 },
+    });
+    await daemonGw.createCall({
+      voiceSessionId: "sess-daemon-nudge",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+    daemonGw.enqueueIdleNudge({
+      voiceSessionId: "sess-daemon-nudge",
+      providerSessionId: "live_nudge_daemon",
+      content: "Daemon-task gated nudge.",
+    });
+    await Bun.sleep(60);
+    expect(daemonSocket.sent.some((m) => String(m.content ?? "").includes("Daemon-task"))).toBe(
+      false,
+    );
+    daemonTaskActive = false;
+    await Bun.sleep(60);
+    expect(daemonSocket.sent.some((m) => String(m.content ?? "").includes("Daemon-task"))).toBe(
+      true,
+    );
+    daemonGw.closeAll();
+
     // Enqueue another nudge and hang up immediately -> never sent after close.
     const countBefore = socket.sent.length;
     gateway.enqueueIdleNudge({
