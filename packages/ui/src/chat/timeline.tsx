@@ -9,7 +9,7 @@ import {
   type ComponentProps,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowDown, Brain, ChevronRight } from "lucide-react";
+import { ArrowDown, Brain, ChevronRight, Minimize2 } from "lucide-react";
 import { CopyButton } from "./copy-button.tsx";
 import {
   groupRows,
@@ -43,6 +43,20 @@ class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: 
       </Suspense>
     );
   }
+}
+
+/** The same divider T3 Code draws where a thread's context was compacted. */
+export function CompactionDivider({ row }: { row: IdentifiedRow }) {
+  return (
+    <div className="chat-compaction" role="separator" aria-label={row.text} data-row-id={row.id}>
+      <span className="chat-compaction-rule" />
+      <span className="chat-compaction-label">
+        <Minimize2 aria-hidden="true" size={12} />
+        {row.text}
+      </span>
+      <span className="chat-compaction-rule" />
+    </div>
+  );
 }
 
 const Message = memo(function Message({
@@ -199,6 +213,8 @@ function Feed({
                 />
               ))}
             </ul>
+          ) : item.kind === "row" && item.row.role === "compaction" ? (
+            <CompactionDivider key={item.row.id} row={item.row} />
           ) : item.kind === "row" ? (
             <Message
               key={item.row.id}

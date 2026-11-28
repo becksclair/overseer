@@ -1169,6 +1169,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             throw new Error("source must be t3, build, or connector");
           const event = await watchRules.ingest({
             ...(typeof body.eventId === "string" ? { eventId: body.eventId } : {}),
+            ...(typeof body.subjectId === "string" ? { subjectId: body.subjectId } : {}),
             source,
             kind: typeof body.kind === "string" ? body.kind : "",
             title: typeof body.title === "string" ? body.title : "",

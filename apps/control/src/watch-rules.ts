@@ -17,6 +17,8 @@ export interface WatchRule {
 export interface WatchEventInput {
   eventId?: string;
   source: WatchEventSource;
+  /** The watched thing the event is about, such as a T3 thread; a newer event replaces it. */
+  subjectId?: string;
   kind: string;
   title: string;
   summary: string;
@@ -26,6 +28,7 @@ export interface WatchEventInput {
 export interface WatchEventRecord {
   eventId: string;
   source: WatchEventSource;
+  subjectId?: string;
   kind: string;
   title: string;
   summary: string;
@@ -154,6 +157,7 @@ export class WatchRulesBroker {
       if (oldest) this.seenEventIds.delete(oldest);
     }
     const observedAt = input.observedAt ?? new Date(this.now()).toISOString();
+    const subjectId = input.subjectId ? cleanText(input.subjectId, 200) : "";
 
     const matched = this.matchDeterministic(input.source, kind, `${title} ${summary}`);
     let delivery: WatchDeliveryAction = matched?.action ?? "silent";
@@ -177,6 +181,7 @@ export class WatchRulesBroker {
     const record: WatchEventRecord = {
       eventId,
       source: input.source,
+      ...(subjectId ? { subjectId } : {}),
       kind,
       title,
       summary,

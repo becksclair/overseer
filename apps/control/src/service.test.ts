@@ -414,7 +414,7 @@ describe("control service", () => {
       const personaCapabilities = await fetch(`${base}/settings/capabilities`, { headers });
       expect((await personaCapabilities.json()).personas).toEqual([
         expect.objectContaining({ id: "base", revision: 4 }),
-        expect.objectContaining({ id: "sky", revision: 7 }),
+        expect.objectContaining({ id: "sky", revision: 8 }),
       ]);
       const defaults = await fetch(`${base}/settings/defaults`, { headers });
       expect(await defaults.json()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
@@ -1791,7 +1791,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 7, displayName: "Kate" },
+          persona: { id: "sky", revision: 8, displayName: "Kate" },
         });
         if (scenario.provider === "gemini") {
           const instructions = session.livePersona.systemInstruction;

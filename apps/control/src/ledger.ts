@@ -2014,6 +2014,17 @@ export class Ledger {
     return this.session(sessionId).last_event_sequence;
   }
 
+  /** When the event at `sequence` in a session was recorded, if it exists. */
+  eventCreatedAt(sessionId: string, sequence: number): string | undefined {
+    return (
+      this.database
+        .query<{ created_at: string }, [string, number]>(
+          "SELECT created_at FROM session_events WHERE session_id = ? AND sequence = ?",
+        )
+        .get(sessionId, sequence)?.created_at ?? undefined
+    );
+  }
+
   /** Whether an event with this id is already recorded (event ids are globally unique). */
   hasEvent(eventId: string): boolean {
     return (

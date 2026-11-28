@@ -9,6 +9,7 @@ import {
   createNarrationJudge,
   createRegisterJudge,
   createReplyJudge,
+  createWatchTriage,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
@@ -115,6 +116,19 @@ export async function main(): Promise<void> {
       console.log(
         `Register after user turn ${userTurn}: ${register} (${confidence.toFixed(2)}, ${latencyMs} ms)${switched ? ", switched" : ""}`,
       ),
+    // Experimental: how she hears that work is still running (commentary, thinking or off).
+    ...(process.env.OVERSEER_WORKING_NUDGES === "thinking" ||
+    process.env.OVERSEER_WORKING_NUDGES === "off"
+      ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
+      : {}),
+    onUsage: ({ seconds, contextRatio }) =>
+      console.log(
+        `Live usage: ${seconds ?? "?"} s, context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
+      ),
+    onContextCompacted: ({ before, after }) =>
+      console.log(
+        `Live context compacted: ${(before * 100).toFixed(1)}% -> ${(after * 100).toFixed(1)}%; work and recent results restated`,
+      ),
     onTurn(turn) {
       try {
         voice?.recordVoiceTurn(turn);
@@ -174,6 +188,7 @@ export async function main(): Promise<void> {
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),
+    triageWatchEvent: createWatchTriage(decisions),
     ledger,
     hostname,
     port,

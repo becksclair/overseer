@@ -976,6 +976,28 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
+  test("a delegated turn judged unsure starts work and becomes eligible conversation", async () => {
+    const { gateway, socket, functionCalls, turns } = await setupCall({
+      classify: async () => "unsure",
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "work1",
+      delta: "Check which branch overseer is on",
+      start_ms: 100,
+      end_ms: 300,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "work2",
+      delegation: { id: "del_work_1", type: "client" },
+    });
+    await Bun.sleep(80);
+    expect(functionCalls.map((call) => call.name)).toEqual(["delegate_to_operator"]);
+    expect(turns.filter((t) => t.startMs === 100).map((t) => t.visual)).toEqual([true, false]);
+    gateway.closeAll();
+  });
+
   test("bindVisualTurnGeneration preserves a post-Clear voice visual turn across generation-fenced clears", async () => {
     const { gateway, socket, visualQuestions } = await setupCall({
       classify: async () => "visual",

@@ -69,7 +69,7 @@ async function openDesktopWs(port: number, sessionId: string, clientId: string) 
 describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place bookmarks", () => {
   test("watch rules route T3 & build events to idle nudges on-call and badges off-call, while connectors fail closed without backgroundInstance", async () => {
     const nudges: Array<{ voiceSessionId: string; content: string }> = [];
-    const backgrounds: Array<{ voiceSessionId: string; brief: string }> = [];
+    const watches: Array<{ voiceSessionId: string; key: string; brief: string }> = [];
     const inspector: T3ReadOnlyInspector = {
       listThreads: async () => ({
         threads: [
@@ -98,8 +98,9 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
         sendFunctionOutput: async () => {},
         closeCall: () => {},
         closeAll: () => {},
-        addBackground: ({ voiceSessionId, brief }) => {
-          backgrounds.push({ voiceSessionId, brief });
+        noteWatch: ({ voiceSessionId, key, brief }) => {
+          watches.push({ voiceSessionId, key, brief });
+          return true;
         },
         enqueueIdleNudge: ({ voiceSessionId, content }) => {
           nudges.push({ voiceSessionId, content });
@@ -187,21 +188,38 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
     expect(nudges).toHaveLength(1);
     expect(nudges[0]?.content).toContain("Swift compile error");
 
-    // 4. Default unmatched T3 event flows silently into background (preserving Phase 2 behavior).
+    // 4. Default unmatched event flows silently to the call, keyed by what it is about.
     const t3Res = await fetch(`${base}/v1/watch-events`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         eventId: "t3-done-1",
         source: "t3",
+        subjectId: "thread-9",
         kind: "completed",
         title: "Release build",
         summary: "Completed cleanly",
       }),
     });
     expect(t3Res.status).toBe(201);
-    expect(backgrounds).toHaveLength(1);
-    expect(backgrounds[0]?.brief).toContain("Completed cleanly");
+    expect(watches).toHaveLength(1);
+    expect(watches[0]?.key).toBe("t3:thread-9");
+    expect(watches[0]?.brief).toContain("Completed cleanly");
+
+    // An untitled event about nothing named is keyed by its kind, not by an empty title.
+    const untitled = await fetch(`${base}/v1/watch-events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        eventId: "build-untitled-1",
+        source: "build",
+        kind: "cache_warmed",
+        title: "",
+        summary: "Cache warmed",
+      }),
+    });
+    expect(untitled.status).toBe(201);
+    expect(watches.at(-1)?.key).toBe("build:cache_warmed");
   });
 
   test("place bookmarks auto-inherit active snapshot window text metadata (never pixels) and clear on Reset", async () => {

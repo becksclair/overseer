@@ -40,6 +40,45 @@ export class LiveSpeakingState {
 }
 
 /**
+ * Watches `session.usage.updated` for a context compaction. Live starts a replacement voice
+ * engine once usage passes 90%; no event announces it, and the usage ratio "can decrease after
+ * compaction and may lag", so a compaction is a large drop from a peak near that limit.
+ */
+export class LiveContextMeter {
+  static readonly PEAK = 0.85;
+  static readonly DROP = 0.25;
+  #peak = 0;
+  #ratio: number | undefined;
+
+  /** The latest usage ratio, when Live has reported one. */
+  get ratio(): number | undefined {
+    return this.#ratio;
+  }
+
+  /** Feed it every parsed event; returns the ratios around a compaction when one just happened. */
+  observe(event: Record<string, unknown>): { before: number; after: number } | undefined {
+    if (event.type !== "session.usage.updated") return;
+    const ratio = (event.context_window as { usage_ratio?: unknown } | undefined)?.usage_ratio;
+    if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0) return;
+    this.#ratio = ratio;
+    if (this.#peak >= LiveContextMeter.PEAK && ratio <= this.#peak - LiveContextMeter.DROP) {
+      const before = this.#peak;
+      this.#peak = ratio;
+      return { before, after: ratio };
+    }
+    this.#peak = Math.max(this.#peak, ratio);
+  }
+}
+
+/**
+ * Sent as an instruction when she presses Interrupt: a Live call has no stop command, and an
+ * appended instruction cuts the speech short. Instructions stay in the session for good, so it
+ * says it applies only to that moment.
+ */
+export const LIVE_INTERRUPT_INSTRUCTION =
+  "She just pressed interrupt. Stop the reply you are giving now and listen. This applies only to that reply, not to anything you say later.";
+
+/**
  * An event that puts text into the call from the client side: `commentary` is spoken in the
  * assistant's own words, `instructions` steers what it does next (and can cut speech short).
  */

@@ -3,6 +3,8 @@ import {
   createAnswerPicker,
   createDecisionsClassifier,
   createReplyJudge,
+  createWatchTriage,
+  LiveContextMeter,
   OpenAiLiveGateway,
   type FunctionCall,
   type LiveTurn,
@@ -19,6 +21,8 @@ const TIMING = {
   missedDelegationMs: 40,
   orphanDelegationMs: 40,
   workingNudgeMs: [60],
+  ackWindowMs: 0,
+  idleNudgeQuietMs: 20,
   reconnectMinMs: 5,
   reconnectMaxMs: 20,
   recordingPollMs: 5,
@@ -132,13 +136,14 @@ function harness(
     state,
     push,
     socket: () => socket,
-    start: (contextSnapshot?: any, dcid?: 4) =>
+    start: (contextSnapshot?: any, dcid?: 4, priorDialogueAgeMs?: number) =>
       gateway.createCall({
         voiceSessionId: "voice-1",
         sdp: SDP,
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(contextSnapshot ? { contextSnapshot } : {}),
         ...(dcid !== undefined ? { dcid } : {}),
+        ...(priorDialogueAgeMs !== undefined ? { priorDialogueAgeMs } : {}),
       }),
     say: (text: string) =>
       push({ type: "session.input_transcript.delta", delta: text, start_ms: 0, end_ms: 100 }),
@@ -310,6 +315,151 @@ describe("OpenAiLiveGateway", () => {
     });
   });
 
+  test("restates work and recent results as a standing instruction after Live compacts", async () => {
+    const live = harness();
+    await live.start();
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "overseer_a",
+      output: { status: "completed", summary: "The branch is main." },
+    });
+    live.state.activeTask = "Count the commits";
+    const usage = (ratio: number) =>
+      live.push({
+        type: "session.usage.updated",
+        usage: { seconds: 60 },
+        context_window: { usage_ratio: ratio },
+      });
+    usage(0.6);
+    usage(0.55);
+    expect(live.appends("instructions")).toHaveLength(0);
+    usage(0.92);
+    usage(0.31);
+    const [reseed] = live.appends("instructions");
+    expect(reseed?.delegation_id).toBeNull();
+    expect(reseed?.content).toContain("just compacted");
+    expect(reseed?.content).toContain("Work in progress: Count the commits");
+    expect(reseed?.content).toContain("The branch is main.");
+    usage(0.2);
+    expect(live.appends("instructions")).toHaveLength(1);
+  });
+
+  test("a later compaction's state replaces the earlier one, and a full re-seed fits one append", async () => {
+    const live = harness();
+    await live.start();
+    const usage = (ratio: number) =>
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    usage(0.92);
+    usage(0.31);
+    expect(live.appends("instructions")[0]?.content).toContain("No work is in progress.");
+    for (const call of ["overseer_a", "overseer_b"])
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: call,
+        output: { status: "completed", summary: "r".repeat(500) },
+      });
+    for (const key of ["t3:a", "t3:b"])
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief: "w".repeat(600),
+      });
+    live.state.activeTask = "t".repeat(500);
+    usage(0.95);
+    usage(0.3);
+    const reseed = live.appends("instructions")[1]?.content as string;
+    expect(reseed).toContain("replacing any earlier state block");
+    expect(reseed).toContain("Work in progress: ");
+    expect(reseed.length).toBeLessThanOrEqual(1_600);
+    expect(reseed.endsWith("state>>>")).toBe(true);
+    expect(reseed.match(/Latest watch update/gu)).toHaveLength(2);
+  });
+
+  test("a newer watch update replaces the older one and waits for a pending acknowledgement", async () => {
+    const live = harness({ timing: { ackWindowMs: 80 } });
+    await live.start();
+    const note = (brief: string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: "t3:thread-1",
+        brief,
+      });
+    expect(note("Thread one is waiting for approval.")).toBe(true);
+    expect(live.appends("thinking").at(-1)?.content).toContain("waiting for approval");
+    expect(live.appends("thinking").at(-1)?.content).toContain("replaces any earlier update");
+    live.say("Check the build.");
+    live.delegate("item_1");
+    note("Thread one finished.");
+    expect(live.appends("thinking")).toHaveLength(1);
+    live.reply("On it.");
+    await Bun.sleep(300);
+    expect(live.appends("thinking")).toHaveLength(2);
+    expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
+  });
+
+  test("a queued spoken watch update is replaced by a newer one about the same thing", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Busy";
+    const nudge = (content: string, key?: string) =>
+      live.gateway.enqueueIdleNudge({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        content,
+        ...(key ? { key } : {}),
+      });
+    nudge("Fix is waiting on your approval.", "t3:thread-1");
+    nudge("Fix finished its run.", "t3:thread-1");
+    nudge("CI is green.");
+    live.state.activeTask = undefined;
+    await Bun.sleep(200);
+    const spoken = live.appends("commentary").map((frame) => frame.content as string);
+    expect(spoken).toHaveLength(2);
+    expect(spoken[0]).toContain("Fix finished its run.");
+    expect(spoken.join("\n")).not.toContain("waiting on your approval");
+    expect(spoken[1]).toContain("CI is green.");
+  });
+
+  test("state restated after a compaction is read when it is sent, not when it was queued", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Count the files";
+    live.reply("Let's seeee.");
+    for (const ratio of [0.92, 0.3])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    expect(live.appends("instructions")).toHaveLength(0);
+    live.state.activeTask = undefined;
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "overseer_b",
+      output: { status: "completed", summary: "There are 67 files." },
+    });
+    await Bun.sleep(80);
+    const [reseed] = live.appends("instructions");
+    expect(reseed?.content).toContain("No work is in progress.");
+    expect(reseed?.content).toContain("There are 67 files.");
+  });
+
+  test("LiveContextMeter reports a compaction only for a large drop from near the limit", () => {
+    const meter = new LiveContextMeter();
+    const at = (ratio: unknown) =>
+      meter.observe({ type: "session.usage.updated", context_window: { usage_ratio: ratio } });
+    expect(at(0.5)).toBeUndefined();
+    expect(at(0.3)).toBeUndefined();
+    expect(at("0.9")).toBeUndefined();
+    expect(at(0.88)).toBeUndefined();
+    expect(at(0.8)).toBeUndefined();
+    expect(meter.observe({ type: "session.usage.updated", usage: { seconds: 3 } })).toBeUndefined();
+    expect(at(0.4)).toEqual({ before: 0.88, after: 0.4 });
+    expect(at(0.45)).toBeUndefined();
+    expect(meter.ratio).toBe(0.45);
+  });
+
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
     const live = harness();
     await live.start();
@@ -350,7 +500,11 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_1");
     await Bun.sleep(100);
     expect(live.appends("commentary")).toMatchObject([
-      { delegation_id: "item_1", content: "Still working on it. There is no result yet." },
+      {
+        delegation_id: "item_1",
+        content:
+          "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
+      },
     ]);
   });
 
@@ -668,7 +822,7 @@ describe("OpenAiLiveGateway", () => {
     ]);
     // The first work keeps its updates.
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([
-      "Still working on it. There is no result yet.",
+      "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
     ]);
   });
 
@@ -718,27 +872,45 @@ describe("OpenAiLiveGateway", () => {
     expect(live.turns.map((turn) => turn.text)).toEqual(["Hello."]);
   });
 
-  test("resumes with the earlier conversation, oldest first", async () => {
+  const earlierSnapshot = {
+    schemaVersion: 1,
+    snapshotId: "snapshot-1",
+    voiceSessionId: "voice-1",
+    threadGeneration: 1,
+    contextEpoch: 1,
+    capturedThroughSequence: 3,
+    tag: "overseer_context_snapshot",
+    possiblyStale: true,
+    dialogue: [
+      { sequence: 3, role: "assistant", text: "Second." },
+      { sequence: 2, role: "user", text: "First." },
+    ],
+    tasks: [],
+    metrics: { dialogue: budget(12, 12_000, 2, 13), tasks: budget(8, 4_000, 0, 0) },
+  };
+
+  test("a new call on an earlier conversation says how old it is and greets afresh", async () => {
     const live = harness();
-    await live.start({
-      schemaVersion: 1,
-      snapshotId: "snapshot-1",
-      voiceSessionId: "voice-1",
-      threadGeneration: 1,
-      contextEpoch: 1,
-      capturedThroughSequence: 3,
-      tag: "overseer_context_snapshot",
-      possiblyStale: true,
-      dialogue: [
-        { sequence: 3, role: "assistant", text: "Second." },
-        { sequence: 2, role: "user", text: "First." },
-      ],
-      tasks: [],
-      metrics: { dialogue: budget(12, 12_000, 2, 13), tasks: budget(8, 4_000, 0, 0) },
-    });
+    await live.start(earlierSnapshot, undefined, 5 * 60 * 60_000);
+    const input = live.requests[0]!.body.session.input;
+    expect(input.map((item: any) => item.role)).toEqual([
+      "developer",
+      "user",
+      "assistant",
+      "developer",
+    ]);
+    expect(input[0].content[0].text).toContain("earlier call with her, about 5 hours ago");
+    expect(input[2].content[0]).toEqual({ type: "output_text", text: "Second." });
+    expect(input[3].content[0].text).toContain("The call just connected.");
+  });
+
+  test("a call back within moments resumes as a reconnect, oldest first", async () => {
+    const live = harness();
+    await live.start(earlierSnapshot, undefined, 20_000);
     const input = live.requests[0]!.body.session.input;
     expect(input.map((item: any) => item.role)).toEqual(["user", "assistant", "developer"]);
     expect(input[1].content[0]).toEqual({ type: "output_text", text: "Second." });
+    expect(input[2].content[0].text).toContain("just reconnected");
   });
 
   test("hanging up keeps what was said, ends the session and fetches the recording", async () => {
@@ -836,7 +1008,7 @@ describe("OpenAiLiveGateway", () => {
     ]);
     // The first work still has its updates; nothing says a request could not be started.
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([
-      "Still working on it. There is no result yet.",
+      "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
     ]);
   });
 
@@ -947,6 +1119,25 @@ const answering = (answers: unknown[], status = 200) => {
   return { bodies, fetcher };
 };
 
+/** The classifier's verdict on an addition while work runs, given one Decisions answer. */
+const judgeAddition = (choice: string, confidence: number, probabilities: Record<string, number>) =>
+  createDecisionsClassifier({
+    apiKey: "key",
+    fetch: answering([
+      {
+        choice,
+        confidence,
+        probabilities: Object.entries(probabilities).map(([value, probability]) => ({
+          value,
+          probability,
+        })),
+      },
+    ]).fetcher,
+  })({
+    dialogue: [{ role: "user", text: "Oh, and how many commits ahead of main?" }],
+    activeTask: "Which branch is overseer on?",
+  });
+
 describe("Decisions judges", () => {
   test("a turn that is surely not work is held back even when offer and talk split the vote", async () => {
     const split = answering([
@@ -979,6 +1170,33 @@ describe("Decisions judges", () => {
     expect(
       await createDecisionsClassifier({ apiKey: "key", fetch: close.fetcher })({ dialogue }),
     ).toBe("unsure");
+  });
+
+  test("while work runs, an unsure turn that leans towards adding to it is passed on", async () => {
+    expect(await judgeAddition("steer", 0.6, { steer: 0.6, none: 0.35, cancel: 0.05 })).toBe(
+      "steer",
+    );
+    expect(await judgeAddition("steer", 0.45, { steer: 0.45, none: 0.4, cancel: 0.15 })).toBe(
+      "unsure",
+    );
+    expect(await judgeAddition("cancel", 0.6, { cancel: 0.6, steer: 0.3, none: 0.1 })).toBe(
+      "unsure",
+    );
+  });
+
+  test("watch triage keeps T3 kinds deterministic and asks Decisions about free-form events", async () => {
+    const verdict = answering([{ choice: "badge", confidence: 0.9 }]);
+    const triage = createWatchTriage({ apiKey: "key", fetch: verdict.fetcher });
+    const t3 = { source: "t3", kind: "waiting_approval", title: "Fix", summary: "Waiting." };
+    expect(await triage(t3)).toBe("nudge");
+    expect(verdict.bodies).toHaveLength(0);
+    const build = { source: "build", kind: "log", title: "CI", summary: "Cache warmed." };
+    expect(await triage(build)).toBe("badge");
+    expect(verdict.bodies).toHaveLength(1);
+    const unsure = answering([{ choice: "nudge", confidence: 0.4 }]);
+    expect(
+      await createWatchTriage({ apiKey: "key", fetch: unsure.fetcher })(build),
+    ).toBeUndefined();
   });
 
   test("a reply is partial only on a confident verdict", async () => {
