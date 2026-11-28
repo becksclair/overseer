@@ -191,3 +191,25 @@ driver uses the emulator's streaming virtual microphone and independently record
 ## Deferred scope
 
 Gemini is covered separately in `docs/testing/android-gemini-voice.md`, and the provider-independent Android session lifecycle is covered in `docs/testing/android-session-lifecycle.md`. An explicitly started call uses a native microphone foreground service. For a call already in progress, use `bun run android:voice:audio --device emulator-5554 --active-call --say "Repeat pocket apricot"` after locking the emulator to check both directions. Background initiation, wake/push behavior, and offline queues remain outside this flow.
+
+### Wear emulator audio
+
+The Wear app uses the watch's native audio devices. For a repeatable microphone on the macOS Android emulator, create a scratch directory and run the SDK's WAV audio backend there. Its input is a 44.1 kHz stereo PCM16 file named `qemu_in.wav`. Keep both channels identical. A mono file is interpreted as interleaved stereo and plays at double speed.
+
+```bash
+mkdir -p "$QA_AUDIO_DIR"
+cd "$QA_AUDIO_DIR"
+ffmpeg -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 30 -c:a pcm_s16le -fflags +bitexact qemu_in.wav
+QEMU_AUDIO_DRV=wav QEMU_WAV_PATH="$PWD/qemu_out.wav" "$ANDROID_HOME/emulator/emulator" \
+  -avd "$WEAR_AVD" -port "$WEAR_PORT" -grpc "$WEAR_GRPC_PORT" -grpc-use-token \
+  -allow-host-audio -no-window -no-snapshot
+```
+
+From the repository root, select the running watch in the Device panel, open Overseer, and choose a phone thread. Arm the speaker recorder, then start the call on the watch:
+
+```bash
+bun run android:voice:audio --device "$WATCH_SERIAL" --wav-microphone "$QA_AUDIO_DIR/qemu_in.wav" \
+  --say "What is twenty-three plus nineteen? Please give just the number."
+```
+
+The driver starts the utterance after the greeting and writes both the caller reference and guest speaker mix to the evidence directory. Verify the **speaker** channel against the expected answer and check the same selected session's `UserTurnFinal` and `AssistantTurnFinal` in the disposable ledger. To exercise background startup, lock the enrolled test phone and terminate only its app process before starting the wrist call. An Android force-stop suppresses normal component delivery. Shut down the scratch audio backend after testing to stop its output WAV from growing.

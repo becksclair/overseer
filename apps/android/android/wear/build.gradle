@@ -1,0 +1,44 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+apply from: rootProject.file("release.gradle")
+
+android {
+    namespace = "com.heliasar.overseer.wear"
+    compileSdk {
+        version = release(rootProject.ext.compileSdkVersion) {
+            minorApiLevel = rootProject.ext.compileSdkMinorVersion
+        }
+    }
+    defaultConfig {
+        applicationId "com.heliasar.overseer"
+        minSdk 30
+        targetSdk rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "1.0"
+    }
+    buildTypes.debug.applicationIdSuffix = ".dev"
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    sourceSets.main.java.srcDir '../shared/src/main/java'
+}
+
+dependencies {
+    constraints {
+        // The Wear Data Layer pulls in an older Fragment than Activity Result supports.
+        implementation "androidx.fragment:fragment:$androidxFragmentVersion"
+    }
+    implementation platform('androidx.compose:compose-bom:2026.06.01')
+    implementation "androidx.activity:activity-compose:$androidxActivityVersion"
+    implementation 'androidx.wear.compose:compose-foundation:1.7.2'
+    implementation 'androidx.wear.compose:compose-material:1.7.2'
+    implementation rootProject.ext.openAiWebRtc
+    implementation rootProject.ext.wearDataLayer
+    testImplementation "junit:junit:$junitVersion"
+    testImplementation 'org.json:json:20260814'
+}

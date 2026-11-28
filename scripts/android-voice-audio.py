@@ -148,6 +148,64 @@ def append_at(channel, offset, samples):
     channel.extend(samples)
 
 
+def inject_wav_microphone(device, path, samples):
+    """The SDK WAV driver keeps this inode open and reads interleaved stereo PCM."""
+    with wave.open(str(path), "rb") as source:
+        frames = source.getnframes()
+        if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (
+            2,
+            2,
+            44100,
+        ):
+            raise ValueError("Use a 44.1 kHz stereo PCM16 qemu_in.wav")
+    gain = 8192 / max(1, max(map(abs, samples), default=0))
+    pcm = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            str(RATE),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-af",
+            f"volume={gain},pan=stereo|c0=c0|c1=c0",
+            "-ar",
+            "44100",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        input=samples.tobytes(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    size = frames * 4
+    if len(pcm) + 44100 * 4 > size:
+        raise ValueError("The emulator input WAV is too short for this utterance")
+
+    def replace(audio):
+        with path.open("r+b") as dest, wave.open(dest, "wb") as out:
+            out.setparams((2, 2, 44100, frames, "NONE", ""))
+            out.writeframes(audio + bytes(size - len(audio)))
+        result = subprocess.check_output(
+            ["adb", "-s", device, "emu", "avd", "rewindaudio"], text=True
+        )
+        if result.strip().splitlines()[-1:] != ["OK"]:
+            raise RuntimeError("The emulator failed to rewind its WAV microphone")
+
+    try:
+        replace(pcm)
+        time.sleep(len(samples) / RATE + 0.5)
+    finally:
+        replace(b"")
+
+
 class AudioRun:
     def __init__(self, stub, proto, metadata, probe):
         self.stub = stub
@@ -445,7 +503,13 @@ def run(args):
                     print(f"Speaking: {line}", flush=True)
                     start = time.monotonic()
                     baseline = audio.loud_seconds
-                    audio.inject(samples)
+                    if args.wav_microphone:
+                        append_at(
+                            audio.caller, round((start - audio.start) * RATE), samples
+                        )
+                        inject_wav_microphone(args.device, args.wav_microphone, samples)
+                    else:
+                        audio.inject(samples)
                     audio.wait(
                         lambda baseline=baseline, before_turn=before_turn: (
                             audio.loud_seconds - baseline >= 0.15
@@ -524,6 +588,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--device", required=True, help="Selected emulator serial, e.g. emulator-5554"
+    )
+    parser.add_argument(
+        "--wav-microphone",
+        type=Path,
+        help="SDK WAV backend qemu_in.wav for spoken Wear OS turns",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(

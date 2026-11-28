@@ -777,6 +777,8 @@ function truncateUtf8(value: string, maximum: number): string {
   return new TextDecoder("utf-8", { fatal: true }).decode(encoded.slice(0, end));
 }
 
+export class SessionAuthorizationError extends Error {}
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -3129,14 +3131,16 @@ export class Ledger {
         "SELECT android_device_id FROM sessions WHERE session_id = ?",
       )
       .get(sessionId);
-    if (!row) throw new Error(`Unknown session ${sessionId}`);
+    if (!row) throw new SessionAuthorizationError(`Unknown session ${sessionId}`);
     if (androidDeviceId === undefined) {
       if (row.android_device_id !== null)
-        throw new Error(`Session ${sessionId} belongs to an Android device`);
+        throw new SessionAuthorizationError(`Session ${sessionId} belongs to an Android device`);
       return;
     }
     if (row.android_device_id !== androidDeviceId)
-      throw new Error(`Session ${sessionId} is not authorized for this Android device`);
+      throw new SessionAuthorizationError(
+        `Session ${sessionId} is not authorized for this Android device`,
+      );
   }
 
   assertCurrentAndroidSessionConnection(

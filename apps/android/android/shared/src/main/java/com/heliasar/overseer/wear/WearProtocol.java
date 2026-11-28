@@ -1,0 +1,14 @@
+package com.heliasar.overseer.wear;
+
+/** Paths shared by the phone listener and its paired watch. */
+public final class WearProtocol {
+    public static final String PHONE_CAPABILITY = "overseer_phone_v1";
+    private static final String BASE = "/overseer/wear/v1/";
+    public static final String THREADS = BASE + "threads";
+    public static final String OFFER = BASE + "offer";
+    public static final String END = BASE + "end";
+    public static final String STATUS = BASE + "status";
+    public static final String ENDED = BASE + "ended";
+
+    private WearProtocol() {}
+}

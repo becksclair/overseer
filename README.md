@@ -340,6 +340,19 @@ The app compiles against Android 37.2 and targets API 36. Capacitor uses the bas
 
 The APK is `apps/android/android/app/build/outputs/apk/debug/app-debug.apk`. The build and JVM tests use the workspace Java 21 pin even when Android Studio or the shell uses another JDK.
 
+### Wear OS companion
+
+Build the paired phone and watch debug APKs with `bun run wear:build`. Install each on its own device using the serials from `adb devices -l`:
+
+```bash
+adb -s "$PHONE_SERIAL" install -r apps/android/android/app/build/outputs/apk/debug/app-debug.apk
+adb -s "$WATCH_SERIAL" install -r apps/android/android/wear/build/outputs/apk/debug/wear-debug.apk
+```
+
+Pair the watch with the phone in Wear OS, enroll the phone in Overseer, and create or open an OpenAI thread on the phone. Open Overseer on the watch, select the thread, tap **Start call**, and grant microphone access. The watch remembers the selected thread for that phone. Tap its title to switch threads before a call. **Mute** and **End call** are available on the watch, and the ongoing-call notification can reopen or end the call.
+
+The Wear Data Layer carries the thread list, signaling, and call control. The phone keeps its enrollment credential and can handle a wrist call with its screen locked. The watch connects directly to OpenAI over WebRTC using its microphone and speaker. Both APKs must use the same application ID and signing key for the Data Layer to connect. For emulator audio verification, see [the Wear microphone fixture](docs/testing/android-openai-voice.md#wear-emulator-audio).
+
 ## Worktree development environment
 
 Codex worktree setup is a one-way contract: [`.codex/environments/environment.toml`](.codex/environments/environment.toml) contains only the setup/cleanup adapters and visible actions, and every operation delegates to the canonical task in [`mise.toml`](mise.toml). Setup requests a filesystem reflink of the main checkout's existing `node_modules` into an empty worktree and falls back to an independent copy when reflinks are unavailable; it never shares that writable directory. It always finishes with `bun install --frozen-lockfile` plus `mise run env:verify`. It copies no credentials, `.overseer` runtime state, media, build output, or Android state. The locked install may use the network when the local dependency seed/cache is incomplete.

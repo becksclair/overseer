@@ -79,12 +79,15 @@ describe("Android immutable release version", () => {
   });
 
   test("wires only the release variant to validated metadata", async () => {
-    const gradle = await readFile(
-      join(import.meta.dir, "../apps/android/android/app/build.gradle"),
-      "utf8",
-    );
-    expect(gradle).toContain("versionCode 1");
-    expect(gradle).toContain('versionName "1.0"');
+    const android = join(import.meta.dir, "../apps/android/android");
+    const gradle = await readFile(join(android, "release.gradle"), "utf8");
+    for (const module of ["app", "wear"]) {
+      const script = await readFile(join(android, module, "build.gradle"), "utf8");
+      expect(script).toContain('apply from: rootProject.file("release.gradle")');
+      expect(script).toContain('applicationId "com.heliasar.overseer"');
+      expect(script).toContain("versionCode 1");
+      expect(script).toContain('versionName "1.0"');
+    }
     expect(gradle).toContain('selector().withBuildType("release")');
     expect(gradle).toContain("output.versionCode.set(releaseIdentity.map { it.versionCode })");
     expect(gradle).toContain("output.versionName.set(releaseIdentity.map { it.versionName })");

@@ -141,6 +141,31 @@ public class SecureCredentialPlugin extends Plugin {
         defaultNetwork = connectivity.getActiveNetwork();
         connectivity.registerDefaultNetworkCallback(networkChanges);
         current = this;
+        WearPhoneService.recover(getContext());
+    }
+
+    static boolean pauseForWatch(String sessionId) {
+        SecureCredentialPlugin plugin = current;
+        if (CallAudioPlugin.callInProgress()) return false;
+        if (plugin == null) return true;
+        synchronized (plugin) {
+            if (plugin.resume == null) return true;
+            if (plugin.resume.voiceCallId != null) return false;
+            if (!sessionId.equals(plugin.resume.sessionId)) return true;
+            if (plugin.controlSocket != null && !plugin.resume.established)
+                return false;
+            if (plugin.controlSocket != null) {
+                plugin.suspendControl();
+                plugin.notifyListeners("controlStatus", new JSObject().put("state", "closed"));
+            }
+            return true;
+        }
+    }
+
+    static void resumeAfterWatch() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) { plugin.scheduleResume(true); }
     }
 
     public static void foregroundChanged(boolean active) {
@@ -265,9 +290,14 @@ public class SecureCredentialPlugin extends Plugin {
         ).commit()) throw new IllegalStateException("Credential write failed");
     }
 
-    private void clearLocal() throws Exception {
+    private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
+        WearPhoneService.clearEnrollment(getContext(), device, () -> {
+            if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
+            preferences().edit().remove(VALUE).commit();
+            return null;
+        });
+        // The credential and its watch binding are already retired if key deletion fails.
         closeControl();
-        preferences().edit().remove(VALUE).commit();
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
@@ -620,7 +650,7 @@ public class SecureCredentialPlugin extends Plugin {
                         resolveEnrollment(call, pending);
                         return;
                     } catch (Exception ignored) {
-                        try { clearLocal(); } catch (Exception ignoredAgain) { }
+                        try { clearEnrollment(pending, false); } catch (Exception ignoredAgain) { }
                     }
                 }
                 call.reject("Enrollment failed", safeCode(error), error);
@@ -738,8 +768,7 @@ public class SecureCredentialPlugin extends Plugin {
         io.execute(() -> {
             try {
                 DeviceConfig value = config();
-                execute(value, "/v1/android/devices/self", "DELETE", null);
-                clearLocal();
+                clearEnrollment(value, true);
                 JSObject result = new JSObject();
                 result.put("revoked", true);
                 call.resolve(result);
@@ -1109,6 +1138,14 @@ public class SecureCredentialPlugin extends Plugin {
             call.reject("Android voice is foreground-only", "CONTROL_UNAVAILABLE");
             return;
         }
+        if (call.getString("voiceCallId") != null && WearPhoneService.binding(getContext()) != null) {
+            call.reject("End the call on your watch first.", "WATCH_CALL_ACTIVE");
+            return;
+        }
+        if (WearPhoneService.negotiating(sessionId)) {
+            call.reject("Your watch is connecting to this thread. Try again in a moment.", "CONTROL_UNAVAILABLE");
+            return;
+        }
         closeControl();
         final Request request;
         try {
@@ -1144,13 +1181,13 @@ public class SecureCredentialPlugin extends Plugin {
     // Called under the plugin lock. A network change can wake a pending retry, but cannot evict a healthy socket.
     private void scheduleResume(boolean immediately) {
         ControlResume target = resume;
-        if (target == null || controlSocket != null || defaultNetwork == null ||
+        if (target == null || controlSocket != null || defaultNetwork == null || WearPhoneService.negotiating(target.sessionId) ||
             !target.canResume(foreground, CallAudioPlugin.ownsCall(target.voiceCallId))) return;
         if (retry != null && !immediately) return;
         cancelRetry();
         retry = () -> {
             synchronized (this) {
-                if (target != resume || controlSocket != null || defaultNetwork == null ||
+                if (target != resume || controlSocket != null || defaultNetwork == null || WearPhoneService.negotiating(target.sessionId) ||
                     !target.canResume(foreground, CallAudioPlugin.ownsCall(target.voiceCallId))) return;
                 retry = null;
                 JSObject status = new JSObject();
@@ -1213,7 +1250,10 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("intentActions", 1);
             bootstrap.put("callLocality", 1);
             bootstrap.put("afterSequence", target.sequence);
+            // A text-only resume may advance the same daemon epoch while the watch owns the audio.
+            WearCallBinding wrist = WearPhoneService.binding(getContext());
             if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
+            else if (wrist != null && wrist.session().equals(target.sessionId)) bootstrap.put("voiceCallId", wrist.call());
             else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
             WebSocket opened = Clients.CONTROL.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean retryingBootstrap;
@@ -1266,7 +1306,10 @@ public class SecureCredentialPlugin extends Plugin {
                                 if (event != null && "SessionReady".equals(event.optString("type"))) {
                                     target.ready(event.optString("sessionId"), event.optInt("connectionEpoch"),
                                         value.optBoolean("replay"));
-                                    if (target.ready) cancelHandshakeDeadline();
+                                    if (target.ready) {
+                                        cancelHandshakeDeadline();
+                                        WearPhoneService.selected(getContext(), target.sessionId);
+                                    }
                                 }
                             } else if ("error".equals(type) && !target.ready) {
                                 JSONObject error = value.optJSONObject("error");
@@ -1419,6 +1462,13 @@ public class SecureCredentialPlugin extends Plugin {
             String type = value.getString("type");
             if (!COMMAND_TYPES.contains(type))
                 throw new IllegalArgumentException("Unsupported Android command");
+            if ("SessionReset".equals(type) || type.startsWith("HistoryDelete")) {
+                WearCallBinding wrist = WearPhoneService.binding(getContext());
+                if (wrist != null && wrist.blocksThreadChange(type, value)) {
+                    call.reject("End the watch call before changing its thread.", "WATCH_CALL_ACTIVE");
+                    return;
+                }
+            }
             boolean sent = socket.send(message);
             if (sent && "ClientAck".equals(type)) {
                 JSONObject payload = value.optJSONObject("payload");

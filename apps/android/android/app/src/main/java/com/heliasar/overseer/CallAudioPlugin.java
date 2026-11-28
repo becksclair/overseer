@@ -26,7 +26,7 @@ public final class CallAudioPlugin extends Plugin {
     private static volatile CallAudioPlugin current;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile String callId;
-    private String awaitingRendererStop;
+    private volatile String awaitingRendererStop;
     private PluginCall pendingStart;
     private volatile VoiceCallService service;
     private CallAudioDevices devices;
@@ -82,6 +82,11 @@ public final class CallAudioPlugin extends Plugin {
         main.post(() -> {
             if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
                 call.reject("Overseer is installing an update");
+                return;
+            }
+            if (WearPhoneService.binding(getContext()) != null) {
+                WearPhoneService.recover(getContext());
+                call.reject("End the call on your watch first.");
                 return;
             }
             String id = call.getString("id");
