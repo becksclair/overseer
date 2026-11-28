@@ -488,6 +488,8 @@ function createWindow() {
   let snapshotClearTimer;
   let retainedSnapshotAppName;
   let snapshotGeneration = 0;
+  let snapshotCaptureSequence = 0;
+  let displayedCaptureSequence = 0;
   let snapshotUiVersion = 0;
   const setBubbleSnapshot = (state, autoHideMs) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
@@ -539,6 +541,7 @@ function createWindow() {
     }
     const identity = { ...record.identity };
     const startGen = snapshotGeneration;
+    const captureSequence = ++snapshotCaptureSequence;
     const captured = await captureMacWindowSnapshot({
       bundleRoot,
       excludePid: process.pid,
@@ -548,6 +551,8 @@ function createWindow() {
     if (snapshotGeneration !== startGen) {
       return { available: false, reason: "snapshot cleared during capture" };
     }
+    if (captureSequence !== snapshotCaptureSequence)
+      return { available: false, reason: "superseded by a newer capture" };
     if (captured.status !== "captured") {
       showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
@@ -569,6 +574,7 @@ function createWindow() {
           "X-Client-Id": record.clientId,
           "X-Connection-Epoch": String(identity.connectionEpoch),
           "X-Snapshot-Generation": String(startGen),
+          "X-Snapshot-Capture-Sequence": String(captureSequence),
         },
         body: JSON.stringify({
           pngBase64: captured.png.toString("base64"),
@@ -587,10 +593,15 @@ function createWindow() {
       // session-wide DELETE that could wipe a newer capture started after Clear.
       return { available: false, reason: "snapshot cleared during upload" };
     }
+    if (captureSequence < displayedCaptureSequence)
+      return { available: false, reason: "superseded by a newer capture" };
     if (!uploaded.available) {
+      if (captureSequence !== snapshotCaptureSequence)
+        return { available: false, reason: "superseded by a newer capture" };
       showSnapshotFailure(uploaded.reason, 4_500);
       return { available: false, reason: uploaded.reason };
     }
+    displayedCaptureSequence = captureSequence;
     setBubbleSnapshot({ active: true, appName: captured.window.ownerName });
     return { available: true };
   };
