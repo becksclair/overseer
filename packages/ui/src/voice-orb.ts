@@ -1,4 +1,12 @@
-import { CODEX_FRAGMENT_SHADER, CODEX_VERTEX_SHADER } from "./voice-orb-shaders.ts";
+import {
+  CORONA_BLIT_FRAGMENT_SHADER,
+  CORONA_FRAGMENT_SHADER,
+  ORB_CORE_FRAGMENT_SHADER,
+  ORB_DISC_VERTEX_SHADER,
+  VOICE_ORB_NOISE_SIZE,
+  VOICE_ORB_NOISE_SLICE_SHIFT_X,
+  VOICE_ORB_NOISE_SLICE_SHIFT_Y,
+} from "./voice-orb-shaders.ts";
 
 /**
  * Voice orb visual ported from the Codex Desktop renderer shipped in this workspace.
@@ -24,41 +32,234 @@ export interface VoiceOrbAudioBands {
   overall: number;
 }
 
-const analyserBuffers = new WeakMap<AnalyserNode, Uint8Array<ArrayBuffer>>();
+interface AnalyserCache {
+  values: Uint8Array<ArrayBuffer>;
+  lowFrom: number;
+  lowTo: number;
+  midFrom: number;
+  midTo: number;
+  highFrom: number;
+  highTo: number;
+}
+
+const analyserCaches = new WeakMap<AnalyserNode, AnalyserCache>();
+
+function averageRange(values: Uint8Array<ArrayBuffer>, from: number, to: number): number {
+  let total = 0;
+  const end = Math.min(values.length, Math.max(from + 1, to));
+  for (let index = from; index < end; index += 1) total += values[index] ?? 0;
+  return total / Math.max(1, end - from) / 255;
+}
 
 export function readVoiceOrbBands(analyser: AnalyserNode | undefined): VoiceOrbAudioBands {
   if (!analyser) return { low: 0, mid: 0, high: 0, overall: 0 };
-  let values = analyserBuffers.get(analyser);
-  if (!values || values.length !== analyser.frequencyBinCount) {
-    values = new Uint8Array(analyser.frequencyBinCount);
-    analyserBuffers.set(analyser, values);
+  let cache = analyserCaches.get(analyser);
+  if (!cache || cache.values.length !== analyser.frequencyBinCount) {
+    const count = analyser.frequencyBinCount;
+    const bin = (hz: number) =>
+      Math.max(
+        0,
+        Math.min(count, Math.round((hz * analyser.fftSize) / analyser.context.sampleRate)),
+      );
+    cache = {
+      values: new Uint8Array(count),
+      lowFrom: bin(40),
+      lowTo: bin(250),
+      midFrom: bin(250),
+      midTo: bin(2_000),
+      highFrom: bin(2_000),
+      highTo: bin(8_000),
+    };
+    analyserCaches.set(analyser, cache);
   }
-  analyser.getByteFrequencyData(values);
-  const average = (from: number, to: number) => {
-    let total = 0;
-    const end = Math.min(values.length, Math.max(from + 1, to));
-    for (let index = from; index < end; index += 1) total += values[index] ?? 0;
-    return total / Math.max(1, end - from) / 255;
-  };
-  const bin = (hz: number) =>
-    Math.max(
-      0,
-      Math.min(values.length, Math.round((hz * analyser.fftSize) / analyser.context.sampleRate)),
-    );
-  const low = average(bin(40), bin(250));
-  const mid = average(bin(250), bin(2_000));
-  const high = average(bin(2_000), bin(8_000));
+  analyser.getByteFrequencyData(cache.values);
+  const low = averageRange(cache.values, cache.lowFrom, cache.lowTo);
+  const mid = averageRange(cache.values, cache.midFrom, cache.midTo);
+  const high = averageRange(cache.values, cache.highFrom, cache.highTo);
   return { low, mid, high, overall: Math.max(low, mid, high) };
 }
 
-const VERTEX_SHADER = CODEX_VERTEX_SHADER;
-const FRAGMENT_SHADER = CODEX_FRAGMENT_SHADER;
-
-const QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
-const MAX_ORB_PIXEL_RATIO = 3;
+const DEFAULT_MAX_ORB_PIXEL_RATIO = 2;
+const CORONA_FBO_SIZE = 128;
+const CORONA_SEGMENTS = 16;
+const ORB_SEGMENTS = 24;
+const CORONA_VERTEX_COUNT = CORONA_SEGMENTS * 3;
+const ORB_VERTEX_COUNT = ORB_SEGMENTS * 3;
+// Active pacing: native 60/75Hz without judder; halves 90/100/120/144/165Hz with ~0.5ms vsync margin.
+const ACTIVE_MIN_FRAME_MS = 11.6;
+const IDLE_MIN_FRAME_MS = 31; // Standby slow-breathing animation runs at a silky 30 FPS.
+const IDLE_SLEEP_MS = 28; // Sleep past intermediate 60/90/120Hz vsyncs so rAF lands on the 33.3ms slot.
 const ORB_CANVAS_BLEED = 1.75;
 const ORB_BORDER_COLOR = "rgba(219, 39, 119, 0.08)";
 const ORB_SHADOW_COLOR = "rgba(219, 39, 119, 0.1)";
+
+function buildUnitDiscGeometry(): Float32Array<ArrayBuffer> {
+  const data = new Float32Array((CORONA_VERTEX_COUNT + ORB_VERTEX_COUNT) * 2);
+  let offset = 0;
+  const writeDisc = (segments: number) => {
+    const outer = 1 / Math.cos(Math.PI / segments);
+    for (let i = 0; i < segments; i += 1) {
+      const a0 = (i / segments) * Math.PI * 2;
+      const a1 = ((i + 1) / segments) * Math.PI * 2;
+      data[offset++] = 0;
+      data[offset++] = 0;
+      data[offset++] = Math.cos(a0) * outer;
+      data[offset++] = Math.sin(a0) * outer;
+      data[offset++] = Math.cos(a1) * outer;
+      data[offset++] = Math.sin(a1) * outer;
+    }
+  };
+  writeDisc(CORONA_SEGMENTS);
+  writeDisc(ORB_SEGMENTS);
+  return data;
+}
+
+const DISC_GEOMETRY = buildUnitDiscGeometry();
+
+let cachedNoisePixels: Uint8Array<ArrayBuffer> | null = null;
+
+// Deterministic 32-bit integer hash (zero small-sample bias across periodic grids).
+function hashCell(x: number, y: number, seed: number): number {
+  let h =
+    (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(seed | 0, 1442695041)) |
+    0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+function buildHashGrid(period: number, seed: number): Float32Array<ArrayBuffer> {
+  const grid = new Float32Array(period * period);
+  for (let y = 0; y < period; y += 1) {
+    const row = y * period;
+    for (let x = 0; x < period; x += 1) {
+      grid[row + x] = hashCell(x, y, seed);
+    }
+  }
+  return grid;
+}
+
+interface AxisLookup {
+  i0: Uint16Array<ArrayBuffer>;
+  i1: Uint16Array<ArrayBuffer>;
+  u: Float32Array<ArrayBuffer>;
+}
+
+function buildAxisLookup(size: number, period: number, offset: number, stride: number): AxisLookup {
+  const i0 = new Uint16Array(size);
+  const i1 = new Uint16Array(size);
+  const u = new Float32Array(size);
+  const mask = period - 1;
+  const scale = period / size;
+  for (let i = 0; i < size; i += 1) {
+    const p = i * scale + offset;
+    const ip = Math.floor(p);
+    const f = p - ip;
+    i0[i] = (ip & mask) * stride;
+    i1[i] = ((ip + 1) & mask) * stride;
+    u[i] = f * f * f * (f * (f * 6 - 15) + 10);
+  }
+  return { i0, i1, u };
+}
+
+export function getVoiceOrbNoiseTexturePixels(): Uint8Array<ArrayBuffer> {
+  if (cachedNoisePixels) return cachedNoisePixels;
+  const size = VOICE_ORB_NOISE_SIZE;
+  const lattice = new Uint8Array(size * size);
+  for (let y = 0; y < size; y += 1) {
+    const row = y * size;
+    for (let x = 0; x < size; x += 1) {
+      const v = (hashCell(x, y, 1) * 256) | 0;
+      lattice[row + x] = v > 255 ? 255 : v;
+    }
+  }
+  // Precompute periodic hash tables and 1D interpolation lookups so first-mount baking stays ~1-2 ms.
+  const gridB1 = buildHashGrid(16, 101);
+  const gridB2 = buildHashGrid(32, 211);
+  const gridA1 = buildHashGrid(16, 307);
+  const gridA2 = buildHashGrid(32, 409);
+
+  const x16 = buildAxisLookup(size, 16, 0, 1);
+  const y16 = buildAxisLookup(size, 16, 0, 16);
+  const xb32 = buildAxisLookup(size, 32, 3.7, 1);
+  const yb32 = buildAxisLookup(size, 32, 1.9, 32);
+  const xa32 = buildAxisLookup(size, 32, 5.1, 1);
+  const ya32 = buildAxisLookup(size, 32, 2.3, 32);
+
+  const pixels = new Uint8Array(size * size * 4);
+  const mask = size - 1;
+  const scaleB = (0.5 / 0.75) * 255;
+  const scaleB2 = (0.25 / 0.75) * 255;
+
+  for (let y = 0; y < size; y += 1) {
+    const gy = (y + VOICE_ORB_NOISE_SLICE_SHIFT_Y) & mask;
+    const row = y * size;
+    const grow = gy * size;
+
+    const y16_0 = y16.i0[y]!;
+    const y16_1 = y16.i1[y]!;
+    const uy16 = y16.u[y]!;
+
+    const yb32_0 = yb32.i0[y]!;
+    const yb32_1 = yb32.i1[y]!;
+    const uyb32 = yb32.u[y]!;
+
+    const ya32_0 = ya32.i0[y]!;
+    const ya32_1 = ya32.i1[y]!;
+    const uya32 = ya32.u[y]!;
+
+    for (let x = 0; x < size; x += 1) {
+      const gx = (x + VOICE_ORB_NOISE_SLICE_SHIFT_X) & mask;
+      const idx = (row + x) * 4;
+      pixels[idx] = lattice[row + x]!;
+      pixels[idx + 1] = lattice[grow + gx]!;
+
+      const x16_0 = x16.i0[x]!;
+      const x16_1 = x16.i1[x]!;
+      const ux16 = x16.u[x]!;
+
+      // Channel B: seamless 2-octave quintic fBm (period 16 + octave period 32).
+      const b1a = gridB1[y16_0 + x16_0]!;
+      const b1ab = b1a + (gridB1[y16_0 + x16_1]! - b1a) * ux16;
+      const b1c = gridB1[y16_1 + x16_0]!;
+      const b1cd = b1c + (gridB1[y16_1 + x16_1]! - b1c) * ux16;
+      const b1r = b1ab + (b1cd - b1ab) * uy16;
+
+      const xb0 = xb32.i0[x]!;
+      const xb1 = xb32.i1[x]!;
+      const uxb = xb32.u[x]!;
+      const b2a = gridB2[yb32_0 + xb0]!;
+      const b2ab = b2a + (gridB2[yb32_0 + xb1]! - b2a) * uxb;
+      const b2c = gridB2[yb32_1 + xb0]!;
+      const b2cd = b2c + (gridB2[yb32_1 + xb1]! - b2c) * uxb;
+      const b2r = b2ab + (b2cd - b2ab) * uyb32;
+
+      const bVal = (b1r * b1r * scaleB + b2r * b2r * scaleB2 + 0.5) | 0;
+      pixels[idx + 2] = bVal > 255 ? 255 : bVal;
+
+      // Channel A: independent seamless 2-octave quintic fBm for shimmer/grain.
+      const a1a = gridA1[y16_0 + x16_0]!;
+      const a1ab = a1a + (gridA1[y16_0 + x16_1]! - a1a) * ux16;
+      const a1c = gridA1[y16_1 + x16_0]!;
+      const a1cd = a1c + (gridA1[y16_1 + x16_1]! - a1c) * ux16;
+      const a1r = a1ab + (a1cd - a1ab) * uy16;
+
+      const xa0 = xa32.i0[x]!;
+      const xa1 = xa32.i1[x]!;
+      const uxa = xa32.u[x]!;
+      const a2a = gridA2[ya32_0 + xa0]!;
+      const a2ab = a2a + (gridA2[ya32_0 + xa1]! - a2a) * uxa;
+      const a2c = gridA2[ya32_1 + xa0]!;
+      const a2cd = a2c + (gridA2[ya32_1 + xa1]! - a2c) * uxa;
+      const a2r = a2ab + (a2cd - a2ab) * uya32;
+
+      const aVal = (a1r * a1r * scaleB + a2r * a2r * scaleB2 + 0.5) | 0;
+      pixels[idx + 3] = aVal > 255 ? 255 : aVal;
+    }
+  }
+  cachedNoisePixels = pixels;
+  return pixels;
+}
 
 export function isPointInsideOrb(
   target: Pick<Element, "getBoundingClientRect">,
@@ -108,17 +309,67 @@ function smoothstep(edge0: number, edge1: number, value: number) {
   return amount * amount * (3 - 2 * amount);
 }
 
+function lerp(a: number, b: number, t: number) {
+  return a + (b - a) * t;
+}
+
+interface CoronaUniforms {
+  discTransform: WebGLUniformLocation | null;
+  noiseTex: WebGLUniformLocation | null;
+  coronaGeom: WebGLUniformLocation | null;
+  coronaParams: WebGLUniformLocation | null;
+  coronaDeep: WebGLUniformLocation | null;
+  coronaMid: WebGLUniformLocation | null;
+}
+
+interface BlitUniforms {
+  discTransform: WebGLUniformLocation | null;
+  coronaTex: WebGLUniformLocation | null;
+}
+
+interface OrbUniforms {
+  discTransform: WebGLUniformLocation | null;
+  invTwoRadius: WebGLUniformLocation | null;
+  noiseTex: WebGLUniformLocation | null;
+  time: WebGLUniformLocation | null;
+  audio: WebGLUniformLocation | null;
+  cumulativeAudio: WebGLUniformLocation | null;
+  orbGeom: WebGLUniformLocation | null;
+  orbAnim: WebGLUniformLocation | null;
+  mainColor: WebGLUniformLocation | null;
+  lowColor: WebGLUniformLocation | null;
+  midColor: WebGLUniformLocation | null;
+}
+
+interface WebGlPipeline {
+  coronaProgram: WebGLProgram;
+  blitProgram: WebGLProgram;
+  orbProgram: WebGLProgram;
+  coronaUniforms: CoronaUniforms;
+  blitUniforms: BlitUniforms;
+  orbUniforms: OrbUniforms;
+  noiseTexture: WebGLTexture;
+  coronaTexture: WebGLTexture;
+  coronaFbo: WebGLFramebuffer;
+}
+
 export class VoiceOrb {
   readonly element: HTMLDivElement;
   readonly canvas: HTMLCanvasElement;
   private readonly effectCanvas: HTMLCanvasElement;
   private readonly effectContext: CanvasRenderingContext2D;
+  private readonly maxPixelRatio: number;
   private gl: WebGLRenderingContext | null;
+  private pipeline: WebGlPipeline | null = null;
   private context2d: CanvasRenderingContext2D | null = null;
-  private program: WebGLProgram | null = null;
-  private uniforms = new Map<string, WebGLUniformLocation>();
+  private resizeObserver: ResizeObserver | null = null;
+  private observingResize = false;
+  private needsResize = true;
+  private lastDpr = 0;
   private frame: number | null = null;
+  private frameTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTime = 0;
+  private lastRenderMs = -Infinity;
   private elapsed = 0.75;
   private state: Required<Omit<VoiceOrbState, "previewTimeMs">> & { previewTimeMs?: number } = {
     phase: "inactive",
@@ -136,9 +387,20 @@ export class VoiceOrb {
   private mic = 0;
   private output = 0;
   private hasState = false;
-  private readonly geometry = { x: 0, y: 0, radius: 0 };
+  private readonly geometry = {
+    x: 0,
+    y: 0,
+    radius: 0,
+    radiusNorm: 0,
+    driftX: 0,
+    driftY: 0,
+    breath: 0,
+    outputEnergy: 0,
+    stateAmount: 0,
+  };
 
-  constructor(options: { size?: number; label?: string } = {}) {
+  constructor(options: { size?: number; label?: string; maxPixelRatio?: number } = {}) {
+    this.maxPixelRatio = options.maxPixelRatio ?? DEFAULT_MAX_ORB_PIXEL_RATIO;
     this.element = document.createElement("div");
     this.element.className = "voice-orb";
     this.element.style.setProperty("--voice-orb-size", `${options.size ?? 240}px`);
@@ -156,10 +418,34 @@ export class VoiceOrb {
       alpha: true,
       antialias: false,
       depth: false,
-      premultipliedAlpha: false,
+      stencil: false,
+      premultipliedAlpha: true,
+      preserveDrawingBuffer: false,
+      powerPreference: "low-power",
     });
     if (this.gl) this.initializeWebGl(this.gl);
     else this.context2d = this.canvas.getContext("2d");
+
+    if (this.pipeline) this.setEffectCanvasVisible(false);
+
+    if (typeof this.canvas.addEventListener === "function") {
+      this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
+      this.canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
+    }
+
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.needsResize = true;
+        if (
+          this.frame === null &&
+          this.frameTimer === null &&
+          this.hasState &&
+          this.element.isConnected
+        ) {
+          this.render(this.currentRenderTime(), 0);
+        }
+      });
+    }
   }
 
   setState(next: VoiceOrbState) {
@@ -182,13 +468,20 @@ export class VoiceOrb {
     }
     if (this.state.reduceMotion || next.previewTimeMs !== undefined || next.phase === "inactive") {
       this.stop();
-      const shaderTime =
-        next.previewTimeMs !== undefined ? next.previewTimeMs / 1000 : this.elapsed;
-      this.render(shaderTime, 0.016);
-    } else if (this.frame === null) {
-      const now = performance.now() / 1000;
+      // Static renders do not have a later animation frame to catch a ResizeObserver callback
+      // queued in the same task as a layout change.
+      this.needsResize = true;
+      this.render(this.currentRenderTime(), 0.016);
+    } else if (this.frame === null && this.frameTimer === null) {
+      const nowMs = performance.now();
       this.render(this.elapsed, 0.016);
-      this.lastTime = now;
+      this.lastTime = nowMs / 1000;
+      this.lastRenderMs = nowMs;
+      this.scheduleNextFrame();
+    } else if (this.frameTimer !== null && !this.isStandbyIdle()) {
+      // Transitioning from standby idle to active speech/listening wakes immediately on the next VSync.
+      clearTimeout(this.frameTimer);
+      this.frameTimer = null;
       this.frame = requestAnimationFrame(this.renderFrame);
     }
   }
@@ -196,57 +489,235 @@ export class VoiceOrb {
   setAudioBands(levels: VoiceOrbAudioBands | null) {
     this.published = levels;
   }
+
   mount(parent: ParentNode) {
     parent.appendChild(this.element);
+    this.needsResize = true;
+    if (this.resizeObserver) {
+      try {
+        this.resizeObserver.observe(this.canvas, { box: "device-pixel-content-box" });
+      } catch {
+        this.resizeObserver.observe(this.canvas);
+      }
+      this.observingResize = true;
+    }
     return this;
   }
+
   dispose() {
     this.stop();
+    this.resizeObserver?.disconnect();
+    this.observingResize = false;
     this.element.remove();
+  }
+
+  private currentRenderTime() {
+    return this.state.previewTimeMs !== undefined ? this.state.previewTimeMs / 1000 : this.elapsed;
+  }
+
+  private setEffectCanvasVisible(visible: boolean) {
+    if (visible) {
+      this.effectCanvas.hidden = false;
+      this.effectCanvas.style.display = "";
+      return;
+    }
+    // In WebGL mode, the soft rim shadow is folded into the corona pass: keep the 2D effect
+    // canvas unallocated and display:none (overriding .voice-orb__effect { display: block })
+    // so it consumes zero GPU memory, zero shadowBlur time, and zero compositor layers.
+    this.effectCanvas.width = 0;
+    this.effectCanvas.height = 0;
+    this.effectCanvas.hidden = true;
+    this.effectCanvas.style.display = "none";
+  }
+
+  private handleContextLost = (event: Event) => {
+    event.preventDefault();
+    this.pipeline = null;
+    this.context2d = this.effectContext;
+    this.setEffectCanvasVisible(true);
+    this.needsResize = true;
+    if (this.hasState) this.render(this.currentRenderTime(), 0);
+  };
+
+  private handleContextRestored = () => {
+    if (this.gl) {
+      this.initializeWebGl(this.gl);
+    }
+    if (this.pipeline) {
+      this.context2d = null;
+      this.setEffectCanvasVisible(false);
+    } else {
+      this.setEffectCanvasVisible(true);
+    }
+    this.needsResize = true;
+    if (this.hasState) this.render(this.currentRenderTime(), 0);
+  };
+
+  private isStandbyIdle() {
+    return this.state.activity === "idle" && this.state.phase === "active";
   }
 
   private stop() {
     if (this.frame !== null) cancelAnimationFrame(this.frame);
     this.frame = null;
+    if (this.frameTimer !== null) clearTimeout(this.frameTimer);
+    this.frameTimer = null;
   }
+
   private renderFrame = (nowMs: number) => {
     this.frame = null;
+    const isStandbyIdle = this.isStandbyIdle();
+    const minIntervalMs = isStandbyIdle ? IDLE_MIN_FRAME_MS : ACTIVE_MIN_FRAME_MS;
+    const sinceLastMs = nowMs - this.lastRenderMs;
+
+    if (sinceLastMs >= 0 && sinceLastMs < minIntervalMs) {
+      const remainingMs = minIntervalMs - sinceLastMs;
+      this.scheduleNextFrame(remainingMs > 12 ? nowMs + remainingMs - 8 : -Infinity);
+      return;
+    }
+
     const now = nowMs / 1000;
     const delta = Math.max(0, Math.min(0.05, now - this.lastTime));
-    const speed = this.state.activity === "idle" && this.state.phase === "active" ? 0.62 : 1;
+    const speed = isStandbyIdle ? 0.62 : 1;
     this.elapsed += delta * speed;
     this.render(this.elapsed, delta);
     this.lastTime = now;
-    if (
-      !this.state.reduceMotion &&
-      this.state.previewTimeMs === undefined &&
-      this.state.phase !== "inactive"
-    )
-      this.frame = requestAnimationFrame(this.renderFrame);
+    this.lastRenderMs = nowMs;
+    this.scheduleNextFrame();
   };
+
+  private scheduleNextFrame(
+    wakeAtMs = this.isStandbyIdle() ? this.lastRenderMs + IDLE_SLEEP_MS : -Infinity,
+  ) {
+    if (
+      this.state.reduceMotion ||
+      this.state.previewTimeMs !== undefined ||
+      this.state.phase === "inactive"
+    ) {
+      return;
+    }
+    // During 30 FPS standby idle, sleep past intermediate 90/120Hz vsyncs via setTimeout before
+    // requesting rAF so mobile Choreographer/RenderThread/VizWebView do not wake at 120Hz.
+    // The wake deadline is anchored to the vsync timestamp, so rAF dispatch latency and render
+    // CPU time do not push the timer past the next 33.3ms slot.
+    const sleepMs = Math.floor(wakeAtMs - performance.now());
+    if (sleepMs > 0) {
+      this.frameTimer = setTimeout(() => {
+        this.frameTimer = null;
+        if (
+          !this.state.reduceMotion &&
+          this.state.previewTimeMs === undefined &&
+          this.state.phase !== "inactive" &&
+          this.frame === null
+        ) {
+          this.frame = requestAnimationFrame(this.renderFrame);
+        }
+      }, sleepMs);
+      return;
+    }
+    this.frame = requestAnimationFrame(this.renderFrame);
+  }
 
   private render(time: number, delta: number) {
     this.resize();
     this.updateState(delta);
     this.updateAudio(delta, time);
     this.updateGeometry(time);
-    this.renderEffect();
-    if (!this.gl || !this.program) return this.renderFallback();
+    if (!this.gl || !this.pipeline) {
+      this.renderEffect();
+      this.renderFallback();
+      return;
+    }
+
     const gl = this.gl;
-    gl.clearColor(0, 0, 0, 0);
+    const pipe = this.pipeline;
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    const aspect = width / height;
+    const invAspect = height / width;
+    const minDim = Math.min(width, height);
+
+    const { radiusNorm, driftX, driftY, breath, outputEnergy, stateAmount } = this.geometry;
+    const sound = Math.max(this.audio[0]!, this.audio[1]!, this.audio[2]!, this.audio[3]!);
+    const audioEnergy = smoothstep(0.08, 0.72, Math.max(sound, this.mic));
+    const thinking = this.think;
+    const outerLimit = Math.min(0.495, 0.495 * aspect);
+    const edgeWidth = Math.max(1.25 / minDim, 0.001);
+    const softRimWidth = Math.max(edgeWidth * 2.5, 0.014);
+    const coreOpacity = smoothstep(0, 0.18, stateAmount + 0.3);
+    const overallSoundScale = 1 + audioEnergy * 0.22;
+    const microAmp = 0.0052 + audioEnergy * 0.0024;
+
+    const energy = Math.min(
+      1,
+      Math.max(0, audioEnergy * 0.72 + outputEnergy * 0.65 + stateAmount * 0.14),
+    );
+    const driftT = time * 0.44 + this.cumulative[0]! * 0.024;
+    const slowDriftX = Math.sin(driftT * 0.48) * 0.72;
+    const slowDriftY = Math.cos(driftT * 0.37) * 0.72;
+
+    const thinkDeep = thinking * 0.72;
+    const thinkMid = thinking * 0.45;
+    const coronaDeepR = lerp(0.77, 0.56, thinkDeep);
+    const coronaDeepG = lerp(0.14, 0.21, thinkDeep);
+    const coronaDeepB = lerp(0.49, 0.74, thinkDeep);
+    const coronaMidR = lerp(0.98, 0.8, thinkMid);
+    const coronaMidG = lerp(0.52, 0.54, thinkMid);
+    const coronaMidB = lerp(0.79, 0.95, thinkMid);
+
+    const mainR = 1.0;
+    const mainG = lerp(0.945, 0.975, this.mic);
+    const mainB = lerp(0.98, 0.992, this.mic);
+    const lowR = lerp(0.76, 0.56, thinkDeep);
+    const lowG = lerp(0.14, 0.19, thinkDeep);
+    const lowB = lerp(0.48, 0.66, thinkDeep);
+    const midR = lerp(0.97, 1.0, this.mic);
+    const midG = lerp(0.54, 0.84, this.mic);
+    const midB = lerp(0.78, 0.94, this.mic);
+
+    const invTwoRadius = 0.5 / Math.max(radiusNorm, 0.0001);
+
+    // --- Pass 1: Low-res solar corona + subtle rim shadow into 128x128 premultiplied FBO ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pipe.coronaFbo);
+    gl.viewport(0, 0, CORONA_FBO_SIZE, CORONA_FBO_SIZE);
+    gl.disable(gl.BLEND);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.useProgram(this.program);
-    this.uniform1("u_time", time);
-    this.uniform1("u_micLevel", this.mic);
-    this.uniform1("u_outputLevel", this.output);
-    this.uniform1("u_stateListen", this.listen);
-    this.uniform1("u_stateThink", this.think);
-    this.uniform1("u_stateSpeak", this.speak);
-    gl.uniform2f(this.uniforms.get("u_resolution")!, this.canvas.width, this.canvas.height);
-    gl.uniform4fv(this.uniforms.get("u_audio")!, this.audio);
-    gl.uniform4fv(this.uniforms.get("u_cumulativeAudio")!, this.cumulative);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    gl.useProgram(pipe.coronaProgram);
+    gl.bindTexture(gl.TEXTURE_2D, pipe.noiseTexture);
+    gl.uniform4f(pipe.coronaUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
+    gl.uniform4f(pipe.coronaUniforms.coronaGeom, radiusNorm, softRimWidth, outerLimit, breath);
+    gl.uniform4f(pipe.coronaUniforms.coronaParams, energy, driftT, slowDriftX, slowDriftY);
+    gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
+    gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
+    gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
+
+    // --- Pass 2a: Blit corona FBO onto main canvas with hardware GL_LINEAR upsampling ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(pipe.blitProgram);
+    gl.bindTexture(gl.TEXTURE_2D, pipe.coronaTexture);
+    gl.uniform4f(pipe.blitUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
+    gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
+
+    // --- Pass 2b: Tight 24-gon orb core composited over corona via premultiplied SRC-OVER ---
+    gl.enable(gl.BLEND);
+    gl.useProgram(pipe.orbProgram);
+    gl.bindTexture(gl.TEXTURE_2D, pipe.noiseTexture);
+    const orbBoundRadius = (radiusNorm + softRimWidth) * 1.01;
+    gl.uniform4f(pipe.orbUniforms.discTransform, driftX, driftY, orbBoundRadius, invAspect);
+    gl.uniform1f(pipe.orbUniforms.invTwoRadius, invTwoRadius);
+    gl.uniform1f(pipe.orbUniforms.time, time);
+    gl.uniform4fv(pipe.orbUniforms.audio, this.audio);
+    gl.uniform4fv(pipe.orbUniforms.cumulativeAudio, this.cumulative);
+    gl.uniform4f(pipe.orbUniforms.orbGeom, radiusNorm, softRimWidth, coreOpacity, audioEnergy);
+    gl.uniform2f(pipe.orbUniforms.orbAnim, overallSoundScale, microAmp);
+    gl.uniform3f(pipe.orbUniforms.mainColor, mainR, mainG, mainB);
+    gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
+    gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
+    gl.drawArrays(gl.TRIANGLES, CORONA_VERTEX_COUNT, ORB_VERTEX_COUNT);
   }
 
   private updateState(delta: number) {
@@ -268,12 +739,13 @@ export class VoiceOrb {
       bands[1] = this.published.mid;
       bands[2] = this.published.high;
       bands[3] = this.published.overall;
-      const frameScale = delta * 60;
+      // Elapsed time enters via the exponential smoothing factor so steady-state audio and
+      // cumulative drift remain independent of display refresh rate (30/45/60/75/120/144/165Hz).
       const blend = 1 - Math.exp(-delta / 2);
       for (let index = 0; index < 4; index++) {
-        const level = bands[index]! * frameScale;
+        const level = bands[index]!;
         this.audio[index] = this.audio[index]! + (level - this.audio[index]!) * blend;
-        this.cumulative[index] = this.cumulative[index]! + bands[index]! * frameScale * 40 * blend;
+        this.cumulative[index] = this.cumulative[index]! + level * 20 * delta;
       }
       const overall = Math.max(bands[0]!, bands[1]!, bands[2]!, bands[3]!);
       this.mic +=
@@ -306,18 +778,30 @@ export class VoiceOrb {
   }
 
   private resize() {
-    const ratio = Math.min(devicePixelRatio || 1, MAX_ORB_PIXEL_RATIO);
+    const ratio = Math.min(devicePixelRatio || 1, this.maxPixelRatio);
+    if (
+      this.observingResize &&
+      !this.needsResize &&
+      ratio === this.lastDpr &&
+      this.canvas.width > 0
+    ) {
+      return;
+    }
+    this.needsResize = false;
+    this.lastDpr = ratio;
     const width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
     const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
-    if (this.effectCanvas.width !== width) this.effectCanvas.width = width;
-    if (this.effectCanvas.height !== height) this.effectCanvas.height = height;
+    if (!this.pipeline) {
+      if (this.effectCanvas.width !== width) this.effectCanvas.width = width;
+      if (this.effectCanvas.height !== height) this.effectCanvas.height = height;
+    }
   }
 
   private updateGeometry(time: number) {
-    const width = this.effectCanvas.width;
-    const height = this.effectCanvas.height;
+    const width = this.canvas.width;
+    const height = this.canvas.height;
     const resolution = Math.min(width, height);
     const stateAmount = Math.max(this.listen, this.think, this.speak);
     const entry = smoothstep(0, 0.9, stateAmount);
@@ -328,22 +812,30 @@ export class VoiceOrb {
     const breath = Math.sin(time * Math.PI * 0.34) * 0.5 + 0.5;
     const restingBreath =
       (1 - this.think) * (1 - outputEnergy) * breath * maxDrawableRadius * 0.028;
-    const radius = Math.min(
+    const radiusNorm = Math.min(
       maxDrawableRadius,
       baseRadius * (0.82 + (1 - 0.82) * entry) +
         outputEnergy * maxDrawableRadius * 0.12 +
         restingBreath,
     );
-    this.geometry.x = width * (0.5 + (Math.sin(time * 0.43) * 0.0028) / ORB_CANVAS_BLEED);
-    this.geometry.y = height * (0.5 - (Math.sin(time * 0.36 + 1.7) * 0.0035) / ORB_CANVAS_BLEED);
-    this.geometry.radius = radius * resolution;
+    const driftX = (Math.sin(time * 0.43) * 0.0028) / ORB_CANVAS_BLEED;
+    const driftY = (Math.sin(time * 0.36 + 1.7) * 0.0035) / ORB_CANVAS_BLEED;
+    this.geometry.x = width * (0.5 + driftX);
+    this.geometry.y = height * (0.5 - driftY);
+    this.geometry.radius = radiusNorm * resolution;
+    this.geometry.radiusNorm = radiusNorm;
+    this.geometry.driftX = driftX;
+    this.geometry.driftY = driftY;
+    this.geometry.breath = breath;
+    this.geometry.outputEnergy = outputEnergy;
+    this.geometry.stateAmount = stateAmount;
   }
 
   private renderEffect() {
     const context = this.effectContext;
     const width = this.effectCanvas.width;
     const height = this.effectCanvas.height;
-    const pixelRatio = Math.min(devicePixelRatio || 1, MAX_ORB_PIXEL_RATIO);
+    const pixelRatio = Math.min(devicePixelRatio || 1, this.maxPixelRatio);
 
     context.clearRect(0, 0, width, height);
     context.save();
@@ -357,46 +849,147 @@ export class VoiceOrb {
     context.restore();
   }
 
-  private initializeWebGl(gl: WebGLRenderingContext) {
-    const vertex = this.compile(gl.VERTEX_SHADER, VERTEX_SHADER);
-    const fragment = this.compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+  private linkProgram(gl: WebGLRenderingContext, vertex: WebGLShader, fragmentSource: string) {
+    const fragment = this.compile(gl.FRAGMENT_SHADER, fragmentSource);
     const program = gl.createProgram();
-    if (!vertex || !fragment || !program) {
-      this.gl = null;
-      this.context2d = this.effectContext;
-      return;
+    if (!fragment || !program) {
+      if (fragment) gl.deleteShader(fragment);
+      if (program) gl.deleteProgram(program);
+      return null;
     }
     gl.attachShader(program, vertex);
     gl.attachShader(program, fragment);
+    gl.bindAttribLocation(program, 0, "a_unit");
     gl.linkProgram(program);
+    gl.deleteShader(fragment);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      this.gl = null;
+      gl.deleteProgram(program);
+      return null;
+    }
+    return program;
+  }
+
+  private initializeWebGl(gl: WebGLRenderingContext) {
+    let coronaProgram: WebGLProgram | null = null;
+    let blitProgram: WebGLProgram | null = null;
+    let orbProgram: WebGLProgram | null = null;
+    let buffer: WebGLBuffer | null = null;
+    let noiseTexture: WebGLTexture | null = null;
+    let coronaTexture: WebGLTexture | null = null;
+    let coronaFbo: WebGLFramebuffer | null = null;
+
+    const fallbackTo2d = () => {
+      if (coronaFbo) gl.deleteFramebuffer(coronaFbo);
+      if (coronaTexture) gl.deleteTexture(coronaTexture);
+      if (noiseTexture) gl.deleteTexture(noiseTexture);
+      if (buffer) gl.deleteBuffer(buffer);
+      if (orbProgram) gl.deleteProgram(orbProgram);
+      if (blitProgram) gl.deleteProgram(blitProgram);
+      if (coronaProgram) gl.deleteProgram(coronaProgram);
+      this.pipeline = null;
       this.context2d = this.effectContext;
-      return;
-    }
-    const buffer = gl.createBuffer();
+    };
+
+    const vertex = this.compile(gl.VERTEX_SHADER, ORB_DISC_VERTEX_SHADER);
+    if (!vertex) return fallbackTo2d();
+
+    coronaProgram = this.linkProgram(gl, vertex, CORONA_FRAGMENT_SHADER);
+    blitProgram = this.linkProgram(gl, vertex, CORONA_BLIT_FRAGMENT_SHADER);
+    orbProgram = this.linkProgram(gl, vertex, ORB_CORE_FRAGMENT_SHADER);
+    gl.deleteShader(vertex);
+    if (!coronaProgram || !blitProgram || !orbProgram) return fallbackTo2d();
+
+    buffer = gl.createBuffer();
+    if (!buffer) return fallbackTo2d();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, QUAD, gl.STATIC_DRAW);
-    gl.useProgram(program);
-    const position = gl.getAttribLocation(program, "a_position");
-    gl.enableVertexAttribArray(position);
-    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
-    // Single full-screen pass writes straight (non-premultiplied) RGBA directly.
-    this.program = program;
-    for (const name of [
-      "u_resolution",
-      "u_time",
-      "u_audio",
-      "u_cumulativeAudio",
-      "u_micLevel",
-      "u_outputLevel",
-      "u_stateListen",
-      "u_stateThink",
-      "u_stateSpeak",
-    ]) {
-      const location = gl.getUniformLocation(program, name);
-      if (location) this.uniforms.set(name, location);
+    gl.bufferData(gl.ARRAY_BUFFER, DISC_GEOMETRY, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const createLinearTexture = (
+      wrap: number,
+      size: number,
+      pixels: Uint8Array<ArrayBuffer> | null,
+    ) => {
+      const texture = gl.createTexture();
+      if (!texture) return null;
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return texture;
+    };
+
+    gl.activeTexture(gl.TEXTURE0);
+    // Precomputed 128x128 tileable RGBA8 noise texture (GL_LINEAR + GL_REPEAT).
+    noiseTexture = createLinearTexture(
+      gl.REPEAT,
+      VOICE_ORB_NOISE_SIZE,
+      getVoiceOrbNoiseTexturePixels(),
+    );
+    // Compact 128x128 POT premultiplied FBO for the low-frequency corona pass.
+    coronaTexture = createLinearTexture(gl.CLAMP_TO_EDGE, CORONA_FBO_SIZE, null);
+    coronaFbo = gl.createFramebuffer();
+    if (!noiseTexture || !coronaTexture || !coronaFbo) return fallbackTo2d();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, coronaFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, coronaTexture, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return fallbackTo2d();
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // Static GL state configured once.
+    gl.clearColor(0, 0, 0, 0);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    const coronaUniforms: CoronaUniforms = {
+      discTransform: gl.getUniformLocation(coronaProgram, "u_discTransform"),
+      noiseTex: gl.getUniformLocation(coronaProgram, "u_noiseTex"),
+      coronaGeom: gl.getUniformLocation(coronaProgram, "u_coronaGeom"),
+      coronaParams: gl.getUniformLocation(coronaProgram, "u_coronaParams"),
+      coronaDeep: gl.getUniformLocation(coronaProgram, "u_coronaDeep"),
+      coronaMid: gl.getUniformLocation(coronaProgram, "u_coronaMid"),
+    };
+    gl.useProgram(coronaProgram);
+    gl.uniform1i(coronaUniforms.noiseTex, 0);
+
+    const blitUniforms: BlitUniforms = {
+      discTransform: gl.getUniformLocation(blitProgram, "u_discTransform"),
+      coronaTex: gl.getUniformLocation(blitProgram, "u_coronaTex"),
+    };
+    gl.useProgram(blitProgram);
+    gl.uniform1i(blitUniforms.coronaTex, 0);
+
+    const orbUniforms: OrbUniforms = {
+      discTransform: gl.getUniformLocation(orbProgram, "u_discTransform"),
+      invTwoRadius: gl.getUniformLocation(orbProgram, "u_invTwoRadius"),
+      noiseTex: gl.getUniformLocation(orbProgram, "u_noiseTex"),
+      time: gl.getUniformLocation(orbProgram, "u_time"),
+      audio: gl.getUniformLocation(orbProgram, "u_audio"),
+      cumulativeAudio: gl.getUniformLocation(orbProgram, "u_cumulativeAudio"),
+      orbGeom: gl.getUniformLocation(orbProgram, "u_orbGeom"),
+      orbAnim: gl.getUniformLocation(orbProgram, "u_orbAnim"),
+      mainColor: gl.getUniformLocation(orbProgram, "u_mainColor"),
+      lowColor: gl.getUniformLocation(orbProgram, "u_lowColor"),
+      midColor: gl.getUniformLocation(orbProgram, "u_midColor"),
+    };
+    gl.useProgram(orbProgram);
+    gl.uniform1i(orbUniforms.noiseTex, 0);
+
+    this.pipeline = {
+      coronaProgram,
+      blitProgram,
+      orbProgram,
+      coronaUniforms,
+      blitUniforms,
+      orbUniforms,
+      noiseTexture,
+      coronaTexture,
+      coronaFbo,
+    };
   }
 
   private compile(kind: number, source: string) {
@@ -404,11 +997,11 @@ export class VoiceOrb {
     if (!shader || !this.gl) return null;
     this.gl.shaderSource(shader, source);
     this.gl.compileShader(shader);
-    return this.gl.getShaderParameter(shader, this.gl.COMPILE_STATUS) ? shader : null;
-  }
-
-  private uniform1(name: string, value: number) {
-    this.gl!.uniform1f(this.uniforms.get(name)!, value);
+    if (!this.gl.getShaderParameter(shader, this.gl.COMPILE_STATUS)) {
+      this.gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
   }
 
   private renderFallback() {
