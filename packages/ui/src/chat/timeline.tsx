@@ -407,19 +407,18 @@ function Feed({
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
   useEffect(() => {
-    const now = new Date();
-    const currentDay = calendarDayIndex(now);
-    if (currentDay !== dayKey) {
-      setDayKey(currentDay);
-      return;
-    }
-    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-    const timer = setTimeout(
-      () => setDayKey(calendarDayIndex(new Date())),
-      Math.max(1_000, nextMidnight - now.getTime() + 50),
-    );
-    return () => clearTimeout(timer);
-  }, [dayKey]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const now = new Date();
+      setDayKey(calendarDayIndex(now));
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+      timer = setTimeout(schedule, Math.max(1_000, nextMidnight - now.getTime() + 50));
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
 
   useEffect(() => {
     if (revealedRowId && !rows.some((row) => row.id === revealedRowId)) {
@@ -639,7 +638,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       if (hydrated && !previous && isFreshRow(row.createdAt)) {
         enteringIds.set(
           id,
-          setTimeout(() => enteringIds.delete(id), ENTERING_MARK_MS),
+          setTimeout(() => {
+            enteringIds.delete(id);
+            render();
+          }, ENTERING_MARK_MS),
         );
       } else if (hydrated && previous && previous.text !== row.text && !enteringIds.has(id)) {
         const current = updatingIds.get(id);

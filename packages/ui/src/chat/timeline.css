@@ -642,7 +642,7 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   padding-inline-end: 0.25rem;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (any-hover: hover) and (any-pointer: fine) {
   .chat-row:hover .chat-message-meta {
     opacity: 1;
     pointer-events: auto;
