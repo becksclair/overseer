@@ -224,6 +224,7 @@ export type OperatorRuntimeOptions = Omit<
       settings?: VoiceSettings;
       persona: { effectiveLiveInstructions: string; voice: string };
       contextSnapshot: ContextSnapshot;
+      priorDialogueAgeMs?: number;
     }): Promise<{ answerSdp: string; providerSessionId: string }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -245,6 +246,13 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
+    /** The latest silent update about one watched thing; a newer one replaces it. */
+    noteWatch?(input: {
+      voiceSessionId: string;
+      providerSessionId: string;
+      key: string;
+      brief: string;
+    }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
       turnId: string;
@@ -1835,11 +1843,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onDeliver: (event) => {
         const detail = event.title ? `${event.title}: ${event.summary}` : event.summary;
         if (event.delivery === "silent") {
+          // Watches are hers, not one session's, so every call she is on hears of them.
           for (const [voiceSessionId, conn] of openAiConnections) {
             if (conn.state !== "ready") continue;
-            options.openAiRealtime?.addBackground?.({
+            options.openAiRealtime?.noteWatch?.({
               voiceSessionId,
               providerSessionId: conn.providerSessionId,
+              key: `${event.source}:${event.subjectId || event.title || event.kind}`,
               brief: `Watched ${event.source} update (${event.kind}): ${detail}`,
             });
           }
@@ -1873,6 +1883,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               .ingest({
                 eventId: event.eventId,
                 source: "t3",
+                subjectId: event.threadId,
                 kind: event.kind,
                 title: event.title,
                 summary: event.summary,
@@ -2071,6 +2082,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedContextEpoch: binding.contextEpoch,
             };
             const initialContext = ledger.captureContextSnapshot(snapshotRequest).snapshot;
+            // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
+            const newestTurn = initialContext.dialogue[0];
+            const newestAt = newestTurn
+              ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
+              : Number.NaN;
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
             const drained = Promise.withResolvers<void>();
@@ -2104,6 +2120,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   voice: persona.voices.openai,
                 },
                 contextSnapshot: initialContext,
+                ...(Number.isFinite(newestAt)
+                  ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
+                  : {}),
               });
               try {
                 if (creation.abort.signal.aborted)

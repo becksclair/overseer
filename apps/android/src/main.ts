@@ -96,7 +96,11 @@ import { AndroidThreadConnection, type AndroidThread } from "./thread-connection
 import { createCallAudioControls } from "./call-audio.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
-import { LiveSpeakingState, liveAppendEvent } from "@overseer/provider-openai";
+import {
+  LIVE_INTERRUPT_INSTRUCTION,
+  LiveSpeakingState,
+  liveAppendEvent,
+} from "@overseer/provider-openai";
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import { isPointInsideOrb, readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
@@ -2878,8 +2882,7 @@ interruptButton.addEventListener("click", () => {
   if (activeProvider === "gemini") geminiHost?.interrupt();
   else {
     spokenFarewell?.reset();
-    // A Live call has no stop command; an appended instruction cuts the speech short.
-    void sendOpenAiAppend("instructions", "Stop speaking now and listen.").catch(showError);
+    void sendOpenAiAppend("instructions", LIVE_INTERRUPT_INSTRUCTION).catch(showError);
   }
 });
 cancelButton.addEventListener("click", () => {

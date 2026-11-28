@@ -62,6 +62,8 @@ import {
 } from "./gemini-media.ts";
 import {
   createOpenAiEventChannel,
+  LIVE_INTERRUPT_INSTRUCTION,
+  LiveContextMeter,
   LiveSpeakingState,
   liveAppendEvent,
 } from "@overseer/provider-openai";
@@ -222,6 +224,7 @@ let rejectControlReady: ((error: Error) => void) | undefined;
 let lifecycleTask = Promise.resolve();
 let controlCommandTask: Promise<unknown> = Promise.resolve();
 let liveSpeaking: LiveSpeakingState | undefined;
+let liveContext: LiveContextMeter | undefined;
 let farewell: SpokenFarewell | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
@@ -1476,6 +1479,8 @@ window.overseer.gemini.onEvent((raw) => {
   }
 });
 
+const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
+
 function handleRealtime(raw: string) {
   let event: Record<string, unknown>;
   try {
@@ -1497,6 +1502,13 @@ function handleRealtime(raw: string) {
       farewell?.hear("assistant", event.delta, event.end_ms);
   }
   liveSpeaking?.handle(event);
+  const compaction = liveContext?.observe(event);
+  if (compaction) {
+    chatTimeline.append({
+      role: "compaction",
+      text: `Context compacted ${percent(compaction.before)} → ${percent(compaction.after)}`,
+    });
+  }
   if (event.type === "session.closed") closeFarewell();
   if (event.type === "error") {
     const liveError = event.error as { message?: unknown } | undefined;
@@ -1517,8 +1529,7 @@ function interruptSpeech() {
     return;
   }
   if (!eventChannel || eventChannel.channel.readyState !== "open") return;
-  // A Live call has no stop command; an appended instruction cuts the speech short.
-  eventChannel.send(liveAppendEvent("instructions", "Stop speaking now and listen."));
+  eventChannel.send(liveAppendEvent("instructions", LIVE_INTERRUPT_INSTRUCTION));
   setActivity("listening");
 }
 
@@ -1879,6 +1890,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   eventChannel = currentEvents;
   let playbackIsAudible: (() => boolean) | undefined;
   watchForFarewell(() => playbackIsAudible?.() ?? true);
+  liveContext = new LiveContextMeter();
   liveSpeaking = new LiveSpeakingState((speaking) =>
     setActivity(speaking ? "speaking" : "listening"),
   );

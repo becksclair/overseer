@@ -14,7 +14,8 @@ export interface ChatAsset {
 
 export interface ChatTimelineRow {
   id?: string;
-  role: "user" | "assistant" | "activity" | "error";
+  /** `compaction` is a divider: the voice call's context was compacted at this point. */
+  role: "user" | "assistant" | "activity" | "error" | "compaction";
   text: string;
   taskId?: string;
   createdAt?: string;

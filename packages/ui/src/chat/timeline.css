@@ -879,3 +879,29 @@ summary.chat-agent-heading::-webkit-details-marker {
 .chat-github-card-state[data-state="draft"] {
   color: light-dark(#5c6070, #bfc3ce);
 }
+
+.chat-compaction {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding-block: 0.25rem;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.75rem;
+}
+.chat-compaction-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--t3-border);
+  opacity: 0.7;
+}
+.chat-compaction-label {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.chat-compaction-label svg {
+  flex-shrink: 0;
+}
