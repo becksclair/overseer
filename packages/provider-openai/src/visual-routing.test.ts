@@ -970,13 +970,15 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     // Operator work is active -> nudge must still be held back.
     expect(socket.sent.some((m) => String(m.content ?? "").includes("PR #42"))).toBe(false);
 
-    // Finish operator work -> once quiet beat elapses, nudge fires with delegation_id: null.
+    // Finish operator work -> quiet window restarts so nudge does NOT fire immediately on top of task result.
     await gateway.sendFunctionOutput({
       voiceSessionId: "sess-nudge",
       providerSessionId: "live_nudge_1",
       providerCallId: "del_nudge_work",
       output: { status: "completed", summary: "All green." },
     });
+    await Bun.sleep(5);
+    expect(socket.sent.some((m) => String(m.content ?? "").includes("PR #42"))).toBe(false);
     await Bun.sleep(60);
     const nudge = socket.sent.find(
       (m) => m.type === "session.commentary.append" && String(m.content ?? "").includes("PR #42"),

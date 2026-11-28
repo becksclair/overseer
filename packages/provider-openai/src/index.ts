@@ -1320,7 +1320,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     const state = call.visualTurnsById.get(input.turnId);
-    if (!state || state.cleared || state.answered) return false;
+    if (!state || state.cleared || state.answered || state.failed) return false;
     state.snapshotGeneration = input.generation;
     return true;
   }
@@ -1610,6 +1610,8 @@ export class OpenAiLiveGateway {
     if (work.timer) clearTimeout(work.timer);
     call.work = undefined;
     for (const folded of work.folded) this.append(call, "thinking", folded, FOLDED);
+    // Restart the quiet window before releasing post-work nudges so they never collide with the spoken task result.
+    call.lastTranscriptAt = Date.now();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
@@ -1645,6 +1647,7 @@ export class OpenAiLiveGateway {
           ),
         }),
       );
+      if (kind === "commentary") call.lastTranscriptAt = Date.now();
       return true;
     } catch (error) {
       this.opts.onError?.(error);
