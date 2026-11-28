@@ -291,10 +291,8 @@ function ReportComposer({
             </div>
           </div>
           <p>
-            {sessionId
-              ? "Sends this conversation and your images to T3."
-              : "Sends your request and images to T3."}{" "}
-            T3 files a GitHub issue and can merge and release verified changes.
+            Files a GitHub issue for an automated fix.
+            {sessionId && " Shares this conversation with T3."}
           </p>
           {modelNotice && !choice && <p role="status">{modelNotice}</p>}
         </form>
