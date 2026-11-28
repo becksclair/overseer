@@ -1156,6 +1156,8 @@ describe("local context at call startup", () => {
       expect(unreadPrompt?.kind).toBe("prompt");
       if (unreadPrompt?.kind !== "prompt") throw new Error("Missing startup unread prompt");
       expect(unreadPrompt.text).toContain("whatsapp_get_unread_messages");
+      expect(unreadPrompt.text).toContain("unaddressed missed calls");
+      expect(unreadPrompt.text).toContain("(WhatsApp missed call)");
       expect(unreadPrompt.text).toContain("(WhatsApp voice note)");
       expect(unreadPrompt.text).toContain("(WhatsApp voice note, pending)");
       expect(unreadPrompt.text).toContain("(WhatsApp voice note, partial)");
@@ -1163,13 +1165,19 @@ describe("local context at call startup", () => {
       operatorReply(
         worker,
         "unread-result",
-        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+        [
+          "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+          "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
+        ].join("\n"),
       );
       operatorFinish(worker, "unread-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
       expect(gateway.backgrounds[0]!.brief).toContain(
         "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+      );
+      expect(gateway.backgrounds[0]!.brief).toContain(
+        "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
       );
       expect(gateway.outputs).toHaveLength(0);
 
@@ -1188,6 +1196,7 @@ describe("local context at call startup", () => {
       expect(delegated.text).toContain(
         "asked whether dinner is still at 8pm (WhatsApp voice note)",
       );
+      expect(delegated.text).toContain("Mom (1 missed voice call, 14:35) (WhatsApp missed call)");
     } finally {
       await fixture.close();
     }
