@@ -98,6 +98,8 @@ export async function main(): Promise<void> {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
     },
+    snapshotConnectionEpoch: (voiceSessionId) =>
+      ledger.currentSessionConnection(voiceSessionId)?.connectionEpoch,
     canInspectScreen: (voiceSessionId) =>
       voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),

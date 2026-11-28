@@ -322,12 +322,17 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       preserveArm?: boolean;
       minClientGeneration?: number;
     }> = [];
+    const bound: string[] = [];
     const service = createControlService({
       port: 0,
       snapshots,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
       onSnapshotArmed: (meta) => armed.push(meta.window.title),
+      onSnapshotTurnBound: (_sessionId, turnId) => {
+        bound.push(turnId);
+        return turnId === "accepted";
+      },
       onSnapshotCleared: (sessionId, opts) => cleared.push({ sessionId, ...opts }),
     });
     const baseUrl = `http://127.0.0.1:${service.port}`;
@@ -516,6 +521,38 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect((await uploadCapture(2)).status).toBe(201);
       expect((await uploadCapture(1)).status).toBe(409);
       expect(snapshots.latest(sessionId)?.window.title).toBe("Capture 2");
+      const uploadForTurn = (visualTurnId: string, pngBase64: string) =>
+        fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer admin-secret",
+            "Content-Type": "application/json",
+            "x-client-id": "desk-gen",
+            "x-connection-epoch": String(connectionEpoch),
+            "x-snapshot-generation": "5",
+          },
+          body: JSON.stringify({
+            arm: false,
+            visualTurnId,
+            pngBase64,
+            imageWidth: 320,
+            imageHeight: 200,
+            window: { id: 5, title: "Voice capture", ownerName: "App", pid: 40 },
+          }),
+        });
+      const clearsBeforeTurnUploads = cleared.length;
+      expect((await uploadForTurn("accepted", "not-a-png")).status).toBe(400);
+      expect(bound).toEqual([]);
+      expect((await uploadForTurn("expired", VALID_PNG.toString("base64"))).status).toBe(409);
+      expect(bound).toEqual(["expired"]);
+      expect(cleared).toHaveLength(clearsBeforeTurnUploads);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture 2");
+      expect((await uploadForTurn("accepted", VALID_PNG.toString("base64"))).status).toBe(201);
+      expect(bound).toEqual(["expired", "accepted"]);
+      expect(cleared).toHaveLength(clearsBeforeTurnUploads + 1);
+      expect(snapshots.list(sessionId).map((entry) => entry.window.title)).toEqual([
+        "Voice capture",
+      ]);
       ws.close();
     } finally {
       await service.close();
@@ -592,7 +629,10 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
         text: "highlighted compiler error",
         appName: "Code",
       });
-      expect(receivedActions).toHaveLength(2);
+      expect(receivedActions.map((message) => message.action)).toEqual([
+        { kind: "capture_window_snapshot", allowMessaging: false },
+        { kind: "read_selection" },
+      ]);
 
       // Resuming on a newer desktop connection without snapshot capability disables capability
       // and prevents dispatching to the superseded socket.
