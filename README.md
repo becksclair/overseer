@@ -92,6 +92,8 @@ The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issu
 
 The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
 
+For project work, the operator follows the caller’s explicit thread choice. Otherwise it checks recent activity in the target project and continues an existing top-level thread when the same unfinished task is still current. New work, stale context, or an unclear match calls for a fresh thread. Overseer instructs the operator to launch new threads with the saved T3 coding model and reasoning effort and check the receipt before sending the task. Supporting research subagents may use their own model and effort.
+
 ### Workflow learning
 
 Ask Kate to learn a workflow after using it in an eligible task. The foreground operator can also

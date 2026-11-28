@@ -481,6 +481,12 @@ describe("T3Operator.dispatch", () => {
       delivery: "queue",
     });
     const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    expect(sends[0]!.args.message).toContain("t3_thread_list in that project");
+    expect(sends[0]!.args.message).toContain("t3_thread_read to check the latest work");
+    expect(sends[0]!.args.message).toContain(".defaultModelSelection");
+    expect(sends[0]!.args.message).toContain("modelSelection to t3_thread_launch");
+    expect(sends[0]!.args.message).toContain("Supporting subagents");
+    expect(sends[2]!.args.message).not.toContain("t3_thread_launch");
     expect(sends[0]!.args.message).toContain(".agents/skills/kate-learn/SKILL.md");
     expect(sends[0]!.args.message).toEndWith(`${deviceContext}\n\ndo it`);
     expect(sends[1]!.args.message).toBe(`${deviceContext}\n\nalso`);

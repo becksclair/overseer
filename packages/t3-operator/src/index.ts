@@ -681,6 +681,7 @@ export class T3Operator implements OperatorContract {
           // Also reach resumed threads and providers without native skill discovery.
           const foreground = action.delivery === undefined;
           const text = [
+            foreground && PROJECT_WORK_INSTRUCTIONS,
             foreground && displayInstructions(this.target.threadId),
             action.ingestionPolicy === "eligible"
               ? foreground && OPERATOR_SKILL_INSTRUCTIONS
@@ -1223,6 +1224,15 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener("abort", done, { once: true });
   });
 }
+
+const PROJECT_WORK_INSTRUCTIONS = [
+  "For project work, resolve the target projectId with t3_project_list. Honor an explicit request to start fresh or use a particular thread.",
+  "Otherwise, use t3_thread_list in that project to find plausible top-level threads. Use t3_thread_read to check the latest work before reusing one. Continue there with t3_thread_send if the request picks up the same unfinished task and its next step still applies. Judge freshness from the work itself: an idle thread can still be current, and a recent thread about the same connector can be unrelated.",
+  "Start a new top-level thread in the target project when the work is new, the prior plan is finished or superseded, or there is no clear match.",
+  "Immediately before launch, read the saved coding selection with jq -ec '.defaultModelSelection // empty' \"${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json\".",
+  "Pass the entire selection as modelSelection to t3_thread_launch with the target projectId. Omitting it inherits the operator model. Launch idle and compare the returned project, provider instance, model and options (including reasoning effort) against the request before sending the work with t3_thread_send. If the default is unavailable or the receipt differs, report the blocker.",
+  "Supporting subagents for research and other bounded tasks may use their own model and reasoning effort.",
+].join(" ");
 
 const OPERATOR_SKILL_INSTRUCTIONS =
   "This task is eligible for workflow learning. Use matching workflows from the operator project's .agents/skills/ directory. When asked to learn a workflow or after verifying a reusable workaround or correction, follow .agents/skills/kate-learn/SKILL.md to create or update the skill proactively. Use only evidence from tasks explicitly marked eligible. Omit earlier excluded tasks, their results, transcript tails, and background material.";
