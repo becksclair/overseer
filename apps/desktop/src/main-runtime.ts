@@ -22,6 +22,7 @@ import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
 import { getMacLocation } from "./mac-location.ts";
 import {
+  captureMacRegionSnapshot,
   captureMacWindowSnapshot,
   parsePolicyFromEnv,
   readMacSelectedText,
@@ -96,6 +97,7 @@ const macMapHost = {
 };
 // Browsing history disconnects the control socket after replay. Its media stays readable.
 let displayedSessionId;
+let activeRegionCaptureHandler;
 const geminiContextStage = new GeminiContextSnapshotStage();
 
 function settlePending(record, result) {
@@ -548,7 +550,10 @@ function createWindow() {
       autoHideMs,
     );
   };
-  const triggerGestureSnapshot = async () => {
+  let regionCaptureInFlight = false;
+  const triggerGestureCapture = async (mode) => {
+    if (mode === "region" && regionCaptureInFlight)
+      return { available: false, reason: "region capture is already in progress" };
     const record = controlSockets.get(ownerWebContentsId);
     if (!record?.identity) {
       showSnapshotFailure("Start a voice session first", 3_500);
@@ -558,19 +563,34 @@ function createWindow() {
     const startGen = snapshotGeneration;
     const captureSequence = nextCapture();
     latestGestureSequence = captureSequence;
-    const captured = await captureMacWindowSnapshot({
-      bundleRoot,
-      excludePid: process.pid,
-      allowMessaging: true,
-      policy: parsePolicyFromEnv(process.env),
-    });
+    if (mode === "region") regionCaptureInFlight = true;
+    let captured;
+    try {
+      captured =
+        mode === "region"
+          ? await captureMacRegionSnapshot({
+              bundleRoot,
+              excludePid: process.pid,
+              allowMessaging: true,
+              policy: parsePolicyFromEnv(process.env),
+            })
+          : await captureMacWindowSnapshot({
+              bundleRoot,
+              excludePid: process.pid,
+              allowMessaging: true,
+              policy: parsePolicyFromEnv(process.env),
+            });
+    } finally {
+      if (mode === "region") regionCaptureInFlight = false;
+    }
     if (snapshotGeneration !== startGen) {
       return { available: false, reason: "snapshot cleared during capture" };
     }
     if (captureSequence !== latestGestureSequence)
       return { available: false, reason: "superseded by a newer capture" };
     if (captured.status !== "captured") {
-      if (captureSequence >= displayedCaptureSequence) showSnapshotFailure(captured.message, 4_500);
+      if (captured.reason !== "cancelled" && captureSequence >= displayedCaptureSequence)
+        showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
     }
     const current = controlSockets.get(ownerWebContentsId);
@@ -618,6 +638,13 @@ function createWindow() {
     displayCapture(captureSequence, captured.window.ownerName);
     return { available: true };
   };
+  const triggerGestureSnapshot = () => triggerGestureCapture("window");
+  const triggerGestureRegionSnapshot = () => triggerGestureCapture("region");
+  activeRegionCaptureHandler = triggerGestureRegionSnapshot;
+  window.once("closed", () => {
+    if (activeRegionCaptureHandler === triggerGestureRegionSnapshot)
+      activeRegionCaptureHandler = undefined;
+  });
   const clearActiveSnapshot = async () => {
     const clearGen = ++snapshotGeneration;
     const uiBeforeClear = snapshotUiVersion;
@@ -654,6 +681,7 @@ function createWindow() {
     sourceRoot,
     developmentUrl: developmentRendererPage("bubble.html"),
     onSnapshotCapture: triggerGestureSnapshot,
+    onRegionSnapshotCapture: triggerGestureRegionSnapshot,
     onSnapshotClear: clearActiveSnapshot,
     onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
@@ -675,6 +703,16 @@ function createWindow() {
       });
     } catch {
       // Shortcut collision is non-fatal; bubble Snap button and tray menu remain available.
+    }
+  }
+  const regionShortcut = process.env.OVERSEER_REGION_SHORTCUT || "CommandOrControl+Alt+Shift+R";
+  if (process.platform === "darwin" && regionShortcut !== "off") {
+    try {
+      globalShortcut.register(regionShortcut, () => {
+        void triggerGestureRegionSnapshot();
+      });
+    } catch {
+      // Shortcut collision is non-fatal; tray menu remains available.
     }
   }
   app.once("will-quit", () => {
@@ -1255,6 +1293,12 @@ ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
   );
 });
 
+ipcMain.handle("snapshot-capture-region", () =>
+  activeRegionCaptureHandler
+    ? activeRegionCaptureHandler()
+    : { available: false, reason: "Desktop window is unavailable" },
+);
+
 ipcMain.handle("t3-threads-list", () => controlHttpRequest("/v1/t3/threads"));
 ipcMain.handle("t3-watches-list", () => controlHttpRequest("/v1/t3/watches"));
 ipcMain.handle("t3-watches-add", (_event, input) => {
@@ -1275,6 +1319,80 @@ ipcMain.handle("t3-watches-remove", (_event, threadId) => {
   return controlHttpRequest(`/v1/t3/watches/${encodeURIComponent(threadId.trim())}`, {
     method: "DELETE",
   });
+});
+
+ipcMain.handle("watch-rules-list", () => controlHttpRequest("/v1/watch-rules"));
+ipcMain.handle("watch-rules-add", (_event, input) => {
+  if (!input || typeof input !== "object")
+    return { available: false, reason: "Watch rule payload is required" };
+  return controlHttpRequest("/v1/watch-rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+});
+ipcMain.handle("watch-rules-remove", (_event, ruleId) => {
+  if (typeof ruleId !== "string" || !ruleId.trim())
+    return { available: false, reason: "ruleId is required" };
+  return controlHttpRequest(`/v1/watch-rules/${encodeURIComponent(ruleId.trim())}`, {
+    method: "DELETE",
+  });
+});
+ipcMain.handle("watch-rules-clear-unread", () =>
+  controlHttpRequest("/v1/watch-rules/unread", { method: "DELETE" }),
+);
+ipcMain.handle("bookmarks-list", (event) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity) return { available: false, reason: "Control session is not ready" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/bookmarks`,
+  );
+});
+ipcMain.handle("bookmarks-save", (event, input) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity || !input || typeof input !== "object")
+    return { available: false, reason: "Control session and bookmark payload are required" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/bookmarks`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+      body: JSON.stringify(input),
+    },
+  );
+});
+ipcMain.handle("bookmarks-remove", (event, bookmarkId) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity || typeof bookmarkId !== "string" || !bookmarkId.trim())
+    return { available: false, reason: "Control session and bookmarkId are required" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/bookmarks/${encodeURIComponent(bookmarkId.trim())}`,
+    {
+      method: "DELETE",
+      headers: {
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+    },
+  );
+});
+ipcMain.handle("bookmarks-clear", (event) => {
+  const record = controlSockets.get(event.sender.id);
+  if (!record?.identity) return { available: false, reason: "Control session is not ready" };
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/bookmarks`,
+    {
+      method: "DELETE",
+      headers: {
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+      },
+    },
+  );
 });
 
 ipcMain.handle("gemini-start", async (event, identity) => {

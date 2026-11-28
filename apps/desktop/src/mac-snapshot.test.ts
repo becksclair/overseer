@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   domainMatchesDenied,
+  evaluateRegionEligibility,
   evaluateSnapshotEligibility,
   selectFocusSafeWindow,
 } from "./mac-snapshot.ts";
@@ -104,5 +105,77 @@ describe("mac-snapshot policy and focus safety", () => {
     expect(selectFocusSafeWindow(zOrder, 999)?.id).toBe(2);
     expect(selectFocusSafeWindow(zOrder, 999, 600)?.id).toBe(3);
     expect(selectFocusSafeWindow([{ id: 1, pid: 999 }], 999)).toBeUndefined();
+  });
+
+  test("region capture checks EVERY overlapping window against denylists and browser TOCTOU (Phase 3)", () => {
+    const region = { x: 100, y: 100, width: 400, height: 300 };
+    const policy = { deniedDomains: ["bank.example.com"] };
+
+    // Non-overlapping 1Password window does NOT block an unrelated clean region.
+    const clean = evaluateRegionEligibility(
+      region,
+      [
+        {
+          pid: 100,
+          bundleId: "com.1password.1password",
+          ownerName: "1Password",
+          title: "Vault",
+          bounds: { x: 900, y: 900, width: 300, height: 300 },
+        },
+        {
+          pid: 200,
+          bundleId: "dev.zed.Zed",
+          ownerName: "Zed",
+          title: "runtime.ts",
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+        },
+      ],
+      { excludePid: 999, allowMessaging: true, policy },
+    );
+    expect(clean.allowed).toBe(true);
+
+    // Overlapping 1Password window blocks the region fail-closed even underneath another app.
+    const overlapVault = evaluateRegionEligibility(
+      region,
+      [
+        {
+          pid: 200,
+          bundleId: "dev.zed.Zed",
+          ownerName: "Zed",
+          title: "runtime.ts",
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+        },
+        {
+          pid: 100,
+          bundleId: "com.1password.1password",
+          ownerName: "1Password",
+          title: "Vault",
+          bounds: { x: 450, y: 350, width: 300, height: 300 },
+        },
+      ],
+      { excludePid: 999, allowMessaging: true, policy },
+    );
+    expect(overlapVault.allowed).toBe(false);
+    if (!overlapVault.allowed) expect(overlapVault.reason).toBe("denied_app");
+
+    // Overlapping browser switching to a denied domain during capture fails closed (TOCTOU).
+    const overlapBrowserToctou = evaluateRegionEligibility(
+      region,
+      [
+        {
+          pid: 300,
+          bundleId: "com.brave.Browser",
+          ownerName: "Brave Browser",
+          title: "Docs",
+          bounds: { x: 50, y: 50, width: 600, height: 500 },
+          preCaptureOriginHost: "docs.example.org",
+          postCaptureOriginHost: "bank.example.com",
+        },
+      ],
+      { excludePid: 999, allowMessaging: true, policy },
+    );
+    expect(overlapBrowserToctou.allowed).toBe(false);
+    if (!overlapBrowserToctou.allowed)
+      expect(overlapBrowserToctou.reason).toBe("origin_changed_during_capture");
   });
 });

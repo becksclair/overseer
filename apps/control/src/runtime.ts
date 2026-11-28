@@ -33,6 +33,8 @@ import { idleAbortEventId, localMediaLinks, T3McpError } from "@overseer/t3-oper
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
+import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import {
   fetchLocalWeather,
@@ -266,9 +268,17 @@ export type OperatorRuntimeOptions = Omit<
       turnId: string;
       summary: string;
     }): boolean;
+    enqueueIdleNudge?(input: {
+      voiceSessionId: string;
+      providerSessionId?: string;
+      content: string;
+    }): boolean;
   };
   visionLane?: ReturnType<typeof createVisionLane>;
   snapshots?: SnapshotStore;
+  watchRules?: WatchRulesBroker;
+  triageWatchEvent?: AmbiguousEventTriager;
+  bookmarks?: PlaceBookmarkStore;
   /** Judges whether an operator reply covers the request; a partial one is sent back once. */
   judgeReply?: ReplyJudge;
   /** Matches a spoken answer to the choices of an operator question. */
@@ -957,6 +967,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         sessionOperators.set(command.sessionId, operator);
         snapshots.clear(command.sessionId);
         clearVisualContext(command.sessionId);
+        bookmarks.clear(command.sessionId);
         committed = true;
       },
       async rollback() {
@@ -1061,6 +1072,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       openAiConnections.delete(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
+      snapshots.clear(sessionId);
+      bookmarks.clear(sessionId);
       closeQuietLane(sessionId);
     }
     return committed;
@@ -1812,6 +1825,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : {}),
     });
   };
+  const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
+  const watchRules: WatchRulesBroker =
+    options.watchRules ??
+    new WatchRulesBroker({
+      readOnlyConnectorLaneAvailable: Boolean(options.backgroundInstance),
+      triageAmbiguous: options.triageWatchEvent,
+      onError: (error) => options.onError?.(error),
+      onDeliver: (event) => {
+        const detail = event.title ? `${event.title}: ${event.summary}` : event.summary;
+        if (event.delivery === "silent") {
+          for (const [voiceSessionId, conn] of openAiConnections) {
+            if (conn.state !== "ready") continue;
+            options.openAiRealtime?.addBackground?.({
+              voiceSessionId,
+              providerSessionId: conn.providerSessionId,
+              brief: `Watched ${event.source} update (${event.kind}): ${detail}`,
+            });
+          }
+          return;
+        }
+        if (event.delivery === "nudge") {
+          let queuedOnCall = false;
+          for (const [voiceSessionId, conn] of openAiConnections) {
+            if (conn.state !== "ready") continue;
+            if (
+              options.openAiRealtime?.enqueueIdleNudge?.({
+                voiceSessionId,
+                providerSessionId: conn.providerSessionId,
+                content: detail,
+              })
+            )
+              queuedOnCall = true;
+          }
+          if (!queuedOnCall) watchRules.recordUnread(event);
+        }
+      },
+    });
   const t3Inspector = options.operators.readOnlyInspector?.();
   const t3Watcher =
     options.t3Watcher ??
@@ -1819,14 +1869,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? new T3ThreadWatcher({
           inspector: t3Inspector,
           onEvent: (event) => {
-            for (const [voiceSessionId, conn] of openAiConnections) {
-              if (conn.state !== "ready") continue;
-              options.openAiRealtime?.addBackground?.({
-                voiceSessionId,
-                providerSessionId: conn.providerSessionId,
-                brief: `Watched T3 thread update: ${event.summary}`,
-              });
-            }
+            void watchRules
+              .ingest({
+                eventId: event.eventId,
+                source: "t3",
+                kind: event.kind,
+                title: event.title,
+                summary: event.summary,
+                observedAt: event.observedAt,
+              })
+              .catch((error) => options.onError?.(error));
           },
           onError: (error) => options.onError?.(error),
         })
@@ -1938,6 +1990,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       snapshots,
+      watchRules,
+      bookmarks,
       ...(t3Watcher ? { t3Watcher } : {}),
       handoffSnapshotToT3,
       onSnapshotTurnBound: (sessionId, turnId, generation) =>

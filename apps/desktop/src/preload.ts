@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld("overseer", {
     },
   },
   snapshots: {
+    captureRegion: () => ipcRenderer.invoke("snapshot-capture-region"),
     handoffToT3: (input: { instruction: string; snapshotId?: string; diagnosis?: string }) =>
       ipcRenderer.invoke("snapshot-handoff-to-t3", input),
   },
@@ -97,6 +98,30 @@ contextBridge.exposeInMainWorld("overseer", {
     add: (input: { threadId: string; label?: string }) =>
       ipcRenderer.invoke("t3-watches-add", input),
     remove: (threadId: string) => ipcRenderer.invoke("t3-watches-remove", threadId),
+  },
+  watchRules: {
+    list: () => ipcRenderer.invoke("watch-rules-list"),
+    add: (input: {
+      name: string;
+      source?: "t3" | "build" | "connector" | "any";
+      kinds?: readonly string[];
+      containsText?: string;
+      action: "nudge" | "silent" | "badge";
+    }) => ipcRenderer.invoke("watch-rules-add", input),
+    remove: (ruleId: string) => ipcRenderer.invoke("watch-rules-remove", ruleId),
+    clearUnread: () => ipcRenderer.invoke("watch-rules-clear-unread"),
+  },
+  bookmarks: {
+    list: () => ipcRenderer.invoke("bookmarks-list"),
+    save: (input: {
+      decisionSummary: string;
+      appName?: string;
+      windowTitle?: string;
+      t3ThreadId?: string;
+      t3ThreadTitle?: string;
+    }) => ipcRenderer.invoke("bookmarks-save", input),
+    remove: (bookmarkId: string) => ipcRenderer.invoke("bookmarks-remove", bookmarkId),
+    clear: () => ipcRenderer.invoke("bookmarks-clear"),
   },
   control: {
     connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),

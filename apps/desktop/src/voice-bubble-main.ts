@@ -35,6 +35,7 @@ export function installVoiceBubble(options: {
   sourceRoot: string;
   developmentUrl?: string;
   onSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
+  onRegionSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onSnapshotClear?: () => Promise<{ available: boolean; reason?: string }>;
   onBubbleExit?: () => void;
   onOwnerDestroyed(): void;
@@ -159,6 +160,12 @@ export function installVoiceBubble(options: {
         label: "Capture window snapshot",
         click: () => {
           void options.onSnapshotCapture?.();
+        },
+      },
+      {
+        label: "Capture region snapshot",
+        click: () => {
+          void options.onRegionSnapshotCapture?.();
         },
       },
       {

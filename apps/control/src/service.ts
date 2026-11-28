@@ -20,6 +20,8 @@ import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
+import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -161,6 +163,8 @@ export type ControlServiceOptions = {
     options?: { preserveArm?: boolean; minClientGeneration?: number },
   ) => void;
   t3Watcher?: T3ThreadWatcher;
+  watchRules?: WatchRulesBroker;
+  bookmarks?: PlaceBookmarkStore;
   handoffSnapshotToT3?: (input: {
     sessionId: string;
     clientId: string;
@@ -454,6 +458,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshotFence.set(sessionId, fresh);
     return fresh;
   };
+  const watchRules = options.watchRules ?? new WatchRulesBroker();
+  const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
@@ -1104,6 +1110,185 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      if (url.pathname === "/v1/watch-rules/unread" && request.method === "DELETE") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        watchRules.clearUnread();
+        return json({ ok: true });
+      }
+      const watchRuleMatch = url.pathname.match(/^\/v1\/watch-rules(?:\/([^/]+))?$/);
+      if (watchRuleMatch) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        try {
+          if (request.method === "GET" && !watchRuleMatch[1]) {
+            return json({ rules: watchRules.listRules(), unread: watchRules.unreadBadges() });
+          }
+          if (request.method === "POST" && !watchRuleMatch[1]) {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            const rule = watchRules.addRule({
+              name: typeof body.name === "string" ? body.name : "",
+              source:
+                typeof body.source === "string"
+                  ? (body.source as Parameters<WatchRulesBroker["addRule"]>[0]["source"])
+                  : "any",
+              ...(Array.isArray(body.kinds)
+                ? { kinds: body.kinds.filter((item): item is string => typeof item === "string") }
+                : {}),
+              ...(typeof body.containsText === "string" ? { containsText: body.containsText } : {}),
+              action:
+                typeof body.action === "string"
+                  ? (body.action as Parameters<WatchRulesBroker["addRule"]>[0]["action"])
+                  : "badge",
+            });
+            return json({ rule }, 201);
+          }
+          if (request.method === "DELETE" && watchRuleMatch[1]) {
+            const removed = watchRules.removeRule(decodeURIComponent(watchRuleMatch[1]));
+            return json({ ok: true, removed });
+          }
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      if (url.pathname === "/v1/watch-events" && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        try {
+          const body = JSON.parse(await readBoundedRequestBody(request, 16_384)) as Record<
+            string,
+            unknown
+          >;
+          const source = body.source;
+          if (source !== "t3" && source !== "build" && source !== "connector")
+            throw new Error("source must be t3, build, or connector");
+          const event = await watchRules.ingest({
+            ...(typeof body.eventId === "string" ? { eventId: body.eventId } : {}),
+            source,
+            kind: typeof body.kind === "string" ? body.kind : "",
+            title: typeof body.title === "string" ? body.title : "",
+            summary: typeof body.summary === "string" ? body.summary : "",
+            ...(typeof body.observedAt === "string" ? { observedAt: body.observedAt } : {}),
+          });
+          if (!event) return json({ duplicate: true }, 200);
+          return json({ event, duplicate: false }, 201);
+        } catch (error) {
+          const message = safeMessage(error);
+          return errorResponse(
+            message.includes("fail closed") ? "forbidden" : "invalid_request",
+            message,
+            message.includes("fail closed") ? 403 : 400,
+          );
+        }
+      }
+      const bookmarkMatch = url.pathname.match(
+        /^\/v1\/sessions\/([^/]+)\/bookmarks(?:\/([^/]+))?$/,
+      );
+      if (bookmarkMatch) {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(bookmarkMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        if (request.method === "GET" && !bookmarkMatch[2]) {
+          if (authenticated.kind === "device") {
+            try {
+              ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+            } catch (error) {
+              return errorResponse("forbidden", safeMessage(error), 403);
+            }
+          }
+          const list = bookmarks.list(sessionId);
+          const latest = bookmarks.latest(sessionId);
+          return json({
+            bookmarks: list,
+            latest: latest ?? null,
+            recall: latest ? formatPlaceRecall(latest) : null,
+          });
+        }
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        const isLiveDesktop = () => {
+          const currentSession = ledger.currentSessionConnection(sessionId);
+          if (
+            !currentSession ||
+            currentSession.connectionEpoch !== epoch ||
+            currentSession.owner !== "desktop"
+          )
+            return false;
+          return [...clients.values()].some(
+            (data) =>
+              data.clientId === clientId &&
+              data.sessionId === sessionId &&
+              data.epoch === epoch &&
+              data.owner === "desktop" &&
+              data.principal.kind === "admin",
+          );
+        };
+        if (!isLiveDesktop())
+          return errorResponse(
+            "forbidden",
+            "Bookmark fence is not an active desktop connection",
+            403,
+          );
+        if (request.method === "POST" && !bookmarkMatch[2]) {
+          try {
+            const body = JSON.parse(await readBoundedRequestBody(request, 16_384)) as Record<
+              string,
+              unknown
+            >;
+            if (!isLiveDesktop())
+              return errorResponse(
+                "forbidden",
+                "Bookmark fence is no longer an active desktop connection",
+                403,
+              );
+            const latestSnap = snapshots.latest(sessionId);
+            const bookmark = bookmarks.save({
+              sessionId,
+              appName:
+                typeof body.appName === "string" ? body.appName : latestSnap?.window.ownerName,
+              windowTitle:
+                typeof body.windowTitle === "string" ? body.windowTitle : latestSnap?.window.title,
+              ...(typeof body.t3ThreadId === "string" ? { t3ThreadId: body.t3ThreadId } : {}),
+              ...(typeof body.t3ThreadTitle === "string"
+                ? { t3ThreadTitle: body.t3ThreadTitle }
+                : {}),
+              decisionSummary: typeof body.decisionSummary === "string" ? body.decisionSummary : "",
+            });
+            return json({ bookmark, recall: formatPlaceRecall(bookmark) }, 201);
+          } catch (error) {
+            return errorResponse("invalid_request", safeMessage(error), 400);
+          }
+        }
+        if (request.method === "DELETE") {
+          if (bookmarkMatch[2]) {
+            let bookmarkId: string;
+            try {
+              bookmarkId = decodeURIComponent(bookmarkMatch[2]);
+            } catch {
+              return errorResponse("invalid_request", "Invalid bookmark ID", 400);
+            }
+            const removed = bookmarks.remove(sessionId, bookmarkId);
+            return json({ ok: true, removed });
+          }
+          bookmarks.clear(sessionId);
+          return json({ ok: true });
         }
       }
       if (url.pathname === "/v1/android/enrollment-tickets" && request.method === "POST") {
@@ -1891,6 +2076,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     publish,
     attachments,
     snapshots,
+    watchRules,
+    bookmarks,
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
       if (!current || current.owner !== "desktop") return false;
@@ -2059,6 +2246,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.t3Watcher?.stop();
       snapshots.clearAll();
       snapshotFence.clear();
+      bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
       if (ownsLedger) ledger.close();

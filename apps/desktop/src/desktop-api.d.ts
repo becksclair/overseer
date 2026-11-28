@@ -114,6 +114,7 @@ interface Window {
       onUpdate(listener: (update: AttachmentUploadUpdate) => void): () => void;
     };
     snapshots: {
+      captureRegion(): Promise<Availability>;
       handoffToT3(input: {
         instruction: string;
         snapshotId?: string;
@@ -125,6 +126,30 @@ interface Window {
       list(): Promise<SettingsResponse>;
       add(input: { threadId: string; label?: string }): Promise<SettingsResponse>;
       remove(threadId: string): Promise<SettingsResponse>;
+    };
+    watchRules: {
+      list(): Promise<SettingsResponse>;
+      add(input: {
+        name: string;
+        source?: "t3" | "build" | "connector" | "any";
+        kinds?: readonly string[];
+        containsText?: string;
+        action: "nudge" | "silent" | "badge";
+      }): Promise<SettingsResponse>;
+      remove(ruleId: string): Promise<SettingsResponse>;
+      clearUnread(): Promise<SettingsResponse>;
+    };
+    bookmarks: {
+      list(): Promise<SettingsResponse>;
+      save(input: {
+        decisionSummary: string;
+        appName?: string;
+        windowTitle?: string;
+        t3ThreadId?: string;
+        t3ThreadTitle?: string;
+      }): Promise<SettingsResponse>;
+      remove(bookmarkId: string): Promise<SettingsResponse>;
+      clear(): Promise<SettingsResponse>;
     };
     control: {
       connect(bootstrap: ControlBootstrap): Promise<Availability>;
