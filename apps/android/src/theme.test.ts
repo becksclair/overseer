@@ -73,4 +73,46 @@ describe("Android T3 Chat theme", () => {
       'rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed")',
     );
   });
+
+  test("keeps the Android splash screen static, high-resolution, and unified dark across themes", async () => {
+    const resRoot = new URL("../android/app/src/main/res/", import.meta.url);
+    const styles = await Bun.file(new URL("values/styles.xml", resRoot)).text();
+    const launchWindow = await Bun.file(new URL("drawable/launch_window.xml", resRoot)).text();
+
+    expect(await Bun.file(new URL("values-night/styles.xml", resRoot)).exists()).toBe(false);
+    expect(styles).toContain(
+      '<item name="windowSplashScreenBackground">@color/overseer_splash_bg</item>',
+    );
+    expect(styles).toContain(
+      '<item name="windowSplashScreenAnimatedIcon">@drawable/launch_orb</item>',
+    );
+    expect(styles).toContain('<item name="android:windowLightStatusBar">false</item>');
+    expect(styles).toContain(
+      '<item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>',
+    );
+    expect(styles).not.toContain("windowSplashScreenBrandingImage");
+    expect(styles).not.toContain("launch_orbit_motion");
+
+    expect(launchWindow).toContain('android:src="@drawable/launch_stars"');
+    expect(launchWindow).toContain('android:drawable="@drawable/launch_aurora"');
+    expect(launchWindow).toContain('android:drawable="@drawable/launch_orb"');
+    expect(launchWindow).toContain('android:drawable="@drawable/launch_wordmark"');
+    expect(launchWindow).not.toContain("<animated-image");
+
+    // Verify all splash WebP drawables are static (non-animated) so cold launch decodes zero animation frames.
+    for (const relPath of [
+      "drawable-xxhdpi/launch_orb.webp",
+      "drawable-nodpi/launch_aurora.webp",
+      "drawable-xxhdpi/launch_wordmark.webp",
+    ]) {
+      const bytes = new Uint8Array(await Bun.file(new URL(relPath, resRoot)).arrayBuffer());
+      const header = String.fromCharCode(...bytes.subarray(0, 16));
+      expect(header.startsWith("RIFF")).toBe(true);
+      expect(header.slice(8, 12)).toBe("WEBP");
+      if (header.slice(12, 16) === "VP8X") {
+        // VP8X flags byte (offset 20), bit 1 (0x02) signals an animated WebP.
+        expect(bytes[20]! & 0x02).toBe(0);
+      }
+    }
+  });
 });

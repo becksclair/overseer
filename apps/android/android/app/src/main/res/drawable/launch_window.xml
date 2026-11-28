@@ -1,6 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:drawable="@drawable/launch_sky" />
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#160d24" />
+        </shape>
+    </item>
+    <item>
+        <bitmap android:src="@drawable/launch_stars" android:tileMode="repeat" />
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#612F1A52"
+                android:centerColor="#7A28143E"
+                android:endColor="#B8170F19"
+                android:centerY="0.45" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/launch_aurora" />
     <item android:gravity="center" android:width="288dp" android:height="288dp"
-        android:drawable="@drawable/launch_orbit" />
+        android:drawable="@drawable/launch_orb" />
+    <item android:gravity="center" android:top="276dp" android:width="220dp" android:height="72dp"
+        android:drawable="@drawable/launch_wordmark" />
 </layer-list>

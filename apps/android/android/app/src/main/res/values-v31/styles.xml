@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="AppTheme.NoActionBarLaunch" parent="OverseerLaunch">
-        <item name="windowSplashScreenAnimatedIcon">@drawable/launch_orbit_motion</item>
-        <item name="android:windowSplashScreenBrandingImage">@drawable/launch_star_entrance</item>
-    </style>
-</resources>
