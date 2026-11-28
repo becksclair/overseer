@@ -85,7 +85,71 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
   return Buffer.concat([length, body, crc]);
 }
 
-/** Deterministic uncompressed-palette-free RGBA PNG generator for repeatable benchmark fixtures. */
+const FONT_5X7: Record<string, readonly string[]> = {
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+  A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+  B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+  C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  G: ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
+  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+  J: ["00111", "00010", "00010", "00010", "00010", "10010", "01100"],
+  K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+  ",": ["00000", "00000", "00000", "00000", "00100", "00100", "01000"],
+  "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+  "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "{": ["00110", "00100", "00100", "01000", "00100", "00100", "00110"],
+  "}": ["01100", "00100", "00100", "00010", "00100", "00100", "01100"],
+  "'": ["00100", "00100", "00000", "00000", "00000", "00000", "00000"],
+  $: ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
+  "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+  _: ["00000", "00000", "00000", "00000", "00000", "00000", "11111"],
+  ";": ["00000", "00100", "00100", "00000", "00100", "00100", "01000"],
+  "|": ["00100", "00100", "00100", "00100", "00100", "00100", "00100"],
+};
+
+export interface PngTextLabel {
+  x: number;
+  y: number;
+  text: string;
+  rgb: [number, number, number];
+  scale?: number;
+}
+
+/** Deterministic uncompressed-palette-free RGBA PNG generator with bitmap text rendering. */
 export function renderSolidRectPng(
   width: number,
   height: number,
@@ -97,6 +161,7 @@ export function renderSolidRectPng(
     h: number;
     rgb: [number, number, number];
   }[],
+  labels: readonly PngTextLabel[] = [],
 ): Buffer {
   const stride = width * 4 + 1;
   const raw = Buffer.alloc(stride * height);
@@ -111,20 +176,43 @@ export function renderSolidRectPng(
       raw[idx + 3] = 255;
     }
   }
-  for (const rect of rects) {
-    const x0 = Math.max(0, Math.floor(rect.x));
-    const y0 = Math.max(0, Math.floor(rect.y));
-    const x1 = Math.min(width, Math.ceil(rect.x + rect.w));
-    const y1 = Math.min(height, Math.ceil(rect.y + rect.h));
+  const fillBox = (
+    rx: number,
+    ry: number,
+    rw: number,
+    rh: number,
+    rgb: [number, number, number],
+  ) => {
+    const x0 = Math.max(0, Math.floor(rx));
+    const y0 = Math.max(0, Math.floor(ry));
+    const x1 = Math.min(width, Math.ceil(rx + rw));
+    const y1 = Math.min(height, Math.ceil(ry + rh));
     for (let y = y0; y < y1; y += 1) {
       const row = y * stride;
       for (let x = x0; x < x1; x += 1) {
         const idx = row + 1 + x * 4;
-        raw[idx] = rect.rgb[0];
-        raw[idx + 1] = rect.rgb[1];
-        raw[idx + 2] = rect.rgb[2];
+        raw[idx] = rgb[0];
+        raw[idx + 1] = rgb[1];
+        raw[idx + 2] = rgb[2];
         raw[idx + 3] = 255;
       }
+    }
+  };
+  for (const rect of rects) fillBox(rect.x, rect.y, rect.w, rect.h, rect.rgb);
+  for (const label of labels) {
+    const scale = Math.max(1, Math.round(label.scale ?? 2));
+    let cursorX = label.x;
+    for (const ch of label.text.toUpperCase()) {
+      const glyph = FONT_5X7[ch] ?? FONT_5X7[" "]!;
+      for (let gy = 0; gy < glyph.length; gy += 1) {
+        const rowBits = glyph[gy]!;
+        for (let gx = 0; gx < rowBits.length; gx += 1) {
+          if (rowBits[gx] === "1") {
+            fillBox(cursorX + gx * scale, label.y + gy * scale, scale, scale, label.rgb);
+          }
+        }
+      }
+      cursorX += 6 * scale;
     }
   }
   const ihdr = Buffer.alloc(13);
@@ -163,7 +251,12 @@ export function buildVisionFixtures(): VisionFixture[] {
           { x: 0, y: 0, w: 640, h: 64, rgb: [24, 26, 36] },
           { x: 40, y: 100, w: 560, h: 200, rgb: [255, 255, 255] },
           { x: 60, y: 324, w: 120, h: 44, rgb: [180, 184, 196] },
-          { x: 460, y: 324, w: 140, h: 44, rgb: [220, 48, 60] },
+          { x: 420, y: 324, w: 180, h: 44, rgb: [220, 48, 60] },
+        ],
+        [
+          { x: 24, y: 24, text: "VOICE SETTINGS", rgb: [245, 247, 252], scale: 2 },
+          { x: 82, y: 339, text: "CANCEL", rgb: [24, 26, 36], scale: 2 },
+          { x: 438, y: 339, text: "SAVE CHANGES", rgb: [255, 255, 255], scale: 2 },
         ],
       ),
     },
@@ -181,9 +274,32 @@ export function buildVisionFixtures(): VisionFixture[] {
         400,
         [18, 20, 26],
         [
-          { x: 24, y: 40, w: 592, h: 28, rgb: [190, 52, 58] },
-          { x: 24, y: 88, w: 420, h: 16, rgb: [215, 220, 232] },
-          { x: 24, y: 116, w: 340, h: 16, rgb: [215, 220, 232] },
+          { x: 20, y: 36, w: 600, h: 44, rgb: [145, 34, 42] },
+          { x: 20, y: 96, w: 600, h: 128, rgb: [30, 34, 44] },
+        ],
+        [
+          {
+            x: 32,
+            y: 50,
+            text: "$ BUN RUN TYPECHECK  ERROR TS2345",
+            rgb: [255, 240, 240],
+            scale: 2,
+          },
+          {
+            x: 32,
+            y: 112,
+            text: "APPS/CONTROL/SRC/SERVICE.TS(419,12)",
+            rgb: [245, 248, 255],
+            scale: 2,
+          },
+          {
+            x: 32,
+            y: 146,
+            text: "ERROR TS2345: STRING | UNDEFINED",
+            rgb: [255, 190, 190],
+            scale: 2,
+          },
+          { x: 32, y: 180, text: "EXITED WITH CODE 1", rgb: [220, 224, 236], scale: 2 },
         ],
       ),
     },
@@ -193,7 +309,7 @@ export function buildVisionFixtures(): VisionFixture[] {
       question: "What security check was added in the diff?",
       expectedTokens: ["denylist", "unavailable"],
       axText:
-        "Window: Code - snapshot-policy.ts\n- return captureWindow(target);\n+ if (isDeniedBundle(target.bundleId)) return { status: 'unavailable' };\n+ return captureWindow(target);",
+        "Window: Code - snapshot-policy.ts\n- return captureWindow(target);\n+ // enforce bundle denylist\n+ if (isDeniedBundle(target.bundleId)) return { status: 'unavailable' };\n+ return captureWindow(target);",
       width: 640,
       height: 400,
       png: renderSolidRectPng(
@@ -201,8 +317,27 @@ export function buildVisionFixtures(): VisionFixture[] {
         400,
         [24, 26, 32],
         [
-          { x: 24, y: 72, w: 592, h: 32, rgb: [98, 34, 42] },
-          { x: 24, y: 110, w: 592, h: 64, rgb: [30, 88, 52] },
+          { x: 20, y: 52, w: 600, h: 40, rgb: [98, 34, 42] },
+          { x: 20, y: 102, w: 600, h: 126, rgb: [26, 78, 46] },
+        ],
+        [
+          { x: 28, y: 20, text: "SNAPSHOT-POLICY.TS", rgb: [215, 222, 236], scale: 2 },
+          { x: 28, y: 65, text: "- RETURN CAPTUREWINDOW(TARGET);", rgb: [255, 215, 215], scale: 2 },
+          { x: 28, y: 116, text: "+ // CHECK BUNDLE DENYLIST", rgb: [220, 255, 228], scale: 2 },
+          {
+            x: 28,
+            y: 150,
+            text: "+ IF (DENIED) RETURN 'UNAVAILABLE';",
+            rgb: [220, 255, 228],
+            scale: 2,
+          },
+          {
+            x: 28,
+            y: 184,
+            text: "+ RETURN CAPTUREWINDOW(TARGET);",
+            rgb: [220, 255, 228],
+            scale: 2,
+          },
         ],
       ),
     },
@@ -220,9 +355,18 @@ export function buildVisionFixtures(): VisionFixture[] {
         400,
         [16, 18, 24],
         [
-          { x: 24, y: 48, w: 180, h: 140, rgb: [32, 130, 74] },
-          { x: 230, y: 48, w: 180, h: 140, rgb: [204, 44, 52] },
-          { x: 436, y: 48, w: 180, h: 140, rgb: [32, 130, 74] },
+          { x: 20, y: 56, w: 188, h: 160, rgb: [28, 118, 66] },
+          { x: 226, y: 56, w: 188, h: 160, rgb: [192, 40, 48] },
+          { x: 432, y: 56, w: 188, h: 160, rgb: [28, 118, 66] },
+        ],
+        [
+          { x: 32, y: 80, text: "AUTH API", rgb: [255, 255, 255], scale: 2 },
+          { x: 32, y: 120, text: "200 OK", rgb: [235, 255, 240], scale: 3 },
+          { x: 238, y: 80, text: "BILLING", rgb: [255, 255, 255], scale: 2 },
+          { x: 238, y: 108, text: "WORKER", rgb: [255, 255, 255], scale: 2 },
+          { x: 238, y: 146, text: "503 FAIL", rgb: [255, 240, 240], scale: 3 },
+          { x: 444, y: 80, text: "SEARCH", rgb: [255, 255, 255], scale: 2 },
+          { x: 444, y: 120, text: "200 OK", rgb: [235, 255, 240], scale: 3 },
         ],
       ),
     },
@@ -323,7 +467,6 @@ async function runVisionTrial(
       },
       body: JSON.stringify(body),
     });
-    const latencyMs = Math.round(performance.now() - started);
     if (!response.ok) {
       const errorText = (await response.text()).slice(0, 240);
       return {
@@ -331,7 +474,7 @@ async function runVisionTrial(
         fixtureId: fixture.id,
         mode,
         runIndex,
-        latencyMs,
+        latencyMs: Math.round(performance.now() - started),
         ok: false,
         matchedTokens: 0,
         totalTokens: fixture.expectedTokens.length,
@@ -341,6 +484,7 @@ async function runVisionTrial(
     }
     const json = (await response.json()) as unknown;
     const reply = extractResponseText(json);
+    const latencyMs = Math.round(performance.now() - started);
     return {
       model,
       fixtureId: fixture.id,
@@ -491,9 +635,14 @@ async function probeLiveCommentary(apiKey: string): Promise<LiveCommentaryProbeR
   };
 
   try {
-    // Part 1: real delegation_id commentary
+    // Part 1: real delegation_id commentary. Register the waiter before say() so an early
+    // delegation emitted while audio is still streaming is never missed.
+    const delegationMark = events.length;
+    const delegationWaiter = waitFor((ev) => ev.type === "session.delegation.created", 25_000);
     await say("Check what error is showing on my screen right now.");
-    const delegationEvent = await waitFor((ev) => ev.type === "session.delegation.created", 10_000);
+    const delegationEvent =
+      events.slice(delegationMark).find((e) => e.event.type === "session.delegation.created")
+        ?.event ?? (await delegationWaiter);
     const rawDelegationId = (delegationEvent?.delegation as { id?: unknown } | undefined)?.id;
     const delegationId = typeof rawDelegationId === "string" ? rawDelegationId : null;
 

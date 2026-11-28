@@ -8,18 +8,26 @@ import {
 } from "./desktop-vision-gate.ts";
 
 describe("desktop-vision-gate helpers", () => {
-  test("renders valid PNG fixtures with expected dimensions", () => {
-    const png = renderSolidRectPng(
+  test("renders valid PNG fixtures with expected dimensions and bitmap text pixels", () => {
+    const plain = renderSolidRectPng(
+      64,
       32,
-      24,
       [10, 20, 30],
       [{ x: 4, y: 4, w: 8, h: 8, rgb: [255, 0, 0] }],
     );
+    const labeled = renderSolidRectPng(
+      64,
+      32,
+      [10, 20, 30],
+      [{ x: 4, y: 4, w: 8, h: 8, rgb: [255, 0, 0] }],
+      [{ x: 16, y: 8, text: "503", rgb: [255, 255, 255], scale: 2 }],
+    );
     expect(
-      png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+      labeled.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
     ).toBe(true);
-    expect(png.readUInt32BE(16)).toBe(32);
-    expect(png.readUInt32BE(20)).toBe(24);
+    expect(labeled.readUInt32BE(16)).toBe(64);
+    expect(labeled.readUInt32BE(20)).toBe(32);
+    expect(labeled.equals(plain)).toBe(false);
   });
 
   test("builds four representative benchmark fixtures", () => {
