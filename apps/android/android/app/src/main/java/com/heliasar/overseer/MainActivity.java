@@ -1,23 +1,33 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
+import android.view.animation.DecelerateInterpolator;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.splashscreen.SplashScreen;
+import androidx.core.splashscreen.SplashScreenViewProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
 
 public class MainActivity extends BridgeActivity {
+    private static final long LAUNCH_SYSTEM_EXIT_FADE_MS = 160;
+    private static final long LAUNCH_COVER_FADE_MS = 180;
     private boolean pageReady;
+    private SplashScreenViewProvider activeSplashExit;
+    private View launchFadeCover;
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
@@ -49,13 +59,27 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeOpenAiMediaPlugin.class);
         super.onCreate(savedInstanceState);
         splash.setOnExitAnimationListener(provider -> {
-            provider.remove();
-            // Android 12 reapplies the activity theme immediately before this callback.
+            boolean animatorsEnabled =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled();
+            if (pageReady || isFinishing() || isDestroyed() || !animatorsEnabled) {
+                provider.remove();
+                // Android 12 reapplies the activity theme immediately before/during remove().
+                applySystemAppearance();
+                return;
+            }
             applySystemAppearance();
+            activeSplashExit = provider;
+            provider.getView().animate()
+                .alpha(0f)
+                .setDuration(LAUNCH_SYSTEM_EXIT_FADE_MS)
+                .setInterpolator(new DecelerateInterpolator())
+                .withLayer()
+                .withEndAction(() -> finishSystemSplashExit(provider))
+                .start();
         });
         if (bridge != null) {
             bridge.getWebView().setForeground(getDrawable(R.drawable.launch_window));
-            ChatAssetClient.install(bridge, this::finishLaunch);
+            ChatAssetClient.install(bridge, () -> finishLaunch(false));
             bridge.getWebView().setWebChromeClient(new ComposerChromeClient(bridge));
         }
         // Apply after Capacitor queues its initial system-bar appearance.
@@ -69,20 +93,65 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onComplete(long requestId) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.isHardwareAccelerated()) {
-                    view.getViewTreeObserver().registerFrameCommitCallback(MainActivity.this::finishLaunch);
+                    view.getViewTreeObserver().registerFrameCommitCallback(() -> finishLaunch(true));
                     view.invalidate();
                 } else {
-                    view.postOnAnimation(MainActivity.this::finishLaunch);
+                    view.postOnAnimation(() -> finishLaunch(true));
                 }
             }
         });
     }
 
-    private void finishLaunch() {
+    private void finishSystemSplashExit(SplashScreenViewProvider provider) {
+        if (activeSplashExit != provider) return;
+        activeSplashExit = null;
+        provider.remove();
+        applySystemAppearance();
+    }
+
+    private void cancelSystemSplashExit() {
+        if (activeSplashExit == null) return;
+        SplashScreenViewProvider provider = activeSplashExit;
+        activeSplashExit = null;
+        provider.getView().animate().cancel();
+        provider.remove();
+    }
+
+    private void finishLaunch(boolean animate) {
         if (pageReady) return;
         pageReady = true;
-        if (bridge != null) bridge.getWebView().setForeground(null);
+        cancelSystemSplashExit();
+        if (bridge != null) {
+            WebView view = bridge.getWebView();
+            Drawable cover = view.getForeground();
+            view.setForeground(null);
+            if (animate && cover != null && !isFinishing() && !isDestroyed()
+                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled())
+                    && view.getParent() instanceof ViewGroup parent) {
+                View fadeCover = new View(this);
+                fadeCover.setBackground(cover);
+                fadeCover.setClickable(false);
+                fadeCover.setFocusable(false);
+                fadeCover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                fadeCover.setLayoutParams(new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                parent.addView(fadeCover);
+                launchFadeCover = fadeCover;
+                fadeCover.animate()
+                    .alpha(0f)
+                    .setDuration(LAUNCH_COVER_FADE_MS)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .withLayer()
+                    .withEndAction(() -> removeLaunchFadeCover(fadeCover))
+                    .start();
+            }
+        }
         applySystemAppearance();
+    }
+
+    private void removeLaunchFadeCover(View cover) {
+        if (cover.getParent() instanceof ViewGroup group) group.removeView(cover);
+        if (launchFadeCover == cover) launchFadeCover = null;
     }
 
     @Override
@@ -95,13 +164,14 @@ public class MainActivity extends BridgeActivity {
         int canvas = getColor(R.color.overseer_canvas);
         if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
         Window window = getWindow();
+        int splashBg = getColor(R.color.overseer_splash_bg);
         int plum = getColor(R.color.overseer_header);
-        window.getDecorView().setBackgroundColor(pageReady ? canvas : plum);
+        window.getDecorView().setBackgroundColor(pageReady ? canvas : splashBg);
         // Android 15+ draws the WebView behind the transparent system bars.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
-            window.setStatusBarColor(plum);
-            window.setNavigationBarColor(pageReady ? appNavigation : plum);
+            window.setStatusBarColor(pageReady ? plum : splashBg);
+            window.setNavigationBarColor(pageReady ? appNavigation : splashBg);
         }
         // Capacitor retains the resolved icon style when the Activity handles uiMode in place.
         boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
@@ -139,6 +209,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        cancelSystemSplashExit();
+        if (launchFadeCover != null) {
+            launchFadeCover.animate().cancel();
+            removeLaunchFadeCover(launchFadeCover);
+        }
         phoneActions.destroy();
         super.onDestroy();
     }

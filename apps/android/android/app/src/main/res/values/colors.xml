@@ -3,4 +3,5 @@
     <color name="overseer_canvas">#f2e1f4</color>
     <color name="overseer_header">#2f1d50</color>
     <color name="overseer_primary">#db2777</color>
+    <color name="overseer_splash_bg">#1c1125</color>
 </resources>
