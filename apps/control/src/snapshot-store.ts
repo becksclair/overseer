@@ -102,7 +102,7 @@ export class SnapshotStore {
     this.now = options.now ?? Date.now;
   }
 
-  put(input: SnapshotPutInput): SnapshotMetadata {
+  put(input: SnapshotPutInput, beforeStore?: () => void): SnapshotMetadata {
     this.sweep();
     if (!isValidPng(input.png)) throw new Error("Snapshot payload must be a valid PNG image");
     if (input.png.length > MAX_SNAPSHOT_BYTES)
@@ -149,6 +149,7 @@ export class SnapshotStore {
       armedUntil: createdAt + (input.armWindowMs ?? this.armWindowMs),
       ...(input.clientGeneration !== undefined ? { clientGeneration: input.clientGeneration } : {}),
     };
+    beforeStore?.();
     const existing = this.bySession.get(input.sessionId) ?? [];
     existing.push(record);
     while (existing.length > this.maxPerSession) existing.shift();

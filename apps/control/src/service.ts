@@ -105,6 +105,8 @@ export type GeminiEphemeralTokenRequest = {
   connectionEpoch: number;
 };
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
+class SnapshotBindingRefused extends Error {}
+
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -151,7 +153,7 @@ export type ControlServiceOptions = {
     connectionEpoch: number;
   }) => void;
   snapshots?: SnapshotStore;
-  onSnapshotTurnBound?: (sessionId: string, turnId: string, generation: number) => void;
+  onSnapshotTurnBound?: (sessionId: string, turnId: string, generation: number) => boolean;
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
@@ -872,19 +874,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof payload.visualTurnId === "string" && payload.visualTurnId
               ? payload.visualTurnId
               : undefined;
-          if (visualTurnId && clientGen !== undefined) {
-            options.onSnapshotTurnBound?.(sessionId, visualTurnId, clientGen);
-          }
-          if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
-            // A post-Clear capture arrived before its DELETE: advance the floor immediately so
-            // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
-            fenceAfter.minClientGen = clientGen;
-            snapshots.clearBeforeGeneration(sessionId, clientGen);
-            options.onSnapshotCleared?.(sessionId, {
-              preserveArm: true,
-              minClientGeneration: clientGen,
-            });
-          }
           const pointer =
             payload.pointer && typeof payload.pointer === "object"
               ? {
@@ -893,34 +882,59 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   insideWindow: Boolean((payload.pointer as Record<string, unknown>).insideWindow),
                 }
               : undefined;
-          const meta = snapshots.put({
-            sessionId,
-            ownerId: clientId,
-            connectionEpoch: epoch,
-            ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
-            png: Buffer.from(payload.pngBase64, "base64"),
-            imageWidth: Number(payload.imageWidth),
-            imageHeight: Number(payload.imageHeight),
-            window: {
-              id: Number(win.id),
-              title: typeof win.title === "string" ? win.title : "",
-              ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
-              ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
-              pid: Number(win.pid),
+          const meta = snapshots.put(
+            {
+              sessionId,
+              ownerId: clientId,
+              connectionEpoch: epoch,
+              ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
+              png: Buffer.from(payload.pngBase64, "base64"),
+              imageWidth: Number(payload.imageWidth),
+              imageHeight: Number(payload.imageHeight),
+              window: {
+                id: Number(win.id),
+                title: typeof win.title === "string" ? win.title : "",
+                ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
+                ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
+                pid: Number(win.pid),
+              },
+              ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
+              ...(typeof payload.axTruncated === "boolean"
+                ? { axTruncated: payload.axTruncated }
+                : {}),
+              ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
+                ? { pointer }
+                : {}),
+              ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
             },
-            ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
-            ...(typeof payload.axTruncated === "boolean"
-              ? { axTruncated: payload.axTruncated }
-              : {}),
-            ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
-              ? { pointer }
-              : {}),
-            ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
-          });
+            () => {
+              if (
+                visualTurnId &&
+                (clientGen === undefined ||
+                  !options.onSnapshotTurnBound?.(sessionId, visualTurnId, clientGen))
+              ) {
+                throw new SnapshotBindingRefused(
+                  "Snapshot upload no longer has an active visual turn",
+                );
+              }
+              if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
+                // A post-Clear capture arrived before its DELETE: advance the floor immediately so
+                // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
+                fenceAfter.minClientGen = clientGen;
+                snapshots.clearBeforeGeneration(sessionId, clientGen);
+                options.onSnapshotCleared?.(sessionId, {
+                  preserveArm: true,
+                  minClientGeneration: clientGen,
+                });
+              }
+            },
+          );
           if (captureSequence !== undefined) fenceAfter.captureSequence = captureSequence;
           if (payload.arm !== false) options.onSnapshotArmed?.(meta);
           return json({ snapshot: meta }, 201);
         } catch (error) {
+          if (error instanceof SnapshotBindingRefused)
+            return errorResponse("conflict", error.message, 409);
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
       }

@@ -134,7 +134,7 @@ export class PhoneActions {
         action.kind === "location" || action.kind === "local_context"
           ? 40_000
           : action.kind === "capture_window_snapshot"
-            ? 15_000
+            ? 25_000
             : 10_000,
       );
       this.#pending.set(requestId, { socket, sessionId, epoch, kind: action.kind, finish });

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   OpenAiLiveGateway,
   type FunctionCall,
+  type LiveGatewayOptions,
   type LiveTurn,
   type VisualQuestion,
 } from "./index.ts";
@@ -32,28 +33,33 @@ async function setupCall(
     judgeBackground?: (
       dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
     ) => Promise<boolean>;
-    classify?: () => Promise<
-      "delegate" | "visual" | "steer" | "cancel" | "offer" | "none" | "unsure"
-    >;
+    classify?: LiveGatewayOptions["classify"];
+    judgeRegister?: LiveGatewayOptions["judgeRegister"];
+    onTurn?: LiveGatewayOptions["onTurn"];
   } = {},
 ) {
   const socket = new FakeSocket();
   const functionCalls: FunctionCall[] = [];
   const visualQuestions: VisualQuestion[] = [];
   const turns: LiveTurn[] = [];
+  const turnAndDelegationEvents: (LiveTurn | FunctionCall)[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
     activeTask: options.activeTask,
     classify: options.classify ?? (async () => "delegate"),
+    judgeRegister: options.judgeRegister,
     judgeBackground: options.judgeBackground ?? (async () => true),
     onFunctionCall: (call) => {
       functionCalls.push(call);
+      turnAndDelegationEvents.push(call);
     },
     onVisualQuestion: (question) => {
       visualQuestions.push(question);
     },
     onTurn: (turn) => {
       turns.push(turn);
+      turnAndDelegationEvents.push(turn);
+      options.onTurn?.(turn);
     },
     fetch: async () =>
       new Response(
@@ -82,7 +88,7 @@ async function setupCall(
     persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
   });
 
-  return { gateway, socket, functionCalls, visualQuestions, turns };
+  return { gateway, socket, functionCalls, visualQuestions, turns, turnAndDelegationEvents };
 }
 
 describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
@@ -743,10 +749,72 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
+  test("register judgments stay tied to their turns when late delegation classifications finish out of order", async () => {
+    const firstFinished = Promise.withResolvers<void>();
+    const lateDelegationStarted = Promise.withResolvers<void>();
+    const firstIntent = Promise.withResolvers<"none">();
+    const secondJudged = Promise.withResolvers<void>();
+    const firstJudged = Promise.withResolvers<void>();
+    const judgments: string[] = [];
+    const { gateway, socket, turns } = await setupCall({
+      classify: async ({ dialogue }) => {
+        if (dialogue.at(-1)?.text === "First ordinary turn") {
+          lateDelegationStarted.resolve();
+          return firstIntent.promise;
+        }
+        return "none";
+      },
+      judgeRegister: async (dialogue) => {
+        const text = dialogue.at(-1)?.text ?? "";
+        judgments.push(text);
+        if (text === "First ordinary turn") firstJudged.resolve();
+        else secondJudged.resolve();
+        return { register: "friendly", confidence: 0.66 };
+      },
+      onTurn: (turn) => {
+        if (turn.text === "First ordinary turn" && turn.visual) firstFinished.resolve();
+      },
+    });
+    const emitTurn = (eventId: string, text: string, startMs: number) => {
+      socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: eventId,
+        delta: text,
+        start_ms: startMs,
+        end_ms: startMs + 10,
+      });
+    };
+    const delegate = (id: string) => {
+      socket.emit({
+        type: "session.delegation.created",
+        event_id: id,
+        delegation: { id, type: "client" },
+      });
+    };
+    try {
+      emitTurn("register-first", "First ordinary turn", 100);
+      await firstFinished.promise;
+      delegate("register-late-delegation");
+      await lateDelegationStarted.promise;
+      emitTurn("register-second", "Second ordinary turn", 200);
+      delegate("register-second-delegation");
+      await secondJudged.promise;
+      firstIntent.resolve("none");
+      await firstJudged.promise;
+      expect(judgments).toEqual(["Second ordinary turn", "First ordinary turn"]);
+      expect(turns.filter((turn) => !turn.visual).map((turn) => turn.text)).toEqual([
+        "Second ordinary turn",
+        "First ordinary turn",
+      ]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
   test("unclassified turns on screen-capable calls start provisionally excluded and promote to eligible only once confirmed non-visual", async () => {
     let releaseClassify!: (verdict: "visual" | "delegate") => void;
     const seenBackground: Array<readonly { role: string; text: string }[]> = [];
-    const { gateway, socket, functionCalls, turns } = await setupCall({
+    const { gateway, socket, turnAndDelegationEvents, turns } = await setupCall({
       classify: () =>
         new Promise<"visual" | "delegate">((resolve) => {
           releaseClassify = resolve;
@@ -780,7 +848,6 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(turns.filter((t) => t.startMs === 100).every((t) => t.visual === true)).toBe(true);
 
     // 2) Non-visual turn starts provisionally excluded, then promotes to visual:false BEFORE delegate_to_operator fires.
-    let promotedBeforeEmit = false;
     socket.emit({
       type: "session.input_transcript.delta",
       event_id: "prov3",
@@ -799,8 +866,12 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     await Bun.sleep(20);
     const secondTurnEvents = turns.filter((t) => t.startMs === 400);
     expect(secondTurnEvents.map((t) => t.visual)).toEqual([true, false]);
-    promotedBeforeEmit = functionCalls.some((c) => c.name === "delegate_to_operator");
-    expect(promotedBeforeEmit).toBe(true);
+    const promotedIndex = turnAndDelegationEvents.indexOf(secondTurnEvents[1]!);
+    const delegationIndex = turnAndDelegationEvents.findIndex(
+      (event) => "name" in event && event.name === "delegate_to_operator",
+    );
+    expect(promotedIndex).toBeGreaterThanOrEqual(0);
+    expect(delegationIndex).toBeGreaterThan(promotedIndex);
     gateway.closeAll();
   });
 
