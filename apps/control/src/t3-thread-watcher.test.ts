@@ -129,4 +129,53 @@ describe("T3ThreadWatcher (Phase 2)", () => {
     expect(await watcher.pollOnce()).toEqual([]);
     expect(errors).toHaveLength(1);
   });
+
+  test("detects runs finishing between idle polls and retries transient question detail failures without burning dedupe", async () => {
+    let runId = "run-1";
+    let pendingRequestCount = 0;
+    let detailFails = true;
+    const errors: unknown[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        listThreads: async () => ({ threads: [] }),
+        readThreadActivity: async (threadId) => ({
+          thread: {
+            threadId,
+            title: "fast thread",
+            status: "idle",
+            latestRunId: runId,
+            pendingRequestCount,
+          },
+          items: [],
+        }),
+        listPendingQuestions: async () => ({
+          requestIds: pendingRequestCount > 0 ? ["q-retry"] : [],
+        }),
+        readPendingQuestion: async () => {
+          if (detailFails) throw new Error("transient T3 timeout");
+          return { prompt: "Deploy to staging?" };
+        },
+      },
+      onError: (err) => errors.push(err),
+    });
+
+    watcher.watch("t-fast");
+    // Baseline idle poll on run-1 emits nothing.
+    expect(await watcher.pollOnce()).toEqual([]);
+
+    // Run-2 starts and completes between two polls -> idle -> idle with new runId emits completed.
+    runId = "run-2";
+    const done = await watcher.pollOnce();
+    expect(done.map((e) => e.kind)).toEqual(["completed"]);
+
+    // Pending question whose detail lookup fails once must NOT burn dedupe; next poll emits prompt.
+    pendingRequestCount = 1;
+    expect(await watcher.pollOnce()).toEqual([]);
+    expect(errors).toHaveLength(1);
+    detailFails = false;
+    const retried = await watcher.pollOnce();
+    expect(retried).toHaveLength(1);
+    expect(retried[0]?.kind).toBe("waiting_question");
+    expect(retried[0]?.summary).toContain("Deploy to staging?");
+  });
 });

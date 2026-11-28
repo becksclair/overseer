@@ -134,15 +134,9 @@ export class T3ThreadWatcher {
             const pendingQuestions = await this.inspector.listPendingQuestions(entry.threadId);
             if (pendingQuestions.requestIds.length > 0 && !approvalItem) {
               const firstId = pendingQuestions.requestIds[0]!;
-              const detail = await this.inspector
-                .readPendingQuestion(entry.threadId, firstId)
-                .catch(
-                  () =>
-                    ({}) as {
-                      prompt?: string;
-                      questions?: Array<{ question?: string }>;
-                    },
-                );
+              // Let transient detail-lookup failures retry on the next poll instead of burning
+              // the dedupe key with a generic placeholder.
+              const detail = await this.inspector.readPendingQuestion(entry.threadId, firstId);
               const prompt =
                 detail.prompt?.trim() ||
                 detail.questions?.[0]?.question?.trim() ||
@@ -177,12 +171,13 @@ export class T3ThreadWatcher {
             continue;
           }
 
+          const runChanged = prevRunId !== undefined && runId !== "none" && prevRunId !== runId;
           const terminalChanged =
-            prevStatus !== undefined && (prevStatus !== thread.status || prevRunId !== runId);
+            prevStatus !== undefined && (prevStatus !== thread.status || runChanged);
           if (
             terminalChanged &&
             (thread.status === "completed" ||
-              (prevStatus === "running" && thread.status === "idle"))
+              ((prevStatus === "running" || runChanged) && thread.status === "idle"))
           ) {
             const ev = this.recordIfNew(`${entry.threadId}:${runId}:completed`, {
               threadId: entry.threadId,

@@ -937,15 +937,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
             "x-client-id and x-connection-epoch are required",
             401,
           );
-        const isLiveDesktop = [...clients.values()].some(
-          (data) =>
-            data.clientId === clientId &&
-            data.sessionId === sessionId &&
-            data.epoch === epoch &&
-            data.owner === "desktop" &&
-            data.principal.kind === "admin",
-        );
-        if (!isLiveDesktop)
+        const isLiveDesktop = () => {
+          const currentSession = ledger.currentSessionConnection(sessionId);
+          if (
+            !currentSession ||
+            currentSession.connectionEpoch !== epoch ||
+            currentSession.owner !== "desktop"
+          )
+            return false;
+          return [...clients.values()].some(
+            (data) =>
+              data.clientId === clientId &&
+              data.sessionId === sessionId &&
+              data.epoch === epoch &&
+              data.owner === "desktop" &&
+              data.principal.kind === "admin",
+          );
+        };
+        if (!isLiveDesktop())
           return errorResponse(
             "forbidden",
             "Snapshot handoff fence is not an active desktop connection",
@@ -958,6 +967,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             string,
             unknown
           >;
+          if (!isLiveDesktop())
+            return errorResponse(
+              "forbidden",
+              "Snapshot handoff fence is no longer an active desktop connection",
+              403,
+            );
           const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
           if (!instruction || instruction.length > 4_000)
             throw new Error("A non-empty instruction is required to hand off a snapshot");
