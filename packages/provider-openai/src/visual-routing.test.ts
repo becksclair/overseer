@@ -785,6 +785,72 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
+  test("bindVisualTurnGeneration preserves a post-Clear voice visual turn across generation-fenced clears", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall({
+      classify: async () => "visual",
+    });
+
+    // Older voice turn before Clear (unbound / gen 0).
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vg0",
+      delta: "Look at old screen",
+      start_ms: 10,
+      end_ms: 30,
+    });
+    await Bun.sleep(70);
+    expect(visualQuestions).toHaveLength(1);
+    const oldTurnId = visualQuestions[0]!.turnId;
+
+    // Post-Clear voice turn (gen 1) starts while DELETE@1 is still in flight.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "vg1",
+      delta: "Look at new screen",
+      start_ms: 200,
+      end_ms: 230,
+    });
+    await Bun.sleep(70);
+    expect(visualQuestions).toHaveLength(2);
+    const newTurnId = visualQuestions[1]!.turnId;
+
+    // Server binds newTurnId to gen 1 right before generation-fenced clear for gen < 1.
+    expect(
+      gateway.bindVisualTurnGeneration({
+        voiceSessionId: "sess-vis",
+        turnId: newTurnId,
+        generation: 1,
+      }),
+    ).toBe(true);
+    gateway.clearVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      preserveArm: true,
+      minClientGeneration: 1,
+    });
+
+    // Old turn is rejected; new turn delivers cleanly.
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: oldTurnId,
+        summary: "Stale pre-Clear answer",
+      }),
+    ).toBe(false);
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: newTurnId,
+        summary: "Fresh post-Clear voice answer.",
+      }),
+    ).toBe(true);
+    expect(
+      socket.sent.some((m) => String(m.content ?? "").includes("Fresh post-Clear voice answer")),
+    ).toBe(true);
+    gateway.closeAll();
+  });
+
   test("Android and non-snapshot calls keep visual intent disabled and route normally to the operator", async () => {
     const seenAllowVisual: Array<boolean | undefined> = [];
     const socket = new FakeSocket();

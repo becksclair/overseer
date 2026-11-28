@@ -242,6 +242,11 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
+    bindVisualTurnGeneration?(input: {
+      voiceSessionId: string;
+      turnId: string;
+      generation: number;
+    }): boolean;
     armVisualSnapshot?(input: {
       voiceSessionId: string;
       armedUntil: number;
@@ -1794,6 +1799,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       ledger,
       snapshots,
+      onSnapshotTurnBound: (sessionId, turnId, generation) => {
+        options.openAiRealtime?.bindVisualTurnGeneration?.({
+          voiceSessionId: sessionId,
+          turnId,
+          generation,
+        });
+      },
       onSnapshotArmed: (meta) => {
         options.openAiRealtime?.armVisualSnapshot?.({
           voiceSessionId: meta.sessionId,
@@ -3145,6 +3157,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
             kind: "capture_window_snapshot",
             allowMessaging: false,
+            turnId: question.turnId,
           });
           if (!isStillValid()) {
             if (captured.status === "captured" && captured.snapshotId) {

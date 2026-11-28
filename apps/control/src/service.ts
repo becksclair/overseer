@@ -151,6 +151,7 @@ export type ControlServiceOptions = {
     connectionEpoch: number;
   }) => void;
   snapshots?: SnapshotStore;
+  onSnapshotTurnBound?: (sessionId: string, turnId: string, generation: number) => void;
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
@@ -848,6 +849,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               "Snapshot upload was superseded by a newer clear",
               409,
             );
+          }
+          const visualTurnId =
+            typeof payload.visualTurnId === "string" && payload.visualTurnId
+              ? payload.visualTurnId
+              : undefined;
+          if (visualTurnId && clientGen !== undefined) {
+            options.onSnapshotTurnBound?.(sessionId, visualTurnId, clientGen);
           }
           if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
             // A post-Clear capture arrived before its DELETE: advance the floor immediately so
@@ -1698,7 +1706,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async dispatchDesktopSnapshotAction(
       sessionId: string,
       action:
-        | { kind: "capture_window_snapshot"; allowMessaging: false }
+        | { kind: "capture_window_snapshot"; allowMessaging: false; turnId?: string }
         | { kind: "read_selection" },
     ) {
       const currentTarget = () => {

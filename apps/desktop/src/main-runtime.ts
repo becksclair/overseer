@@ -797,6 +797,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                       },
                       body: JSON.stringify({
                         arm: false,
+                        ...(typeof message.action?.turnId === "string" && message.action.turnId
+                          ? { visualTurnId: message.action.turnId }
+                          : {}),
                         pngBase64: captured.png.toString("base64"),
                         imageWidth: captured.imageWidth,
                         imageHeight: captured.imageHeight,

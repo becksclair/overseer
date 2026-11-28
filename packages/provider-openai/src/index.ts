@@ -1273,6 +1273,20 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** Bind a voice-triggered visual turn to the capture generation once its snapshot upload arrives. */
+  bindVisualTurnGeneration(input: {
+    voiceSessionId: string;
+    turnId: string;
+    generation: number;
+  }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed) return false;
+    const state = call.visualTurnsById.get(input.turnId);
+    if (!state || state.cleared || state.answered) return false;
+    state.snapshotGeneration = input.generation;
+    return true;
+  }
+
   /** Arm the active Live call for an exclusive tool-free visual inspection turn. */
   armVisualSnapshot(input: {
     voiceSessionId: string;
