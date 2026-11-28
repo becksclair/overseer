@@ -3,9 +3,14 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export const defaultControlTokenPath = () => join(homedir(), ".overseer", "control-token");
-/** The port the desktop app targets by default; only its daemon publishes the token file. */
+/** The desktop app's default port uses the original shared token filename. */
 export const DEFAULT_CONTROL_PORT = 8787;
+export const defaultControlTokenPath = (port = DEFAULT_CONTROL_PORT) =>
+  join(
+    homedir(),
+    ".overseer",
+    port === DEFAULT_CONTROL_PORT ? "control-token" : `control-token-${port}`,
+  );
 
 async function writeToken(path: string, token: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -18,29 +23,35 @@ async function writeToken(path: string, token: string): Promise<void> {
 /**
  * Resolve the admin control token shared with the desktop app on this machine.
  *
- * `OVERSEER_CONTROL_TOKEN` wins; otherwise the owner-only token file is read, or created on first
- * use. The daemon on the default port publishes whichever token it uses to that file, so a
- * Finder-launched app pairs with it even when the daemon was started with an explicit token.
+ * Both launch modes publish to the listener's owner-only token file. On first use of a custom
+ * port file, keep the original shared credential available to existing clients and older daemons.
  */
 export async function resolveControlToken(options: {
   environmentToken: string | undefined;
   port: number;
   path?: string;
 }): Promise<{ token: string; publish(): Promise<void> }> {
-  const path = options.path ?? defaultControlTokenPath();
+  const path = options.path ?? defaultControlTokenPath(options.port);
   const stored = await readFile(path, "utf8").then(
     (value) => value.trim(),
     () => "",
   );
-  const token = options.environmentToken || stored || randomBytes(32).toString("base64url");
-  const publishes = options.port === DEFAULT_CONTROL_PORT || !options.environmentToken;
+  const legacy =
+    !options.environmentToken && !stored && options.port !== DEFAULT_CONTROL_PORT
+      ? await readFile(join(dirname(path), "control-token"), "utf8").then(
+          (value) => value.trim(),
+          () => "",
+        )
+      : "";
+  const token =
+    options.environmentToken || stored || legacy || randomBytes(32).toString("base64url");
   return {
     token,
     // Call once the listener is bound, so a daemon that fails to start never replaces the token
     // of the one already serving.
     async publish() {
-      if (publishes && token !== stored) await writeToken(path, token);
-      else if (stored) await chmod(path, 0o600);
+      if (token !== stored) await writeToken(path, token);
+      else await chmod(path, 0o600);
     },
   };
 }

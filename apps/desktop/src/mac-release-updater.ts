@@ -4,12 +4,17 @@ import { join } from "node:path";
 
 export type MacUpdateState = "checking" | "current" | "downloading" | "ready" | "failed";
 
-export function installMacReleaseUpdater(window: BrowserWindow, allowClose: () => void): void {
+export function installMacReleaseUpdater(
+  window: BrowserWindow,
+  allowClose: () => void,
+  stopDaemon: () => Promise<void>,
+): void {
   if (process.platform !== "darwin" || !app.isPackaged) return;
   const metadata = JSON.parse(readFileSync(join(app.getAppPath(), "package.json"), "utf8"));
   if (metadata.overseerReleaseUpdates !== true) return;
 
   let state: MacUpdateState;
+  let installing = false;
   function publish(next: MacUpdateState) {
     state = next;
     console.info(`Overseer update (${app.getVersion()}): ${next}`);
@@ -27,6 +32,11 @@ export function installMacReleaseUpdater(window: BrowserWindow, allowClose: () =
   function failed(error: unknown) {
     console.warn("Overseer update failed:", error instanceof Error ? error.message : String(error));
     publish("failed");
+    if (installing) {
+      // The old daemon has been shut down. A failed install must reopen a working app.
+      app.relaunch();
+      app.quit();
+    }
   }
 
   autoUpdater.setFeedURL({
@@ -44,8 +54,15 @@ export function installMacReleaseUpdater(window: BrowserWindow, allowClose: () =
   ipcMain.on("release-update-check", (event) => {
     if (event.sender === window.webContents) check();
   });
-  ipcMain.on("release-update-install", (event) => {
-    if (event.sender === window.webContents && state === "ready") autoUpdater.quitAndInstall();
+  ipcMain.on("release-update-install", async (event) => {
+    if (event.sender !== window.webContents || state !== "ready" || installing) return;
+    installing = true;
+    try {
+      await stopDaemon();
+      autoUpdater.quitAndInstall();
+    } catch (error) {
+      failed(error);
+    }
   });
   check();
   const interval = setInterval(check, 60 * 60 * 1000);

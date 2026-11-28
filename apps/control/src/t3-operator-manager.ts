@@ -1,5 +1,7 @@
-import { lstat, stat, symlink, unlink } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { lstat, readlink, stat, symlink, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import {
   T3CredentialError,
   T3McpClient,
@@ -16,6 +18,7 @@ import {
 export async function provisionMusicSkill(
   workspaceRoot: string,
   source = resolve(import.meta.dir, "../../../.agents/skills/music-playback"),
+  legacySource?: string,
 ) {
   const skills = await operatorSkillsDirectory(workspaceRoot);
   if (!skills) return;
@@ -26,9 +29,10 @@ export async function provisionMusicSkill(
       return false;
     });
   if ((await link()) !== false) return;
-  // A link left by a removed checkout no longer resolves; repoint it at this one.
+  // Repoint stale links and the old standalone installer's absolute checkout link.
+  if (!(await lstat(installed)).isSymbolicLink()) return;
   if (
-    (await lstat(installed)).isSymbolicLink() &&
+    (legacySource !== undefined && (await readlink(installed)) === legacySource) ||
     !(await stat(installed).then(
       () => true,
       (error: NodeJS.ErrnoException) => {
@@ -76,9 +80,18 @@ export async function createT3OperatorManager(options: {
     workspaceRoot = project.workspaceRoot;
     projectId = options.projectId;
   } else projectId = await ensureT3OperatorProject(client, options.workspaceRoot);
+  const appSkills = join(dirname(process.execPath), "../Resources/overseerd/skills");
+  const packaged = existsSync(appSkills);
   const installs = await Promise.allSettled([
-    provisionMusicSkill(workspaceRoot),
-    ensureLearningSkill(workspaceRoot),
+    provisionMusicSkill(
+      workspaceRoot,
+      packaged ? join(appSkills, "music-playback") : undefined,
+      packaged ? join(homedir(), "projects/overseer/.agents/skills/music-playback") : undefined,
+    ),
+    ensureLearningSkill(
+      workspaceRoot,
+      packaged ? join(appSkills, "kate-learn/SKILL.md") : undefined,
+    ),
   ]);
   const failures = installs.filter((install) => install.status === "rejected");
   if (failures.length)
