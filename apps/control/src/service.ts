@@ -416,6 +416,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
       : `${databasePath}.attachments`);
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
   const snapshots = options.snapshots ?? new SnapshotStore();
+  /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
+  const snapshotFence = new Map<
+    string,
+    { epoch: number; serverClearSeq: number; minClientGen: number }
+  >();
+  const snapshotFenceFor = (sessionId: string, epoch: number) => {
+    const existing = snapshotFence.get(sessionId);
+    if (existing && existing.epoch === epoch) return existing;
+    const fresh = { epoch, serverClearSeq: 0, minClientGen: 0 };
+    snapshotFence.set(sessionId, fresh);
+    return fresh;
+  };
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
@@ -776,10 +788,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
             "Snapshot fence is not an active desktop connection",
             403,
           );
+        const rawGen = request.headers.get("x-snapshot-generation");
+        let clientGen: number | undefined;
+        if (rawGen !== null) {
+          const parsed = Number(rawGen);
+          if (!Number.isInteger(parsed) || parsed < 0)
+            return errorResponse(
+              "invalid_request",
+              "x-snapshot-generation must be a non-negative integer",
+              400,
+            );
+          clientGen = parsed;
+        }
         if (request.method === "DELETE") {
-          snapshots.clear(sessionId);
-          options.onSnapshotCleared?.(sessionId);
+          const fence = snapshotFenceFor(sessionId, epoch);
+          fence.serverClearSeq += 1;
+          if (clientGen !== undefined) {
+            fence.minClientGen = Math.max(fence.minClientGen, clientGen);
+            snapshots.clearBeforeGeneration(sessionId, fence.minClientGen);
+          } else {
+            snapshots.clear(sessionId);
+          }
+          if (!snapshots.hasActive(sessionId)) options.onSnapshotCleared?.(sessionId);
           return json({ ok: true });
+        }
+        const fenceBefore = snapshotFenceFor(sessionId, epoch);
+        const clearSeqBefore = fenceBefore.serverClearSeq;
+        if (clientGen !== undefined && clientGen < fenceBefore.minClientGen) {
+          return errorResponse("conflict", "Snapshot upload was superseded by a newer clear", 409);
         }
         try {
           const bodyText = await readBoundedRequestBody(request, 12 * 1024 * 1024);
@@ -794,6 +830,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               "Snapshot fence is no longer an active desktop connection",
               403,
             );
+          const fenceAfter = snapshotFenceFor(sessionId, epoch);
+          if (
+            (clientGen !== undefined && clientGen < fenceAfter.minClientGen) ||
+            (clientGen === undefined && fenceAfter.serverClearSeq !== clearSeqBefore)
+          ) {
+            return errorResponse(
+              "conflict",
+              "Snapshot upload was superseded by a newer clear",
+              409,
+            );
+          }
           const pointer =
             payload.pointer && typeof payload.pointer === "object"
               ? {
@@ -806,6 +853,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             ownerId: clientId,
             connectionEpoch: epoch,
+            ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
             png: Buffer.from(payload.pngBase64, "base64"),
             imageWidth: Number(payload.imageWidth),
             imageHeight: Number(payload.imageHeight),

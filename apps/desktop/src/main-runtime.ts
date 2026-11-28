@@ -551,6 +551,7 @@ function createWindow() {
           "Content-Type": "application/json",
           "X-Client-Id": record.clientId,
           "X-Connection-Epoch": String(identity.connectionEpoch),
+          "X-Snapshot-Generation": String(startGen),
         },
         body: JSON.stringify({
           pngBase64: captured.png.toString("base64"),
@@ -565,19 +566,8 @@ function createWindow() {
       },
     );
     if (snapshotGeneration !== startGen) {
-      // Clear ran while the upload was in flight; ensure the server drops the stale upload too.
-      if (uploaded.available) {
-        void controlHttpRequest(
-          `/v1/sessions/${encodeURIComponent(identity.sessionId)}/snapshots`,
-          {
-            method: "DELETE",
-            headers: {
-              "X-Client-Id": record.clientId,
-              "X-Connection-Epoch": String(identity.connectionEpoch),
-            },
-          },
-        );
-      }
+      // Clear already fenced out startGen on the server via X-Snapshot-Generation; do not issue a
+      // session-wide DELETE that could wipe a newer capture started after Clear.
       return { available: false, reason: "snapshot cleared during upload" };
     }
     if (!uploaded.available) {
@@ -588,7 +578,7 @@ function createWindow() {
     return { available: true };
   };
   const clearActiveSnapshot = async () => {
-    snapshotGeneration += 1;
+    const clearGen = ++snapshotGeneration;
     const record = controlSockets.get(window.webContents.id);
     if (!record?.identity) {
       setBubbleSnapshot({ active: false });
@@ -601,6 +591,7 @@ function createWindow() {
         headers: {
           "X-Client-Id": record.clientId,
           "X-Connection-Epoch": String(record.identity.connectionEpoch),
+          "X-Snapshot-Generation": String(clearGen),
         },
       },
     );

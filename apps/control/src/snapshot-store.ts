@@ -38,6 +38,7 @@ export interface EphemeralSnapshot {
   createdAt: number;
   expiresAt: number;
   armedUntil: number;
+  clientGeneration?: number;
 }
 
 export type SnapshotMetadata = Omit<EphemeralSnapshot, "png" | "axText"> & {
@@ -58,6 +59,7 @@ export interface SnapshotPutInput {
   pointer?: SnapshotPointer;
   capturedAt?: string;
   armWindowMs?: number;
+  clientGeneration?: number;
 }
 
 export function isValidPng(bytes: Buffer): boolean {
@@ -144,6 +146,7 @@ export class SnapshotStore {
       createdAt,
       expiresAt: createdAt + this.ttlMs,
       armedUntil: createdAt + (input.armWindowMs ?? this.armWindowMs),
+      ...(input.clientGeneration !== undefined ? { clientGeneration: input.clientGeneration } : {}),
     };
     const existing = this.bySession.get(input.sessionId) ?? [];
     existing.push(record);
@@ -174,6 +177,17 @@ export class SnapshotStore {
 
   clear(sessionId: string): boolean {
     return this.bySession.delete(sessionId);
+  }
+
+  /** Remove only snapshots older than `minClientGeneration`, preserving newer captures. */
+  clearBeforeGeneration(sessionId: string, minClientGeneration: number): boolean {
+    const list = this.bySession.get(sessionId);
+    if (!list) return false;
+    const kept = list.filter((entry) => (entry.clientGeneration ?? -1) >= minClientGeneration);
+    if (kept.length === list.length) return false;
+    if (kept.length === 0) this.bySession.delete(sessionId);
+    else this.bySession.set(sessionId, kept);
+    return true;
   }
 
   clearByConnection(sessionId: string, connectionEpoch: number): boolean {

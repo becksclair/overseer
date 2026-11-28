@@ -313,4 +313,126 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       await service.close();
     }
   });
+
+  test("server-side X-Snapshot-Generation fence rejects delayed pre-Clear uploads and preserves newer captures", async () => {
+    const snapshots = new SnapshotStore({ maxPerSession: 3 });
+    const armed: string[] = [];
+    const cleared: string[] = [];
+    const service = createControlService({
+      port: 0,
+      snapshots,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
+      onSnapshotArmed: (meta) => armed.push(meta.window.title),
+      onSnapshotCleared: (sessionId) => cleared.push(sessionId),
+    });
+    const baseUrl = `http://127.0.0.1:${service.port}`;
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+        headers: { Authorization: "Bearer admin-secret", "x-client-id": "desk-gen" },
+      } as never);
+      const ready = new Promise<{ sessionId: string; connectionEpoch: number }>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            resolve({
+              sessionId: String(msg.sessionId),
+              connectionEpoch: Number(msg.connectionEpoch),
+            });
+          }
+        });
+      });
+      await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "snap-sess-gen",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const { sessionId, connectionEpoch } = await ready;
+
+      // Clear advances generation to 1.
+      const clear1 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "1",
+        },
+      });
+      expect(clear1.status).toBe(200);
+
+      // Fresh capture B at generation 1 succeeds and arms.
+      const postB = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "Content-Type": "application/json",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "1",
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 2, title: "Capture B", ownerName: "Zed", pid: 20 },
+        }),
+      });
+      expect(postB.status).toBe(201);
+
+      // Delayed pre-Clear upload A at generation 0 is rejected 409 without storing, arming, or wiping B.
+      const staleA = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "Content-Type": "application/json",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "0",
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 1, title: "Capture A", ownerName: "Old", pid: 10 },
+        }),
+      });
+      expect(staleA.status).toBe(409);
+      expect(armed).toEqual(["Capture B"]);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture B");
+
+      // Reordered DELETE for generation 1 leaves generation 1 (Capture B) intact.
+      const reorderedClear = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "1",
+        },
+      });
+      expect(reorderedClear.status).toBe(200);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture B");
+
+      // Next Clear at generation 2 removes Capture B.
+      const clear2 = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desk-gen",
+          "x-connection-epoch": String(connectionEpoch),
+          "x-snapshot-generation": "2",
+        },
+      });
+      expect(clear2.status).toBe(200);
+      expect(snapshots.hasActive(sessionId)).toBe(false);
+      ws.close();
+    } finally {
+      await service.close();
+    }
+  });
 });
