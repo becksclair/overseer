@@ -281,3 +281,44 @@ describe("overseerd listener ownership", () => {
     }
   });
 });
+
+describe("Mac app database path", () => {
+  for (const existing of [false, true]) {
+    test.skipIf(process.platform !== "darwin")(
+      existing
+        ? "keeps using a checkout database on upgrade"
+        : "creates new databases in Application Support",
+      async () => {
+        const fixture = daemonFixture();
+        const project = join(fixture.home, "projects", "overseer");
+        const legacy = join(project, ".overseer", "overseer.sqlite");
+        const applicationSupport = join(
+          fixture.home,
+          "Library",
+          "Application Support",
+          "Overseer",
+          "overseer.sqlite",
+        );
+        try {
+          if (existing) {
+            mkdirSync(join(project, ".overseer"), { recursive: true });
+            writeFileSync(legacy, "");
+          }
+          const child = fixture.spawn(true, { OVERSEER_PROJECT_DIR: "" });
+          const first = await child.stdout.getReader().read();
+          expect(new TextDecoder().decode(first.value)).toContain(
+            `overseerd listening on 127.0.0.1:${fixture.port}`,
+          );
+          child.stdin.end();
+          expect(await child.exited).toBe(0);
+          expect(readFileSync(existing ? legacy : applicationSupport, "utf8").slice(0, 15)).toBe(
+            "SQLite format 3",
+          );
+          expect(existsSync(existing ? applicationSupport : project)).toBe(false);
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+  }
+});

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { overseerProjectDirectory } from "./project-directory.ts";
+import { overseerLedgerPath, overseerProjectDirectory } from "./project-directory.ts";
 
 describe("Overseer project directory", () => {
   test("derives and creates only the project subtree below an existing home", async () => {
@@ -50,4 +50,24 @@ describe("Overseer project directory", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+});
+
+test("Mac app startup tolerates an unusable legacy path, while standalone validates its project directory", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-ledger-path-"));
+  const blocked = join(home, "projects");
+  try {
+    await writeFile(blocked, "not a directory");
+    expect(await overseerLedgerPath({}, true, home)).toBe(
+      join(home, "Library", "Application Support", "Overseer", "overseer.sqlite"),
+    );
+    await expect(
+      overseerLedgerPath(
+        { OVERSEER_PROJECT_DIR: blocked, OVERSEER_DATABASE: join(home, "explicit.sqlite") },
+        false,
+        home,
+      ),
+    ).rejects.toThrow();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

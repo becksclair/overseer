@@ -19,7 +19,7 @@ import { createOperatorRuntime } from "./runtime.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
-import { overseerProjectDirectory } from "./project-directory.ts";
+import { overseerLedgerPath } from "./project-directory.ts";
 import { createT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
@@ -115,7 +115,11 @@ export async function main(): Promise<void> {
     );
   }
   try {
-    close = await startDaemon(listener, enrollmentQr);
+    close = await startDaemon(
+      listener,
+      enrollmentQr,
+      desktopOwned && process.platform === "darwin",
+    );
   } catch (error) {
     listener.stop(true);
     throw error;
@@ -125,8 +129,9 @@ export async function main(): Promise<void> {
 async function startDaemon(
   listener: ReturnType<typeof reserveControlListener>,
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
+  macAppOwned: boolean,
 ) {
-  const directory = await overseerProjectDirectory(process.env);
+  const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   const operators = await createT3OperatorManager({
     credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
     origin: process.env.OVERSEER_T3_ORIGIN,
@@ -135,7 +140,6 @@ async function startDaemon(
     onError: (error) =>
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
-  const ledgerPath = process.env.OVERSEER_DATABASE ?? `${directory}/.overseer/overseer.sqlite`;
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
