@@ -168,6 +168,7 @@ export type ControlServiceOptions = {
     clientId: string;
     connectionEpoch: number;
     instruction: string;
+    commandId?: string;
     snapshotId?: string;
     diagnosis?: string;
     assertLive?: () => void;
@@ -446,12 +447,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
   const snapshotFence = new Map<
     string,
-    { epoch: number; serverClearSeq: number; minClientGen: number }
+    { epoch: number; serverClearSeq: number; minClientGen: number; captureSequence: number }
   >();
   const snapshotFenceFor = (sessionId: string, epoch: number) => {
     const existing = snapshotFence.get(sessionId);
     if (existing && existing.epoch === epoch) return existing;
-    const fresh = { epoch, serverClearSeq: 0, minClientGen: 0 };
+    const fresh = { epoch, serverClearSeq: 0, minClientGen: 0, captureSequence: 0 };
     snapshotFence.set(sessionId, fresh);
     return fresh;
   };
@@ -845,6 +846,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           return json({ ok: true });
         }
+        const rawCaptureSequence = request.headers.get("x-snapshot-capture-sequence");
+        const captureSequence =
+          rawCaptureSequence === null ? undefined : Number(rawCaptureSequence);
+        if (
+          captureSequence !== undefined &&
+          (!Number.isSafeInteger(captureSequence) || captureSequence < 1)
+        )
+          return errorResponse(
+            "invalid_request",
+            "Snapshot capture sequence must be a positive integer",
+            400,
+          );
         const fenceBefore = snapshotFenceFor(sessionId, epoch);
         const clearSeqBefore = fenceBefore.serverClearSeq;
         if (clientGen !== undefined && clientGen < fenceBefore.minClientGen) {
@@ -874,6 +887,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               409,
             );
           }
+          if (captureSequence !== undefined && captureSequence < fenceAfter.captureSequence)
+            return errorResponse(
+              "conflict",
+              "Snapshot upload was superseded by a newer capture",
+              409,
+            );
           const visualTurnId =
             typeof payload.visualTurnId === "string" && payload.visualTurnId
               ? payload.visualTurnId
@@ -923,6 +942,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : {}),
             ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
           });
+          if (captureSequence !== undefined) fenceAfter.captureSequence = captureSequence;
           if (payload.arm !== false) options.onSnapshotArmed?.(meta);
           return json({ snapshot: meta }, 201);
         } catch (error) {
@@ -996,11 +1016,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.diagnosis === "string" && body.diagnosis.trim()
               ? body.diagnosis.trim().slice(0, 2_000)
               : undefined;
+          const commandId = request.headers.get("x-snapshot-handoff-id");
+          if (
+            commandId !== null &&
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(commandId)
+          )
+            throw new Error("Snapshot handoff ID must be a UUID");
           const result = await options.handoffSnapshotToT3({
             sessionId,
             clientId,
             connectionEpoch: epoch,
             instruction,
+            ...(commandId ? { commandId } : {}),
             ...(snapshotId ? { snapshotId } : {}),
             ...(diagnosis ? { diagnosis } : {}),
             assertLive: () => {

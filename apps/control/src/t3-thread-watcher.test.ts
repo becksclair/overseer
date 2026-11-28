@@ -89,6 +89,59 @@ describe("T3ThreadWatcher (Phase 2)", () => {
     ]);
   });
 
+  test("waits for all live work to clear even when status and run ID stay idle", async () => {
+    let state = {
+      status: "running",
+      activeRunId: "run-1" as string | null,
+      pendingBackgroundTasks: [] as unknown[],
+      blockedOnThreadWait: false,
+    };
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        listThreads: async () => ({ threads: [] }),
+        readThreadActivity: async (threadId) => ({
+          thread: { threadId, title: "busy thread", latestRunId: "run-1", ...state },
+          items: [],
+        }),
+        listPendingQuestions: async () => ({ requestIds: [] }),
+        readPendingQuestion: async () => ({}),
+      },
+    });
+    watcher.watch("t-busy");
+    expect(await watcher.pollOnce()).toEqual([]);
+    state = { ...state, status: "idle", pendingBackgroundTasks: [{}], blockedOnThreadWait: true };
+    expect(await watcher.pollOnce()).toEqual([]);
+    state = { ...state, activeRunId: null };
+    expect(await watcher.pollOnce()).toEqual([]);
+    state = { ...state, pendingBackgroundTasks: [] };
+    expect(await watcher.pollOnce()).toEqual([]);
+    state = { ...state, blockedOnThreadWait: false };
+    expect((await watcher.pollOnce()).map((e) => e.kind)).toEqual(["completed"]);
+    expect(await watcher.pollOnce()).toEqual([]);
+  });
+
+  test("uses the newest matching error in T3 activity", async () => {
+    let status = "running";
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        listThreads: async () => ({ threads: [] }),
+        readThreadActivity: async (threadId) => ({
+          thread: { threadId, title: "failed thread", status, latestRunId: "run-2" },
+          items: [
+            { itemId: "new", type: "error", runId: "run-2", text: "Terminal failure" },
+            { itemId: "old", type: "error", runId: "run-2", text: "Earlier retry" },
+          ],
+        }),
+        listPendingQuestions: async () => ({ requestIds: [] }),
+        readPendingQuestion: async () => ({}),
+      },
+    });
+    watcher.watch("t-errors");
+    expect(await watcher.pollOnce()).toEqual([]);
+    status = "failed";
+    expect((await watcher.pollOnce())[0]?.summary).toContain("Terminal failure");
+  });
+
   test("reports each approval in a run and never mistakes a failed question lookup for one", async () => {
     let pendingRequestCount = 1;
     let items: Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>>["items"] = [];

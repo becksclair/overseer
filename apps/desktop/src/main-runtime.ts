@@ -390,7 +390,7 @@ async function controlHealth() {
   }
 }
 
-async function controlHttpRequest(endpointPath, options = {}) {
+async function controlHttpRequest(endpointPath, options = {}, onUnconfirmed) {
   const token = controlToken();
   if (!token)
     return {
@@ -398,6 +398,7 @@ async function controlHttpRequest(endpointPath, options = {}) {
       reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
     };
   let response;
+  let text;
   try {
     const url = new URL(endpointPath, controlHttpBaseUrl());
     response = await fetch(url, {
@@ -405,13 +406,14 @@ async function controlHttpRequest(endpointPath, options = {}) {
       headers: { Authorization: `Bearer ${token}`, ...options.headers },
       signal: AbortSignal.timeout(10_000),
     });
+    text = await response.text();
   } catch (error) {
+    if (onUnconfirmed && (!response || response.ok)) return onUnconfirmed();
     return {
       available: false,
       reason: error instanceof Error ? error.message : "control request failed",
     };
   }
-  const text = await response.text();
   let body;
   try {
     body = text ? JSON.parse(text) : undefined;
@@ -490,6 +492,8 @@ function createWindow() {
   let snapshotClearTimer;
   let retainedSnapshotAppName;
   let snapshotGeneration = 0;
+  let snapshotCaptureSequence = 0;
+  let displayedCaptureSequence = 0;
   let snapshotUiVersion = 0;
   const setBubbleSnapshot = (state, autoHideMs) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
@@ -544,6 +548,7 @@ function createWindow() {
     }
     const identity = { ...record.identity };
     const startGen = snapshotGeneration;
+    const captureSequence = ++snapshotCaptureSequence;
     if (mode === "region") regionCaptureInFlight = true;
     let captured;
     try {
@@ -567,6 +572,8 @@ function createWindow() {
     if (snapshotGeneration !== startGen) {
       return { available: false, reason: "snapshot cleared during capture" };
     }
+    if (captureSequence !== snapshotCaptureSequence)
+      return { available: false, reason: "superseded by a newer capture" };
     if (captured.status !== "captured") {
       if (captured.reason !== "cancelled") showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
@@ -588,6 +595,7 @@ function createWindow() {
           "X-Client-Id": record.clientId,
           "X-Connection-Epoch": String(identity.connectionEpoch),
           "X-Snapshot-Generation": String(startGen),
+          "X-Snapshot-Capture-Sequence": String(captureSequence),
         },
         body: JSON.stringify({
           pngBase64: captured.png.toString("base64"),
@@ -606,10 +614,15 @@ function createWindow() {
       // session-wide DELETE that could wipe a newer capture started after Clear.
       return { available: false, reason: "snapshot cleared during upload" };
     }
+    if (captureSequence < displayedCaptureSequence)
+      return { available: false, reason: "superseded by a newer capture" };
     if (!uploaded.available) {
+      if (captureSequence !== snapshotCaptureSequence)
+        return { available: false, reason: "superseded by a newer capture" };
       showSnapshotFailure(uploaded.reason, 4_500);
       return { available: false, reason: uploaded.reason };
     }
+    displayedCaptureSequence = captureSequence;
     setBubbleSnapshot({ active: true, appName: captured.window.ownerName });
     return { available: true };
   };
@@ -1247,6 +1260,7 @@ ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
     !input.instruction.trim()
   )
     return { available: false, reason: "Control session and instruction are required" };
+  const commandId = crypto.randomUUID();
   return controlHttpRequest(
     `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/snapshots/handoff`,
     {
@@ -1255,6 +1269,7 @@ ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
         "Content-Type": "application/json",
         "X-Client-Id": record.clientId,
         "X-Connection-Epoch": String(record.identity.connectionEpoch),
+        "X-Snapshot-Handoff-Id": commandId,
       },
       body: JSON.stringify({
         instruction: input.instruction.trim(),
@@ -1262,6 +1277,7 @@ ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
         ...(typeof input.diagnosis === "string" ? { diagnosis: input.diagnosis } : {}),
       }),
     },
+    () => ({ available: true, body: { status: "indeterminate", commandId } }),
   );
 });
 
