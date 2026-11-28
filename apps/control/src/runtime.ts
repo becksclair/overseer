@@ -280,6 +280,7 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       providerSessionId?: string;
       content: string;
+      key?: string;
     }): boolean;
   };
   visionLane?: ReturnType<typeof createVisionLane>;
@@ -1842,6 +1843,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onError: (error) => options.onError?.(error),
       onDeliver: (event) => {
         const detail = event.title ? `${event.title}: ${event.summary}` : event.summary;
+        // What the event is about, so a newer update replaces one not yet heard.
+        const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
         if (event.delivery === "silent") {
           // Watches are hers, not one session's, so every call she is on hears of them.
           for (const [voiceSessionId, conn] of openAiConnections) {
@@ -1849,7 +1852,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             options.openAiRealtime?.noteWatch?.({
               voiceSessionId,
               providerSessionId: conn.providerSessionId,
-              key: `${event.source}:${event.subjectId || event.title || event.kind}`,
+              key,
               brief: `Watched ${event.source} update (${event.kind}): ${detail}`,
             });
           }
@@ -1864,6 +1867,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 voiceSessionId,
                 providerSessionId: conn.providerSessionId,
                 content: detail,
+                key,
               })
             )
               queuedOnCall = true;

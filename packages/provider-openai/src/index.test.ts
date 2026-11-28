@@ -22,6 +22,7 @@ const TIMING = {
   orphanDelegationMs: 40,
   workingNudgeMs: [60],
   ackWindowMs: 0,
+  idleNudgeQuietMs: 20,
   reconnectMinMs: 5,
   reconnectMaxMs: 20,
   recordingPollMs: 5,
@@ -398,6 +399,29 @@ describe("OpenAiLiveGateway", () => {
     await Bun.sleep(300);
     expect(live.appends("thinking")).toHaveLength(2);
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
+  });
+
+  test("a queued spoken watch update is replaced by a newer one about the same thing", async () => {
+    const live = harness();
+    await live.start();
+    live.state.activeTask = "Busy";
+    const nudge = (content: string, key?: string) =>
+      live.gateway.enqueueIdleNudge({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        content,
+        ...(key ? { key } : {}),
+      });
+    nudge("Fix is waiting on your approval.", "t3:thread-1");
+    nudge("Fix finished its run.", "t3:thread-1");
+    nudge("CI is green.");
+    live.state.activeTask = undefined;
+    await Bun.sleep(200);
+    const spoken = live.appends("commentary").map((frame) => frame.content as string);
+    expect(spoken).toHaveLength(2);
+    expect(spoken[0]).toContain("Fix finished its run.");
+    expect(spoken.join("\n")).not.toContain("waiting on your approval");
+    expect(spoken[1]).toContain("CI is green.");
   });
 
   test("LiveContextMeter reports a compaction only for a large drop from near the limit", () => {
