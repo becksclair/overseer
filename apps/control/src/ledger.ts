@@ -1990,6 +1990,26 @@ export class Ledger {
     }
   }
 
+  currentSessionConnection(sessionId: string):
+    | {
+        provider: Provider;
+        connectionEpoch: number;
+        owner: ReturnType<typeof latestSessionOwner>;
+      }
+    | undefined {
+    const row = this.database
+      .query<{ provider: Provider; connection_epoch: number }, [string]>(
+        "SELECT provider, connection_epoch FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (!row) return undefined;
+    return {
+      provider: row.provider,
+      connectionEpoch: row.connection_epoch,
+      owner: latestSessionOwner(this.database, sessionId),
+    };
+  }
+
   sessionEventSequence(sessionId: string): number {
     return this.session(sessionId).last_event_sequence;
   }
@@ -6003,6 +6023,7 @@ export class Ledger {
         SELECT envelope_json FROM session_events
         WHERE session_id = ? AND sequence > ? AND sequence <= ?
           AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         ORDER BY sequence DESC
         LIMIT ?
       `)
@@ -6017,13 +6038,15 @@ export class Ledger {
         (
           event,
         ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-          event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+          event.ingestionPolicy !== "exclude",
       );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
         SELECT COUNT(*) AS count FROM session_events
         WHERE session_id = ? AND sequence > ? AND sequence <= ?
           AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
       `)
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
@@ -6098,6 +6121,7 @@ export class Ledger {
           SELECT envelope_json FROM session_events
           WHERE session_id = ? AND sequence > ? AND sequence <= ?
             AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
           ORDER BY sequence DESC
           LIMIT ?
         `)
@@ -6113,6 +6137,7 @@ export class Ledger {
           SELECT COUNT(*) AS count FROM session_events
           WHERE session_id = ? AND sequence > ? AND sequence <= ?
             AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");

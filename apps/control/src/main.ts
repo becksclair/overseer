@@ -14,6 +14,7 @@ import {
 import { Ledger } from "./ledger.ts";
 import type { AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
 import { overseerProjectDirectory } from "./project-directory.ts";
@@ -74,7 +75,10 @@ export async function main(): Promise<void> {
   let voice:
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
-        "handleOpenAiFunctionCall" | "activeTaskInstruction" | "recordVoiceTurn"
+        | "handleOpenAiFunctionCall"
+        | "handleVisualQuestion"
+        | "activeTaskInstruction"
+        | "recordVoiceTurn"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -88,6 +92,10 @@ export async function main(): Promise<void> {
     async onFunctionCall(call) {
       if (!voice) throw new Error("Operator runtime is not ready");
       await voice.handleOpenAiFunctionCall(call);
+    },
+    async onVisualQuestion(question) {
+      if (!voice) return;
+      await voice.handleVisualQuestion(question);
     },
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
@@ -149,9 +157,15 @@ export async function main(): Promise<void> {
     );
     return { qr: androidEnrollmentQrSchema.parse(JSON.parse(issued.payload)) };
   };
+  const visionLane = createVisionLane({
+    apiKey: openAiApiKey,
+    model: process.env.OVERSEER_VISION_MODEL,
+    onError: (error) => console.error("Vision lane request failed", errorMessage(error)),
+  });
   const runtime = await createOperatorRuntime({
     operators,
     openAiRealtime,
+    visionLane,
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),

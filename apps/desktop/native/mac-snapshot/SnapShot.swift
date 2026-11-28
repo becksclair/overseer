@@ -1,0 +1,500 @@
+import ApplicationServices
+import AppKit
+import CoreGraphics
+import Foundation
+
+// Ephemeral macOS window capture + same-PID visible-only AX reader for Overseer.
+// Always unlinks its 0600 temporary PNG before exit and enforces native denylists pre-capture.
+
+struct Bounds: Codable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+struct WindowMeta: Codable {
+    let id: Int
+    let title: String
+    let bundleId: String?
+    let ownerName: String
+    let pid: Int32
+    let bounds: Bounds
+}
+
+struct PointerCoord: Codable {
+    let x: Int
+    let y: Int
+    let insideWindow: Bool
+}
+
+struct CaptureSuccess: Codable {
+    let status: String
+    let window: WindowMeta
+    let imageWidth: Int
+    let imageHeight: Int
+    let pngBase64: String
+    let axText: String?
+    let axTruncated: Bool
+    let pointer: PointerCoord?
+    let capturedAt: String
+}
+
+struct CaptureFailure: Codable {
+    let status: String
+    let reason: String
+    let message: String
+}
+
+struct PreflightResult: Codable {
+    let screenCaptureGranted: Bool
+    let accessibilityGranted: Bool
+}
+
+let defaultDeniedBundles: Set<String> = [
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.agilebits.onepassword-osx",
+    "com.apple.keychainaccess",
+    "com.bitwarden.desktop",
+    "com.apple.SecurityAgent",
+    "com.apple.UserNotificationCenter",
+]
+
+let messagingBundles: Set<String> = [
+    "com.apple.MobileSMS",
+    "org.whispersystems.signal-desktop",
+]
+
+let browserBundles: Set<String> = [
+    "com.brave.Browser",
+    "com.brave.Browser.beta",
+    "com.brave.Browser.nightly",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "company.thebrowser.Browser",
+    "org.mozilla.firefox",
+    "com.microsoft.edgemac",
+    "com.vivaldi.Vivaldi",
+]
+
+let maxCaptureWidth: Double = 2560
+let maxCaptureHeight: Double = 1600
+let maxAxChars = 8000
+let maxAxDepth = 14
+let maxAxNodes = 600
+
+func writeJson<T: Encodable>(_ value: T) -> Never {
+    let encoder = JSONEncoder()
+    if let data = try? encoder.encode(value) {
+        FileHandle.standardOutput.write(data)
+    }
+    exit(0)
+}
+
+func fail(_ reason: String, _ message: String) -> Never {
+    writeJson(CaptureFailure(status: "unavailable", reason: reason, message: message))
+}
+
+func parseArgs() -> (command: String, flags: [String: String], bools: Set<String>) {
+    let args = Array(CommandLine.arguments.dropFirst())
+    let command = args.first ?? "preflight"
+    var flags: [String: String] = [:]
+    var bools: Set<String> = []
+    var i = 1
+    while i < args.count {
+        let arg = args[i]
+        if arg == "--allow-messaging" {
+            bools.insert(arg)
+            i += 1
+        } else if arg.hasPrefix("--"), i + 1 < args.count {
+            flags[arg] = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return (command, flags, bools)
+}
+
+func splitCsv(_ raw: String?) -> [String] {
+    guard let raw, !raw.isEmpty else { return [] }
+    return raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+}
+
+func bundleIdForPid(_ pid: Int32) -> String? {
+    NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+}
+
+func resolveTargetWindow(excludePid: Int32, preferredPid: Int32?) -> WindowMeta? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var candidates: [WindowMeta] = []
+    for entry in list {
+        guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+              pid != excludePid,
+              let layer = entry[kCGWindowLayer as String] as? Int,
+              layer == 0,
+              let windowId = entry[kCGWindowNumber as String] as? Int,
+              let alpha = entry[kCGWindowAlpha as String] as? Double,
+              alpha > 0,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let bx = boundsDict["X"] as? Double,
+              let by = boundsDict["Y"] as? Double,
+              let bw = boundsDict["Width"] as? Double,
+              let bh = boundsDict["Height"] as? Double,
+              bw >= 80, bh >= 60 else { continue }
+        let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // Skip macOS ScreenCaptureKit sharing-indicator pill windows.
+        if title == "Window" && bw < 110 && bh < 32 { continue }
+        let ownerName = (entry[kCGWindowOwnerName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if ownerName.isEmpty { continue }
+        let bundleId = bundleIdForPid(pid)
+        candidates.append(WindowMeta(
+            id: windowId,
+            title: title,
+            bundleId: bundleId,
+            ownerName: ownerName,
+            pid: pid,
+            bounds: Bounds(x: bx, y: by, width: bw, height: bh)
+        ))
+    }
+    if let preferredPid, let match = candidates.first(where: { $0.pid == preferredPid }) {
+        return match
+    }
+    return candidates.first
+}
+
+func axAttribute(_ element: AXUIElement, _ attr: String) -> AnyObject? {
+    var value: AnyObject?
+    let err = AXUIElementCopyAttributeValue(element, attr as CFString, &value)
+    return err == .success ? value : nil
+}
+
+func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let posVal = axAttribute(element, kAXPositionAttribute),
+          let sizeVal = axAttribute(element, kAXSizeAttribute) else { return nil }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    guard CFGetTypeID(posVal) == AXValueGetTypeID(),
+          CFGetTypeID(sizeVal) == AXValueGetTypeID(),
+          AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
+          AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else { return nil }
+    return CGRect(origin: point, size: size)
+}
+
+func matchAxWindow(pid: Int32, target: WindowMeta) -> AXUIElement? {
+    let app = AXUIElementCreateApplication(pid)
+    guard let rawWindows = axAttribute(app, kAXWindowsAttribute) as? [AXUIElement], !rawWindows.isEmpty else {
+        return nil
+    }
+    let targetRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
+    let boundsMatch: (AXUIElement, Double) -> Bool = { win, tol in
+        guard let frame = axFrame(win) else { return false }
+        return abs(frame.origin.x - targetRect.origin.x) <= tol &&
+            abs(frame.origin.y - targetRect.origin.y) <= tol &&
+            abs(frame.width - targetRect.width) <= tol &&
+            abs(frame.height - targetRect.height) <= tol
+    }
+    let titleMatches: (AXUIElement) -> Bool = { win in
+        guard !target.title.isEmpty else { return true }
+        let title = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return title == target.title
+    }
+    // Require a unique match whose title never conflicts with target.title; refuse ambiguous siblings.
+    let exactMatches = rawWindows.filter { boundsMatch($0, 4) && titleMatches($0) }
+    if exactMatches.count == 1 { return exactMatches[0] }
+    if exactMatches.count > 1 { return nil }
+    let tightMatches = rawWindows.filter { boundsMatch($0, 8) && titleMatches($0) }
+    return tightMatches.count == 1 ? tightMatches[0] : nil
+}
+
+func extractOriginHost(from raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let normalized = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+    guard let host = URL(string: normalized)?.host?.lowercased(), !host.isEmpty else { return nil }
+    return host
+}
+
+func readBrowserActiveHost(pid: Int32, target: WindowMeta) -> String? {
+    guard AXIsProcessTrusted(), let win = matchAxWindow(pid: pid, target: target) else { return nil }
+    if let doc = axAttribute(win, kAXDocumentAttribute) as? String, let host = extractOriginHost(from: doc) {
+        return host
+    }
+    // Bounded BFS for a non-editable loaded AXWebArea exposing AXURL; never trust editable address
+    // or search fields, which can hold an unsubmitted or page-controlled URL.
+    var queue: [(AXUIElement, Int)] = [(win, 0)]
+    var visited = 0
+    while !queue.isEmpty && visited < 120 {
+        let (node, depth) = queue.removeFirst()
+        visited += 1
+        let role = axAttribute(node, kAXRoleAttribute) as? String ?? ""
+        if role == "AXWebArea" {
+            if let url = axAttribute(node, kAXURLAttribute) as? URL, let host = extractOriginHost(from: url.absoluteString) {
+                return host
+            }
+            if let urlStr = axAttribute(node, kAXURLAttribute) as? String, let host = extractOriginHost(from: urlStr) {
+                return host
+            }
+        }
+        if depth < 6, let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in children.prefix(24) {
+                queue.append((child, depth + 1))
+            }
+        }
+    }
+    return nil
+}
+
+func hostMatchesDenied(_ host: String, deniedDomains: [String]) -> Bool {
+    let lower = host.lowercased()
+    return deniedDomains.contains { domain in
+        lower == domain || lower.hasSuffix(".\(domain)")
+    }
+}
+
+func axVisibleString(_ element: AXUIElement) -> String? {
+    guard let rangeVal = axAttribute(element, kAXVisibleCharacterRangeAttribute),
+          CFGetTypeID(rangeVal) == AXValueGetTypeID() else { return nil }
+    var visibleRange = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &visibleRange),
+          visibleRange.length > 0 else { return nil }
+    var paramRange = visibleRange
+    guard let axRange = AXValueCreate(.cfRange, &paramRange) else { return nil }
+    var result: AnyObject?
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        kAXStringForRangeParameterizedAttribute as CFString,
+        axRange,
+        &result
+    )
+    return err == .success ? (result as? String) : nil
+}
+
+func readVisibleAxText(pid: Int32, target: WindowMeta) -> (text: String?, truncated: Bool) {
+    guard AXIsProcessTrusted(), let win = matchAxWindow(pid: pid, target: target) else {
+        return (nil, false)
+    }
+    let windowRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
+    let viewportRoles: Set<String> = ["AXScrollArea", "AXWebArea", "AXSplitGroup", "AXWindow", "AXSheet"]
+    var lines: [String] = []
+    var totalChars = 0
+    var truncated = false
+    var visited = 0
+
+    func walk(_ node: AXUIElement, _ depth: Int, _ clipRect: CGRect) {
+        if truncated || depth > maxAxDepth || visited >= maxAxNodes {
+            if visited >= maxAxNodes { truncated = true }
+            return
+        }
+        visited += 1
+        if let hidden = axAttribute(node, "AXHidden") as? Bool, hidden { return }
+        // Require a verified on-screen frame intersecting the clipped viewport; otherwise fall back to pixels.
+        guard let frame = axFrame(node),
+              frame.width > 0, frame.height > 0,
+              frame.intersects(clipRect) else { return }
+
+        let rawRole = axAttribute(node, kAXRoleAttribute) as? String ?? ""
+        let role = rawRole.replacingOccurrences(of: "AX", with: "")
+        let nextClip = viewportRoles.contains(rawRole) ? clipRect.intersection(frame) : clipRect
+        if nextClip.isNull || nextClip.width <= 0 || nextClip.height <= 0 { return }
+
+        var parts: [String] = []
+        let appendClean = { (raw: String) in
+            let cleaned = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty && !parts.contains(cleaned) { parts.append(cleaned) }
+        }
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let str = axAttribute(node, attr) as? String { appendClean(str) }
+        }
+        // For editable/scrollable text controls (including horizontally scrolled text fields),
+        // require a verified visible character range; otherwise fall back to pixels.
+        let textInputRoles: Set<String> = [
+            kAXTextAreaRole as String,
+            kAXTextFieldRole as String,
+            kAXComboBoxRole as String,
+            "AXSearchField",
+            "AXWebArea",
+        ]
+        if let visibleStr = axVisibleString(node) {
+            appendClean(visibleStr)
+        } else if !textInputRoles.contains(rawRole) {
+            // Only accept AXValue on non-scrollable controls whose entire frame fits inside the viewport.
+            if clipRect.contains(frame), let str = axAttribute(node, kAXValueAttribute) as? String {
+                appendClean(str)
+            }
+        }
+        if !parts.isEmpty {
+            let line = role.isEmpty ? parts.joined(separator: " — ") : "[\(role)] \(parts.joined(separator: " — "))"
+            if totalChars + line.count + 1 > maxAxChars {
+                let remaining = max(0, maxAxChars - totalChars)
+                if remaining > 16 { lines.append(String(line.prefix(remaining))) }
+                truncated = true
+                return
+            }
+            lines.append(line)
+            totalChars += line.count + 1
+        }
+        if let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+            for child in children {
+                walk(child, depth + 1, nextClip)
+                if truncated { return }
+            }
+        }
+    }
+
+    walk(win, 0, windowRect)
+    guard !lines.isEmpty else { return (nil, false) }
+    return (lines.joined(separator: "\n"), truncated)
+}
+
+func computePointer(target: WindowMeta, imageWidth: Int, imageHeight: Int) -> PointerCoord? {
+    guard target.bounds.width > 0, target.bounds.height > 0 else { return nil }
+    // NSEvent.mouseLocation is in Cocoa bottom-left space relative to primary display (screens[0]).
+    let cocoaPoint = NSEvent.mouseLocation
+    guard let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
+    let quartzX = Double(cocoaPoint.x)
+    let quartzY = Double(primaryHeight) - Double(cocoaPoint.y)
+    let relX = (quartzX - target.bounds.x) / target.bounds.width
+    let relY = (quartzY - target.bounds.y) / target.bounds.height
+    let inside = relX >= 0 && relX <= 1 && relY >= 0 && relY <= 1
+    let px = Int((max(0, min(1, relX)) * Double(imageWidth)).rounded())
+    let py = Int((max(0, min(1, relY)) * Double(imageHeight)).rounded())
+    return PointerCoord(x: px, y: py, insideWindow: inside)
+}
+
+func captureWindowPng(windowId: Int) -> (png: Data, width: Int, height: Int)? {
+    let tempUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("overseer-snap-\(UUID().uuidString).png")
+    FileManager.default.createFile(atPath: tempUrl.path, contents: nil, attributes: [.posixPermissions: 0o600])
+    defer {
+        try? FileManager.default.removeItem(at: tempUrl)
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-l", String(windowId), "-o", "-x", "-t", "png", tempUrl.path]
+    do {
+        try proc.run()
+        proc.waitUntilExit()
+    } catch {
+        return nil
+    }
+    guard proc.terminationStatus == 0,
+          let rawData = try? Data(contentsOf: tempUrl),
+          let rep = NSBitmapImageRep(data: rawData),
+          rep.pixelsWide > 0, rep.pixelsHigh > 0 else { return nil }
+
+    let width = rep.pixelsWide
+    let height = rep.pixelsHigh
+    let scale = min(maxCaptureWidth / Double(width), maxCaptureHeight / Double(height), 1.0)
+    if scale >= 1.0 {
+        return (rawData, width, height)
+    }
+    let targetW = max(1, Int((Double(width) * scale).rounded()))
+    let targetH = max(1, Int((Double(height) * scale).rounded()))
+    guard let cgImage = rep.cgImage,
+          let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: nil,
+              width: targetW,
+              height: targetH,
+              bitsPerComponent: 8,
+              bytesPerRow: 0,
+              space: colorSpace,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else {
+        return (rawData, width, height)
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+    guard let scaledCg = ctx.makeImage(),
+          let png = NSBitmapImageRep(cgImage: scaledCg).representation(using: .png, properties: [:]) else {
+        return (rawData, width, height)
+    }
+    return (png, targetW, targetH)
+}
+
+let (command, flags, bools) = parseArgs()
+
+switch command {
+case "preflight":
+    writeJson(PreflightResult(
+        screenCaptureGranted: CGPreflightScreenCaptureAccess(),
+        accessibilityGranted: AXIsProcessTrusted()
+    ))
+
+case "capture-window":
+    guard CGPreflightScreenCaptureAccess() else {
+        fail("screen_recording_denied", "Allow Screen Recording for Overseer in System Settings.")
+    }
+    let excludePid = Int32(flags["--exclude-pid"] ?? "") ?? ProcessInfo.processInfo.processIdentifier
+    let preferredPid = flags["--preferred-pid"].flatMap { Int32($0) }
+    let allowMessaging = bools.contains("--allow-messaging")
+    let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
+    let deniedTitles = splitCsv(flags["--denied-titles"])
+    let deniedDomains = splitCsv(flags["--denied-domains"])
+
+    guard let target = resolveTargetWindow(excludePid: excludePid, preferredPid: preferredPid) else {
+        fail("no_window", "No eligible foreground window is available to capture.")
+    }
+
+    let bundleLower = target.bundleId?.lowercased() ?? ""
+    if defaultDeniedBundles.contains(where: { $0.lowercased() == bundleLower }) || extraDeniedBundles.contains(bundleLower) {
+        fail("denied_app", "Capture is blocked for \(target.ownerName).")
+    }
+    if !allowMessaging && messagingBundles.contains(where: { $0.lowercased() == bundleLower }) {
+        fail("denied_messaging", "Capture for \(target.ownerName) requires an explicit capture gesture.")
+    }
+    let titleLower = target.title.lowercased()
+    if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
+        fail("denied_title", "Capture is blocked by your window-title denylist.")
+    }
+
+    let isBrowser = browserBundles.contains(where: { $0.lowercased() == bundleLower })
+    var preHost: String?
+    if isBrowser && !deniedDomains.isEmpty {
+        guard let host = readBrowserActiveHost(pid: target.pid, target: target) else {
+            fail("unverified_browser_origin", "Could not verify the active browser domain before capture; declined fail-closed.")
+        }
+        if hostMatchesDenied(host, deniedDomains: deniedDomains) {
+            fail("denied_domain", "Capture is blocked for domain \(host).")
+        }
+        preHost = host
+    }
+
+    guard let captured = captureWindowPng(windowId: target.id) else {
+        fail("capture_failed", "Could not capture the target window.")
+    }
+
+    let ax = readVisibleAxText(pid: target.pid, target: target)
+    let pointer = computePointer(target: target, imageWidth: captured.width, imageHeight: captured.height)
+
+    // TOCTOU re-check covers both pixel capture and AX extraction.
+    if isBrowser && !deniedDomains.isEmpty {
+        guard let postHost = readBrowserActiveHost(pid: target.pid, target: target),
+              postHost == preHost,
+              !hostMatchesDenied(postHost, deniedDomains: deniedDomains) else {
+            fail("origin_changed_during_capture", "The active browser tab changed during capture; discarded fail-closed.")
+        }
+    }
+
+    writeJson(CaptureSuccess(
+        status: "captured",
+        window: target,
+        imageWidth: captured.width,
+        imageHeight: captured.height,
+        pngBase64: captured.png.base64EncodedString(),
+        axText: ax.text,
+        axTruncated: ax.truncated,
+        pointer: pointer,
+        capturedAt: ISO8601DateFormatter().string(from: Date())
+    ))
+
+default:
+    fail("invalid_command", "Unsupported snapshot command: \(command)")
+}

@@ -18,6 +18,7 @@ import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
+import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -148,6 +149,12 @@ export type ControlServiceOptions = {
     owner: SessionOwner;
     connectionEpoch: number;
   }) => void;
+  snapshots?: SnapshotStore;
+  onSnapshotArmed?: (meta: SnapshotMetadata) => void;
+  onSnapshotCleared?: (
+    sessionId: string,
+    options?: { preserveArm?: boolean; minClientGeneration?: number },
+  ) => void;
   handleGeminiMessage?: (input: {
     sessionId: string;
     connectionEpoch: number;
@@ -411,6 +418,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ? join(tmpdir(), `overseer-attachments-${process.pid}-${crypto.randomUUID()}`)
       : `${databasePath}.attachments`);
   const attachments = new AttachmentStore(attachmentRoot, ledger, options.displayAssetRoots);
+  const snapshots = options.snapshots ?? new SnapshotStore();
+  /** Per-session/epoch clear fence preventing delayed pre-Clear uploads from overwriting or deleting newer captures. */
+  const snapshotFence = new Map<
+    string,
+    { epoch: number; serverClearSeq: number; minClientGen: number; captureSequence: number }
+  >();
+  const snapshotFenceFor = (sessionId: string, epoch: number) => {
+    const existing = snapshotFence.get(sessionId);
+    if (existing && existing.epoch === epoch) return existing;
+    const fresh = { epoch, serverClearSeq: 0, minClientGen: 0, captureSequence: 0 };
+    snapshotFence.set(sessionId, fresh);
+    return fresh;
+  };
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
@@ -725,6 +745,172 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           });
           return json({ attachment: meta }, 201);
+        } catch (error) {
+          return errorResponse("invalid_request", safeMessage(error), 400);
+        }
+      }
+      const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshots$/);
+      if (snapshotMatch && (request.method === "POST" || request.method === "DELETE")) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(snapshotMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        const isLiveDesktop = () => {
+          const currentSession = ledger.currentSessionConnection(sessionId);
+          if (
+            !currentSession ||
+            currentSession.connectionEpoch !== epoch ||
+            currentSession.owner !== "desktop"
+          )
+            return false;
+          return [...clients.values()].some(
+            (data) =>
+              data.clientId === clientId &&
+              data.sessionId === sessionId &&
+              data.epoch === epoch &&
+              data.owner === "desktop" &&
+              data.principal.kind === "admin",
+          );
+        };
+        if (!isLiveDesktop())
+          return errorResponse(
+            "forbidden",
+            "Snapshot fence is not an active desktop connection",
+            403,
+          );
+        const rawGen = request.headers.get("x-snapshot-generation");
+        let clientGen: number | undefined;
+        if (rawGen !== null) {
+          const parsed = Number(rawGen);
+          if (!Number.isInteger(parsed) || parsed < 0)
+            return errorResponse(
+              "invalid_request",
+              "x-snapshot-generation must be a non-negative integer",
+              400,
+            );
+          clientGen = parsed;
+        }
+        if (request.method === "DELETE") {
+          const fence = snapshotFenceFor(sessionId, epoch);
+          fence.serverClearSeq += 1;
+          if (clientGen !== undefined) {
+            fence.minClientGen = Math.max(fence.minClientGen, clientGen);
+            snapshots.clearBeforeGeneration(sessionId, fence.minClientGen);
+            options.onSnapshotCleared?.(sessionId, {
+              preserveArm: snapshots.hasActive(sessionId),
+              minClientGeneration: fence.minClientGen,
+            });
+          } else {
+            snapshots.clear(sessionId);
+            options.onSnapshotCleared?.(sessionId);
+          }
+          return json({ ok: true });
+        }
+        const rawCaptureSequence = request.headers.get("x-snapshot-capture-sequence");
+        const captureSequence =
+          rawCaptureSequence === null ? undefined : Number(rawCaptureSequence);
+        if (
+          captureSequence !== undefined &&
+          (!Number.isSafeInteger(captureSequence) || captureSequence < 1)
+        )
+          return errorResponse(
+            "invalid_request",
+            "Snapshot capture sequence must be a positive integer",
+            400,
+          );
+        const fenceBefore = snapshotFenceFor(sessionId, epoch);
+        const clearSeqBefore = fenceBefore.serverClearSeq;
+        if (clientGen !== undefined && clientGen < fenceBefore.minClientGen) {
+          return errorResponse("conflict", "Snapshot upload was superseded by a newer clear", 409);
+        }
+        try {
+          const bodyText = await readBoundedRequestBody(request, 12 * 1024 * 1024);
+          const payload = JSON.parse(bodyText) as Record<string, unknown>;
+          if (typeof payload.pngBase64 !== "string" || !payload.pngBase64)
+            throw new Error("pngBase64 is required");
+          const win = payload.window as Record<string, unknown> | undefined;
+          if (!win || typeof win !== "object") throw new Error("window metadata is required");
+          if (!isLiveDesktop())
+            return errorResponse(
+              "forbidden",
+              "Snapshot fence is no longer an active desktop connection",
+              403,
+            );
+          const fenceAfter = snapshotFenceFor(sessionId, epoch);
+          if (
+            (clientGen !== undefined && clientGen < fenceAfter.minClientGen) ||
+            (clientGen === undefined && fenceAfter.serverClearSeq !== clearSeqBefore)
+          ) {
+            return errorResponse(
+              "conflict",
+              "Snapshot upload was superseded by a newer clear",
+              409,
+            );
+          }
+          if (captureSequence !== undefined && captureSequence < fenceAfter.captureSequence)
+            return errorResponse(
+              "conflict",
+              "Snapshot upload was superseded by a newer capture",
+              409,
+            );
+          if (clientGen !== undefined && clientGen > fenceAfter.minClientGen) {
+            // A post-Clear capture arrived before its DELETE: advance the floor immediately so
+            // delayed older uploads cannot evict it, and invalidate older snapshots and turns.
+            fenceAfter.minClientGen = clientGen;
+            snapshots.clearBeforeGeneration(sessionId, clientGen);
+            options.onSnapshotCleared?.(sessionId, {
+              preserveArm: true,
+              minClientGeneration: clientGen,
+            });
+          }
+          const pointer =
+            payload.pointer && typeof payload.pointer === "object"
+              ? {
+                  x: Number((payload.pointer as Record<string, unknown>).x),
+                  y: Number((payload.pointer as Record<string, unknown>).y),
+                  insideWindow: Boolean((payload.pointer as Record<string, unknown>).insideWindow),
+                }
+              : undefined;
+          const meta = snapshots.put({
+            sessionId,
+            ownerId: clientId,
+            connectionEpoch: epoch,
+            ...(clientGen !== undefined ? { clientGeneration: clientGen } : {}),
+            png: Buffer.from(payload.pngBase64, "base64"),
+            imageWidth: Number(payload.imageWidth),
+            imageHeight: Number(payload.imageHeight),
+            window: {
+              id: Number(win.id),
+              title: typeof win.title === "string" ? win.title : "",
+              ...(typeof win.bundleId === "string" ? { bundleId: win.bundleId } : {}),
+              ownerName: typeof win.ownerName === "string" ? win.ownerName : "",
+              pid: Number(win.pid),
+            },
+            ...(typeof payload.axText === "string" ? { axText: payload.axText } : {}),
+            ...(typeof payload.axTruncated === "boolean"
+              ? { axTruncated: payload.axTruncated }
+              : {}),
+            ...(pointer && Number.isFinite(pointer.x) && Number.isFinite(pointer.y)
+              ? { pointer }
+              : {}),
+            ...(typeof payload.capturedAt === "string" ? { capturedAt: payload.capturedAt } : {}),
+          });
+          if (captureSequence !== undefined) fenceAfter.captureSequence = captureSequence;
+          options.onSnapshotArmed?.(meta);
+          return json({ snapshot: meta }, 201);
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -1131,8 +1317,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
         clients.set(socket, socket.data);
       },
       close(socket) {
+        const closedData = socket.data;
         clients.delete(socket);
         phoneActions.disconnect(socket);
+        if (
+          closedData.sessionId &&
+          closedData.epoch &&
+          snapshots.clearByConnection(closedData.sessionId, closedData.epoch) &&
+          !snapshots.hasActive(closedData.sessionId)
+        ) {
+          options.onSnapshotCleared?.(closedData.sessionId);
+        }
       },
       async message(socket, raw) {
         if (closed) return;
@@ -1231,6 +1426,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               )
                 phoneActions.disconnect(previous);
+            if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
             const geminiInstructions =
               init.provider === "gemini"
@@ -1495,6 +1691,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     publish,
     attachments,
+    snapshots,
     enqueueOwningClientDelivery(input: OwningClientDeliveryRequest) {
       const recipients = [...clients.entries()].filter(
         ([socket, data]) =>
@@ -1613,6 +1810,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      snapshots.clearAll();
+      snapshotFence.clear();
       server.stop(true);
       await attachments.close();
       if (ownsLedger) ledger.close();
