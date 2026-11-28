@@ -59,9 +59,9 @@ public final class WearPhoneService extends WearableListenerService {
         prefs(c).edit().putString("selected", sessionId).apply();
     }
 
-    static void revoke(Context c, SecureCredentialPlugin.DeviceConfig device, Callable<JSONObject> revocation)
+    static void clearEnrollment(Context c, SecureCredentialPlugin.DeviceConfig device, Callable<Void> clearCredential)
         throws Exception {
-        // Serialize revocation with offers so a watch cannot open media between cleanup and revocation.
+        // An offer must finish before cleanup, and the next offer must see the cleared credential.
         try {
             Network.IO.submit(() -> {
                 WearCallBinding saved = binding(c);
@@ -70,25 +70,22 @@ public final class WearPhoneService extends WearableListenerService {
                         finish(c, device, saved);
                         notifyEnded(c, saved);
                     } catch (Exception unavailable) {
-                        Log.w("OverseerWear", "Could not confirm watch hangup before revocation");
+                        Log.w("OverseerWear", "Could not confirm watch hangup before clearing enrollment");
                     }
                 }
-                return revocation.call();
+                clearCredential.call();
+                WearCallBinding remaining = binding(c);
+                prefs(c).edit().clear().apply();
+                if (remaining != null) {
+                    closeControl(remaining.call());
+                    notifyEnded(c, remaining);
+                }
+                return null;
             }).get();
         } catch (ExecutionException failure) {
             if (failure.getCause() instanceof Exception cause) throw cause;
             throw failure;
         }
-    }
-
-    static void enrollmentCleared(Context c) {
-        WearCallBinding saved = binding(c);
-        prefs(c).edit().clear().apply();
-        if (saved == null) return;
-        Network.IO.execute(() -> {
-            closeControl(saved.call());
-            notifyEnded(c, saved);
-        });
     }
 
     static void recover(Context c) {
@@ -260,9 +257,17 @@ public final class WearPhoneService extends WearableListenerService {
                 if (e.code != 401 && e.code != 403 && e.code != 404) throw e;
             }
         }
-        save(c, null);
         closeControl(saved.call());
         monitored = null;
+        clearFinishedBinding(c, saved);
+    }
+
+    private static void clearFinishedBinding(Context c, WearCallBinding finished) {
+        WearCallBinding current = binding(c);
+        if (current != null && !current.equals(finished)) return;
+        // A failed disk commit can already have removed the in-memory preference.
+        if (!prefs(c).edit().remove("call").commit())
+            Network.IO.schedule(() -> clearFinishedBinding(c, finished), 30, TimeUnit.SECONDS);
     }
 
     private static void closeControl(String call) {
@@ -273,7 +278,7 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     private static void save(Context c, WearCallBinding value) throws Exception {
-        if (!prefs(c).edit().putString("call", value == null ? null : value.encode()).commit())
+        if (!prefs(c).edit().putString("call", value.encode()).commit())
             throw new IOException("Could not save watch call");
     }
 

@@ -290,13 +290,16 @@ public class SecureCredentialPlugin extends Plugin {
         ).commit()) throw new IllegalStateException("Credential write failed");
     }
 
-    private void clearLocal() throws Exception {
-        closeControl();
-        WearPhoneService.enrollmentCleared(getContext());
-        preferences().edit().remove(VALUE).commit();
-        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-        store.load(null);
-        if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+    private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
+        WearPhoneService.clearEnrollment(getContext(), device, () -> {
+            if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
+            closeControl();
+            preferences().edit().remove(VALUE).commit();
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+            return null;
+        });
     }
 
     private static String credential() {
@@ -646,7 +649,7 @@ public class SecureCredentialPlugin extends Plugin {
                         resolveEnrollment(call, pending);
                         return;
                     } catch (Exception ignored) {
-                        try { clearLocal(); } catch (Exception ignoredAgain) { }
+                        try { clearEnrollment(pending, false); } catch (Exception ignoredAgain) { }
                     }
                 }
                 call.reject("Enrollment failed", safeCode(error), error);
@@ -764,9 +767,7 @@ public class SecureCredentialPlugin extends Plugin {
         io.execute(() -> {
             try {
                 DeviceConfig value = config();
-                WearPhoneService.revoke(getContext(), value, () ->
-                    execute(value, "/v1/android/devices/self", "DELETE", null));
-                clearLocal();
+                clearEnrollment(value, true);
                 JSObject result = new JSObject();
                 result.put("revoked", true);
                 call.resolve(result);
