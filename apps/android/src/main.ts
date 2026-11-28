@@ -85,6 +85,12 @@ import {
 } from "@overseer/protocol";
 import { contextSnapshotToGeminiTurns } from "@overseer/provider-gemini";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+import {
+  coordinateStartupAssistantLaunch,
+  coordinateWarmAssistantResume,
+  waitForDocumentVisible,
+  type AssistantLaunchConsumption,
+} from "./assistant-launch.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
@@ -107,6 +113,10 @@ type EnrollmentStatus = {
 type CallLocationPreferences = { enabled: boolean; permission: "precise" | "approximate" | "off" };
 type NativeBridge = {
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
+  defaultAssistantAccess(options: {
+    settings?: boolean;
+  }): Promise<{ available: boolean; enabled: boolean }>;
+  consumeAssistantLaunch(options?: { expectedId?: number }): Promise<AssistantLaunchConsumption>;
   callLocation(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -206,7 +216,11 @@ type NativeBridge = {
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: "foregroundLost" | "foregroundReady",
-    listener: (event: { resuming?: boolean }) => void,
+    listener: (event: {
+      resuming?: boolean;
+      assistantLaunch?: boolean;
+      assistantLaunchId?: number;
+    }) => void,
   ): Promise<PluginListenerHandle>;
 };
 
@@ -277,6 +291,8 @@ let selectedSessionId: string | undefined =
 let lifecycleBusy = false;
 let suspended = false;
 let enrolled = false;
+let appReady = false;
+let foregroundEpoch = new AbortController();
 let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
@@ -2092,22 +2108,27 @@ async function reconnectThread() {
   }
 }
 
-async function requestMicrophone() {
+async function requestMicrophone(assistant = false) {
   // The permission sheet can pause the Activity before the call owns a foreground service.
   let permission = await Native.checkPermissions();
-  if (permission.microphone !== "granted")
+  if (permission.microphone !== "granted") {
+    if (assistant)
+      throw new Error("Allow microphone access in Android app settings to start voice.");
     permission = await Native.requestPermissions({ permissions: ["microphone"] });
+  }
   if (permission.microphone !== "granted")
     throw new Error("Allow microphone access in Android app settings to start voice.");
+  if (document.hidden && assistant)
+    await waitForDocumentVisible(document, () => suspended, 1_500, foregroundEpoch.signal);
   if (document.hidden) throw new Error("Return to Overseer to start voice.");
 }
 
-async function startVoice() {
+async function startVoice(options?: { assistant?: boolean }) {
   if (lifecycleBusy) return;
   const target = thread.target;
   try {
     await voiceCall.start(
-      requestMicrophone,
+      () => requestMicrophone(options?.assistant === true),
       async (generation) => {
         setResult("");
         setActivity("connecting");
@@ -2137,7 +2158,7 @@ async function startVoice() {
           await callAudio.start(id);
         }
         voiceCall.assertCurrent(generation);
-        callAudio.showControls();
+        callAudio.showControls(options?.assistant === true);
         interruptButton.disabled = current.provider === "openai" && !openAiMedia?.sessionStarted;
       },
       () => releaseVoice(true, false),
@@ -2690,6 +2711,19 @@ musicPlaybackAccess.addEventListener("click", () => {
   void Native.musicPlaybackAccess({ settings: true }).catch(showError);
 });
 
+const defaultAssistantSetting = $("#default-assistant-setting");
+const defaultAssistantAccess = $<HTMLButtonElement>("#default-assistant-access");
+async function refreshDefaultAssistantAccess() {
+  const { available, enabled } = await Native.defaultAssistantAccess({});
+  defaultAssistantSetting.hidden = !available;
+  defaultAssistantAccess.textContent = available
+    ? `Default digital assistant · ${enabled ? "on" : "off"}`
+    : "Default digital assistant";
+}
+defaultAssistantAccess.addEventListener("click", () => {
+  void Native.defaultAssistantAccess({ settings: true }).catch(showError);
+});
+
 function showApp() {
   return Native.status().then(displayApp);
 }
@@ -2705,6 +2739,59 @@ function finishInitialScreen() {
   );
 }
 
+function syncVoiceUiAfterAction() {
+  renderCatalog();
+  if (voiceCall.phase === "active" && activeProvider === "openai") {
+    setActivity(
+      openAiMedia?.sessionStarted
+        ? document.documentElement.dataset.activity === "speaking"
+          ? "speaking"
+          : "listening"
+        : "connecting",
+    );
+  } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
+}
+
+function startAssistantVoice(refreshCatalogOnError = false) {
+  if (!enrolled || voiceCall.phase !== "idle" || lifecycleBusy) return false;
+  delete document.documentElement.dataset.panel;
+  void startVoice({ assistant: true })
+    .catch((error) => {
+      showError(error);
+      if (refreshCatalogOnError) void refreshCatalog().catch(showError);
+    })
+    .finally(syncVoiceUiAfterAction);
+  return true;
+}
+
+function consumeAndStartAssistantVoice(
+  resuming: boolean,
+  signal: AbortSignal,
+  expectedId?: number,
+) {
+  return coordinateWarmAssistantResume({
+    document,
+    isSuspended: () => suspended,
+    signal,
+    resuming,
+    voicePhase: () => voiceCall.phase,
+    consume: () =>
+      Native.consumeAssistantLaunch(expectedId !== undefined ? { expectedId } : undefined),
+    startAssistantVoice: () => startAssistantVoice(),
+    awaitEnding: () => (voiceCall.ending ?? Promise.resolve()).catch(showError),
+    reconnectThread,
+  });
+}
+
+function startupBackgroundReads(includeCatalog: boolean) {
+  return [
+    ...(includeCatalog ? [refreshCatalog().catch(showError)] : []),
+    loadSettings().catch(showError),
+    refreshMusicPlaybackAccess().catch(showError),
+    refreshDefaultAssistantAccess().catch(showError),
+  ];
+}
+
 async function displayApp(status: EnrollmentStatus) {
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
@@ -2716,20 +2803,33 @@ async function displayApp(status: EnrollmentStatus) {
   serviceOrigin = enrolled ? status.origin : undefined;
   syncHealthPolling();
   finishInitialScreen();
-  // Resolve after the permission sheet closes and the activity resumes, before foreground HTTP or another prompt.
-  await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
-  if (!enrolled) {
-    setSessionConnection();
-    return;
-  }
-  renderConnectionBadge();
-  // The permission sheet pauses the activity. Finish foreground requests before presenting it.
-  await Promise.all([
-    refreshCatalog().catch(showError),
-    loadSettings().catch(showError),
-    refreshMusicPlaybackAccess().catch(showError),
-  ]);
-  await callAudio.offerNotifications();
+  await coordinateStartupAssistantLaunch({
+    enrolled,
+    voicePhase: () => voiceCall.phase,
+    consume: () => Native.consumeAssistantLaunch(),
+    markAppReady: () => {
+      appReady = true;
+    },
+    onUnenrolled: () => {
+      setSessionConnection();
+    },
+    onEnrolledReady: () => {
+      renderConnectionBadge();
+    },
+    offerLocation: () =>
+      Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError),
+    readLocation: () => {
+      void Native.callLocation({}).then(renderCallLocation).catch(showError);
+    },
+    loadBackgroundReads: async (includeCatalog) => {
+      await Promise.all(startupBackgroundReads(includeCatalog));
+    },
+    startBackgroundReads: (includeCatalog) => {
+      void Promise.all(startupBackgroundReads(includeCatalog));
+    },
+    offerNotifications: () => callAudio.offerNotifications(),
+    startAssistantVoice: () => startAssistantVoice(true),
+  });
 }
 
 const scanButton = $("#scan");
@@ -2765,18 +2865,7 @@ function toggleVoice() {
     return;
   void (voiceCall.phase === "active" ? finishConversation() : startVoice())
     .catch(showError)
-    .finally(() => {
-      renderCatalog();
-      if (voiceCall.phase === "active" && activeProvider === "openai") {
-        setActivity(
-          openAiMedia?.sessionStarted
-            ? document.documentElement.dataset.activity === "speaking"
-              ? "speaking"
-              : "listening"
-            : "connecting",
-        );
-      } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
-    });
+    .finally(syncVoiceUiAfterAction);
 }
 voiceToggle.addEventListener("click", toggleVoice);
 threadVoiceToggle.addEventListener("click", toggleVoice);
@@ -3024,6 +3113,8 @@ void Native.addListener("controlStatus", (event) => {
   );
 });
 void Native.addListener("foregroundLost", () => {
+  foregroundEpoch.abort();
+  foregroundEpoch = new AbortController();
   suspended = true;
   syncHealthPolling();
   if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
@@ -3037,10 +3128,25 @@ void Native.addListener("foregroundLost", () => {
   }
 });
 void Native.addListener("foregroundReady", (event) => {
+  foregroundEpoch.abort();
+  foregroundEpoch = new AbortController();
+  const signal = foregroundEpoch.signal;
   suspended = false;
   void Native.callLocation({}).then(renderCallLocation).catch(showError);
-  if (enrolled) void refreshMusicPlaybackAccess().catch(showError);
+  if (enrolled) {
+    void refreshMusicPlaybackAccess().catch(showError);
+    void refreshDefaultAssistantAccess().catch(showError);
+  }
   syncHealthPolling();
+  if (event.assistantLaunch) {
+    if (appReady && enrolled)
+      void consumeAndStartAssistantVoice(
+        event.resuming === true,
+        signal,
+        event.assistantLaunchId,
+      ).catch(showError);
+    return;
+  }
   // The active service owns this socket even across an Activity resume.
   if (voiceCall.phase === "active" || event.resuming) return;
   void (voiceCall.ending ?? Promise.resolve())

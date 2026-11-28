@@ -111,11 +111,11 @@ export function createCallAudioControls(
       }
     },
     hideControls,
-    showControls() {
+    showControls(skipNotificationOffer = false) {
       if (!id) return;
       options.controls.hidden = false;
       options.renderOutput(latestState);
-      void native.offerNotifications().catch(options.error);
+      if (!skipNotificationOffer) void native.offerNotifications().catch(options.error);
     },
     async start(starting: string = crypto.randomUUID()) {
       if (id) throw new Error("Call audio is already starting or active");

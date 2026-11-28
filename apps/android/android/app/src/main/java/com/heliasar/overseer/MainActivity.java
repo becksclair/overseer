@@ -2,12 +2,16 @@ package com.heliasar.overseer;
 
 import android.Manifest;
 import android.animation.ValueAnimator;
+import android.app.KeyguardManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -19,6 +23,7 @@ import androidx.core.splashscreen.SplashScreen;
 import androidx.core.splashscreen.SplashScreenViewProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
 
@@ -28,6 +33,9 @@ public class MainActivity extends BridgeActivity {
     private boolean pageReady;
     private SplashScreenViewProvider activeSplashExit;
     private View launchFadeCover;
+    private boolean creatingFromSavedState;
+    private boolean deferredBackground;
+    private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
@@ -57,7 +65,13 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
-        super.onCreate(savedInstanceState);
+        // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
+        creatingFromSavedState = savedInstanceState != null;
+        try {
+            super.onCreate(savedInstanceState);
+        } finally {
+            creatingFromSavedState = false;
+        }
         splash.setOnExitAnimationListener(provider -> {
             boolean animatorsEnabled =
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled();
@@ -84,6 +98,46 @@ public class MainActivity extends BridgeActivity {
         }
         // Apply after Capacitor queues its initial system-bar appearance.
         getWindow().getDecorView().post(this::applySystemAppearance);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String action = intent == null ? null : intent.getAction();
+        boolean fromHistory = intent != null
+            && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, SystemClock.elapsedRealtime());
+        if (AssistantLaunchState.isAssistantAction(action)) {
+            setIntent(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+        }
+    }
+
+    private boolean isUnlockedAndInteractive() {
+        KeyguardManager keyguard = getSystemService(KeyguardManager.class);
+        PowerManager power = getSystemService(PowerManager.class);
+        return keyguard != null && !keyguard.isKeyguardLocked()
+            && power != null && power.isInteractive();
+    }
+
+    private AssistantLaunchState.Preconditions assistantPreconditions(boolean requireLifecycleResumed) {
+        boolean resumed = phoneActions.resumed
+            && (!requireLifecycleResumed || getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED));
+        boolean unlockedAndInteractive = isUnlockedAndInteractive();
+        boolean enrolled = SecureCredentialPlugin.hasStoredEnrollment(this);
+        boolean micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        boolean roleHeld = DefaultAssistantAccess.isAssistantRoleHeld(this);
+        boolean installing = !BuildConfig.DEBUG && ReleaseUpdates.installInProgress(this);
+        return new AssistantLaunchState.Preconditions(
+            resumed, unlockedAndInteractive, unlockedAndInteractive, enrolled, micGranted, roleHeld, installing
+        );
+    }
+
+    boolean hasPendingAssistantLaunch() {
+        return assistantLaunch.isBusyForUpdates(SystemClock.elapsedRealtime());
+    }
+
+    AssistantLaunchState.Outcome consumeAssistantLaunch(Long expectedId) {
+        return assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), SystemClock.elapsedRealtime());
     }
 
     void firstScreenReady() {
@@ -185,25 +239,42 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         phoneActions.resumed = true;
+        deferredBackground = false;
+        AssistantLaunchState.Outcome outcome = assistantLaunch.validateForResume(
+            () -> assistantPreconditions(false), SystemClock.elapsedRealtime());
         if (SecureCredentialPlugin.hasStoredEnrollment(this)) HandoffWorker.sync(this);
-        SecureCredentialPlugin.foregroundChanged(true);
+        SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);
         phoneActions.resumeLocationIfReady();
-        if (!BuildConfig.DEBUG) ReleaseUpdates.resume(this);
+        if (!BuildConfig.DEBUG) {
+            if (outcome.invoked()) ReleaseUpdates.resumeDeferred(this);
+            else ReleaseUpdates.resume(this);
+        }
     }
 
     @Override
     public void onPause() {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         phoneActions.resumed = false;
-        // The permission sheet temporarily pauses the Activity. A real background transition still reaches onStop.
-        if (!phoneActions.permissionDialog) SecureCredentialPlugin.foregroundChanged(false);
+        assistantLaunch.clear();
+        // Transient pauses (permission dialogs, warm assistant re-delivery) stay visible and never reach onStop.
+        // Drop foreground immediately only when the screen turns off or locks; real backgrounding reaches onStop.
+        if (isUnlockedAndInteractive()) {
+            deferredBackground = true;
+        } else {
+            deferredBackground = false;
+            SecureCredentialPlugin.foregroundChanged(false);
+        }
         super.onPause();
     }
 
     @Override
     public void onStop() {
         phoneActions.stopped();
-        if (phoneActions.permissionDialog) SecureCredentialPlugin.foregroundChanged(false);
+        assistantLaunch.clear();
+        if (deferredBackground) {
+            deferredBackground = false;
+            SecureCredentialPlugin.foregroundChanged(false);
+        }
         super.onStop();
     }
 

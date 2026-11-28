@@ -139,6 +139,10 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     public static void foregroundChanged(boolean active) {
+        foregroundChanged(active, false, 0L);
+    }
+
+    public static void foregroundChanged(boolean active, boolean assistantLaunch, long assistantLaunchId) {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
         plugin.foreground = active;
@@ -149,10 +153,25 @@ public class SecureCredentialPlugin extends Plugin {
             plugin.notifyListeners("foregroundLost", new JSObject());
         } else {
             synchronized (plugin) {
-                JSObject status = new JSObject().put("resuming", plugin.resume != null && plugin.resume.established);
+                JSObject status = new JSObject()
+                    .put("resuming", plugin.resume != null && plugin.resume.established)
+                    .put("assistantLaunch", assistantLaunch);
+                if (assistantLaunch && assistantLaunchId > 0L) {
+                    status.put("assistantLaunchId", assistantLaunchId);
+                }
                 plugin.notifyListeners("foregroundReady", status);
-                plugin.scheduleResume(true);
+                if (!assistantLaunch || CallAudioPlugin.protectsVoice()) plugin.scheduleResume(true);
             }
+        }
+    }
+
+    static boolean isVoiceConnecting() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return false;
+        synchronized (plugin) {
+            return plugin.resume != null
+                && plugin.resume.voiceCallId != null
+                && !CallAudioPlugin.protectsVoice();
         }
     }
 
@@ -642,6 +661,39 @@ public class SecureCredentialPlugin extends Plugin {
                 }
             }
             call.resolve(new JSObject().put("enabled", MusicPlaybackAccess.enabled(getContext())));
+        });
+    }
+
+    @PluginMethod public void defaultAssistantAccess(PluginCall call) {
+        controlTimer.post(() -> {
+            if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
+                Activity activity = getActivity();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()
+                        || !DefaultAssistantAccess.openSettings(activity)) {
+                    call.reject("Android digital assistant settings could not be opened.");
+                    return;
+                }
+            }
+            call.resolve(DefaultAssistantAccess.status(getContext()));
+        });
+    }
+
+    @PluginMethod public void consumeAssistantLaunch(PluginCall call) {
+        Long expectedId = call.getLong("expectedId");
+        controlTimer.post(() -> {
+            AssistantLaunchState.Outcome outcome = getActivity() instanceof MainActivity activity
+                && !activity.isFinishing()
+                && !activity.isDestroyed()
+                ? activity.consumeAssistantLaunch(expectedId)
+                : AssistantLaunchState.Outcome.NONE;
+            if (!outcome.autoStart()) {
+                synchronized (this) {
+                    scheduleResume(true);
+                }
+            }
+            call.resolve(new JSObject()
+                .put("invoked", outcome.invoked())
+                .put("launch", outcome.autoStart()));
         });
     }
 
