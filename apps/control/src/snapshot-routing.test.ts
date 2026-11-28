@@ -609,4 +609,74 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       await service.close();
     }
   });
+
+  test("Ledger.setEventIngestionPolicy supports provisional exclude-then-eligible promotion and SnapshotStore.remove removes by exact snapshotId", () => {
+    const ledger = new Ledger(":memory:");
+    const snapshots = new SnapshotStore({ maxPerSession: 3 });
+    try {
+      const epoch = ledger.startSessionConnection("sess-promo", "openai", "desktop", {
+        voiceSessionId: "sess-promo",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-promo-1",
+        directory: "/tmp",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+        agent: "overseer",
+      });
+      ledger.appendEvent("sess-promo", epoch, {
+        eventId: "u-prov",
+        source: "openai",
+        ingestionPolicy: "exclude",
+        type: "UserTurnFinal",
+        payload: { turnId: "u-prov", text: "Deploy the worker" },
+      });
+      // Provisionally excluded -> absent from context snapshot before promotion.
+      const before = ledger.captureContextSnapshot({
+        snapshotId: "ctx-before",
+        voiceSessionId: "sess-promo",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      });
+      expect(JSON.stringify(before.snapshot.dialogue)).not.toContain("Deploy the worker");
+
+      // Promoted to eligible -> now included in context snapshot.
+      ledger.setEventIngestionPolicy("u-prov", "eligible");
+      const after = ledger.captureContextSnapshot({
+        snapshotId: "ctx-after",
+        voiceSessionId: "sess-promo",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      });
+      expect(JSON.stringify(after.snapshot.dialogue)).toContain("Deploy the worker");
+
+      // SnapshotStore.remove deletes only the targeted snapshotId.
+      const s1 = snapshots.put({
+        sessionId: "sess-promo",
+        ownerId: "desktop-1",
+        connectionEpoch: epoch,
+        png: VALID_PNG,
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 1, title: "A", ownerName: "AppA", pid: 10 },
+      });
+      const s2 = snapshots.put({
+        sessionId: "sess-promo",
+        ownerId: "desktop-1",
+        connectionEpoch: epoch,
+        png: VALID_PNG,
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 2, title: "B", ownerName: "AppB", pid: 20 },
+      });
+      expect(snapshots.remove("sess-promo", s1.snapshotId)).toBe(true);
+      expect(snapshots.get("sess-promo", s1.snapshotId)).toBeUndefined();
+      expect(snapshots.get("sess-promo", s2.snapshotId)?.window.title).toBe("B");
+    } finally {
+      ledger.close();
+    }
+  });
 });

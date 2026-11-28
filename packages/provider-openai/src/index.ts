@@ -188,6 +188,8 @@ type DialogueTurn = {
   role: "user" | "assistant";
   text: string;
   visual?: boolean;
+  /** True while an unclassified user turn is provisionally excluded on a screen-capable call. */
+  provisionalVisual?: boolean;
   startMs?: number;
   endMs?: number;
 };
@@ -853,12 +855,17 @@ export class OpenAiLiveGateway {
         turn.armedVisual || (route && call.visualArm && Date.now() <= call.visualArm.armedUntil),
       );
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
+    const canInspect =
+      Boolean(this.opts.onVisualQuestion) &&
+      (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
+    const provisionalVisual = role === "user" && !armedVisual && route && canInspect;
     const finished: DialogueTurn = {
       role,
       text,
       startMs: turn.startMs,
       endMs: turn.endMs,
-      ...(armedVisual || isVisualAssistant ? { visual: true } : {}),
+      ...(armedVisual || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
+      ...(provisionalVisual ? { provisionalVisual: true } : {}),
     };
     call.dialogue.push(finished);
     if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
@@ -888,7 +895,13 @@ export class OpenAiLiveGateway {
     }
     if (role === "user" && route) {
       const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
-      void this.judgeRegister(call);
+      if (provisionalVisual) {
+        void routed.then(() => {
+          if (!call.closed && !finished.visual) return this.judgeRegister(call);
+        });
+      } else {
+        void this.judgeRegister(call);
+      }
       // A turn handed off is checked only if the hand-off is held back (see `route`): work
       // covers it otherwise.
       if (turn.delegationId === undefined)
@@ -1026,6 +1039,7 @@ export class OpenAiLiveGateway {
             this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
             return;
           }
+          this.promoteNonVisualTurn(call, request.turn);
           for (const id of folded) this.fold(call, id);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
@@ -1053,6 +1067,7 @@ export class OpenAiLiveGateway {
           this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
           return;
         }
+        this.promoteNonVisualTurn(call, request.turn);
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1111,7 +1126,12 @@ export class OpenAiLiveGateway {
         Boolean(this.opts.onVisualQuestion) &&
         (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
       const intent = await this.classify({ dialogue, allowVisual });
-      if (intent !== "delegate" && intent !== "visual") return;
+      if (intent !== "delegate" && intent !== "visual") {
+        if (!call.closed && !call.claimed.has(request.turn)) {
+          this.promoteNonVisualTurn(call, request.turn);
+        }
+        return;
+      }
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
@@ -1119,6 +1139,7 @@ export class OpenAiLiveGateway {
         this.claimVisualTurn(call, request.turn, "voice");
         return;
       }
+      this.promoteNonVisualTurn(call, request.turn);
       if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
@@ -1134,6 +1155,24 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** Promote a provisionally excluded user turn to eligible once routing confirms it is non-visual. */
+  private promoteNonVisualTurn(call: ActiveCall, turn: DialogueTurn): void {
+    if (!turn.provisionalVisual) return;
+    turn.provisionalVisual = false;
+    turn.visual = false;
+    if (turn.startMs !== undefined) {
+      this.opts.onTurn?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        role: turn.role,
+        text: turn.text,
+        startMs: turn.startMs,
+        endMs: turn.endMs ?? turn.startMs,
+        visual: false,
+      });
+    }
+  }
+
   private claimVisualTurn(
     call: ActiveCall,
     turn: DialogueTurn,
@@ -1143,6 +1182,7 @@ export class OpenAiLiveGateway {
     snapshotGeneration?: number,
   ): void {
     const wasVisual = Boolean(turn.visual);
+    turn.provisionalVisual = false;
     turn.visual = true;
     call.claimed.add(turn);
     if (!wasVisual && turn.startMs !== undefined) {
@@ -1197,7 +1237,18 @@ export class OpenAiLiveGateway {
     const judge = this.opts.judgeBackground;
     if (!judge) return;
     try {
-      const [wanted] = await Promise.all([judge(dialogue.slice(-6)), after?.routed]);
+      if (after?.turn.provisionalVisual) {
+        await after.routed;
+        if (call.closed || call.claimed.has(after.turn) || after.turn.visual) return;
+        const wanted = await judge(dialogue.filter((entry) => !entry.visual).slice(-6));
+        if (!wanted || call.closed || call.claimed.has(after.turn) || after.turn.visual) return;
+        this.prepare(call, dialogue);
+        return;
+      }
+      const [wanted] = await Promise.all([
+        judge(dialogue.filter((entry) => !entry.visual).slice(-6)),
+        after?.routed,
+      ]);
       if (!wanted || call.closed || (after && call.claimed.has(after.turn))) return;
       this.prepare(call, dialogue);
     } catch (error) {

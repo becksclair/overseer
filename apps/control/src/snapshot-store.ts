@@ -190,6 +190,16 @@ export class SnapshotStore {
     return true;
   }
 
+  remove(sessionId: string, snapshotId: string): boolean {
+    const list = this.bySession.get(sessionId);
+    if (!list) return false;
+    const kept = list.filter((entry) => entry.snapshotId !== snapshotId);
+    if (kept.length === list.length) return false;
+    if (kept.length === 0) this.bySession.delete(sessionId);
+    else this.bySession.set(sessionId, kept);
+    return true;
+  }
+
   clearByConnection(sessionId: string, connectionEpoch: number): boolean {
     const list = this.bySession.get(sessionId);
     if (!list) return false;

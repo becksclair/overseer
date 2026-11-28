@@ -761,14 +761,27 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                     ? { status: "selected_text", text: selected.text, appName: selected.appName }
                     : { status: "unavailable", message: selected.message };
               } else {
+                const startGen = snapshotGenerationByWindow.get(event.sender.id)?.();
                 const captured = await captureMacWindowSnapshot({
                   bundleRoot: snapBundleRoot,
                   excludePid: process.pid,
                   allowMessaging: false,
                   policy: parsePolicyFromEnv(process.env),
                 });
-                if (captured.status !== "captured") {
+                const midGen = snapshotGenerationByWindow.get(event.sender.id)?.();
+                if (startGen !== undefined && midGen !== startGen) {
+                  result = { status: "unavailable", message: "Snapshot cleared during capture." };
+                } else if (captured.status !== "captured") {
                   result = { status: "unavailable", message: captured.message };
+                } else if (
+                  controlSockets.get(event.sender.id) !== record ||
+                  record.identity?.sessionId !== currentIdentity.sessionId ||
+                  record.identity?.connectionEpoch !== currentIdentity.connectionEpoch
+                ) {
+                  result = {
+                    status: "unavailable",
+                    message: "Control session changed during capture.",
+                  };
                 } else {
                   const uploaded = await controlHttpRequest(
                     `/v1/sessions/${encodeURIComponent(currentIdentity.sessionId)}/snapshots`,
@@ -792,7 +805,25 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                       }),
                     },
                   );
-                  if (uploaded.available && uploaded.body?.snapshot?.snapshotId) {
+                  const postGen = snapshotGenerationByWindow.get(event.sender.id)?.();
+                  if (startGen !== undefined && postGen !== startGen) {
+                    if (uploaded.available) {
+                      void controlHttpRequest(
+                        `/v1/sessions/${encodeURIComponent(currentIdentity.sessionId)}/snapshots`,
+                        {
+                          method: "DELETE",
+                          headers: {
+                            "X-Client-Id": record.clientId,
+                            "X-Connection-Epoch": String(currentIdentity.connectionEpoch),
+                          },
+                        },
+                      );
+                    }
+                    result = {
+                      status: "unavailable",
+                      message: "Snapshot cleared during upload.",
+                    };
+                  } else if (uploaded.available && uploaded.body?.snapshot?.snapshotId) {
                     bubbleSnapshotUpdaters.get(event.sender.id)?.({
                       active: true,
                       appName: captured.window.ownerName,

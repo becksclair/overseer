@@ -538,18 +538,19 @@ case "read-selection":
         preHost = host
     }
     // Strictly same-PID focused element AXSelectedText bound to the policy-checked target window.
-    let matchesTargetWindow: (AXUIElement) -> Bool = { element in
+    let resolveTargetAxWindowTitle: (AXUIElement) -> String? = { element in
         guard let winObj = axAttribute(element, kAXWindowAttribute),
-              CFGetTypeID(winObj) == AXUIElementGetTypeID() else { return false }
+              CFGetTypeID(winObj) == AXUIElementGetTypeID() else { return nil }
         let win = winObj as! AXUIElement
-        guard let frame = axFrame(win) else { return false }
+        guard let frame = axFrame(win) else { return nil }
         let targetRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
-        let title = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let axTitle = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let boundsMatch = abs(frame.origin.x - targetRect.origin.x) <= 8 &&
             abs(frame.origin.y - targetRect.origin.y) <= 8 &&
             abs(frame.width - targetRect.width) <= 8 &&
             abs(frame.height - targetRect.height) <= 8
-        return boundsMatch && (target.title.isEmpty || title == target.title)
+        guard boundsMatch && (target.title.isEmpty || axTitle == target.title) else { return nil }
+        return axTitle
     }
     let appElement = AXUIElementCreateApplication(target.pid)
     guard let focusedObj = axAttribute(appElement, kAXFocusedUIElementAttribute),
@@ -557,8 +558,17 @@ case "read-selection":
         fail("no_selection", "No focused text element found in \(target.ownerName).")
     }
     let focused = focusedObj as! AXUIElement
-    guard matchesTargetWindow(focused) else {
+    guard let preAxTitle = resolveTargetAxWindowTitle(focused) else {
         fail("window_changed_during_capture", "Focused element did not match the authorized window; declined fail-closed.")
+    }
+    if !deniedTitles.isEmpty {
+        let candidateTitles = [target.title, preAxTitle].map { $0.lowercased() }.filter { !$0.isEmpty }
+        if candidateTitles.isEmpty {
+            fail("unverified_window_title", "Could not verify the foreground window title against your denylist; declined fail-closed.")
+        }
+        if candidateTitles.contains(where: { candidate in deniedTitles.contains(where: { candidate.contains($0) }) }) {
+            fail("denied_title", "Reading selection is blocked by your window-title denylist.")
+        }
     }
     guard let rawSelected = axAttribute(focused, kAXSelectedTextAttribute) as? String else {
         fail("no_selection", "Nothing is highlighted in \(target.ownerName).")
@@ -567,10 +577,12 @@ case "read-selection":
     guard !trimmed.isEmpty else {
         fail("no_selection", "Nothing is highlighted in \(target.ownerName).")
     }
-    guard matchesTargetWindow(focused),
+    guard let postFocusedTitle = resolveTargetAxWindowTitle(focused),
+          postFocusedTitle == preAxTitle,
           let postFocusedObj = axAttribute(appElement, kAXFocusedUIElementAttribute),
           CFGetTypeID(postFocusedObj) == AXUIElementGetTypeID(),
-          matchesTargetWindow(postFocusedObj as! AXUIElement) else {
+          let postCurrentTitle = resolveTargetAxWindowTitle(postFocusedObj as! AXUIElement),
+          postCurrentTitle == preAxTitle else {
         fail("window_changed_during_capture", "Focused window changed while reading selection; discarded fail-closed.")
     }
     if isBrowser && !deniedDomains.isEmpty {
@@ -584,7 +596,7 @@ case "read-selection":
         status: "selected_text",
         text: String(trimmed.prefix(maxAxChars)),
         appName: target.ownerName,
-        windowTitle: target.title
+        windowTitle: target.title.isEmpty ? preAxTitle : target.title
     ))
 
 default:

@@ -1788,6 +1788,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
+  const snapshotClearGeneration = new Map<string, number>();
   try {
     service = createControlService({
       ...options,
@@ -1801,6 +1802,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onSnapshotCleared: (sessionId, clearOpts) => {
+        if (!clearOpts?.preserveArm) {
+          snapshotClearGeneration.set(sessionId, (snapshotClearGeneration.get(sessionId) ?? 0) + 1);
+        }
         options.openAiRealtime?.clearVisualSnapshot?.({
           voiceSessionId: sessionId,
           ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
@@ -3047,13 +3051,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
     }) {
-      const connection = openAiConnections.get(turn.voiceSessionId);
-      if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
       const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
       if (ledger.hasEvent(turnId)) {
-        if (turn.visual) ledger.excludeEvent(turnId);
+        if (typeof turn.visual === "boolean") {
+          ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
+        }
         return;
       }
+      const connection = openAiConnections.get(turn.voiceSessionId);
+      if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
       ledger.appendEvent(
         turn.voiceSessionId,
         connection.connectionEpoch,
@@ -3081,6 +3087,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         deliver("Visual inspection is unavailable right now.");
         return;
       }
+      const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
+      if (!currentConn || currentConn.owner !== "desktop") {
+        deliver("There is no active desktop screen connection right now.");
+        return;
+      }
+      const startClearGen = snapshotClearGeneration.get(question.voiceSessionId) ?? 0;
+      const isStillValid = () => {
+        if ((snapshotClearGeneration.get(question.voiceSessionId) ?? 0) !== startClearGen) {
+          return false;
+        }
+        const latestConn = ledger.currentSessionConnection(question.voiceSessionId);
+        return Boolean(
+          latestConn &&
+          latestConn.owner === "desktop" &&
+          latestConn.connectionEpoch === currentConn.connectionEpoch,
+        );
+      };
       const wantsSelection =
         question.trigger === "voice" &&
         /\b(highlight(?:ed)?|selected\s+text|text\s+i(?:'ve|\s+have)?\s+selected|what\s+i(?:'ve|\s+have)?\s+(?:highlighted|selected))\b/iu.test(
@@ -3090,6 +3113,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const selected = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
           kind: "read_selection",
         });
+        if (!isStillValid()) return;
         if (selected.status !== "selected_text" || !selected.text) {
           deliver(selected.message ?? "I couldn't read any highlighted text right now.");
           return;
@@ -3099,6 +3123,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           snapshots: [],
           selectedText: selected.text,
         });
+        if (!isStillValid()) return;
         deliver(result.ok ? result.summary : result.message);
         return;
       }
@@ -3106,32 +3131,53 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const wantsComparison = /\b(better|worse|compare|before|after|diff(?:erence)?)\b/iu.test(
         question.question,
       );
-      let activeSnapshots = snapshots.list(question.voiceSessionId);
-      // A spoken question is about the screen now, so it always adds a fresh capture; a
-      // comparison then spans the rolling buffer up to and including it.
+      let chosen;
+      // A spoken question is about the screen now, so it always adds a fresh capture and binds
+      // strictly to the returned snapshotId and current desktop epoch.
       if (question.trigger === "voice") {
         const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
           kind: "capture_window_snapshot",
           allowMessaging: false,
         });
-        if (captured.status !== "captured") {
+        if (!isStillValid()) {
+          if (captured.status === "captured" && captured.snapshotId) {
+            snapshots.remove(question.voiceSessionId, captured.snapshotId);
+          }
+          return;
+        }
+        if (captured.status !== "captured" || !captured.snapshotId) {
           deliver(captured.message ?? "I couldn't capture the active window right now.");
           return;
         }
-        activeSnapshots = snapshots.list(question.voiceSessionId);
+        const targetSnap = snapshots.get(question.voiceSessionId, captured.snapshotId);
+        if (!targetSnap || targetSnap.connectionEpoch !== currentConn.connectionEpoch) {
+          deliver("There is no active screen capture to look at right now.");
+          return;
+        }
+        const sameEpoch = snapshots
+          .list(question.voiceSessionId)
+          .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch);
+        const targetIndex = sameEpoch.findIndex(
+          (entry) => entry.snapshotId === targetSnap.snapshotId,
+        );
+        const bounded = targetIndex >= 0 ? sameEpoch.slice(0, targetIndex + 1) : [targetSnap];
+        chosen = wantsComparison && bounded.length >= 2 ? bounded : [targetSnap];
+      } else {
+        const sameEpoch = snapshots
+          .list(question.voiceSessionId)
+          .filter((entry) => entry.connectionEpoch === currentConn.connectionEpoch);
+        if (sameEpoch.length === 0) {
+          deliver("There is no active screen capture to look at right now.");
+          return;
+        }
+        chosen =
+          wantsComparison && sameEpoch.length >= 2 ? sameEpoch : [sameEpoch[sameEpoch.length - 1]!];
       }
-      if (activeSnapshots.length === 0) {
-        deliver("There is no active screen capture to look at right now.");
-        return;
-      }
-      const chosen =
-        wantsComparison && activeSnapshots.length >= 2
-          ? activeSnapshots
-          : [activeSnapshots[activeSnapshots.length - 1]!];
       const result = await options.visionLane.inspect({
         question: question.question,
         snapshots: chosen,
       });
+      if (!isStillValid()) return;
       deliver(result.ok ? result.summary : result.message);
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {

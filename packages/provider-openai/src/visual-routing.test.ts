@@ -29,7 +29,9 @@ class FakeSocket {
 async function setupCall(
   options: {
     activeTask?: () => string | undefined;
-    judgeBackground?: () => Promise<boolean>;
+    judgeBackground?: (
+      dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
+    ) => Promise<boolean>;
     classify?: () => Promise<
       "delegate" | "visual" | "steer" | "cancel" | "offer" | "none" | "unsure"
     >;
@@ -535,8 +537,9 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       start_ms: 100,
       end_ms: 140,
     });
-    await Bun.sleep(50);
+    await Bun.sleep(90);
     expect(registerSlices.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(registerSlices)).toContain("Anyway how was your day");
     expect(JSON.stringify(registerSlices)).not.toContain("Secret bank screen");
 
     // 3. Armed open turn flushed on hangup stays visual:true without dispatching vision.
@@ -683,8 +686,70 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(visualQuestions[2]?.trigger).toBe("voice");
     expect(visualQuestions[2]?.delegationId).toBeUndefined();
     expect(functionCalls).toHaveLength(0);
-    // Voice-triggered visual turns re-emit onTurn with visual:true so the ledger excludes them.
+    // Voice-triggered visual turns start excluded provisionally and stay excluded without ever being emitted eligible.
     expect(turns.filter((t) => t.visual === true).map((t) => t.startMs)).toEqual([100, 400, 800]);
+    expect(turns.filter((t) => t.visual !== true)).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  test("unclassified turns on screen-capable calls start provisionally excluded and promote to eligible only once confirmed non-visual", async () => {
+    let releaseClassify!: (verdict: "visual" | "delegate") => void;
+    const seenBackground: Array<readonly { role: string; text: string }[]> = [];
+    const { gateway, socket, functionCalls, turns } = await setupCall({
+      classify: () =>
+        new Promise<"visual" | "delegate">((resolve) => {
+          releaseClassify = resolve;
+        }),
+      judgeBackground: async (dialogue) => {
+        seenBackground.push(dialogue);
+        return true;
+      },
+    });
+
+    // 1) Turn stays excluded while classification is pending.
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "prov1",
+      delta: "Check this private dialog",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "prov2",
+      delegation: { id: "del_prov_1", type: "client" },
+    });
+    await Bun.sleep(35);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.visual).toBe(true);
+    expect(seenBackground).toHaveLength(0);
+    releaseClassify("visual");
+    await Bun.sleep(20);
+    // Remains excluded and never promoted.
+    expect(turns.filter((t) => t.startMs === 100).every((t) => t.visual === true)).toBe(true);
+
+    // 2) Non-visual turn starts provisionally excluded, then promotes to visual:false BEFORE delegate_to_operator fires.
+    let promotedBeforeEmit = false;
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "prov3",
+      delta: "Run the unit tests",
+      start_ms: 400,
+      end_ms: 500,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "prov4",
+      delegation: { id: "del_prov_2", type: "client" },
+    });
+    await Bun.sleep(35);
+    expect(turns.find((t) => t.startMs === 400)?.visual).toBe(true);
+    releaseClassify("delegate");
+    await Bun.sleep(20);
+    const secondTurnEvents = turns.filter((t) => t.startMs === 400);
+    expect(secondTurnEvents.map((t) => t.visual)).toEqual([true, false]);
+    promotedBeforeEmit = functionCalls.some((c) => c.name === "delegate_to_operator");
+    expect(promotedBeforeEmit).toBe(true);
     gateway.closeAll();
   });
 
