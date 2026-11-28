@@ -48,6 +48,7 @@ export function createAndroidVoiceOrb(host: HTMLElement, onVisibilityChange: () 
   }
 
   function refresh() {
+    document.documentElement.dataset.ambientPaused = shouldAnimate() ? "false" : "true";
     if (!shouldMount()) {
       clearIdleTimer();
       if (mountFrame !== undefined) cancelAnimationFrame(mountFrame);
@@ -64,7 +65,11 @@ export function createAndroidVoiceOrb(host: HTMLElement, onVisibilityChange: () 
       mountFrame = requestAnimationFrame(() => {
         mountFrame = undefined;
         if (!shouldMount()) return;
-        renderer ??= new VoiceOrb({ size: 260, label: "Overseer voice activity" });
+        renderer ??= new VoiceOrb({
+          size: 260,
+          label: "Overseer voice activity",
+          maxPixelRatio: 1.5,
+        });
         renderer.mount(host).setState(effectiveState());
         scheduleStandbyPause();
         onVisibilityChange();

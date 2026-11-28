@@ -529,6 +529,7 @@ function syncDesktopOrb() {
     !desktopWindowFocused ||
     drawerOpen ||
     (desktopOrbStandbyPaused && !running && activity === "idle");
+  document.documentElement.dataset.ambientPaused = paused ? "true" : "false";
   orb.setState({
     phase: desktopOrbPhase,
     activity: running || desktopOrbPhase === "starting" ? activity : "idle",
