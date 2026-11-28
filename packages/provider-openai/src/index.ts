@@ -316,6 +316,8 @@ type ActiveCall = {
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
+  /** Only the current phone capture may update the session-wide screen instruction. */
+  androidScreenNotice?: { signal: AbortSignal; pending?: string };
   /** Visual turns tracked separately from operator `work` so late delegations never fold into `work`. */
   visualTurns: WeakMap<DialogueTurn, VisualTurnState>;
   visualTurnsById: Map<string, VisualTurnState>;
@@ -367,6 +369,8 @@ const FOLDED =
   "This was passed to the same work as the earlier request. Its answer is known only if that result states it.";
 const VISUAL_ARMED_NOTE =
   "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.";
+const ANDROID_SCREEN_OFFER_NOTE =
+  "She offered her phone screen for her next turn. If she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.";
 const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer active.";
 const VISUAL_FAILED_NOTE = "Visual inspection failed and is no longer active.";
 const VISUAL_ALREADY_ANSWERED =
@@ -783,6 +787,8 @@ export class OpenAiLiveGateway {
           call.socket = socket;
           call.connected = true;
           call.reconnectAttempt = 0;
+          const notice = call.androidScreenNotice;
+          if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           this.flushPendingVisualAnswers(call);
         },
         message: (event) =>
@@ -1356,13 +1362,12 @@ export class OpenAiLiveGateway {
     turn.provisionalVisual = false;
     if (turn.androidScreen) {
       turn.androidScreen.finish();
-      turn.androidScreen = undefined;
-      this.append(
+      this.sendAndroidScreenNotice(
         call,
-        "thinking",
-        undefined,
+        turn.androidScreen.signal,
         "This turn does not need the offered phone screen. Handle the request normally.",
       );
+      turn.androidScreen = undefined;
     }
     turn.visual = false;
     if (turn.startMs !== undefined) {
@@ -1452,7 +1457,7 @@ export class OpenAiLiveGateway {
       turn.androidScreen?.finish();
       state.pendingSummary = undefined;
       if (state.androidScreen && state.delegationIds.size === 0)
-        this.append(call, "thinking", undefined, VISUAL_FAILED_NOTE);
+        this.sendAndroidScreenNotice(call, state.androidScreen.signal, VISUAL_FAILED_NOTE);
       for (const id of state.delegationIds) {
         if (!this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
           (state.pendingFailDelegations ??= new Set()).add(id);
@@ -1547,6 +1552,16 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  private sendAndroidScreenNotice(call: ActiveCall, signal: AbortSignal, content: string): void {
+    const notice = call.androidScreenNotice;
+    if (call.closed || !notice || notice.signal !== signal) return;
+    if (signal.aborted && content === ANDROID_SCREEN_OFFER_NOTE) {
+      notice.pending = undefined;
+      return;
+    }
+    notice.pending = this.append(call, "thinking", undefined, content) ? undefined : content;
+  }
+
   offerAndroidScreen(
     voiceSessionId: string,
     providerSessionId: string,
@@ -1560,6 +1575,7 @@ export class OpenAiLiveGateway {
       offer.signal.aborted
     )
       return false;
+    call.androidScreenNotice = { signal: offer.signal };
     if (call.open.user?.text.trim() && !call.open.user.androidScreen) {
       call.open.user.androidScreen = offer;
     } else {
@@ -1569,17 +1585,12 @@ export class OpenAiLiveGateway {
         () => {
           if (call.androidScreenOffer !== offer) return;
           call.androidScreenOffer = undefined;
-          if (!call.closed) this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+          this.sendAndroidScreenNotice(call, offer.signal, VISUAL_CLEARED_NOTE);
         },
         { once: true },
       );
     }
-    this.append(
-      call,
-      "thinking",
-      undefined,
-      "She offered her phone screen for her next turn. If she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.",
-    );
+    this.sendAndroidScreenNotice(call, offer.signal, ANDROID_SCREEN_OFFER_NOTE);
     return true;
   }
 
@@ -1633,7 +1644,7 @@ export class OpenAiLiveGateway {
     state.cleared = true;
     state.pendingSummary = undefined;
     if (state.androidScreen && state.delegationIds.size === 0)
-      this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
+      this.sendAndroidScreenNotice(call, state.androidScreen.signal, VISUAL_CLEARED_NOTE);
     for (const id of state.delegationIds) {
       if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
         (state.pendingClearDelegations ??= new Set()).add(id);

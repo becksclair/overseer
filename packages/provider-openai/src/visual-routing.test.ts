@@ -41,7 +41,7 @@ async function setupCall(
     onTurn?: LiveGatewayOptions["onTurn"];
   } = {},
 ) {
-  const socket = new FakeSocket();
+  const sockets: FakeSocket[] = [];
   const functionCalls: FunctionCall[] = [];
   const visualQuestions: VisualQuestion[] = [];
   const turns: LiveTurn[] = [];
@@ -76,6 +76,8 @@ async function setupCall(
         { status: 200, headers: { "content-type": "application/json" } },
       ),
     socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
@@ -85,6 +87,8 @@ async function setupCall(
       assistantTurnGapMs: 15,
       missedDelegationMs: 25,
       orphanDelegationMs: 25,
+      reconnectMinMs: 20,
+      reconnectMaxMs: 40,
     },
   });
 
@@ -94,7 +98,15 @@ async function setupCall(
     persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
   });
 
-  return { gateway, socket, functionCalls, visualQuestions, turns, turnAndDelegationEvents };
+  return {
+    gateway,
+    socket: sockets[0]!,
+    sockets,
+    functionCalls,
+    visualQuestions,
+    turns,
+    turnAndDelegationEvents,
+  };
 }
 
 describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
@@ -1559,6 +1571,61 @@ function speakWithDelegation(socket: FakeSocket, text: string, id: string) {
 }
 
 describe("Android assist screen offer", () => {
+  test.each(["clear", "reader failure", "replace"] as const)(
+    "reconnect restores only the current screen instruction after %s",
+    async (action) => {
+      const capture = androidScreenOffer();
+      const reader = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const { gateway, socket, sockets } = await setupCall({
+        classify: async () => "visual",
+        onVisualQuestion: () => {
+          started.resolve();
+          return reader.promise;
+        },
+      });
+      const call = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+      const offer = (screen: ReturnType<typeof androidScreenOffer>) =>
+        gateway.offerAndroidScreen(call.voiceSessionId, call.providerSessionId, screen);
+      try {
+        offer(capture);
+        expect(socket.sent.at(-1)?.content).toContain("wait for the screen reader");
+        if (action === "reader failure") {
+          socket.emit({
+            type: "session.input_transcript.delta",
+            event_id: "ask",
+            delta: "Read this",
+          });
+          await started.promise;
+          socket.close();
+          reader.reject(new Error("reader unavailable"));
+        } else {
+          socket.close();
+          capture.finish();
+          if (action === "replace") offer(androidScreenOffer());
+        }
+        await gateway.waitUntilConnected(call, 1_000);
+        const notices = sockets[1]!.sent.filter(
+          (frame) => frame.type === "session.thinking.append",
+        );
+        expect(notices).toHaveLength(1);
+        expect(notices[0]?.content).toContain(
+          {
+            clear: "capture was cleared",
+            "reader failure": "inspection failed",
+            replace: "wait for the screen reader",
+          }[action],
+        );
+        sockets[1]!.close();
+        await gateway.waitUntilConnected(call, 1_000);
+        expect(
+          sockets[2]!.sent.filter((frame) => frame.type === "session.thinking.append"),
+        ).toHaveLength(0);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
   test.each(["", " "])(
     "withdrawing an offer before speech releases Live (delta %j)",
     async (delta) => {
