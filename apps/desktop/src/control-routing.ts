@@ -84,11 +84,13 @@ function localControlUrl(value: string): string {
  */
 export function resolveDesktopControlRoute(
   environment: NodeJS.ProcessEnv,
-  readTokenFile: () => string | undefined,
+  readTokenFile: (port: number) => string | undefined,
 ): DesktopControlRoute {
-  const token = environment.OVERSEER_CONTROL_TOKEN || readTokenFile();
+  const url = localControlUrl(environment.OVERSEER_CONTROL_URL ?? DEFAULT_CONTROL_URL);
+  const token =
+    environment.OVERSEER_CONTROL_TOKEN || readTokenFile(Number(new URL(url).port || 80));
   return {
-    url: localControlUrl(environment.OVERSEER_CONTROL_URL ?? DEFAULT_CONTROL_URL),
+    url,
     ...(token ? { token } : {}),
   };
 }

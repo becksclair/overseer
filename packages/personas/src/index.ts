@@ -240,7 +240,10 @@ export class PersonaRegistry {
 export const loadBundledPersonas = (
   root = (() => {
     const sourceRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "personas");
-    return existsSync(sourceRoot) ? sourceRoot : join(dirname(process.execPath), "personas");
+    if (existsSync(sourceRoot)) return sourceRoot;
+    const executableDirectory = dirname(process.execPath);
+    const appPersonas = join(executableDirectory, "../Resources/overseerd/personas");
+    return existsSync(appPersonas) ? appPersonas : join(executableDirectory, "personas");
   })(),
 ): PersonaRegistry =>
   new PersonaRegistry(

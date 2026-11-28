@@ -1589,20 +1589,21 @@ export async function operatorSkillsDirectory(workspaceRoot: string) {
 }
 
 /** Seed the authoring skill for new and existing operator projects, preserving local edits. */
-export async function ensureLearningSkill(workspaceRoot: string): Promise<void> {
+export async function ensureLearningSkill(
+  workspaceRoot: string,
+  source: URL | string = new URL("../skills/kate-learn/SKILL.md", import.meta.url),
+): Promise<void> {
   const skills = await operatorSkillsDirectory(workspaceRoot);
   if (!skills) throw new Error("Learning skills require a project-local skills directory");
   const directory = join(skills, "kate-learn");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if ((await realpath(directory)) !== directory)
     throw new Error("Learning skills require a project-local kate-learn directory");
-  await copyFile(
-    new URL("../skills/kate-learn/SKILL.md", import.meta.url),
-    join(directory, "SKILL.md"),
-    constants.COPYFILE_EXCL,
-  ).catch((error: { code?: string }) => {
-    if (error.code !== "EEXIST") throw error;
-  });
+  await copyFile(source, join(directory, "SKILL.md"), constants.COPYFILE_EXCL).catch(
+    (error: { code?: string }) => {
+      if (error.code !== "EEXIST") throw error;
+    },
+  );
 }
 
 /** Find the T3 project rooted at `workspaceRoot`, creating it (and its instructions) if absent. */

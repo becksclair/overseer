@@ -35,6 +35,12 @@ describe("desktop control routing", () => {
       resolveDesktopControlRoute({ OVERSEER_CONTROL_TOKEN: "from-env" }, () => "from-file").token,
     ).toBe("from-env");
     expect(resolveDesktopControlRoute({}, () => "from-file").token).toBe("from-file");
+    expect(
+      resolveDesktopControlRoute(
+        { OVERSEER_CONTROL_URL: "ws://127.0.0.1:18787/v1/control" },
+        (port) => `from-file-${port}`,
+      ).token,
+    ).toBe("from-file-18787");
     // overseerd treats an empty OVERSEER_CONTROL_TOKEN as unset and uses the file; so must we.
     expect(
       resolveDesktopControlRoute({ OVERSEER_CONTROL_TOKEN: "" }, () => "from-file").token,

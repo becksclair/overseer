@@ -33,3 +33,42 @@ On later publishes, let the installed clients discover the new version over Tail
 On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **Update**. Confirm in Android’s package installer. On other supported phones, Android can apply a self-update without an extra confirmation.
 
 The stable feeds are `stable/mac-arm64.json` on Apple silicon and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
+
+## Switch an existing Mac to the bundled daemon
+
+Use this once when moving from a checkout-backed LaunchAgent to a release containing
+`Overseer.app/Contents/Helpers/overseerd`. A headless host can keep its existing service manager.
+
+1. Before stopping the service, confirm the new helper's version with
+   `/Applications/Overseer.app/Contents/Helpers/overseerd --version`. Keep the old app and
+   checkout available through verification.
+2. Prepare `~/.overseer/daemon.env` under the account that runs Overseer. Use an owner-only
+   directory (`0700`) and file (`0600`). Copy the daemon settings from the old working
+   directory's `.env` and its LaunchAgent's `EnvironmentVariables`. Preserve the provider keys,
+   public origin, any FCM project and credential-file path, custom port, database and T3
+   overrides. Use absolute paths, including any custom `PATH`. A configured `PATH` replaces
+   Finder's search path. Other entries supply defaults for unset environment variables.
+3. Keep the existing ledger and credentials in place. The default ledger is
+   `~/projects/overseer/.overseer/overseer.sqlite`, even when running from the app bundle.
+   If the previous service used a different ledger, set `OVERSEER_DATABASE` to that file's
+   absolute path. Existing device enrollments live in that ledger. The local control token
+   and T3 credential normally live under `~/.overseer/`.
+4. Once calls and operator work are idle, quit Overseer and disable the old job across logins.
+   For the original user LaunchAgent, run:
+
+   ```sh
+   launchctl disable "gui/$(id -u)/com.heliasar.overseerd"
+   launchctl bootout "gui/$(id -u)/com.heliasar.overseerd"
+   ```
+
+5. Open Overseer. Check that the desktop is online and your enrolled phone is still listed
+   in Settings. Quit the app and confirm the loopback listener disappears. Reopen it and
+   confirm the phone reconnects. Subsequent Mac updates include the daemon automatically.
+
+To return to the previous installation, quit the bundled app, restore the previous client,
+then enable and bootstrap the original LaunchAgent.
+
+```sh
+launchctl enable "gui/$(id -u)/com.heliasar.overseerd"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.heliasar.overseerd.plist"
+```
