@@ -18,8 +18,11 @@ test.each([
   "[chuckle ]That’s it for now. Yeah, thanks.",
   "No, thanks. [laugh] that’s that’s it for now. Yeah, thanks.",
   "Thank you for your help. That is it for now.",
+  "Yeah. All right, thanks babe See you later",
+  "Okay, hang up",
+  "Kate, could you please end this call?",
   "[laugh] Uh, it’s a quick one. Uh, thanks. Thanks again. C- uh, goodbye.",
-])("waits for a spoken reply and quiet playout after %s", (closing) => {
+])("keeps the call up through goodbye playout after %s", (closing) => {
   let ended = 0;
   let playing = true;
   const call = new SpokenFarewell(
@@ -55,6 +58,9 @@ test.each([
   "Thanks!",
   "No, don’t say bye yet.",
   "That’s it for now?",
+  "Hang up the picture.",
+  "Can you hang up on Jo?",
+  "That's it, thank you.",
 ])("keeps an ordinary conversation open: %s", (text) => {
   const call = new SpokenFarewell(() => {
     throw new Error("unexpected hangup");
@@ -220,10 +226,15 @@ test.each([
   ["Anything else?", "No, I’m good.", 1],
   ["Anything else?", "Nothing else.", 1],
   ["Anything else?", "That’s all.", 1],
+  ["Tidal will open once we hang up. Uh. Anything else?", "That's it, thank you", 1],
+  ["Anything else?", "That's it. Thank you.", 1],
+  ["Anything else?", "No, I don't need anything else, thanks.", 1],
+  ["Anything else?", "I don't need anything else for the playlist. Open Maps.", 0],
+  ["Want me to try again, or should I walk you through it?", "That's it. Thank you.", 1],
   ["Anything else?", "That's all for music. Put on maps.", 0],
   ["Need anything else?", "No. Actually, wait.", 0],
   ["Would you prefer the live version?", "No.", 0],
-])("recognizes a decline only after a wrap-up offer: %s", (offer, reply, count) => {
+])("distinguishes a closing reply from an answer about the task: %s", (offer, reply, count) => {
   let ended = 0;
   const call = new SpokenFarewell(() => ended++);
   call.hear("user", "Play my playlist.");
@@ -247,4 +258,16 @@ test("a punctuation delta after the offer leaves the next caller turn separate",
   call.hear("assistant", "Goodbye!");
   jest.advanceTimersByTime(2000);
   expect(ended).toBe(1);
+});
+
+test("an explicit hangup works in silence and can still be interrupted", () => {
+  for (const continued of [false, true]) {
+    let ended = 0;
+    const call = new SpokenFarewell(() => ended++);
+    call.hear("user", "Okay, hang up");
+    jest.advanceTimersByTime(700);
+    if (continued) call.hear("user", " the picture in the hallway.");
+    jest.advanceTimersByTime(2000);
+    expect(ended).toBe(continued ? 0 : 1);
+  }
 });

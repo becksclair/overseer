@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export { SpokenFarewell } from "./spoken-farewell.ts";
+export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 
 export {
   clearVoiceNativeState,
