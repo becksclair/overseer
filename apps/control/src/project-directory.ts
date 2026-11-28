@@ -1,13 +1,15 @@
-import { stat, mkdir } from "node:fs/promises";
+import { lstat, stat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+const defaultProjectDirectory = (home: string) => join(home, "projects", "overseer");
 
 export async function overseerProjectDirectory(
   environment: NodeJS.ProcessEnv,
   homeDirectory = homedir(),
 ): Promise<string> {
   const configured = environment.OVERSEER_PROJECT_DIR;
-  const directory = configured || join(homeDirectory, "projects", "overseer");
+  const directory = configured || defaultProjectDirectory(homeDirectory);
   if (!configured) {
     const home = await stat(homeDirectory).catch(() => undefined);
     if (!home?.isDirectory()) {
@@ -16,4 +18,39 @@ export async function overseerProjectDirectory(
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   return directory;
+}
+
+async function pathExists(path: string) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+export async function overseerLedgerPath(
+  environment: NodeJS.ProcessEnv,
+  macAppOwned: boolean,
+  homeDirectory = homedir(),
+): Promise<string> {
+  if (!macAppOwned || environment.OVERSEER_PROJECT_DIR) {
+    const directory = await overseerProjectDirectory(environment, homeDirectory);
+    return environment.OVERSEER_DATABASE ?? join(directory, ".overseer", "overseer.sqlite");
+  }
+  if (environment.OVERSEER_DATABASE !== undefined) return environment.OVERSEER_DATABASE;
+
+  const appLedger = join(
+    homeDirectory,
+    "Library",
+    "Application Support",
+    "Overseer",
+    "overseer.sqlite",
+  );
+  if (await pathExists(appLedger)) return appLedger;
+  // An upgrade must keep serving the existing ledger until the operator migrates it.
+  const previous = join(defaultProjectDirectory(homeDirectory), ".overseer", "overseer.sqlite");
+  return (await pathExists(previous)) ? previous : appLedger;
 }

@@ -48,11 +48,12 @@ Use this once when moving from a checkout-backed LaunchAgent to a release contai
    public origin, any FCM project and credential-file path, custom port, database and T3
    overrides. Use absolute paths, including any custom `PATH`. A configured `PATH` replaces
    Finder's search path. Other entries supply defaults for unset environment variables.
-3. Keep the existing ledger and credentials in place. The default ledger is
-   `~/projects/overseer/.overseer/overseer.sqlite`, even when running from the app bundle.
-   If the previous service used a different ledger, set `OVERSEER_DATABASE` to that file's
-   absolute path. Existing device enrollments live in that ledger. The local control token
-   and T3 credential normally live under `~/.overseer/`.
+3. Keep the existing ledger and credentials in place for the cutover. The app uses
+   `~/Library/Application Support/Overseer/overseer.sqlite` for new databases. If that file
+   is absent, it continues to use an existing `~/projects/overseer/.overseer/overseer.sqlite`.
+   If both files exist or the previous service used a custom path, set `OVERSEER_DATABASE` to
+   the previous ledger's absolute path. Existing device enrollments live in that ledger.
+   The local control token and T3 credential normally live under `~/.overseer/`.
 4. Once calls and operator work are idle, quit Overseer and disable the old job across logins.
    For the original user LaunchAgent, run:
 

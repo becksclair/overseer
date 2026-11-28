@@ -109,7 +109,8 @@ its description. Learned skills carry the `metadata.author: kate-learning` marke
 remove or restore a learned skill to move it out of or back into the active catalog.
 
 For scheduled learning, run `bun run learning:install` on the daemon host. Set `--workspace`
-and `--database` when the operator project or live daemon ledger uses a custom location. This
+when the operator project uses a custom location. Set `--database` to the live ledger path
+for a packaged Mac app or a standalone daemon with a custom database path. This
 installs the authoring skill and a standalone history reader in the operator workspace, so
 future reviews can run independently of this checkout. Create one daily T3 scheduled task in
 the operator project with the prompt printed by the installer, an unbound thread, and a fresh
@@ -391,6 +392,9 @@ Choose one owner per host.
   Update this installation when upgrading the server.
 
 For a Finder launch, put the daemon settings in `~/.overseer/daemon.env` (mode `0600`).
+The Mac app creates new databases at `~/Library/Application Support/Overseer/overseer.sqlite`.
+If that file is absent, the app falls back to an existing checkout database.
+Set `OVERSEER_DATABASE` to use a specific file.
 Set `OPENAI_API_KEY` there and sign in to T3 as described above. The default listener is
 `127.0.0.1:8787`. Use `OVERSEER_PORT` to select another port. The packaged app follows its
 helper's listener and reads the local admin token. When using `bun run android:enroll:qr` with
