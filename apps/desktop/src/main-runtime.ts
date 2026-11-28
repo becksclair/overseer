@@ -394,7 +394,7 @@ async function controlHealth() {
   }
 }
 
-async function controlHttpRequest(endpointPath, options = {}) {
+async function controlHttpRequest(endpointPath, options = {}, onUnconfirmed) {
   const token = controlToken();
   if (!token)
     return {
@@ -402,6 +402,7 @@ async function controlHttpRequest(endpointPath, options = {}) {
       reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
     };
   let response;
+  let text;
   try {
     const url = new URL(endpointPath, controlHttpBaseUrl());
     response = await fetch(url, {
@@ -409,13 +410,14 @@ async function controlHttpRequest(endpointPath, options = {}) {
       headers: { Authorization: `Bearer ${token}`, ...options.headers },
       signal: AbortSignal.timeout(10_000),
     });
+    text = await response.text();
   } catch (error) {
+    if (onUnconfirmed && (!response || response.ok)) return onUnconfirmed();
     return {
       available: false,
       reason: error instanceof Error ? error.message : "control request failed",
     };
   }
-  const text = await response.text();
   let body;
   try {
     body = text ? JSON.parse(text) : undefined;
@@ -1220,6 +1222,59 @@ ipcMain.handle("attachments-remove", async (event, attachmentId) => {
       },
     },
   );
+});
+
+ipcMain.handle("snapshot-handoff-to-t3", async (event, input) => {
+  const record = controlSockets.get(event.sender.id);
+  if (
+    !record?.identity ||
+    !input ||
+    typeof input !== "object" ||
+    typeof input.instruction !== "string" ||
+    !input.instruction.trim()
+  )
+    return { available: false, reason: "Control session and instruction are required" };
+  const commandId = crypto.randomUUID();
+  return controlHttpRequest(
+    `/v1/sessions/${encodeURIComponent(record.identity.sessionId)}/snapshots/handoff`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Client-Id": record.clientId,
+        "X-Connection-Epoch": String(record.identity.connectionEpoch),
+        "X-Snapshot-Handoff-Id": commandId,
+      },
+      body: JSON.stringify({
+        instruction: input.instruction.trim(),
+        ...(typeof input.snapshotId === "string" ? { snapshotId: input.snapshotId } : {}),
+        ...(typeof input.diagnosis === "string" ? { diagnosis: input.diagnosis } : {}),
+      }),
+    },
+    () => ({ available: true, body: { status: "indeterminate", commandId } }),
+  );
+});
+
+ipcMain.handle("t3-threads-list", () => controlHttpRequest("/v1/t3/threads"));
+ipcMain.handle("t3-watches-list", () => controlHttpRequest("/v1/t3/watches"));
+ipcMain.handle("t3-watches-add", (_event, input) => {
+  if (!input || typeof input !== "object" || typeof input.threadId !== "string")
+    return { available: false, reason: "threadId is required" };
+  return controlHttpRequest("/v1/t3/watches", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      threadId: input.threadId,
+      ...(typeof input.label === "string" ? { label: input.label } : {}),
+    }),
+  });
+});
+ipcMain.handle("t3-watches-remove", (_event, threadId) => {
+  if (typeof threadId !== "string" || !threadId.trim())
+    return { available: false, reason: "threadId is required" };
+  return controlHttpRequest(`/v1/t3/watches/${encodeURIComponent(threadId.trim())}`, {
+    method: "DELETE",
+  });
 });
 
 ipcMain.handle("gemini-start", async (event, identity) => {

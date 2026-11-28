@@ -1,0 +1,264 @@
+import { threadIsBusy, type T3ReadOnlyInspector } from "@overseer/t3-operator";
+
+export type T3WatchEventKind = "waiting_approval" | "waiting_question" | "completed" | "failed";
+
+export interface T3WatchEntry {
+  threadId: string;
+  label?: string;
+  addedAt: string;
+  lastStatus?: string;
+  lastBusy?: boolean;
+  lastRunId?: string | null;
+  lastCheckedAt?: string;
+}
+
+export interface T3WatchEvent {
+  eventId: string;
+  threadId: string;
+  title: string;
+  runId: string;
+  kind: T3WatchEventKind;
+  summary: string;
+  observedAt: string;
+}
+
+export interface T3ThreadWatcherOptions {
+  inspector: T3ReadOnlyInspector;
+  onEvent?: (event: T3WatchEvent) => void;
+  onError?: (error: unknown) => void;
+  now?: () => number;
+  maxEvents?: number;
+}
+
+const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const TERMINAL_FAILURE_STATUSES = new Set([
+  "failed",
+  "error",
+  "rolled_back",
+  "cancelled",
+  "interrupted",
+]);
+
+/**
+ * Read-only opt-in watcher for user-selected T3 Code threads.
+ * Detects blocked approvals (`pendingRequestCount > 0` + `approval_request` or empty question list),
+ * pending structured questions, and terminal run outcomes without ever approving or mutating threads.
+ */
+export class T3ThreadWatcher {
+  private readonly watches = new Map<string, T3WatchEntry>();
+  private readonly emittedKeys = new Set<string>();
+  private readonly events: T3WatchEvent[] = [];
+  private readonly inspector: T3ReadOnlyInspector;
+  private readonly onEvent?: (event: T3WatchEvent) => void;
+  private readonly onError?: (error: unknown) => void;
+  private readonly now: () => number;
+  private readonly maxEvents: number;
+  private timer?: ReturnType<typeof setInterval>;
+  private polling = false;
+  private stopGeneration = 0;
+
+  constructor(options: T3ThreadWatcherOptions) {
+    this.inspector = options.inspector;
+    this.onEvent = options.onEvent;
+    this.onError = options.onError;
+    this.now = options.now ?? Date.now;
+    this.maxEvents = Math.max(10, options.maxEvents ?? 50);
+  }
+
+  watch(threadId: string, label?: string): T3WatchEntry {
+    const cleanId = threadId.trim();
+    if (!cleanId || cleanId.length > 256) throw new Error("A valid threadId is required");
+    const cleanLabel = label?.trim().slice(0, 160) || undefined;
+    const existing = this.watches.get(cleanId);
+    if (existing) {
+      if (cleanLabel) existing.label = cleanLabel;
+      return { ...existing };
+    }
+    const entry: T3WatchEntry = {
+      threadId: cleanId,
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+      addedAt: new Date(this.now()).toISOString(),
+    };
+    this.watches.set(cleanId, entry);
+    return { ...entry };
+  }
+
+  unwatch(threadId: string): boolean {
+    return this.watches.delete(threadId.trim());
+  }
+
+  listWatches(): T3WatchEntry[] {
+    const out: T3WatchEntry[] = [];
+    for (const entry of this.watches.values()) out.push({ ...entry });
+    return out;
+  }
+
+  recentEvents(limit = 20): T3WatchEvent[] {
+    return this.events.slice(-Math.max(1, limit));
+  }
+
+  async listAvailableThreads(limit = 20) {
+    const result = await this.inspector.listThreads({ limit });
+    return (result.threads ?? []).filter((t) => !t.archived);
+  }
+
+  start(intervalMs = 5_000): void {
+    if (this.timer) return;
+    this.timer = setInterval(
+      () => {
+        void this.pollOnce().catch((error) => this.onError?.(error));
+      },
+      Math.max(1_000, intervalMs),
+    );
+    this.timer.unref();
+  }
+
+  stop(): void {
+    this.stopGeneration += 1;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  async pollOnce(): Promise<T3WatchEvent[]> {
+    if (this.polling || this.watches.size === 0) return [];
+    this.polling = true;
+    const pollStopGen = this.stopGeneration;
+    const isEntryActive = (entry: T3WatchEntry) =>
+      this.stopGeneration === pollStopGen && this.watches.get(entry.threadId) === entry;
+    const newlyEmitted: T3WatchEvent[] = [];
+    try {
+      const entries = Array.from(this.watches.values());
+      for (const entry of entries) {
+        if (!isEntryActive(entry)) continue;
+        try {
+          const read = await this.inspector.readThreadActivity(entry.threadId, 20);
+          if (!isEntryActive(entry)) continue;
+          const thread = read.thread;
+          const runId = thread.latestRunId ?? "none";
+          const displayTitle = entry.label || thread.title || entry.threadId;
+          const observedAt = new Date(this.now()).toISOString();
+          const prevStatus = entry.lastStatus;
+          const prevBusy = entry.lastBusy;
+          const busy = !TERMINAL_FAILURE_STATUSES.has(thread.status) && threadIsBusy(thread);
+          const prevRunId = entry.lastRunId;
+          entry.lastStatus = thread.status;
+          entry.lastBusy = busy;
+          entry.lastRunId = runId;
+          entry.lastCheckedAt = observedAt;
+
+          const pendingCount = thread.pendingRequestCount ?? 0;
+          if (pendingCount > 0) {
+            const approvalItem = (read.items ?? []).findLast(
+              (item) =>
+                item.type === "approval_request" &&
+                !TERMINAL_ITEM_STATUSES.has(item.status ?? "") &&
+                (item.runId == null || runId === "none" || item.runId === runId),
+            );
+            // A failed lookup must not be reported as a permission approval; retry next poll.
+            const pendingQuestions = await this.inspector.listPendingQuestions(entry.threadId);
+            if (!isEntryActive(entry)) continue;
+            if (pendingQuestions.requestIds.length > 0 && !approvalItem) {
+              const firstId = pendingQuestions.requestIds[0]!;
+              // Let transient detail-lookup failures retry on the next poll instead of burning
+              // the dedupe key with a generic placeholder.
+              const detail = await this.inspector.readPendingQuestion(entry.threadId, firstId);
+              if (!isEntryActive(entry)) continue;
+              const prompt =
+                detail.prompt?.trim() ||
+                detail.questions?.[0]?.question?.trim() ||
+                "a structured question";
+              const ev = this.recordIfNew(
+                `${entry.threadId}:${runId}:waiting_question:${firstId}`,
+                {
+                  threadId: entry.threadId,
+                  title: displayTitle,
+                  runId,
+                  kind: "waiting_question",
+                  summary: `${displayTitle} is waiting on your answer in T3 Code: ${prompt.slice(0, 180)}`,
+                  observedAt,
+                },
+              );
+              if (ev) newlyEmitted.push(ev);
+            } else {
+              const approvalKey = approvalItem?.itemId ?? "pending";
+              const ev = this.recordIfNew(
+                `${entry.threadId}:${runId}:waiting_approval:${approvalKey}`,
+                {
+                  threadId: entry.threadId,
+                  title: displayTitle,
+                  runId,
+                  kind: "waiting_approval",
+                  summary: `${displayTitle} is waiting on your permission approval in T3 Code.`,
+                  observedAt,
+                },
+              );
+              if (ev) newlyEmitted.push(ev);
+            }
+            continue;
+          }
+
+          const runChanged = prevRunId !== undefined && runId !== "none" && prevRunId !== runId;
+          const terminalChanged =
+            prevStatus !== undefined && (prevStatus !== thread.status || runChanged);
+          const finished =
+            !busy &&
+            ((thread.status === "completed" && (terminalChanged || prevBusy === true)) ||
+              (thread.status === "idle" && (runChanged || prevBusy === true)));
+          if (finished) {
+            const ev = this.recordIfNew(`${entry.threadId}:${runId}:completed`, {
+              threadId: entry.threadId,
+              title: displayTitle,
+              runId,
+              kind: "completed",
+              summary: `${displayTitle} finished its run in T3 Code.`,
+              observedAt,
+            });
+            if (ev) newlyEmitted.push(ev);
+          } else if (
+            terminalChanged &&
+            (thread.status === "failed" ||
+              thread.status === "error" ||
+              thread.status === "rolled_back")
+          ) {
+            const errorItem = (read.items ?? []).find(
+              (item) =>
+                item.type === "error" &&
+                (item.runId == null || runId === "none" || item.runId === runId),
+            );
+            const detail = errorItem?.text?.trim().slice(0, 160);
+            const ev = this.recordIfNew(`${entry.threadId}:${runId}:failed`, {
+              threadId: entry.threadId,
+              title: displayTitle,
+              runId,
+              kind: "failed",
+              summary: detail
+                ? `${displayTitle} failed in T3 Code: ${detail}`
+                : `${displayTitle} failed in T3 Code.`,
+              observedAt,
+            });
+            if (ev) newlyEmitted.push(ev);
+          }
+        } catch (error) {
+          this.onError?.(error);
+        }
+      }
+      return newlyEmitted;
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private recordIfNew(key: string, draft: Omit<T3WatchEvent, "eventId">): T3WatchEvent | undefined {
+    if (this.emittedKeys.has(key)) return undefined;
+    this.emittedKeys.add(key);
+    if (this.emittedKeys.size > 500) {
+      const oldest = this.emittedKeys.values().next().value;
+      if (oldest) this.emittedKeys.delete(oldest);
+    }
+    const event: T3WatchEvent = { eventId: key, ...draft };
+    this.events.push(event);
+    while (this.events.length > this.maxEvents) this.events.shift();
+    this.onEvent?.(event);
+    return event;
+  }
+}
