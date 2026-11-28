@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "bun:test";
 import type { ProblemReportLaunch } from "@overseer/t3-operator";
+import { PROBLEM_REPORT_SKILL_PATH } from "./problem-reports.ts";
 import { createControlService, Ledger } from "./service.ts";
 
 test("report retries send the original conversation once and return its receipt after restart", async () => {
@@ -79,10 +81,11 @@ test("report retries send the original conversation once and return its receipt 
     expect(await second.json()).toEqual(receipt);
     expect(calls).toHaveLength(2);
     expect(calls[1]).toEqual(calls[0]);
+    expect(calls[0]!.message).toStartWith("Full send this Overseer problem report");
+    expect(calls[0]!.message).toContain("The user authorizes the GitHub issue");
+    expect(calls[0]!.message).toContain(PROBLEM_REPORT_SKILL_PATH);
+    expect(calls[0]!.message).toContain("handle-problem-report");
     expect(calls[0]!.message).toContain("full-send skill");
-    expect(calls[0]!.message).toContain("GitHub issue");
-    expect(calls[0]!.message).toContain("Closes #<issue-number>");
-    expect(calls[0]!.message).toContain("draft PR");
     expect(calls[0]!.message).toContain("Before send");
     expect(calls[0]!.message).toContain("operator-thread");
     expect(calls[0]!.message).not.toContain("After send");
@@ -102,4 +105,12 @@ test("report retries send the original conversation once and return its receipt 
     await service.close();
     ledger.close();
   }
+});
+
+test("problem report skill exists at the referenced path", async () => {
+  const skill = await readFile(
+    new URL(`../../../${PROBLEM_REPORT_SKILL_PATH}`, import.meta.url),
+    "utf8",
+  );
+  expect(skill).toContain("name: handle-problem-report");
 });

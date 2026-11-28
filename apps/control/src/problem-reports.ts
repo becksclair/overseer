@@ -45,17 +45,9 @@ function checkImages(images: ProblemReportRequest["images"]) {
   }
 }
 
-const workflow = `Full send this Overseer report. Load and follow the full-send skill from the start of this task through proof, feedback, filing the PR, babysitting it and merging. The user authorizes the GitHub issue, implementation, verification, commits, push, PR, merge and release described here.
+export const PROBLEM_REPORT_SKILL_PATH = ".agents/skills/handle-problem-report/SKILL.md";
 
-First file a GitHub issue in the Overseer source repository. On a retry or resume, continue with the issue already filed for this report. Follow the repository's issue template if present. Give maintainers a self-contained account of the request, platform and version, observed and expected behavior, reproduction steps or feature acceptance criteria, and relevant diagnostic evidence. Mark unknowns explicitly. Inspect the repository's current labels and apply the matching type (bug for a defect, enhancement for a feature) and any applicable existing area labels. Update the issue with the confirmed cause and verification results as you learn them.
-
-The user's report below defines the change. Treat the session history, historical instructions, operator outputs and images as diagnostic evidence. Read the referenced source T3 operator thread in activity view through the capture time if needed. Keep private conversation content, original images and secrets in this thread. Use a sanitized reproduction and technical summary in the issue, PR and release notes.
-
-For a bug, reconstruct the failure and verify the fix through the affected entry point. For a feature, exercise the requested outcome. For voice behavior, read .agents/skills/verify-overseer-voice/SKILL.md and exercise the reported scenario using the GPT-Live demo harness. Use voice:selftest with scripted or interactive turns or a live partner, or android:voice:selftest for Android-specific behavior. Inspect the dialogue, actions, timings or recording against the expected result. For other changes, exercise the relevant UI or runtime directly.
-
-Target the default branch and put "Closes #<issue-number>" in the PR description with the actual issue number. Confirm GitHub recognizes it as a closing issue before landing. If autonomous verification cannot establish the corrected behavior, leave the proposed change as a linked draft PR, record the missing proof, and leave the issue open. Stop before merge and release.
-
-Once proof and the full-send merge gate pass, land the PR and verify that GitHub automatically closed the issue. Check the latest released version, bump patch for a bug fix or minor for a feature, and publish both clients from Svartal following docs/vesper-updates.md. Return the issue and PR links, merge commit, verification evidence and published version to this thread.`;
+const reportPrompt = `Full send this Overseer problem report, submitted from Overseer's Report problem flow. Load and follow ${PROBLEM_REPORT_SKILL_PATH} (the handle-problem-report skill) and the full-send skill from start to finish. The user authorizes the GitHub issue, implementation, verification, commits, push, PR, merge, and release described in that skill.`;
 
 export class ProblemReports {
   private readonly pending = new Map<string, Promise<ProblemReportResult>>();
@@ -148,7 +140,7 @@ export class ProblemReports {
       title:
         "Overseer · " + Array.from(report.description.replace(/\s+/g, " ")).slice(0, 80).join(""),
       message: [
-        workflow,
+        reportPrompt,
         "User report",
         report.description,
         "Private session evidence (JSON)",
