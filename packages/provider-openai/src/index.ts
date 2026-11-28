@@ -1041,9 +1041,7 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
-      const allowVisual =
-        Boolean(this.opts.onVisualQuestion) &&
-        (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
+      const allowVisual = request.turn.provisionalVisual === true;
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (activeTask !== undefined) {
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
@@ -1139,9 +1137,7 @@ export class OpenAiLiveGateway {
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
-      const allowVisual =
-        Boolean(this.opts.onVisualQuestion) &&
-        (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
+      const allowVisual = request.turn.provisionalVisual === true;
       const intent = await this.classify({ dialogue, allowVisual });
       if (intent !== "delegate" && intent !== "visual") {
         // Preserve provisional exclusion when classification is unsure; promote only confirmed non-visual turns.
@@ -1229,9 +1225,14 @@ export class OpenAiLiveGateway {
     };
     call.visualTurns.set(turn, state);
     call.visualTurnsById.set(turnId, state);
+    // The limit applies to history. Keep active claims and closures waiting on a reconnect.
     if (call.visualTurnsById.size > 32) {
-      const oldest = call.visualTurnsById.keys().next().value;
-      if (oldest) call.visualTurnsById.delete(oldest);
+      for (const [id, indexed] of call.visualTurnsById) {
+        if (call.visualTurnsById.size <= 32) break;
+        if (indexed.answered || (indexed.cleared && !indexed.pendingClearDelegations?.size)) {
+          call.visualTurnsById.delete(id);
+        }
+      }
     }
     if (cleared) {
       this.invalidateVisualTurn(call, state);

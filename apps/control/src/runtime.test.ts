@@ -2109,70 +2109,80 @@ describe("operator runtime", () => {
     }
   });
 
-  test("a selected-text result arriving after hangup cannot reach the vision lane", async () => {
-    const gateway = new FakeOpenAiRealtime();
-    const inspected: string[] = [];
-    const runtime = await createOperatorRuntime({
-      operators: managerFor(new FakeOperator()),
-      openAiRealtime: gateway,
-      visionLane: {
-        model: "test",
-        inspect: async ({ selectedText }) => {
-          if (selectedText) inspected.push(selectedText);
-          return { ok: true, summary: "Sample answer", model: "test", latencyMs: 0 };
-        },
-      },
-    });
-    const base = `http://127.0.0.1:${runtime.port}`;
-    try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-          desktopSnapshotActions: 1,
-        }),
-      );
-      const { connectionEpoch } = await inbox.type("session");
-      const call = (method: string) =>
-        fetch(`${base}/v1/openai/calls`, {
-          method,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
-        });
-      expect((await call("POST")).status).toBe(200);
-      const reading = runtime.handleVisualQuestion({
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_1",
-        trigger: "voice",
-        turnId: "late-selection",
-        question: "Read what I’ve highlighted",
-      });
-      const ask = await inbox.type("phone.action");
-      expect(ask.action.kind).toBe("read_selection");
-      expect((await call("DELETE")).status).toBe(200);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "phone.result",
-          requestId: ask.requestId,
-          connectionEpoch,
-          sessionId: "voice-1",
-          result: {
-            status: "selected_text",
-            text: "private synthetic selection",
-            appName: "Fixture",
+  test.each(["hangup", "Reset"])(
+    "a selected-text result arriving after %s cannot reach the vision lane",
+    async (operation) => {
+      const gateway = new FakeOpenAiRealtime();
+      const inspected: string[] = [];
+      const runtime = await createOperatorRuntime({
+        operators: managerFor(new FakeOperator()),
+        openAiRealtime: gateway,
+        visionLane: {
+          model: "test",
+          inspect: async ({ selectedText }) => {
+            if (selectedText) inspected.push(selectedText);
+            return { ok: true, summary: "Sample answer", model: "test", latencyMs: 0 };
           },
-        }),
-      );
-      await reading;
-      expect(inspected).toEqual([]);
-      inbox.socket.close();
-    } finally {
-      await runtime.close();
-    }
-  });
+        },
+      });
+      const base = `http://127.0.0.1:${runtime.port}`;
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-1",
+            provider: "openai",
+            owner: "desktop",
+            desktopSnapshotActions: 1,
+          }),
+        );
+        const { connectionEpoch } = await inbox.type("session");
+        const call = (method: string) =>
+          fetch(`${base}/v1/openai/calls`, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: "voice-1", connectionEpoch, sdp: "v=0\r\n" }),
+          });
+        expect((await call("POST")).status).toBe(200);
+        const reading = runtime.handleVisualQuestion({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          trigger: "voice",
+          turnId: "late-selection",
+          question: "Read what I’ve highlighted",
+        });
+        const ask = await inbox.type("phone.action");
+        expect(ask.action.kind).toBe("read_selection");
+        if (operation === "hangup") {
+          expect((await call("DELETE")).status).toBe(200);
+        } else {
+          inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+          expect(await inbox.type("command")).toMatchObject({
+            outcome: { reset: { contextEpoch: 2 } },
+          });
+        }
+        inbox.socket.send(
+          JSON.stringify({
+            type: "phone.result",
+            requestId: ask.requestId,
+            connectionEpoch,
+            sessionId: "voice-1",
+            result: {
+              status: "selected_text",
+              text: "private synthetic selection",
+              appName: "Fixture",
+            },
+          }),
+        );
+        await reading;
+        expect(inspected).toEqual([]);
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   test("recaptures current context when a call is recreated on the same control epoch", async () => {
     const operator = new FakeOperator();

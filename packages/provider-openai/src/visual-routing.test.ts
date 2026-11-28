@@ -30,6 +30,9 @@ class FakeSocket {
 async function setupCall(
   options: {
     activeTask?: () => string | undefined;
+    canInspectScreen?: LiveGatewayOptions["canInspectScreen"];
+    snapshotConnectionEpoch?: LiveGatewayOptions["snapshotConnectionEpoch"];
+    onVisualQuestion?: LiveGatewayOptions["onVisualQuestion"];
     judgeBackground?: (
       dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
     ) => Promise<boolean>;
@@ -46,6 +49,8 @@ async function setupCall(
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
     activeTask: options.activeTask,
+    canInspectScreen: options.canInspectScreen,
+    snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
     judgeRegister: options.judgeRegister,
     judgeBackground: options.judgeBackground ?? (async () => true),
@@ -55,6 +60,7 @@ async function setupCall(
     },
     onVisualQuestion: (question) => {
       visualQuestions.push(question);
+      return options.onVisualQuestion?.(question);
     },
     onTurn: (turn) => {
       turns.push(turn);
@@ -875,9 +881,71 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
-  test("unsure classification and mid-turn hangup preserve fail-closed provisional exclusion on screen-capable calls", async () => {
+  test("visual recovery cannot capture from a desktop connected after the turn finished", async () => {
+    const classified = Promise.withResolvers<boolean | undefined>();
+    let epoch: number | undefined;
     const { gateway, socket, visualQuestions, turns } = await setupCall({
-      classify: async () => "unsure",
+      canInspectScreen: () => epoch !== undefined,
+      snapshotConnectionEpoch: () => epoch,
+      onTurn: () => {
+        epoch = 2;
+      },
+      classify: async ({ allowVisual }) => {
+        classified.resolve(allowVisual);
+        return allowVisual ? "visual" : "none";
+      },
+    });
+    try {
+      socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "desktop-resumes",
+        delta: "Read what is on screen",
+        start_ms: 100,
+        end_ms: 200,
+      });
+      expect(await classified.promise).toBe(false);
+      expect(turns.map(({ visual }) => visual)).toEqual([undefined]);
+      expect(visualQuestions).toEqual([]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("the visual turn index retains outstanding answers past its completed history limit", async () => {
+    let next = Promise.withResolvers<VisualQuestion>();
+    const { gateway, socket } = await setupCall({
+      onVisualQuestion: (question) => next.resolve(question),
+    });
+    try {
+      let first: VisualQuestion | undefined;
+      for (let i = 0; i < 33; i += 1) {
+        next = Promise.withResolvers<VisualQuestion>();
+        gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 5_000 });
+        socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "capture-" + i,
+          delta: "Look at capture " + i,
+          start_ms: i * 100,
+          end_ms: i * 100 + 20,
+        });
+        const question = await next.promise;
+        first ??= question;
+      }
+      expect(gateway.deliverVisualAnswer({ ...first!, summary: "The first answer arrived." })).toBe(
+        true,
+      );
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("unsure classification and mid-turn hangup preserve fail-closed provisional exclusion on screen-capable calls", async () => {
+    const classified: string[] = [];
+    const { gateway, socket, visualQuestions, turns } = await setupCall({
+      classify: async ({ dialogue }) => {
+        classified.push(dialogue.at(-1)?.text ?? "");
+        return "unsure";
+      },
     });
 
     // 1) No-delegation turn classified as "unsure" remains excluded (never re-emitted visual:false).
@@ -889,6 +957,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       end_ms: 200,
     });
     await Bun.sleep(90);
+    expect(classified).toEqual(["Read the text on screen"]);
     const unsureEvents = turns.filter((t) => t.startMs === 100);
     expect(unsureEvents.map((t) => t.visual)).toEqual([true]);
 
