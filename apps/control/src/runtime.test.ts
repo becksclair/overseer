@@ -27,7 +27,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { type AndroidScreenOffer, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -2042,6 +2042,123 @@ describe("operator runtime", () => {
       await close();
     }
   });
+
+  test.each(["answer", "clear", "hangup", "oversize"])(
+    "Android screen read is bound to the paired socket through %s",
+    async (end) => {
+      const offered = Promise.withResolvers<AndroidScreenOffer>();
+      const inspecting = Promise.withResolvers<void>();
+      const finishInspection = Promise.withResolvers<void>();
+      const answers: string[] = [];
+      const gateway = Object.assign(new FakeOpenAiRealtime(), {
+        offerAndroidScreen(
+          _sessionId: string,
+          _providerSessionId: string,
+          capture: AndroidScreenOffer,
+        ) {
+          offered.resolve(capture);
+          return true;
+        },
+        deliverVisualAnswer({ summary }: { summary: string }) {
+          answers.push(summary);
+          return true;
+        },
+      });
+      const ledger = new Ledger(":memory:");
+      const operator = new FakeOperator();
+      const received: string[] = [];
+      const runtime = await createOperatorRuntime({
+        ledger,
+        operators: managerFor(operator),
+        openAiRealtime: gateway,
+        authenticate: () => ({ kind: "device", deviceId: "phone" }),
+        visionLane: {
+          model: "test",
+          async inspect({ screenText }) {
+            received.push(screenText!);
+            inspecting.resolve();
+            await finishInspection.promise;
+            return { ok: true, summary: "Spoken answer", model: "test", latencyMs: 0 };
+          },
+        },
+      });
+      try {
+        const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        const voiceCallId = crypto.randomUUID();
+        const sessionId = "voice-1";
+        inbox.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId,
+            voiceCallId,
+            provider: "openai",
+            owner: "android",
+          }),
+        );
+        const { connectionEpoch } = await inbox.type("session");
+        const signal = (method: "POST" | "DELETE") =>
+          androidCallTransport(runtime).call(method, connectionEpoch, voiceCallId);
+        const captureId = crypto.randomUUID();
+        const frame = (type: string, fields: Record<string, unknown> = {}) => {
+          inbox.socket.send(
+            JSON.stringify({
+              type: "android.screen." + type,
+              sessionId,
+              connectionEpoch,
+              captureId,
+              ...fields,
+            }),
+          );
+        };
+        frame("offer");
+        expect(await inbox.type("android.screen.consumed")).toMatchObject({ captureId });
+        expect((await signal("POST")).ok).toBeTrue();
+        frame("offer", { connectionEpoch: connectionEpoch + 1 });
+        expect(await inbox.type("error")).toMatchObject({ error: { code: "invalid_message" } });
+        frame("offer", { text: "premature" });
+        expect(await inbox.type("error")).toMatchObject({ error: { code: "invalid_message" } });
+        frame("offer");
+        const capture = await offered.promise;
+        const question = {
+          voiceSessionId: sessionId,
+          providerSessionId: "rtc_voice_1",
+          trigger: "voice" as const,
+          turnId: "ask-screen",
+          question: "What does this mean?",
+          androidScreen: capture,
+        };
+        const reading = runtime.handleVisualQuestion(question);
+        const read = await inbox.type("android.screen.read");
+        expect(read).toMatchObject({ sessionId, connectionEpoch, captureId });
+        frame("result", { requestId: "wrong", text: "wrong response" });
+        frame("result", { requestId: read.requestId, captureId: "wrong", text: "wrong capture" });
+        if (end === "oversize") {
+          frame("result", { requestId: read.requestId, text: "界".repeat(3000) });
+          await reading;
+          expect(received).toEqual([]);
+          expect(answers).toEqual(["I couldn't read any text from that screen."]);
+          inbox.socket.close();
+          return;
+        }
+        frame("result", { requestId: read.requestId, text: "Screen-canary on the phone" });
+        await inspecting.promise;
+        if (end === "clear") frame("clear");
+        if (end === "hangup") expect((await signal("DELETE")).ok).toBeTrue();
+        if (end !== "answer")
+          expect(await inbox.type("android.screen.consumed")).toMatchObject({ captureId });
+        finishInspection.resolve();
+        await reading;
+        expect(received).toEqual(["Screen-canary on the phone"]);
+        expect(answers).toEqual(end === "answer" ? ["Spoken answer"] : []);
+        expect(operator.actions).toHaveLength(0);
+        expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain("Screen-canary");
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("armed desktop vision stops its comparison at the named capture", async () => {
     const gateway = new FakeOpenAiRealtime();

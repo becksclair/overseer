@@ -101,6 +101,11 @@ import {
   LiveSpeakingState,
   liveAppendEvent,
 } from "@overseer/provider-openai";
+import {
+  AssistantScreenShare,
+  type AssistantScreenStatus,
+  type ScreenControl,
+} from "./assistant-screen.ts";
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import { isPointInsideOrb, readVoiceOrbBands, type VoiceOrbActivity } from "@overseer/ui";
@@ -155,6 +160,7 @@ type NativeBridge = {
     afterSequence: number;
     provider: Provider;
     voiceCallId?: string;
+    captureId?: string;
   }): Promise<{ state: string }>;
   uploadChatAttachment(options: {
     sessionId: string;
@@ -168,6 +174,7 @@ type NativeBridge = {
     filename: string;
     mime?: string;
   }): Promise<void>;
+  sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
   createOpenAiCall(options: {
@@ -229,6 +236,13 @@ type NativeBridge = {
 };
 
 const Native = registerPlugin<NativeBridge>("SecureCredential");
+const Screen = registerPlugin<{
+  status(): Promise<AssistantScreenStatus>;
+  setEnabled(options: { enabled: boolean }): Promise<void>;
+  requestAccess(): Promise<void>;
+  clear(options: { captureId: string }): Promise<void>;
+  addListener(event: "changed", listener: () => void): Promise<PluginListenerHandle>;
+}>("AssistantScreen");
 const initialEnrollment = Capacitor.isNativePlatform() ? Native.status() : undefined;
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
@@ -398,6 +412,36 @@ let controlSerial: Promise<unknown> = Promise.resolve();
 const commandReceipts = new AndroidCommandReceipts();
 const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
 const voiceCall = new AndroidVoiceLifecycle(renderCatalog);
+function currentScreenCall() {
+  if (
+    !thread.ready ||
+    !thread.identity ||
+    thread.identity.provider !== "openai" ||
+    selectedSessionId !== thread.identity.sessionId ||
+    voiceCall.phase !== "active" ||
+    !openAiMedia?.sessionStarted ||
+    !openAiMedia.callId ||
+    mediaRecovery
+  )
+    return;
+  return {
+    sessionId: thread.identity.sessionId,
+    connectionEpoch: thread.identity.connectionEpoch,
+    voiceCallId: openAiMedia.callId,
+  };
+}
+const discardScreen = (captureId: string) => {
+  void Screen.clear({ captureId }).catch(showError);
+};
+const screenShare = new AssistantScreenShare({
+  current: currentScreenCall,
+  discard: discardScreen,
+  render(app) {
+    $("#screen-chip").hidden = app === undefined;
+    $("#screen-source").textContent = app ? `Screen text · ${app}` : "";
+  },
+  send: (frame) => Native.sendScreenControl(frame).then(({ sent }) => sent),
+});
 const pendingMedia = new PendingCleanup();
 const callAudio = createCallAudioControls({
   controls: $("#call-audio"),
@@ -1361,6 +1405,10 @@ async function onControlMessage(raw: string) {
     await deliveryController.handle(message);
     return;
   }
+  if (message.type === "android.screen.read" || message.type === "android.screen.consumed") {
+    screenShare.receive(message);
+    return;
+  }
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
     geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
     return;
@@ -1579,7 +1627,10 @@ async function startOpenAiMedia(
                 ? failure.message
                 : "The voice call reported an error",
           });
-        } else if (value.type === "session.closed") farewell.close();
+        } else if (value.type === "session.closed") {
+          if (openAiMedia === media) screenShare.clear();
+          farewell.close();
+        }
         if (media.sessionStarted) {
           speaking.handle(value);
           if (typeof value.delta === "string") {
@@ -1591,6 +1642,7 @@ async function startOpenAiMedia(
         }
       },
       disconnected() {
+        if (openAiMedia === media) screenShare.clear();
         farewell.close();
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
@@ -2037,6 +2089,7 @@ async function connectThread(
   mode: "start" | "resume",
   target: AndroidThread,
   voiceCallId?: string,
+  captureId?: string,
 ) {
   const forVoice = voiceCallId !== undefined;
   const sameThread = thread.target?.sessionId === target.sessionId;
@@ -2059,7 +2112,7 @@ async function connectThread(
       mode,
       afterSequence: sameThread ? thread.sequence : 0,
     },
-    (request) => Native.connectControl({ ...request, voiceCallId }),
+    (request) => Native.connectControl({ ...request, voiceCallId, captureId }),
     forVoice,
   );
   selectedSessionId = target.sessionId;
@@ -2127,7 +2180,7 @@ async function requestMicrophone(assistant = false) {
   if (document.hidden) throw new Error("Return to Overseer to start voice.");
 }
 
-async function startVoice(options?: { assistant?: boolean }) {
+async function startVoice(options?: { assistant?: boolean; captureId?: string }) {
   if (lifecycleBusy) return;
   const target = thread.target;
   try {
@@ -2138,15 +2191,18 @@ async function startVoice(options?: { assistant?: boolean }) {
         setActivity("connecting");
         // A fresh epoch includes any intervening typed work in Gemini's startup snapshot.
         const destination = target ?? newThread();
+        if (options?.captureId && destination.provider !== "openai") screenShare.clear();
         const id = crypto.randomUUID();
         const start = performance.now();
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([
-          connectThread(target ? "resume" : "start", destination, id).then((session) => {
-            timings.controlReady = Math.round(performance.now() - start);
-            return session;
-          }),
+          connectThread(target ? "resume" : "start", destination, id, options?.captureId).then(
+            (session) => {
+              timings.controlReady = Math.round(performance.now() - start);
+              return session;
+            },
+          ),
           destination.provider === "openai" &&
             callAudio.start(id).then(() => {
               timings.callAudioReady = Math.round(performance.now() - start);
@@ -2155,6 +2211,12 @@ async function startVoice(options?: { assistant?: boolean }) {
         voiceCall.assertCurrent(generation);
         if (current.provider === "openai") {
           if (thread.identity !== current) throw new Error("Voice control connection was replaced");
+          if (options?.captureId)
+            screenShare.bind(options.captureId, {
+              sessionId: current.sessionId,
+              connectionEpoch: current.connectionEpoch,
+              voiceCallId: id,
+            });
           await startOpenAiMedia(current, generation, id);
         } else {
           await startGeminiMedia(current, generation, id);
@@ -2167,8 +2229,10 @@ async function startVoice(options?: { assistant?: boolean }) {
       },
       () => releaseVoice(true, false),
     );
+    screenShare.offer();
     void refreshCatalog().catch(showError);
   } catch (error) {
+    if (options?.captureId) screenShare.clearId(options.captureId);
     if (!target && !thread.ready && voiceCall.phase === "idle") {
       thread.forget();
     } else await reconnectThread().catch(showError);
@@ -2189,6 +2253,7 @@ async function releaseVoice(
   nativeBackgroundFence: boolean,
   playAfterCall = false,
 ) {
+  screenShare.clear();
   spokenFarewell?.close();
   spokenFarewell = undefined;
   callAudio.hideControls();
@@ -2715,6 +2780,39 @@ musicPlaybackAccess.addEventListener("click", () => {
   void Native.musicPlaybackAccess({ settings: true }).catch(showError);
 });
 
+const screenEnabled = $<HTMLInputElement>("#screen-enabled");
+const screenAccess = $<HTMLButtonElement>("#screen-access");
+let screenRefresh = 0;
+async function refreshScreen() {
+  const version = ++screenRefresh;
+  const status = await Screen.status();
+  if (version !== screenRefresh) return;
+  screenEnabled.checked = status.enabled;
+  $("#screen-reselect-help").hidden = !status.needsReselection;
+  screenAccess.disabled = !status.available && !status.needsReselection;
+  screenAccess.textContent = !status.available
+    ? status.needsReselection
+      ? "Reselect default assistant"
+      : "Android screen access · unavailable"
+    : status.systemAllowed === undefined
+      ? "Android screen context settings"
+      : `Android screen access · ${status.systemAllowed ? "allowed" : "off"}`;
+  screenShare.status(status);
+}
+screenEnabled.addEventListener("change", () => {
+  const enabled = screenEnabled.checked;
+  if (!enabled) screenShare.clear();
+  void Screen.setEnabled({ enabled }).then(refreshScreen).catch(showError);
+});
+screenAccess.addEventListener("click", () => {
+  void Screen.requestAccess().then(refreshScreen).catch(showError);
+});
+$("#clear-screen").addEventListener("click", () => screenShare.clear());
+if (Capacitor.isNativePlatform())
+  void Screen.addListener("changed", () => {
+    void refreshScreen().catch(showError);
+  });
+
 const defaultAssistantSetting = $("#default-assistant-setting");
 const defaultAssistantAccess = $<HTMLButtonElement>("#default-assistant-access");
 async function refreshDefaultAssistantAccess() {
@@ -2756,16 +2854,40 @@ function syncVoiceUiAfterAction() {
   } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
 }
 
-function startAssistantVoice(refreshCatalogOnError = false) {
-  if (!enrolled || voiceCall.phase !== "idle" || lifecycleBusy) return false;
-  delete document.documentElement.dataset.panel;
-  void startVoice({ assistant: true })
-    .catch((error) => {
-      showError(error);
-      if (refreshCatalogOnError) void refreshCatalog().catch(showError);
-    })
-    .finally(syncVoiceUiAfterAction);
-  return true;
+function assistantStarter(refreshCatalogOnError = false) {
+  // A slow permission/visibility or bridge response must not attach the invocation to a later call.
+  const target = thread.target;
+  const session = thread.identity;
+  const media = openAiMedia;
+  const voiceGeneration = voiceCall.generation;
+  return (captureId?: string) => {
+    if (!enrolled || lifecycleBusy) return false;
+    if (
+      captureId &&
+      (target !== thread.target ||
+        session !== thread.identity ||
+        media !== openAiMedia ||
+        !voiceCall.isCurrent(voiceGeneration))
+    )
+      return false;
+    const active = currentScreenCall();
+    if (voiceCall.phase !== "idle" && !(captureId && active)) return false;
+    if (captureId) {
+      screenShare.arm(captureId);
+      if (active) screenShare.bind(captureId, active);
+      void refreshScreen().catch(showError);
+    }
+    delete document.documentElement.dataset.panel;
+    if (!active) {
+      void startVoice({ assistant: true, captureId })
+        .catch((error) => {
+          showError(error);
+          if (refreshCatalogOnError) void refreshCatalog().catch(showError);
+        })
+        .finally(syncVoiceUiAfterAction);
+    }
+    return true;
+  };
 }
 
 function consumeAndStartAssistantVoice(
@@ -2781,7 +2903,8 @@ function consumeAndStartAssistantVoice(
     voicePhase: () => voiceCall.phase,
     consume: () =>
       Native.consumeAssistantLaunch(expectedId !== undefined ? { expectedId } : undefined),
-    startAssistantVoice: () => startAssistantVoice(),
+    startAssistantVoice: assistantStarter(),
+    discardCapture: discardScreen,
     awaitEnding: () => (voiceCall.ending ?? Promise.resolve()).catch(showError),
     reconnectThread,
   });
@@ -2793,6 +2916,7 @@ function startupBackgroundReads(includeCatalog: boolean) {
     loadSettings().catch(showError),
     refreshMusicPlaybackAccess().catch(showError),
     refreshDefaultAssistantAccess().catch(showError),
+    refreshScreen().catch(showError),
   ];
 }
 
@@ -2832,7 +2956,8 @@ async function displayApp(status: EnrollmentStatus) {
       void Promise.all(startupBackgroundReads(includeCatalog));
     },
     offerNotifications: () => callAudio.offerNotifications(),
-    startAssistantVoice: () => startAssistantVoice(true),
+    startAssistantVoice: assistantStarter(true),
+    discardCapture: discardScreen,
   });
 }
 
@@ -3060,6 +3185,7 @@ void Native.addListener("controlStatus", (event) => {
     const target = thread.target;
     if (!target || target.sessionId !== event.sessionId || target.provider !== event.provider)
       return;
+    screenShare.clear();
     void thread
       .connect(
         {
@@ -3090,6 +3216,7 @@ void Native.addListener("controlStatus", (event) => {
       );
     return;
   }
+  screenShare.clear();
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   thread.disconnect(message);
@@ -3116,6 +3243,7 @@ void Native.addListener("controlStatus", (event) => {
   );
 });
 void Native.addListener("foregroundLost", () => {
+  screenShare.clear();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;
@@ -3139,6 +3267,7 @@ void Native.addListener("foregroundReady", (event) => {
   if (enrolled) {
     void refreshMusicPlaybackAccess().catch(showError);
     void refreshDefaultAssistantAccess().catch(showError);
+    void refreshScreen().catch(showError);
   }
   syncHealthPolling();
   if (event.assistantLaunch) {

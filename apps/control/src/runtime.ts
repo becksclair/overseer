@@ -1,5 +1,6 @@
 import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import type {
+  AndroidScreenOffer,
   AnswerPicker,
   FunctionCall,
   NarrationJudge,
@@ -258,6 +259,11 @@ export type OperatorRuntimeOptions = Omit<
       turnId: string;
       generation: number;
     }): boolean;
+    offerAndroidScreen?(
+      voiceSessionId: string,
+      providerSessionId: string,
+      offer: AndroidScreenOffer,
+    ): boolean;
     armVisualSnapshot?(input: {
       voiceSessionId: string;
       armedUntil: number;
@@ -665,6 +671,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     state: "ready" | "closed";
     pendingMediaReplacement?: boolean;
     surroundings?: CallSurroundings;
+    screen?: AndroidScreenOffer;
     voiceCallId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
@@ -976,6 +983,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         sessionOperators.set(command.sessionId, operator);
         snapshots.clear(command.sessionId);
         clearVisualContext(command.sessionId);
+        openAiConnections.get(command.sessionId)?.screen?.finish();
         bookmarks.clear(command.sessionId);
         committed = true;
       },
@@ -1153,6 +1161,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return false;
     }
     connection.state = "closed";
+    connection.screen?.finish();
     delete connection.surroundings;
     const intent = androidCallIntents.get(sessionId);
     const closed = {
@@ -2015,6 +2024,37 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           turnId,
           generation,
         }) ?? false,
+      offerAndroidScreen(capture) {
+        const voice = openAiConnections.get(capture.sessionId);
+        const intent = androidCallIntents.get(capture.sessionId);
+        if (
+          voice?.owner !== "android" ||
+          voice.state !== "ready" ||
+          voice.connectionEpoch !== capture.connectionEpoch ||
+          !intent ||
+          intent.ended ||
+          intent.voiceCallId !== voice.voiceCallId ||
+          intent.connectionEpoch !== capture.connectionEpoch
+        )
+          return false;
+        if (
+          !options.openAiRealtime?.offerAndroidScreen?.(
+            capture.sessionId,
+            voice.providerSessionId,
+            capture,
+          )
+        )
+          return false;
+        voice.screen = capture;
+        capture.signal.addEventListener(
+          "abort",
+          () => {
+            if (voice.screen === capture) delete voice.screen;
+          },
+          { once: true },
+        );
+        return true;
+      },
       onSnapshotArmed: (meta) => {
         options.openAiRealtime?.armVisualSnapshot?.({
           voiceSessionId: meta.sessionId,
@@ -3312,6 +3352,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const voice = openAiConnections.get(question.voiceSessionId);
         if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
           return;
+        if (question.androidScreen) {
+          const screen = question.androidScreen;
+          const valid = () =>
+            voice.screen === screen &&
+            !screen.signal.aborted &&
+            voice.state === "ready" &&
+            openAiConnections.get(question.voiceSessionId) === voice &&
+            voice.connectionEpoch === screen.connectionEpoch &&
+            ledger.currentSessionConnection(question.voiceSessionId)?.connectionEpoch ===
+              screen.connectionEpoch;
+          if (!valid()) return;
+          const text = await screen.read();
+          if (!valid()) return;
+          if (!text) {
+            deliver("I couldn't read any text from that screen.");
+            return;
+          }
+          const result = await options.visionLane.inspect({
+            question: question.question,
+            snapshots: [],
+            screenText: text,
+            signal: screen.signal,
+          });
+          if (valid()) deliver(result.ok ? result.summary : result.message);
+          return;
+        }
         const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
         if (!currentConn || currentConn.owner !== "desktop") {
           deliver("There is no active desktop screen connection right now.");

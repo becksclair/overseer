@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -101,6 +102,8 @@ public class SecureCredentialPlugin extends Plugin {
     private ConnectivityManager connectivity;
     private Network defaultNetwork;
     private ControlResume resume;
+    private String screenCaptureId;
+    private boolean screenOffered;
     private Request controlRequest;
     private Runnable retry;
     private Runnable handshakeDeadline;
@@ -325,6 +328,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (!callbackState.finishControl(generation)) return false;
         if (controlSocket != null && controlSocket != socket) return false;
         controlSocket = null;
+        withdrawScreen();
         return true;
     }
 
@@ -691,9 +695,18 @@ public class SecureCredentialPlugin extends Plugin {
                     scheduleResume(true);
                 }
             }
-            call.resolve(new JSObject()
-                .put("invoked", outcome.invoked())
-                .put("launch", outcome.autoStart()));
+            JSObject result = new JSObject().put("invoked", outcome.invoked()).put("launch", outcome.autoStart());
+            if (outcome.invoked()) {
+                String captureId = outcome.autoStart() && getActivity() instanceof MainActivity activity
+                    ? activity.screenCaptureForLaunch(outcome.id()) : null;
+                synchronized (this) {
+                    withdrawScreen();
+                    if (resume != null && resume.voiceCallId != null && "openai".equals(resume.provider))
+                        screenCaptureId = captureId;
+                }
+                if (captureId != null) result.put("captureId", captureId);
+            }
+            call.resolve(result);
         });
     }
 
@@ -1092,6 +1105,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         resume = new ControlResume(sessionId, provider, call.getString("voiceCallId"), afterSequence);
+        if (resume.voiceCallId != null && "openai".equals(provider)) screenCaptureId = call.getString("captureId");
         controlRequest = request;
         openSocket(mode, call);
     }
@@ -1217,6 +1231,12 @@ public class SecureCredentialPlugin extends Plugin {
                                 handlePhoneAction(socket, generation, target, value);
                                 return;
                             }
+                            if ("android.screen.consumed".equals(type) && target.sessionId.equals(value.optString("sessionId"))
+                                && value.optInt("connectionEpoch") == target.epoch
+                                && value.optString("captureId").equals(screenCaptureId)) {
+                                screenOffered = false;
+                                withdrawScreen();
+                            }
                             if ("session".equals(type) && target.session(value.optString("sessionId"),
                                 value.optString("owner"), value.optString("provider"), value.optInt("connectionEpoch"))) {
                                 callbackState.advanceActiveCallEpoch(target.sessionId, target.epoch);
@@ -1297,6 +1317,73 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    static void screenCaptureChanged() {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            if (plugin.screenCaptureId != null &&
+                !AssistantScreenPlugin.state.expectsCapture(plugin.screenCaptureId, SystemClock.elapsedRealtime()))
+                plugin.withdrawScreen();
+        }
+    }
+
+    // Revocation, native hangup or socket loss can precede renderer callbacks. Called under the lock.
+    private void withdrawScreen() {
+        String id = screenCaptureId;
+        if (id == null) return;
+        screenCaptureId = null;
+        if (screenOffered && controlSocket != null && resume != null && resume.ready) {
+            JSObject clear = new JSObject().put("type", "android.screen.clear").put("sessionId", resume.sessionId)
+                .put("connectionEpoch", resume.epoch).put("captureId", id);
+            if (!controlSocket.send(clear.toString())) controlSocket.cancel();
+        }
+        screenOffered = false;
+        AssistantScreenPlugin.clearCapture(id);
+    }
+
+    /** Screen text never enters Capacitor messages or the replayable command pipeline. */
+    @PluginMethod
+    public synchronized void sendScreenControl(PluginCall call) {
+        String type = call.getString("type", "");
+        String sessionId = call.getString("sessionId", "");
+        int epoch = call.getInt("connectionEpoch", -1);
+        String captureId = call.getString("captureId", "");
+        String callId = call.getString("voiceCallId", "");
+        boolean clear = "android.screen.clear".equals(type);
+        boolean result = "android.screen.result".equals(type);
+        if ((!clear && !result && !"android.screen.offer".equals(type)) ||
+            captureId.isEmpty() || callId.isEmpty() || controlSocket == null || resume == null ||
+            !sessionId.equals(resume.sessionId) || epoch != resume.epoch || !callId.equals(resume.voiceCallId) ||
+            !"openai".equals(resume.provider) || !captureId.equals(screenCaptureId) ||
+            (!clear && !ownsMedia(sessionId, epoch, callId))) {
+            call.resolve(new JSObject().put("sent", false));
+            return;
+        }
+        if (clear) {
+            withdrawScreen();
+            call.resolve(new JSObject().put("sent", true));
+            return;
+        }
+        JSObject frame = new JSObject().put("sessionId", sessionId)
+            .put("connectionEpoch", epoch).put("captureId", captureId).put("type", type);
+        if (result) {
+            String requestId = call.getString("requestId", "");
+            if (requestId.isEmpty()) {
+                call.resolve(new JSObject().put("sent", false));
+                return;
+            }
+            String text = AssistantScreenPlugin.takeText(getContext(), captureId);
+            if (text == null) {
+                call.resolve(new JSObject().put("sent", false));
+                return;
+            }
+            frame.put("requestId", requestId).put("text", text);
+        }
+        boolean sent = controlSocket.send(frame.toString());
+        if (sent && "android.screen.offer".equals(type)) screenOffered = true;
+        call.resolve(new JSObject().put("sent", sent));
+    }
+
     @PluginMethod
     public synchronized void sendControl(PluginCall call) {
         String message = call.getString("message");
@@ -1347,6 +1434,7 @@ public class SecureCredentialPlugin extends Plugin {
     // End the exact announced Gemini transport before losing the socket. If offline,
     // the next authenticated bootstrap reconciles the logical call on the daemon.
     private synchronized void releaseVoiceOwnership() {
+        withdrawScreen();
         if (resume == null || resume.voiceCallId == null) return;
         if (resume.geminiGeneration > 0 && controlSocket != null) {
             JSObject ended = new JSObject().put("schemaVersion", 1).put("type", "gemini.transport.ended")
@@ -1370,6 +1458,7 @@ public class SecureCredentialPlugin extends Plugin {
         WebSocket socket;
         PluginCall pending;
         synchronized (this) {
+            withdrawScreen();
             cancelRetry();
             cancelHandshakeDeadline();
             if (suspend && resume != null && resume.established) {

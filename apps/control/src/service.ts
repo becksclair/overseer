@@ -18,6 +18,7 @@ import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { AttachmentStore } from "./attachments.ts";
+import { AndroidScreenCapture } from "./android-screen.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
@@ -59,6 +60,7 @@ type SocketData = {
   callLocality?: boolean;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
+  androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
@@ -157,6 +159,7 @@ export type ControlServiceOptions = {
   }) => void;
   snapshots?: SnapshotStore;
   onSnapshotTurnBound?: (sessionId: string, turnId: string, generation: number) => boolean;
+  offerAndroidScreen?: (capture: AndroidScreenCapture) => boolean;
   onSnapshotArmed?: (meta: SnapshotMetadata) => void;
   onSnapshotCleared?: (
     sessionId: string,
@@ -1697,6 +1700,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const closedData = socket.data;
         clients.delete(socket);
         phoneActions.disconnect(socket);
+        closedData.androidScreen?.finish();
         if (
           closedData.sessionId &&
           closedData.epoch &&
@@ -1808,8 +1812,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 previous !== socket &&
                 prior.sessionId === init.sessionId &&
                 prior.epoch !== epoch
-              )
+              ) {
+                prior.androidScreen?.finish();
                 phoneActions.disconnect(previous);
+              }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
             const geminiInstructions =
@@ -1901,6 +1907,45 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
             mark("session-ready-sent");
+            return;
+          }
+          if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
+            if (
+              data.principal.kind !== "device" ||
+              data.owner !== "android" ||
+              value.sessionId !== data.sessionId ||
+              !data.epoch ||
+              value.connectionEpoch !== data.epoch ||
+              typeof value.captureId !== "string" ||
+              !/^[a-zA-Z0-9_-]{1,128}$/u.test(value.captureId)
+            )
+              throw new Error("Invalid Android screen capture fence");
+            ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
+            if (value.type === "android.screen.offer") {
+              if (
+                Object.keys(value).some(
+                  (key) => !["type", "sessionId", "connectionEpoch", "captureId"].includes(key),
+                )
+              )
+                throw new Error("Android screen offers accept metadata only");
+              if (data.androidScreen?.captureId === value.captureId) return;
+              data.androidScreen?.finish();
+              const capture = new AndroidScreenCapture(
+                data.sessionId,
+                data.epoch,
+                value.captureId,
+                socket,
+                () => {
+                  if (data.androidScreen === capture) delete data.androidScreen;
+                },
+              );
+              data.androidScreen = capture;
+              if (!options.offerAndroidScreen?.(capture)) capture.finish();
+            } else if (data.androidScreen?.captureId === value.captureId) {
+              if (value.type === "android.screen.clear") data.androidScreen?.finish();
+              else if (value.type === "android.screen.result")
+                data.androidScreen?.receive(value.requestId, value.text);
+            }
             return;
           }
           if (value?.type === "phone.result") {
@@ -2245,6 +2290,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       options.t3Watcher?.stop();
+      for (const data of clients.values()) data.androidScreen?.finish();
       snapshots.clearAll();
       snapshotFence.clear();
       bookmarks.clearAll();

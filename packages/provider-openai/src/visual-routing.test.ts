@@ -41,7 +41,7 @@ async function setupCall(
     onTurn?: LiveGatewayOptions["onTurn"];
   } = {},
 ) {
-  const socket = new FakeSocket();
+  const sockets: FakeSocket[] = [];
   const functionCalls: FunctionCall[] = [];
   const visualQuestions: VisualQuestion[] = [];
   const turns: LiveTurn[] = [];
@@ -76,6 +76,8 @@ async function setupCall(
         { status: 200, headers: { "content-type": "application/json" } },
       ),
     socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
@@ -85,6 +87,8 @@ async function setupCall(
       assistantTurnGapMs: 15,
       missedDelegationMs: 25,
       orphanDelegationMs: 25,
+      reconnectMinMs: 20,
+      reconnectMaxMs: 40,
     },
   });
 
@@ -94,7 +98,15 @@ async function setupCall(
     persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
   });
 
-  return { gateway, socket, functionCalls, visualQuestions, turns, turnAndDelegationEvents };
+  return {
+    gateway,
+    socket: sockets[0]!,
+    sockets,
+    functionCalls,
+    visualQuestions,
+    turns,
+    turnAndDelegationEvents,
+  };
 }
 
 describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
@@ -1523,5 +1535,267 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       ),
     ).toBe(true);
     reconnGw.closeAll();
+  });
+});
+
+function androidScreenOffer() {
+  const abort = new AbortController();
+  let reads = 0;
+  return {
+    connectionEpoch: 9,
+    signal: abort.signal,
+    finish: () => abort.abort(),
+    read: async () => {
+      reads++;
+      return "private phone canary";
+    },
+    get reads() {
+      return reads;
+    },
+  };
+}
+
+function speakWithDelegation(socket: FakeSocket, text: string, id: string) {
+  socket.emit({
+    type: "session.input_transcript.delta",
+    event_id: id,
+    delta: text,
+    start_ms: 10,
+    end_ms: 50,
+  });
+  socket.emit({
+    type: "session.delegation.created",
+    event_id: id + "_d",
+    delegation: { id: "del_" + id, type: "client" },
+  });
+}
+
+describe("Android assist screen offer", () => {
+  test.each(["clear", "reader failure", "replace"] as const)(
+    "reconnect restores only the current screen instruction after %s",
+    async (action) => {
+      const capture = androidScreenOffer();
+      const reader = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const { gateway, socket, sockets } = await setupCall({
+        classify: async () => "visual",
+        onVisualQuestion: () => {
+          started.resolve();
+          return reader.promise;
+        },
+      });
+      const call = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+      const offer = (screen: ReturnType<typeof androidScreenOffer>) =>
+        gateway.offerAndroidScreen(call.voiceSessionId, call.providerSessionId, screen);
+      try {
+        offer(capture);
+        expect(socket.sent.at(-1)?.content).toContain("wait for the screen reader");
+        if (action === "reader failure") {
+          socket.emit({
+            type: "session.input_transcript.delta",
+            event_id: "ask",
+            delta: "Read this",
+          });
+          await started.promise;
+          socket.close();
+          reader.reject(new Error("reader unavailable"));
+        } else {
+          socket.close();
+          capture.finish();
+          if (action === "replace") offer(androidScreenOffer());
+        }
+        await gateway.waitUntilConnected(call, 1_000);
+        const notices = sockets[1]!.sent.filter(
+          (frame) => frame.type === "session.thinking.append",
+        );
+        expect(notices).toHaveLength(1);
+        expect(notices[0]?.content).toContain(
+          {
+            clear: "capture was cleared",
+            "reader failure": "inspection failed",
+            replace: "wait for the screen reader",
+          }[action],
+        );
+        sockets[1]!.close();
+        await gateway.waitUntilConnected(call, 1_000);
+        expect(
+          sockets[2]!.sent.filter((frame) => frame.type === "session.thinking.append"),
+        ).toHaveLength(0);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+  test.each(["", " "])(
+    "withdrawing an offer before speech releases Live (delta %j)",
+    async (delta) => {
+      const { gateway, socket, visualQuestions } = await setupCall({
+        canInspectScreen: () => false,
+      });
+      try {
+        const capture = androidScreenOffer();
+        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+        if (delta)
+          socket.emit({ type: "session.input_transcript.delta", event_id: "blank", delta });
+        capture.finish();
+        expect(socket.sent.at(-1)).toMatchObject({
+          type: "session.thinking.append",
+          delegation_id: null,
+          content: expect.stringContaining("no longer active"),
+        });
+        socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "question",
+          delta: "What is this?",
+        });
+        await Bun.sleep(80);
+        expect(visualQuestions).toHaveLength(0);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+  test("a failed phone reader releases a screen turn without a delegation", async () => {
+    const { gateway, socket } = await setupCall({
+      classify: async () => "visual",
+      onVisualQuestion: () => {
+        throw new Error("reader unavailable");
+      },
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", androidScreenOffer());
+      socket.emit({ type: "session.input_transcript.delta", event_id: "ask", delta: "Read this" });
+      await Bun.sleep(80);
+      expect(socket.sent.at(-1)).toMatchObject({
+        type: "session.thinking.append",
+        delegation_id: null,
+        content: expect.stringContaining("inspection failed"),
+      });
+    } finally {
+      gateway.closeAll();
+    }
+  });
+  test.each([
+    "What’s this?",
+    "Okay, what does this mean?",
+    "What is the four-word relief phrase on the screen? Say the words in order",
+  ])(
+    "a blank turn preserves the offer and Clear releases the voice model after %s",
+    async (question) => {
+      const capture = androidScreenOffer();
+      const { gateway, socket, visualQuestions } = await setupCall({
+        classify: async () => "unsure",
+      });
+      try {
+        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+        socket.emit({ type: "session.input_transcript.delta", event_id: "blank", delta: " " });
+        await Bun.sleep(50);
+        socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "question",
+          delta: question,
+        });
+        await Bun.sleep(80);
+        expect(visualQuestions[0]?.androidScreen).toBe(capture);
+        capture.finish();
+        expect(socket.sent.at(-1)).toMatchObject({
+          type: "session.thinking.append",
+          delegation_id: null,
+          content: expect.stringContaining("no longer active"),
+        });
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+  test.each(["visual", "unsure"] as const)(
+    "a deictic first question uses only the offered screen on %s",
+    async (intent) => {
+      const capture = androidScreenOffer();
+      const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+        canInspectScreen: () => false,
+        classify: async (request) =>
+          request.allowVisual && request.screenOffered ? intent : "delegate",
+      });
+      try {
+        expect(gateway.offerAndroidScreen("sess-vis", "wrong-call", capture)).toBeFalse();
+        expect(gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture)).toBeTrue();
+        speakWithDelegation(socket, "What does this mean?", "screen1");
+        await Bun.sleep(70);
+        expect(visualQuestions).toHaveLength(1);
+        expect(visualQuestions[0]?.androidScreen).toBe(capture);
+        expect(visualQuestions[0]?.connectionEpoch).toBe(9);
+        expect(functionCalls).toHaveLength(0);
+        capture.finish();
+        expect(
+          gateway.deliverVisualAnswer({
+            voiceSessionId: "sess-vis",
+            providerSessionId: "live_vis_1",
+            turnId: visualQuestions[0]!.turnId,
+            summary: "late canary",
+          }),
+        ).toBeFalse();
+        expect(JSON.stringify(socket.sent)).not.toContain("late canary");
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+
+  test.each(["delegate", "unsure"] as const)(
+    "an unrelated music request consumes the offer unread on %s",
+    async (intent) => {
+      const capture = androidScreenOffer();
+      const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+        canInspectScreen: () => false,
+        classify: async () => intent,
+      });
+      try {
+        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+        speakWithDelegation(socket, "Play music", "music1");
+        await Bun.sleep(70);
+        expect(visualQuestions).toHaveLength(0);
+        expect(capture.signal.aborted).toBeTrue();
+        expect(capture.reads).toBe(0);
+        expect(functionCalls).toHaveLength(1);
+        expect(functionCalls[0]).toMatchObject({
+          name: "delegate_to_operator",
+          instruction: "Play music",
+        });
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+
+  test("clearing during classification never reads the replacement or delegates the first question", async () => {
+    const first = androidScreenOffer();
+    const replacement = androidScreenOffer();
+    const classifying = Promise.withResolvers<void>();
+    const verdict = Promise.withResolvers<"visual">();
+    const { gateway, socket, functionCalls, visualQuestions } = await setupCall({
+      canInspectScreen: () => false,
+      classify: () => {
+        classifying.resolve();
+        return verdict.promise;
+      },
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", first);
+      speakWithDelegation(socket, "What is this?", "screen1");
+      await classifying.promise;
+      first.finish();
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", replacement);
+      verdict.resolve("visual");
+      await Bun.sleep(25);
+      expect(visualQuestions).toHaveLength(0);
+      expect(functionCalls).toHaveLength(0);
+      expect(replacement.reads).toBe(0);
+      speakWithDelegation(socket, "Read this", "screen2");
+      await Bun.sleep(50);
+      expect(visualQuestions[0]?.androidScreen).toBe(replacement);
+    } finally {
+      gateway.closeAll();
+    }
   });
 });
