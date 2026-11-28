@@ -594,7 +594,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
                   action.kind === "read_selection"
                     ? {
                         status: "selected_text",
-                        text: "highlighted compiler error",
+                        text: "a".repeat(7_999) + "😀",
                         appName: "Code",
                       }
                     : { status: "captured", snapshotId: "snap-123" },
@@ -626,7 +626,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       });
       expect(sel).toEqual({
         status: "selected_text",
-        text: "highlighted compiler error",
+        text: "a".repeat(7_999),
         appName: "Code",
       });
       expect(receivedActions.map((message) => message.action)).toEqual([

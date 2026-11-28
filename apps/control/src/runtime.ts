@@ -965,8 +965,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       binding,
       commit() {
         sessionOperators.set(command.sessionId, operator);
-        if (snapshots.clear(command.sessionId))
-          options.openAiRealtime?.clearVisualSnapshot?.({ voiceSessionId: command.sessionId });
+        snapshots.clear(command.sessionId);
+        clearVisualContext(command.sessionId);
         bookmarks.clear(command.sessionId);
         committed = true;
       },
@@ -1810,6 +1810,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const snapshots = options.snapshots ?? new SnapshotStore({ maxPerSession: 3 });
   const snapshotClearGeneration = new Map<string, number>();
+  const clearVisualContext: NonNullable<ControlServiceOptions["onSnapshotCleared"]> = (
+    sessionId,
+    clearOpts,
+  ) => {
+    if (!clearOpts?.preserveArm) {
+      snapshotClearGeneration.set(sessionId, (snapshotClearGeneration.get(sessionId) ?? 0) + 1);
+    }
+    options.openAiRealtime?.clearVisualSnapshot?.({
+      voiceSessionId: sessionId,
+      ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
+      ...(clearOpts?.minClientGeneration !== undefined
+        ? { minClientGeneration: clearOpts.minClientGeneration }
+        : {}),
+    });
+  };
   const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
   const watchRules: WatchRulesBroker =
     options.watchRules ??
@@ -1994,18 +2009,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ...(meta.clientGeneration !== undefined ? { generation: meta.clientGeneration } : {}),
         });
       },
-      onSnapshotCleared: (sessionId, clearOpts) => {
-        if (!clearOpts?.preserveArm) {
-          snapshotClearGeneration.set(sessionId, (snapshotClearGeneration.get(sessionId) ?? 0) + 1);
-        }
-        options.openAiRealtime?.clearVisualSnapshot?.({
-          voiceSessionId: sessionId,
-          ...(clearOpts?.preserveArm ? { preserveArm: true } : {}),
-          ...(clearOpts?.minClientGeneration !== undefined
-            ? { minClientGeneration: clearOpts.minClientGeneration }
-            : {}),
-        });
-      },
+      onSnapshotCleared: clearVisualContext,
       prepareSession,
       prepareReset,
       executeDeletion,

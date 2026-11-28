@@ -589,7 +589,8 @@ function createWindow() {
     if (captureSequence !== latestGestureSequence)
       return { available: false, reason: "superseded by a newer capture" };
     if (captured.status !== "captured") {
-      if (captured.reason !== "cancelled") showSnapshotFailure(captured.message, 4_500);
+      if (captured.reason !== "cancelled" && captureSequence >= displayedCaptureSequence)
+        showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
     }
     const current = controlSockets.get(ownerWebContentsId);
