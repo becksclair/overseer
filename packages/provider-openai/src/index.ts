@@ -24,6 +24,7 @@ import {
   type Register,
   type RegisterJudge,
   type TurnClassifier,
+  type TurnIntent,
 } from "./intent.ts";
 
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
@@ -124,12 +125,20 @@ export type LiveTurn = {
   visual?: boolean;
 };
 
+export type AndroidScreenOffer = {
+  connectionEpoch: number;
+  signal: AbortSignal;
+  read(): Promise<string>;
+  finish(): void;
+};
+
 export type VisualQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
   turnId: string;
   question: string;
   trigger: "armed" | "voice";
+  androidScreen?: AndroidScreenOffer;
   delegationId?: string;
   snapshotId?: string;
   connectionEpoch?: number;
@@ -239,6 +248,7 @@ type DialogueTurn = {
   startMs?: number;
   endMs?: number;
   screenConnectionEpoch?: number;
+  androidScreen?: AndroidScreenOffer;
 };
 type Dialogue = DialogueTurn[];
 type VisualTurnState = {
@@ -252,6 +262,7 @@ type VisualTurnState = {
   pendingFailDelegations?: Set<string>;
   pendingSummary?: string;
   answer?: string;
+  androidScreen?: AndroidScreenOffer;
 };
 type VisualArm = {
   armedUntil: number;
@@ -269,6 +280,7 @@ type OpenTurn = {
   folded?: string[];
   /** True when a screen capture was armed while this user turn was in progress. */
   armedCapture?: VisualArm;
+  androidScreen?: AndroidScreenOffer;
   visualCleared?: boolean;
   /** True for an assistant turn open at, or started after, a visual answer's delivery. */
   visualAnswer?: boolean;
@@ -303,6 +315,7 @@ type ActiveCall = {
   heldBack: WeakMap<DialogueTurn, string>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
+  androidScreenOffer?: AndroidScreenOffer;
   /** Visual turns tracked separately from operator `work` so late delegations never fold into `work`. */
   visualTurns: WeakMap<DialogueTurn, VisualTurnState>;
   visualTurnsById: Map<string, VisualTurnState>;
@@ -951,6 +964,10 @@ export class OpenAiLiveGateway {
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
+      if (role === "user" && call.androidScreenOffer && !call.androidScreenOffer.signal.aborted) {
+        turn.androidScreen = call.androidScreenOffer;
+        call.androidScreenOffer = undefined;
+      }
       if (role === "assistant" && call.expectVisualAssistantTurn) {
         turn.visualAnswer = true;
         call.expectVisualAssistantTurn = false;
@@ -987,7 +1004,11 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     clearTimeout(turn.timer);
     const text = turn.text.trim();
-    if (!text) return;
+    if (!text) {
+      if (turn.androidScreen && !turn.androidScreen.signal.aborted)
+        call.androidScreenOffer ??= turn.androidScreen;
+      return;
+    }
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
     const armedCapture =
       role === "user"
@@ -1000,7 +1021,8 @@ export class OpenAiLiveGateway {
     const canInspect =
       Boolean(this.opts.onVisualQuestion) &&
       (this.opts.canInspectScreen ? this.opts.canInspectScreen(call.voiceSessionId) : true);
-    const provisionalVisual = role === "user" && !armedCapture && canInspect;
+    const provisionalVisual =
+      role === "user" && !armedCapture && (canInspect || !!turn.androidScreen);
     const screenConnectionEpoch = provisionalVisual
       ? this.opts.snapshotConnectionEpoch?.(call.voiceSessionId)
       : undefined;
@@ -1012,6 +1034,7 @@ export class OpenAiLiveGateway {
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
       ...(provisionalVisual ? { provisionalVisual: true } : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
+      ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
     };
     call.dialogue.push(finished);
     if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
@@ -1186,20 +1209,19 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
-      const allowVisual = request.turn.provisionalVisual === true;
+      const inspection = {
+        allowVisual: request.turn.provisionalVisual === true,
+        ...(request.turn.androidScreen ? { screenOffered: true } : {}),
+      };
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (activeTask !== undefined) {
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
         // work runs is judged here.
-        const intent = await this.classify({ dialogue, activeTask, allowVisual });
+        const intent = await this.classify({ dialogue, activeTask, ...inspection });
         if (superseded()) return;
         // If the work ended while she was being judged, her turn is a new request.
         if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
-          if (intent === "visual" && allowVisual) {
-            this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
-            return;
-          }
-          if (intent !== "unsure") this.promoteNonVisualTurn(call, request.turn);
+          if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           for (const id of folded) this.fold(call, id);
           if (intent === "cancel") {
             call.claimed.add(request.turn);
@@ -1223,13 +1245,9 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
-        const intent = await this.classify({ dialogue, allowVisual });
+        const intent = await this.classify({ dialogue, ...inspection });
         if (call.closed) return;
-        if (intent === "visual" && allowVisual) {
-          this.claimVisualTurn(call, request.turn, "voice", delegationId, folded);
-          return;
-        }
-        if (intent !== "unsure") this.promoteNonVisualTurn(call, request.turn);
+        if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1285,23 +1303,15 @@ export class OpenAiLiveGateway {
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
-      const allowVisual = request.turn.provisionalVisual === true;
-      const intent = await this.classify({ dialogue, allowVisual });
-      if (intent !== "delegate" && intent !== "visual") {
-        // Preserve provisional exclusion when classification is unsure; promote only confirmed non-visual turns.
-        if (intent !== "unsure" && !call.closed && !call.claimed.has(request.turn)) {
-          this.promoteNonVisualTurn(call, request.turn);
-        }
-        return;
-      }
+      const inspection = {
+        allowVisual: request.turn.provisionalVisual === true,
+        ...(request.turn.androidScreen ? { screenOffered: true } : {}),
+      };
+      const intent = await this.classify({ dialogue, ...inspection });
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
-      if (intent === "visual" && allowVisual) {
-        this.claimVisualTurn(call, request.turn, "voice");
-        return;
-      }
-      this.promoteNonVisualTurn(call, request.turn);
+      if (this.routeScreenIntent(call, request.turn, intent)) return;
       if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
@@ -1317,10 +1327,47 @@ export class OpenAiLiveGateway {
     }
   }
 
+  private routeScreenIntent(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    intent: TurnIntent,
+    delegationId?: string,
+    folded?: string[],
+  ): boolean {
+    if (!turn.provisionalVisual) return false;
+    const text = turn.text.trim();
+    const explicitReference =
+      intent === "unsure" &&
+      turn.androidScreen &&
+      (/^(?:(?:ok(?:ay)?|so|hey|um)[,\s]+)?(?:what does (?:this|that) mean|what(?:['’]s| is) (?:this|that)|(?:read|describe|explain) (?:this|that)(?: screen)?)[?.!]*$/iu.test(
+        text,
+      ) ||
+        /^(?:what|which|who|how many)\b[^.!?]*\b(?:on|from) (?:the|this|my|that) screen\b/iu.test(
+          text,
+        ));
+    if (intent === "visual" || explicitReference) {
+      this.claimVisualTurn(call, turn, "voice", delegationId, folded);
+      return true;
+    }
+    // An unrelated phone turn follows ordinary Android routing even when the classifier abstains.
+    if (turn.androidScreen || intent !== "unsure") this.promoteNonVisualTurn(call, turn);
+    return false;
+  }
+
   /** Promote a provisionally excluded user turn to eligible once routing confirms it is non-visual. */
   private promoteNonVisualTurn(call: ActiveCall, turn: DialogueTurn): void {
     if (!turn.provisionalVisual) return;
     turn.provisionalVisual = false;
+    if (turn.androidScreen) {
+      turn.androidScreen.finish();
+      turn.androidScreen = undefined;
+      this.append(
+        call,
+        "thinking",
+        undefined,
+        "This turn does not need the offered phone screen. Handle the request normally.",
+      );
+    }
     turn.visual = false;
     if (turn.startMs !== undefined) {
       this.opts.onTurn?.({
@@ -1345,7 +1392,10 @@ export class OpenAiLiveGateway {
     cleared = false,
   ): void {
     const snapshotGeneration = armedCapture?.generation;
-    const connectionEpoch = armedCapture?.connectionEpoch ?? turn.screenConnectionEpoch;
+    const connectionEpoch =
+      turn.androidScreen?.connectionEpoch ??
+      armedCapture?.connectionEpoch ??
+      turn.screenConnectionEpoch;
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
     turn.visual = true;
@@ -1369,6 +1419,7 @@ export class OpenAiLiveGateway {
       turnId,
       delegationIds,
       answered: false,
+      androidScreen: turn.androidScreen,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
     };
     call.visualTurns.set(turn, state);
@@ -1386,13 +1437,23 @@ export class OpenAiLiveGateway {
         }
       }
     }
-    if (cleared) {
+    if (cleared || turn.androidScreen?.signal.aborted) {
+      turn.androidScreen?.finish();
       this.invalidateVisualTurn(call, state);
       return;
     }
+    turn.androidScreen?.signal.addEventListener(
+      "abort",
+      () => {
+        if (!state.answered && !state.failed && !state.cleared)
+          this.invalidateVisualTurn(call, state);
+      },
+      { once: true },
+    );
     const failVisualTurn = () => {
       if (state.answered || state.cleared || state.failed) return;
       state.failed = true;
+      turn.androidScreen?.finish();
       state.pendingSummary = undefined;
       for (const id of state.delegationIds) {
         if (!this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
@@ -1414,6 +1475,7 @@ export class OpenAiLiveGateway {
           turnId,
           question: turn.text,
           trigger,
+          ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
           ...(armedCapture?.snapshotId ? { snapshotId: armedCapture.snapshotId } : {}),
           ...(connectionEpoch !== undefined ? { connectionEpoch } : {}),
           ...(delegationId ? { delegationId } : {}),
@@ -1487,6 +1549,24 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  offerAndroidScreen(
+    voiceSessionId: string,
+    providerSessionId: string,
+    offer: AndroidScreenOffer,
+  ): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || call.providerSessionId !== providerSessionId) return false;
+    if (call.open.user && !call.open.user.androidScreen) call.open.user.androidScreen = offer;
+    else call.androidScreenOffer = offer;
+    this.append(
+      call,
+      "thinking",
+      undefined,
+      "She offered her phone screen for her next turn. If she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.",
+    );
+    return true;
+  }
+
   /** Arm the active Live call for an exclusive tool-free visual inspection turn. */
   armVisualSnapshot(input: {
     voiceSessionId: string;
@@ -1536,6 +1616,8 @@ export class OpenAiLiveGateway {
   private invalidateVisualTurn(call: ActiveCall, state: VisualTurnState): void {
     state.cleared = true;
     state.pendingSummary = undefined;
+    if (state.androidScreen && state.delegationIds.size === 0)
+      this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
     for (const id of state.delegationIds) {
       if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
         (state.pendingClearDelegations ??= new Set()).add(id);
@@ -1566,6 +1648,7 @@ export class OpenAiLiveGateway {
     const primaryId = ids[0];
     if (!this.append(call, "commentary", primaryId, summary)) return false;
     state.answered = true;
+    state.androidScreen?.finish();
     state.pendingSummary = undefined;
     state.answer = summary;
     // The answer may be spoken in a turn already open (an acknowledgement) or the next one, so
@@ -1999,6 +2082,8 @@ export class OpenAiLiveGateway {
     this.finishTurn(call, "user", false);
     this.finishTurn(call, "assistant", false);
     call.closed = true;
+    call.androidScreenOffer?.finish();
+    for (const turn of call.dialogue) turn.androidScreen?.finish();
     call.reconnectAbort.abort();
     for (const timer of [
       call.reconnectTimer,

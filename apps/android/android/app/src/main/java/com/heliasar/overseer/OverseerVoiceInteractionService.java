@@ -1,0 +1,30 @@
+package com.heliasar.overseer;
+
+import android.content.SharedPreferences;
+import android.service.voice.VoiceInteractionService;
+import android.service.voice.VoiceInteractionSession;
+
+public final class OverseerVoiceInteractionService extends VoiceInteractionService
+        implements SharedPreferences.OnSharedPreferenceChangeListener {
+    @Override public void onReady() {
+        super.onReady();
+        AssistantScreenPlugin.preferences(this).registerOnSharedPreferenceChangeListener(this);
+        updateDisabledContext();
+    }
+
+    @Override public void onSharedPreferenceChanged(SharedPreferences prefs, String key) {
+        updateDisabledContext();
+    }
+
+    private void updateDisabledContext() {
+        int flags = VoiceInteractionSession.SHOW_WITH_SCREENSHOT;
+        if (!AssistantScreenPlugin.enabled(this)) flags |= VoiceInteractionSession.SHOW_WITH_ASSIST;
+        setDisabledShowContext(flags);
+    }
+
+    @Override public void onShutdown() {
+        AssistantScreenPlugin.preferences(this).unregisterOnSharedPreferenceChangeListener(this);
+        AssistantScreenPlugin.clearCapture(null);
+        super.onShutdown();
+    }
+}

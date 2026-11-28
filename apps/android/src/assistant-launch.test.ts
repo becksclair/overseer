@@ -312,3 +312,29 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "loadBackgroundReads:true",
   ]);
 });
+
+test("warm resume rejects the consumed capture when the initiating foreground epoch changes", async () => {
+  const controller = new AbortController();
+  const discarded: string[] = [];
+  let started = false;
+  await coordinateWarmAssistantResume({
+    document: fakeDocument(false),
+    isSuspended: () => false,
+    signal: controller.signal,
+    resuming: true,
+    voicePhase: () => "active",
+    async consume() {
+      controller.abort();
+      return { invoked: true, launch: true, captureId: "aborted" };
+    },
+    startAssistantVoice() {
+      started = true;
+      return true;
+    },
+    discardCapture: (id) => discarded.push(id),
+    async awaitEnding() {},
+    async reconnectThread() {},
+  });
+  expect(started).toBe(false);
+  expect(discarded).toEqual(["aborted"]);
+});

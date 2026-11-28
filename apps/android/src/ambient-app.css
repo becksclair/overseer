@@ -321,6 +321,32 @@ h2 {
   box-shadow: var(--overseer-resume-glass-shadow);
   font-size: 0.75rem;
 }
+#screen-chip:not([hidden]) {
+  position: fixed;
+  z-index: 55;
+  top: calc(var(--titlebar-height) + 0.25rem);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: calc(100vw - 2rem);
+  border: 1px solid var(--overseer-resume-glass-border);
+  border-radius: 999px;
+  padding: 0.15rem 0.25rem 0.15rem 0.75rem;
+  background: var(--t3-screen);
+  box-shadow: var(--overseer-resume-glass-shadow);
+  font-size: 0.78rem;
+}
+#screen-source {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#clear-screen {
+  min-height: 2.25rem;
+  border-radius: 999px;
+}
 .work-status[hidden] {
   display: none;
 }

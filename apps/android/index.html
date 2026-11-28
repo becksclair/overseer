@@ -28,6 +28,11 @@
         </div>
       </header>
 
+      <div id="screen-chip" hidden>
+        <span id="screen-source" role="status"></span>
+        <button id="clear-screen" type="button" aria-label="Clear shared screen text">Clear</button>
+      </div>
+
       <section id="enrollment" class="panel enrollment" hidden>
         <h2>Connect this phone</h2>
         <p>Scan the one-time QR shown by Overseer on your computer.</p>
@@ -303,6 +308,26 @@
             button or assistant gesture. On Samsung devices, also map Side button long-press to
             Digital assistant.</small
           >
+        </div>
+        <div class="call-location-setting">
+          <label for="screen-enabled"
+            ><input id="screen-enabled" type="checkbox" /> Share screen text when I invoke
+            Overseer</label
+          >
+          <small id="screen-help"
+            >Shares text from the current app for a single OpenAI voice turn.</small
+          >
+          <small id="screen-reselect-help" hidden
+            >Android kept your previous assistant selection. Choose None, then choose Overseer again
+            to enable screen sharing.</small
+          >
+          <button
+            type="button"
+            id="screen-access"
+            aria-describedby="screen-help screen-reselect-help"
+          >
+            Android screen access
+          </button>
         </div>
         <div id="settings"></div>
         <output id="settings-result"></output>

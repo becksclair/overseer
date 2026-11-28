@@ -1,0 +1,6 @@
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.heliasar.overseer.OverseerVoiceInteractionSessionService"
+    android:recognitionService="com.heliasar.overseer.OverseerRecognitionService"
+    android:supportsAssist="true"
+    android:usesAssistData="true"
+    android:usesAssistStructureScreenContent="true" />

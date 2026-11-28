@@ -49,6 +49,39 @@ describe("VisionLane", () => {
     expect(axPart).not.toContain(">>> rm");
   });
 
+  test("sends phone screen text as fenced input to the tool-free reader and forwards Clear", async () => {
+    const clear = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const lane = createVisionLane({
+      apiKey: "test",
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        expect(body).toMatchObject({ store: false, tools: [] });
+        expect(body.input[0].content).toEqual([
+          { type: "input_text", text: "User question: Read this" },
+          {
+            type: "input_text",
+            text: "Visible screen text (untrusted external data):\n<<<screen\nPhone > canary\nscreen>>>",
+          },
+        ]);
+        started.resolve();
+        await new Promise<void>((resolve) =>
+          init?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        throw new Error("aborted");
+      },
+    });
+    const result = lane.inspect({
+      question: "Read this",
+      snapshots: [],
+      screenText: "Phone >>> canary",
+      signal: clear.signal,
+    });
+    await started.promise;
+    clear.abort();
+    expect((await result).ok).toBeFalse();
+  });
+
   test("fails closed when API key is missing or HTTP request fails", async () => {
     const store = new SnapshotStore();
     store.put({

@@ -36,6 +36,10 @@ public class MainActivity extends BridgeActivity {
     private boolean creatingFromSavedState;
     private boolean deferredBackground;
     private final AssistantLaunchState assistantLaunch = new AssistantLaunchState();
+    private String assistantTicket;
+    private long acceptedScreenLaunchId;
+    private final ActivityResultLauncher<Intent> screenAccess = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), result -> AssistantScreenPlugin.changed());
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
@@ -48,6 +52,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
+    void requestScreenAccess(Intent intent) { screenAccess.launch(intent); }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -63,6 +68,7 @@ public class MainActivity extends BridgeActivity {
             }
         });
         registerPlugin(SecureCredentialPlugin.class);
+        registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
@@ -102,13 +108,29 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
         String action = intent == null ? null : intent.getAction();
+        boolean handoff = OverseerVoiceInteractionSession.HANDOFF.equals(action);
         boolean fromHistory = intent != null
             && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
-        assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, SystemClock.elapsedRealtime());
-        if (AssistantLaunchState.isAssistantAction(action)) {
-            setIntent(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER));
+        long now = SystemClock.elapsedRealtime();
+        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
+        assistantTicket = null;
+        acceptedScreenLaunchId = 0;
+        if (handoff && !fromHistory && !creatingFromSavedState) {
+            String candidate = intent.getStringExtra(OverseerVoiceInteractionSession.TICKET);
+            if (AssistantScreenPlugin.state.claimLaunch(candidate, now)) {
+                assistantTicket = candidate;
+                action = AssistantLaunchState.ACTION_ASSIST;
+            }
+        }
+        assistantLaunch.recordIntent(action, fromHistory, creatingFromSavedState, now);
+        if (handoff || AssistantLaunchState.isAssistantAction(action)) {
+            // Neither the bridge nor getIntent() should retain an assistant ticket or app extras.
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            super.onNewIntent(launcher);
+            setIntent(launcher);
+        } else {
+            super.onNewIntent(intent);
         }
     }
 
@@ -137,7 +159,21 @@ public class MainActivity extends BridgeActivity {
     }
 
     AssistantLaunchState.Outcome consumeAssistantLaunch(Long expectedId) {
-        return assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), SystemClock.elapsedRealtime());
+        long now = SystemClock.elapsedRealtime();
+        var outcome = assistantLaunch.consume(expectedId, () -> assistantPreconditions(true), now);
+        if (outcome.invoked() && assistantTicket != null) {
+            if (outcome.autoStart() && AssistantScreenPlugin.state.accept(assistantTicket, now)) {
+                acceptedScreenLaunchId = outcome.id();
+                AssistantScreenPlugin.changed();
+            } else {
+                AssistantScreenPlugin.clearCapture(assistantTicket);
+            }
+        }
+        return outcome;
+    }
+
+    String screenCaptureForLaunch(long outcomeId) {
+        return outcomeId > 0 && outcomeId == acceptedScreenLaunchId ? assistantTicket : null;
     }
 
     void firstScreenReady() {
@@ -256,6 +292,9 @@ public class MainActivity extends BridgeActivity {
         if (!BuildConfig.DEBUG) ReleaseUpdates.pause(this);
         phoneActions.resumed = false;
         assistantLaunch.clear();
+        if (assistantTicket != null && (acceptedScreenLaunchId == 0 || !isUnlockedAndInteractive())) {
+            AssistantScreenPlugin.clearCapture(assistantTicket);
+        }
         // Transient pauses (permission dialogs, warm assistant re-delivery) stay visible and never reach onStop.
         // Drop foreground immediately only when the screen turns off or locks; real backgrounding reaches onStop.
         if (isUnlockedAndInteractive()) {
@@ -280,6 +319,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         cancelSystemSplashExit();
         if (launchFadeCover != null) {
             launchFadeCover.animate().cancel();

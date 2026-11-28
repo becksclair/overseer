@@ -1,0 +1,3 @@
+<resources>
+    <bool name="voice_interaction_enabled">false</bool>
+</resources>

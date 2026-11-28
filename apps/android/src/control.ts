@@ -32,6 +32,10 @@ export function geminiDeliveryReadRequest(
 export class VoiceStartupFence {
   #generation = 0;
 
+  get generation() {
+    return this.#generation;
+  }
+
   begin(): number {
     this.#generation += 1;
     return this.#generation;

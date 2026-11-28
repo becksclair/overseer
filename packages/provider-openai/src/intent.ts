@@ -27,8 +27,10 @@ export type TurnIntentRequest = {
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
-  /** True only when the owning session advertises desktop visual inspection capability. */
+  /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
+  /** The user explicitly offered screen context for this turn. */
+  screenOffered?: boolean;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
@@ -167,7 +169,7 @@ async function decide(
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
-  return async ({ dialogue, activeTask, allowVisual }) => {
+  return async ({ dialogue, activeTask, allowVisual, screenOffered }) => {
     const activeChoices = allowVisual
       ? ACTIVE_CHOICES
       : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
@@ -184,6 +186,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
               : "A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.",
           },
+          ...(screenOffered
+            ? [
+                {
+                  role: "developer" as const,
+                  text: "The user just offered her phone screen for this turn. A reference such as ‘what does this mean?’ about that screen is visual. Classify an unrelated request normally.",
+                },
+              ]
+            : []),
           ...dialogue,
         ],
         [

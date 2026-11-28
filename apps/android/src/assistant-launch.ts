@@ -1,6 +1,7 @@
 export type AssistantLaunchConsumption = {
   invoked: boolean;
   launch: boolean;
+  captureId?: string;
 };
 
 export type VisibilityDocument = Pick<
@@ -49,7 +50,8 @@ export async function coordinateWarmAssistantResume(options: {
   resuming: boolean;
   voicePhase: () => VoicePhase;
   consume: () => Promise<AssistantLaunchConsumption>;
-  startAssistantVoice: () => boolean;
+  startAssistantVoice: (captureId?: string) => boolean;
+  discardCapture?: (id: string) => void;
   awaitEnding: () => Promise<void>;
   reconnectThread: () => Promise<void>;
   visibilityTimeoutMs?: number;
@@ -63,16 +65,18 @@ export async function coordinateWarmAssistantResume(options: {
   );
   if (cancelled()) return;
 
-  let launch = false;
+  let result: AssistantLaunchConsumption;
   try {
-    ({ launch } = await options.consume());
+    result = await options.consume();
   } catch {
     if (cancelled()) return;
     await recoverIdleControl(options);
     return;
   }
+  const { launch, captureId } = result;
+  if (!cancelled() && visible && launch && options.startAssistantVoice(captureId)) return;
+  if (captureId) options.discardCapture?.(captureId);
   if (cancelled()) return;
-  if (visible && launch && options.startAssistantVoice()) return;
   // When !launch, native consumeAssistantLaunch() already armed scheduleResume(true) if resuming.
   if (!launch && options.resuming) return;
   await recoverIdleControl(options);
@@ -104,13 +108,15 @@ export async function coordinateStartupAssistantLaunch(options: {
   loadBackgroundReads: (includeCatalog: boolean) => Promise<void>;
   startBackgroundReads: (includeCatalog: boolean) => void;
   offerNotifications: () => Promise<void>;
-  startAssistantVoice: () => boolean;
+  startAssistantVoice: (captureId?: string) => boolean;
+  discardCapture?: (id: string) => void;
 }) {
-  const { invoked, launch } = await options
+  const { invoked, launch, captureId } = await options
     .consume()
     .catch((): AssistantLaunchConsumption => ({ invoked: false, launch: false }));
   options.markAppReady();
   if (!options.enrolled) {
+    if (captureId) options.discardCapture?.(captureId);
     if (!invoked) await options.offerLocation();
     options.onUnenrolled();
     return;
@@ -118,7 +124,8 @@ export async function coordinateStartupAssistantLaunch(options: {
   options.onEnrolledReady();
   if (invoked) {
     if (launch) {
-      const started = options.startAssistantVoice();
+      const started = options.startAssistantVoice(captureId);
+      if (!started && captureId) options.discardCapture?.(captureId);
       options.readLocation();
       options.startBackgroundReads(!started);
     } else {
