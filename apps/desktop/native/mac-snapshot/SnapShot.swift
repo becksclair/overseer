@@ -410,6 +410,10 @@ func extractOriginHost(from raw: String) -> String? {
 
 func readBrowserActiveHost(pid: Int32, target: WindowMeta) -> String? {
     guard AXIsProcessTrusted(), let win = matchAxWindow(pid: pid, target: target) else { return nil }
+    return readBrowserActiveHost(window: win)
+}
+
+func readBrowserActiveHost(window win: AXUIElement) -> String? {
     if let doc = axAttribute(win, kAXDocumentAttribute) as? String, let host = extractOriginHost(from: doc) {
         return host
     }
@@ -824,10 +828,13 @@ case "read-selection":
     if !titleLower.isEmpty && deniedTitles.contains(where: { titleLower.contains($0) }) {
         fail("denied_title", "Reading selection is blocked by your window-title denylist.")
     }
+    guard let targetWindow = matchAxWindow(pid: target.pid, target: target) else {
+        fail("window_changed_during_capture", "Could not verify the authorized window; declined fail-closed.")
+    }
     let isBrowser = browserBundles.contains(where: { $0.lowercased() == bundleLower })
     var preHost: String?
     if isBrowser && !deniedDomains.isEmpty {
-        guard let host = readBrowserActiveHost(pid: target.pid, target: target) else {
+        guard let host = readBrowserActiveHost(window: targetWindow) else {
             fail("unverified_browser_origin", "Could not verify the active browser domain; declined fail-closed.")
         }
         if hostMatchesDenied(host, deniedDomains: deniedDomains) {
@@ -838,17 +845,9 @@ case "read-selection":
     // Strictly same-PID focused element AXSelectedText bound to the policy-checked target window.
     let resolveTargetAxWindowTitle: (AXUIElement) -> String? = { element in
         guard let winObj = axAttribute(element, kAXWindowAttribute),
-              CFGetTypeID(winObj) == AXUIElementGetTypeID() else { return nil }
-        let win = winObj as! AXUIElement
-        guard let frame = axFrame(win) else { return nil }
-        let targetRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
-        let axTitle = (axAttribute(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let boundsMatch = abs(frame.origin.x - targetRect.origin.x) <= 8 &&
-            abs(frame.origin.y - targetRect.origin.y) <= 8 &&
-            abs(frame.width - targetRect.width) <= 8 &&
-            abs(frame.height - targetRect.height) <= 8
-        guard boundsMatch && (target.title.isEmpty || axTitle == target.title) else { return nil }
-        return axTitle
+              CFGetTypeID(winObj) == AXUIElementGetTypeID(),
+              CFEqual(winObj as! AXUIElement, targetWindow) else { return nil }
+        return (axAttribute(targetWindow, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
     let appElement = AXUIElementCreateApplication(target.pid)
     guard let focusedObj = axAttribute(appElement, kAXFocusedUIElementAttribute),
@@ -884,7 +883,7 @@ case "read-selection":
         fail("window_changed_during_capture", "Focused window changed while reading selection; discarded fail-closed.")
     }
     if isBrowser && !deniedDomains.isEmpty {
-        guard let postHost = readBrowserActiveHost(pid: target.pid, target: target),
+        guard let postHost = readBrowserActiveHost(window: targetWindow),
               postHost == preHost,
               !hostMatchesDenied(postHost, deniedDomains: deniedDomains) else {
             fail("origin_changed_during_capture", "The active browser tab changed while reading selection; discarded fail-closed.")

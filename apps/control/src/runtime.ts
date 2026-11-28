@@ -254,6 +254,8 @@ export type OperatorRuntimeOptions = Omit<
       voiceSessionId: string;
       armedUntil: number;
       generation?: number;
+      snapshotId?: string;
+      connectionEpoch?: number;
     }): boolean;
     clearVisualSnapshot?(input: {
       voiceSessionId: string;
@@ -1977,17 +1979,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       bookmarks,
       ...(t3Watcher ? { t3Watcher } : {}),
       handoffSnapshotToT3,
-      onSnapshotTurnBound: (sessionId, turnId, generation) => {
+      onSnapshotTurnBound: (sessionId, turnId, generation) =>
         options.openAiRealtime?.bindVisualTurnGeneration?.({
           voiceSessionId: sessionId,
           turnId,
           generation,
-        });
-      },
+        }) ?? false,
       onSnapshotArmed: (meta) => {
         options.openAiRealtime?.armVisualSnapshot?.({
           voiceSessionId: meta.sessionId,
           armedUntil: meta.armedUntil,
+          snapshotId: meta.snapshotId,
+          connectionEpoch: meta.connectionEpoch,
           ...(meta.clientGeneration !== undefined ? { generation: meta.clientGeneration } : {}),
         });
       },
@@ -3279,13 +3282,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           deliver("Visual inspection is unavailable right now.");
           return;
         }
+        const voice = openAiConnections.get(question.voiceSessionId);
+        if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
+          return;
         const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
         if (!currentConn || currentConn.owner !== "desktop") {
           deliver("There is no active desktop screen connection right now.");
           return;
         }
+        if (
+          question.connectionEpoch !== undefined &&
+          question.connectionEpoch !== currentConn.connectionEpoch
+        ) {
+          deliver("The desktop screen connection changed before I could finish looking.");
+          return;
+        }
         const startClearGen = snapshotClearGeneration.get(question.voiceSessionId) ?? 0;
         const isStillValid = () => {
+          if (openAiConnections.get(question.voiceSessionId) !== voice || voice.state !== "ready")
+            return false;
           if ((snapshotClearGeneration.get(question.voiceSessionId) ?? 0) !== startClearGen) {
             return false;
           }
@@ -3304,7 +3319,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         };
         const wantsSelection =
           question.trigger === "voice" &&
-          /\b(highlight(?:ed)?|selected\s+text|text\s+i(?:'ve|\s+have)?\s+selected|what\s+i(?:'ve|\s+have)?\s+(?:highlighted|selected))\b/iu.test(
+          /\b(?:(?:selected|highlighted)\s+text|(?:text|what)\s+i(?:['’]ve|\s+have)?\s+(?:highlighted|selected))\b/iu.test(
             question.question,
           );
         if (wantsSelection) {
@@ -3344,9 +3359,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 a.snapshotId.localeCompare(b.snapshotId)
               );
             });
-        let chosen;
-        // A spoken question is about the screen now, so it always adds a fresh capture and binds
-        // strictly to the returned snapshotId and current desktop epoch.
+        let snapshotId = question.snapshotId;
         if (question.trigger === "voice") {
           const captured = await service.dispatchDesktopSnapshotAction(question.voiceSessionId, {
             kind: "capture_window_snapshot",
@@ -3354,9 +3367,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             turnId: question.turnId,
           });
           if (!isStillValid()) {
-            if (captured.status === "captured" && captured.snapshotId) {
+            if (captured.status === "captured" && captured.snapshotId)
               snapshots.remove(question.voiceSessionId, captured.snapshotId);
-            }
             deliver("The desktop screen connection changed before I could finish looking.");
             return;
           }
@@ -3364,28 +3376,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             deliver(captured.message ?? "I couldn't capture the active window right now.");
             return;
           }
-          const targetSnap = snapshots.get(question.voiceSessionId, captured.snapshotId);
-          if (!targetSnap || targetSnap.connectionEpoch !== currentConn.connectionEpoch) {
-            deliver("There is no active screen capture to look at right now.");
-            return;
-          }
-          const sameEpoch = chronologicalSameEpoch();
-          const targetIndex = sameEpoch.findIndex(
-            (entry) => entry.snapshotId === targetSnap.snapshotId,
-          );
-          const bounded = targetIndex >= 0 ? sameEpoch.slice(0, targetIndex + 1) : [targetSnap];
-          chosen = wantsComparison && bounded.length >= 2 ? bounded : [targetSnap];
-        } else {
-          const sameEpoch = chronologicalSameEpoch();
-          if (sameEpoch.length === 0) {
-            deliver("There is no active screen capture to look at right now.");
-            return;
-          }
-          chosen =
-            wantsComparison && sameEpoch.length >= 2
-              ? sameEpoch
-              : [sameEpoch[sameEpoch.length - 1]!];
+          snapshotId = captured.snapshotId;
         }
+        const sameEpoch = chronologicalSameEpoch();
+        const targetIndex = sameEpoch.findIndex((entry) => entry.snapshotId === snapshotId);
+        if (targetIndex < 0) {
+          deliver("There is no active screen capture to look at right now.");
+          return;
+        }
+        const chosen = wantsComparison
+          ? sameEpoch.slice(0, targetIndex + 1)
+          : [sameEpoch[targetIndex]!];
         const result = await options.visionLane.inspect({
           question: question.question,
           snapshots: chosen,
