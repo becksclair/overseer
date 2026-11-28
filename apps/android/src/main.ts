@@ -152,7 +152,10 @@ type NativeBridge = {
     scope: { kind: "session"; sessionId: string } | { kind: "all" };
   }): Promise<DeletionPreviewResponse>;
   retryHistoryDeletion(options: { deletionOperationId: string }): Promise<SessionDeletionStatus>;
-  getSettingsCapabilities(options?: { search?: string }): Promise<SettingsCapabilities>;
+  getSettingsCapabilities(options?: {
+    search?: string;
+    includeFavorites?: boolean;
+  }): Promise<SettingsCapabilities>;
   getProblemReportDefaultModel(): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
@@ -923,8 +926,9 @@ mountProblemReporter({
   getDefaultModel: async () =>
     operatorModelChoiceSchema.parse(await Native.getProblemReportDefaultModel()),
   getProviders: async (search) =>
-    settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities({ search })).operator
-      .providers,
+    settingsCapabilitiesSchema.parse(
+      await Native.getSettingsCapabilities({ search, includeFavorites: true }),
+    ).operator.providers,
   send: async (report) => problemReportResultSchema.parse(await Native.sendProblemReport(report)),
   openThread: (link) => {
     const url = new URL(link);
@@ -939,7 +943,8 @@ mountProblemReporter({
   },
 });
 const operatorPicker = mountOperatorPicker($("#operator-picker-root"), {
-  capabilities: (search?: string) => Native.getSettingsCapabilities({ search }),
+  capabilities: (search?: string) =>
+    Native.getSettingsCapabilities({ search, includeFavorites: true }),
   read: (sessionId) => Native.getOperatorModel({ sessionId }),
   save: (sessionId, choice) => Native.setOperatorModel({ sessionId, ...choice }),
   ensureSession: async () => {

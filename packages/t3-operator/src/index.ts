@@ -163,6 +163,7 @@ export type OperatorCatalog = {
     models: Array<{
       id: string;
       label: string;
+      favorite?: true;
       options: Array<{ id: string; values: OperatorOptionValue[]; default?: OperatorOptionValue }>;
     }>;
   }>;
@@ -1540,6 +1541,7 @@ export class T3OperatorManager implements OperatorManagerContract {
         models?: Array<{
           id: string;
           label?: string;
+          favorite?: boolean | null;
           options?: Array<{
             id: string;
             values: OperatorOptionValue[];
@@ -1561,15 +1563,16 @@ export class T3OperatorManager implements OperatorManagerContract {
           displayName: provider.displayName ?? provider.providerInstanceId,
           driverKind: provider.driverKind,
           omittedModels: provider.omittedModels,
-          models: (provider.models ?? []).map((model) => ({
-            id: model.id,
-            label: model.label ?? model.id,
-            options: (model.options ?? []).map((option) =>
+          models: (provider.models ?? []).map((model) => {
+            const options = (model.options ?? []).map((option) =>
               option.default === undefined
                 ? { id: option.id, values: option.values }
                 : { id: option.id, values: option.values, default: option.default },
-            ),
-          })),
+            );
+            return model.favorite === true
+              ? { id: model.id, label: model.label ?? model.id, favorite: true as const, options }
+              : { id: model.id, label: model.label ?? model.id, options };
+          }),
         })),
     };
   }

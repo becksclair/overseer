@@ -620,7 +620,7 @@ mountIcon("#cancel-task-icon", Square, 14);
 const chatMic = element<HTMLButtonElement>("#chat-mic");
 mountChatPreferences(element("#chat-preferences"));
 async function readOperatorCapabilities(search?: string) {
-  const result = await window.overseer.settings.capabilities(search);
+  const result = await window.overseer.settings.capabilities(search, true);
   if (!result.available) throw new Error(result.reason);
   return settingsCapabilitiesSchema.parse(result.body);
 }

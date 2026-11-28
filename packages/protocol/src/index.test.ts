@@ -14,6 +14,7 @@ import {
   parseGeminiControlClientMessage,
   parseGeminiControlServerMessage,
   selectableVoiceSettingsSchema,
+  settingsCapabilitiesSchema,
   sessionCatalogPageSchema,
   sessionCatalogCursorSchema,
   sessionCatalogStatusSchema,
@@ -1437,5 +1438,40 @@ describe("operator reasoning choice", () => {
       values: ["max", "low", "medium"],
       value: "max",
     });
+  });
+
+  test("operator catalog schema accepts optional favorite: true and rejects non-true values", () => {
+    const catalog = {
+      runtime_modes: ["full-access", "auto-accept-edits"] as const,
+      available: true,
+      providers: [
+        {
+          instance_id: "codex",
+          display_name: "Codex",
+          models: [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", favorite: true as const, options: [] },
+            { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
+          ],
+        },
+      ],
+    };
+    const parsed = settingsCapabilitiesSchema.shape.operator.parse(catalog);
+    expect(parsed.providers[0]!.models).toEqual([
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", favorite: true, options: [] },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
+    ]);
+    for (const bad of [false, null]) {
+      expect(
+        settingsCapabilitiesSchema.shape.operator.safeParse({
+          ...catalog,
+          providers: [
+            {
+              ...catalog.providers[0],
+              models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol", favorite: bad, options: [] }],
+            },
+          ],
+        }).success,
+      ).toBe(false);
+    }
   });
 });

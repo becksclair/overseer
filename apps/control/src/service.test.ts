@@ -251,6 +251,51 @@ describe("control service", () => {
     }
   });
 
+  test("omits T3 favorite flags by default and includes them when requested", async () => {
+    const service = createControlService({
+      authenticate: () => true,
+      operatorCatalog: async () => [
+        {
+          instance_id: "codex",
+          display_name: "Codex",
+          driver_kind: "codex",
+          omitted_models: 4,
+          models: [
+            { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", favorite: true, options: [] },
+            { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
+          ],
+        },
+      ],
+    });
+    try {
+      const defaultRes = await fetch(`http://127.0.0.1:${service.port}/v1/settings/capabilities`);
+      const defaultBody = settingsCapabilitiesSchema.parse(await defaultRes.json());
+      expect(defaultBody.operator.available).toBe(true);
+      expect(defaultBody.operator.providers[0]).toEqual({
+        instance_id: "codex",
+        display_name: "Codex",
+        driver_kind: "codex",
+        omitted_models: 4,
+        models: [
+          { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", options: [] },
+          { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
+        ],
+      });
+
+      const withFavoritesRes = await fetch(
+        `http://127.0.0.1:${service.port}/v1/settings/capabilities?includeFavorites=1`,
+      );
+      const withFavoritesBody = settingsCapabilitiesSchema.parse(await withFavoritesRes.json());
+      expect(withFavoritesBody.operator.available).toBe(true);
+      expect(withFavoritesBody.operator.providers[0]!.models).toEqual([
+        { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", favorite: true, options: [] },
+        { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", options: [] },
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
+
   geminiTest(
     "issues Gemini tokens only to the owning device's current Gemini session",
     async () => {

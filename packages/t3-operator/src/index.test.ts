@@ -517,6 +517,32 @@ describe("T3OperatorManager", () => {
     });
   });
 
+  test("catalog forwards T3 favorite flags and omits non-true values", async () => {
+    const t3 = setup();
+    t3.override("orchestrator_capabilities", () => ({
+      providers: [
+        {
+          providerInstanceId: "codex",
+          displayName: "Codex",
+          models: [
+            { id: "gpt-6.2-sol", favorite: true },
+            { id: "gpt-6.1-terra", favorite: null },
+            { id: "gpt-6-luna", favorite: false },
+            { id: "gpt-6-astra" },
+          ],
+          constraints: [],
+        },
+      ],
+    }));
+    const catalog = await t3.manager().catalog();
+    expect(catalog.providers[0]!.models).toEqual([
+      { id: "gpt-6.2-sol", label: "gpt-6.2-sol", favorite: true, options: [] },
+      { id: "gpt-6.1-terra", label: "gpt-6.1-terra", options: [] },
+      { id: "gpt-6-luna", label: "gpt-6-luna", options: [] },
+      { id: "gpt-6-astra", label: "gpt-6-astra", options: [] },
+    ]);
+  });
+
   test("searches a truncated catalog before applying the exact provider instance and model", async () => {
     const t3 = setup();
     const wantedModel = { instanceId: "work-pi", model: "labs/special" };

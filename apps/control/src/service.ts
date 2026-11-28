@@ -1499,10 +1499,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
         if (options.operatorCatalog)
           try {
+            const includeFavorites = url.searchParams.get("includeFavorites") === "1";
+            const rawProviders = await options.operatorCatalog(
+              url.searchParams.get("search") ?? undefined,
+            );
+            const providers = includeFavorites
+              ? rawProviders
+              : rawProviders.map((provider) => {
+                  const stripped: SettingsCapabilities["operator"]["providers"][number] = {
+                    instance_id: provider.instance_id,
+                    display_name: provider.display_name,
+                    models: provider.models.map((model) => ({
+                      id: model.id,
+                      label: model.label,
+                      options: model.options,
+                    })),
+                  };
+                  if (provider.driver_kind !== undefined)
+                    stripped.driver_kind = provider.driver_kind;
+                  if (provider.omitted_models !== undefined)
+                    stripped.omitted_models = provider.omitted_models;
+                  return stripped;
+                });
             const live = settingsCapabilitiesSchema.shape.operator.safeParse({
               runtime_modes: [...OPERATOR_RUNTIME_MODES],
               available: true,
-              providers: await options.operatorCatalog(url.searchParams.get("search") ?? undefined),
+              providers,
             });
             if (live.success) operator = live.data;
             else

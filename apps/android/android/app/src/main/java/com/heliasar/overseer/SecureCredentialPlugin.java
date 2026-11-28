@@ -875,7 +875,14 @@ public class SecureCredentialPlugin extends Plugin {
     @PluginMethod
     public void getSettingsCapabilities(PluginCall call) {
         String search = call.getString("search");
-        String query = search == null || search.isEmpty() ? "" : "?search=" + encodePathComponent(search);
+        boolean includeFavorites = Boolean.TRUE.equals(call.getBoolean("includeFavorites", false));
+        StringBuilder query = new StringBuilder();
+        if (search != null && !search.isEmpty()) {
+            query.append("?search=").append(encodePathComponent(search));
+        }
+        if (includeFavorites) {
+            query.append(query.length() == 0 ? "?" : "&").append("includeFavorites=1");
+        }
         runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
     }
     @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
