@@ -29,6 +29,15 @@ export interface T3ThreadWatcherOptions {
   maxEvents?: number;
 }
 
+const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const TERMINAL_FAILURE_STATUSES = new Set([
+  "failed",
+  "error",
+  "rolled_back",
+  "cancelled",
+  "interrupted",
+]);
+
 /**
  * Read-only opt-in watcher for user-selected T3 Code threads.
  * Detects blocked approvals (`pendingRequestCount > 0` + `approval_request` or empty question list),
@@ -45,6 +54,7 @@ export class T3ThreadWatcher {
   private readonly maxEvents: number;
   private timer?: ReturnType<typeof setInterval>;
   private polling = false;
+  private stopGeneration = 0;
 
   constructor(options: T3ThreadWatcherOptions) {
     this.inspector = options.inspector;
@@ -103,6 +113,7 @@ export class T3ThreadWatcher {
   }
 
   stop(): void {
+    this.stopGeneration += 1;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
   }
@@ -110,11 +121,17 @@ export class T3ThreadWatcher {
   async pollOnce(): Promise<T3WatchEvent[]> {
     if (this.polling || this.watches.size === 0) return [];
     this.polling = true;
+    const pollStopGen = this.stopGeneration;
+    const isEntryActive = (entry: T3WatchEntry) =>
+      this.stopGeneration === pollStopGen && this.watches.get(entry.threadId) === entry;
     const newlyEmitted: T3WatchEvent[] = [];
     try {
-      for (const entry of this.watches.values()) {
+      const entries = Array.from(this.watches.values());
+      for (const entry of entries) {
+        if (!isEntryActive(entry)) continue;
         try {
           const read = await this.inspector.readThreadActivity(entry.threadId, 20);
+          if (!isEntryActive(entry)) continue;
           const thread = read.thread;
           const runId = thread.latestRunId ?? "none";
           const displayTitle = entry.label || thread.title || entry.threadId;
@@ -127,16 +144,21 @@ export class T3ThreadWatcher {
 
           const pendingCount = thread.pendingRequestCount ?? 0;
           if (pendingCount > 0) {
-            const approvalItem = (read.items ?? []).find(
-              (item) => item.type === "approval_request" && item.status !== "completed",
+            const approvalItem = (read.items ?? []).findLast(
+              (item) =>
+                item.type === "approval_request" &&
+                !TERMINAL_ITEM_STATUSES.has(item.status ?? "") &&
+                (item.runId == null || runId === "none" || item.runId === runId),
             );
             // A failed lookup must not be reported as a permission approval; retry next poll.
             const pendingQuestions = await this.inspector.listPendingQuestions(entry.threadId);
+            if (!isEntryActive(entry)) continue;
             if (pendingQuestions.requestIds.length > 0 && !approvalItem) {
               const firstId = pendingQuestions.requestIds[0]!;
               // Let transient detail-lookup failures retry on the next poll instead of burning
               // the dedupe key with a generic placeholder.
               const detail = await this.inspector.readPendingQuestion(entry.threadId, firstId);
+              if (!isEntryActive(entry)) continue;
               const prompt =
                 detail.prompt?.trim() ||
                 detail.questions?.[0]?.question?.trim() ||
@@ -174,10 +196,15 @@ export class T3ThreadWatcher {
           const runChanged = prevRunId !== undefined && runId !== "none" && prevRunId !== runId;
           const terminalChanged =
             prevStatus !== undefined && (prevStatus !== thread.status || runChanged);
+          const wasNonTerminalActive =
+            prevStatus !== undefined &&
+            prevStatus !== "idle" &&
+            prevStatus !== "completed" &&
+            !TERMINAL_FAILURE_STATUSES.has(prevStatus);
           if (
             terminalChanged &&
             (thread.status === "completed" ||
-              ((prevStatus === "running" || runChanged) && thread.status === "idle"))
+              ((wasNonTerminalActive || runChanged) && thread.status === "idle"))
           ) {
             const ev = this.recordIfNew(`${entry.threadId}:${runId}:completed`, {
               threadId: entry.threadId,
@@ -188,8 +215,17 @@ export class T3ThreadWatcher {
               observedAt,
             });
             if (ev) newlyEmitted.push(ev);
-          } else if (terminalChanged && (thread.status === "failed" || thread.status === "error")) {
-            const errorItem = (read.items ?? []).findLast((item) => item.type === "error");
+          } else if (
+            terminalChanged &&
+            (thread.status === "failed" ||
+              thread.status === "error" ||
+              thread.status === "rolled_back")
+          ) {
+            const errorItem = (read.items ?? []).findLast(
+              (item) =>
+                item.type === "error" &&
+                (item.runId == null || runId === "none" || item.runId === runId),
+            );
             const detail = errorItem?.text?.trim().slice(0, 160);
             const ev = this.recordIfNew(`${entry.threadId}:${runId}:failed`, {
               threadId: entry.threadId,

@@ -217,4 +217,117 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       ledger.close();
     }
   });
+
+  test("returns 202 indeterminate when operator dispatch is indeterminate and 400 on malformed sessionId encoding", async () => {
+    const indeterminateOperator: OperatorContract = {
+      target: {
+        threadId: "t3-indet-thread",
+        projectId: "proj-1",
+        model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
+      },
+      async dispatch(action) {
+        return {
+          kind: "indeterminate",
+          commandId: action.commandId,
+          reason: "T3 connection dropped before ack",
+        };
+      },
+      async reconcile() {
+        return undefined;
+      },
+      async events() {
+        return {
+          async *[Symbol.asyncIterator]() {},
+        };
+      },
+    };
+    const operators: OperatorManagerContract = {
+      projectId: "proj-1",
+      create: async () => indeterminateOperator,
+      bind: async () => indeterminateOperator,
+      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
+      discard: async () => {},
+      settleWhenIdle: () => {},
+      catalog: async () => ({ providers: [] }),
+    };
+
+    const snapshots = new SnapshotStore({ maxPerSession: 3 });
+    const ledger = new Ledger(":memory:");
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators,
+      snapshots,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,
+    });
+    const baseUrl = `http://127.0.0.1:${runtime.port}`;
+    try {
+      const badEncoding = await fetch(`${baseUrl}/v1/sessions/%E0%A4%A/snapshots/handoff`, {
+        method: "POST",
+        headers: { Authorization: "Bearer admin-token" },
+      });
+      expect(badEncoding.status).toBe(400);
+
+      const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+        headers: { Authorization: "Bearer admin-token", "x-client-id": "desktop-indet" },
+      } as never);
+      const ready = new Promise<{ sessionId: string; connectionEpoch: number }>((resolve) => {
+        ws.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "session") {
+            resolve({
+              sessionId: String(msg.sessionId),
+              connectionEpoch: Number(msg.connectionEpoch),
+            });
+          }
+        });
+      });
+      await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "handoff-indet-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const { sessionId, connectionEpoch } = await ready;
+
+      const upload = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-token",
+          "Content-Type": "application/json",
+          "x-client-id": "desktop-indet",
+          "x-connection-epoch": String(connectionEpoch),
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 9, title: "Terminal", ownerName: "Ghostty", pid: 99 },
+        }),
+      });
+      expect(upload.status).toBe(201);
+
+      const indetRes = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots/handoff`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-token",
+          "Content-Type": "application/json",
+          "x-client-id": "desktop-indet",
+          "x-connection-epoch": String(connectionEpoch),
+        },
+        body: JSON.stringify({ instruction: "Inspect this error" }),
+      });
+      expect(indetRes.status).toBe(202);
+      const body = (await indetRes.json()) as { status: string };
+      expect(body.status).toBe("indeterminate");
+      ws.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
 });

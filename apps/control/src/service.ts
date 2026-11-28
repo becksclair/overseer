@@ -166,8 +166,9 @@ export type ControlServiceOptions = {
     instruction: string;
     snapshotId?: string;
     diagnosis?: string;
+    assertLive?: () => void;
   }) => Promise<{
-    status: "handed_off";
+    status: "handed_off" | "indeterminate";
     taskId: string;
     commandId: string;
     attachmentId: string;
@@ -928,7 +929,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (snapshotHandoffMatch && request.method === "POST") {
         if (authenticated.kind !== "admin")
           return errorResponse("forbidden", "Desktop authorization required", 403);
-        const sessionId = decodeURIComponent(snapshotHandoffMatch[1] ?? "");
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(snapshotHandoffMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID encoding", 400);
+        }
         const clientId = request.headers.get("x-client-id");
         const epoch = Number(request.headers.get("x-connection-epoch"));
         if (!clientId || !Number.isInteger(epoch) || epoch < 1)
@@ -991,9 +997,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
             instruction,
             ...(snapshotId ? { snapshotId } : {}),
             ...(diagnosis ? { diagnosis } : {}),
+            assertLive: () => {
+              if (!isLiveDesktop()) {
+                throw new Error("Snapshot handoff fence is no longer an active desktop connection");
+              }
+            },
           });
-          return json(result, 201);
+          return json(result, result.status === "indeterminate" ? 202 : 201);
         } catch (error) {
+          if (!isLiveDesktop()) {
+            return errorResponse(
+              "forbidden",
+              "Snapshot handoff fence is no longer an active desktop connection",
+              403,
+            );
+          }
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
       }

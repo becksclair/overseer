@@ -178,4 +178,77 @@ describe("T3ThreadWatcher (Phase 2)", () => {
     expect(retried[0]?.kind).toBe("waiting_question");
     expect(retried[0]?.summary).toContain("Deploy to staging?");
   });
+
+  test("cancels in-flight poll results after unwatch/stop, ignores terminal prior approvals, handles waiting->idle and rolled_back, and scopes error items to current run", async () => {
+    let releaseRead!: () => void;
+    let status = "waiting";
+    let runId = "run-2";
+    let pendingRequestCount = 1;
+    let items: Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>>["items"] = [
+      { itemId: "old-failed", type: "approval_request", status: "failed", runId: "run-1" },
+      { itemId: "cur-cancelled", type: "approval_request", status: "cancelled", runId: "run-2" },
+    ];
+    let holdFirst = true;
+    const emitted: T3WatchEvent[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        listThreads: async () => ({ threads: [] }),
+        readThreadActivity: async (threadId) => {
+          if (holdFirst) {
+            holdFirst = false;
+            await new Promise<void>((resolve) => {
+              releaseRead = resolve;
+            });
+          }
+          return {
+            thread: {
+              threadId,
+              title: "careful thread",
+              status,
+              latestRunId: runId,
+              pendingRequestCount,
+            },
+            items,
+          };
+        },
+        listPendingQuestions: async () => ({
+          requestIds: pendingRequestCount > 0 ? ["q-live"] : [],
+        }),
+        readPendingQuestion: async () => ({ prompt: "Pick a target branch?" }),
+      },
+      onEvent: (ev) => emitted.push(ev),
+    });
+
+    // 1. unwatch() while readThreadActivity is in flight suppresses any emission.
+    watcher.watch("t-drop");
+    const inflight = watcher.pollOnce();
+    watcher.unwatch("t-drop");
+    releaseRead();
+    expect(await inflight).toEqual([]);
+    expect(emitted).toHaveLength(0);
+
+    // 2. Prior failed/cancelled approvals do NOT mask a live structured question.
+    watcher.watch("t-live");
+    const qEvents = await watcher.pollOnce();
+    expect(qEvents.map((e) => e.kind)).toEqual(["waiting_question"]);
+
+    // 3. Transition from waiting -> idle emits completed.
+    pendingRequestCount = 0;
+    status = "idle";
+    const doneEvents = await watcher.pollOnce();
+    expect(doneEvents.map((e) => e.kind)).toEqual(["completed"]);
+
+    // 4. Transition to rolled_back emits failed and ignores stale run-1 error text.
+    runId = "run-3";
+    status = "rolled_back";
+    items = [
+      { itemId: "err-old", type: "error", text: "Stale run-1 error", runId: "run-1" },
+      { itemId: "err-cur", type: "error", text: "Patch conflict on main", runId: "run-3" },
+    ];
+    const failEvents = await watcher.pollOnce();
+    expect(failEvents).toHaveLength(1);
+    expect(failEvents[0]?.kind).toBe("failed");
+    expect(failEvents[0]?.summary).toContain("Patch conflict on main");
+    expect(failEvents[0]?.summary).not.toContain("Stale run-1 error");
+  });
 });
