@@ -41,13 +41,13 @@ A real-trace failure while TLC still passes means the code no longer matches the
 
 Confirmed at commit `2ff241c0cce5786ace70f7e8e600471a6b16b4dc`. Move that commit forward only after you have confirmed that this model and these traces still describe the code at the new commit.
 
-| Code | What the check treats as one step |
-|---|---|
-| `apps/control/src/ledger.ts` `commitCommand` | The TaskSteer branch inserts one `task_dispatches` row as `pending` in the same transaction as the receipt. |
-| `apps/control/src/ledger.ts` `claimTaskDispatch` | Updates that row from `pending` to `dispatching` and returns it. No other state can be claimed. |
-| `apps/control/src/runtime.ts` `dispatchPending` | Claims first, then calls `operator.dispatch` once. Accepted records `active`. An ambiguous result records `indeterminate`. A refusal records `failed` through `appendTaskEvent`. A claim that returns null does not send. |
-| `apps/control/src/ledger.ts` `recoverTaskDispatches` | On startup, every `dispatching` row becomes `indeterminate`. |
-| `apps/control/src/runtime.ts` `createOperatorRuntime` | After recovery, calls `dispatchPending` only when the recovered row is `pending`. |
+| Code                                                                 | What the check treats as one step                                                                                                                                                                                                      |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/control/src/ledger.ts` `commitCommand`                         | The TaskSteer branch inserts one `task_dispatches` row as `pending` in the same transaction as the receipt.                                                                                                                            |
+| `apps/control/src/ledger.ts` `claimTaskDispatch`                     | Updates that row from `pending` to `dispatching` and returns it. No other state can be claimed.                                                                                                                                        |
+| `apps/control/src/runtime.ts` `dispatchPending`                      | Claims first, then calls `operator.dispatch` once. Accepted records `active`. An ambiguous result records `indeterminate`. A refusal records `failed` through `appendTaskEvent`. A claim that returns null does not send.              |
+| `apps/control/src/ledger.ts` `recoverTaskDispatches`                 | On startup, every `dispatching` row becomes `indeterminate`.                                                                                                                                                                           |
+| `apps/control/src/runtime.ts` `createOperatorRuntime`                | After recovery, calls `dispatchPending` only when the recovered row is `pending`.                                                                                                                                                      |
 | `apps/control/src/ledger.ts` index `task_dispatches_one_nonterminal` | A second TaskSteer cannot be stored while one row is `pending`, `dispatching`, `active`, or `indeterminate`. The model is one command because that index permits only one. The real traces try a second insert and require it to fail. |
 
 ## Scope
