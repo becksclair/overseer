@@ -495,6 +495,27 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect(cleared.slice(clearedBeforeDel4)).toEqual([
         { sessionId, preserveArm: true, minClientGeneration: 4 },
       ]);
+      const uploadCapture = (sequence: number) =>
+        fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer admin-secret",
+            "Content-Type": "application/json",
+            "x-client-id": "desk-gen",
+            "x-connection-epoch": String(connectionEpoch),
+            "x-snapshot-generation": "4",
+            "x-snapshot-capture-sequence": String(sequence),
+          },
+          body: JSON.stringify({
+            pngBase64: VALID_PNG.toString("base64"),
+            imageWidth: 320,
+            imageHeight: 200,
+            window: { id: sequence, title: `Capture ${sequence}`, ownerName: "App", pid: 40 },
+          }),
+        });
+      expect((await uploadCapture(2)).status).toBe(201);
+      expect((await uploadCapture(1)).status).toBe(409);
+      expect(snapshots.latest(sessionId)?.window.title).toBe("Capture 2");
       ws.close();
     } finally {
       await service.close();

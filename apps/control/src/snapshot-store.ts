@@ -82,6 +82,7 @@ function cleanShort(value: string, max: number): string {
  */
 export class SnapshotStore {
   private readonly bySession = new Map<string, EphemeralSnapshot[]>();
+  private readonly expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly maxPerSession: number;
   private readonly ttlMs: number;
   private readonly armWindowMs: number;
@@ -151,7 +152,7 @@ export class SnapshotStore {
     const existing = this.bySession.get(input.sessionId) ?? [];
     existing.push(record);
     while (existing.length > this.maxPerSession) existing.shift();
-    this.bySession.set(input.sessionId, existing);
+    this.replace(input.sessionId, existing);
     return this.toMetadata(record);
   }
 
@@ -176,7 +177,9 @@ export class SnapshotStore {
   }
 
   clear(sessionId: string): boolean {
-    return this.bySession.delete(sessionId);
+    if (!this.bySession.has(sessionId)) return false;
+    this.replace(sessionId, []);
+    return true;
   }
 
   /** Remove only snapshots older than `minClientGeneration`, preserving newer captures. */
@@ -185,8 +188,7 @@ export class SnapshotStore {
     if (!list) return false;
     const kept = list.filter((entry) => (entry.clientGeneration ?? -1) >= minClientGeneration);
     if (kept.length === list.length) return false;
-    if (kept.length === 0) this.bySession.delete(sessionId);
-    else this.bySession.set(sessionId, kept);
+    this.replace(sessionId, kept);
     return true;
   }
 
@@ -195,12 +197,13 @@ export class SnapshotStore {
     if (!list) return false;
     const kept = list.filter((entry) => entry.connectionEpoch !== connectionEpoch);
     if (kept.length === list.length) return false;
-    if (kept.length === 0) this.bySession.delete(sessionId);
-    else this.bySession.set(sessionId, kept);
+    this.replace(sessionId, kept);
     return true;
   }
 
   clearAll(): void {
+    for (const timer of this.expiryTimers.values()) clearTimeout(timer);
+    this.expiryTimers.clear();
     this.bySession.clear();
   }
 
@@ -211,9 +214,31 @@ export class SnapshotStore {
       const list = this.bySession.get(id);
       if (!list) continue;
       const alive = list.filter((entry) => entry.expiresAt > current);
-      if (alive.length === 0) this.bySession.delete(id);
-      else if (alive.length !== list.length) this.bySession.set(id, alive);
+      if (alive.length !== list.length) this.replace(id, alive);
     }
+  }
+
+  private replace(sessionId: string, list: EphemeralSnapshot[]): void {
+    clearTimeout(this.expiryTimers.get(sessionId));
+    if (list.length === 0) {
+      this.expiryTimers.delete(sessionId);
+      this.bySession.delete(sessionId);
+      return;
+    }
+    this.bySession.set(sessionId, list);
+    const expiresAt = Math.min(...list.map((snapshot) => snapshot.expiresAt));
+    const timer = setTimeout(
+      () => {
+        const current = this.now();
+        const retained = this.bySession.get(sessionId) ?? [];
+        this.replace(
+          sessionId,
+          retained.filter((snapshot) => snapshot.expiresAt > current),
+        );
+      },
+      Math.max(1, expiresAt - this.now()),
+    );
+    this.expiryTimers.set(sessionId, timer.unref());
   }
 
   private toMetadata(record: EphemeralSnapshot): SnapshotMetadata {

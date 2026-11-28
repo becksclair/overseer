@@ -60,6 +60,25 @@ describe("SnapshotStore", () => {
     expect(store.hasActive("sess-2")).toBe(false);
   });
 
+  test("drops pixels and AX text after the TTL without a store access", async () => {
+    const store = new SnapshotStore({ ttlMs: 25 });
+    store.put({
+      sessionId: "idle",
+      ownerId: "desktop",
+      connectionEpoch: 1,
+      png: VALID_PNG,
+      imageWidth: 100,
+      imageHeight: 100,
+      window: { id: 1, title: "App", ownerName: "App", pid: 10 },
+      axText: "private screen label",
+    });
+    // A public read would sweep the stale record and hide a timer regression.
+    const retained = Reflect.get(store, "bySession") as Map<string, unknown>;
+    expect(retained.has("idle")).toBe(true);
+    await Bun.sleep(80);
+    expect(retained.has("idle")).toBe(false);
+  });
+
   test("rejects non-PNG payloads, oversized payloads, and caps AX text", () => {
     const store = new SnapshotStore();
     expect(() =>

@@ -338,6 +338,57 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     gateway.closeAll();
   });
 
+  test("Clear during an open armed turn keeps the transcript private and closes its delegation", async () => {
+    const { gateway, socket, functionCalls, visualQuestions, turns } = await setupCall();
+    gateway.armVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      armedUntil: Date.now() + 10_000,
+      generation: 1,
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "clear-open-input",
+      delta: "What does this private screenshot say?",
+      start_ms: 100,
+      end_ms: 400,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "clear-open-delegation",
+      delegation: { id: "del_clear_open", type: "client" },
+    });
+    gateway.clearVisualSnapshot({ voiceSessionId: "sess-vis", minClientGeneration: 2 });
+    gateway.armVisualSnapshot({
+      voiceSessionId: "sess-vis",
+      armedUntil: Date.now() + 10_000,
+      generation: 2,
+    });
+    await Bun.sleep(60);
+    expect(turns[0]?.visual).toBe(true);
+    expect(visualQuestions).toHaveLength(0);
+    expect(functionCalls).toHaveLength(0);
+    expect(
+      socket.sent.some(
+        (event) =>
+          event.type === "session.thinking.append" &&
+          JSON.stringify(event).includes("del_clear_open") &&
+          JSON.stringify(event).includes("capture was cleared"),
+      ),
+    ).toBe(true);
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "after-clear-open",
+      delta: "What about the new capture?",
+      start_ms: 500,
+      end_ms: 700,
+    });
+    await Bun.sleep(60);
+    expect(visualQuestions.map((question) => question.question)).toEqual([
+      "What about the new capture?",
+    ]);
+    gateway.closeAll();
+  });
+
   test("clearVisualSnapshot invalidates in-flight visual turns so delayed answers never speak after Clear", async () => {
     const { gateway, socket, visualQuestions } = await setupCall();
     gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
