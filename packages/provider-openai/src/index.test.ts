@@ -154,6 +154,21 @@ function harness(
 }
 
 describe("OpenAiLiveGateway", () => {
+  test.each([true, false])(
+    "a local hangup starts no operator work (delegated: %s)",
+    async (delegated) => {
+      const live = harness({ intent: "delegate" });
+      await live.start();
+      live.say("Okay, hang up");
+      if (delegated) live.delegate("item_hangup");
+      await Bun.sleep(110);
+      expect(live.calls).toEqual([]);
+      expect(live.turns.some((turn) => turn.text === "Okay, hang up")).toBeTrue();
+      if (delegated) expect(live.appends("thinking").at(-1)?.delegation_id).toBe("item_hangup");
+      live.gateway.closeCall("voice-1");
+    },
+  );
+
   test("creates a Live session with client delegation and a greeting, then attaches to it", async () => {
     const live = harness({ recordCalls: true });
     expect(await live.start()).toEqual({ answerSdp: SDP, providerSessionId: "live_1" });

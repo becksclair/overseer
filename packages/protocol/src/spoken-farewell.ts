@@ -2,37 +2,58 @@
 const signoff =
   /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:talk to|see|catch) (?:you|ya) later|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u;
 const courtesy =
-  /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
+  /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|babe|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
+const decline = /^(?:nope|nah|no|i m good)\b/u;
+const completion =
+  /^(?:nothing else|that (?:s|is) (?:all|it)|i (?:don t|do not) need anything else)\b/u;
 const goodbyeInReply =
   /\b(?:good[ -]?bye|bye|talk (?:to )?you (?:soon|later)|(?:see|catch) (?:you|ya)(?: later| soon)?|take care|have a (?:good|great|nice) (?:day|night|walk))\b/iu;
 const quotedSpeech =
   /["“”:\n]|\b(?:say|saying|said|tell|quote|text|write|send|translate|dictate|dictating|message)\b/iu;
 const sentenceEnded = /[.!?]\s*$/u;
+const hangupRequest =
+  /^(?:(?:okay|ok|kate|please)[\s,!.]+)*(?:(?:can|could|would) you (?:please )?)?(?:hang up(?: (?:this|the) call)?|end (?:this|the) call)(?:[, ]+(?:please|thanks|thank you|kate))*[.!?\s]*$/iu;
 
-function closingKind(text: string): "signoff" | "courtesy" | undefined {
+/** A standalone request to end this call is handled by the media client. */
+export function isSpokenHangupRequest(text: string): boolean {
+  return hangupRequest.test(text.trim());
+}
+
+type ClosingKind = "hangup" | "signoff" | "completion" | "courtesy";
+
+function closingKind(text: string, afterWrapUp = false): ClosingKind | undefined {
+  if (isSpokenHangupRequest(text)) return "hangup";
   if (text.includes("?")) return;
+  const whole = closingPhrases(text, afterWrapUp);
+  if (whole) return whole;
   // Live transcripts can include a remark before the trailing “Thanks. Bye.”
   // Keep quoted or dictated speech together, even when it spans several sentences.
   const thanks = /[.!]\s+(?=(?:(?:uh|um)[, ]+)?thank(?:s| you)\b)/iu.exec(text);
-  if (thanks && !quotedSpeech.test(text)) text = text.slice(thanks.index + thanks[0].length);
+  if (thanks && !quotedSpeech.test(text))
+    return closingPhrases(text.slice(thanks.index + thanks[0].length), false);
+}
+
+function closingPhrases(text: string, afterWrapUp: boolean): ClosingKind | undefined {
   let rest = text
     .toLowerCase()
     .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*\]/gu, " ")
     .replace(/\b[a-z][-–]\s+/gu, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()
-    .replace(/\b(that s|that is) \1\b/gu, "$1")
-    .replace(/^(?:nope|nah|no)\b\s*/u, "");
+    .replace(/\b(that s|that is) \1\b/gu, "$1");
+  if (!afterWrapUp) rest = rest.replace(/^(?:nope|nah|no)\b\s*/u, "");
   if (!rest) return;
-  let found = false;
+  let kind: ClosingKind = "courtesy";
   while (rest) {
-    const closing = signoff.exec(rest);
-    const phrase = closing ?? courtesy.exec(rest);
+    const closing = signoff.exec(rest) ?? (afterWrapUp ? decline.exec(rest) : null);
+    const done = completion.exec(rest);
+    const phrase = closing ?? done ?? courtesy.exec(rest);
     if (!phrase) return;
-    found ||= !!closing;
+    if (closing || (done && afterWrapUp)) kind = "signoff";
+    else if (done && kind === "courtesy") kind = "completion";
     rest = rest.slice(phrase[0].length).trimStart();
   }
-  return found ? "signoff" : "courtesy";
+  return kind;
 }
 
 /** One instance per live media connection. A new caller turn can interrupt a pending goodbye. */
@@ -46,7 +67,7 @@ export class SpokenFarewell {
   #lastOutput = 0;
   #lastAudible = 0;
   #closed = false;
-  #pending = false;
+  #closing?: ClosingKind;
   #answeredWrapUp = false;
   #timer?: ReturnType<typeof setTimeout>;
 
@@ -56,7 +77,11 @@ export class SpokenFarewell {
   ) {}
 
   get pending() {
-    return this.#pending;
+    return (
+      this.#closing === "hangup" ||
+      this.#closing === "signoff" ||
+      (this.#closing === "completion" && this.#hasGoodbyeReply() && !quotedSpeech.test(this.#reply))
+    );
   }
 
   completeTurn() {
@@ -112,13 +137,8 @@ export class SpokenFarewell {
       if (hasWords) this.#lastInput = now;
       // Keep the beginning rather than the tail: a long quotation is still a quotation.
       this.#caller = (this.#caller + delta).slice(0, 513);
-      const decline =
-        this.#answeredWrapUp &&
-        /^\s*(?:(?:uh|um)[ ,]+)?(?:(?:no|nope|nah)(?:[ ,]+(?:thanks|thank you|i[’']m good|that[’']s (?:all|it)))?|nothing else|that[’']s all)[.! ]*$/iu.test(
-          this.#caller,
-        );
-      this.#pending =
-        this.#caller.length <= 512 && (closingKind(this.#caller) === "signoff" || decline);
+      this.#closing =
+        this.#caller.length <= 512 ? closingKind(this.#caller, this.#answeredWrapUp) : undefined;
     } else {
       // Transcripts can lead their audio. Keep these fragments provisional until
       // new model audio arrives; releasing the old turn alone discards them.
@@ -133,7 +153,8 @@ export class SpokenFarewell {
     }
 
     clearTimeout(this.#timer);
-    if (this.#pending && this.#hasGoodbyeReply()) this.#finishWhenQuiet();
+    if (this.#closing === "hangup" || (this.pending && this.#hasGoodbyeReply()))
+      this.#finishWhenQuiet();
   }
 
   #hasGoodbyeReply() {
@@ -143,7 +164,7 @@ export class SpokenFarewell {
   #canStartDuringSettle() {
     return (
       this.#turnPhase === "settling" &&
-      !this.#pending &&
+      !this.pending &&
       sentenceEnded.test(this.#caller) &&
       sentenceEnded.test(this.#reply) &&
       !quotedSpeech.test(this.#caller) &&
@@ -163,7 +184,7 @@ export class SpokenFarewell {
   }
 
   #finishWhenQuiet() {
-    if (this.#closed || !this.#pending) return;
+    if (this.#closed || !this.pending) return;
     const now = Date.now();
     if (this.isPlaybackActive()) this.#lastAudible = now;
     if (now - Math.max(this.#lastOutput, this.#lastInput) < 1600 || now - this.#lastAudible < 500) {
@@ -182,7 +203,7 @@ export class SpokenFarewell {
     this.#turnPhase = "open";
     this.#replyEndMs = undefined;
     this.#lastAudible = 0;
-    this.#pending = false;
+    this.#closing = undefined;
     this.#answeredWrapUp = false;
   }
 

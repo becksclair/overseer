@@ -13,6 +13,7 @@
  */
 import {
   contextSnapshotSchema,
+  isSpokenHangupRequest,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
   type VoiceSettings,
@@ -923,6 +924,15 @@ export class OpenAiLiveGateway {
       return;
     }
     if (role === "user" && route) {
+      if (isSpokenHangupRequest(text)) {
+        this.promoteNonVisualTurn(call, finished);
+        const note = "The caller is ending this call. Say a short goodbye if you haven't already.";
+        call.heldBack.set(finished, note);
+        for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
+          if (id) this.append(call, "thinking", id, note);
+        }
+        return;
+      }
       const routed = this.route(call, { turn: finished, context }, turn.delegationId, turn.folded);
       const userTurn = ++call.register.userTurns;
       const judgeWhenEligible = () => {
