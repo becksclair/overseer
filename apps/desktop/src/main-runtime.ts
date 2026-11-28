@@ -478,21 +478,36 @@ function createWindow() {
   );
   let bubbleController;
   let snapshotClearTimer;
+  let retainedSnapshotAppName;
   const setBubbleSnapshot = (state, autoHideMs) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
     snapshotClearTimer = undefined;
+    if (state.active && state.appName) retainedSnapshotAppName = state.appName;
+    else if (!state.active && !autoHideMs) retainedSnapshotAppName = undefined;
     bubbleController?.setSnapshotState(state);
     if (autoHideMs) {
       snapshotClearTimer = setTimeout(() => {
         snapshotClearTimer = undefined;
-        bubbleController?.setSnapshotState({ active: false });
+        bubbleController?.setSnapshotState(
+          retainedSnapshotAppName
+            ? { active: true, appName: retainedSnapshotAppName }
+            : { active: false },
+        );
       }, autoHideMs);
     }
+  };
+  const showSnapshotFailure = (message, autoHideMs = 4_500) => {
+    setBubbleSnapshot(
+      retainedSnapshotAppName
+        ? { active: true, appName: retainedSnapshotAppName, message }
+        : { active: false, message },
+      autoHideMs,
+    );
   };
   const triggerGestureSnapshot = async () => {
     const record = controlSockets.get(window.webContents.id);
     if (!record?.identity) {
-      setBubbleSnapshot({ active: false, message: "Start a voice session first" }, 3_500);
+      showSnapshotFailure("Start a voice session first", 3_500);
       return { available: false, reason: "control session is not ready" };
     }
     const identity = { ...record.identity };
@@ -503,7 +518,7 @@ function createWindow() {
       policy: parsePolicyFromEnv(process.env),
     });
     if (captured.status !== "captured") {
-      setBubbleSnapshot({ active: false, message: captured.message }, 4_500);
+      showSnapshotFailure(captured.message, 4_500);
       return { available: false, reason: captured.message };
     }
     const current = controlSockets.get(window.webContents.id);
@@ -536,7 +551,7 @@ function createWindow() {
       },
     );
     if (!uploaded.available) {
-      setBubbleSnapshot({ active: false, message: uploaded.reason }, 4_500);
+      showSnapshotFailure(uploaded.reason, 4_500);
       return { available: false, reason: uploaded.reason };
     }
     setBubbleSnapshot({ active: true, appName: captured.window.ownerName });

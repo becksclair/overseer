@@ -187,6 +187,8 @@ type VisualTurnState = {
   turnId: string;
   delegationIds: Set<string>;
   answered: boolean;
+  cleared?: boolean;
+  pendingSummary?: string;
   answer?: string;
 };
 type OpenTurn = {
@@ -641,7 +643,7 @@ export class OpenAiLiveGateway {
     return this.openSideband(
       call.providerSessionId,
       {
-        open(socket) {
+        open: (socket) => {
           if (call.closed) {
             socket.close();
             throw new Error("Live call closed before the sideband connected");
@@ -649,6 +651,7 @@ export class OpenAiLiveGateway {
           call.socket = socket;
           call.connected = true;
           call.reconnectAttempt = 0;
+          this.flushPendingVisualAnswers(call);
         },
         message: (event) =>
           this.handleMessage(
@@ -1142,17 +1145,25 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  /** Disarm an active capture and notify Live transiently without mutating standing instructions. */
+  /** Disarm an active capture and invalidate any pending visual turns so delayed results never speak after Clear. */
   clearVisualSnapshot(input: { voiceSessionId: string }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     call.visualArm = undefined;
     if (call.open.user) call.open.user.armedVisual = false;
+    for (const state of call.visualTurnsById.values()) {
+      if (state.answered || state.cleared) continue;
+      state.cleared = true;
+      state.pendingSummary = undefined;
+      for (const id of state.delegationIds) {
+        this.append(call, "thinking", id, VISUAL_CLEARED_NOTE);
+      }
+    }
     this.append(call, "thinking", undefined, VISUAL_CLEARED_NOTE);
     return true;
   }
 
-  /** Deliver a grounded visual inspection answer into Live, closing any live delegation IDs. */
+  /** Deliver a grounded visual inspection answer into Live, closing any live delegation IDs (retrying on reconnect). */
   deliverVisualAnswer(input: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -1162,12 +1173,21 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
     const state = call.visualTurnsById.get(input.turnId);
-    if (!state) return false;
+    if (!state || state.cleared || state.answered) return false;
+    if (this.sendVisualAnswer(call, state, input.summary)) return true;
+    // Retain the answer for sideband reconnect delivery while the call and turn stay valid.
+    state.pendingSummary = input.summary;
+    return false;
+  }
+
+  private sendVisualAnswer(call: ActiveCall, state: VisualTurnState, summary: string): boolean {
+    if (call.closed || state.cleared || state.answered) return false;
     const ids = [...state.delegationIds];
     const primaryId = ids[0];
-    if (!this.append(call, "commentary", primaryId, input.summary)) return false;
+    if (!this.append(call, "commentary", primaryId, summary)) return false;
     state.answered = true;
-    state.answer = input.summary;
+    state.pendingSummary = undefined;
+    state.answer = summary;
     // The answer may be spoken in a turn already open (an acknowledgement) or the next one, so
     // both are kept out of operator context; over-excluding one unrelated turn is the safe side.
     if (call.open.assistant) call.open.assistant.visualAnswer = true;
@@ -1176,6 +1196,14 @@ export class OpenAiLiveGateway {
       this.append(call, "thinking", extraId, VISUAL_ALREADY_ANSWERED);
     }
     return true;
+  }
+
+  private flushPendingVisualAnswers(call: ActiveCall): void {
+    if (call.closed || !call.connected || !call.socket) return;
+    for (const state of call.visualTurnsById.values()) {
+      if (state.cleared || state.answered || !state.pendingSummary) continue;
+      this.sendVisualAnswer(call, state, state.pendingSummary);
+    }
   }
 
   /**

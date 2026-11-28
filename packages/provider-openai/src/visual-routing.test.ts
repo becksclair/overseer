@@ -337,4 +337,115 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(prep?.instruction).not.toContain("OTTER-5512");
     gateway.closeAll();
   });
+
+  test("clearVisualSnapshot invalidates in-flight visual turns so delayed answers never speak after Clear", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall();
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "c1",
+      delta: "Read this screen.",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    socket.emit({
+      type: "session.delegation.created",
+      event_id: "c2",
+      delegation: { id: "del_cleared_1", type: "client" },
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+
+    // User presses Clear while visionLane.inspect() is still in flight.
+    expect(gateway.clearVisualSnapshot({ voiceSessionId: "sess-vis" })).toBe(true);
+    // Open delegation was closed with cleared note, and delayed answer is rejected.
+    expect(
+      socket.sent.some(
+        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_cleared_1",
+      ),
+    ).toBe(true);
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId: visualQuestions[0]!.turnId,
+        summary: "Cleared secret content should never be spoken.",
+      }),
+    ).toBe(false);
+    expect(socket.sent.some((m) => m.type === "session.commentary.append")).toBe(false);
+    gateway.closeAll();
+  });
+
+  test("visual answer arriving during a transient sideband disconnect replays after reconnect", async () => {
+    const sockets: FakeSocket[] = [];
+    const visualQuestions: VisualQuestion[] = [];
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      onVisualQuestion: (q) => {
+        visualQuestions.push(q);
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            session: { id: "live_reconn_1" },
+            transport: { sdp: "v=0\r\n" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      socketFactory: async () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        setTimeout(() => s.onopen?.(), 0);
+        return s;
+      },
+      timing: {
+        userTurnGapMs: 20,
+        delegatedTurnGapMs: 15,
+        assistantTurnGapMs: 15,
+        missedDelegationMs: 25,
+        orphanDelegationMs: 25,
+        reconnectMinMs: 20,
+        reconnectMaxMs: 40,
+      },
+    });
+    await gateway.createCall({
+      voiceSessionId: "sess-reconn",
+      sdp: "v=0\r\n",
+      persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+    });
+    const firstSocket = sockets[0]!;
+    gateway.armVisualSnapshot({ voiceSessionId: "sess-reconn", armedUntil: Date.now() + 10_000 });
+    firstSocket.emit({
+      type: "session.input_transcript.delta",
+      event_id: "r1",
+      delta: "What is on this tab?",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+
+    // Sideband drops right before visual answer arrives.
+    firstSocket.close();
+    expect(
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-reconn",
+        providerSessionId: "live_reconn_1",
+        turnId: visualQuestions[0]!.turnId,
+        summary: "It shows a green build badge.",
+      }),
+    ).toBe(false);
+
+    // Once sideband reconnects, the retained visual answer is automatically delivered.
+    await Bun.sleep(80);
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    const replayed = sockets[1]!.sent.find(
+      (m) =>
+        m.type === "session.commentary.append" &&
+        String(m.content ?? "").includes("green build badge"),
+    );
+    expect(replayed).toBeDefined();
+    gateway.closeAll();
+  });
 });

@@ -747,8 +747,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             "x-client-id and x-connection-epoch are required",
             401,
           );
-        const isLiveDesktop = () =>
-          [...clients.values()].some(
+        const isLiveDesktop = () => {
+          const currentSession = ledger.currentSessionConnection(sessionId);
+          if (
+            !currentSession ||
+            currentSession.connectionEpoch !== epoch ||
+            currentSession.owner !== "desktop"
+          )
+            return false;
+          return [...clients.values()].some(
             (data) =>
               data.clientId === clientId &&
               data.sessionId === sessionId &&
@@ -756,6 +763,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.owner === "desktop" &&
               data.principal.kind === "admin",
           );
+        };
         if (!isLiveDesktop())
           return errorResponse(
             "forbidden",

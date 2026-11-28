@@ -206,8 +206,111 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect(tailText).toContain("refactoring the navbar");
       expect(tailText).not.toContain("COBALT-7712");
       expect(tailText).not.toContain("secret screen");
+
+      // Startup context snapshot must also exclude ingestionPolicy:'exclude' turns across call reconstruction.
+      const captured = ledger.captureContextSnapshot({
+        snapshotId: "snap-ctx-1",
+        voiceSessionId: "sess-canary",
+        connectionEpoch: epoch,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+      });
+      const snapshotText = JSON.stringify(captured.snapshot.dialogue);
+      expect(snapshotText).toContain("refactoring the navbar");
+      expect(snapshotText).not.toContain("COBALT-7712");
+      expect(snapshotText).not.toContain("secret screen");
     } finally {
       ledger.close();
+    }
+  });
+
+  test("superseded desktop socket cannot POST or DELETE snapshots after a newer connection resumes the session", async () => {
+    const snapshots = new SnapshotStore();
+    const service = createControlService({
+      port: 0,
+      snapshots,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer admin-secret" ? { kind: "admin" } : false,
+    });
+    const baseUrl = `http://127.0.0.1:${service.port}`;
+    try {
+      const openConn = async (clientId: string, mode: "start" | "resume") => {
+        const ws = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+          headers: { Authorization: "Bearer admin-secret", "x-client-id": clientId },
+        } as never);
+        const ready = new Promise<{ connectionEpoch: number }>((resolve) => {
+          ws.addEventListener("message", (ev) => {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            if (msg.type === "session") resolve({ connectionEpoch: Number(msg.connectionEpoch) });
+          });
+        });
+        await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+        ws.send(
+          JSON.stringify({
+            type: mode,
+            sessionId: "snap-sess-epoch",
+            provider: "openai",
+            owner: "desktop",
+          }),
+        );
+        return { ws, ...(await ready) };
+      };
+
+      const oldConn = await openConn("desk-old", "start");
+      const newConn = await openConn("desk-new", "resume");
+      expect(newConn.connectionEpoch).toBeGreaterThan(oldConn.connectionEpoch);
+
+      // New connection uploads a snapshot.
+      const ok = await fetch(`${baseUrl}/v1/sessions/snap-sess-epoch/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "Content-Type": "application/json",
+          "x-client-id": "desk-new",
+          "x-connection-epoch": String(newConn.connectionEpoch),
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 1, title: "Zed", ownerName: "Zed", pid: 10 },
+        }),
+      });
+      expect(ok.status).toBe(201);
+
+      // Old socket is still open, yet its stale epoch must be refused on both POST and DELETE.
+      const stalePost = await fetch(`${baseUrl}/v1/sessions/snap-sess-epoch/snapshots`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "Content-Type": "application/json",
+          "x-client-id": "desk-old",
+          "x-connection-epoch": String(oldConn.connectionEpoch),
+        },
+        body: JSON.stringify({
+          pngBase64: VALID_PNG.toString("base64"),
+          imageWidth: 320,
+          imageHeight: 200,
+          window: { id: 2, title: "Old", ownerName: "Old", pid: 20 },
+        }),
+      });
+      expect(stalePost.status).toBe(403);
+
+      const staleDel = await fetch(`${baseUrl}/v1/sessions/snap-sess-epoch/snapshots`, {
+        method: "DELETE",
+        headers: {
+          Authorization: "Bearer admin-secret",
+          "x-client-id": "desk-old",
+          "x-connection-epoch": String(oldConn.connectionEpoch),
+        },
+      });
+      expect(staleDel.status).toBe(403);
+      expect(snapshots.hasActive("snap-sess-epoch")).toBe(true);
+
+      oldConn.ws.close();
+      newConn.ws.close();
+    } finally {
+      await service.close();
     }
   });
 });

@@ -224,19 +224,20 @@ func readBrowserActiveHost(pid: Int32, target: WindowMeta) -> String? {
     if let doc = axAttribute(win, kAXDocumentAttribute) as? String, let host = extractOriginHost(from: doc) {
         return host
     }
-    // Bounded BFS within the matched browser window for an AXTextField/AXComboBox carrying URL value.
+    // Bounded BFS for a non-editable loaded AXWebArea exposing AXURL; never trust editable address
+    // or search fields, which can hold an unsubmitted or page-controlled URL.
     var queue: [(AXUIElement, Int)] = [(win, 0)]
     var visited = 0
     while !queue.isEmpty && visited < 120 {
         let (node, depth) = queue.removeFirst()
         visited += 1
         let role = axAttribute(node, kAXRoleAttribute) as? String ?? ""
-        if role == (kAXTextFieldRole as String) || role == (kAXComboBoxRole as String) {
-            let desc = ((axAttribute(node, kAXDescriptionAttribute) as? String) ?? (axAttribute(node, kAXTitleAttribute) as? String) ?? "").lowercased()
-            if desc.contains("address") || desc.contains("url") || desc.contains("search") {
-                if let val = axAttribute(node, kAXValueAttribute) as? String, let host = extractOriginHost(from: val) {
-                    return host
-                }
+        if role == "AXWebArea" {
+            if let url = axAttribute(node, kAXURLAttribute) as? URL, let host = extractOriginHost(from: url.absoluteString) {
+                return host
+            }
+            if let urlStr = axAttribute(node, kAXURLAttribute) as? String, let host = extractOriginHost(from: urlStr) {
+                return host
             }
         }
         if depth < 6, let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] {
@@ -255,32 +256,70 @@ func hostMatchesDenied(_ host: String, deniedDomains: [String]) -> Bool {
     }
 }
 
+func axVisibleString(_ element: AXUIElement) -> String? {
+    guard let rangeVal = axAttribute(element, kAXVisibleCharacterRangeAttribute),
+          CFGetTypeID(rangeVal) == AXValueGetTypeID() else { return nil }
+    var visibleRange = CFRange(location: 0, length: 0)
+    guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &visibleRange),
+          visibleRange.length > 0 else { return nil }
+    var paramRange = visibleRange
+    guard let axRange = AXValueCreate(.cfRange, &paramRange) else { return nil }
+    var result: AnyObject?
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        kAXStringForRangeParameterizedAttribute as CFString,
+        axRange,
+        &result
+    )
+    return err == .success ? (result as? String) : nil
+}
+
 func readVisibleAxText(pid: Int32, target: WindowMeta) -> (text: String?, truncated: Bool) {
     guard AXIsProcessTrusted(), let win = matchAxWindow(pid: pid, target: target) else {
         return (nil, false)
     }
     let windowRect = CGRect(x: target.bounds.x, y: target.bounds.y, width: target.bounds.width, height: target.bounds.height)
+    let viewportRoles: Set<String> = ["AXScrollArea", "AXWebArea", "AXSplitGroup", "AXWindow", "AXSheet"]
     var lines: [String] = []
     var totalChars = 0
     var truncated = false
     var visited = 0
 
-    func walk(_ node: AXUIElement, _ depth: Int) {
+    func walk(_ node: AXUIElement, _ depth: Int, _ clipRect: CGRect) {
         if truncated || depth > maxAxDepth || visited >= maxAxNodes {
             if visited >= maxAxNodes { truncated = true }
             return
         }
         visited += 1
         if let hidden = axAttribute(node, "AXHidden") as? Bool, hidden { return }
-        if let frame = axFrame(node) {
-            if frame.width <= 0 || frame.height <= 0 || !frame.intersects(windowRect) { return }
-        }
-        let role = (axAttribute(node, kAXRoleAttribute) as? String ?? "").replacingOccurrences(of: "AX", with: "")
+        // Require a verified on-screen frame intersecting the clipped viewport; otherwise fall back to pixels.
+        guard let frame = axFrame(node),
+              frame.width > 0, frame.height > 0,
+              frame.intersects(clipRect) else { return }
+
+        let rawRole = axAttribute(node, kAXRoleAttribute) as? String ?? ""
+        let role = rawRole.replacingOccurrences(of: "AX", with: "")
+        let nextClip = viewportRoles.contains(rawRole) ? clipRect.intersection(frame) : clipRect
+        if nextClip.isNull || nextClip.width <= 0 || nextClip.height <= 0 { return }
+
         var parts: [String] = []
-        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
-            if let str = axAttribute(node, attr) as? String {
-                let cleaned = str.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty && !parts.contains(cleaned) { parts.append(cleaned) }
+        let appendClean = { (raw: String) in
+            let cleaned = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty && !parts.contains(cleaned) { parts.append(cleaned) }
+        }
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let str = axAttribute(node, attr) as? String { appendClean(str) }
+        }
+        // For text controls that can hold offscreen content, read only verified visible character ranges.
+        if let visibleStr = axVisibleString(node) {
+            appendClean(visibleStr)
+        } else if rawRole != (kAXTextAreaRole as String) && rawRole != "AXWebArea" {
+            // Only accept AXValue on non-scrollable controls whose entire frame fits inside the viewport.
+            if clipRect.contains(frame), let str = axAttribute(node, kAXValueAttribute) as? String {
+                appendClean(str)
             }
         }
         if !parts.isEmpty {
@@ -296,13 +335,13 @@ func readVisibleAxText(pid: Int32, target: WindowMeta) -> (text: String?, trunca
         }
         if let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] {
             for child in children {
-                walk(child, depth + 1)
+                walk(child, depth + 1, nextClip)
                 if truncated { return }
             }
         }
     }
 
-    walk(win, 0)
+    walk(win, 0, windowRect)
     guard !lines.isEmpty else { return (nil, false) }
     return (lines.joined(separator: "\n"), truncated)
 }
