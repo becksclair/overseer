@@ -353,6 +353,20 @@ Pair the watch with the phone in Wear OS, enroll the phone in Overseer, and crea
 
 The Wear Data Layer carries the thread list, signaling, and call control. The phone keeps its enrollment credential and can handle a wrist call with its screen locked. The watch connects directly to OpenAI over WebRTC using its microphone and speaker. Both APKs must use the same application ID and signing key for the Data Layer to connect. For emulator audio verification, see [the Wear microphone fixture](docs/testing/android-openai-voice.md#wear-emulator-audio).
 
+For physical QA from the Mac, pair it with the watch over wireless ADB once on the trusted Wi-Fi network. On Galaxy Watch, enable **ADB debugging**, **Wireless debugging**, and **Turn off automatic Wi-Fi** for the test session. Keeping Wi-Fi active uses more watch battery. [Samsung's setup guide](https://developer.samsung.com/health/sensor/guide/connect-watch.html)
+
+Use the ADB selector from the install step to set `WATCH_HARDWARE_SERIAL=$(adb -s "$WATCH_SERIAL" shell getprop ro.serialno)`. With the watch unlocked, its microphone permission granted, and the intended thread selected, run:
+
+```bash
+python3 scripts/wear-start-call.py "$WATCH_HARDWARE_SERIAL" --package com.heliasar.overseer.dev
+```
+
+The command reconnects by hardware serial, wakes the display, opens Overseer, taps **Start call** once, and waits for the watch to report an active call. For a separately installed QA variant, pass its application ID with `--package`. The launcher reuses the last verified endpoint and checks both ADB discovery and macOS Bonjour for port changes. A securely locked watch needs a normal unlock. Keeping it on your wrist during QA can avoid repeated off-wrist locks.
+
+For an idle retest, let the display time out naturally. On Galaxy Watch8, sending `KEYCODE_SLEEP` can engage the secure lock immediately. The **Stay awake** developer option can keep the display on while charging.
+
+A Wi-Fi disconnection can make Android switch off **Wireless debugging** even while the paired phone remains reachable. If this happens, turn wireless debugging back on and rerun the command. The Mac can reuse its pairing. If discovery still shows only a stale port, supply the connection address displayed on the watch with `--connect IP:PORT`. The **Pair new device** screen shows a different port.
+
 ## Worktree development environment
 
 Codex worktree setup is a one-way contract: [`.codex/environments/environment.toml`](.codex/environments/environment.toml) contains only the setup/cleanup adapters and visible actions, and every operation delegates to the canonical task in [`mise.toml`](mise.toml). Setup requests a filesystem reflink of the main checkout's existing `node_modules` into an empty worktree and falls back to an independent copy when reflinks are unavailable; it never shares that writable directory. It always finishes with `bun install --frozen-lockfile` plus `mise run env:verify`. It copies no credentials, `.overseer` runtime state, media, build output, or Android state. The locked install may use the network when the local dependency seed/cache is incomplete.
