@@ -92,15 +92,15 @@ Error typing: `Models.getAuth()` throws `ModelsError` with `code: "oauth"` when 
 
 ### 0.4 Cheap lane
 
-The loop, tools and prompt are Gate 0.2's; only the model and provider change. Each run must get a successful `lookup_fact` result, answer from it, end with `stop`, and leave no orphaned tool calls. Latency varies between runs. An earlier 10-run matrix had `glm-5.3` at a 1.77 s median and `kimi-k2.6` at 1.49 s.
+The loop, tools and prompt are Gate 0.2's; only the model and provider change. Each run must get the successful `lookup_fact` pharmacy entry, answer with 20:30 or an evening 8:30, end with `stop`, and leave no orphaned tool calls. The gate fails unless every selected model passes every run. Latency varies between runs. An earlier 10-run matrix had `glm-5.3` at a 1.77 s median and `kimi-k2.6` at 1.49 s.
 
 | Model                | Pass rate | Tool called | Median first text | Median total |
 | -------------------- | --------- | ----------- | ----------------- | ------------ |
-| `gpt-oss:120b-cloud` | 10/10     | 10/10       | 0.74 s            | 0.84 s       |
-| `glm-5.3:cloud`      | 10/10     | 10/10       | 0.68 s            | 0.80 s       |
-| `kimi-k2.6:cloud`    | 10/10     | 10/10       | 1.82 s            | 2.01 s       |
+| `gpt-oss:120b-cloud` | 10/10     | 10/10       | 0.72 s            | 0.83 s       |
+| `glm-5.3:cloud`      | 10/10     | 10/10       | 0.74 s            | 0.88 s       |
+| `kimi-k2.6:cloud`    | 10/10     | 10/10       | 2.04 s            | 2.16 s       |
 
-- An earlier 8-run matrix scored 4 runs as failures. Every failed run had called the tool and ended cleanly, and those runs did not record their replies. The grader accepted "20:30" and "8:30 p.m." but not other spellings of the same time. It was widened to equivalent spellings, replies are now recorded, and the rerun above is the result of record.
+- An earlier 8-run matrix scored 4 runs as failures. Every failed run had called the tool and ended cleanly, and those runs did not record their replies. The grader accepted "20:30" and "8:30 p.m." but not other spellings of the same time. It was widened to equivalent spellings, and replies are now recorded. Review then showed the widened grader accepted "8:30 a.m.", so it now requires 20:30 or an 8:30 marked as evening. Under that grader, `kimi-k2.6` scored 8/10: one reply said "8:30 today", which is genuinely ambiguous, and one said "8:30 this evening", which the pattern missed. The pattern now accepts "this evening", and the prompt asks for the time as the notebook writes it. The rerun above is the result of record.
 - pi-ai 1.6.0's README shows a keyless local provider (`resolve: () => ({ auth: {} })`), but the `openai-completions` adapter rejects that with `No API key for provider: ollama`. A placeholder key works; the daemon ignores it.
 
 ## Conditions

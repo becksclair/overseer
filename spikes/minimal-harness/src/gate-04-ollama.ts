@@ -9,6 +9,7 @@ import { Agent, type AgentEvent } from "@earendil-works/pi-agent-core";
 import { createModels } from "@earendil-works/pi-ai";
 import {
   PHARMACY_FACT,
+  saysPharmacyCloses,
   KATE_PROMPT,
   ollamaProvider,
   orphanedToolCalls,
@@ -53,13 +54,15 @@ export async function ollamaTurn(modelId: string): Promise<LaneRun> {
   });
   const timeout = setTimeout(() => agent.abort(), 90_000);
   try {
-    await agent.prompt("When does the pharmacy close today? Check the notebook, don't guess.");
+    await agent.prompt(
+      "When does the pharmacy close today? Check the notebook and give the time as it is written there.",
+    );
   } finally {
     clearTimeout(timeout);
   }
   const last = agent.state.messages.at(-1);
   const stopReason = last?.role === "assistant" ? last.stopReason : undefined;
-  const answered = /20[:.h]30|\b8[:.]30|half past eight/i.test(textOf(last));
+  const answered = saysPharmacyCloses(textOf(last));
   // The lookup must have succeeded and returned the pharmacy entry the answer is graded against.
   const lookupOk = agent.state.messages.some(
     (m) =>

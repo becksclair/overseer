@@ -303,6 +303,14 @@ export function ollamaProvider(modelIds: readonly string[]) {
   });
 }
 
+/** 20:30 in 24-hour form, or 8:30 marked as evening. "8:30 a.m." is wrong and must not pass. */
+export function saysPharmacyCloses(text: string): boolean {
+  const evening = String.raw`\s*(p\.?\s?m\b|(in the |this )?evening|tonight)`;
+  return new RegExp(String.raw`20[:.h]30|\b8[:.]30${evening}|half past eight${evening}`, "i").test(
+    text,
+  );
+}
+
 export function textOf(message: AgentMessage | undefined): string {
   if (!message || message.role !== "assistant") return "";
   return message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");

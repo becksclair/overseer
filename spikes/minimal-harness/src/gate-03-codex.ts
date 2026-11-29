@@ -1,7 +1,7 @@
 /**
  * Gate 0.3: ChatGPT subscription route through pi-ai's `openai-codex` provider, fail-closed.
  *
- *   bun spikes/minimal-harness/src/gate-03-codex.ts fail-closed   # offline matrix, no login needed
+ *   bun spikes/minimal-harness/src/gate-03-codex.ts fail-closed   # no login; two cases hit OpenAI with dummy credentials
  *   bun spikes/minimal-harness/src/gate-03-codex.ts login         # one-time browser login (human)
  *   bun spikes/minimal-harness/src/gate-03-codex.ts turn-a        # process A: tool turn, writes ledger
  *   bun spikes/minimal-harness/src/gate-03-codex.ts turn-b        # process B: rehydrate, turn 2
@@ -12,9 +12,9 @@
  * Credentials live at ~/.overseer/spikes/minimal-harness (0600). This code never touches ~/.codex.
  */
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
 import { createModels, type Model, type Provider } from "@earendil-works/pi-ai";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -28,6 +28,7 @@ import {
   orphanedToolCalls,
   PHARMACY_FACT,
   recordWire,
+  saysPharmacyCloses,
   SENTINEL_API_KEY,
   SPIKE_TOOLS,
   textOf,
@@ -181,7 +182,8 @@ async function failClosed() {
         c.expectError.test(outcome.error ?? "") &&
         // A failed or missing credential must stop before any model request.
         (c.expectSentinel
-          ? modelRequests.every((r) => r.host === "api.openai.com" && r.carriesSentinel)
+          ? modelRequests.length > 0 &&
+            modelRequests.every((r) => r.host === "api.openai.com" && r.carriesSentinel)
           : modelRequests.length === 0),
     });
   }
@@ -192,8 +194,6 @@ async function failClosed() {
 async function login() {
   const store = new FileCredentialStore(CODEX_CREDENTIALS);
   const models = codexModels(store);
-  const urlFile = join(dirname(CODEX_CREDENTIALS), "login-url.txt");
-  await mkdir(dirname(urlFile), { recursive: true, mode: 0o700 });
   await models.login("openai-codex", "oauth", {
     prompt: async (p) => {
       if (p.type === "select")
@@ -204,10 +204,8 @@ async function login() {
       );
     },
     notify: (event) => {
-      if (event.type === "auth_url") {
-        void writeFile(urlFile, `${event.url}\n`, { mode: 0o600 });
-        console.log(`AUTH_URL ${event.url}`);
-      } else if (event.type === "device_code") {
+      if (event.type === "auth_url") console.log(`AUTH_URL ${event.url}`);
+      else if (event.type === "device_code") {
         console.log(`DEVICE_CODE ${event.userCode} at ${event.verificationUri}`);
       } else console.log(`${event.type}: ${"message" in event ? event.message : ""}`);
     },
@@ -234,6 +232,7 @@ function inspectPayload(body: Payload) {
     (i.tools as Array<{ name: string }>).every((t) => ourTools.has(t.name));
   return {
     hasTopLevelInstructions: "instructions" in body,
+    topLevelTools: ((body.tools ?? []) as unknown[]).length,
     store: body.store,
     developerItems: developerItems.map((i) =>
       isPrompt(i) ? "prompt" : isOurTools(i) ? "tools" : "FOREIGN",
@@ -295,9 +294,6 @@ async function liveTurn(phase: "a" | "b") {
     ).length,
     orphans: orphanedToolCalls(agent.state.messages).length,
   };
-  if (phase === "a") {
-    await writeFile(LEDGER_FILE, JSON.stringify(agent.state.messages), { mode: 0o600 });
-  }
   console.log(JSON.stringify({ gate: `0.3 turn-${phase}`, result }, null, 2));
   const expectedTools = SPIKE_TOOLS.map((t) => t.name)
     .toSorted()
@@ -307,6 +303,7 @@ async function liveTurn(phase: "a" | "b") {
     result.bodies.every(
       (b) =>
         !b.hasTopLevelInstructions &&
+        b.topLevelTools === 0 &&
         b.store === false &&
         b.promptVerbatim &&
         b.foreignDeveloperItems === 0 &&
@@ -337,10 +334,16 @@ async function liveTurn(phase: "a" | "b") {
     responsesOk &&
     onlyExpectedHosts &&
     replayed &&
-    /20[:.h]30|\b8[:.]30|half past eight/i.test(result.reply) &&
+    saysPharmacyCloses(result.reply) &&
     (phase === "b" || tools.includes("lookup_fact"));
   console.log(JSON.stringify({ pure, responsesOk, onlyExpectedHosts, replayed }));
   if (!ok) process.exit(1);
+  // Publish the ledger only for a passing turn A, atomically, so turn B never replays a failure.
+  if (phase === "a") {
+    const temp = `${LEDGER_FILE}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(agent.state.messages), { mode: 0o600 });
+    await rename(temp, LEDGER_FILE);
+  }
 }
 
 const fingerprint = (value: unknown) =>
@@ -410,9 +413,14 @@ async function liveAbort() {
       const agent = codexAgent(models, model);
       agent.state.thinkingLevel = "high";
       let fired = false;
+      let firstSettled = false;
       agent.subscribe((event: AgentEvent) => {
         if (fired) return;
-        if (where === "mid-stream" && event.type === "message_update") {
+        if (
+          where === "mid-stream" &&
+          event.type === "message_update" &&
+          event.assistantMessageEvent.type.endsWith("_delta")
+        ) {
           fired = true;
           agent.abort();
         }
@@ -422,7 +430,9 @@ async function liveAbort() {
           event.toolName === "slow_check"
         ) {
           fired = true;
-          setTimeout(() => agent.abort(), 300);
+          setTimeout(() => {
+            if (!firstSettled) agent.abort();
+          }, 300);
         }
       });
       await agent.prompt(
@@ -430,6 +440,7 @@ async function liveAbort() {
           ? "Where is parcel 42? Use slow_check."
           : "Check the notebook for the pharmacy hours, then tell me a long story about it.",
       );
+      firstSettled = true;
       const afterAbort = agent.state.messages.map((m) =>
         m.role === "assistant" ? `assistant:${m.stopReason}` : m.role,
       );
@@ -488,7 +499,8 @@ export const codexCommands: Record<string, () => Promise<void>> = {
 };
 
 if (import.meta.main) {
-  const run = codexCommands[process.argv[2] ?? ""];
+  const name = process.argv[2] ?? "";
+  const run = Object.hasOwn(codexCommands, name) ? codexCommands[name] : undefined;
   if (!run) {
     console.error(`usage: gate-03-codex.ts ${Object.keys(codexCommands).join("|")}`);
     process.exit(2);

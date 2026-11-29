@@ -61,7 +61,8 @@ const commands: Record<string, () => Promise<void>> = {
   "codex-turn": codexCommands["turn-a"]!,
 };
 
-const run = commands[process.argv[2] ?? ""];
+const name = process.argv[2] ?? "";
+const run = Object.hasOwn(commands, name) ? commands[name] : undefined;
 if (!run) {
   console.error(`usage: overseer-brain-spike ${Object.keys(commands).join("|")}`);
   process.exit(2);
