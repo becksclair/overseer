@@ -114,5 +114,5 @@ if (import.meta.main) {
     });
   }
   console.log(JSON.stringify({ gate: "0.4", summary }, null, 2));
-  if (!summary.some((s) => s.passRate === `${runs}/${runs}`)) process.exit(1);
+  if (!summary.every((s) => s.passRate === `${runs}/${runs}`)) process.exit(1);
 }
