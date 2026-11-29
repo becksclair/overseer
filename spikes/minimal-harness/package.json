@@ -1,0 +1,9 @@
+{
+  "name": "@overseer/spike-minimal-harness",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0"
+  }
+}
