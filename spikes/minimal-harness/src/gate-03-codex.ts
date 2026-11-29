@@ -344,7 +344,14 @@ async function liveTurn(phase: "a" | "b") {
     onlyExpectedHosts &&
     replayed &&
     saysPharmacyCloses(result.reply) &&
-    (phase === "b" || tools.includes("lookup_fact"));
+    (phase === "b" ||
+      agent.state.messages.some(
+        (m) =>
+          m.role === "toolResult" &&
+          m.toolName === "lookup_fact" &&
+          !m.isError &&
+          JSON.stringify(m.content).includes(PHARMACY_FACT),
+      ));
   console.log(
     JSON.stringify({
       pure,
