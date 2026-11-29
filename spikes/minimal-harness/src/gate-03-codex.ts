@@ -268,8 +268,8 @@ async function liveTurn(phase: "a" | "b") {
   try {
     await agent.prompt(
       phase === "a"
-        ? "When does the pharmacy close today? Check the notebook."
-        : "Sorry, I missed that. What closing time did the notebook say?",
+        ? "When does the pharmacy close today? Check the notebook and give the time as it is written there."
+        : "Sorry, I missed that. What closing time did the notebook say? Give it as written there.",
     );
   } finally {
     wire.restore();
@@ -319,6 +319,14 @@ async function liveTurn(phase: "a" | "b") {
   );
   // Process B must answer from the replayed tool output, not a fresh lookup.
   const input = (payloads[0]?.input ?? []) as Array<Record<string, unknown>>;
+  const ledgerHasReasoning = (ledger ?? []).some(
+    (m) =>
+      m.role === "assistant" &&
+      m.content.some((b) => b.type === "thinking" && Boolean(b.thinkingSignature)),
+  );
+  const reasoningReplayed = input.some(
+    (i) => i.type === "reasoning" && typeof i.encrypted_content === "string",
+  );
   const replayed =
     phase === "a" ||
     (tools.length === 0 &&
@@ -326,8 +334,9 @@ async function liveTurn(phase: "a" | "b") {
         (i) =>
           i.type === "function_call_output" && JSON.stringify(i.output).includes(PHARMACY_FACT),
       ) &&
-      (THINKING !== "high" ||
-        input.some((i) => i.type === "reasoning" && typeof i.encrypted_content === "string")));
+      // Signed reasoning in the ledger must go back out signed. Whether the model reasoned at all
+      // is its choice, so the run reports whether this was exercised.
+      (!ledgerHasReasoning || reasoningReplayed));
   const ok =
     stopReason === "stop" &&
     pure &&
@@ -336,7 +345,15 @@ async function liveTurn(phase: "a" | "b") {
     replayed &&
     saysPharmacyCloses(result.reply) &&
     (phase === "b" || tools.includes("lookup_fact"));
-  console.log(JSON.stringify({ pure, responsesOk, onlyExpectedHosts, replayed }));
+  console.log(
+    JSON.stringify({
+      pure,
+      responsesOk,
+      onlyExpectedHosts,
+      replayed,
+      reasoningReplay: phase === "a" ? "n/a" : ledgerHasReasoning ? "tested" : "not exercised",
+    }),
+  );
   if (!ok) process.exit(1);
   // Publish the ledger only for a passing turn A, atomically, so turn B never replays a failure.
   if (phase === "a") {
