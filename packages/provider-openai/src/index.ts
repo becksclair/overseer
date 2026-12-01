@@ -113,6 +113,8 @@ export type FunctionCall = {
    * answer was judged against. A newer offer is not answered by it.
    */
   offerId?: string;
+  /** For a `cancel_operator_task` of the held request: the task she was judged to cancel. */
+  taskId?: string;
   draft?: {
     requestId: string;
     kind: "question" | "approval";
@@ -1395,8 +1397,7 @@ export class OpenAiLiveGateway {
       return true;
     }
     if (intent !== "queue" && intent !== "cancel") return false;
-    // Work that started meanwhile has the turn, as a cancel or an addition, through `route`.
-    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return false;
+    // Her answer applies to what it was judged against, even if that request started meanwhile.
     call.claimed.add(turn);
     for (const id of folded) this.fold(call, id);
     await this.emit(
@@ -1405,7 +1406,11 @@ export class OpenAiLiveGateway {
       delegationId,
       undefined,
       [],
-      offerId,
+      waitingTask?.state === "offered"
+        ? { offerId: waitingTask.offerId }
+        : waitingTask
+          ? { taskId: waitingTask.taskId }
+          : {},
     );
     return true;
   }
@@ -1835,7 +1840,7 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
     instruction?: string,
     folded: string[] = [],
-    offerId?: string,
+    target: Pick<FunctionCall, "offerId" | "taskId"> = {},
   ): Promise<void> {
     const providerCallId = delegationId ?? `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
     if (name === "delegate_to_operator") {
@@ -1850,7 +1855,7 @@ export class OpenAiLiveGateway {
         providerCallId,
         name,
         ...(instruction !== undefined ? { instruction } : {}),
-        ...(offerId !== undefined ? { offerId } : {}),
+        ...target,
       }))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {

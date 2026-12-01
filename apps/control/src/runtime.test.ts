@@ -8869,6 +8869,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Fix the failing build",
+        taskId: expect.any(String),
       });
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
       await Bun.sleep(50);
@@ -8962,6 +8963,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Count the files",
+        taskId: expect.any(String),
       });
 
       // A no judged against a newer offer leaves the request she held alone.
@@ -9041,6 +9043,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Fix the failing build",
+        taskId: expect.any(String),
       });
       await voice.answer("late-yes", "queue_operator_task");
       expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
@@ -9089,6 +9092,7 @@ describe("queueing work while T3 is down", () => {
       expect(runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Fix the failing build",
+        taskId: expect.any(String),
       });
 
       operator.available = true;
@@ -9251,6 +9255,39 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a cancel of the held request she was judged against stops that one, though an older one started", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.answer("yes-2", "queue_operator_task");
+      const judged = voice.runtime.waitingTask("voice-1");
+      expect(judged).toMatchObject({ state: "queued", instruction: "Count the files" });
+
+      // T3 returns while she is judged, and the older held request starts.
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      await voice.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "stop",
+        name: "cancel_operator_task",
+        ...(judged?.state === "queued" ? { taskId: judged.taskId } : {}),
+      });
+      await until(() => voice.dispatches()[3]?.state === "cancelled");
+      expect(voice.dispatches().map(({ instruction, state }) => [instruction, state])).toEqual([
+        ["Fix the failing build", "failed"],
+        ["Fix the failing build", "active"],
+        ["Count the files", "failed"],
+        ["Count the files", "cancelled"],
+      ]);
+      expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("a held request leaves the operator free: a request after T3 returns runs first, then the held one", async () => {
     const voice = await offlineVoiceCall({ recoveryRetryMs: 60_000 });
     try {
@@ -9267,6 +9304,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Fix the failing build",
+        taskId: expect.any(String),
       });
 
       operatorReply(voice.operator, "branch", "You are on main");

@@ -437,7 +437,7 @@ describe("OpenAiLiveGateway", () => {
   test("while nothing runs, a cancel of the held request is passed on", async () => {
     const live = harness({ intent: "cancel" });
     await live.start();
-    live.state.waitingTask = { state: "queued", instruction: "Fix the build" };
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
     live.say("Forget the build thing.");
     await Bun.sleep(120);
     live.say("Actually, drop it.");
@@ -448,6 +448,28 @@ describe("OpenAiLiveGateway", () => {
       ["cancel_operator_task", "item_drop"],
     ]);
   });
+
+  test.each([true, false])(
+    "a cancel of the held request names it, even when it starts while she is judged (delegated: %s)",
+    async (delegated) => {
+      const live = harness({ intent: "cancel" });
+      await live.start();
+      live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-b" };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("Cancel that.");
+      if (delegated) live.delegate("item_cancel");
+      await Bun.sleep(delegated ? 40 : 120);
+      // T3 came back while she was judged, and the held request now runs.
+      live.state.waitingTask = undefined;
+      live.state.activeTask = "Fix the build";
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.calls.map(({ name, taskId }) => [name, taskId])).toEqual([
+        ["cancel_operator_task", "task-b"],
+      ]);
+    },
+  );
 
   test("a request that could not start is offered to be held, and her answer is acknowledged", async () => {
     const live = harness({ intent: "delegate", timing: { workingNudgeMs: [20] } });
@@ -526,7 +548,7 @@ describe("OpenAiLiveGateway", () => {
   test("a compaction keeps the request held until her computer can be reached", async () => {
     const live = harness();
     await live.start();
-    live.state.waitingTask = { state: "queued", instruction: "Fix the build" };
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
     live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
     live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.31 } });
     expect(live.appends("instructions")[0]?.content).toContain(
@@ -1372,7 +1394,10 @@ describe("Decisions judges", () => {
         waitingTask: { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
       }),
     ).toBe("unsure");
-    await classify({ dialogue, waitingTask: { state: "queued", instruction: "Fix the build" } });
+    await classify({
+      dialogue,
+      waitingTask: { state: "queued", instruction: "Fix the build", taskId: "task-1" },
+    });
     await classify({ dialogue });
     const choices = verdict.bodies.map((body) =>
       body.questions[0].choices.map((choice: { value: string }) => choice.value),

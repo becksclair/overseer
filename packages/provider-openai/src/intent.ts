@@ -30,7 +30,7 @@ export type TurnIntent =
  */
 export type WaitingTask =
   | { state: "offered"; instruction: string; offerId: string }
-  | { state: "queued"; instruction: string };
+  | { state: "queued"; instruction: string; taskId: string };
 
 export type TurnIntentRequest = {
   /** Recent turns, oldest first, ending with the turn being judged. */

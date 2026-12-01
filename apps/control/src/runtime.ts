@@ -3737,8 +3737,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         return;
       }
+      // A cancel of the held request names it: it may have started, or another held one may run.
       const task =
-        active?.sessionId === call.voiceSessionId ? active : queuedTask(call.voiceSessionId);
+        active?.sessionId === call.voiceSessionId &&
+        (call.taskId ?? active.taskId) === active.taskId
+          ? active
+          : queuedTask(call.voiceSessionId, call.taskId);
       if (!task) throw new Error("No matching active task to cancel");
       await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
@@ -3821,7 +3825,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           offerId: connection.offer.id,
         };
       const held = queuedTask(sessionId);
-      return held ? { state: "queued", instruction: held.instruction } : undefined;
+      return held
+        ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
+        : undefined;
     },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
