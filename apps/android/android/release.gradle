@@ -20,28 +20,17 @@ def releaseIdentityOutput = providers.exec {
 ext.releaseIdentity = releaseIdentityOutput.map { output ->
     new JsonSlurper().parseText(output.trim())
 }
-// Same rules as scripts/release-config.ts. The pattern also keeps the value safe in a Java literal.
-def updatesOriginPattern = ~/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~%-]+)*$/
-// The JVM's user.home ignores $HOME on macOS, so read HOME first like the release scripts do.
-def releaseEnvFile = providers.environmentVariable('HOME')
-    .orElse(providers.systemProperty('user.home'))
-    .map { new File(it, '.overseer/release.env') }
-def releaseEnvOrigin = providers.fileContents(layout.file(releaseEnvFile)).asText.map { text ->
-    def line = text.readLines().reverse().find { it ==~ /\s*OVERSEER_UPDATES_ORIGIN\s*=.*/ }
-    line?.substring(line.indexOf('=') + 1)?.trim()?.replaceAll(/^(["'])(.*)\1$/, '$2')
+// scripts/release-config.ts is the only parser and validator of ~/.overseer/release.env.
+def releaseOriginLookup = providers.exec {
+    workingDir repositoryRoot
+    commandLine('bun', 'run', 'scripts/release-config.ts', 'OVERSEER_UPDATES_ORIGIN')
+    ignoreExitValue = true
 }
-ext.releaseUpdatesOrigin = providers.environmentVariable('OVERSEER_UPDATES_ORIGIN')
-    .filter { !it.isEmpty() }
-    .orElse(releaseEnvOrigin)
-    .orElse('')
-    .map { raw ->
-        def origin = raw.trim().replaceAll(/\/+$/, '')
-        if (!origin)
-            throw new GradleException("OVERSEER_UPDATES_ORIGIN is required for release builds: set it in ${releaseEnvFile.get()} or the environment")
-        if (!(origin ==~ updatesOriginPattern))
-            throw new GradleException("OVERSEER_UPDATES_ORIGIN in ${releaseEnvFile.get()} or the environment is invalid")
-        origin
-    }
+ext.releaseUpdatesOrigin = releaseOriginLookup.result.map { result ->
+    if (result.exitValue != 0)
+        throw new GradleException(releaseOriginLookup.standardError.asText.get().trim())
+    releaseOriginLookup.standardOutput.asText.get().trim()
+}
 def releaseTaskRequested = gradle.startParameter.taskNames.any { requested ->
     def taskName = requested.tokenize(':').last().toLowerCase()
     taskName.contains('release') || taskName in ['assemble', 'build', 'bundle']

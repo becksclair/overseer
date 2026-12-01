@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 
-// The Android build applies the same origin pattern; see apps/android/android/release.gradle.
+// The Android release build reads the origin through this file; see apps/android/android/release.gradle.
 const RULES = {
   OVERSEER_UPDATES_ORIGIN: /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~%-]+)*$/,
   OVERSEER_UPDATES_SSH_HOST: /^[A-Za-z0-9][A-Za-z0-9._-]*$/,
@@ -40,4 +40,19 @@ export function readReleaseConfig<K extends ReleaseKey>(...keys: K[]): Record<K,
     config[key] = value;
   }
   return config;
+}
+
+// The Android release build reads its origin through this, so both builds share one parser.
+if (import.meta.main) {
+  const key = process.argv[2] as ReleaseKey;
+  if (!Object.hasOwn(RULES, key)) {
+    console.error(`usage: bun scripts/release-config.ts <${Object.keys(RULES).join("|")}>`);
+    process.exit(2);
+  }
+  try {
+    console.log(readReleaseConfig(key)[key]);
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(1);
+  }
 }
