@@ -1629,6 +1629,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Only an accepted abort reports an idle turn.
       if (result.kind !== "accepted") idleAborts.delete(idleAbort);
       abortsInFlight.delete(task.taskId);
+      // A held task waits for it: its run would be on the thread this interrupt is for.
+      drainSoon();
     }
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
@@ -3154,7 +3156,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * any other: a claim that cannot reach the thread sends nothing and queues the task again.
    */
   async function drainQueue(): Promise<void> {
-    if (closing || draining || active || operatorSettling) return;
+    if (closing || draining || active || operatorSettling || abortsInFlight.size) return;
     if (ledger.queuedTaskDispatches().length === 0) return;
     draining = true;
     try {
@@ -3173,7 +3175,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     queueRetry = undefined;
     const next = ledger.queuedTaskDispatches()[0];
     // The claim refuses it if another task took the operator or a Cancel ended it meanwhile.
-    if (next && !active && !operatorSettling) await dispatchPending(next);
+    if (next && !active && !operatorSettling && !abortsInFlight.size) await dispatchPending(next);
   }
 
   /** Asks T3 again after the backoff, doubling it up to 30 s while T3 does not answer. */

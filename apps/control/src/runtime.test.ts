@@ -9597,6 +9597,50 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request cancelled while its send is refused holds the next one until its interrupt is answered", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.answer("yes-2", "queue_operator_task");
+      const sending = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const interrupting = Promise.withResolvers<void>();
+      const answered = Promise.withResolvers<void>();
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      voice.operator.dispatch = async (action) => {
+        if (action.kind === "prompt" && action.text === "Fix the failing build") {
+          sending.resolve();
+          await refused.promise;
+          return unreachable(action.commandId);
+        }
+        if (action.kind === "abort") {
+          interrupting.resolve();
+          await answered.promise;
+        }
+        return dispatch(action);
+      };
+
+      voice.operator.available = true;
+      await sending.promise;
+      // Her Cancel waits on the interrupt it sent.
+      const stopping = voice.call("stop", "cancel_operator_task");
+      await interrupting.promise;
+      refused.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+      await Bun.sleep(100);
+      expect(voice.prompts()).toEqual([]);
+
+      answered.resolve();
+      await stopping;
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Count the files"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
     const operator = new SwitchableOperator();
     const manager = new SwitchableManager(operator);
