@@ -9007,7 +9007,10 @@ describe("queueing work while T3 is down", () => {
       await Bun.sleep(20);
       // The acknowledgment cannot reach the call, but the request was already stored.
       voice.openAiRealtime.connected = false;
-      await expect(voice.answer("yes", "queue_operator_task")).rejects.toThrow();
+      const sent = voice.answer("yes", "queue_operator_task");
+      // The call is told later that it was held, never that it was not.
+      await expect(sent).rejects.toBeInstanceOf(AcknowledgementFailed);
+      await expect(sent).rejects.toMatchObject({ status: "queued" });
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
       await until(() => voice.manager.probes > 0);
 

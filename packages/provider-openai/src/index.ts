@@ -91,12 +91,12 @@ type SocketFactory = (
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 /**
- * Thrown by `onFunctionCall` when her words reached the work but the call could not be told so.
- * The call is then not told that they did not.
+ * Thrown by `onFunctionCall` when her words took effect but the call could not be told so. The
+ * call is told once it can be, and never that they did not.
  */
 export class AcknowledgementFailed extends Error {
   constructor(
-    readonly status: "steered" | "answered",
+    readonly status: "steered" | "answered" | "queued",
     options?: ErrorOptions,
   ) {
     super(`The ${status} acknowledgement did not reach the call`, options);
@@ -473,10 +473,12 @@ const WAITING_STATE = {
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
 const OFFER_UNCLEAR =
   "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.";
-/** What the voice model is told once her words reached the running work. */
+/** What the voice model is told once her words took effect. */
 const ACKNOWLEDGED = {
   steered: "Her addition was passed on to the running work.",
   answered: "Her answer was passed on and the work is going on.",
+  queued:
+    "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
 } as const;
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
@@ -2190,11 +2192,7 @@ export class OpenAiLiveGateway {
         "commentary",
         "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
       );
-    } else if (output.status === "queued")
-      deliver(
-        "commentary",
-        "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
-      );
+    } else if (output.status === "queued") deliver("commentary", ACKNOWLEDGED.queued);
     else if (output.status === "not_queued")
       deliver("thinking", "Nothing was set aside to do later. Do not say it was.");
     else if (output.status === "cancellation_requested")

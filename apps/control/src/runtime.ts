@@ -3753,12 +3753,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         endOffer(connection);
         commitQueued(call, connection.connectionEpoch, offer.id);
       }
-      await options.openAiRealtime!.sendFunctionOutput({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        providerCallId: call.providerCallId,
-        output: { status: offer ? "queued" : "not_queued" },
-      });
+      const tell = () =>
+        options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status: offer ? "queued" : "not_queued" },
+        });
+      await (offer ? delivered("queued", tell) : tell());
       return;
     }
     if (call.name === "cancel_operator_task") {

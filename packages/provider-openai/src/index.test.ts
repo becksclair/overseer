@@ -477,6 +477,34 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
+  test("a yes that was held is told once the sideband is back, though its acknowledgement failed", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    live.state.callError = new AcknowledgementFailed("queued");
+    const judged = Promise.withResolvers<void>();
+    live.state.classifyGate = judged.promise;
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    live.state.stallNextAttach = true;
+    live.socket().onclose();
+    judged.resolve();
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name }) => name)).toEqual(["queue_operator_task"]);
+    expect(live.appends("thinking")).toEqual([]);
+
+    live.socket().onopen();
+    expect(live.appends("commentary")).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      {
+        delegation_id: "item_yes",
+        content:
+          "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+      },
+    ]);
+  });
+
   test("while nothing runs, a cancel of the held request is passed on", async () => {
     const live = harness({ intent: "cancel" });
     await live.start();
