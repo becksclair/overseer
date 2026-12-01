@@ -96,6 +96,19 @@ async function openControlSocket(port: number, token: string): Promise<void> {
   }
 }
 
+/** The token file is renamed into place whole, so it can be read as soon as it exists. */
+async function publishedToken(path: string): Promise<string> {
+  for (const deadline = Date.now() + 5_000; ; await Bun.sleep(50)) {
+    try {
+      return (await readFile(path, "utf8")).trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (Date.now() > deadline)
+        throw new Error("the control token was not published within 5000 ms", { cause: error });
+    }
+  }
+}
+
 async function smoke(mode: string, command: string[]): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), "overseerd-offline-"));
   const port = freePort();
@@ -124,8 +137,8 @@ async function smoke(mode: string, command: string[]): Promise<void> {
     const health = await operatorHealth(port, daemon);
     if (!Bun.deepEquals(health, EXPECTED_HEALTH))
       throw new Error(`/health returned ${JSON.stringify(health)}`);
-    // The daemon publishes its control token under HOME, which is the temporary directory.
-    const token = (await readFile(join(home, ".overseer", `control-token-${port}`), "utf8")).trim();
+    // The daemon publishes its control token under HOME after it starts serving /health.
+    const token = await publishedToken(join(home, ".overseer", `control-token-${port}`));
     await within(5_000, "the control socket", openControlSocket(port, token));
     daemon.kill("SIGTERM");
     const exitCode = await within(10_000, "SIGTERM", daemon.exited);
