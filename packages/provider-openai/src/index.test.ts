@@ -1056,7 +1056,11 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_1");
     await Bun.sleep(40);
     expect(live.appends("commentary")).toMatchObject([
-      { delegation_id: "item_1", content: "That request could not be started." },
+      {
+        delegation_id: "item_1",
+        content:
+          "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
+      },
     ]);
   });
 

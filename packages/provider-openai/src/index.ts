@@ -1863,7 +1863,14 @@ export class OpenAiLiveGateway {
       if (name === "delegate_to_operator") this.endWork(call, providerCallId);
       else if (call.work)
         call.work.folded = call.work.folded.filter((folded) => folded !== providerCallId);
-      this.append(call, "commentary", providerCallId, "That request could not be started.");
+      this.append(
+        call,
+        "commentary",
+        providerCallId,
+        name === "steer_operator"
+          ? "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done."
+          : "That request could not be started.",
+      );
     }
   }
 
