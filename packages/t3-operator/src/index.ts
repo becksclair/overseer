@@ -95,7 +95,13 @@ export type OperatorQuestion = {
 
 export type OperatorResult =
   | { kind: "accepted"; commandId: string; providerMessageId?: string }
-  | { kind: "rejected"; commandId: string; reason: string }
+  | {
+      kind: "rejected";
+      commandId: string;
+      reason: string;
+      /** T3 Code did not answer, so it never received the action. */
+      unavailable?: OperatorUnavailableReason;
+    }
   | { kind: "indeterminate"; commandId: string; reason: string };
 
 export type OperatorEvent =
@@ -300,6 +306,8 @@ export interface OperatorManagerContract {
   readOnlyInspector?(): T3ReadOnlyInspector;
   /** The last known connection state. Never waits for a connection. */
   availability?(): OperatorAvailability;
+  /** Asks T3 Code whether it answers now. Rejects with OperatorUnavailableError when it does not. */
+  probe?(): Promise<void>;
 }
 
 const TRANSCRIPT_TAIL_WARNING =
@@ -392,18 +400,28 @@ function reason(error: unknown): string {
 const isAmbiguous = (error: unknown) => error instanceof T3McpError && error.kind === "ambiguous";
 
 function failureResult(commandId: string, error: unknown): OperatorResult {
-  return isAmbiguous(error)
-    ? { kind: "indeterminate", commandId, reason: reason(error) }
-    : { kind: "rejected", commandId, reason: reason(error) };
+  if (isAmbiguous(error)) return { kind: "indeterminate", commandId, reason: reason(error) };
+  const unavailable = operatorUnavailableReason(error);
+  return {
+    kind: "rejected",
+    commandId,
+    reason: reason(error),
+    ...(unavailable ? { unavailable } : {}),
+  };
 }
 
 /** Retry a request that is safe to repeat (it carries T3's idempotency key) after ambiguity. */
 async function retryAmbiguous<T>(request: () => Promise<T>, attempts = 3): Promise<T> {
+  let ambiguous: unknown;
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await request();
     } catch (error) {
+      // A T3 that stopped answering cannot say whether the earlier attempt reached it.
+      if (ambiguous !== undefined && !isAmbiguous(error) && operatorUnavailableReason(error))
+        throw ambiguous;
       if (!isAmbiguous(error) || attempt >= attempts) throw error;
+      ambiguous = error;
       await Bun.sleep(250 * attempt);
     }
   }
@@ -682,7 +700,11 @@ export class T3Operator implements OperatorContract {
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
     const prior = this.#commands.get(action.commandId);
     if (prior) return prior;
-    return this.#remember(await this.#attempt(action));
+    const result = await this.#attempt(action);
+    // T3 never received the prompt, so a held task's next claim may send it.
+    return action.kind === "prompt" && result.kind === "rejected" && result.unavailable
+      ? result
+      : this.#remember(result);
   }
 
   async #attempt(action: OperatorAction): Promise<OperatorResult> {
@@ -1388,6 +1410,11 @@ export class T3OperatorManager implements OperatorManagerContract {
       { projectId: this.projectId, threadId: launched.threadId, model },
       this.#options,
     );
+  }
+
+  /** Reads the operator project, so it throws as any call does while T3 Code does not answer. */
+  async probe(): Promise<void> {
+    await this.#client.call("t3_project_read", { projectId: this.projectId });
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {

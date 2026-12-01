@@ -158,13 +158,13 @@ test("an unavailable skills directory reports the installation failure and allow
 });
 
 /** A local T3 Code stand-in that answers the project and thread reads the operator needs. */
-function t3StandIn(workspaceRoot: string) {
+function t3StandIn(workspaceRoot: string, port = 0) {
   let projectReads = 0;
   let hold: Promise<void> | undefined;
   let refuseProject = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
-    port: 0,
+    port,
     async fetch(request) {
       const { id, method, params } = await request.json();
       if (id === undefined) return new Response(null, { status: 202 });
@@ -186,6 +186,7 @@ function t3StandIn(workspaceRoot: string) {
   });
   return {
     origin: server.url.origin,
+    port: server.port,
     get projectReads() {
       return projectReads;
     },
@@ -337,6 +338,36 @@ test("a settle that cannot connect is reported unless T3 is only unavailable", a
     expect(fixture.errors.map((error) => (error as Error).message)).toEqual([
       expect.stringContaining("project not found"),
     ]);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("a probe asks T3 again once connected, so an outage after connecting is noticed", async () => {
+  const fixture = await lazyFixture();
+  let t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    await fixture.writeCredential(t3.origin);
+    await fixture.manager.probe();
+    expect(fixture.manager.availability()).toEqual({ status: "available" });
+    await fixture.manager.probe();
+    expect(t3.projectReads).toBe(2);
+
+    const port = t3.port;
+    t3.stop();
+    const error = await fixture.manager.probe().catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(OperatorUnavailableError);
+    expect((error as OperatorUnavailableError).reason).toBe("unreachable");
+    expect(fixture.manager.availability()).toEqual({
+      status: "unavailable",
+      reason: "unreachable",
+    });
+
+    t3 = t3StandIn(fixture.workspaceRoot, port);
+    await fixture.manager.probe();
+    expect(fixture.manager.availability()).toEqual({ status: "available" });
+    expect(t3.projectReads).toBe(1);
   } finally {
     t3.stop();
     await fixture.cleanup();

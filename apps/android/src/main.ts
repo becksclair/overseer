@@ -76,7 +76,7 @@ import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { mountOperatorPicker } from "@overseer/ui/operator-picker";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments } from "./composer-attachments.ts";
-import { createChatProjection } from "@overseer/ui/chat-events";
+import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
@@ -414,6 +414,8 @@ let liveSpeaking: LiveSpeakingState | undefined;
 let spokenFarewell: SpokenFarewell | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
+/** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
+const heldTasks = createHeldTasks();
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -836,10 +838,11 @@ function updateComposer() {
     !!activeTaskId ||
     (!!thread.target && !thread.ready);
   const running = !!acceptedTaskId && acceptedTaskId === activeTaskId;
+  const stop = stopTarget();
   sendTaskButton.hidden = running;
   sendTaskButton.disabled = taskInput.disabled || !taskInput.value.trim();
-  cancelButton.hidden = !running;
-  cancelButton.disabled = !running || !thread.ready || stoppingTaskId === activeTaskId;
+  cancelButton.hidden = !stop;
+  cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
   operatorPicker.setSession(
     thread.ready ? thread.identity?.sessionId : undefined,
@@ -847,6 +850,12 @@ function updateComposer() {
   );
   pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
   if (!enrolled || activeTaskId || lifecycleBusy) composerAttachments.close();
+}
+/** The task Stop cancels: the running one, otherwise the newest held request. */
+function stopTarget() {
+  return heldTasks.stopTarget(
+    acceptedTaskId && acceptedTaskId === activeTaskId ? activeTaskId : undefined,
+  );
 }
 function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
   document.documentElement.dataset.activity = value;
@@ -1316,6 +1325,7 @@ function sendCommand(
 }
 
 function clearTask(taskId?: string) {
+  if (!taskId) heldTasks.clear();
   if (taskId && activeTaskId !== taskId) return;
   if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   activeTaskId = undefined;
@@ -1408,13 +1418,18 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   for (const row of chatProjection.rows(event)) chatTimeline.append(row);
+  const started = heldTasks.apply(event);
+  if (started) {
+    acceptedTaskId = activeTaskId = started;
+    updateComposer();
+  }
   switch (event.type) {
     case "UserTurnFinal":
       if (!replay && voiceCall.phase === "active" && event.source === "openai")
         handleVoiceNativeInput(event.payload.text);
       return;
     case "TaskAccepted":
-      acceptedTaskId = activeTaskId = event.taskId;
+      if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;
       updateComposer();
       break;
     case "TaskQuestion":
@@ -1425,6 +1440,8 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     case "TaskFailed":
     case "TaskCancelled":
       clearTask(event.taskId);
+      // A held request that ended leaves Stop to the next one.
+      updateComposer();
       break;
     default:
       return;
@@ -3044,8 +3061,8 @@ interruptButton.addEventListener("click", () => {
   }
 });
 cancelButton.addEventListener("click", () => {
-  if (cancelButton.disabled || !activeTaskId) return;
-  const taskId = activeTaskId;
+  const taskId = stopTarget();
+  if (cancelButton.disabled || !taskId) return;
   stoppingTaskId = taskId;
   updateComposer();
   void sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId).catch((error) => {

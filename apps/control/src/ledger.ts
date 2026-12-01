@@ -105,7 +105,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 31;
+const SCHEMA_VERSION = 32;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -171,7 +171,7 @@ export type EventDraft = Event & {
 
 export type CommandOutcome = {
   status: "accepted" | "succeeded" | "failed" | "indeterminate";
-  taskState?: "pending";
+  taskState?: "pending" | "queued";
   eventRefs: Array<{ sessionId: string; sequence: number; eventId: string }>;
   deletionEvents?: EventEnvelope[];
   deletion?: {
@@ -443,6 +443,7 @@ type TaskDispatchRow = {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  queued_at: string | null;
 };
 
 export type OperatorActionState =
@@ -473,6 +474,8 @@ type OperatorActionRow = {
 };
 
 export type TaskDispatchState =
+  /** Held, by her choice, until T3 Code answers; it does not take the one-task slot. */
+  | "queued"
   | "pending"
   | "dispatching"
   | "active"
@@ -494,6 +497,8 @@ export type TaskDispatch = {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+  /** When she chose to hold it until T3 Code answers. A claim of it that sent nothing waits again. */
+  queuedAt?: string;
 };
 
 export type DelegationInput = {
@@ -985,6 +990,58 @@ export class Ledger {
         `);
       });
     if (version < 31) this.migrateLazyOperatorThreads();
+    if (version < 32) this.migrateQueuedTaskDispatches();
+  }
+
+  /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
+  private migrateQueuedTaskDispatches(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        CREATE TABLE task_dispatches_v32 (
+          command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+          instruction TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('queued','pending','dispatching','active','indeterminate','completed','failed','cancelled')),
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          transcript_tail_json TEXT
+            CHECK (transcript_tail_json IS NULL OR json_valid(transcript_tail_json)),
+          queued_at TEXT,
+          CHECK (state <> 'queued' OR queued_at IS NOT NULL)
+        ) STRICT;
+        INSERT INTO task_dispatches_v32 (
+          command_id, session_id, task_id, connection_epoch, instruction, state, last_error,
+          created_at, updated_at, completed_at, transcript_tail_json
+        )
+        SELECT command_id, session_id, task_id, connection_epoch, instruction, state, last_error,
+               created_at, updated_at, completed_at, transcript_tail_json
+        FROM task_dispatches;
+        DROP TABLE task_dispatches;
+        ALTER TABLE task_dispatches_v32 RENAME TO task_dispatches;
+        CREATE UNIQUE INDEX task_dispatches_one_nonterminal
+          ON task_dispatches ((1))
+          WHERE state IN ('pending','dispatching','active','indeterminate');
+        CREATE INDEX task_dispatches_session ON task_dispatches(session_id);
+      `);
+      // A held task can be cancelled while another session's cancelled turn settles, so the
+      // newest cancelled row no longer names the settling session.
+      const columns = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(operator_runtime_state)")
+        .all();
+      if (!columns.some((column) => column.name === "settling_session_id"))
+        this.database.exec(`
+          ALTER TABLE operator_runtime_state ADD COLUMN settling_session_id TEXT;
+          UPDATE operator_runtime_state SET settling_session_id = (
+            SELECT session_id FROM task_dispatches WHERE state = 'cancelled'
+            ORDER BY updated_at DESC, command_id DESC LIMIT 1
+          ) WHERE settling = 1;
+        `);
+      this.database.exec("PRAGMA user_version = 32");
+    });
   }
 
   /** A generation's thread columns stay null until its first use creates the thread. */
@@ -2046,23 +2103,23 @@ export class Ledger {
     );
   }
 
-  setOperatorSettling(settling: boolean): void {
+  /** The session whose cancelled turn the operator is settling, or undefined once it settled. */
+  setOperatorSettling(sessionId: string | undefined): void {
     this.database
-      .query("UPDATE operator_runtime_state SET settling = ? WHERE singleton = 1")
-      .run(settling ? 1 : 0);
+      .query(
+        "UPDATE operator_runtime_state SET settling = ?, settling_session_id = ? WHERE singleton = 1",
+      )
+      .run(sessionId === undefined ? 0 : 1, sessionId ?? null);
   }
 
   operatorSettlingSessionId(): string | undefined {
-    if (!this.operatorSettling()) return undefined;
-    return this.database
-      .query<{ session_id: string }, []>(`
-        SELECT session_id
-        FROM task_dispatches
-        WHERE state = 'cancelled'
-        ORDER BY updated_at DESC, command_id DESC
-        LIMIT 1
-      `)
-      .get()?.session_id;
+    return (
+      this.database
+        .query<{ settling_session_id: string | null }, []>(
+          "SELECT settling_session_id FROM operator_runtime_state WHERE singleton = 1 AND settling = 1",
+        )
+        .get()?.settling_session_id ?? undefined
+    );
   }
 
   assertCurrentConnection(sessionId: string, provider: Provider, connectionEpoch: number): void {
@@ -2514,7 +2571,7 @@ export class Ledger {
         .query<{ found: number }, Array<string>>(`${visibleCte}
         SELECT 1 AS found FROM (
           SELECT session_id FROM task_dispatches
-            WHERE state IN ('pending','dispatching','active','indeterminate')
+            WHERE state IN ('queued','pending','dispatching','active','indeterminate')
           UNION SELECT session_id FROM operator_actions
             WHERE state IN ('pending','dispatching','indeterminate')
           UNION SELECT session_id FROM delegation_steers
@@ -2671,7 +2728,7 @@ export class Ledger {
       this.database
         .query<{ session_id: string }, string[]>(`
           SELECT session_id FROM task_dispatches
-            WHERE state IN ('pending','dispatching','active','indeterminate') AND session_id IN (${placeholders})
+            WHERE state IN ('queued','pending','dispatching','active','indeterminate') AND session_id IN (${placeholders})
           UNION SELECT session_id FROM operator_actions
             WHERE state IN ('pending','dispatching','indeterminate') AND session_id IN (${placeholders})
           UNION SELECT session_id FROM delegation_steers
@@ -3371,8 +3428,17 @@ export class Ledger {
     publish?: (event: EventEnvelope) => void,
     finalDelegation?: DelegationInput,
     actorId?: string,
+    /**
+     * A TaskSteer she chose to hold until T3 Code answers, with the transcript tail frozen when she
+     * first asked for it.
+     */
+    {
+      queued = false,
+      transcriptTail: frozenTail,
+    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
+    if (queued && command.type !== "TaskSteer") throw new Error("Only a task can be queued");
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
     const hash = commandHash(command);
     const committed = this.transaction(() => {
@@ -3405,12 +3471,13 @@ export class Ledger {
         );
       }
       const transcriptTail =
-        command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+        frozenTail ??
+        (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
             )
-          : undefined;
+          : undefined);
 
       const taskAttachments =
         command.type === "TaskSteer"
@@ -3450,7 +3517,9 @@ export class Ledger {
 
       const outcome: CommandOutcome = {
         status: command.type === "TaskSteer" ? "accepted" : "succeeded",
-        ...(command.type === "TaskSteer" ? { taskState: "pending" as const } : {}),
+        ...(command.type === "TaskSteer"
+          ? { taskState: queued ? ("queued" as const) : ("pending" as const) }
+          : {}),
         eventRefs: events.map((event) => ({
           sessionId: event.sessionId,
           sequence: event.sequence,
@@ -3490,8 +3559,8 @@ export class Ledger {
           .query(`
           INSERT INTO task_dispatches
             (command_id, session_id, task_id, connection_epoch, instruction,
-             transcript_tail_json, state, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+             transcript_tail_json, state, created_at, updated_at, queued_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
           .run(
             command.commandId,
@@ -3500,8 +3569,10 @@ export class Ledger {
             command.connectionEpoch,
             command.payload.instruction,
             transcriptTail ? JSON.stringify(transcriptTail) : null,
+            queued ? "queued" : "pending",
             completedAt,
             completedAt,
+            queued ? completedAt : null,
           );
         if (finalDelegation) {
           if (
@@ -3729,29 +3800,56 @@ export class Ledger {
 
   recoverTaskDispatches(): TaskDispatch[] {
     // A generation's thread is bound before anything is sent to it, and Reset waits for the
-    // dispatch to end, so a claim whose generation still has no thread was never sent.
+    // dispatch to end, so a claim whose generation still has no thread was never sent. One she
+    // chose to hold until T3 answers waits again; any other fails.
     const unsent = this.database
-      .query<{ command_id: string }, []>(`
-        SELECT d.command_id FROM task_dispatches d
+      .query<{ command_id: string; queued_at: string | null }, []>(`
+        SELECT d.command_id, d.queued_at FROM task_dispatches d
         JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
         WHERE d.state = 'dispatching' AND b.opencode_session_id IS NULL
       `)
       .all();
-    for (const { command_id } of unsent)
+    for (const { command_id, queued_at } of unsent)
+      if (queued_at !== null) this.requeueTaskDispatch(command_id);
+      else
+        this.appendTaskEvent(
+          command_id,
+          {
+            eventId: `dispatch-failed:${command_id}`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskFailed",
+            payload: {
+              code: "operator_unavailable",
+              message: "Overseer stopped before the task was sent",
+              retryable: true,
+            },
+          },
+          "failed",
+        );
+    // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
+    // task that was never sent is ended here, before startup can send it. The same append
+    // completes the Cancel.
+    const cancelled = this.database
+      .query<{ command_id: string; action_id: string }, []>(`
+        SELECT d.command_id, MIN(a.command_id) AS action_id FROM task_dispatches d
+        JOIN operator_actions a ON a.session_id = d.session_id AND a.task_id = d.task_id
+        WHERE d.state IN ('pending','queued') AND a.kind = 'abort'
+          AND a.state IN ('pending','dispatching','indeterminate')
+        GROUP BY d.command_id
+      `)
+      .all();
+    for (const { command_id, action_id } of cancelled)
       this.appendTaskEvent(
         command_id,
         {
-          eventId: `dispatch-failed:${command_id}`,
+          eventId: `cancelled:${action_id}`,
           source: "operator",
           ingestionPolicy: "eligible",
-          type: "TaskFailed",
-          payload: {
-            code: "operator_unavailable",
-            message: "Overseer stopped before the task was sent",
-            retryable: true,
-          },
+          type: "TaskCancelled",
+          payload: {},
         },
-        "failed",
+        "cancelled",
       );
     return this.transaction(() => {
       const interrupted = this.database
@@ -3771,6 +3869,8 @@ export class Ledger {
             type: "TaskProgress",
             payload: {
               message: "Operator dispatch is indeterminate and requires reconciliation",
+              // A held task T3 may have now holds the operator.
+              ...(dispatch.queuedAt ? { started: true as const } : {}),
             },
           },
           dispatch.commandId,
@@ -3790,17 +3890,49 @@ export class Ledger {
     return this.taskDispatch(commandId);
   }
 
+  /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();
     return this.transaction(() => {
       const row = this.database
         .query<TaskDispatchRow, [string, string]>(`
           UPDATE task_dispatches SET state = 'dispatching', updated_at = ?
-          WHERE command_id = ? AND state = 'pending' RETURNING *
+          WHERE command_id = ? AND (
+            state = 'pending' OR (
+              state = 'queued' AND NOT EXISTS (
+                SELECT 1 FROM task_dispatches held
+                WHERE held.state IN ('pending','dispatching','active','indeterminate')
+              )
+            )
+          ) RETURNING *
         `)
         .get(now, commandId);
       return row ? this.mapDispatch(row) : null;
     });
+  }
+
+  /** A claim of a queued task that sent nothing waits in the queue again. */
+  requeueTaskDispatch(commandId: string): TaskDispatch {
+    return this.transaction(() => {
+      const row = this.database
+        .query<TaskDispatchRow, [string, string]>(`
+          UPDATE task_dispatches SET state = 'queued', updated_at = ?
+          WHERE command_id = ? AND state = 'dispatching' AND queued_at IS NOT NULL RETURNING *
+        `)
+        .get(new Date().toISOString(), commandId);
+      if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
+      return this.mapDispatch(row);
+    });
+  }
+
+  /** The queued tasks, oldest first: the order they are sent in once T3 answers. */
+  queuedTaskDispatches(): TaskDispatch[] {
+    return this.database
+      .query<TaskDispatchRow, []>(
+        "SELECT * FROM task_dispatches WHERE state = 'queued' ORDER BY queued_at, rowid",
+      )
+      .all()
+      .map((row) => this.mapDispatch(row));
   }
 
   recoverOperatorActions(): DurableOperatorAction[] {
@@ -6031,7 +6163,15 @@ export class Ledger {
           .get(sessionId, ...states) !== null
       );
     };
-    if (outstanding("task_dispatches", ["pending", "dispatching", "active", "indeterminate"]))
+    if (
+      outstanding("task_dispatches", [
+        "queued",
+        "pending",
+        "dispatching",
+        "active",
+        "indeterminate",
+      ])
+    )
       throw new Error(`${action} is blocked by outstanding operator work`);
     if (outstanding("operator_actions", ["pending", "dispatching", "indeterminate"]))
       throw new Error(`${action} is blocked by an outstanding operator action`);
@@ -6170,6 +6310,7 @@ export class Ledger {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+      ...(row.queued_at ? { queuedAt: row.queued_at } : {}),
     };
   }
 

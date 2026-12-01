@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AcknowledgementFailed,
   createAnswerPicker,
   createDecisionsClassifier,
   createReplyJudge,
@@ -10,6 +11,7 @@ import {
   type LiveTurn,
   type Register,
   type TurnIntent,
+  type WaitingTask,
 } from "./index.ts";
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
@@ -54,11 +56,15 @@ function harness(
   const turns: LiveTurn[] = [];
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
-  const classified: Array<{ activeTask?: string; last: string }> = [];
+  const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
+  const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
+    waitingTask?: WaitingTask;
     intent: TurnIntent;
     failCalls?: boolean;
+    /** Calls reach the runtime, then throw this. */
+    callError?: unknown;
     /** Calls wait for this before they return, like a task start that takes a while. */
     callGate?: Promise<void>;
     /** Judgements wait for this before they return. */
@@ -99,13 +105,20 @@ function harness(
       if (state.failCalls) throw new Error("rejected");
       calls.push(call);
       await state.callGate;
+      if (state.callError) throw state.callError;
     },
     onTurn: (turn) => turns.push(turn),
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    classify: async ({ dialogue, activeTask }) => {
-      classified.push({ ...(activeTask ? { activeTask } : {}), last: dialogue.at(-1)!.text });
+    waitingTask: () => state.waitingTask,
+    offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
+    classify: async ({ dialogue, activeTask, waitingTask }) => {
+      classified.push({
+        ...(activeTask ? { activeTask } : {}),
+        ...(waitingTask ? { waitingTask } : {}),
+        last: dialogue.at(-1)!.text,
+      });
       await state.classifyGate;
       return state.intent;
     },
@@ -133,6 +146,7 @@ function harness(
     errors,
     recordings,
     classified,
+    passedOffers,
     state,
     push,
     socket: () => socket,
@@ -315,6 +329,263 @@ describe("OpenAiLiveGateway", () => {
     });
   });
 
+  test("a yes to holding a request is passed on as consent, whether or not the voice model delegates it", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    live.say("Sure, do that.");
+    await Bun.sleep(120);
+    expect(live.classified.map(({ waitingTask }) => waitingTask)).toEqual([
+      { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
+      { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
+    ]);
+    expect(
+      live.calls.map(({ name, providerCallId, instruction }) => [
+        name,
+        providerCallId,
+        instruction,
+      ]),
+    ).toEqual([
+      ["queue_operator_task", "item_yes", undefined],
+      ["queue_operator_task", expect.stringMatching(/^overseer_/u), undefined],
+    ]);
+    expect(live.calls.map(({ offerId }) => offerId)).toEqual(["offer-1", "offer-1"]);
+    // Nothing started, so the voice model is not told that work did.
+    expect(live.appends("thinking")).toEqual([]);
+  });
+
+  test("a yes judged against one offer is passed on for that offer, though a newer one replaced it", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    const judged = Promise.withResolvers<void>();
+    live.state.classifyGate = judged.promise;
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    // Another request could not start either while her yes was judged.
+    live.state.waitingTask = {
+      state: "offered",
+      instruction: "Count the files",
+      offerId: "offer-2",
+    };
+    judged.resolve();
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, offerId }) => [name, offerId])).toEqual([
+      ["queue_operator_task", "offer-1"],
+    ]);
+  });
+
+  test.each([
+    ["none", true, ["offer-1"]],
+    ["none", false, ["offer-1"]],
+    ["offer", true, ["offer-1"]],
+    ["delegate", false, ["offer-1"]],
+    ["unsure", true, []],
+    ["unsure", false, []],
+    ["queue", true, []],
+    ["cancel", false, []],
+  ] as const)(
+    "a %s turn while the offer is open reports whether she talked past it (delegated: %p)",
+    async (intent, delegated, passed) => {
+      const live = harness({ intent });
+      await live.start();
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Fix the build",
+        offerId: "offer-1",
+      };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("What's the weather like?");
+      if (delegated) live.delegate("item_1");
+      await Bun.sleep(delegated ? 40 : 120);
+      // A newer offer opened while she was judged: only the one she was judged against ends.
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Count the files",
+        offerId: "offer-2",
+      };
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.passedOffers).toEqual([...passed]);
+    },
+  );
+
+  test("an unclear answer to the offer to hold a request starts nothing, and her no is passed on", async () => {
+    const live = harness({ intent: "unsure" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    live.say("Hmm, maybe.");
+    live.delegate("item_maybe");
+    await Bun.sleep(40);
+    expect(live.calls).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      {
+        delegation_id: "item_maybe",
+        content:
+          "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+      },
+    ]);
+
+    live.state.intent = "cancel";
+    live.say("No, leave it.");
+    live.delegate("item_no");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, providerCallId }) => [name, providerCallId])).toEqual([
+      ["cancel_operator_task", "item_no"],
+    ]);
+  });
+
+  test.each([
+    [
+      "unsure",
+      "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+    ],
+    [
+      "none",
+      "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.",
+    ],
+  ] as const)(
+    "while the offer is open, a %s turn starts nothing if the sideband drops while it is judged, and is told once it is back",
+    async (intent, note) => {
+      const live = harness({ intent });
+      await live.start();
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Fix the build",
+        offerId: "offer-1",
+      };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("I don't know, maybe.");
+      live.delegate("item_maybe");
+      await Bun.sleep(40);
+      live.state.stallNextAttach = true;
+      live.socket().onclose();
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.calls).toEqual([]);
+
+      live.socket().onopen();
+      expect(live.appends("thinking")).toMatchObject([
+        { delegation_id: "item_maybe", content: note },
+      ]);
+    },
+  );
+
+  test("a yes that was held is told once the sideband is back, though its acknowledgement failed", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    live.state.callError = new AcknowledgementFailed("queued");
+    const judged = Promise.withResolvers<void>();
+    live.state.classifyGate = judged.promise;
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    live.state.stallNextAttach = true;
+    live.socket().onclose();
+    judged.resolve();
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name }) => name)).toEqual(["queue_operator_task"]);
+    expect(live.appends("thinking")).toEqual([]);
+
+    live.socket().onopen();
+    expect(live.appends("commentary")).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      {
+        delegation_id: "item_yes",
+        content:
+          "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+      },
+    ]);
+  });
+
+  test("while nothing runs, a cancel of the held request is passed on", async () => {
+    const live = harness({ intent: "cancel" });
+    await live.start();
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
+    live.say("Forget the build thing.");
+    await Bun.sleep(120);
+    live.say("Actually, drop it.");
+    live.delegate("item_drop");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, providerCallId }) => [name, providerCallId])).toEqual([
+      ["cancel_operator_task", expect.stringMatching(/^overseer_/u)],
+      ["cancel_operator_task", "item_drop"],
+    ]);
+  });
+
+  test.each([true, false])(
+    "a cancel of the held request names it, even when it starts while she is judged (delegated: %s)",
+    async (delegated) => {
+      const live = harness({ intent: "cancel" });
+      await live.start();
+      live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-b" };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("Cancel that.");
+      if (delegated) live.delegate("item_cancel");
+      await Bun.sleep(delegated ? 40 : 120);
+      // T3 came back while she was judged, and the held request now runs.
+      live.state.waitingTask = undefined;
+      live.state.activeTask = "Fix the build";
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.calls.map(({ name, taskId }) => [name, taskId])).toEqual([
+        ["cancel_operator_task", "task-b"],
+      ]);
+    },
+  );
+
+  test("a request that could not start is offered to be held, and her answer is acknowledged", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [20] } });
+    await live.start();
+    live.say("Fix the build.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "unavailable" },
+    });
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      {
+        delegation_id: "item_1",
+        content:
+          "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+      },
+    ]);
+    // The offer ended the work, so no "still working" nudge follows it.
+    expect(live.appends("thinking")).toEqual([]);
+
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_yes",
+      output: { status: "queued" },
+    });
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_late",
+      output: { status: "not_queued" },
+    });
+    expect(live.appends("commentary")[1]).toMatchObject({
+      content:
+        "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+    });
+    expect(live.appends("thinking")).toMatchObject([
+      { content: "Nothing was set aside to do later. Do not say it was." },
+    ]);
+  });
+
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
     const live = harness();
     await live.start();
@@ -343,6 +614,17 @@ describe("OpenAiLiveGateway", () => {
     expect(reseed?.content).toContain("The branch is main.");
     usage(0.2);
     expect(live.appends("instructions")).toHaveLength(1);
+  });
+
+  test("a compaction keeps the request held until her computer can be reached", async () => {
+    const live = harness();
+    await live.start();
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
+    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
+    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.31 } });
+    expect(live.appends("instructions")[0]?.content).toContain(
+      "No work is in progress. Held until her computer can be reached: Fix the build",
+    );
   });
 
   test("a later compaction's state replaces the earlier one, and a full re-seed fits one append", async () => {
@@ -857,6 +1139,38 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toHaveLength(1);
   });
 
+  test("says so when what she says while work runs could not be passed on to it", async () => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    // Work held from an earlier call runs, and this call cannot add to it.
+    live.state.activeTask = "Fix the build";
+    live.state.failCalls = true;
+    live.say("Also check the release notes.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      {
+        delegation_id: "item_1",
+        content:
+          "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
+      },
+    ]);
+  });
+
+  test("an addition that reached the work is not reported as lost when telling the call so fails", async () => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    live.state.activeTask = "Fix the build";
+    live.state.callError = new AcknowledgementFailed("steered");
+    live.say("Also check the release notes.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      { delegation_id: "item_1", content: "Her addition was passed on to the running work." },
+    ]);
+  });
+
   test("ignores events replayed after a re-attach", async () => {
     const live = harness();
     await live.start();
@@ -1119,6 +1433,11 @@ const answering = (answers: unknown[], status = 200) => {
   return { bodies, fetcher };
 };
 
+/** The description a Decisions request gave the `delegate` choice. */
+const delegate = (body: any) =>
+  body.questions[0].choices.find((choice: { value: string }) => choice.value === "delegate")
+    .description;
+
 /** The classifier's verdict on an addition while work runs, given one Decisions answer. */
 const judgeAddition = (choice: string, confidence: number, probabilities: Record<string, number>) =>
   createDecisionsClassifier({
@@ -1139,6 +1458,51 @@ const judgeAddition = (choice: string, confidence: number, probabilities: Record
   });
 
 describe("Decisions judges", () => {
+  test("a request that could not start adds the choice to hold it, or to drop it once held", async () => {
+    const verdict = answering([
+      {
+        choice: "queue",
+        confidence: 0.6,
+        probabilities: [
+          { value: "queue", probability: 0.6 },
+          { value: "delegate", probability: 0.1 },
+          { value: "none", probability: 0.3 },
+        ],
+      },
+    ]);
+    const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });
+    const dialogue = [{ role: "user" as const, text: "Yeah, go on then." }];
+    // Unsure between holding it and talking, so it is not taken for talk.
+    expect(
+      await classify({
+        dialogue,
+        waitingTask: { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
+      }),
+    ).toBe("unsure");
+    await classify({
+      dialogue,
+      waitingTask: { state: "queued", instruction: "Fix the build", taskId: "task-1" },
+    });
+    await classify({ dialogue });
+    const choices = verdict.bodies.map((body) =>
+      body.questions[0].choices.map((choice: { value: string }) => choice.value),
+    );
+    expect(choices).toEqual([
+      ["delegate", "offer", "none", "queue", "cancel"],
+      ["delegate", "offer", "none", "cancel"],
+      ["delegate", "offer", "none"],
+    ]);
+    // While the offer is open, a yes to it is never also a new request.
+    expect(delegate(verdict.bodies[0])).not.toContain("offer");
+    expect(delegate(verdict.bodies[2])).toContain("accepts the assistant's offer to do it");
+    expect(verdict.bodies[0].input[0].content).toContain(
+      'offered to do it as soon as it can be: "Fix the build"',
+    );
+    expect(verdict.bodies[1].input[0].content).toContain(
+      'waiting to run as soon as her computer can be reached: "Fix the build"',
+    );
+  });
+
   test("a turn that is surely not work is held back even when offer and talk split the vote", async () => {
     const split = answering([
       {

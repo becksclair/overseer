@@ -1,4 +1,5 @@
 import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
+import { AcknowledgementFailed } from "@overseer/provider-openai";
 import type {
   AndroidScreenOffer,
   AnswerPicker,
@@ -6,6 +7,7 @@ import type {
   NarrationJudge,
   ReplyJudge,
   VisualQuestion,
+  WaitingTask,
 } from "@overseer/provider-openai";
 import {
   GEMINI_CONTROL_LIMITS,
@@ -72,6 +74,8 @@ import {
 type ActiveTask = TaskDispatch & {
   /** A prompt for it has been handed to the operator; a `dispatching` claim without it sent nothing. */
   sendStarted?: boolean;
+  /** The Cancel that took the abort path while its send was under way. */
+  cancelledBy?: string;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -398,28 +402,40 @@ function taskId(command: CommandEnvelope): string {
   return command.taskId ?? command.commandId;
 }
 
+/** `queued` when she chose to hold it until T3 Code answers. */
+function taskAccepted(
+  command: Extract<CommandEnvelope, { type: "TaskSteer" }>,
+  queued = false,
+): EventDraft {
+  return {
+    eventId: `accepted:${command.commandId}`,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    taskId: taskId(command),
+    type: "TaskAccepted",
+    payload: {
+      title: command.payload.instruction.slice(0, 120),
+      ...(queued ? { queued: true as const } : {}),
+    },
+  };
+}
+
+/** `queued` says a Cancel's task is held until T3 answers, so it has no operator yet. */
 function decision(
   command: CommandEnvelope,
   active: ActiveTask | undefined,
   operatorSettling: boolean,
+  queued: boolean,
 ): EventDraft[] {
   switch (command.type) {
     case "TaskSteer":
       if (active) throw new Error(`Operator is already handling task ${active.taskId}`);
       if (operatorSettling) throw new Error("Operator is still settling the previous task");
-      return [
-        {
-          eventId: `accepted:${command.commandId}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          taskId: taskId(command),
-          type: "TaskAccepted",
-          payload: { title: command.payload.instruction.slice(0, 120) },
-        },
-      ];
+      return [taskAccepted(command)];
     case "TaskCancel":
     case "ApprovalRespond":
     case "QuestionRespond":
+      if (command.type === "TaskCancel" && queued) return [];
       if (!active) throw new Error("No active operator task");
       if (active.sessionId !== command.sessionId)
         throw new Error(`Task ${active.taskId} belongs to another session`);
@@ -579,6 +595,15 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
   };
 }
 
+/** Tells the call her words reached the work; a failure says they did, though it was not told. */
+async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<void>) {
+  try {
+    await tell();
+  } catch (cause) {
+    throw new AcknowledgementFailed(status, { cause });
+  }
+}
+
 export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
@@ -624,10 +649,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let settlingFor: string | undefined;
   /** The turn the fence waited on has ended, so the next task may have the thread. */
   const settled = () => {
-    ledger.setOperatorSettling(false);
+    ledger.setOperatorSettling(undefined);
     operatorSettling = false;
     settlingFor = undefined;
+    drainSoon();
   };
+  /** The next attempt to send the queued tasks while T3 does not answer, and its backoff. */
+  const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
+  let queueRetry: ReturnType<typeof setTimeout> | undefined;
+  let queueRetryMs = firstQueueRetryMs;
+  let draining = false;
   let coordinatorReportDelivery = Promise.resolve();
   let deferredCoordinatorCompletion:
     | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
@@ -743,8 +774,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     surroundings?: CallSurroundings;
     screen?: AndroidScreenOffer;
     voiceCallId?: string;
+    /**
+     * A request T3 could not take, offered to be held until it answers: open for her next turn, and
+     * one more if she has to be asked again.
+     */
+    offer?: { id: string; instruction: string; userTurns: number };
+    /** Advances whenever an offer ends, so an offer told late does not reopen over a newer turn. */
+    offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const endOffer = (connection: OpenAiConnection) => {
+    connection.offer = undefined;
+    connection.offerRevision = (connection.offerRevision ?? 0) + 1;
+  };
   const closedOpenAiCalls = new Map<
     string,
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
@@ -912,6 +954,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!options.openAiRealtime) return;
+    const offerRevision = openAi.offerRevision;
     try {
       await options.openAiRealtime.waitUntilConnected({
         voiceSessionId: delegation.sessionId,
@@ -928,12 +971,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       delegation.providerCallId,
     );
     if (!claimed) return;
+    // T3 did not answer, so nothing was sent: the call offers to hold the request until it does.
+    const offered =
+      event.type === "TaskFailed" && event.payload.code === "operator_unavailable"
+        ? ledger.taskDispatchForCommand(delegation.commandId)?.instruction
+        : undefined;
     try {
       await options.openAiRealtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
-        output: terminalOutputForVoice(event),
+        output: offered === undefined ? terminalOutputForVoice(event) : { status: "unavailable" },
         responseInstructions: TERMINAL_RESULT_RESPONSE_INSTRUCTIONS,
       });
       ledger.completeDelegationCallback(
@@ -942,6 +990,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerSessionId,
         claimed.providerCallId,
       );
+      if (
+        offered !== undefined &&
+        openAiConnections.get(event.sessionId) === openAi &&
+        openAi.state === "ready" &&
+        openAi.offerRevision === offerRevision
+      )
+        openAi.offer = { id: delegation.commandId, instruction: offered, userTurns: 0 };
     } catch (error) {
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
@@ -959,7 +1014,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
   ) => {
     const committed = ledger.appendTaskEvent(task.commandId, event, terminalState, service.publish);
-    if (terminalState) void deliverTerminalCallback(committed);
+    if (terminalState) {
+      void deliverTerminalCallback(committed);
+      // The operator is free once the caller has let go of the task.
+      drainSoon();
+    }
     return committed;
   };
 
@@ -994,7 +1053,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const afterReset = (sessionId: string) => {
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
-    openAiConnections.get(sessionId)?.screen?.finish();
+    const connection = openAiConnections.get(sessionId);
+    connection?.screen?.finish();
+    // An offer belongs to the conversation Reset left behind.
+    if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
   };
 
@@ -1183,6 +1245,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => active?.commandId === task.commandId;
+
+  /** The session's task with this id if it is held until T3 answers, or its newest held task. */
+  const queuedTask = (sessionId: string, id?: string) =>
+    ledger
+      .queuedTaskDispatches()
+      .findLast((task) => task.sessionId === sessionId && (id === undefined || task.taskId === id));
+
+  const decide = (command: CommandEnvelope) =>
+    decision(
+      command,
+      active,
+      operatorSettling,
+      command.type === "TaskCancel" &&
+        command.taskId !== undefined &&
+        queuedTask(command.sessionId, command.taskId) !== undefined,
+    );
 
   /**
    * Moves the one event subscription to `operator`, whose events were just subscribed, while
@@ -1423,6 +1501,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
+    // T3 that stopped answering after the thread was resolved never received the send either.
+    const unreached =
+      unavailable || (result.kind === "rejected" && result.unavailable !== undefined);
+    // Nothing reached T3, so she was not told it started: a Cancel meanwhile simply ends it.
+    if (unreached && claimed.queuedAt && claimed.cancelledBy)
+      return cancelActive(claimed, claimed.cancelledBy);
+    if (unreached && claimed.queuedAt) {
+      // Nothing was sent, and she chose to wait for T3: the task waits in the queue again.
+      ledger.requeueTaskDispatch(claimed.commandId);
+      active = undefined;
+      retryQueue();
+      return;
+    }
+    // A held task leaves the queue for good once T3 may have it: now it holds the operator.
+    if (claimed.queuedAt && result.kind !== "rejected")
+      append(claimed, {
+        eventId: `started:${claimed.commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        payload: { message: "Sent to T3 Code", started: true },
+      });
     if (result.kind === "accepted") {
       // Events and imports can already be using this object while the send is awaiting its ack.
       Object.assign(
@@ -1454,7 +1554,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "operator",
         ingestionPolicy: "eligible",
         type: "TaskFailed",
-        payload: unavailable
+        payload: unreached
           ? {
               code: "operator_unavailable",
               message: "The operator is unavailable, so the task was not sent",
@@ -1473,6 +1573,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult["kind"] | undefined> => {
     const claimed = ledger.claimOperatorAction(pending.commandId);
     if (!claimed) return;
+    // A held task has no operator yet, so a Cancel ends it here, whenever it was claimed before.
+    const held =
+      claimed.kind === "abort" ? queuedTask(claimed.sessionId, claimed.taskId) : undefined;
+    if (held) {
+      append(
+        held,
+        {
+          eventId: `cancelled:${claimed.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
+      return "accepted";
+    }
     const task = active;
     if (!task || task.sessionId !== claimed.sessionId || task.taskId !== claimed.taskId) {
       ledger.transitionOperatorAction(
@@ -1496,7 +1613,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return "accepted";
     }
     const abort = claimed.kind === "abort";
-    if (abort) abortsInFlight.add(task.taskId);
+    if (abort) {
+      abortsInFlight.add(task.taskId);
+      task.cancelledBy ??= claimed.commandId;
+    }
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;
@@ -1519,6 +1639,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Only an accepted abort reports an idle turn.
       if (result.kind !== "accepted") idleAborts.delete(idleAbort);
       abortsInFlight.delete(task.taskId);
+      // A held task waits for it: its run would be on the thread this interrupt is for.
+      drainSoon();
     }
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
@@ -1561,7 +1683,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (claimed.kind === "abort") {
       failuresDuringAbort.delete(task.taskId);
-      ledger.setOperatorSettling(true);
+      ledger.setOperatorSettling(task.sessionId);
       operatorSettling = true;
       settlingFor = task.commandId;
       cancelActive(task, claimed.commandId);
@@ -1681,16 +1803,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // The operator is answering more now, so a finished round's replies are parts again.
     if (active === task) task.finishing = false;
     if (!acknowledge || !options.openAiRealtime) return;
-    await options.openAiRealtime.waitUntilConnected({
-      voiceSessionId: claimed.sessionId,
-      providerSessionId: claimed.providerSessionId,
-    });
-    await options.openAiRealtime.sendFunctionOutput({
-      voiceSessionId: claimed.sessionId,
-      providerSessionId: claimed.providerSessionId,
-      providerCallId: claimed.providerCallId,
-      output: { status: "steered" },
-      createResponse: false,
+    const realtime = options.openAiRealtime;
+    await delivered("steered", async () => {
+      await realtime.waitUntilConnected({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+      });
+      await realtime.sendFunctionOutput({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+        providerCallId: claimed.providerCallId,
+        output: { status: "steered" },
+        createResponse: false,
+      });
     });
   };
 
@@ -1921,11 +2046,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
       };
-      ledger.commitCommand(
-        command,
-        (value) => decision(value, active, operatorSettling),
-        service.publish,
-      );
+      ledger.commitCommand(command, decide, service.publish);
       const pending = ledger.pendingOperatorAction(commandId);
       if (!pending) throw new Error(`Missing operator action ${commandId}`);
       await dispatchControl(pending);
@@ -1959,19 +2080,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       type: "TaskSteer",
       payload: { instruction: message.arguments.instruction },
     };
-    ledger.commitCommand(
-      command,
-      (value) => decision(value, active, operatorSettling),
-      service.publish,
-      {
-        delegationId,
-        sessionId: input.sessionId,
-        taskId: delegatedTaskId,
-        commandId,
-        providerSessionId: message.logicalCallId,
-        providerCallId: message.providerCallId,
-      },
-    );
+    ledger.commitCommand(command, decide, service.publish, {
+      delegationId,
+      sessionId: input.sessionId,
+      taskId: delegatedTaskId,
+      commandId,
+      providerSessionId: message.logicalCallId,
+      providerCallId: message.providerCallId,
+    });
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     await dispatchPending(pending);
@@ -2128,13 +2244,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           attachmentIds: [attachment.id],
         },
       };
-      ledger.commitCommand(
-        command,
-        (value) => decision(value, active, operatorSettling),
-        service.publish,
-        undefined,
-        input.clientId,
-      );
+      ledger.commitCommand(command, decide, service.publish, undefined, input.clientId);
     } catch (error) {
       // Otherwise the promoted snapshot stays unbound on disk until the next startup sweep.
       await service.attachments
@@ -2432,7 +2542,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             };
           }
         : undefined,
-      decide: (command) => decision(command, active, operatorSettling),
+      decide,
       onSession: (session) => {
         if (session.provider === "openai") {
           const intent = androidCallIntents.get(session.sessionId);
@@ -3053,8 +3163,53 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovery.retry.unref?.();
   };
 
+  /**
+   * Sends the oldest queued task once T3 answers and nothing holds the operator. It asks T3
+   * first, since the last connection's state says nothing about now, and then claims the task as
+   * any other: a claim that cannot reach the thread sends nothing and queues the task again.
+   */
+  async function drainQueue(): Promise<void> {
+    if (closing || draining || active || operatorSettling || abortsInFlight.size) return;
+    if (ledger.queuedTaskDispatches().length === 0) return;
+    draining = true;
+    try {
+      await options.operators.probe?.();
+    } catch (error) {
+      if (!operatorUnreachable(error)) options.onError?.(error);
+      retryQueue();
+      return;
+    } finally {
+      draining = false;
+    }
+    // An owned ledger is closed once shutdown began.
+    if (closing) return;
+    queueRetryMs = firstQueueRetryMs;
+    clearTimeout(queueRetry);
+    queueRetry = undefined;
+    const next = ledger.queuedTaskDispatches()[0];
+    // The claim refuses it if another task took the operator or a Cancel ended it meanwhile.
+    if (next && !active && !operatorSettling && !abortsInFlight.size) await dispatchPending(next);
+  }
+
+  /** Asks T3 again after the backoff, doubling it up to 30 s while T3 does not answer. */
+  function retryQueue(): void {
+    if (closing || queueRetry) return;
+    queueRetry = setTimeout(() => {
+      queueRetry = undefined;
+      drainQueue().catch((error: unknown) => options.onError?.(error));
+    }, queueRetryMs);
+    queueRetry.unref?.();
+    queueRetryMs = Math.min(queueRetryMs * 2, 30_000);
+  }
+
+  /** Tries the queue once the current caller has let go of the operator. */
+  function drainSoon(): void {
+    setTimeout(() => drainQueue().catch((error: unknown) => options.onError?.(error)), 0);
+  }
+
   if (recovery) retryRecovery(options.recoveryRetryMs ?? 1_000);
   else resumeRecoveredWork();
+  drainSoon();
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
     const terminal = ledger
@@ -3086,11 +3241,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createdAt: new Date().toISOString(),
       ...control,
     } as CommandEnvelope;
-    ledger.commitCommand(
-      command,
-      (value) => decision(value, active, operatorSettling),
-      service.publish,
-    );
+    ledger.commitCommand(command, decide, service.publish);
     const pending = ledger.pendingOperatorAction(commandId);
     if (!pending) throw new Error(`Missing operator action ${commandId}`);
     return dispatchControl(pending);
@@ -3412,6 +3563,61 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       .catch(() => undefined);
   };
 
+  /**
+   * Stores the request she chose to hold until T3 answers, with the conversation it was asked in.
+   * It waits outside the one-task slot.
+   */
+  const commitQueued = (call: FunctionCall, connectionEpoch: number, offeredCommandId: string) => {
+    const offered = ledger.taskDispatchForCommand(offeredCommandId);
+    if (!offered) throw new Error(`Missing task dispatch ${offeredCommandId}`);
+    const delegatedTaskId = crypto.randomUUID();
+    const commandId = crypto.randomUUID();
+    const command = {
+      protocolVersion: 1,
+      sessionId: call.voiceSessionId,
+      provider: "openai",
+      connectionEpoch,
+      eventId: crypto.randomUUID(),
+      commandId,
+      taskId: delegatedTaskId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: offered.instruction },
+    } satisfies CommandEnvelope;
+    ledger.commitCommand(
+      command,
+      () => [
+        taskAccepted(command, true),
+        {
+          eventId: `queued:${commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: delegatedTaskId,
+          type: "TaskProgress",
+          payload: { message: "Waiting for T3 Code to be available" },
+        },
+      ],
+      service.publish,
+      {
+        delegationId: crypto.randomUUID(),
+        sessionId: call.voiceSessionId,
+        taskId: delegatedTaskId,
+        commandId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+      },
+      undefined,
+      {
+        queued: true,
+        ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
+      },
+    );
+    // It is stored now, so it is sent once T3 answers whether or not the call hears it was held.
+    drainSoon();
+  };
+
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
     const connection = assertOpenAiCall(call);
     if (call.name === "prepare_context") {
@@ -3508,12 +3714,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Refused again: the question is gone, so what she said goes to the work as an addition.
         if (!refused || askAgain) {
-          await options.openAiRealtime!.sendFunctionOutput({
-            voiceSessionId: call.voiceSessionId,
-            providerSessionId: call.providerSessionId,
-            providerCallId: call.providerCallId,
-            output: { status: askAgain ? "answer_refused" : "answered" },
-          });
+          const tell = () =>
+            options.openAiRealtime!.sendFunctionOutput({
+              voiceSessionId: call.voiceSessionId,
+              providerSessionId: call.providerSessionId,
+              providerCallId: call.providerCallId,
+              output: { status: askAgain ? "answer_refused" : "answered" },
+            });
+          await (askAgain ? tell() : delivered("answered", tell));
           return;
         }
       }
@@ -3538,10 +3746,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await dispatchSteer(committed.steer, true);
       return;
     }
+    if (call.name === "queue_operator_task") {
+      // Her yes holds the request it was judged against, only while that offer is open.
+      const offer = call.offerId === connection.offer?.id ? connection.offer : undefined;
+      if (offer) {
+        endOffer(connection);
+        commitQueued(call, connection.connectionEpoch, offer.id);
+      }
+      const tell = () =>
+        options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status: offer ? "queued" : "not_queued" },
+        });
+      await (offer ? delivered("queued", tell) : tell());
+      return;
+    }
     if (call.name === "cancel_operator_task") {
-      const task = active;
-      if (!task || task.sessionId !== call.voiceSessionId)
-        throw new Error("No matching active task to cancel");
+      // Her no to an offer ends that offer alone; it does not stop work, held or running.
+      if (call.offerId !== undefined) {
+        if (connection.offer?.id === call.offerId) endOffer(connection);
+        await options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status: "not_queued" },
+        });
+        return;
+      }
+      // A cancel of the held request names it: it may have started, or another held one may run.
+      const task =
+        active?.sessionId === call.voiceSessionId &&
+        (call.taskId ?? active.taskId) === active.taskId
+          ? active
+          : queuedTask(call.voiceSessionId, call.taskId);
+      if (!task) throw new Error("No matching active task to cancel");
       await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
@@ -3555,6 +3795,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!call.instruction) throw new Error("Delegation instruction is missing");
+    // A new request replaces whatever was offered to be held, or is still being offered.
+    endOffer(connection);
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
@@ -3573,19 +3815,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // The operator gets her words plus the recent conversation they refer to.
       payload: { instruction: call.instruction, includeTranscriptTail: true },
     };
-    ledger.commitCommand(
-      command,
-      (value) => decision(value, active, operatorSettling),
-      service.publish,
-      {
-        delegationId,
-        sessionId: call.voiceSessionId,
-        taskId: delegatedTaskId,
-        commandId,
-        providerSessionId: call.providerSessionId,
-        providerCallId: call.providerCallId,
-      },
-    );
+    ledger.commitCommand(command, decide, service.publish, {
+      delegationId,
+      sessionId: call.voiceSessionId,
+      taskId: delegatedTaskId,
+      commandId,
+      providerSessionId: call.providerSessionId,
+      providerCallId: call.providerCallId,
+    });
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // The background goes only to the operator: the task stays her words, which the turn and
@@ -3615,6 +3852,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             .map((question) => question.question)
             .join(" ")})`
         : task.instruction;
+    },
+    /** The request offered to be held until T3 answers, or held already, for a voice session. */
+    waitingTask(sessionId: string): WaitingTask | undefined {
+      const connection = openAiConnections.get(sessionId);
+      if (connection?.state === "ready" && connection.offer)
+        return {
+          state: "offered",
+          instruction: connection.offer.instruction,
+          offerId: connection.offer.id,
+        };
+      // A held request the drain claimed stays cancellable as held until it is running.
+      const held =
+        queuedTask(sessionId) ??
+        (active?.sessionId === sessionId && active.state === "dispatching" && active.queuedAt
+          ? active
+          : undefined);
+      return held
+        ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
+        : undefined;
+    },
+    /** She talked past the offer `offerId`; a report about an offer that already ended does nothing. */
+    offerPassed(sessionId: string, offerId: string) {
+      const connection = openAiConnections.get(sessionId);
+      if (connection?.offer?.id === offerId) endOffer(connection);
     },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
@@ -3646,6 +3907,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         service.publish,
       );
+      // The offer to hold a request is answered in her next turns, or not at all.
+      if (turn.role === "user" && connection.offer && ++connection.offer.userTurns > 2)
+        endOffer(connection);
     },
     /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
@@ -3841,6 +4105,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     async close() {
       closing = true;
       clearTimeout(recovery?.retry);
+      clearTimeout(queueRetry);
       if (active) clearTimeout(active.partialTimer);
       await coordinatorReportDelivery;
       await stopEventLoop();

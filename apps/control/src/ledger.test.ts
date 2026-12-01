@@ -693,7 +693,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(31);
+    ).toBe(32);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1451,7 +1451,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(31);
+    ).toBe(32);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1832,7 +1832,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(31);
+    ).toBe(32);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2574,7 +2574,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(31);
+    ).toBe(32);
     expect(
       ledger.database
         .query(
@@ -2607,6 +2607,114 @@ describe("SQLite ledger", () => {
     ).toThrow("CHECK constraint failed");
     ledger.database.exec("DELETE FROM sessions WHERE session_id = 'voice-2'");
     expect(ledger.operatorBindingHistory("voice-2")).toEqual([]);
+    ledger.close();
+  });
+
+  test("a held claim that recovery quarantines is reported as started, so it no longer waits", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("session-1", "openai", "android");
+    expect(ledger.bindOperatorThread(operatorBinding("session-1", "opencode-1"))).toBe(true);
+    ledger.commitCommand(
+      command(epoch),
+      () => [accepted("accepted-1")],
+      undefined,
+      undefined,
+      undefined,
+      {
+        queued: true,
+      },
+    );
+    ledger.claimTaskDispatch("command-1");
+    expect(ledger.recoverTaskDispatches()[0]?.state).toBe("indeterminate");
+    expect(ledger.replay("session-1", 0).events.at(-1)).toMatchObject({
+      type: "TaskProgress",
+      payload: { started: true },
+    });
+    ledger.close();
+  });
+
+  test("migrates v31 dispatches to a table that holds queued tasks outside the task slot", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection("session-1", "openai", "android");
+    ledger.commitCommand(command(epoch), () => [accepted("accepted-1")]);
+    ledger.claimTaskDispatch("command-1");
+    ledger.transitionTaskDispatch("command-1", "dispatching", "cancelled");
+    ledger.commitCommand(
+      command(epoch, {
+        commandId: "command-2",
+        eventId: "request-2",
+        taskId: "task-2",
+        payload: { instruction: "Ship it", includeTranscriptTail: true },
+      }),
+    );
+    // Rebuild the table as schema 31 had it: no queued state, and no queue time.
+    ledger.database.exec(`
+      CREATE TABLE task_dispatches_v31 (
+        command_id TEXT PRIMARY KEY REFERENCES command_receipts(command_id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        connection_epoch INTEGER NOT NULL CHECK (connection_epoch > 0),
+        instruction TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','dispatching','active','indeterminate','completed','failed','cancelled')),
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT,
+        transcript_tail_json TEXT
+          CHECK (transcript_tail_json IS NULL OR json_valid(transcript_tail_json))
+      ) STRICT;
+      INSERT INTO task_dispatches_v31 SELECT
+        command_id, session_id, task_id, connection_epoch, instruction, state, last_error,
+        created_at, updated_at, completed_at, transcript_tail_json
+      FROM task_dispatches;
+      DROP TABLE task_dispatches;
+      ALTER TABLE task_dispatches_v31 RENAME TO task_dispatches;
+      CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))
+        WHERE state IN ('pending','dispatching','active','indeterminate');
+      CREATE INDEX task_dispatches_session ON task_dispatches(session_id);
+      ALTER TABLE operator_runtime_state DROP COLUMN settling_session_id;
+      UPDATE operator_runtime_state SET settling = 1;
+      PRAGMA user_version = 31;
+    `);
+    const before = ledger.database
+      .query("SELECT * FROM task_dispatches ORDER BY command_id")
+      .all() as Array<Record<string, unknown>>;
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(
+      ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(32);
+    for (const row of before) row.queued_at = null;
+    expect(
+      ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
+    ).toEqual(before);
+    expect(ledger.taskDispatchForCommand("command-2")?.transcriptTail).toBeDefined();
+    // A cancelled turn still settling keeps its session.
+    expect(ledger.operatorSettlingSessionId()).toBe("session-1");
+
+    // A held task is stored while another holds the slot, and is claimed only once it is free.
+    ledger.commitCommand(
+      command(epoch, { commandId: "command-3", eventId: "request-3", taskId: "task-3" }),
+      () => [],
+      undefined,
+      undefined,
+      undefined,
+      { queued: true },
+    );
+    expect(ledger.queuedTaskDispatches().map(({ commandId }) => commandId)).toEqual(["command-3"]);
+    expect(ledger.claimTaskDispatch("command-3")).toBeNull();
+    ledger.claimTaskDispatch("command-2");
+    ledger.transitionTaskDispatch("command-2", "dispatching", "completed");
+    expect(ledger.claimTaskDispatch("command-3")?.state).toBe("dispatching");
+    expect(ledger.requeueTaskDispatch("command-3").state).toBe("queued");
+    expect(() =>
+      ledger.database.exec(
+        "UPDATE task_dispatches SET queued_at = NULL WHERE command_id = 'command-3'",
+      ),
+    ).toThrow("CHECK constraint failed");
     ledger.close();
   });
 
@@ -2831,11 +2939,11 @@ describe("SQLite ledger", () => {
       "provider-session",
       "provider-call",
     );
-    ledger.setOperatorSettling(true);
+    ledger.setOperatorSettling("voice-1");
     expect(() =>
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("operator is settling");
-    ledger.setOperatorSettling(false);
+    ledger.setOperatorSettling(undefined);
     expect(
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
         ?.threadGeneration,
@@ -3218,7 +3326,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(31);
+    ).toBe(32);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")

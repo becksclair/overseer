@@ -5,10 +5,12 @@
  * TLC 1.7.4 explores every order of the steps in specs/task-dispatch. A second
  * run of that model, with the quarantine removed, must find a second handoff,
  * a third, sending before the session's thread is recorded, must fail work the
- * operator took, and a fourth, sending without looking again after the thread
- * is resolved, must send work a Cancel already stopped. The traces below then
- * run those crash states through the real ledger and the real runtime startup
- * gate.
+ * operator took, a fourth, sending without looking again after the thread is
+ * resolved, must send work a Cancel already stopped, a fifth, queueing a
+ * held request again after its send was answered, must find a second handoff,
+ * and a sixth, a recovery that ignores a Cancel acknowledged before a crash,
+ * must send work she was told was cancelled. The traces below then run those
+ * crash states through the real ledger and the real runtime startup gate.
  *
  * Usage: bun run verify:task-dispatch
  */
@@ -162,6 +164,10 @@ class CountingManager implements OperatorManagerContract {
     return this.operator;
   }
 
+  async probe(): Promise<void> {
+    if (!this.available) throw new OperatorUnavailableError("unreachable");
+  }
+
   async bind(target: OperatorTarget): Promise<OperatorContract> {
     if (!this.available) throw new OperatorUnavailableError("unreachable");
     if (target.projectId !== this.projectId || target.threadId !== THREAD)
@@ -234,16 +240,29 @@ function stateCount(output: string): string {
   return match?.[1] ?? "an unknown number of";
 }
 
-/** A stopped daemon's ledger with one pending task; `bound` when its thread already exists. */
-async function seed(path: string, bound = true): Promise<void> {
+/**
+ * A stopped daemon's ledger with one pending task; `bound` when its thread already exists, and
+ * `queued` when she chose to hold it until T3 answers.
+ */
+async function seed(path: string, bound = true, queued = false): Promise<void> {
   const ledger = new Ledger(path);
   try {
     const epoch = ledger.startSessionConnection(SESSION, "openai", "desktop");
     if (bound && !ledger.bindOperatorThread(binding()))
       throw new Error("the session's thread could not be bound");
-    ledger.commitCommand(steer(COMMAND, TASK, epoch), () => [accepted(COMMAND, TASK)]);
+    const state = queued ? "queued" : "pending";
+    ledger.commitCommand(
+      steer(COMMAND, TASK, epoch),
+      () => [accepted(COMMAND, TASK)],
+      undefined,
+      undefined,
+      undefined,
+      { queued },
+    );
     const stored = ledger.taskDispatchForCommand(COMMAND);
-    if (stored?.state !== "pending") throw new Error("accepting the task did not leave it pending");
+    if (stored?.state !== state) throw new Error(`accepting the task did not leave it ${state}`);
+    // A held task does not take the slot, so only a pending one refuses a second.
+    if (queued) return;
     let refused = false;
     try {
       ledger.commitCommand(steer("other-command", "task-2", epoch), () => [
@@ -254,6 +273,29 @@ async function seed(path: string, bound = true): Promise<void> {
     }
     if (!refused || ledger.taskDispatchForCommand("other-command"))
       throw new Error("a second task was stored while the first was still pending");
+  } finally {
+    ledger.close();
+  }
+}
+
+/**
+ * She cancelled the stored task and was told it succeeded, and the daemon stopped after the
+ * Cancel's action was claimed but before the task was recorded as cancelled.
+ */
+function cancelWithoutRecording(path: string): void {
+  const ledger = new Ledger(path);
+  try {
+    const epoch = ledger.taskDispatchForCommand(COMMAND)?.connectionEpoch;
+    if (epoch === undefined) throw new Error("the task to cancel is missing");
+    const cancel = {
+      ...steer("cancel-command", TASK, epoch),
+      type: "TaskCancel" as const,
+      payload: { reason: "Stop" },
+    };
+    if (ledger.commitCommand(cancel, () => []).outcome.status !== "succeeded")
+      throw new Error("the Cancel was not acknowledged as succeeded");
+    if (ledger.claimOperatorAction("cancel-command")?.state !== "dispatching")
+      throw new Error("the Cancel's action was not claimed before the crash");
   } finally {
     ledger.close();
   }
@@ -449,6 +491,53 @@ async function realTraces(): Promise<void> {
       creates: 0,
       down: true,
     });
+
+    // She chose to hold a request until T3 answers. It waits unsent across a restart with T3
+    // still down, is sent once T3 returns, and after the next crash its run is replayed.
+    const queued = join(directory, "queued.sqlite");
+    await seed(queued, false, true);
+    await expectHandoffs(queued, "accepted", { state: "queued", prompts: 0, down: true });
+    await expectHandoffs(queued, "accepted", {
+      state: "active",
+      prompts: 1,
+      resumes: [false],
+      outage: true,
+      creates: 1,
+    });
+    await expectHandoffs(queued, "accepted", {
+      state: "active",
+      prompts: 0,
+      resumes: [true],
+      creates: 0,
+    });
+
+    // A claim of a held request on a session with no thread was never sent, so recovery queues
+    // it again, and it is sent once.
+    const queuedClaim = join(directory, "queued-claim.sqlite");
+    await seed(queuedClaim, false, true);
+    claimWithoutSending(queuedClaim);
+    await expectHandoffs(queuedClaim, "accepted", {
+      state: "active",
+      prompts: 1,
+      resumes: [false],
+      creates: 1,
+    });
+
+    // A claim of a held request whose thread exists may have been sent: it is quarantined.
+    const queuedBoundClaim = join(directory, "queued-bound-claim.sqlite");
+    await seed(queuedBoundClaim, true, true);
+    claimWithoutSending(queuedBoundClaim);
+    await expectHandoffs(queuedBoundClaim, "accepted", { state: "indeterminate", prompts: 0 });
+
+    // A Cancel she was told succeeded, of a held or a pending task, whose cancellation was not
+    // recorded before the crash: startup ends the task, and nothing is sent.
+    for (const held of [true, false]) {
+      const cancelled = join(directory, `cancelled-${held ? "queued" : "pending"}.sqlite`);
+      await seed(cancelled, true, held);
+      cancelWithoutRecording(cancelled);
+      await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });
+      await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -472,8 +561,14 @@ if (unbound.code === 0 || !unbound.output.includes("Invariant FailedMeansNotTake
 const unchecked = tlc(jar, "TaskDispatchNoRecheck.cfg");
 if (unchecked.code === 0 || !unchecked.output.includes("Invariant NoSendAfterCancel is violated"))
   fail("sending without a recheck after Cancel did not fail the check", unchecked.output);
+const requeued = tlc(jar, "TaskDispatchRequeueAfterSend.cfg");
+if (requeued.code === 0 || !requeued.output.includes("Invariant AtMostOneSend is violated"))
+  fail("queueing a held request again after its send did not fail the check", requeued.output);
+const lost = tlc(jar, "TaskDispatchCancelLost.cfg");
+if (lost.code === 0 || !lost.output.includes("Invariant NoSendAfterCancel is violated"))
+  fail("recovering without an acknowledged Cancel did not fail the check", lost.output);
 await realTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound, a Cancel that lands first stops the send, and removing any of those guards makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, and removing any of those guards makes the model fail.\n`,
 );

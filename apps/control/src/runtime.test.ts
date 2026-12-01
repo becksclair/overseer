@@ -33,7 +33,11 @@ import {
 import { Ledger } from "./ledger.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { type AndroidScreenOffer, OpenAiLiveGateway } from "@overseer/provider-openai";
+import {
+  AcknowledgementFailed,
+  type AndroidScreenOffer,
+  OpenAiLiveGateway,
+} from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -6027,6 +6031,44 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test.each(["addition", "answer"] as const)(
+    "an %s that reached the work says so when the call cannot be told",
+    async (said) => {
+      const operator = new FakeOperator();
+      const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+      try {
+        if (said === "answer")
+          operator.emit({
+            kind: "question",
+            eventId: "request-1:question",
+            threadId: "operator-session",
+            requestId: "request-1",
+            prompt: "Which checkout?",
+            questions: [{ header: "Checkout", question: "Which checkout?", options: [] }],
+            verbatim: {},
+          });
+        await until(() => openAiRealtime.outputs.length === (said === "answer" ? 1 : 0));
+        openAiRealtime.sendFunctionOutput = async () => {
+          throw new Error("sideband send failed");
+        };
+        const sent = runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "steer-call",
+          name: "steer_operator",
+          instruction: "The overseer one",
+        });
+        await expect(sent).rejects.toBeInstanceOf(AcknowledgementFailed);
+        await expect(sent).rejects.toMatchObject({
+          status: said === "answer" ? "answered" : "steered",
+        });
+        expect(operator.actions.at(-1)?.kind).toBe(said === "answer" ? "question" : "prompt");
+        expect(operator.actions).toHaveLength(2);
+      } finally {
+        await close();
+      }
+    },
+  );
+
   test("speaks an operator question and passes the spoken answer back as its answer", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
@@ -7265,6 +7307,14 @@ class SwitchableManager extends FakeOperatorManager {
     return this.#operator.available
       ? { status: "available" }
       : { status: "unavailable", reason: "unreachable" };
+  }
+
+  /** How many times the runtime asked T3 Code whether it answers. */
+  probes = 0;
+
+  async probe(): Promise<void> {
+    this.probes += 1;
+    if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
   }
 
   override async create(
@@ -8697,6 +8747,1023 @@ describe("operator thread created on first use", () => {
     } finally {
       await runtime.close();
       ledger.close();
+    }
+  });
+});
+
+/** A send T3 never received because it refused the connection. */
+const unreachable = (commandId: string) => ({
+  kind: "rejected" as const,
+  commandId,
+  reason: "T3 Code is not reachable",
+  unavailable: "unreachable" as const,
+});
+
+/** A voice call whose T3 Code goes down before the first request, so the session has no thread. */
+async function offlineVoiceCall(
+  options: Partial<Parameters<typeof createOperatorRuntime>[0]> & {
+    operator?: SwitchableOperator;
+    manager?: SwitchableManager;
+  } = {},
+) {
+  const { operator = new SwitchableOperator(), manager: given, ...runtimeOptions } = options;
+  const manager = given ?? new SwitchableManager(operator);
+  const openAiRealtime = new FakeOpenAiRealtime();
+  const runtime = await createOperatorRuntime({
+    operators: manager,
+    openAiRealtime,
+    recoveryRetryMs: 10,
+    ...runtimeOptions,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  inbox.socket.send(
+    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "voice-1",
+      connectionEpoch: session.connectionEpoch,
+      sdp: "v=0\r\n",
+    }),
+  });
+  operator.available = false;
+  const call = (
+    providerCallId: string,
+    name: "delegate_to_operator" | "queue_operator_task" | "cancel_operator_task",
+    instruction?: string,
+    offerId?: string,
+    taskId?: string,
+  ) =>
+    runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId,
+      name,
+      ...(instruction ? { instruction } : {}),
+      ...(offerId ? { offerId } : {}),
+      ...(taskId ? { taskId } : {}),
+    });
+  /** The offer open right now, if any. */
+  const offerId = () => {
+    const waiting = runtime.waitingTask("voice-1");
+    return waiting?.state === "offered" ? waiting.offerId : undefined;
+  };
+  /** Her yes or no, judged against the offer open right now. */
+  const answer = (providerCallId: string, name: "queue_operator_task" | "cancel_operator_task") =>
+    call(providerCallId, name, undefined, offerId());
+  const output = (providerCallId: string) =>
+    openAiRealtime.outputs.findLast((sent) => sent.providerCallId === providerCallId)?.output;
+  /** Asks for work while T3 is down, and waits for the offer to hold it. */
+  const askWhileDown = async (providerCallId: string, instruction: string) => {
+    await call(providerCallId, "delegate_to_operator", instruction);
+    await until(() => output(providerCallId) !== undefined);
+  };
+  const said = (text: string, startMs: number) =>
+    runtime.recordVoiceTurn({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      role: "user",
+      text,
+      startMs,
+    });
+  const dispatches = () =>
+    runtime.ledger.database
+      .query<{ command_id: string; task_id: string; instruction: string; state: string }, []>(
+        "SELECT command_id, task_id, instruction, state FROM task_dispatches ORDER BY rowid",
+      )
+      .all();
+  const prompts = () =>
+    operator.actions.flatMap((action) => (action.kind === "prompt" ? [action.text] : []));
+  const close = async () => {
+    inbox.socket.close();
+    await runtime.close();
+  };
+  return {
+    operator,
+    manager,
+    openAiRealtime,
+    runtime,
+    inbox,
+    session,
+    call,
+    offerId,
+    answer,
+    output,
+    askWhileDown,
+    said,
+    dispatches,
+    prompts,
+    close,
+  };
+}
+
+/** The newest late outcome `voice-1` has for the control connection `session`. */
+const lateOutcome = (
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  session: Record<string, any>,
+) =>
+  runtime.ledger.claimLatestLateOutcomeRecovery({
+    requestId: crypto.randomUUID(),
+    voiceSessionId: "voice-1",
+    recipientId: session.recipientId,
+    owner: "desktop",
+    connectionEpoch: session.connectionEpoch,
+    expectedThreadGeneration: session.threadGeneration,
+    expectedContextEpoch: session.contextEpoch,
+  })?.delivery?.payload;
+
+/** Hangs up the OpenAI call of `voice-1`. */
+const hangUp = (port: number | undefined, connectionEpoch: number) =>
+  fetch(`http://127.0.0.1:${port}/v1/openai/calls`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
+  });
+
+describe("queueing work while T3 is down", () => {
+  test("a request while T3 is down is offered to be held, and nothing is stored to send", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+
+      expect(voice.output("ask")).toEqual({ status: "unavailable" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "offered",
+        instruction: "Fix the failing build",
+        offerId: expect.any(String),
+      });
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("an accepted request is held unsent while T3 is down, then sent once when it returns", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      voice.said("Yes please", 1_000);
+      await voice.answer("yes", "queue_operator_task");
+
+      expect(voice.output("yes")).toEqual({ status: "queued" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
+      await Bun.sleep(50);
+      expect(voice.operator.actions).toEqual([]);
+
+      // T3 returns while overseerd keeps running.
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Fix the failing build"]);
+      await until(() => voice.dispatches()[1]?.state === "active");
+      expect(voice.runtime.waitingTask("voice-1")).toBeUndefined();
+      await Bun.sleep(50);
+      expect(voice.operator.actions).toHaveLength(1);
+
+      // Its result is told on the call that accepted it.
+      operatorReply(voice.operator, "fixed", "The build passes now");
+      operatorFinish(voice.operator, "run-1");
+      await until(
+        () => voice.output("yes") !== undefined && voice.dispatches()[1]?.state === "completed",
+      );
+      expect(voice.output("yes")).toEqual({ status: "completed", summary: "The build passes now" });
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request is sent with the conversation it was asked in, not the one about holding it", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      voice.said("Open the overseer repo", 1_000);
+      await voice.askWhileDown("ask", "Fix the failing build there");
+      const kate = (text: string, startMs: number) =>
+        voice.runtime.recordVoiceTurn({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          role: "assistant",
+          text,
+          startMs,
+        });
+      kate("Your computer cannot be reached. Shall I do it once it can?", 2_000);
+      voice.said("Hmm, what?", 3_000);
+      kate("Shall I fix the build once your computer is back?", 4_000);
+      kate("I can hold it for you.", 5_000);
+      voice.said("Yes please", 6_000);
+      kate("Will do.", 7_000);
+      await voice.answer("yes", "queue_operator_task");
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      const [prompt] = voice.operator.actions;
+      expect(prompt?.kind === "prompt" && prompt.transcriptTail?.items).toEqual([
+        { role: "user", text: "Open the overseer repo" },
+      ]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request's events say it waits without holding the operator, then that it started", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const held = voice.dispatches()[1]!;
+      const events = () =>
+        voice.runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.taskId === held.task_id)
+          .map(({ type, payload }) => ({ type, payload }));
+      expect(events()).toEqual([
+        { type: "TaskAccepted", payload: { title: "Fix the failing build", queued: true } },
+        { type: "TaskProgress", payload: { message: "Waiting for T3 Code to be available" } },
+      ]);
+
+      voice.operator.available = true;
+      await until(() => voice.dispatches()[1]?.state === "active");
+      expect(events().at(-1)).toEqual({
+        type: "TaskProgress",
+        payload: { message: "Sent to T3 Code", started: true },
+      });
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request is sent once T3 returns even when her call never heard it was held", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      // Whatever the failed request scheduled has run.
+      await Bun.sleep(20);
+      // The acknowledgment cannot reach the call, but the request was already stored.
+      voice.openAiRealtime.connected = false;
+      const sent = voice.answer("yes", "queue_operator_task");
+      // The call is told later that it was held, never that it was not.
+      await expect(sent).rejects.toBeInstanceOf(AcknowledgementFailed);
+      await expect(sent).rejects.toMatchObject({ status: "queued" });
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
+      await until(() => voice.manager.probes > 0);
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request claimed when T3 returns can still be cancelled by voice before it runs", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const created = Promise.withResolvers<void>();
+      const create = voice.manager.create.bind(voice.manager);
+      voice.manager.create = async (...args) => {
+        await created.promise;
+        return create(...args);
+      };
+
+      voice.operator.available = true;
+      await until(() => voice.dispatches().some(({ state }) => state === "dispatching"));
+      const waiting = voice.runtime.waitingTask("voice-1");
+      expect(waiting).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+      if (waiting?.state !== "queued") throw new Error("The claimed request is not shown as held");
+
+      await voice.call("stop", "cancel_operator_task", undefined, undefined, waiting.taskId);
+      created.resolve();
+      await until(() => voice.dispatches().at(-1)?.state === "cancelled");
+      expect(voice.prompts()).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a yes or a no judged against an offer a newer request replaced answers nothing", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      const first = voice.offerId();
+      await voice.askWhileDown("ask-2", "Count the files");
+      const second = voice.offerId();
+      expect(second).not.toBe(first);
+
+      await voice.call("stale-yes", "queue_operator_task", undefined, first);
+      expect(voice.output("stale-yes")).toEqual({ status: "not_queued" });
+      await voice.call("stale-no", "cancel_operator_task", undefined, first);
+      expect(voice.output("stale-no")).toEqual({ status: "not_queued" });
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "failed"]);
+      // The newer offer is still open, and her yes to it holds that request alone.
+      await voice.call("yes", "queue_operator_task", undefined, second);
+      expect(voice.output("yes")).toEqual({ status: "queued" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Count the files",
+        taskId: expect.any(String),
+      });
+
+      // A no judged against a newer offer leaves the request she held alone.
+      await voice.askWhileDown("ask-3", "Name the branch");
+      await voice.call("no", "cancel_operator_task", undefined, first);
+      expect(voice.output("no")).toEqual({ status: "not_queued" });
+      expect(voice.dispatches().filter(({ state }) => state === "queued")).toHaveLength(1);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("an offer whose telling is overtaken by a newer request is not reopened", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      const told = Promise.withResolvers<void>();
+      const send = voice.openAiRealtime.sendFunctionOutput.bind(voice.openAiRealtime);
+      voice.openAiRealtime.sendFunctionOutput = async (input) => {
+        if (input.providerCallId === "ask") await told.promise;
+        return send(input);
+      };
+      await voice.call("ask", "delegate_to_operator", "Fix the failing build");
+      // She asks for something else before the first offer is told.
+      await voice.askWhileDown("ask-2", "Count the files");
+      told.resolve();
+      await until(() => voice.output("ask") !== undefined);
+      await Bun.sleep(20);
+
+      expect(voice.runtime.waitingTask("voice-1")).toMatchObject({
+        state: "offered",
+        instruction: "Count the files",
+      });
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("Reset ends the offer to hold a request from the conversation it cleared", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      voice.inbox.socket.send(
+        JSON.stringify(resetCommand("voice-1", voice.session.connectionEpoch)),
+      );
+      await until(() => voice.runtime.waitingTask("voice-1") === undefined);
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("an offer she talks past is not answered by a later yes, and a stale report ends no newer offer", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      const passed = voice.offerId()!;
+      voice.runtime.offerPassed("voice-1", passed);
+      expect(voice.runtime.waitingTask("voice-1")).toBeUndefined();
+      await voice.call("late-yes", "queue_operator_task", undefined, passed);
+      expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
+
+      await voice.askWhileDown("ask-2", "Count the files");
+      const open = voice.offerId();
+      voice.runtime.offerPassed("voice-1", passed);
+      expect(voice.offerId()).toBe(open);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "failed"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("an offer she does not take up is never queued or sent", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      // She talks past the offer: it was only for her next turn, and one more to ask again.
+      await voice.askWhileDown("ask", "Fix the failing build");
+      voice.said("Hmm", 1_000);
+      voice.said("Tell me about your day", 2_000);
+      voice.said("Yes, tell me a joke", 3_000);
+      await voice.answer("late-yes", "queue_operator_task");
+      expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
+
+      // She asks for something else instead.
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.askWhileDown("ask-3", "Name the branch");
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.dispatches().find(({ state }) => state === "queued")).toMatchObject({
+        instruction: "Name the branch",
+      });
+      expect(voice.dispatches().filter(({ state }) => state === "queued")).toHaveLength(1);
+
+      // The call ends before she answers.
+      await voice.call("stop", "cancel_operator_task");
+      await voice.askWhileDown("ask-4", "Check the release notes");
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${voice.runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sessionId: "voice-1",
+              connectionEpoch: voice.session.connectionEpoch,
+            }),
+          })
+        ).status,
+      ).toBe(200);
+      expect(voice.runtime.waitingTask("voice-1")).toBeUndefined();
+
+      voice.operator.available = true;
+      await Bun.sleep(100);
+      expect(voice.operator.actions).toEqual([]);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual([
+        "failed",
+        "failed",
+        "failed",
+        "cancelled",
+        "failed",
+      ]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("her no to the offer drops it and leaves a request she held earlier alone", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      // Asked again after an unclear answer, she says no on her second turn.
+      voice.said("Hmm, maybe", 1_000);
+      voice.said("No, leave it", 2_000);
+      await voice.answer("no", "cancel_operator_task");
+
+      expect(voice.output("no")).toEqual({ status: "not_queued" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+      await voice.answer("late-yes", "queue_operator_task");
+      expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
+
+      await voice.askWhileDown("ask-3", "Name the branch");
+      voice.said("Hmm, maybe", 3_000);
+      voice.said("Yes, do that later", 4_000);
+      await voice.answer("yes-3", "queue_operator_task");
+      expect(voice.output("yes-3")).toEqual({ status: "queued" });
+      expect(
+        voice
+          .dispatches()
+          .flatMap(({ instruction, state }) => (state === "queued" ? [instruction] : [])),
+      ).toEqual(["Fix the failing build", "Name the branch"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("an accepted request survives a restart while T3 is still down, and is sent once when it returns", async () => {
+    const path = runtimeDatabasePath();
+    const first = new Ledger(path);
+    const voice = await offlineVoiceCall({ ledger: first });
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.output("yes")).toEqual({ status: "queued" });
+    } finally {
+      await voice.close();
+      first.close();
+    }
+
+    const ledger = new Ledger(path);
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      await until(() => manager.probes > 0);
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([]);
+      expect(runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+
+      operator.available = true;
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({ kind: "prompt", text: "Fix the failing build" });
+      await Bun.sleep(50);
+      expect(operator.actions).toHaveLength(1);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test.each([true, false])(
+    "a Cancel she was told succeeded ends the task across a crash before it was recorded (held: %s)",
+    async (queued) => {
+      const path = runtimeDatabasePath();
+      const first = new Ledger(path);
+      const epoch = first.startSessionConnection("voice-1", "openai", "desktop");
+      first.commitCommand(
+        { ...taskCommand("voice-1", epoch, "work"), taskId: "task-work" },
+        () => [],
+        undefined,
+        undefined,
+        undefined,
+        { queued },
+      );
+      // The Cancel is acknowledged and claimed, and overseerd stops before the task is ended.
+      expect(
+        first.commitCommand(
+          {
+            ...taskCommand("voice-1", epoch, "cancel"),
+            taskId: "task-work",
+            type: "TaskCancel",
+            payload: { reason: "Stop" },
+          },
+          () => [],
+        ).outcome.status,
+      ).toBe("succeeded");
+      expect(first.claimOperatorAction("cancel")?.state).toBe("dispatching");
+      first.close();
+
+      const ledger = new Ledger(path);
+      const operator = new SwitchableOperator();
+      const runtime = await createOperatorRuntime({
+        operators: new SwitchableManager(operator),
+        ledger,
+        recoveryRetryMs: 10,
+      });
+      try {
+        expect(ledger.taskDispatchForCommand("work")?.state).toBe("cancelled");
+        expect(
+          ledger.database
+            .query<{ state: string }, []>(
+              "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+            )
+            .get()?.state,
+        ).toBe("completed");
+        await Bun.sleep(100);
+        expect(operator.actions).toEqual([]);
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("a held request's result after the accepting call ended is kept for her, also across a restart", async () => {
+    // The call that accepted it has ended by the time T3 returns.
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      expect((await hangUp(voice.runtime.port, voice.session.connectionEpoch)).status).toBe(200);
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      operatorReply(voice.operator, "fixed", "The build passes now");
+      operatorFinish(voice.operator, "run-1");
+      await until(() => voice.dispatches()[1]?.state === "completed");
+      let found: unknown;
+      await until(() => (found = lateOutcome(voice.runtime, voice.session)) !== undefined);
+      expect(found).toMatchObject({
+        kind: "late_outcome",
+        outcome: { information: "The build passes now" },
+      });
+    } finally {
+      await voice.close();
+    }
+
+    // overseerd restarts while T3 is still down, and the result comes in on a new connection.
+    const path = runtimeDatabasePath();
+    const first = new Ledger(path);
+    const held = await offlineVoiceCall({ ledger: first });
+    try {
+      await held.askWhileDown("ask", "Fix the failing build");
+      await held.answer("yes", "queue_operator_task");
+    } finally {
+      await held.close();
+      first.close();
+    }
+    const ledger = new Ledger(path);
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      operator.available = true;
+      await until(() => operator.actions.length === 1);
+      operatorReply(operator, "fixed", "The build passes now");
+      operatorFinish(operator, "run-1");
+      let found: unknown;
+      await until(() => (found = lateOutcome(runtime, session)) !== undefined);
+      expect(found).toMatchObject({
+        outcome: { information: "The build passes now" },
+      });
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a held request cancelled by voice or by Cancel is never sent", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.call("stop", "cancel_operator_task");
+      expect(voice.output("stop")).toEqual({ status: "cancellation_requested" });
+      await until(() => (voice.output("yes") as { status?: string })?.status === "cancelled");
+      expect(voice.output("yes")).toEqual({ status: "cancelled" });
+
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.answer("yes-2", "queue_operator_task");
+      const held = voice.dispatches().find(({ state }) => state === "queued")!;
+      voice.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", voice.session.connectionEpoch, "cancel-held"),
+          taskId: held.task_id,
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(
+        () =>
+          voice.dispatches().find(({ command_id }) => command_id === held.command_id)?.state ===
+          "cancelled",
+      );
+      expect(voice.runtime.waitingTask("voice-1")).toBeUndefined();
+
+      voice.operator.available = true;
+      await Bun.sleep(100);
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a cancel of the held request she was judged against stops that one, though an older one started", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.answer("yes-2", "queue_operator_task");
+      const judged = voice.runtime.waitingTask("voice-1");
+      expect(judged).toMatchObject({ state: "queued", instruction: "Count the files" });
+
+      // T3 returns while she is judged, and the older held request starts.
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      await voice.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "stop",
+        name: "cancel_operator_task",
+        ...(judged?.state === "queued" ? { taskId: judged.taskId } : {}),
+      });
+      await until(() => voice.dispatches()[3]?.state === "cancelled");
+      expect(voice.dispatches().map(({ instruction, state }) => [instruction, state])).toEqual([
+        ["Fix the failing build", "failed"],
+        ["Fix the failing build", "active"],
+        ["Count the files", "failed"],
+        ["Count the files", "cancelled"],
+      ]);
+      expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request leaves the operator free: a request after T3 returns runs first, then the held one", async () => {
+    const voice = await offlineVoiceCall({ recoveryRetryMs: 60_000 });
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      // While T3 is down, another request is offered too rather than refused as busy.
+      await voice.askWhileDown("ask-2", "Count the files");
+      expect(voice.output("ask-2")).toEqual({ status: "unavailable" });
+
+      voice.operator.available = true;
+      await voice.call("now", "delegate_to_operator", "Name the branch");
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Name the branch"]);
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+
+      operatorReply(voice.operator, "branch", "You are on main");
+      operatorFinish(voice.operator, "run-1");
+      await until(() => voice.prompts().length === 2);
+      expect(voice.prompts()).toEqual(["Name the branch", "Fix the failing build"]);
+      await Bun.sleep(50);
+      expect(voice.prompts()).toHaveLength(2);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a request T3 stopped answering after the session used it is offered to be held too", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      voice.operator.available = true;
+      await voice.call("first", "delegate_to_operator", "Name the branch");
+      await until(() => voice.prompts().length === 1);
+      operatorReply(voice.operator, "branch", "You are on main");
+      operatorFinish(voice.operator, "run-1");
+      await until(() => voice.dispatches()[0]?.state === "completed");
+
+      // T3 Code quits. The session's thread is already resolved, so only the send finds out.
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      voice.operator.dispatch = async (action) =>
+        voice.operator.available
+          ? dispatch(action)
+          : {
+              kind: "rejected",
+              commandId: action.commandId,
+              reason: "T3 Code is not reachable",
+              unavailable: "unreachable",
+            };
+      voice.operator.available = false;
+      await voice.askWhileDown("ask", "Fix the failing build");
+      expect(voice.output("ask")).toEqual({ status: "unavailable" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "offered",
+        instruction: "Fix the failing build",
+        offerId: expect.any(String),
+      });
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request cancelled while another session's cancelled turn settles leaves the fence on that session", async () => {
+    const ledger = new Ledger(":memory:");
+    let runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      ledger,
+    });
+    try {
+      const { first, second } = await twoSessions(runtime.port);
+      first.inbox.socket.send(JSON.stringify(taskCommand("voice-1", first.epoch, "c1")));
+      await until(() => ledger.taskDispatchForCommand("c1")?.state === "active");
+      ledger.commitCommand(
+        { ...taskCommand("voice-2", second.epoch, "held"), taskId: "task-held" },
+        () => [],
+        undefined,
+        undefined,
+        undefined,
+        { queued: true },
+      );
+      // voice-1's Cancel is accepted, and its cancelled turn has not ended yet.
+      first.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", first.epoch, "cancel-c1"),
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(() => ledger.operatorSettling());
+      second.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", second.epoch, "cancel-held"),
+          taskId: "task-held",
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(() => ledger.taskDispatchForCommand("held")?.state === "cancelled");
+      first.inbox.socket.close();
+      second.inbox.socket.close();
+      await runtime.close();
+
+      // The next start replays the settling turn on voice-1's thread; voice-2 has none.
+      const operator = new FakeOperator();
+      runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+      expect(operator.subscriptions).toBe(1);
+      expect(ledger.operatorSettling()).toBeTrue();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a probe that answers after shutdown began sends nothing and reports nothing", async () => {
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    const answer = Promise.withResolvers<void>();
+    let probing = 0;
+    manager.probe = async () => {
+      probing += 1;
+      await answer.promise;
+    };
+    const errors: unknown[] = [];
+    const voice = await offlineVoiceCall({
+      operator,
+      manager,
+      onError: (error) => errors.push(error),
+    });
+    await voice.askWhileDown("ask", "Fix the failing build");
+    await voice.answer("yes", "queue_operator_task");
+    await until(() => probing === 1);
+    await voice.close();
+    operator.available = true;
+    answer.resolve();
+    await Bun.sleep(50);
+    expect(errors).toEqual([]);
+    expect(operator.actions).toEqual([]);
+  });
+
+  test("a Cancel that reaches a held request while it is claimed means it is never sent", async () => {
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    const created = Promise.withResolvers<void>();
+    let creating = 0;
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      if (!operator.available) return create(...args);
+      creating += 1;
+      await created.promise;
+      return create(...args);
+    };
+    const voice = await offlineVoiceCall({ operator, manager });
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      operator.available = true;
+      // The held request is claimed, and its thread is being created.
+      await until(() => creating === 1);
+      expect(voice.dispatches()[1]?.state).toBe("dispatching");
+      await voice.call("stop", "cancel_operator_task");
+      created.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request whose send T3 never received, after it answered the probe, waits again and is sent once", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      // T3 answers the probe, then refuses the connection for the send.
+      let refusals = 1;
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      voice.operator.dispatch = async (action) =>
+        action.kind === "prompt" && refusals-- > 0
+          ? {
+              kind: "rejected",
+              commandId: action.commandId,
+              reason: "T3 Code is not reachable",
+              unavailable: "unreachable",
+            }
+          : dispatch(action);
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(refusals).toBe(-1);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "active"]);
+      expect(
+        voice.runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.type === "TaskFailed"),
+      ).toHaveLength(1);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request cancelled while a send T3 never receives is under way is never sent", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const sending = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      // T3 goes down while the prompt is being sent, so neither it nor the abort reach it.
+      voice.operator.dispatch = async (action) => {
+        if (action.kind === "prompt" && voice.operator.available) {
+          sending.resolve();
+          await refused.promise;
+          return unreachable(action.commandId);
+        }
+        return voice.operator.available ? dispatch(action) : unreachable(action.commandId);
+      };
+
+      voice.operator.available = true;
+      await sending.promise;
+      voice.operator.available = false;
+      await voice.call("stop", "cancel_operator_task");
+      refused.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+
+      voice.operator.available = true;
+      await Bun.sleep(100);
+      expect(voice.dispatches()[1]?.state).toBe("cancelled");
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request cancelled while its send is refused holds the next one until its interrupt is answered", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      await voice.answer("yes-2", "queue_operator_task");
+      const sending = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const interrupting = Promise.withResolvers<void>();
+      const answered = Promise.withResolvers<void>();
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      voice.operator.dispatch = async (action) => {
+        if (action.kind === "prompt" && action.text === "Fix the failing build") {
+          sending.resolve();
+          await refused.promise;
+          return unreachable(action.commandId);
+        }
+        if (action.kind === "abort") {
+          interrupting.resolve();
+          await answered.promise;
+        }
+        return dispatch(action);
+      };
+
+      voice.operator.available = true;
+      await sending.promise;
+      // Her Cancel waits on the interrupt it sent.
+      const stopping = voice.call("stop", "cancel_operator_task");
+      await interrupting.promise;
+      refused.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+      await Bun.sleep(100);
+      expect(voice.prompts()).toEqual([]);
+
+      answered.resolve();
+      await stopping;
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Count the files"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    let refusals = 1;
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      if (operator.available && refusals-- > 0) throw new OperatorUnavailableError("unreachable");
+      return create(...args);
+    };
+    const voice = await offlineVoiceCall({ operator, manager });
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(refusals).toBe(-1);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "active"]);
+      expect(
+        voice.runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.type === "TaskFailed"),
+      ).toHaveLength(1);
+    } finally {
+      await voice.close();
     }
   });
 });

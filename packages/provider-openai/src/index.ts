@@ -25,6 +25,7 @@ import {
   type RegisterJudge,
   type TurnClassifier,
   type TurnIntent,
+  type WaitingTask,
 } from "./intent.ts";
 
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
@@ -44,6 +45,7 @@ export {
   type ReplyJudge,
   type TurnClassifier,
   type TurnIntent,
+  type WaitingTask,
   type WatchDelivery,
   type WatchTriage,
 } from "./intent.ts";
@@ -88,6 +90,19 @@ type SocketFactory = (
 ) => Promise<Socket>;
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Thrown by `onFunctionCall` when her words took effect but the call could not be told so. The
+ * call is told once it can be, and never that they did not.
+ */
+export class AcknowledgementFailed extends Error {
+  constructor(
+    readonly status: "steered" | "answered" | "queued",
+    options?: ErrorOptions,
+  ) {
+    super(`The ${status} acknowledgement did not reach the call`, options);
+  }
+}
+
 export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -99,11 +114,20 @@ export type FunctionCall = {
    */
   name:
     | "delegate_to_operator"
+    /** She said yes to holding the request that could not start until her computer answers. */
+    | "queue_operator_task"
     | "cancel_operator_task"
     | "steer_operator"
     | "submit_task_draft"
     | "prepare_context";
   instruction?: string;
+  /**
+   * For `queue_operator_task`, and a `cancel_operator_task` that answers an offer: the offer her
+   * answer was judged against. A newer offer is not answered by it.
+   */
+  offerId?: string;
+  /** For a `cancel_operator_task` of the held request: the task she was judged to cancel. */
+  taskId?: string;
   draft?: {
     requestId: string;
     kind: "question" | "approval";
@@ -189,6 +213,10 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
+  /** The request that could not start, offered or held until her computer can be reached. */
+  waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
+  /** She talked past the offer `offerId`, so her later turns no longer answer it. */
+  offerPassed?: (voiceSessionId: string, offerId: string) => void;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /**
@@ -313,6 +341,8 @@ type ActiveCall = {
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
+  /** What held-back delegations must still be told, once the sideband is back. */
+  untold: Array<{ delegationId: string; note: string }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
@@ -435,7 +465,21 @@ const pickGreeting = (random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+/** How a compaction re-seed names a request that could not start. */
+const WAITING_STATE = {
+  offered: "Offered to do once her computer can be reached, if she says yes",
+  queued: "Held until her computer can be reached",
+} as const;
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
+const OFFER_UNCLEAR =
+  "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.";
+/** What the voice model is told once her words took effect. */
+const ACKNOWLEDGED = {
+  steered: "Her addition was passed on to the running work.",
+  answered: "Her answer was passed on and the work is going on.",
+  queued:
+    "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+} as const;
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
 const NOT_ASKED =
@@ -701,6 +745,7 @@ export class OpenAiLiveGateway {
         delegations: new Set(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
+        untold: [],
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
@@ -790,6 +835,8 @@ export class OpenAiLiveGateway {
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           this.flushPendingVisualAnswers(call);
+          for (const { delegationId, note } of call.untold.splice(0))
+            this.tell(call, delegationId, note);
         },
         message: (event) =>
           this.handleMessage(
@@ -941,8 +988,11 @@ export class OpenAiLiveGateway {
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
       const work = this.opts.activeTask?.(call.voiceSessionId);
+      const { waitingTask } = this.waiting(call);
       const lines = [
-        work ? `Work in progress: ${clip(work, 250, "")}` : "No work is in progress.",
+        work
+          ? `Work in progress: ${clip(work, 250, "")}`
+          : `No work is in progress.${waitingTask ? ` ${WAITING_STATE[waitingTask.state]}: ${clip(waitingTask.instruction, 250, "")}` : ""}`,
         ...call.results.map((result, index) => `Result ${index + 1} she was told: ${result}`),
         ...[...call.watchFacts.values()]
           .slice(-2)
@@ -1247,15 +1297,25 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
-        const intent = await this.classify({ dialogue, ...inspection });
+        // Her answer is judged against this offer, and applies to it alone.
+        const waiting = this.waiting(call);
+        const intent = await this.classify({ dialogue, ...waiting, ...inspection });
         if (call.closed) return;
+        this.passOffer(call, intent, waiting);
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+        if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
+          return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
-        // on it, so the work goes ahead as it does when the check is unsure.
-        if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
+        // on it, so the work goes ahead as it does when the check is unsure. While an offer is
+        // open the hand-off would carry the offered request in its transcript, so it is held back
+        // regardless and closed once the sideband is back.
+        if (
+          (intent === "none" || intent === "offer") &&
+          ((call.connected && call.socket) || waiting.waitingTask?.state === "offered")
+        ) {
           const held = intent === "offer" ? NOT_ASKED : NOT_WORK;
           call.heldBack.set(request.turn, held);
-          for (const id of [delegationId, ...folded]) this.append(call, "thinking", id, held);
+          for (const id of [delegationId, ...folded]) this.tell(call, id, held);
           void this.checkBackground(call, dialogue);
           return;
         }
@@ -1309,11 +1369,14 @@ export class OpenAiLiveGateway {
         allowVisual: request.turn.provisionalVisual === true,
         ...(request.turn.androidScreen ? { screenOffered: true } : {}),
       };
-      const intent = await this.classify({ dialogue, ...inspection });
+      const waiting = this.waiting(call);
+      const intent = await this.classify({ dialogue, ...waiting, ...inspection });
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
+      this.passOffer(call, intent, waiting);
       if (this.routeScreenIntent(call, request.turn, intent)) return;
+      if (await this.routeWaiting(call, request.turn, intent, waiting)) return;
       if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
@@ -1327,6 +1390,64 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  /** With no work running, the request that could not start, as the classifier is told it. */
+  private waiting(call: ActiveCall): { waitingTask?: WaitingTask } {
+    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return {};
+    const waitingTask = this.opts.waitingTask?.(call.voiceSessionId);
+    return waitingTask ? { waitingTask } : {};
+  }
+
+  /** A turn that neither answers the offer it was judged against nor is unclear about it ends it. */
+  private passOffer(
+    call: ActiveCall,
+    intent: TurnIntent,
+    { waitingTask }: { waitingTask?: WaitingTask },
+  ) {
+    if (waitingTask?.state !== "offered") return;
+    if (intent === "unsure" || intent === "queue" || intent === "cancel") return;
+    this.opts.offerPassed?.(call.voiceSessionId, waitingTask.offerId);
+  }
+
+  /**
+   * Her yes to holding a request that could not start, her no, or her cancel of the held one,
+   * as judged against `waiting`. An unclear answer to the offer is neither consent nor new work,
+   * so it starts nothing.
+   */
+  private async routeWaiting(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    intent: TurnIntent,
+    { waitingTask }: { waitingTask?: WaitingTask },
+    delegationId?: string,
+    folded: string[] = [],
+  ): Promise<boolean> {
+    const offerId = waitingTask?.state === "offered" ? waitingTask.offerId : undefined;
+    // Held back even while the sideband is down: the hand-off would start the request she was
+    // only asked about.
+    if (intent === "unsure" && delegationId !== undefined && offerId !== undefined) {
+      call.heldBack.set(turn, OFFER_UNCLEAR);
+      for (const id of [delegationId, ...folded]) this.tell(call, id, OFFER_UNCLEAR);
+      return true;
+    }
+    if (intent !== "queue" && intent !== "cancel") return false;
+    // Her answer applies to what it was judged against, even if that request started meanwhile.
+    call.claimed.add(turn);
+    for (const id of folded) this.fold(call, id);
+    await this.emit(
+      call,
+      intent === "queue" ? "queue_operator_task" : "cancel_operator_task",
+      delegationId,
+      undefined,
+      [],
+      waitingTask?.state === "offered"
+        ? { offerId: waitingTask.offerId }
+        : waitingTask
+          ? { taskId: waitingTask.taskId }
+          : {},
+    );
+    return true;
   }
 
   private routeScreenIntent(
@@ -1754,6 +1875,7 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
     instruction?: string,
     folded: string[] = [],
+    target: Pick<FunctionCall, "offerId" | "taskId"> = {},
   ): Promise<void> {
     const providerCallId = delegationId ?? `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
     if (name === "delegate_to_operator") {
@@ -1768,16 +1890,29 @@ export class OpenAiLiveGateway {
         providerCallId,
         name,
         ...(instruction !== undefined ? { instruction } : {}),
+        ...target,
       }))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
     } catch (error) {
       this.opts.onError?.(error);
-      if (name !== "delegate_to_operator") return;
-      // Nothing started, so nothing will report back: say so instead of leaving her waiting.
-      this.endWork(call, providerCallId);
-      this.append(call, "commentary", providerCallId, "That request could not be started.");
+      // They reached the work, so she is not told they did not.
+      if (error instanceof AcknowledgementFailed)
+        return this.tell(call, providerCallId, ACKNOWLEDGED[error.status]);
+      if (name !== "delegate_to_operator" && name !== "steer_operator") return;
+      // Nothing started or reached the work, so nothing will report back: say so instead of
+      // leaving her waiting.
+      if (name === "delegate_to_operator") this.endWork(call, providerCallId);
+      else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+      this.append(
+        call,
+        "commentary",
+        providerCallId,
+        name === "steer_operator"
+          ? "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done."
+          : "That request could not be started.",
+      );
     }
   }
 
@@ -1989,6 +2124,12 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** Close a held-back delegation with `note`, now or once the sideband is back. */
+  private tell(call: ActiveCall, delegationId: string, note: string): void {
+    if (!this.append(call, "thinking", delegationId, note))
+      call.untold.push({ delegationId, note });
+  }
+
   /** Report an operator outcome into the call. The name is the control runtime's contract. */
   async sendFunctionOutput(input: {
     voiceSessionId: string;
@@ -2045,18 +2186,25 @@ export class OpenAiLiveGateway {
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
       deliver("thinking", "That work was cancelled. Nothing more will come of it.");
-    } else if (output.status === "cancellation_requested")
+    } else if (output.status === "unavailable") {
+      this.endWork(call, id);
+      deliver(
+        "commentary",
+        "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+      );
+    } else if (output.status === "queued") deliver("commentary", ACKNOWLEDGED.queued);
+    else if (output.status === "not_queued")
+      deliver("thinking", "Nothing was set aside to do later. Do not say it was.");
+    else if (output.status === "cancellation_requested")
       deliver("thinking", "The running work is being cancelled.");
-    else if (output.status === "steered")
-      deliver("thinking", "Her addition was passed on to the running work.");
+    else if (output.status === "steered") deliver("thinking", ACKNOWLEDGED.steered);
     else if (output.status === "partial") {
       deliver(
         "commentary",
         `Part of the result is in, and the rest is still being worked on: ${trimmed(output.summary)}`,
       );
       if (trimmed(output.summary)) told(`(partial) ${trimmed(output.summary)}`);
-    } else if (output.status === "answered")
-      deliver("thinking", "Her answer was passed on and the work is going on.");
+    } else if (output.status === "answered") deliver("thinking", ACKNOWLEDGED.answered);
     else if (output.status === "answer_refused")
       deliver(
         "commentary",

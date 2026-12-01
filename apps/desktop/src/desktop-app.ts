@@ -1,7 +1,7 @@
 import { mountOperatorPicker } from "@overseer/ui/operator-picker";
 import { operatorModelChoiceSchema } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
-import { createChatProjection } from "@overseer/ui/chat-events";
+import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -171,6 +171,8 @@ const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-con
 
 let identity: OwningClientSession | undefined;
 let activeTaskId: string | undefined;
+/** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
+const heldTasks = createHeldTasks();
 let pendingSubmissionTaskId: string | undefined;
 type ComposerAttachment = {
   uploadId: string;
@@ -787,6 +789,7 @@ function updateComposerAvailability() {
   chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
   chatMic.title = chatMic.getAttribute("aria-label")!;
   sendTaskButton.hidden = !!activeTaskId;
+  cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
   operatorPicker.setSession(
     sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
     !canCompose,
@@ -880,11 +883,11 @@ function clearTimeline(message = "Start or resume a voice session.") {
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;
+  heldTasks.clear();
   pendingApproval = undefined;
   pendingQuestion = undefined;
   approval.dataset.visible = "false";
   renderQuestion();
-  cancelButton.disabled = true;
   updateComposerAvailability();
   renderedContextBoundaryFor = undefined;
 }
@@ -1282,7 +1285,6 @@ async function delegate(instruction: string, attachmentIds: string[]) {
   const taskId = crypto.randomUUID();
   activeTaskId = taskId;
   pendingSubmissionTaskId = taskId;
-  cancelButton.disabled = false;
   updateComposerAvailability();
   chatTimeline.jumpToLatest();
   try {
@@ -1290,7 +1292,6 @@ async function delegate(instruction: string, attachmentIds: string[]) {
   } catch (error) {
     if (activeTaskId === taskId) activeTaskId = undefined;
     if (pendingSubmissionTaskId === taskId) pendingSubmissionTaskId = undefined;
-    cancelButton.disabled = true;
     updateComposerAvailability();
     throw error;
   }
@@ -1309,7 +1310,6 @@ function clearTaskState(taskId: string | undefined) {
   }
   if (activeTaskId !== taskId) return;
   activeTaskId = undefined;
-  cancelButton.disabled = true;
   updateComposerAvailability();
 }
 
@@ -1338,13 +1338,14 @@ function handleControlEvent(event: EventEnvelope) {
     if (row.text && row.role !== "activity")
       void bubbleClient.setText(row.text).catch(reportBubblePresentationError);
   }
+  const started = heldTasks.apply(event);
+  if (started) activeTaskId = started;
   switch (event.type) {
     case "UserTurnFinal":
       if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
       break;
     case "TaskAccepted":
-      activeTaskId = event.taskId;
-      cancelButton.disabled = false;
+      if (!event.payload.queued) activeTaskId = event.taskId;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
         pendingSubmissionTaskId = undefined;
         taskInput.value = "";
@@ -2186,11 +2187,11 @@ loadMoreSessionsButton.addEventListener("click", () => {
 
 interruptButton.addEventListener("click", interruptSpeech);
 cancelButton.addEventListener("click", () => {
-  const taskId = activeTaskId;
+  const taskId = heldTasks.stopTarget(activeTaskId);
   if (!taskId) return;
   void ensureComposerControl()
     .then(async () => {
-      if (activeTaskId === taskId)
+      if (heldTasks.stopTarget(activeTaskId) === taskId)
         await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
     })
     .catch(showError);
