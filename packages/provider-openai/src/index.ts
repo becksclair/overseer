@@ -99,6 +99,8 @@ export type FunctionCall = {
    */
   name:
     | "delegate_to_operator"
+    /** She said yes to holding the request that could not start until her computer answers. */
+    | "queue_operator_task"
     | "cancel_operator_task"
     | "steer_operator"
     | "submit_task_draft"
@@ -112,6 +114,12 @@ export type FunctionCall = {
     response?: string;
   };
 };
+
+/**
+ * A request that could not start because her computer cannot be reached: `offered` while the
+ * offer to do it once it can is open, `queued` once she said yes and it waits to run.
+ */
+export type WaitingTask = { state: "offered" | "queued"; instruction: string };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */
 export type LiveTurn = {
@@ -189,6 +197,8 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
+  /** The request that could not start, offered or held until her computer can be reached. */
+  waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /**
@@ -1247,9 +1257,10 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
-        const intent = await this.classify({ dialogue, ...inspection });
+        const intent = await this.classify({ dialogue, ...this.waiting(call), ...inspection });
         if (call.closed) return;
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+        if (await this.routeWaiting(call, request.turn, intent, delegationId, folded)) return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1309,11 +1320,12 @@ export class OpenAiLiveGateway {
         allowVisual: request.turn.provisionalVisual === true,
         ...(request.turn.androidScreen ? { screenOffered: true } : {}),
       };
-      const intent = await this.classify({ dialogue, ...inspection });
+      const intent = await this.classify({ dialogue, ...this.waiting(call), ...inspection });
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
       if (this.routeScreenIntent(call, request.turn, intent)) return;
+      if (await this.routeWaiting(call, request.turn, intent)) return;
       if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
@@ -1327,6 +1339,34 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  /** With no work running, the request that could not start, as the classifier is told it. */
+  private waiting(call: ActiveCall): { waitingTask?: WaitingTask } {
+    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return {};
+    const waitingTask = this.opts.waitingTask?.(call.voiceSessionId);
+    return waitingTask ? { waitingTask } : {};
+  }
+
+  /** Her yes to holding a request that could not start, or her cancel of the held one. */
+  private async routeWaiting(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    intent: TurnIntent,
+    delegationId?: string,
+    folded: string[] = [],
+  ): Promise<boolean> {
+    if (intent !== "queue" && intent !== "cancel") return false;
+    // Work that started meanwhile has the turn, as a cancel or an addition, through `route`.
+    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return false;
+    call.claimed.add(turn);
+    for (const id of folded) this.fold(call, id);
+    await this.emit(
+      call,
+      intent === "queue" ? "queue_operator_task" : "cancel_operator_task",
+      delegationId,
+    );
+    return true;
   }
 
   private routeScreenIntent(

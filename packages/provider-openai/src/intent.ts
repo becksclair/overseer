@@ -13,8 +13,10 @@ export type TurnIntent =
   | "visual"
   /** Adds to or changes the work that is running. */
   | "steer"
-  /** Stops the work that is running. */
+  /** Stops the work that is running, or the request waiting to run. */
   | "cancel"
+  /** Says yes to the offer to do a request that could not start once her computer answers. */
+  | "queue"
   /** Mentions something the assistant could do on the computer, without asking for it. */
   | "offer"
   /** Conversation only, including what the assistant can answer from what it knows. */
@@ -27,6 +29,8 @@ export type TurnIntentRequest = {
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
+  /** With no task running, the request that could not start and is offered or waiting to run. */
+  waitingTask?: { state: "offered" | "queued"; instruction: string };
   /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
   /** The user explicitly offered screen context for this turn. */
@@ -81,6 +85,24 @@ const IDLE_CHOICES = [
       "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
   },
 ];
+
+/** What she can say about a request that could not start, by whether she has said yes to it. */
+const WAITING_CONTEXT = {
+  offered:
+    "The assistant could not do this request because her computer cannot be reached right now, and offered to do it as soon as it can be:",
+  queued: "This request is waiting to run as soon as her computer can be reached:",
+} as const;
+const WAITING_CHOICES = {
+  offered: {
+    value: "queue",
+    description:
+      "Says yes to the assistant's offer to do that request as soon as her computer can be reached",
+  },
+  queued: {
+    value: "cancel",
+    description: "Stop, abandon, or forget the request that is waiting to run",
+  },
+} as const;
 
 type DecisionsOptions = {
   apiKey: string;
@@ -169,13 +191,14 @@ async function decide(
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
-  return async ({ dialogue, activeTask, allowVisual, screenOffered }) => {
+  return async ({ dialogue, activeTask, waitingTask, allowVisual, screenOffered }) => {
     const activeChoices = allowVisual
       ? ACTIVE_CHOICES
       : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
-    const idleChoices = allowVisual
-      ? IDLE_CHOICES
-      : IDLE_CHOICES.filter((choice) => choice.value !== "visual");
+    const idleChoices = [
+      ...(allowVisual ? IDLE_CHOICES : IDLE_CHOICES.filter((choice) => choice.value !== "visual")),
+      ...(waitingTask ? [WAITING_CHOICES[waitingTask.state]] : []),
+    ];
     try {
       const [answer] = await decideWithConfidence(
         options,
@@ -184,7 +207,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             role: "developer",
             text: activeTask
               ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
-              : "A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.",
+              : `A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.${
+                  waitingTask
+                    ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
+                    : ""
+                }`,
           },
           ...(screenOffered
             ? [
@@ -208,9 +235,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
       if (!answer) return "unsure";
       if (answer.confidence >= MIN_CONFIDENCE) return answer.choice as TurnIntent;
-      // Sure it is not work or visual inspection, but split between offering and talking.
-      const { delegate = 1, visual = 0, offer = 0, none = 0, steer = 0 } = answer.probabilities;
-      if (!activeTask && 1 - delegate - visual >= MIN_CONFIDENCE)
+      // Sure it is neither work, visual inspection, nor about the waiting request, but split
+      // between offering and talking.
+      const {
+        delegate = 1,
+        visual = 0,
+        offer = 0,
+        none = 0,
+        steer = 0,
+        queue = 0,
+        cancel = 0,
+      } = answer.probabilities;
+      if (!activeTask && 1 - delegate - visual - queue - cancel >= MIN_CONFIDENCE)
         return offer >= none ? "offer" : "none";
       // While work runs, an unsure turn is dropped unless it is steered: passing on a remark the
       // work can ignore costs little, losing what she added to it costs her the answer. A doubt

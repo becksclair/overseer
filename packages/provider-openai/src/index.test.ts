@@ -10,6 +10,7 @@ import {
   type LiveTurn,
   type Register,
   type TurnIntent,
+  type WaitingTask,
 } from "./index.ts";
 
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
@@ -54,9 +55,10 @@ function harness(
   const turns: LiveTurn[] = [];
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
-  const classified: Array<{ activeTask?: string; last: string }> = [];
+  const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
   const state: {
     activeTask?: string;
+    waitingTask?: WaitingTask;
     intent: TurnIntent;
     failCalls?: boolean;
     /** Calls wait for this before they return, like a task start that takes a while. */
@@ -104,8 +106,13 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    classify: async ({ dialogue, activeTask }) => {
-      classified.push({ ...(activeTask ? { activeTask } : {}), last: dialogue.at(-1)!.text });
+    waitingTask: () => state.waitingTask,
+    classify: async ({ dialogue, activeTask, waitingTask }) => {
+      classified.push({
+        ...(activeTask ? { activeTask } : {}),
+        ...(waitingTask ? { waitingTask } : {}),
+        last: dialogue.at(-1)!.text,
+      });
       await state.classifyGate;
       return state.intent;
     },
@@ -313,6 +320,48 @@ describe("OpenAiLiveGateway", () => {
       delegation_id: null,
       content: "It failed, and it will not be tried again. The reason given: no such repo",
     });
+  });
+
+  test("a yes to holding a request is passed on as consent, whether or not the voice model delegates it", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build" };
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    live.say("Sure, do that.");
+    await Bun.sleep(120);
+    expect(live.classified.map(({ waitingTask }) => waitingTask)).toEqual([
+      { state: "offered", instruction: "Fix the build" },
+      { state: "offered", instruction: "Fix the build" },
+    ]);
+    expect(
+      live.calls.map(({ name, providerCallId, instruction }) => [
+        name,
+        providerCallId,
+        instruction,
+      ]),
+    ).toEqual([
+      ["queue_operator_task", "item_yes", undefined],
+      ["queue_operator_task", expect.stringMatching(/^overseer_/u), undefined],
+    ]);
+    // Nothing started, so the voice model is not told that work did.
+    expect(live.appends("thinking")).toEqual([]);
+  });
+
+  test("while nothing runs, a cancel of the held request is passed on", async () => {
+    const live = harness({ intent: "cancel" });
+    await live.start();
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build" };
+    live.say("Forget the build thing.");
+    await Bun.sleep(120);
+    live.say("Actually, drop it.");
+    live.delegate("item_drop");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, providerCallId }) => [name, providerCallId])).toEqual([
+      ["cancel_operator_task", expect.stringMatching(/^overseer_/u)],
+      ["cancel_operator_task", "item_drop"],
+    ]);
   });
 
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
@@ -1139,6 +1188,45 @@ const judgeAddition = (choice: string, confidence: number, probabilities: Record
   });
 
 describe("Decisions judges", () => {
+  test("a request that could not start adds the choice to hold it, or to drop it once held", async () => {
+    const verdict = answering([
+      {
+        choice: "queue",
+        confidence: 0.6,
+        probabilities: [
+          { value: "queue", probability: 0.6 },
+          { value: "delegate", probability: 0.1 },
+          { value: "none", probability: 0.3 },
+        ],
+      },
+    ]);
+    const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });
+    const dialogue = [{ role: "user" as const, text: "Yeah, go on then." }];
+    // Unsure between holding it and talking, so it is not taken for talk.
+    expect(
+      await classify({
+        dialogue,
+        waitingTask: { state: "offered", instruction: "Fix the build" },
+      }),
+    ).toBe("unsure");
+    await classify({ dialogue, waitingTask: { state: "queued", instruction: "Fix the build" } });
+    await classify({ dialogue });
+    const choices = verdict.bodies.map((body) =>
+      body.questions[0].choices.map((choice: { value: string }) => choice.value),
+    );
+    expect(choices).toEqual([
+      ["delegate", "offer", "none", "queue"],
+      ["delegate", "offer", "none", "cancel"],
+      ["delegate", "offer", "none"],
+    ]);
+    expect(verdict.bodies[0].input[0].content).toContain(
+      'offered to do it as soon as it can be: "Fix the build"',
+    );
+    expect(verdict.bodies[1].input[0].content).toContain(
+      'waiting to run as soon as her computer can be reached: "Fix the build"',
+    );
+  });
+
   test("a turn that is surely not work is held back even when offer and talk split the vote", async () => {
     const split = answering([
       {
