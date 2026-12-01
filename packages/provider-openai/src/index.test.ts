@@ -1270,10 +1270,16 @@ describe("Decisions judges", () => {
       body.questions[0].choices.map((choice: { value: string }) => choice.value),
     );
     expect(choices).toEqual([
-      ["delegate", "offer", "none", "queue"],
+      ["delegate", "offer", "none", "queue", "cancel"],
       ["delegate", "offer", "none", "cancel"],
       ["delegate", "offer", "none"],
     ]);
+    // While the offer is open, a yes to it is never also a new request.
+    const delegate = (body: any) =>
+      body.questions[0].choices.find((choice: { value: string }) => choice.value === "delegate")
+        .description;
+    expect(delegate(verdict.bodies[0])).not.toContain("offer");
+    expect(delegate(verdict.bodies[2])).toContain("accepts the assistant's offer to do it");
     expect(verdict.bodies[0].input[0].content).toContain(
       'offered to do it as soon as it can be: "Fix the build"',
     );

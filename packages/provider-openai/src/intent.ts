@@ -63,6 +63,8 @@ const ACTIVE_CHOICES = [
       "Small talk, a backchannel, or a question the assistant can answer without the computer",
   },
 ];
+const NEW_WORK =
+  "Asks for work to be done, or asks about the current state of anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar, the web, the weather, the news. Or answers a question the assistant asked about such work";
 const IDLE_CHOICES = [
   {
     value: "visual",
@@ -71,8 +73,7 @@ const IDLE_CHOICES = [
   },
   {
     value: "delegate",
-    description:
-      "Asks for work to be done, or asks about the current state of anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar, the web, the weather, the news. Or answers a question the assistant asked about such work, or accepts the assistant's offer to do it",
+    description: `${NEW_WORK}, or accepts the assistant's offer to do it`,
   },
   {
     value: "offer",
@@ -92,16 +93,19 @@ const WAITING_CONTEXT = {
     "The assistant could not do this request because her computer cannot be reached right now, and offered to do it as soon as it can be:",
   queued: "This request is waiting to run as soon as her computer can be reached:",
 } as const;
+/** While the offer is open, her yes to it is `queue` alone, and new work is `delegate`. */
 const WAITING_CHOICES = {
-  offered: {
-    value: "queue",
-    description:
-      "Says yes to the assistant's offer to do that request as soon as her computer can be reached",
-  },
-  queued: {
-    value: "cancel",
-    description: "Stop, abandon, or forget the request that is waiting to run",
-  },
+  offered: [
+    {
+      value: "queue",
+      description:
+        "Says yes to the assistant's offer to do that request as soon as her computer can be reached",
+    },
+    { value: "cancel", description: "Says no to that offer" },
+  ],
+  queued: [
+    { value: "cancel", description: "Stop, abandon, or forget the request that is waiting to run" },
+  ],
 } as const;
 
 type DecisionsOptions = {
@@ -196,8 +200,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       ? ACTIVE_CHOICES
       : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
     const idleChoices = [
-      ...(allowVisual ? IDLE_CHOICES : IDLE_CHOICES.filter((choice) => choice.value !== "visual")),
-      ...(waitingTask ? [WAITING_CHOICES[waitingTask.state]] : []),
+      ...IDLE_CHOICES.flatMap((choice) => {
+        if (choice.value === "visual" && !allowVisual) return [];
+        if (choice.value === "delegate" && waitingTask?.state === "offered")
+          return [{ value: "delegate", description: NEW_WORK }];
+        return [choice];
+      }),
+      ...(waitingTask ? WAITING_CHOICES[waitingTask.state] : []),
     ];
     try {
       const [answer] = await decideWithConfidence(
