@@ -3127,12 +3127,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } finally {
       draining = false;
     }
+    // An owned ledger is closed once shutdown began.
+    if (closing) return;
     queueRetryMs = firstQueueRetryMs;
     clearTimeout(queueRetry);
     queueRetry = undefined;
     const next = ledger.queuedTaskDispatches()[0];
     // The claim refuses it if another task took the operator or a Cancel ended it meanwhile.
-    if (next && !closing && !active && !operatorSettling) await dispatchPending(next);
+    if (next && !active && !operatorSettling) await dispatchPending(next);
   }
 
   /** Asks T3 again after the backoff, doubling it up to 30 s while T3 does not answer. */

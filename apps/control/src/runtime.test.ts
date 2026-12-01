@@ -9093,6 +9093,32 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a probe that answers after shutdown began sends nothing and reports nothing", async () => {
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    const answer = Promise.withResolvers<void>();
+    let probing = 0;
+    manager.probe = async () => {
+      probing += 1;
+      await answer.promise;
+    };
+    const errors: unknown[] = [];
+    const voice = await offlineVoiceCall({
+      operator,
+      manager,
+      onError: (error) => errors.push(error),
+    });
+    await voice.askWhileDown("ask", "Fix the failing build");
+    await voice.call("yes", "queue_operator_task");
+    await until(() => probing === 1);
+    await voice.close();
+    operator.available = true;
+    answer.resolve();
+    await Bun.sleep(50);
+    expect(errors).toEqual([]);
+    expect(operator.actions).toEqual([]);
+  });
+
   test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
     const operator = new SwitchableOperator();
     const manager = new SwitchableManager(operator);
