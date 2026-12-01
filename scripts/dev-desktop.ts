@@ -65,6 +65,8 @@ function startMainWatch(entry: string, output: string) {
     "--target=node",
     "--format=cjs",
     "--external=electron",
+    // Dev builds never check for updates; see scripts/build-desktop.ts.
+    '--define=OVERSEER_UPDATES_ORIGIN=""',
     `--outfile=${output}`,
   ]);
   void watcher.exited.then((exitCode) => {
