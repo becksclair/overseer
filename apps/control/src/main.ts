@@ -24,6 +24,7 @@ import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
+import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -318,7 +319,15 @@ async function startDaemon(
 
 if (import.meta.main)
   await main().catch((error: unknown) => {
-    if (!(error instanceof StartupError)) throw error;
+    // T3 errors reach here only when startup finds a recorded thread T3 refuses, not an outage.
+    if (
+      !(
+        error instanceof StartupError ||
+        error instanceof T3CredentialError ||
+        error instanceof T3McpError
+      )
+    )
+      throw error;
     console.error(`overseerd could not start: ${error.message}`);
     process.exit(1);
   });
