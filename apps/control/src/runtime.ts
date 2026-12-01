@@ -1125,11 +1125,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         settings.operator.runtime_mode,
       );
       const binding = bindingFromOperator(generation, operator);
-      if (!ledger.bindOperatorThread(binding)) {
+      const discard = () =>
+        options.operators.discard(operator).catch((error) => options.onError?.(error));
+      let bound: boolean;
+      try {
+        bound = ledger.bindOperatorThread(binding);
+      } catch (error) {
+        // Shut down meanwhile: the closed ledger recorded nothing, so the thread is nobody's.
+        await discard();
+        throw error;
+      }
+      if (!bound) {
         // Deleted or Reset meanwhile. Creation is keyed by session and generation, so the
         // thread may be one this generation already recorded.
-        if (ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
-          await options.operators.discard(operator).catch((error) => options.onError?.(error));
+        if (ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined) await discard();
         throw new Error(`Session ${sessionId} changed while its operator thread was created`);
       }
       sessionOperators.set(sessionId, operator);

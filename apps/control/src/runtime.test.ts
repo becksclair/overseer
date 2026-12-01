@@ -8058,6 +8058,25 @@ describe("operator thread created on first use", () => {
     }
   });
 
+  test("a thread whose creation finishes after shutdown is discarded", async () => {
+    const manager = new GatedCreateManager(new FakeOperator());
+    manager.gate = Promise.withResolvers<void>();
+    const runtime = await createOperatorRuntime({ operators: manager });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+    );
+    await inbox.type("session");
+    const model = changeModel(runtime.port).catch(() => undefined);
+    await until(() => manager.creating === 1);
+    await runtime.close();
+
+    manager.gate.resolve();
+    await until(() => manager.discarded.length > 0);
+    expect(manager.discarded).toEqual(["operator-session"]);
+    await model;
+  });
+
   test("a task cancelled while its thread is resolved is not sent to it, even after Reset", async () => {
     const { operator, manager, runtime, inbox, session } = await delegationAwaitingThread();
     try {
