@@ -8896,6 +8896,38 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request is sent with the conversation it was asked in, not the one about holding it", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      voice.said("Open the overseer repo", 1_000);
+      await voice.askWhileDown("ask", "Fix the failing build there");
+      const kate = (text: string, startMs: number) =>
+        voice.runtime.recordVoiceTurn({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          role: "assistant",
+          text,
+          startMs,
+        });
+      kate("Your computer cannot be reached. Shall I do it once it can?", 2_000);
+      voice.said("Hmm, what?", 3_000);
+      kate("Shall I fix the build once your computer is back?", 4_000);
+      kate("I can hold it for you.", 5_000);
+      voice.said("Yes please", 6_000);
+      kate("Will do.", 7_000);
+      await voice.answer("yes", "queue_operator_task");
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      const [prompt] = voice.operator.actions;
+      expect(prompt?.kind === "prompt" && prompt.transcriptTail?.items).toEqual([
+        { role: "user", text: "Open the overseer repo" },
+      ]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("a held request's events say it waits without holding the operator, then that it started", async () => {
     const voice = await offlineVoiceCall();
     try {

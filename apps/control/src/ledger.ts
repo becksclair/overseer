@@ -3428,8 +3428,14 @@ export class Ledger {
     publish?: (event: EventEnvelope) => void,
     finalDelegation?: DelegationInput,
     actorId?: string,
-    /** A TaskSteer she chose to hold until T3 Code answers. */
-    { queued = false }: { queued?: boolean } = {},
+    /**
+     * A TaskSteer she chose to hold until T3 Code answers, with the transcript tail frozen when she
+     * first asked for it.
+     */
+    {
+      queued = false,
+      transcriptTail: frozenTail,
+    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (queued && command.type !== "TaskSteer") throw new Error("Only a task can be queued");
@@ -3465,12 +3471,13 @@ export class Ledger {
         );
       }
       const transcriptTail =
-        command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+        frozenTail ??
+        (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
             )
-          : undefined;
+          : undefined);
 
       const taskAttachments =
         command.type === "TaskSteer"

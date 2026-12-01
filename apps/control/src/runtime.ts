@@ -3537,8 +3537,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       .catch(() => undefined);
   };
 
-  /** Stores the request she chose to hold until T3 answers. It waits outside the one-task slot. */
-  const commitQueued = (call: FunctionCall, connectionEpoch: number, instruction: string) => {
+  /**
+   * Stores the request she chose to hold until T3 answers, with the conversation it was asked in.
+   * It waits outside the one-task slot.
+   */
+  const commitQueued = (call: FunctionCall, connectionEpoch: number, offeredCommandId: string) => {
+    const offered = ledger.taskDispatchForCommand(offeredCommandId);
+    if (!offered) throw new Error(`Missing task dispatch ${offeredCommandId}`);
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
     const command = {
@@ -3553,7 +3558,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ingestionPolicy: "eligible",
       createdAt: new Date().toISOString(),
       type: "TaskSteer",
-      payload: { instruction, includeTranscriptTail: true },
+      payload: { instruction: offered.instruction },
     } satisfies CommandEnvelope;
     ledger.commitCommand(
       command,
@@ -3578,7 +3583,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerCallId: call.providerCallId,
       },
       undefined,
-      { queued: true },
+      {
+        queued: true,
+        ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
+      },
     );
     // It is stored now, so it is sent once T3 answers whether or not the call hears it was held.
     drainSoon();
@@ -3715,7 +3723,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const offer = call.offerId === connection.offer?.id ? connection.offer : undefined;
       if (offer) {
         connection.offer = undefined;
-        commitQueued(call, connection.connectionEpoch, offer.instruction);
+        commitQueued(call, connection.connectionEpoch, offer.id);
       }
       await options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId: call.voiceSessionId,
