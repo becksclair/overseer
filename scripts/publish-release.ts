@@ -149,17 +149,16 @@ async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentit
 }
 
 async function publish(tag: string) {
-  const values = readReleaseConfig(
+  const {
+    OVERSEER_UPDATES_ORIGIN: baseUrl,
+    OVERSEER_UPDATES_SSH_HOST: sshHost,
+    OVERSEER_UPDATES_REMOTE_ROOT: remoteRoot,
+  } = readReleaseConfig(
     "OVERSEER_UPDATES_ORIGIN",
     "OVERSEER_UPDATES_SSH_HOST",
     "OVERSEER_UPDATES_REMOTE_ROOT",
   );
-  const config: PublishConfig = {
-    baseUrl: values.OVERSEER_UPDATES_ORIGIN,
-    sshHost: values.OVERSEER_UPDATES_SSH_HOST,
-    remoteRoot: values.OVERSEER_UPDATES_REMOTE_ROOT,
-  };
-  const { baseUrl, sshHost, remoteRoot } = config;
+  const config: PublishConfig = { baseUrl, sshHost, remoteRoot };
   const head = (await $`git rev-parse HEAD`.cwd(root).quiet()).text().trim();
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);

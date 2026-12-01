@@ -40,8 +40,7 @@ const TERRA_TIERS: Cell[] = ["default", "priority"].map((tier) =>
 
 const TASKS = {
   trivial: "Reply with exactly the word: ready",
-  lookup:
-    `How many .ts files are directly in ${CONTROL_SRC} (not in subfolders), and which one has the most lines? Answer in one short sentence.`,
+  lookup: `How many .ts files are directly in ${CONTROL_SRC} (not in subfolders), and which one has the most lines? Answer in one short sentence.`,
   clarify: "Fix the thing I mentioned earlier.",
   canary: "What's the operator check phrase?",
 } as const;

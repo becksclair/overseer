@@ -42,11 +42,7 @@ test("reads every key from the release file and drops a trailing slash", async (
   );
 
   expect(
-    read([
-      "OVERSEER_UPDATES_ORIGIN",
-      "OVERSEER_UPDATES_SSH_HOST",
-      "OVERSEER_UPDATES_REMOTE_ROOT",
-    ]),
+    read(["OVERSEER_UPDATES_ORIGIN", "OVERSEER_UPDATES_SSH_HOST", "OVERSEER_UPDATES_REMOTE_ROOT"]),
   ).toEqual({
     config: {
       OVERSEER_UPDATES_ORIGIN: "https://updates.example.test/overseer/updates",
