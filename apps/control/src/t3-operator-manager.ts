@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { lstat, readlink, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import type { OperatorModelChoice } from "@overseer/protocol";
 import {
+  OperatorUnavailableError,
   T3CredentialError,
   T3McpClient,
   T3OperatorManager,
@@ -10,8 +12,18 @@ import {
   ensureLearningSkill,
   ensureT3OperatorProject,
   operatorSkillsDirectory,
+  operatorUnavailableReason,
   readT3Credential,
   t3AccessToken,
+  type OperatorAvailability,
+  type OperatorContract,
+  type OperatorDeletionResult,
+  type OperatorManagerContract,
+  type OperatorModelSelection,
+  type OperatorTarget,
+  type OperatorThreadMode,
+  type ProblemReportLaunch,
+  type T3ReadOnlyInspector,
 } from "@overseer/t3-operator";
 
 /** Expose the shipped skill to this project's agents while preserving user-owned skills. */
@@ -52,18 +64,23 @@ export async function provisionMusicSkill(
  * Connect overseerd to the local T3 Code server as its approved MCP client, and resolve the
  * dedicated operator project (created with its instructions on first use).
  */
-export async function createT3OperatorManager(options: {
+export type T3OperatorSettings = {
   credentialPath?: string | undefined;
   origin?: string | undefined;
   projectId?: string | undefined;
   workspaceRoot: string;
   onError?: (error: unknown) => void;
-}): Promise<T3OperatorManager> {
+};
+
+export async function createT3OperatorManager(
+  options: T3OperatorSettings,
+): Promise<T3OperatorManager> {
   const credentialPath = options.credentialPath ?? defaultT3CredentialPath();
   const credential = await readT3Credential(credentialPath);
   if (credential.expiresAt <= Date.now())
     throw new T3CredentialError(
       `The T3 Code credential expired on ${new Date(credential.expiresAt).toISOString()}. Run \`bun run t3:sign-in\` and approve Overseer in T3 Code.`,
+      "expired",
     );
   const client = new T3McpClient({
     origin: options.origin ?? credential.origin,
@@ -102,4 +119,118 @@ export async function createT3OperatorManager(options: {
       ),
     );
   return new T3OperatorManager({ client, projectId, onError: options.onError });
+}
+
+/**
+ * Serves before T3 Code can be reached. Each use connects if needed: it reads the credential
+ * again, resolves the project and installs the skills. Concurrent uses share one attempt, a
+ * failed attempt is retried by the next use, and a connected manager is kept.
+ */
+export class LazyT3OperatorManager implements OperatorManagerContract {
+  readonly #settings: T3OperatorSettings;
+  #availability: OperatorAvailability = { status: "connecting" };
+  #manager: T3OperatorManager | undefined;
+  #attempt: Promise<T3OperatorManager> | undefined;
+
+  constructor(settings: T3OperatorSettings) {
+    this.#settings = settings;
+  }
+
+  availability(): OperatorAvailability {
+    return this.#availability;
+  }
+
+  /**
+   * Rejects with OperatorUnavailableError, whose cause is the underlying failure, while T3 is
+   * unavailable. Any other failure, such as an unknown project, is rethrown unchanged.
+   */
+  connect(): Promise<T3OperatorManager> {
+    if (this.#manager) return Promise.resolve(this.#manager);
+    this.#attempt ??= createT3OperatorManager(this.#settings)
+      .then(
+        (manager) => {
+          this.#manager = manager;
+          this.#availability = { status: "available" };
+          return manager;
+        },
+        (error: unknown) => {
+          const reason = operatorUnavailableReason(error);
+          if (!reason) {
+            this.#availability = { status: "failed" };
+            throw error;
+          }
+          this.#availability = { status: "unavailable", reason };
+          throw new OperatorUnavailableError(reason, { cause: error });
+        },
+      )
+      .finally(() => {
+        this.#attempt = undefined;
+      });
+    return this.#attempt;
+  }
+
+  async create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    model: OperatorModelSelection,
+    runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract> {
+    return (await this.connect()).create(voiceSessionId, threadGeneration, model, runtimeMode);
+  }
+
+  async bind(target: OperatorTarget): Promise<OperatorContract> {
+    return (await this.connect()).bind(target);
+  }
+
+  async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
+    let manager: T3OperatorManager;
+    try {
+      manager = await this.connect();
+    } catch (error) {
+      return { kind: "failed", target, phase: "pre-delete", reason: (error as Error).message };
+    }
+    return manager.deleteTarget(target);
+  }
+
+  async discard(operator: OperatorContract): Promise<void> {
+    return (await this.connect()).discard(operator);
+  }
+
+  settleWhenIdle(target: OperatorTarget): void {
+    // Best effort: a settle that cannot connect is dropped, and reported unless T3 is just down.
+    this.connect().then(
+      (manager) => manager.settleWhenIdle(target),
+      (error: unknown) => {
+        if (!(error instanceof OperatorUnavailableError)) this.#settings.onError?.(error);
+      },
+    );
+  }
+
+  async catalog(search?: string) {
+    return (await this.connect()).catalog(search);
+  }
+
+  async threadModel(threadId: string, choice?: OperatorModelChoice) {
+    return (await this.connect()).threadModel(threadId, choice);
+  }
+
+  async reportDefaultModel() {
+    return (await this.connect()).reportDefaultModel();
+  }
+
+  async launchProblemReport(input: ProblemReportLaunch) {
+    return (await this.connect()).launchProblemReport(input);
+  }
+
+  readOnlyInspector(): T3ReadOnlyInspector {
+    const inspector = async () => (await this.connect()).readOnlyInspector();
+    return {
+      listThreads: async (input) => (await inspector()).listThreads(input),
+      readThreadActivity: async (threadId, limit) =>
+        (await inspector()).readThreadActivity(threadId, limit),
+      listPendingQuestions: async (threadId) => (await inspector()).listPendingQuestions(threadId),
+      readPendingQuestion: async (threadId, requestId) =>
+        (await inspector()).readPendingQuestion(threadId, requestId),
+    };
+  }
 }

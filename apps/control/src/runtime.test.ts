@@ -13,7 +13,11 @@ import type {
   OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { T3McpError } from "@overseer/t3-operator";
+import {
+  OperatorUnavailableError,
+  T3McpError,
+  type OperatorAvailability,
+} from "@overseer/t3-operator";
 import {
   loadBundledPersonas,
   OPENAI_LIVE_CALL_RULES,
@@ -7229,6 +7233,402 @@ describe("sending work back to the operator", () => {
       } finally {
         await close();
       }
+    }
+  });
+});
+
+/** A T3 thread that fails to subscribe while T3 Code is down, and records each subscription. */
+class SwitchableOperator extends FakeOperator {
+  available = true;
+  readonly resumes: boolean[] = [];
+
+  override async events(
+    signal?: AbortSignal,
+    options?: { resume?: boolean },
+  ): Promise<AsyncIterable<OperatorEvent>> {
+    if (!this.available)
+      throw new T3McpError("T3 Code is not reachable", "definite", "unreachable");
+    this.resumes.push(options?.resume === true);
+    return super.events(signal);
+  }
+}
+
+/** The lazy manager's behavior: it throws OperatorUnavailableError until T3 Code returns. */
+class SwitchableManager extends FakeOperatorManager {
+  readonly #operator: SwitchableOperator;
+  /** T3 is up but refuses the recorded thread. */
+  refuseThreads = false;
+
+  constructor(operator: SwitchableOperator) {
+    super(operator);
+    this.#operator = operator;
+  }
+
+  availability(): OperatorAvailability {
+    return this.#operator.available
+      ? { status: "available" }
+      : { status: "unavailable", reason: "unreachable" };
+  }
+
+  override async create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    model: OperatorModelSelection,
+    runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract> {
+    if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
+    return super.create(voiceSessionId, threadGeneration, model, runtimeMode);
+  }
+
+  override async bind(target: OperatorTarget): Promise<OperatorContract> {
+    if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
+    if (this.refuseThreads) throw new T3McpError("thread not found", "definite", "not_found");
+    return super.bind(target);
+  }
+}
+
+/** A ledger left by a daemon that stopped with one task in the given dispatch state. */
+function stoppedWith(state: "pending" | "active") {
+  const ledger = new Ledger(":memory:");
+  const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", binding("voice-1"));
+  ledger.commitCommand(taskCommand("voice-1", epoch, "recovered"), () => [
+    {
+      eventId: "recovered-accepted",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskAccepted",
+      payload: {},
+    },
+  ]);
+  if (state === "active") {
+    ledger.claimTaskDispatch("recovered");
+    ledger.transitionTaskDispatch("recovered", "dispatching", "active");
+  }
+  return ledger;
+}
+
+/** Resumes the recovered session `voice-1` over the control socket. */
+async function resumeRecovered(port: number | undefined) {
+  const inbox = await Inbox.open(`ws://127.0.0.1:${port}/v1/control`);
+  inbox.socket.send(
+    JSON.stringify({ type: "resume", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  return { inbox, session };
+}
+
+function cancelTask(connectionEpoch: number) {
+  return {
+    ...taskCommand("voice-1", connectionEpoch, "cancel"),
+    type: "TaskCancel",
+    payload: { reason: "Stop" },
+  };
+}
+
+describe("operator unavailable", () => {
+  test("a delegation while T3 is down fails as retryable without being sent", async () => {
+    const operator = new SwitchableOperator();
+    const runtime = await createOperatorRuntime({ operators: new SwitchableManager(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+
+      operator.available = false;
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "down")));
+      await until(() => runtime.ledger.taskDispatchForCommand("down")?.state === "failed");
+      expect(operator.actions).toEqual([]);
+      expect(
+        runtime.ledger.replay("voice-1", 0).events.find((event) => event.type === "TaskFailed")
+          ?.payload,
+      ).toEqual({
+        code: "operator_unavailable",
+        message: "The operator is unavailable, so the task was not sent",
+        retryable: true,
+      });
+
+      operator.available = true;
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "returned"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => runtime.ledger.taskDispatchForCommand("returned")?.state === "active");
+      expect(operator.actions).toEqual([expect.objectContaining({ commandId: "returned" })]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("an active task recovered while T3 is down resumes its run once T3 returns", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${runtime.port}/health`)).json()).toEqual({
+        ok: true,
+        operator: { status: "unavailable", reason: "unreachable" },
+      });
+      await Bun.sleep(50);
+      expect(operator.resumes).toEqual([]);
+
+      operator.available = true;
+      await until(() => operator.resumes.length === 1);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "recovered-text",
+        threadId: "operator-session",
+        messageID: "message-1",
+        text: "Done while overseerd was down",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "recovered-idle", threadId: "operator-session" });
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "completed");
+      expect(operator.resumes).toEqual([true]);
+      expect(operator.actions).toEqual([]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a pending task recovered while T3 is down is sent once, after T3 returns", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      await Bun.sleep(50);
+      expect(ledger.taskDispatchForCommand("recovered")?.state).toBe("pending");
+      expect(operator.actions).toEqual([]);
+
+      operator.available = true;
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "active");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([
+        expect.objectContaining({ kind: "prompt", commandId: "recovered" }),
+      ]);
+      expect(operator.resumes).toEqual([false]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a command for the recovered session waits for recovery to replay its run", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({ kind: "abort", commandId: "cancel" });
+      expect(operator.resumes).toEqual([true]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("cancelling a pending task during an outage needs no T3, and it is never sent", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      operator.available = false;
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+      expect(ledger.replay("voice-1", 0).events.map((event) => event.type)).toContain(
+        "TaskCancelled",
+      );
+
+      // The next task recovers the session's thread, and only that task is sent.
+      operator.available = true;
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "next"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => ledger.taskDispatchForCommand("next")?.state === "active");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([
+        expect.objectContaining({ kind: "prompt", commandId: "next" }),
+      ]);
+      expect(ledger.taskDispatchForCommand("recovered")?.state).toBe("cancelled");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("cancelling a pending task just as T3 returns sends no prompt", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a command waiting on recovery when the runtime closes is not sent", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      // Recovery is still subscribing when the runtime closes.
+      const subscribe = operator.events.bind(operator);
+      operator.events = async (signal, options) => {
+        await Bun.sleep(100);
+        return subscribe(signal, options);
+      };
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await Bun.sleep(30);
+      inbox.socket.close();
+      await runtime.close();
+      await Bun.sleep(200);
+      expect(operator.actions).toEqual([]);
+      expect(operator.resumes).toEqual([true]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a recorded thread T3 refuses after it returns is reported once, and the next use retries", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const errors: unknown[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 5,
+      onError: (error) => errors.push(error),
+    });
+    try {
+      operator.available = true;
+      manager.refuseThreads = true;
+      await until(() => errors.length > 0);
+      await Bun.sleep(200);
+      expect(errors.map((error) => (error as Error).message)).toEqual(["thread not found"]);
+
+      manager.refuseThreads = false;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({ kind: "abort", commandId: "cancel" });
+      expect(operator.resumes).toEqual([true]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a control action whose operator cannot be resolved reports why, and says it was not sent", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const errors: unknown[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 60_000,
+      onError: (error) => errors.push(error),
+    });
+    const progress = () =>
+      ledger
+        .replay("voice-1", 0)
+        .events.filter((event) => event.type === "TaskProgress")
+        .map((event) => (event.payload as { message: string }).message);
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      manager.refuseThreads = true;
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => progress().length === 1);
+      expect(progress()).toEqual(["The operator could not be reached, so nothing was sent"]);
+      expect(errors.map((error) => (error as Error).message)).toEqual(["thread not found"]);
+
+      // A refusal from the operator itself still reads as one.
+      manager.refuseThreads = false;
+      operator.dispatch = async (action) => ({
+        kind: "rejected",
+        commandId: action.commandId,
+        reason: "busy",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(session.connectionEpoch),
+          commandId: "cancel-2",
+          eventId: "event-cancel-2",
+        }),
+      );
+      await until(() => progress().length === 2);
+      expect(progress()[1]).toBe("The operator rejected the dispatch");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
     }
   });
 });

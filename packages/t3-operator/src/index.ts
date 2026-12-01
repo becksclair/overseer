@@ -20,6 +20,7 @@ import {
   spokenRichReply,
   type OperatorDisplay,
 } from "./display.ts";
+import { T3CredentialError } from "./credential.ts";
 import { T3McpClient, T3McpError } from "./mcp-client.ts";
 import {
   findRegisteredProject,
@@ -239,8 +240,48 @@ export interface T3ReadOnlyInspector {
   ): Promise<{ prompt?: string; questions?: Array<{ question?: string }> }>;
 }
 
+export type OperatorUnavailableReason =
+  | "credential-missing"
+  | "credential-expired"
+  | "credential-invalid"
+  | "unreachable";
+
+export type OperatorAvailability =
+  | { status: "connecting" }
+  | { status: "available" }
+  | { status: "unavailable"; reason: OperatorUnavailableReason }
+  /** Connecting failed for a reason other than an outage, such as an unknown project. */
+  | { status: "failed" };
+
+/** The operator could not be reached, so nothing was sent to it. */
+export class OperatorUnavailableError extends Error {
+  readonly reason: OperatorUnavailableReason;
+  constructor(unavailable: OperatorUnavailableReason, options?: ErrorOptions) {
+    super(`The operator is unavailable (${unavailable})`, options);
+    this.name = "OperatorUnavailableError";
+    this.reason = unavailable;
+  }
+}
+
+/**
+ * Why T3 Code cannot serve Overseer right now: it is down, or will not accept the credential.
+ * Undefined for any other failure.
+ */
+export function operatorUnavailableReason(error: unknown): OperatorUnavailableReason | undefined {
+  if (error instanceof OperatorUnavailableError) return error.reason;
+  if (error instanceof T3CredentialError) return `credential-${error.reason}`;
+  if (!(error instanceof T3McpError)) return undefined;
+  if (error.code === "unauthorized") return "credential-invalid";
+  if (
+    error.kind === "ambiguous" ||
+    error.code === "unreachable" ||
+    error.code === "session_expired"
+  )
+    return "unreachable";
+  return undefined;
+}
+
 export interface OperatorManagerContract {
-  readonly projectId: string;
   create(
     voiceSessionId: string,
     threadGeneration: number,
@@ -257,6 +298,8 @@ export interface OperatorManagerContract {
   reportDefaultModel?(): Promise<OperatorModelChoice>;
   launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
   readOnlyInspector?(): T3ReadOnlyInspector;
+  /** The last known connection state. Never waits for a connection. */
+  availability?(): OperatorAvailability;
 }
 
 const TRANSCRIPT_TAIL_WARNING =

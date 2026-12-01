@@ -16,9 +16,11 @@ export const DEFAULT_T3_ORIGIN = "http://127.0.0.1:3773";
 export const defaultT3CredentialPath = () => join(homedir(), ".overseer", "t3-mcp-client.json");
 
 export class T3CredentialError extends Error {
-  constructor(message: string) {
+  readonly reason: "missing" | "invalid" | "expired";
+  constructor(message: string, reason: T3CredentialError["reason"]) {
     super(message);
     this.name = "T3CredentialError";
+    this.reason = reason;
   }
 }
 
@@ -29,14 +31,17 @@ export async function readT3Credential(path = defaultT3CredentialPath()): Promis
   try {
     raw = await readFile(path, "utf8");
   } catch {
-    throw new T3CredentialError(`No T3 Code credential at ${path}. ${SIGN_IN_HINT}`);
+    throw new T3CredentialError(`No T3 Code credential at ${path}. ${SIGN_IN_HINT}`, "missing");
   }
   let parsed: Partial<T3Credential>;
   try {
     // `null` is valid JSON; it falls through to the shape check below.
     parsed = (JSON.parse(raw) ?? {}) as Partial<T3Credential>;
   } catch {
-    throw new T3CredentialError(`The T3 Code credential at ${path} is malformed. ${SIGN_IN_HINT}`);
+    throw new T3CredentialError(
+      `The T3 Code credential at ${path} is malformed. ${SIGN_IN_HINT}`,
+      "invalid",
+    );
   }
   if (
     typeof parsed.origin !== "string" ||
@@ -44,7 +49,10 @@ export async function readT3Credential(path = defaultT3CredentialPath()): Promis
     typeof parsed.accessToken !== "string" ||
     typeof parsed.expiresAt !== "number"
   )
-    throw new T3CredentialError(`The T3 Code credential at ${path} is malformed. ${SIGN_IN_HINT}`);
+    throw new T3CredentialError(
+      `The T3 Code credential at ${path} is malformed. ${SIGN_IN_HINT}`,
+      "invalid",
+    );
   return parsed as T3Credential;
 }
 
@@ -60,7 +68,7 @@ export function t3AccessToken(path = defaultT3CredentialPath()) {
       cachedModified = modified;
     }
     if (cached.expiresAt <= Date.now())
-      throw new T3CredentialError(`The T3 Code credential has expired. ${SIGN_IN_HINT}`);
+      throw new T3CredentialError(`The T3 Code credential has expired. ${SIGN_IN_HINT}`, "expired");
     return cached.accessToken;
   };
 }

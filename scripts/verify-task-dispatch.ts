@@ -13,17 +13,18 @@ import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type {
-  OperatorAction,
-  OperatorCatalog,
-  OperatorContract,
-  OperatorEvent,
-  OperatorManagerContract,
-  OperatorModelSelection,
-  OperatorResult,
-  OperatorTarget,
-  OperatorThreadMode,
-} from "@overseer/t3-operator";
+import {
+  OperatorUnavailableError,
+  type OperatorAction,
+  type OperatorCatalog,
+  type OperatorContract,
+  type OperatorEvent,
+  type OperatorManagerContract,
+  type OperatorModelSelection,
+  type OperatorResult,
+  type OperatorTarget,
+  type OperatorThreadMode,
+} from "../packages/t3-operator/src/index.ts";
 import { Ledger, type EventDraft, type OperatorBinding } from "../apps/control/src/ledger.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
 
@@ -83,6 +84,8 @@ function accepted(commandId: string, taskId: string): EventDraft {
 
 class CountingOperator implements OperatorContract {
   readonly prompts: OperatorAction[] = [];
+  /** Whether each event subscription asked T3 to replay the latest run. */
+  readonly resumes: boolean[] = [];
   readonly target: OperatorTarget = {
     projectId: "/project",
     threadId: THREAD,
@@ -107,7 +110,11 @@ class CountingOperator implements OperatorContract {
     return undefined;
   }
 
-  async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+  async events(
+    signal?: AbortSignal,
+    options?: { resume?: boolean },
+  ): Promise<AsyncIterable<OperatorEvent>> {
+    this.resumes.push(options?.resume === true);
     return {
       [Symbol.asyncIterator]() {
         return {
@@ -126,6 +133,8 @@ class CountingOperator implements OperatorContract {
 
 class CountingManager implements OperatorManagerContract {
   readonly projectId = "/project";
+  /** False while T3 Code is down: binding fails as the lazy manager's does. */
+  available = true;
 
   constructor(private readonly operator: CountingOperator) {}
 
@@ -139,6 +148,7 @@ class CountingManager implements OperatorManagerContract {
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
+    if (!this.available) throw new OperatorUnavailableError("unreachable");
     if (target.projectId !== this.projectId || target.threadId !== THREAD)
       throw new Error(`recovered binding ${target.projectId} ${target.threadId} is not this task`);
     return this.operator;
@@ -242,24 +252,42 @@ function claimWithoutSending(path: string): void {
   }
 }
 
-async function boot(path: string, kind: OperatorResult["kind"]) {
+async function boot(path: string, kind: OperatorResult["kind"], available: boolean) {
   const operator = new CountingOperator(kind);
+  const manager = new CountingManager(operator);
+  manager.available = available;
   const errors: unknown[] = [];
   const runtime = await createOperatorRuntime({
     ledgerPath: path,
-    operators: new CountingManager(operator),
+    operators: manager,
+    recoveryRetryMs: 10,
     onError: (error) => errors.push(error),
   });
-  return { runtime, operator, errors };
+  return { runtime, operator, manager, errors };
 }
 
+/**
+ * Start the runtime on a stopped daemon's ledger and wait for the dispatch to settle. With
+ * `outage`, T3 is unavailable at startup: nothing may move until it returns.
+ */
 async function expectHandoffs(
   path: string,
   kind: OperatorResult["kind"],
-  expected: { state: string; prompts: number },
+  expected: { state: string; prompts: number; resumes?: boolean[]; outage?: boolean },
 ): Promise<void> {
-  const { runtime, operator, errors } = await boot(path, kind);
+  const { runtime, operator, manager, errors } = await boot(path, kind, !expected.outage);
   try {
+    if (expected.outage) {
+      const before = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
+      await Bun.sleep(50);
+      const after = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
+      if (operator.prompts.length > 0 || operator.resumes.length > 0 || after !== before)
+        throw new Error(
+          `while T3 was unavailable the dispatch went from ${before} to ${after} after ${operator.prompts.length} handoffs`,
+        );
+      manager.available = true;
+    }
+    const subscriptions = expected.resumes?.length ?? 0;
     const deadline = Date.now() + 2000;
     let state: string | undefined;
     for (;;) {
@@ -268,7 +296,12 @@ async function expectHandoffs(
         throw new Error(
           `the operator was handed the task ${operator.prompts.length} times; expected ${expected.prompts}`,
         );
-      if (state === expected.state && operator.prompts.length === expected.prompts) break;
+      if (
+        state === expected.state &&
+        operator.prompts.length === expected.prompts &&
+        operator.resumes.length >= subscriptions
+      )
+        break;
       if (Date.now() > deadline) {
         const detail = errors.map((error) =>
           error instanceof Error ? error.message : String(error),
@@ -279,6 +312,10 @@ async function expectHandoffs(
       }
       await Bun.sleep(10);
     }
+    if (expected.resumes && operator.resumes.join() !== expected.resumes.join())
+      throw new Error(
+        `the operator was subscribed with resume [${operator.resumes.join()}]; expected [${expected.resumes.join()}]`,
+      );
     const held = new Set(["pending", "dispatching", "active", "indeterminate"]);
     if (!held.has(expected.state)) return;
     const epoch = runtime.ledger.taskDispatchForCommand(COMMAND)?.connectionEpoch;
@@ -320,6 +357,23 @@ async function realTraces(): Promise<void> {
     await seed(refused);
     await expectHandoffs(refused, "rejected", { state: "failed", prompts: 1 });
     await expectHandoffs(refused, "accepted", { state: "failed", prompts: 0 });
+
+    // T3 is down at startup: a pending task waits, then is handed off once when T3 returns.
+    // After the next crash its active run is replayed, and nothing is sent again.
+    const outage = join(directory, "outage.sqlite");
+    await seed(outage);
+    await expectHandoffs(outage, "accepted", {
+      state: "active",
+      prompts: 1,
+      resumes: [false],
+      outage: true,
+    });
+    await expectHandoffs(outage, "accepted", {
+      state: "active",
+      prompts: 0,
+      resumes: [true],
+      outage: true,
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

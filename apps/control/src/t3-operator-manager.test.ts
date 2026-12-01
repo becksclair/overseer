@@ -11,8 +11,18 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
-import { createT3OperatorManager, provisionMusicSkill } from "./t3-operator-manager.ts";
+import {
+  OperatorUnavailableError,
+  T3McpClient,
+  ensureLearningSkill,
+  type OperatorTarget,
+  type OperatorUnavailableReason,
+} from "@overseer/t3-operator";
+import {
+  LazyT3OperatorManager,
+  createT3OperatorManager,
+  provisionMusicSkill,
+} from "./t3-operator-manager.ts";
 
 test("fresh agents see updated source content and existing project skills remain intact", async () => {
   const root = await mkdtemp(join(tmpdir(), "overseer-operator-skill-"));
@@ -144,5 +154,191 @@ test("an unavailable skills directory reports the installation failure and allow
   } finally {
     project.mockRestore();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+/** A local T3 Code stand-in that answers the project and thread reads the operator needs. */
+function t3StandIn(workspaceRoot: string) {
+  let projectReads = 0;
+  let hold: Promise<void> | undefined;
+  let refuseProject = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const { id, method, params } = await request.json();
+      if (id === undefined) return new Response(null, { status: 202 });
+      let structuredContent: unknown = {};
+      if (method === "tools/call" && params.name === "t3_project_read") {
+        projectReads += 1;
+        await hold;
+        if (refuseProject)
+          return Response.json({ jsonrpc: "2.0", id, error: { message: "project not found" } });
+        structuredContent = { workspaceRoot };
+      }
+      if (method === "tools/call" && params.name === "t3_thread_read")
+        structuredContent = {
+          thread: { threadId: params.arguments.threadId, projectId: "project" },
+          items: [],
+        };
+      return Response.json({ jsonrpc: "2.0", id, result: { structuredContent } });
+    },
+  });
+  return {
+    origin: server.url.origin,
+    get projectReads() {
+      return projectReads;
+    },
+    holdProjectReads(until: Promise<void>) {
+      hold = until;
+    },
+    set refuseProject(refuse: boolean) {
+      refuseProject = refuse;
+    },
+    stop: () => server.stop(true),
+  };
+}
+
+const target: OperatorTarget = {
+  projectId: "project",
+  threadId: "thread-1",
+  model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
+};
+
+async function lazyFixture() {
+  const root = await mkdtemp(join(tmpdir(), "overseer-lazy-operator-"));
+  const workspaceRoot = join(root, "operator");
+  await mkdir(workspaceRoot);
+  const credentialPath = join(root, "t3.json");
+  const writeCredential = (origin: string, expiresAt = Date.now() + 60_000) =>
+    writeFile(
+      credentialPath,
+      JSON.stringify({ origin, clientId: "test", accessToken: "fixture", expiresAt }),
+      { mode: 0o600 },
+    );
+  const errors: unknown[] = [];
+  const manager = new LazyT3OperatorManager({
+    credentialPath,
+    projectId: "project",
+    workspaceRoot,
+    onError: (error) => errors.push(error),
+  });
+  return {
+    manager,
+    errors,
+    workspaceRoot,
+    credentialPath,
+    writeCredential,
+    async unavailable(reason: OperatorUnavailableReason) {
+      const error = await manager.bind(target).then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+      expect(error).toBeInstanceOf(OperatorUnavailableError);
+      expect((error as OperatorUnavailableError).reason).toBe(reason);
+      expect(manager.availability()).toEqual({ status: "unavailable", reason });
+    },
+    cleanup: () => rm(root, { recursive: true, force: true }),
+  };
+}
+
+test("the operator reports why T3 is unavailable and connects once it returns, without a restart", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    expect(fixture.manager.availability()).toEqual({ status: "connecting" });
+    await fixture.unavailable("credential-missing");
+
+    await fixture.writeCredential(t3.origin, Date.now() - 1);
+    await fixture.unavailable("credential-expired");
+
+    await writeFile(fixture.credentialPath, "{");
+    await fixture.unavailable("credential-invalid");
+
+    await fixture.writeCredential("http://127.0.0.1:1");
+    await fixture.unavailable("unreachable");
+    expect(t3.projectReads).toBe(0);
+
+    await fixture.writeCredential(t3.origin);
+    expect((await fixture.manager.bind(target)).target).toEqual(target);
+    expect(fixture.manager.availability()).toEqual({ status: "available" });
+    await fixture.manager.bind(target);
+    expect(t3.projectReads).toBe(1);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("concurrent uses share one connection attempt and its result", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    const failures = await Promise.all(
+      [1, 2, 3].map(() => fixture.manager.bind(target).catch((error: unknown) => error)),
+    );
+    expect(new Set(failures).size).toBe(1);
+    expect(failures[0]).toBeInstanceOf(OperatorUnavailableError);
+
+    await fixture.writeCredential(t3.origin);
+    const release = Promise.withResolvers<void>();
+    t3.holdProjectReads(release.promise);
+    const binds = [1, 2, 3].map(() => fixture.manager.bind(target));
+    await Bun.sleep(50);
+    expect(fixture.manager.availability()).toEqual({
+      status: "unavailable",
+      reason: "credential-missing",
+    });
+    release.resolve();
+    expect((await Promise.all(binds)).map((operator) => operator.target)).toEqual([
+      target,
+      target,
+      target,
+    ]);
+    expect(t3.projectReads).toBe(1);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("a T3 that refuses the configured project is a failure, not an outage", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    await fixture.writeCredential(t3.origin);
+    t3.refuseProject = true;
+    const error = await fixture.manager.bind(target).catch((failure: unknown) => failure);
+    expect(error).not.toBeInstanceOf(OperatorUnavailableError);
+    expect((error as Error).message).toContain("project not found");
+    expect(fixture.manager.availability()).toEqual({ status: "failed" });
+
+    t3.refuseProject = false;
+    expect((await fixture.manager.bind(target)).target).toEqual(target);
+    expect(fixture.manager.availability()).toEqual({ status: "available" });
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("a settle that cannot connect is reported unless T3 is only unavailable", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    fixture.manager.settleWhenIdle(target);
+    await Bun.sleep(50);
+    expect(fixture.errors).toEqual([]);
+
+    await fixture.writeCredential(t3.origin);
+    t3.refuseProject = true;
+    fixture.manager.settleWhenIdle(target);
+    await Bun.sleep(50);
+    expect(fixture.errors.map((error) => (error as Error).message)).toEqual([
+      expect.stringContaining("project not found"),
+    ]);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
   }
 });

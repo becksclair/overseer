@@ -76,7 +76,8 @@ async function writeIcon(appRoot: string): Promise<void> {
   await rm(iconset, { recursive: true, force: true });
 }
 
-async function buildBundledDaemon(contents: string): Promise<string> {
+/** Compile overseerd and copy its shipped assets into an app bundle's Contents directory. */
+export async function buildBundledDaemon(contents: string): Promise<string> {
   const executable = join(contents, "Helpers/overseerd");
   await mkdir(dirname(executable), { recursive: true });
   run([

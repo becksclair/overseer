@@ -30,7 +30,12 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { idleAbortEventId, localMediaLinks, T3McpError } from "@overseer/t3-operator";
+import {
+  idleAbortEventId,
+  localMediaLinks,
+  operatorUnavailableReason,
+  OperatorUnavailableError,
+} from "@overseer/t3-operator";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
@@ -327,6 +332,11 @@ export type OperatorRuntimeOptions = Omit<
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
+   * First wait before retrying a recovered session's operator subscription while T3 is
+   * unavailable. Each retry doubles it, up to 30 s.
+   */
+  recoveryRetryMs?: number;
+  /**
    * The T3 provider instance background look-ups run on, set up to read only (see
    * `scripts/codex-lookup-wrapper.ts`). Its threads run in approval-required mode, and a run that
    * stops for approval is cancelled. Without it, look-ups run like the operator.
@@ -505,9 +515,19 @@ function spokenFailureReason(message: string): string {
   return message.trim().slice(0, 300);
 }
 
+/** T3 Code is down, or will not accept Overseer's credential right now. Nothing was sent. */
+function operatorUnreachable(error: unknown): boolean {
+  return operatorUnavailableReason(error) !== undefined;
+}
+
+/** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
+const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
-  return result.kind === "indeterminate"
-    ? "Operator dispatch is indeterminate and requires reconciliation"
+  if (result.kind === "indeterminate")
+    return "Operator dispatch is indeterminate and requires reconciliation";
+  return result.reason === NOT_SENT.reason
+    ? "The operator could not be reached, so nothing was sent"
     : "The operator rejected the dispatch";
 }
 
@@ -622,24 +642,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
   const subscriptionSessionId =
     recoveredTask?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+  // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
+  // was never dispatched must not inherit the previous run's events.
+  const resume = recoveredTask?.state === "active" || operatorSettling;
+  /** Bind the recovered session's thread and subscribe to it. */
+  const subscribeRecovered = async (sessionId: string) => {
+    const binding = ledger.operatorBinding(sessionId);
+    if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
+    const operator = await options.operators.bind(targetFromBinding(binding));
+    const abort = new AbortController();
+    // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
+    const events = await operator.events(abort.signal, { resume });
+    return { operator, events, abort };
+  };
+  /** Set while T3 is unavailable and the recovered session's thread is not yet subscribed. */
+  let recovery:
+    | { sessionId: string; attempt?: Promise<void>; retry?: ReturnType<typeof setTimeout> }
+    | undefined;
+  let closing = false;
   if (subscriptionSessionId) {
     try {
-      const binding = ledger.operatorBinding(subscriptionSessionId);
-      if (!binding)
-        throw new Error(`Recovered session ${subscriptionSessionId} has no operator binding`);
-      const operator = await options.operators.bind(targetFromBinding(binding));
+      const { operator, events, abort } = await subscribeRecovered(subscriptionSessionId);
       sessionOperators.set(subscriptionSessionId, operator);
       subscribedOperator = operator;
-      eventAbort = new AbortController();
-      // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
-      recoveredOperatorEvents = await operator.events(eventAbort.signal, {
-        // Only work already handed to T3 (or a cancellation still settling) is replayed; a task
-        // that was never dispatched must not inherit the previous run's events.
-        resume: recoveredTask?.state === "active" || operatorSettling,
-      });
+      eventAbort = abort;
+      recoveredOperatorEvents = events;
     } catch (error) {
-      if (ownsLedger) ledger.close();
-      throw error;
+      if (!operatorUnreachable(error)) {
+        if (ownsLedger) ledger.close();
+        throw error;
+      }
+      // Serve without T3, and subscribe this session before anything else uses it.
+      recovery = { sessionId: subscriptionSessionId };
     }
   }
   let service: ReturnType<typeof createControlService>;
@@ -958,12 +992,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const operator = await options.operators
       .bind(targetFromBinding(binding))
       .catch((error: unknown) => {
-        if (
-          error instanceof T3McpError &&
-          (error.kind === "ambiguous" ||
-            error.code === "unreachable" ||
-            error.code === "session_expired")
-        )
+        if (operatorUnreachable(error))
           throw new ResumeUnavailableError("The operator is temporarily unavailable", {
             cause: error,
           });
@@ -1136,6 +1165,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
 
   const operatorForSession = async (sessionId: string): Promise<OperatorContract> => {
+    // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
+    if (recovery?.sessionId === sessionId) await recoverOperator();
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) throw new Error(`Session ${sessionId} has no active operator binding`);
     if (subscribedOperator?.target.threadId === binding.opencodeSessionId)
@@ -1152,6 +1183,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     startEventLoop(operator, events, abort);
     return operator;
   };
+
+  /** The session's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
+  const resolveOperator = (sessionId: string) =>
+    operatorForSession(sessionId).catch((error: unknown) => {
+      if (!operatorUnreachable(error)) options.onError?.(error);
+      return undefined;
+    });
 
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const settleOnHangup = (sessionId: string) => {
@@ -1304,19 +1342,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         reason: "A submitted attachment is missing or corrupt",
       };
     }
-    try {
-      if (!result) {
-        const operator = await operatorForSession(claimed.sessionId);
+    let operator: OperatorContract | undefined;
+    let unavailable = false;
+    if (!result) {
+      // Resolving the operator sends nothing, so its failure fails the task outright.
+      try {
+        operator = await operatorForSession(claimed.sessionId);
+      } catch (error) {
+        unavailable = operatorUnreachable(error);
+        if (!unavailable) options.onError?.(error);
+        result = { ...NOT_SENT, commandId: claimed.commandId };
+      }
+    }
+    if (operator) {
+      try {
         result = await operator.dispatch(
           promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
         );
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.commandId,
+          reason: "Operator dispatch threw after the attempt began",
+        };
       }
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.commandId,
-        reason: "Operator dispatch threw after the attempt began",
-      };
     }
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
@@ -1351,7 +1400,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "operator",
         ingestionPolicy: "eligible",
         type: "TaskFailed",
-        payload: { code: "operator_rejected", message: safeFailure(result), retryable: false },
+        payload: unavailable
+          ? {
+              code: "operator_unavailable",
+              message: "The operator is unavailable, so the task was not sent",
+              retryable: true,
+            }
+          : { code: "operator_rejected", message: safeFailure(result), retryable: false },
       },
       "failed",
     );
@@ -1374,18 +1429,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
-    let result: OperatorResult;
-    if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
-    try {
-      const operator = await operatorForSession(claimed.sessionId);
-      result = await operator.dispatch(actionFromDurable(claimed));
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.commandId,
-        reason: "Operator control dispatch threw",
-      };
+    // The operator never got a pending task, so it is cancelled here without T3. Its later claim
+    // then finds nothing to send. This commits before the operator is resolved, because resolving
+    // it can run recovery, which sends pending work.
+    if (
+      claimed.kind === "abort" &&
+      ledger.taskDispatchForCommand(task.commandId)?.state === "pending"
+    ) {
+      append(
+        task,
+        {
+          eventId: `cancelled:${claimed.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
+      active = undefined;
+      return "accepted";
     }
+    if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
+    // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
+    const operator = await resolveOperator(claimed.sessionId);
+    let result: OperatorResult;
+    if (!operator) result = { ...NOT_SENT, commandId: claimed.commandId };
+    else
+      try {
+        result = await operator.dispatch(actionFromDurable(claimed));
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.commandId,
+          reason: "Operator control dispatch threw",
+        };
+      }
     if (claimed.kind === "abort") abortsInFlight.delete(task.taskId);
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
@@ -1488,42 +1567,45 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
+    // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
+    const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
-    try {
-      const operator = await operatorForSession(claimed.sessionId);
-      const currentTask = active;
-      const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
-      if (
-        !currentTask ||
-        currentTask.state !== "active" ||
-        currentTask.sessionId !== claimed.sessionId ||
-        currentTask.taskId !== claimed.taskId ||
-        currentDelegation?.delegationId !== claimed.delegationId ||
-        currentDelegation.callbackState !== "waiting_terminal"
-      ) {
-        ledger.transitionDelegationSteer(
-          claimed.steerId,
-          "dispatching",
-          "failed",
-          "Delegation ended before steer dispatch",
-        );
-        return;
+    if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
+    else
+      try {
+        const currentTask = active;
+        const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+        if (
+          !currentTask ||
+          currentTask.state !== "active" ||
+          currentTask.sessionId !== claimed.sessionId ||
+          currentTask.taskId !== claimed.taskId ||
+          currentDelegation?.delegationId !== claimed.delegationId ||
+          currentDelegation.callbackState !== "waiting_terminal"
+        ) {
+          ledger.transitionDelegationSteer(
+            claimed.steerId,
+            "dispatching",
+            "failed",
+            "Delegation ended before steer dispatch",
+          );
+          return;
+        }
+        result = await operator.dispatch({
+          kind: "prompt",
+          text: claimed.instruction,
+          deviceContext: deviceContext(claimed.sessionId),
+          commandId: claimed.steerId,
+          ingestionPolicy: currentTask.ingestionPolicy,
+          delivery: "steer",
+        });
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.steerId,
+          reason: "Operator steer dispatch threw after the attempt began",
+        };
       }
-      result = await operator.dispatch({
-        kind: "prompt",
-        text: claimed.instruction,
-        deviceContext: deviceContext(claimed.sessionId),
-        commandId: claimed.steerId,
-        ingestionPolicy: currentTask.ingestionPolicy,
-        delivery: "steer",
-      });
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.steerId,
-        reason: "Operator steer dispatch threw after the attempt began",
-      };
-    }
     if (result.kind === "indeterminate") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
@@ -2096,6 +2178,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       executeDeletion,
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
+      operatorAvailability: () => options.operators.availability?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         const binding = ledger.operatorBinding(sessionId);
@@ -2866,16 +2949,61 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   if (recoveredOperatorEvents && subscribedOperator && eventAbort)
     startEventLoop(subscribedOperator, recoveredOperatorEvents, eventAbort);
 
-  if (active?.state === "pending") void dispatchPending(active);
-  for (const action of recoveredActions) {
-    if (action.state === "pending") void dispatchControl(action);
+  /** The recovery that sends to the operator, in order, once the recovered thread is subscribed. */
+  const resumeRecoveredWork = () => {
+    if (active?.state === "pending") void dispatchPending(active);
+    for (const action of recoveredActions) {
+      if (action.state === "pending") void dispatchControl(action);
+    }
+    for (const steer of recoveredSteers) {
+      if (steer.state === "pending") void dispatchSteer(steer, false);
+    }
+    if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
+    for (const report of ledger.pendingCoordinatorWorkerReports())
+      void queueCoordinatorReport(report);
+  };
+
+  /** One attempt, shared by concurrent callers, to subscribe the session startup could not. */
+  function recoverOperator(): Promise<void> {
+    const pending = recovery;
+    if (!pending) return Promise.resolve();
+    pending.attempt ??= (async () => {
+      const { operator, events, abort } = await subscribeRecovered(pending.sessionId);
+      await stopEventLoop();
+      if (closing) {
+        abort.abort();
+        // Callers treat this as T3 being unavailable, so nothing waiting on recovery is sent.
+        throw new OperatorUnavailableError("unreachable", {
+          cause: new Error("overseerd is closing"),
+        });
+      }
+      sessionOperators.set(pending.sessionId, operator);
+      startEventLoop(operator, events, abort);
+      clearTimeout(pending.retry);
+      recovery = undefined;
+      resumeRecoveredWork();
+    })().finally(() => {
+      pending.attempt = undefined;
+    });
+    return pending.attempt;
   }
-  for (const steer of recoveredSteers) {
-    if (steer.state === "pending") void dispatchSteer(steer, false);
-  }
-  if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
-  for (const report of ledger.pendingCoordinatorWorkerReports())
-    void queueCoordinatorReport(report);
+
+  /** Retries the recovered session's subscription with capped backoff until T3 returns. */
+  const retryRecovery = (delay: number) => {
+    if (!recovery || closing) return;
+    recovery.retry = setTimeout(() => {
+      recoverOperator().catch((error: unknown) => {
+        // Retrying cannot fix any other failure, so it is reported once. Recovery stays set, and
+        // the session's next use tries again.
+        if (!operatorUnreachable(error)) return options.onError?.(error);
+        retryRecovery(Math.min(delay * 2, 30_000));
+      });
+    }, delay);
+    recovery.retry.unref?.();
+  };
+
+  if (recovery) retryRecovery(options.recoveryRetryMs ?? 1_000);
+  else resumeRecoveredWork();
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
     const terminal = ledger
@@ -2945,7 +3073,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     prompt: string,
     kind: QuietWorkKind,
   ): Promise<{ completed: boolean; brief?: string }> => {
-    if (!options.openAiRealtime?.addBackground || options.backgroundChecksEnabled === false)
+    // Look-ups wait for T3 Code: while it is down they neither connect nor report errors.
+    if (
+      !options.openAiRealtime?.addBackground ||
+      options.backgroundChecksEnabled === false ||
+      (options.operators.availability?.().status ?? "available") !== "available"
+    )
       return { completed: false };
     const lane = quietLanes.get(call.voiceSessionId) ?? { count: 0, briefs: [] };
     quietLanes.set(call.voiceSessionId, lane);
@@ -3041,7 +3174,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!trimmed || /^nothing relevant\.?$/iu.test(trimmed)) return { completed: true };
       return { completed: true, brief: trimmed };
     } catch (error) {
-      options.onError?.(error);
+      if (!operatorUnreachable(error)) options.onError?.(error);
       return { completed: false };
     } finally {
       clearTimeout(timer);
@@ -3655,6 +3788,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     handleOpenAiFunctionCall,
     async close() {
+      closing = true;
+      clearTimeout(recovery?.retry);
       if (active) clearTimeout(active.partialTimer);
       await coordinatorReportDelivery;
       await stopEventLoop();
