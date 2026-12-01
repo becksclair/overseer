@@ -121,7 +121,7 @@ export type ControlServiceOptions = {
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
   launchProblemReport?: LaunchReport;
-  /** Cached operator connection state for `/health`; reading it never connects. */
+  /** Operator connection state for `/health`; reading it never waits for T3. */
   operatorAvailability?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;

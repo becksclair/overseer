@@ -18,6 +18,7 @@ import {
   type OperatorTarget,
   type OperatorUnavailableReason,
 } from "@overseer/t3-operator";
+import { createControlService } from "./service.ts";
 import {
   LazyT3OperatorManager,
   createT3OperatorManager,
@@ -206,7 +207,7 @@ const target: OperatorTarget = {
   model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
 };
 
-async function lazyFixture() {
+async function lazyFixture(staleAfterMs?: number) {
   const root = await mkdtemp(join(tmpdir(), "overseer-lazy-operator-"));
   const workspaceRoot = join(root, "operator");
   await mkdir(workspaceRoot);
@@ -223,6 +224,7 @@ async function lazyFixture() {
     projectId: "project",
     workspaceRoot,
     onError: (error) => errors.push(error),
+    staleAfterMs,
   });
   return {
     manager,
@@ -369,6 +371,102 @@ test("a probe asks T3 again once connected, so an outage after connecting is not
     expect(fixture.manager.availability()).toEqual({ status: "available" });
     expect(t3.projectReads).toBe(1);
   } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+/** Serves `/health` from the manager the way overseerd does, and reads the operator it reports. */
+function healthOf(manager: LazyT3OperatorManager) {
+  const service = createControlService({ operatorAvailability: () => manager.availability() });
+  const read = async (timeout = 1_000) =>
+    (
+      (await (
+        await fetch(`http://127.0.0.1:${service.port}/health`, {
+          signal: AbortSignal.timeout(timeout),
+        })
+      ).json()) as { operator: unknown }
+    ).operator;
+  return {
+    read,
+    /** Polls `/health` as the apps do until it reports `expected`, failing after `withinMs`. */
+    async until(expected: unknown, withinMs: number) {
+      const deadline = Date.now() + withinMs;
+      for (;;) {
+        const operator = await read();
+        if (Bun.deepEquals(operator, expected)) return;
+        if (Date.now() > deadline)
+          throw new Error(`/health still reports ${JSON.stringify(operator)}`);
+        await Bun.sleep(10);
+      }
+    },
+    close: () => service.close(),
+  };
+}
+
+test("/health notices T3 Code going away after it connected, and coming back, without a restart", async () => {
+  const fixture = await lazyFixture(50);
+  let t3 = t3StandIn(fixture.workspaceRoot);
+  const health = healthOf(fixture.manager);
+  try {
+    await fixture.writeCredential(t3.origin);
+    await fixture.manager.connect();
+    expect(await health.read()).toEqual({ status: "available" });
+
+    const port = t3.port;
+    t3.stop();
+    await health.until({ status: "unavailable", reason: "unreachable" }, 1_000);
+
+    t3 = t3StandIn(fixture.workspaceRoot, port);
+    await health.until({ status: "available" }, 1_000);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    await health.close();
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("/health answers at once while T3 Code hangs, and asks it only once at a time", async () => {
+  const fixture = await lazyFixture(50);
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  const health = healthOf(fixture.manager);
+  const release = Promise.withResolvers<void>();
+  try {
+    await fixture.writeCredential(t3.origin);
+    await fixture.manager.connect();
+    t3.holdProjectReads(release.promise);
+    await Bun.sleep(60);
+    for (let read = 0; read < 5; read++) {
+      expect(await health.read()).toEqual({ status: "available" });
+      await Bun.sleep(60);
+    }
+    expect(t3.projectReads).toBe(2);
+  } finally {
+    release.resolve();
+    await health.close();
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("a failure that is not an outage leaves /health reporting T3 Code available", async () => {
+  const fixture = await lazyFixture(50);
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  const health = healthOf(fixture.manager);
+  try {
+    await fixture.writeCredential(t3.origin);
+    await fixture.manager.connect();
+    t3.refuseProject = true;
+    const reads = t3.projectReads;
+    await Bun.sleep(60);
+    await health.read();
+    while (t3.projectReads === reads) await Bun.sleep(10);
+    await Bun.sleep(20);
+    expect(await health.read()).toEqual({ status: "available" });
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    await health.close();
     t3.stop();
     await fixture.cleanup();
   }
