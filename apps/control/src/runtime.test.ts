@@ -9042,6 +9042,57 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request cancelled while another session's cancelled turn settles leaves the fence on that session", async () => {
+    const ledger = new Ledger(":memory:");
+    let runtime = await createOperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      ledger,
+    });
+    try {
+      const { first, second } = await twoSessions(runtime.port);
+      first.inbox.socket.send(JSON.stringify(taskCommand("voice-1", first.epoch, "c1")));
+      await until(() => ledger.taskDispatchForCommand("c1")?.state === "active");
+      ledger.commitCommand(
+        { ...taskCommand("voice-2", second.epoch, "held"), taskId: "task-held" },
+        () => [],
+        undefined,
+        undefined,
+        undefined,
+        { queued: true },
+      );
+      // voice-1's Cancel is accepted, and its cancelled turn has not ended yet.
+      first.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", first.epoch, "cancel-c1"),
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(() => ledger.operatorSettling());
+      second.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", second.epoch, "cancel-held"),
+          taskId: "task-held",
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(() => ledger.taskDispatchForCommand("held")?.state === "cancelled");
+      first.inbox.socket.close();
+      second.inbox.socket.close();
+      await runtime.close();
+
+      // The next start replays the settling turn on voice-1's thread; voice-2 has none.
+      const operator = new FakeOperator();
+      runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+      expect(operator.subscriptions).toBe(1);
+      expect(ledger.operatorSettling()).toBeTrue();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
     const operator = new SwitchableOperator();
     const manager = new SwitchableManager(operator);

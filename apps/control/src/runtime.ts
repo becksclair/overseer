@@ -630,7 +630,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let settlingFor: string | undefined;
   /** The turn the fence waited on has ended, so the next task may have the thread. */
   const settled = () => {
-    ledger.setOperatorSettling(false);
+    ledger.setOperatorSettling(undefined);
     operatorSettling = false;
     settlingFor = undefined;
     drainSoon();
@@ -1632,7 +1632,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (claimed.kind === "abort") {
       failuresDuringAbort.delete(task.taskId);
-      ledger.setOperatorSettling(true);
+      ledger.setOperatorSettling(task.sessionId);
       operatorSettling = true;
       settlingFor = task.commandId;
       cancelActive(task, claimed.commandId);

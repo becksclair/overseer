@@ -1026,8 +1026,21 @@ export class Ledger {
           ON task_dispatches ((1))
           WHERE state IN ('pending','dispatching','active','indeterminate');
         CREATE INDEX task_dispatches_session ON task_dispatches(session_id);
-        PRAGMA user_version = 32;
       `);
+      // A held task can be cancelled while another session's cancelled turn settles, so the
+      // newest cancelled row no longer names the settling session.
+      const columns = this.database
+        .query<{ name: string }, []>("PRAGMA table_info(operator_runtime_state)")
+        .all();
+      if (!columns.some((column) => column.name === "settling_session_id"))
+        this.database.exec(`
+          ALTER TABLE operator_runtime_state ADD COLUMN settling_session_id TEXT;
+          UPDATE operator_runtime_state SET settling_session_id = (
+            SELECT session_id FROM task_dispatches WHERE state = 'cancelled'
+            ORDER BY updated_at DESC, command_id DESC LIMIT 1
+          ) WHERE settling = 1;
+        `);
+      this.database.exec("PRAGMA user_version = 32");
     });
   }
 
@@ -2090,23 +2103,23 @@ export class Ledger {
     );
   }
 
-  setOperatorSettling(settling: boolean): void {
+  /** The session whose cancelled turn the operator is settling, or undefined once it settled. */
+  setOperatorSettling(sessionId: string | undefined): void {
     this.database
-      .query("UPDATE operator_runtime_state SET settling = ? WHERE singleton = 1")
-      .run(settling ? 1 : 0);
+      .query(
+        "UPDATE operator_runtime_state SET settling = ?, settling_session_id = ? WHERE singleton = 1",
+      )
+      .run(sessionId === undefined ? 0 : 1, sessionId ?? null);
   }
 
   operatorSettlingSessionId(): string | undefined {
-    if (!this.operatorSettling()) return undefined;
-    return this.database
-      .query<{ session_id: string }, []>(`
-        SELECT session_id
-        FROM task_dispatches
-        WHERE state = 'cancelled'
-        ORDER BY updated_at DESC, command_id DESC
-        LIMIT 1
-      `)
-      .get()?.session_id;
+    return (
+      this.database
+        .query<{ settling_session_id: string | null }, []>(
+          "SELECT settling_session_id FROM operator_runtime_state WHERE singleton = 1 AND settling = 1",
+        )
+        .get()?.settling_session_id ?? undefined
+    );
   }
 
   assertCurrentConnection(sessionId: string, provider: Provider, connectionEpoch: number): void {

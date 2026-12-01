@@ -2616,7 +2616,7 @@ describe("SQLite ledger", () => {
     const epoch = ledger.startSessionConnection("session-1", "openai", "android");
     ledger.commitCommand(command(epoch), () => [accepted("accepted-1")]);
     ledger.claimTaskDispatch("command-1");
-    ledger.transitionTaskDispatch("command-1", "dispatching", "completed");
+    ledger.transitionTaskDispatch("command-1", "dispatching", "cancelled");
     ledger.commitCommand(
       command(epoch, {
         commandId: "command-2",
@@ -2650,6 +2650,8 @@ describe("SQLite ledger", () => {
       CREATE UNIQUE INDEX task_dispatches_one_nonterminal ON task_dispatches ((1))
         WHERE state IN ('pending','dispatching','active','indeterminate');
       CREATE INDEX task_dispatches_session ON task_dispatches(session_id);
+      ALTER TABLE operator_runtime_state DROP COLUMN settling_session_id;
+      UPDATE operator_runtime_state SET settling = 1;
       PRAGMA user_version = 31;
     `);
     const before = ledger.database
@@ -2667,6 +2669,8 @@ describe("SQLite ledger", () => {
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
     ).toEqual(before);
     expect(ledger.taskDispatchForCommand("command-2")?.transcriptTail).toBeDefined();
+    // A cancelled turn still settling keeps its session.
+    expect(ledger.operatorSettlingSessionId()).toBe("session-1");
 
     // A held task is stored while another holds the slot, and is claimed only once it is free.
     ledger.commitCommand(
@@ -2912,11 +2916,11 @@ describe("SQLite ledger", () => {
       "provider-session",
       "provider-call",
     );
-    ledger.setOperatorSettling(true);
+    ledger.setOperatorSettling("voice-1");
     expect(() =>
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("operator is settling");
-    ledger.setOperatorSettling(false);
+    ledger.setOperatorSettling(undefined);
     expect(
       resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
         ?.threadGeneration,
