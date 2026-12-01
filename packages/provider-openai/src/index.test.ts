@@ -364,6 +364,50 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test("a request that could not start is offered to be held, and her answer is acknowledged", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [20] } });
+    await live.start();
+    live.say("Fix the build.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "unavailable" },
+    });
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      {
+        delegation_id: "item_1",
+        content:
+          "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+      },
+    ]);
+    // The offer ended the work, so no "still working" nudge follows it.
+    expect(live.appends("thinking")).toEqual([]);
+
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_yes",
+      output: { status: "queued" },
+    });
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_late",
+      output: { status: "not_queued" },
+    });
+    expect(live.appends("commentary")[1]).toMatchObject({
+      content:
+        "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+    });
+    expect(live.appends("thinking")).toMatchObject([
+      { content: "Nothing was set aside to do later. Do not say it was." },
+    ]);
+  });
+
   test("restates work and recent results as a standing instruction after Live compacts", async () => {
     const live = harness();
     await live.start();
@@ -392,6 +436,17 @@ describe("OpenAiLiveGateway", () => {
     expect(reseed?.content).toContain("The branch is main.");
     usage(0.2);
     expect(live.appends("instructions")).toHaveLength(1);
+  });
+
+  test("a compaction keeps the request held until her computer can be reached", async () => {
+    const live = harness();
+    await live.start();
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build" };
+    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
+    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.31 } });
+    expect(live.appends("instructions")[0]?.content).toContain(
+      "No work is in progress. Held until her computer can be reached: Fix the build",
+    );
   });
 
   test("a later compaction's state replaces the earlier one, and a full re-seed fits one append", async () => {

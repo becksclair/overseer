@@ -445,6 +445,11 @@ const pickGreeting = (random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+/** How a compaction re-seed names a request that could not start. */
+const WAITING_STATE = {
+  offered: "Offered to do once her computer can be reached, if she says yes",
+  queued: "Held until her computer can be reached",
+} as const;
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
@@ -951,8 +956,11 @@ export class OpenAiLiveGateway {
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
       const work = this.opts.activeTask?.(call.voiceSessionId);
+      const { waitingTask } = this.waiting(call);
       const lines = [
-        work ? `Work in progress: ${clip(work, 250, "")}` : "No work is in progress.",
+        work
+          ? `Work in progress: ${clip(work, 250, "")}`
+          : `No work is in progress.${waitingTask ? ` ${WAITING_STATE[waitingTask.state]}: ${clip(waitingTask.instruction, 250, "")}` : ""}`,
         ...call.results.map((result, index) => `Result ${index + 1} she was told: ${result}`),
         ...[...call.watchFacts.values()]
           .slice(-2)
@@ -2085,7 +2093,20 @@ export class OpenAiLiveGateway {
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
       deliver("thinking", "That work was cancelled. Nothing more will come of it.");
-    } else if (output.status === "cancellation_requested")
+    } else if (output.status === "unavailable") {
+      this.endWork(call, id);
+      deliver(
+        "commentary",
+        "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+      );
+    } else if (output.status === "queued")
+      deliver(
+        "commentary",
+        "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+      );
+    else if (output.status === "not_queued")
+      deliver("thinking", "Nothing was set aside to do later. Do not say it was.");
+    else if (output.status === "cancellation_requested")
       deliver("thinking", "The running work is being cancelled.");
     else if (output.status === "steered")
       deliver("thinking", "Her addition was passed on to the running work.");
