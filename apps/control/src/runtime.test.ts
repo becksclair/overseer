@@ -9039,8 +9039,9 @@ describe("queueing work while T3 is down", () => {
         instruction: "Fix the failing build",
         taskId: expect.any(String),
       });
+      if (waiting?.state !== "queued") throw new Error("The claimed request is not shown as held");
 
-      await voice.call("stop", "cancel_operator_task", undefined, undefined, waiting!.taskId);
+      await voice.call("stop", "cancel_operator_task", undefined, undefined, waiting.taskId);
       created.resolve();
       await until(() => voice.dispatches().at(-1)?.state === "cancelled");
       expect(voice.prompts()).toEqual([]);
