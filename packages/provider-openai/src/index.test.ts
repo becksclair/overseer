@@ -349,6 +349,31 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking")).toEqual([]);
   });
 
+  test("an unclear answer to the offer to hold a request starts nothing, and her no is passed on", async () => {
+    const live = harness({ intent: "unsure" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build" };
+    live.say("Hmm, maybe.");
+    live.delegate("item_maybe");
+    await Bun.sleep(40);
+    expect(live.calls).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      {
+        delegation_id: "item_maybe",
+        content:
+          "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+      },
+    ]);
+
+    live.state.intent = "cancel";
+    live.say("No, leave it.");
+    live.delegate("item_no");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, providerCallId }) => [name, providerCallId])).toEqual([
+      ["cancel_operator_task", "item_no"],
+    ]);
+  });
+
   test("while nothing runs, a cancel of the held request is passed on", async () => {
     const live = harness({ intent: "cancel" });
     await live.start();

@@ -451,6 +451,8 @@ const WAITING_STATE = {
   queued: "Held until her computer can be reached",
 } as const;
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
+const OFFER_UNCLEAR =
+  "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.";
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
 const NOT_ASKED =
@@ -1356,7 +1358,10 @@ export class OpenAiLiveGateway {
     return waitingTask ? { waitingTask } : {};
   }
 
-  /** Her yes to holding a request that could not start, or her cancel of the held one. */
+  /**
+   * Her yes to holding a request that could not start, her no, or her cancel of the held one. An
+   * unclear answer to the offer is neither consent nor new work, so it starts nothing.
+   */
   private async routeWaiting(
     call: ActiveCall,
     turn: DialogueTurn,
@@ -1364,6 +1369,17 @@ export class OpenAiLiveGateway {
     delegationId?: string,
     folded: string[] = [],
   ): Promise<boolean> {
+    if (
+      intent === "unsure" &&
+      delegationId !== undefined &&
+      this.waiting(call).waitingTask?.state === "offered" &&
+      call.connected &&
+      call.socket
+    ) {
+      call.heldBack.set(turn, OFFER_UNCLEAR);
+      for (const id of [delegationId, ...folded]) this.append(call, "thinking", id, OFFER_UNCLEAR);
+      return true;
+    }
     if (intent !== "queue" && intent !== "cancel") return false;
     // Work that started meanwhile has the turn, as a cancel or an addition, through `route`.
     if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return false;
