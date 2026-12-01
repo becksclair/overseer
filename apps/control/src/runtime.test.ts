@@ -8979,6 +8979,85 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request's result after the accepting call ended is kept for her, also across a restart", async () => {
+    const lateOutcome = (
+      runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+      session: Record<string, any>,
+    ) =>
+      runtime.ledger.claimLatestLateOutcomeRecovery({
+        requestId: crypto.randomUUID(),
+        voiceSessionId: "voice-1",
+        recipientId: session.recipientId,
+        owner: "desktop",
+        connectionEpoch: session.connectionEpoch,
+        expectedThreadGeneration: session.threadGeneration,
+        expectedContextEpoch: session.contextEpoch,
+      })?.delivery?.payload;
+    const hangUp = (port: number | undefined, connectionEpoch: number) =>
+      fetch(`http://127.0.0.1:${port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
+      });
+
+    // The call that accepted it has ended by the time T3 returns.
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.call("yes", "queue_operator_task");
+      expect((await hangUp(voice.runtime.port, voice.session.connectionEpoch)).status).toBe(200);
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      operatorReply(voice.operator, "fixed", "The build passes now");
+      operatorFinish(voice.operator, "run-1");
+      await until(() => voice.dispatches()[1]?.state === "completed");
+      let found: unknown;
+      await until(() => (found = lateOutcome(voice.runtime, voice.session)) !== undefined);
+      expect(found).toMatchObject({
+        kind: "late_outcome",
+        outcome: { information: "The build passes now" },
+      });
+    } finally {
+      await voice.close();
+    }
+
+    // overseerd restarts while T3 is still down, and the result comes in on a new connection.
+    const path = runtimeDatabasePath();
+    const first = new Ledger(path);
+    const held = await offlineVoiceCall({ ledger: first });
+    try {
+      await held.askWhileDown("ask", "Fix the failing build");
+      await held.call("yes", "queue_operator_task");
+    } finally {
+      await held.close();
+      first.close();
+    }
+    const ledger = new Ledger(path);
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      operator.available = true;
+      await until(() => operator.actions.length === 1);
+      operatorReply(operator, "fixed", "The build passes now");
+      operatorFinish(operator, "run-1");
+      let found: unknown;
+      await until(() => (found = lateOutcome(runtime, session)) !== undefined);
+      expect(found).toMatchObject({
+        outcome: { information: "The build passes now" },
+      });
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("a held request cancelled by voice or by Cancel is never sent", async () => {
     const voice = await offlineVoiceCall();
     try {
@@ -9152,6 +9231,36 @@ describe("queueing work while T3 is down", () => {
     await Bun.sleep(50);
     expect(errors).toEqual([]);
     expect(operator.actions).toEqual([]);
+  });
+
+  test("a Cancel that reaches a held request while it is claimed means it is never sent", async () => {
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    const created = Promise.withResolvers<void>();
+    let creating = 0;
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      if (!operator.available) return create(...args);
+      creating += 1;
+      await created.promise;
+      return create(...args);
+    };
+    const voice = await offlineVoiceCall({ operator, manager });
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.call("yes", "queue_operator_task");
+      operator.available = true;
+      // The held request is claimed, and its thread is being created.
+      await until(() => creating === 1);
+      expect(voice.dispatches()[1]?.state).toBe("dispatching");
+      await voice.call("stop", "cancel_operator_task");
+      created.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
   });
 
   test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
