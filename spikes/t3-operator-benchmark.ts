@@ -10,9 +10,10 @@
  */
 import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const T3 = join(homedir(), ".t3/bin/t3");
+const CONTROL_SRC = resolve(import.meta.dir, "../apps/control/src");
 const STATE_DB = join(homedir(), ".t3/userdata/statev2.sqlite");
 const CALL_TIMEOUT_MS = 240_000;
 
@@ -39,8 +40,7 @@ const TERRA_TIERS: Cell[] = ["default", "priority"].map((tier) =>
 
 const TASKS = {
   trivial: "Reply with exactly the word: ready",
-  lookup:
-    "How many .ts files are directly in ~/projects/overseer/apps/control/src (not in subfolders), and which one has the most lines? Answer in one short sentence.",
+  lookup: `How many .ts files are directly in ${CONTROL_SRC} (not in subfolders), and which one has the most lines? Answer in one short sentence.`,
   clarify: "Fix the thing I mentioned earlier.",
   canary: "What's the operator check phrase?",
 } as const;

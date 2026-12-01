@@ -8,11 +8,11 @@ import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
 } from "./android-release-version";
+import { readReleaseConfig } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
-const remoteRoot = "/srv/overseer-updates";
-const baseUrl = "https://vesper.example.ts.net/overseer/updates";
 const arch = process.arch;
+type PublishConfig = { baseUrl: string; sshHost: string; remoteRoot: string };
 type ReleaseRecord = {
   tag: string;
   commit: string;
@@ -22,7 +22,12 @@ type ReleaseRecord = {
   files: Record<string, string>;
 };
 
-async function channel(command: string, identity: AndroidReleaseIdentity, ...args: string[]) {
+async function channel(
+  { sshHost, remoteRoot }: PublishConfig,
+  command: string,
+  identity: AndroidReleaseIdentity,
+  ...args: string[]
+) {
   const script = Bun.file(join(import.meta.dir, "release-channel.py"));
   const parameters = [
     command,
@@ -32,8 +37,8 @@ async function channel(command: string, identity: AndroidReleaseIdentity, ...arg
     arch,
     ...args,
   ];
-  // All SSH arguments are constants, validated release identifiers, or a validated mkdtemp path.
-  return (await $`ssh -o BatchMode=yes vesper python3 - ${parameters} < ${script}`.quiet())
+  // All SSH arguments are validated release config, release identifiers, or a mkdtemp path.
+  return (await $`ssh -o BatchMode=yes ${sshHost} python3 - ${parameters} < ${script}`.quiet())
     .text()
     .trim();
 }
@@ -58,7 +63,7 @@ export function readApkSigner(output: string): string {
   return [...fingerprints][0]!;
 }
 
-async function build(identity: AndroidReleaseIdentity) {
+async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentity) {
   const { versionName, versionCode, releaseTag, sourceCommit } = identity;
   const output = join(root, "dist/releases", releaseTag);
   const mac = join(output, "mac");
@@ -76,7 +81,9 @@ async function build(identity: AndroidReleaseIdentity) {
     .at(-1);
   if (!tools) throw new Error("Android SDK Build Tools are missing");
   const tool = (name: string) => join(sdk, "build-tools", tools, name);
-  await $`bun run release:mac --publishable --output ${mac}`.cwd(root);
+  // Both builds embed the origin this publish verifies, whatever their own config says.
+  const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
+  await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
   const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
     .text()
     .trim();
@@ -85,7 +92,7 @@ async function build(identity: AndroidReleaseIdentity) {
   await $`bun run android:sync`.cwd(root);
   await $`mise exec -- ./apps/android/android/gradlew -p apps/android/android :app:assembleRelease --console=plain -PoverseerReleaseTag=${releaseTag} -PoverseerReleaseSourceCommit=${sourceCommit}`
     .cwd(root)
-    .env({ ...process.env, OVERSEER_ANDROID_SIGNING_PROPERTIES: properties });
+    .env({ ...env, OVERSEER_ANDROID_SIGNING_PROPERTIES: properties });
 
   const apkName = `Overseer-${versionName}.apk`;
   const apk = join(files, apkName);
@@ -142,14 +149,24 @@ async function build(identity: AndroidReleaseIdentity) {
 }
 
 async function publish(tag: string) {
+  const {
+    OVERSEER_UPDATES_ORIGIN: baseUrl,
+    OVERSEER_UPDATES_SSH_HOST: sshHost,
+    OVERSEER_UPDATES_REMOTE_ROOT: remoteRoot,
+  } = readReleaseConfig(
+    "OVERSEER_UPDATES_ORIGIN",
+    "OVERSEER_UPDATES_SSH_HOST",
+    "OVERSEER_UPDATES_REMOTE_ROOT",
+  );
+  const config: PublishConfig = { baseUrl, sshHost, remoteRoot };
   const head = (await $`git rev-parse HEAD`.cwd(root).quiet()).text().trim();
   const args = ["--release-tag", tag, "--source-commit", head];
   const identity = await inspectAndroidReleaseIdentity(args);
-  let record: ReleaseRecord | null = JSON.parse(await channel("inspect", identity));
+  let record: ReleaseRecord | null = JSON.parse(await channel(config, "inspect", identity));
   if (!record) {
-    const built = await build(identity);
+    const built = await build(config, identity);
     await inspectAndroidReleaseIdentity(args);
-    const stage = await channel("stage", identity);
+    const stage = await channel(config, "stage", identity);
     if (
       !stage.startsWith(remoteRoot + "/") ||
       !/^\.upload-[a-zA-Z0-9_]+$/.test(basename(stage)) ||
@@ -160,12 +177,12 @@ async function publish(tag: string) {
       const paths = [...Object.keys(built.record.files), "release.json"].map((name) =>
         join(built.files, name),
       );
-      await $`rsync -rtp --chmod=F644 -- ${paths} ${"vesper:" + stage + "/"}`;
+      await $`rsync -rtp --chmod=F644 -- ${paths} ${`${sshHost}:${stage}/`}`;
       // mkdtemp creates mode 0700. Make the finished release readable by the static server.
-      await $`ssh -o BatchMode=yes vesper chmod 755 ${stage}`;
-      record = JSON.parse(await channel("register", identity, stage)) as ReleaseRecord;
+      await $`ssh -o BatchMode=yes ${sshHost} chmod 755 ${stage}`;
+      record = JSON.parse(await channel(config, "register", identity, stage)) as ReleaseRecord;
     } finally {
-      await $`ssh -o BatchMode=yes vesper rm -rf -- ${stage}`.nothrow();
+      await $`ssh -o BatchMode=yes ${sshHost} rm -rf -- ${stage}`.nothrow();
     }
   }
   for (const [name, digest] of Object.entries(record.files)) {
@@ -174,7 +191,7 @@ async function publish(tag: string) {
     if (response.status !== 200 || !response.body || (await sha256(response.body)) !== digest)
       throw new Error(`HTTPS download failed verification: ${url}`);
   }
-  await channel("activate", identity);
+  await channel(config, "activate", identity);
   console.log(`Published ${tag} at ${baseUrl}/stable/`);
 }
 

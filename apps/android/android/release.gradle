@@ -20,6 +20,17 @@ def releaseIdentityOutput = providers.exec {
 ext.releaseIdentity = releaseIdentityOutput.map { output ->
     new JsonSlurper().parseText(output.trim())
 }
+// scripts/release-config.ts is the only parser and validator of ~/.overseer/release.env.
+def releaseOriginLookup = providers.exec {
+    workingDir repositoryRoot
+    commandLine('bun', 'run', 'scripts/release-config.ts', 'OVERSEER_UPDATES_ORIGIN')
+    ignoreExitValue = true
+}
+ext.releaseUpdatesOrigin = releaseOriginLookup.result.map { result ->
+    if (result.exitValue != 0)
+        throw new GradleException(releaseOriginLookup.standardError.asText.get().trim())
+    releaseOriginLookup.standardOutput.asText.get().trim()
+}
 def releaseTaskRequested = gradle.startParameter.taskNames.any { requested ->
     def taskName = requested.tokenize(':').last().toLowerCase()
     taskName.contains('release') || taskName in ['assemble', 'build', 'bundle']

@@ -12,7 +12,7 @@ The Gemini checkpoint now also includes a usable typed KDE desktop loop: Electro
 
 The macOS and Android apps share one release on Vesper. Bump **major** for a substantial new capability, **minor** for a smaller feature, and **patch** for bug fixes, dependency updates, or minor tweaks. For a mixed release, use the largest applicable bump.
 
-On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for version examples, tagging, and update verification.
+On Svartal, run `bun run release:publish vX.Y.Z` from the clean checkout at that tag. The update channel's addresses come from `~/.overseer/release.env`, not the repository. See [Publishing Overseer to Vesper](docs/vesper-updates.md) for that file, version examples, tagging, and update verification.
 
 ## First workable slice
 

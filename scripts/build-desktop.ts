@@ -6,6 +6,8 @@ const projectRoot = resolve(import.meta.dir, "..");
 export interface DesktopBuildOutputs {
   outputRoot: string;
   rendererOutputRoot?: string;
+  /** Mac update origin for publishable builds. Empty leaves the updater off. */
+  updatesOrigin?: string;
 }
 
 function run(command: string[]): void {
@@ -18,7 +20,10 @@ function run(command: string[]): void {
     throw new Error(`desktop build command failed (${result.exitCode}): ${command.join(" ")}`);
 }
 
-export async function buildDesktopMainArtifacts(outputRootInput: string): Promise<void> {
+export async function buildDesktopMainArtifacts(
+  outputRootInput: string,
+  updatesOrigin = "",
+): Promise<void> {
   const outputRoot = resolve(outputRootInput);
   await mkdir(outputRoot, { recursive: true });
   if (process.platform === "darwin") {
@@ -71,6 +76,7 @@ export async function buildDesktopMainArtifacts(outputRootInput: string): Promis
     "--target=node",
     "--format=cjs",
     "--external=electron",
+    `--define=OVERSEER_UPDATES_ORIGIN=${JSON.stringify(updatesOrigin)}`,
     `--outfile=${resolve(outputRoot, "main.cjs")}`,
   ]);
   run([
@@ -117,7 +123,7 @@ export async function buildDesktopRendererArtifacts(
 export async function buildDesktopArtifacts(outputs: DesktopBuildOutputs): Promise<void> {
   const outputRoot = resolve(outputs.outputRoot);
   const rendererOutputRoot = resolve(outputs.rendererOutputRoot ?? outputRoot);
-  await buildDesktopMainArtifacts(outputRoot);
+  await buildDesktopMainArtifacts(outputRoot, outputs.updatesOrigin);
   await buildDesktopRendererArtifacts(rendererOutputRoot);
 }
 
