@@ -333,6 +333,11 @@ export type OperatorRuntimeOptions = Omit<
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
+   * First wait before retrying a recovered session's operator subscription while T3 is
+   * unavailable. Each retry doubles it, up to 30 s.
+   */
+  recoveryRetryMs?: number;
+  /**
    * The T3 provider instance background look-ups run on, set up to read only (see
    * `scripts/codex-lookup-wrapper.ts`). Its threads run in approval-required mode, and a run that
    * stops for approval is cancelled. Without it, look-ups run like the operator.
@@ -643,24 +648,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
   const subscriptionSessionId =
     recoveredTask?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+  // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
+  // was never dispatched must not inherit the previous run's events.
+  const resume = recoveredTask?.state === "active" || operatorSettling;
+  /** Bind the recovered session's thread and subscribe to it. */
+  const subscribeRecovered = async (sessionId: string) => {
+    const binding = ledger.operatorBinding(sessionId);
+    if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
+    const operator = await options.operators.bind(targetFromBinding(binding));
+    const abort = new AbortController();
+    // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
+    const events = await operator.events(abort.signal, { resume });
+    return { operator, events, abort };
+  };
+  /** Set while T3 is unavailable and the recovered session's thread is not yet subscribed. */
+  let recovery:
+    | { sessionId: string; attempt?: Promise<void>; retry?: ReturnType<typeof setTimeout> }
+    | undefined;
+  let closing = false;
   if (subscriptionSessionId) {
     try {
-      const binding = ledger.operatorBinding(subscriptionSessionId);
-      if (!binding)
-        throw new Error(`Recovered session ${subscriptionSessionId} has no operator binding`);
-      const operator = await options.operators.bind(targetFromBinding(binding));
+      const { operator, events, abort } = await subscribeRecovered(subscriptionSessionId);
       sessionOperators.set(subscriptionSessionId, operator);
       subscribedOperator = operator;
-      eventAbort = new AbortController();
-      // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
-      recoveredOperatorEvents = await operator.events(eventAbort.signal, {
-        // Only work already handed to T3 (or a cancellation still settling) is replayed; a task
-        // that was never dispatched must not inherit the previous run's events.
-        resume: recoveredTask?.state === "active" || operatorSettling,
-      });
+      eventAbort = abort;
+      recoveredOperatorEvents = events;
     } catch (error) {
-      if (ownsLedger) ledger.close();
-      throw error;
+      if (!operatorUnreachable(error)) {
+        if (ownsLedger) ledger.close();
+        throw error;
+      }
+      // Serve without T3, and subscribe this session before anything else uses it.
+      recovery = { sessionId: subscriptionSessionId };
     }
   }
   let service: ReturnType<typeof createControlService>;
@@ -1152,6 +1171,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
 
   const operatorForSession = async (sessionId: string): Promise<OperatorContract> => {
+    // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
+    if (recovery?.sessionId === sessionId) await recoverOperator();
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) throw new Error(`Session ${sessionId} has no active operator binding`);
     if (subscribedOperator?.target.threadId === binding.opencodeSessionId)
@@ -2905,16 +2926,53 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   if (recoveredOperatorEvents && subscribedOperator && eventAbort)
     startEventLoop(subscribedOperator, recoveredOperatorEvents, eventAbort);
 
-  if (active?.state === "pending") void dispatchPending(active);
-  for (const action of recoveredActions) {
-    if (action.state === "pending") void dispatchControl(action);
+  /** The recovery that sends to the operator, in order, once the recovered thread is subscribed. */
+  const resumeRecoveredWork = () => {
+    if (active?.state === "pending") void dispatchPending(active);
+    for (const action of recoveredActions) {
+      if (action.state === "pending") void dispatchControl(action);
+    }
+    for (const steer of recoveredSteers) {
+      if (steer.state === "pending") void dispatchSteer(steer, false);
+    }
+    if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
+    for (const report of ledger.pendingCoordinatorWorkerReports())
+      void queueCoordinatorReport(report);
+  };
+
+  /** One attempt, shared by concurrent callers, to subscribe the session startup could not. */
+  function recoverOperator(): Promise<void> {
+    const pending = recovery;
+    if (!pending) return Promise.resolve();
+    pending.attempt ??= (async () => {
+      const { operator, events, abort } = await subscribeRecovered(pending.sessionId);
+      await stopEventLoop();
+      if (closing) return abort.abort();
+      sessionOperators.set(pending.sessionId, operator);
+      startEventLoop(operator, events, abort);
+      clearTimeout(pending.retry);
+      recovery = undefined;
+      resumeRecoveredWork();
+    })().finally(() => {
+      pending.attempt = undefined;
+    });
+    return pending.attempt;
   }
-  for (const steer of recoveredSteers) {
-    if (steer.state === "pending") void dispatchSteer(steer, false);
-  }
-  if (ledger.fenceSupersededCoordinatorReports() > 0) deferredCoordinatorCompletion = undefined;
-  for (const report of ledger.pendingCoordinatorWorkerReports())
-    void queueCoordinatorReport(report);
+
+  /** Retries the recovered session's subscription with capped backoff until T3 returns. */
+  const retryRecovery = (delay: number) => {
+    if (!recovery || closing) return;
+    recovery.retry = setTimeout(() => {
+      recoverOperator().catch((error: unknown) => {
+        if (!operatorUnreachable(error)) options.onError?.(error);
+        retryRecovery(Math.min(delay * 2, 30_000));
+      });
+    }, delay);
+    recovery.retry.unref?.();
+  };
+
+  if (recovery) retryRecovery(options.recoveryRetryMs ?? 1_000);
+  else resumeRecoveredWork();
   for (const delegation of ledger.recoverEligibleDelegations()) {
     if (!delegation.terminalEventSequence) continue;
     const terminal = ledger
@@ -3699,6 +3757,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     handleOpenAiFunctionCall,
     async close() {
+      closing = true;
+      clearTimeout(recovery?.retry);
       if (active) clearTimeout(active.partialTimer);
       await coordinatorReportDelivery;
       await stopEventLoop();

@@ -7284,6 +7284,27 @@ class SwitchableManager extends FakeOperatorManager {
   }
 }
 
+/** A ledger left by a daemon that stopped with one task in the given dispatch state. */
+function stoppedWith(state: "pending" | "active") {
+  const ledger = new Ledger(":memory:");
+  const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", binding("voice-1"));
+  ledger.commitCommand(taskCommand("voice-1", epoch, "recovered"), () => [
+    {
+      eventId: "recovered-accepted",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-1",
+      type: "TaskAccepted",
+      payload: {},
+    },
+  ]);
+  if (state === "active") {
+    ledger.claimTaskDispatch("recovered");
+    ledger.transitionTaskDispatch("recovered", "dispatching", "active");
+  }
+  return ledger;
+}
+
 describe("operator unavailable", () => {
   test("a delegation while T3 is down fails as retryable without being sent", async () => {
     const operator = new SwitchableOperator();
@@ -7325,6 +7346,108 @@ describe("operator unavailable", () => {
       inbox.socket.close();
     } finally {
       await runtime.close();
+    }
+  });
+
+  test("an active task recovered while T3 is down resumes its run once T3 returns", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${runtime.port}/health`)).json()).toEqual({
+        ok: true,
+        operator: { status: "unavailable", reason: "unreachable" },
+      });
+      await Bun.sleep(50);
+      expect(operator.resumes).toEqual([]);
+
+      operator.available = true;
+      await until(() => operator.resumes.length === 1);
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "recovered-text",
+        threadId: "operator-session",
+        messageID: "message-1",
+        text: "Done while overseerd was down",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "recovered-idle", threadId: "operator-session" });
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "completed");
+      expect(operator.resumes).toEqual([true]);
+      expect(operator.actions).toEqual([]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a pending task recovered while T3 is down is sent once, after T3 returns", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      await Bun.sleep(50);
+      expect(ledger.taskDispatchForCommand("recovered")?.state).toBe("pending");
+      expect(operator.actions).toEqual([]);
+
+      operator.available = true;
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "active");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([
+        expect.objectContaining({ kind: "prompt", commandId: "recovered" }),
+      ]);
+      expect(operator.resumes).toEqual([false]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a command for the recovered session waits for recovery to replay its run", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "cancel"),
+          type: "TaskCancel",
+          payload: { reason: "Stop" },
+        }),
+      );
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({ kind: "abort", commandId: "cancel" });
+      expect(operator.resumes).toEqual([true]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
     }
   });
 });

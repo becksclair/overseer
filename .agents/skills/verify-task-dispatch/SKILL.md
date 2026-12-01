@@ -23,7 +23,7 @@ Java 21 or newer must be on `PATH`. The first run downloads TLC 1.7.4 into `~/.c
 
 1. `specs/task-dispatch/TaskDispatch.cfg` passes. TLC explores every order of commit, claim, send, record, crash, and recover.
 2. `specs/task-dispatch/TaskDispatchBroken.cfg` fails `AtMostOneSend`. That config is the quarantine removed: recovery writes `pending` again, and startup sends the task a second time. A pass here means the check can no longer see the bug.
-3. The real traces in `scripts/verify-task-dispatch.ts` pass. They use `Ledger` and `createOperatorRuntime`.
+3. The real traces in `scripts/verify-task-dispatch.ts` pass. They use `Ledger` and `createOperatorRuntime`, and repeat a pending and an active task with T3 unavailable at startup.
 
 Read every TLC result with `/statechart`. It states a violation as the shortest path in plain words, and when the check passes it draws how the dispatch moves. Do not copy `/statechart` commands into this skill or into the script; they change between releases.
 
@@ -47,7 +47,7 @@ Confirmed at commit `2ff241c0cce5786ace70f7e8e600471a6b16b4dc`. Move that commit
 | `apps/control/src/ledger.ts` `claimTaskDispatch`                     | Updates that row from `pending` to `dispatching` and returns it. No other state can be claimed.                                                                                                                                        |
 | `apps/control/src/runtime.ts` `dispatchPending`                      | Claims first, then calls `operator.dispatch` once. Accepted records `active`. An ambiguous result records `indeterminate`. A refusal records `failed` through `appendTaskEvent`. A claim that returns null does not send.              |
 | `apps/control/src/ledger.ts` `recoverTaskDispatches`                 | On startup, every `dispatching` row becomes `indeterminate`.                                                                                                                                                                           |
-| `apps/control/src/runtime.ts` `createOperatorRuntime`                | After recovery, calls `dispatchPending` only when the recovered row is `pending`.                                                                                                                                                      |
+| `apps/control/src/runtime.ts` `createOperatorRuntime`                | After recovery, and once the recovered thread is subscribed, calls `dispatchPending` only when the recovered row is `pending`. If T3 is unavailable at startup, the subscription and that call wait until it returns.                  |
 | `apps/control/src/ledger.ts` index `task_dispatches_one_nonterminal` | A second TaskSteer cannot be stored while one row is `pending`, `dispatching`, `active`, or `indeterminate`. The model is one command because that index permits only one. The real traces try a second insert and require it to fail. |
 
 ## Scope
