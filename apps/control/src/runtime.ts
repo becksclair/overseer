@@ -70,6 +70,8 @@ import {
 } from "./coordinator-worker-report.ts";
 
 type ActiveTask = TaskDispatch & {
+  /** A prompt for it has been handed to the operator; a `dispatching` claim without it sent nothing. */
+  sendStarted?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -627,8 +629,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
       }
     : undefined;
-  /** Each task's abort from its claim until its answer has been handled. */
-  const abortsInFlight = new Map<string, Promise<void>>();
+  const abortsInFlight = new Set<string>();
   /** The task command each sent abort was for, by the cancelled turn an idle thread reports. */
   const idleAborts = new Map<string, string>();
   const failuresDuringAbort = new Map<
@@ -1334,7 +1335,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** `promptText` replaces the instruction in what the operator is sent, not in the task. */
   const dispatchPending = async (pending: TaskDispatch, promptText?: string) => {
-    const claimed = ledger.claimTaskDispatch(pending.commandId);
+    const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     active = claimed;
     let result: OperatorResult | undefined;
@@ -1361,17 +1362,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     }
     if (operator) {
-      const abort = abortsInFlight.get(claimed.taskId);
       if (!canStillSend(claimed, operator)) result = { ...NOT_SENT, commandId: claimed.commandId };
-      else if (abort) {
-        // A Cancel is already on its way to the thread, which never got this task. An accepted
-        // one ends the task and holds the thread until its cancelled turn arrives. Only an
-        // accepted abort reports that turn, so after any other answer the task ends here.
-        await abort;
-        if (active?.commandId === claimed.commandId) cancelActive(claimed, claimed.commandId);
-        return;
-      } else
+      else
         try {
+          // From here on a Cancel has to interrupt the thread (see dispatchControl).
+          claimed.sendStarted = true;
           result = await operator.dispatch(
             promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
           );
@@ -1445,18 +1440,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
-    // The operator never got a pending task, so it is cancelled here without T3. Its later claim
-    // then finds nothing to send. This commits before the operator is resolved, because resolving
-    // it can run recovery, which sends pending work.
+    // The operator never got a task whose prompt is not sent yet, so it is cancelled here without
+    // T3: there is nothing to interrupt, and no interrupt is left to stop the next task. A claim
+    // still resolving the thread then finds the task ended and sends nothing. This commits before
+    // the operator is resolved, because resolving it can run recovery, which sends pending work.
+    const state = ledger.taskDispatchForCommand(task.commandId)?.state;
     if (
       claimed.kind === "abort" &&
-      ledger.taskDispatchForCommand(task.commandId)?.state === "pending"
+      (state === "pending" || (state === "dispatching" && !task.sendStarted))
     ) {
       cancelActive(task, claimed.commandId);
       return "accepted";
     }
-    const abort = claimed.kind === "abort" ? Promise.withResolvers<void>() : undefined;
-    if (abort) abortsInFlight.set(task.taskId, abort.promise);
+    const abort = claimed.kind === "abort";
+    if (abort) abortsInFlight.add(task.taskId);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
@@ -1479,8 +1476,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Only an accepted abort reports an idle turn.
       if (result.kind !== "accepted") idleAborts.delete(idleAbort);
       abortsInFlight.delete(task.taskId);
-      // A claim waiting on it resumes only after the rest of this answer, which never awaits.
-      abort.resolve();
     }
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
@@ -2638,6 +2633,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       const operator = await operatorForSession(task.sessionId);
       if (!canStillSend(task, operator)) return !isActive(task);
+      // This starts a turn too, so a Cancel has to interrupt the thread from here on.
+      task.sendStarted = true;
       result = await operator.dispatch({
         kind: "prompt",
         commandId,

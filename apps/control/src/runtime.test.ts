@@ -7660,10 +7660,27 @@ class GatedCreateManager extends FakeOperatorManager {
   }
 }
 
-/** Holds its first event subscription until the test releases it; later ones open at once. */
-class GatedSubscriptionOperator extends DeferredAbortOperator {
+/**
+ * Holds its first event subscription until the test releases it; later ones open at once. An
+ * abort waits until the test says how T3 answers it.
+ */
+class GatedSubscriptionOperator extends FakeOperator {
   readonly firstSubscription = Promise.withResolvers<void>();
+  readonly #abortAnswer = Promise.withResolvers<OperatorResult["kind"]>();
   subscribing = 0;
+
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (action.kind !== "abort") return super.dispatch(action);
+    this.actions.push(action);
+    const kind = await this.#abortAnswer.promise;
+    return kind === "accepted"
+      ? { kind, commandId: action.commandId }
+      : { kind, commandId: action.commandId, reason: "T3 did not interrupt" };
+  }
+
+  answerAborts(kind: OperatorResult["kind"]): void {
+    this.#abortAnswer.resolve(kind);
+  }
 
   override async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
     this.subscribing += 1;
@@ -8206,18 +8223,15 @@ describe("operator thread created on first use", () => {
     const { operator, manager, runtime, inbox, session } = await delegationAwaitingThread();
     try {
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-      await until(() => operator.actions.length === 1);
-      operator.resolveAbort({ kind: "accepted", commandId: operator.actions[0]!.commandId });
       await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
-      // The idle thread ends the cancelled turn, which lets Reset through.
-      operator.emit({ kind: "cancelled", eventId: "run-1", threadId: "operator-session" });
-      await until(() => !runtime.ledger.operatorSettling());
+      // The thread never got the task, so nothing holds it and Reset goes through.
+      expect(runtime.ledger.operatorSettling()).toBe(false);
       inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
       await until(() => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
 
       operator.firstSubscription.resolve();
       await Bun.sleep(20);
-      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
+      expect(operator.actions).toEqual([]);
       expect(manager.created).toHaveLength(1);
       expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("cancelled");
       inbox.socket.close();
@@ -8249,88 +8263,85 @@ describe("operator thread created on first use", () => {
 
       manager.gate.resolve();
       await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
-      expect(operator.actions.filter(({ kind }) => kind === "prompt")).toEqual([]);
+      await Bun.sleep(20);
+      // The new thread is not interrupted either: it never had the task.
+      expect(operator.actions).toEqual([]);
       inbox.socket.close();
     } finally {
       await runtime.close();
     }
   });
 
-  test("a task whose Cancel is on its way when its thread resolves holds the thread until the Cancel settles", async () => {
-    const { operator, runtime, inbox, session } = await delegationAwaitingThread();
-    try {
-      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-      await until(() => operator.actions.length === 1);
-      operator.firstSubscription.resolve();
-      await until(() => operator.subscriptions === 2);
-
-      delegateAnother(inbox, session.connectionEpoch, "early");
-      const early = await answerTo(inbox, "early");
-      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
-      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
-      delegateAnother(inbox, session.connectionEpoch, "settling");
-      const settling = await answerTo(inbox, "settling");
-      // The interrupt found the thread idle, which the operator reports as a cancelled turn.
-      operator.emit({
-        kind: "cancelled",
-        eventId: "cancel:no-active-run",
-        threadId: "operator-session",
-      });
-      await until(() => !runtime.ledger.operatorSettling());
-      delegateAnother(inbox, session.connectionEpoch, "next");
-      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
-
-      expect(
-        runtime.ledger
-          .replay("voice-1", 0)
-          .events.filter((event) => event.type === "TaskCancelled")
-          .map((event) => event.taskId),
-      ).toEqual(["task-1"]);
-      expect(early).toMatchObject({ type: "error" });
-      expect(settling).toMatchObject({
-        type: "error",
-        error: { message: expect.stringContaining("settling the previous task") },
-      });
-      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
-        "abort:cancel",
-        "prompt:next",
-      ]);
-      inbox.socket.close();
-    } finally {
-      await runtime.close();
-    }
-  });
-
-  test.each(["rejected", "indeterminate"] as const)(
-    "a task whose Cancel is %s after its thread resolves is cancelled unsent",
-    async (answer) => {
+  test.each([
+    ["rejected", "before"],
+    ["indeterminate", "before"],
+    ["indeterminate", "after"],
+  ] as const)(
+    "a task cancelled while its thread resolves is never sent and leaves no interrupt for the next task, when T3 would answer one %s %s the claim's recheck",
+    async (answer, when) => {
       const { operator, runtime, inbox, session } = await delegationAwaitingThread();
       try {
         inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-        await until(() => operator.actions.length === 1);
+        await answerTo(inbox, "cancel");
+        // Anything the Cancel sends to the thread reaches it.
+        await Bun.sleep(20);
+        if (when === "before") operator.answerAborts(answer);
         operator.firstSubscription.resolve();
-        await until(() => operator.subscriptions === 2);
+        await until(() => operator.subscriptions === operator.subscribing);
+        if (when === "after") operator.answerAborts(answer);
+        await Bun.sleep(20);
+        expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("cancelled");
 
-        operator.resolveAbort({
-          kind: answer,
-          commandId: "cancel",
-          reason: "T3 did not interrupt",
-        });
-        await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
-        // Only an accepted abort reports a cancelled turn, so nothing waits for one.
-        expect(runtime.ledger.operatorSettling()).toBe(false);
         delegateAnother(inbox, session.connectionEpoch, "next");
         await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+        // No interrupt that could still land went to the thread the next task was sent to.
         expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
-          "abort:cancel",
           "prompt:next",
         ]);
+        expect(
+          runtime.ledger
+            .replay("voice-1", 0)
+            .events.filter((event) => event.type === "TaskCancelled")
+            .map((event) => event.taskId),
+        ).toEqual(["task-1"]);
         inbox.socket.close();
       } finally {
         await runtime.close();
       }
     },
   );
+
+  test("a task cancelled while its prompt is being sent is interrupted, and holds the thread", async () => {
+    const operator = new DeferredPromptOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => operator.actions.length === 1);
+
+      // The prompt may already have started a turn, so the Cancel goes to the thread.
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
+        "prompt:c1",
+        "abort:cancel",
+      ]);
+      expect(runtime.ledger.operatorSettling()).toBe(true);
+      operator.resolvePrompt({ kind: "accepted", commandId: "c1" });
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
 
   test("an idle-thread answer to a Cancel whose task already finished does not end the next task", async () => {
     const operator = new DeferredAbortOperator();
@@ -8378,25 +8389,6 @@ describe("operator thread created on first use", () => {
           .replay("voice-1", 0)
           .events.filter((event) => event.type === "TaskCancelled"),
       ).toEqual([]);
-      inbox.socket.close();
-    } finally {
-      await runtime.close();
-    }
-  });
-
-  test("a task whose Cancel is refused before its thread resolves is sent", async () => {
-    const { operator, runtime, inbox, session } = await delegationAwaitingThread();
-    try {
-      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-      await until(() => operator.actions.length === 1);
-      operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "busy" });
-      operator.firstSubscription.resolve();
-      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
-      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("active");
-      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
-        "abort:cancel",
-        "prompt:c1",
-      ]);
       inbox.socket.close();
     } finally {
       await runtime.close();
