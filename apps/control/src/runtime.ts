@@ -1427,6 +1427,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
+    // The operator never got a pending task, so it is cancelled here without T3. Its later claim
+    // then finds nothing to send. This commits before the operator is resolved, because resolving
+    // it can run recovery, which sends pending work.
+    if (
+      claimed.kind === "abort" &&
+      ledger.taskDispatchForCommand(task.commandId)?.state === "pending"
+    ) {
+      append(
+        task,
+        {
+          eventId: `cancelled:${claimed.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
+      active = undefined;
+      return "accepted";
+    }
     if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await operatorForSession(claimed.sessionId).catch(() => undefined);

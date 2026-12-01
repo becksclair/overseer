@@ -7305,6 +7305,24 @@ function stoppedWith(state: "pending" | "active") {
   return ledger;
 }
 
+/** Resumes the recovered session `voice-1` over the control socket. */
+async function resumeRecovered(port: number | undefined) {
+  const inbox = await Inbox.open(`ws://127.0.0.1:${port}/v1/control`);
+  inbox.socket.send(
+    JSON.stringify({ type: "resume", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  return { inbox, session };
+}
+
+function cancelTask(connectionEpoch: number) {
+  return {
+    ...taskCommand("voice-1", connectionEpoch, "cancel"),
+    type: "TaskCancel",
+    payload: { reason: "Stop" },
+  };
+}
+
 describe("operator unavailable", () => {
   test("a delegation while T3 is down fails as retryable without being sent", async () => {
     const operator = new SwitchableOperator();
@@ -7424,26 +7442,74 @@ describe("operator unavailable", () => {
     });
     try {
       operator.available = true;
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "resume",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
-      inbox.socket.send(
-        JSON.stringify({
-          ...taskCommand("voice-1", session.connectionEpoch, "cancel"),
-          type: "TaskCancel",
-          payload: { reason: "Stop" },
-        }),
-      );
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
       await until(() => operator.actions.length === 1);
       expect(operator.actions[0]).toMatchObject({ kind: "abort", commandId: "cancel" });
       expect(operator.resumes).toEqual([true]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("cancelling a pending task during an outage needs no T3, and it is never sent", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      operator.available = false;
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+      expect(ledger.replay("voice-1", 0).events.map((event) => event.type)).toContain(
+        "TaskCancelled",
+      );
+
+      // The next task recovers the session's thread, and only that task is sent.
+      operator.available = true;
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "next"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => ledger.taskDispatchForCommand("next")?.state === "active");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([
+        expect.objectContaining({ kind: "prompt", commandId: "next" }),
+      ]);
+      expect(ledger.taskDispatchForCommand("recovered")?.state).toBe("cancelled");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("cancelling a pending task just as T3 returns sends no prompt", async () => {
+    const ledger = stoppedWith("pending");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+      await Bun.sleep(50);
+      expect(operator.actions).toEqual([]);
       inbox.socket.close();
     } finally {
       await runtime.close();
