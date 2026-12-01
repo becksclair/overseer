@@ -629,6 +629,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     : undefined;
   /** Each task's abort from its claim until its answer has been handled. */
   const abortsInFlight = new Map<string, Promise<void>>();
+  /** The task command each sent abort was for, by the cancelled turn an idle thread reports. */
+  const idleAborts = new Map<string, string>();
   const failuresDuringAbort = new Map<
     string,
     { event: OperatorEvent; operatorSessionId: string }
@@ -1128,6 +1130,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const binding = bindingFromOperator(generation, operator);
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
+      if (closing) {
+        // An injected ledger stays open after close, so binding here would let the task be sent.
+        await discard();
+        throw new OperatorUnavailableError("unreachable", {
+          cause: new Error("overseerd is closing"),
+        });
+      }
       let bound: boolean;
       try {
         bound = ledger.bindOperatorThread(binding);
@@ -1451,10 +1460,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
+    const idleAbort = idleAbortEventId(claimed.commandId);
     if (!operator || !canStillSend(task, operator))
       result = { ...NOT_SENT, commandId: claimed.commandId };
     else
       try {
+        // Its task can end before the answer, and the next task must not take the idle turn.
+        if (abort) idleAborts.set(idleAbort, task.commandId);
         result = await operator.dispatch(actionFromDurable(claimed));
       } catch {
         result = {
@@ -1464,6 +1476,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         };
       }
     if (abort) {
+      // Only an accepted abort reports an idle turn.
+      if (result.kind !== "accepted") idleAborts.delete(idleAbort);
       abortsInFlight.delete(task.taskId);
       // A claim waiting on it resumes only after the rest of this answer, which never awaits.
       abort.resolve();
@@ -2758,6 +2772,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
     const task = active;
+    const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
+    if (aborted !== undefined) {
+      idleAborts.delete(event.eventId);
+      if (task && task.commandId !== aborted) return;
+    }
     if (!task) {
       // Any terminal event ends the turn an accepted cancellation was waiting on.
       if (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed") {

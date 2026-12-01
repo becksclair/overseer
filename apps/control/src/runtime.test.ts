@@ -27,6 +27,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   type ContextSnapshot,
+  type OperatorModelChoice,
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
@@ -160,6 +161,7 @@ class FakeOperatorManager implements OperatorManagerContract {
       (this.operators.size === 0 && this.#primary.target.threadId === target.threadId
         ? this.#primary
         : new FakeOperator(target.threadId));
+    if (operator === this.#primary) this.#primaryTaken = true;
     this.operators.set(target.threadId, operator);
     return operator;
   }
@@ -7643,9 +7645,18 @@ class GatedCreateManager extends FakeOperatorManager {
     return super.create(voiceSessionId, threadGeneration, model, runtimeMode);
   }
 
-  async threadModel(threadId: string) {
+  /** The model each thread was configured with. */
+  readonly models = new Map<string, OperatorModelChoice>();
+
+  async threadModel(threadId: string, choice?: OperatorModelChoice) {
     if (!this.operators.has(threadId)) throw new Error(`unknown thread ${threadId}`);
-    return { instanceId: OPERATOR_MODEL.instanceId, model: OPERATOR_MODEL.model };
+    if (choice) this.models.set(threadId, choice);
+    return (
+      this.models.get(threadId) ?? {
+        instanceId: OPERATOR_MODEL.instanceId,
+        model: OPERATOR_MODEL.model,
+      }
+    );
   }
 }
 
@@ -7666,14 +7677,21 @@ async function delegationAwaitingThread() {
   const operator = new GatedSubscriptionOperator();
   const manager = managerFor(operator);
   const runtime = await createOperatorRuntime({ operators: manager });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-  inbox.socket.send(
-    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
-  );
-  const session = await inbox.type("session");
-  inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
-  await until(() => operator.subscribing === 1);
-  return { operator, manager, runtime, inbox, session };
+  let inbox: Inbox | undefined;
+  try {
+    inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+    );
+    const session = await inbox.type("session");
+    inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+    await until(() => operator.subscribing === 1);
+    return { operator, manager, runtime, inbox, session };
+  } catch (error) {
+    inbox?.socket.close();
+    await runtime.close();
+    throw error;
+  }
 }
 
 /** Delegates a further task on `voice-1`, with its own task id. */
@@ -7696,11 +7714,17 @@ async function answerTo(inbox: Inbox, commandId: string) {
 }
 
 /** Choose the operator model for `voice-1`, which creates its thread if it has none. */
-function changeModel(port: number | undefined) {
+function changeModel(
+  port: number | undefined,
+  choice: OperatorModelChoice = {
+    instanceId: OPERATOR_MODEL.instanceId,
+    model: OPERATOR_MODEL.model,
+  },
+) {
   return fetch(`http://127.0.0.1:${port}/v1/sessions/voice-1/operator-model`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ instanceId: OPERATOR_MODEL.instanceId, model: OPERATOR_MODEL.model }),
+    body: JSON.stringify(choice),
   });
 }
 
@@ -7795,6 +7819,41 @@ describe("operator thread created on first use", () => {
       second.socket.close();
     } finally {
       await runtime.close();
+    }
+  });
+
+  test("a restarted daemon resumes a session whose thread exists while T3 is down, without binding it", async () => {
+    const ledger = new Ledger(":memory:");
+    startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const binds = spyOn(manager, "bind");
+    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "resume",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+          afterSequence: 0,
+        }),
+      );
+      const session = await inbox.type("session");
+      for (;;) {
+        const message = await inbox.type("event");
+        if (!message.replay && message.event.type === "SessionReady") break;
+      }
+      expect(session).toMatchObject({ threadGeneration: 1 });
+      expect(binds).not.toHaveBeenCalled();
+      expect(manager.created).toEqual([]);
+      expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("operator-session");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
     }
   });
 
@@ -8034,7 +8093,8 @@ describe("operator thread created on first use", () => {
   });
 
   test("reading a session's model before its thread exists answers from its settings", async () => {
-    const manager = new GatedCreateManager(new FakeOperator());
+    const operator = new FakeOperator();
+    const manager = new GatedCreateManager(operator);
     const runtime = await createOperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
@@ -8046,7 +8106,7 @@ describe("operator thread created on first use", () => {
           owner: "desktop",
         }),
       );
-      await inbox.type("session");
+      const session = await inbox.type("session");
       // New sessions would now get another model; this one keeps what it recorded at start.
       const defaults = runtime.ledger.defaultSettings();
       runtime.ledger.updateDefaultSettings(defaults.revision, {
@@ -8066,11 +8126,23 @@ describe("operator thread created on first use", () => {
       expect(manager.created).toEqual([]);
       expect(runtime.ledger.operatorBinding("voice-1")).toBeUndefined();
 
-      expect((await changeModel(runtime.port)).status).toBe(200);
+      const chosen = { instanceId: OPERATOR_MODEL.instanceId, model: "gpt-6.1-sol" };
+      const changed = await changeModel(runtime.port, chosen);
+      expect(changed.status).toBe(200);
+      expect(await changed.json()).toEqual(chosen);
       expect(manager.created).toEqual([
         expect.objectContaining({ voiceSessionId: "voice-1", model: OPERATOR_MODEL }),
       ]);
       expect(runtime.ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("operator-session");
+      expect(manager.models.get("operator-session")).toEqual(chosen);
+
+      // The next delegation goes to the thread the model was set on.
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      expect(manager.created).toHaveLength(1);
+      expect(operator.actions).toEqual([
+        expect.objectContaining({ kind: "prompt", commandId: "c1" }),
+      ]);
       inbox.socket.close();
     } finally {
       await runtime.close();
@@ -8094,6 +8166,40 @@ describe("operator thread created on first use", () => {
     await until(() => manager.discarded.length > 0);
     expect(manager.discarded).toEqual(["operator-session"]);
     await model;
+  });
+
+  test("a task whose thread is created after shutdown is not sent, even on a ledger left open", async () => {
+    const operator = new FakeOperator();
+    const manager = new GatedCreateManager(operator);
+    manager.gate = Promise.withResolvers<void>();
+    const ledger = new Ledger(":memory:");
+    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => manager.creating === 1);
+      inbox.socket.close();
+      await runtime.close();
+
+      manager.gate.resolve();
+      await until(() => manager.discarded.length > 0);
+      await Bun.sleep(20);
+      expect(manager.discarded).toEqual(["operator-session"]);
+      expect(ledger.operatorBinding("voice-1")).toBeUndefined();
+      expect(operator.actions).toEqual([]);
+      expect(operator.subscriptions).toBe(0);
+    } finally {
+      ledger.close();
+    }
   });
 
   test("a task cancelled while its thread is resolved is not sent to it, even after Reset", async () => {
@@ -8225,6 +8331,77 @@ describe("operator thread created on first use", () => {
       }
     },
   );
+
+  test("an idle-thread answer to a Cancel whose task already finished does not end the next task", async () => {
+    const operator = new DeferredAbortOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 2);
+
+      // The run finishes before the interrupt reaches it, so the interrupt finds the thread idle.
+      operator.emit({
+        kind: "assistant-text",
+        threadId: "operator-session",
+        eventId: "reply-1",
+        messageID: "final",
+        text: "Done.",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "run-1", threadId: "operator-session" });
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "completed");
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+      operator.emit({
+        kind: "cancelled",
+        eventId: "cancel:no-active-run",
+        threadId: "operator-session",
+      });
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
+      await Bun.sleep(20);
+
+      expect(runtime.ledger.taskDispatchForCommand("next")?.state).toBe("active");
+      expect(
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.type === "TaskCancelled"),
+      ).toEqual([]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a task whose Cancel is refused before its thread resolves is sent", async () => {
+    const { operator, runtime, inbox, session } = await delegationAwaitingThread();
+    try {
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+      operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "busy" });
+      operator.firstSubscription.resolve();
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
+      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("active");
+      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
+        "abort:cancel",
+        "prompt:c1",
+      ]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
 
   test("a pending task on a session with no thread is sent once after restart", async () => {
     const ledger = stoppedUnbound("pending");
