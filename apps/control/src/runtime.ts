@@ -73,6 +73,8 @@ import {
 type ActiveTask = TaskDispatch & {
   /** A prompt for it has been handed to the operator; a `dispatching` claim without it sent nothing. */
   sendStarted?: boolean;
+  /** The Cancel that took the abort path while its send was under way. */
+  cancelledBy?: string;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -1471,7 +1473,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
-    if (unavailable && claimed.queuedAt) {
+    // T3 that stopped answering after the thread was resolved never received the send either.
+    const unreached =
+      unavailable || (result.kind === "rejected" && result.unavailable !== undefined);
+    // Nothing reached T3, so she was not told it started: a Cancel meanwhile simply ends it.
+    if (unreached && claimed.queuedAt && claimed.cancelledBy)
+      return cancelActive(claimed, claimed.cancelledBy);
+    if (unreached && claimed.queuedAt) {
       // Nothing was sent, and she chose to wait for T3: the task waits in the queue again.
       ledger.requeueTaskDispatch(claimed.commandId);
       active = undefined;
@@ -1509,15 +1517,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "operator",
         ingestionPolicy: "eligible",
         type: "TaskFailed",
-        // T3 that stopped answering after the thread was resolved never received the send either.
-        payload:
-          unavailable || (result.kind === "rejected" && result.unavailable !== undefined)
-            ? {
-                code: "operator_unavailable",
-                message: "The operator is unavailable, so the task was not sent",
-                retryable: true,
-              }
-            : { code: "operator_rejected", message: safeFailure(result), retryable: false },
+        payload: unreached
+          ? {
+              code: "operator_unavailable",
+              message: "The operator is unavailable, so the task was not sent",
+              retryable: true,
+            }
+          : { code: "operator_rejected", message: safeFailure(result), retryable: false },
       },
       "failed",
     );
@@ -1570,7 +1576,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return "accepted";
     }
     const abort = claimed.kind === "abort";
-    if (abort) abortsInFlight.add(task.taskId);
+    if (abort) {
+      abortsInFlight.add(task.taskId);
+      task.cancelledBy ??= claimed.commandId;
+    }
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;

@@ -698,6 +698,25 @@ describe("T3Operator.dispatch", () => {
     });
   });
 
+  test("a send T3 never received is sent again when it is retried", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    // T3 restarted, and the retry on a fresh session finds it restarted again.
+    t3.override(
+      "t3_thread_send",
+      () => ({ httpStatus: 404 }),
+      () => ({ httpStatus: 404 }),
+    );
+    expect(await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" })).toMatchObject({
+      kind: "rejected",
+      unavailable: "unreachable",
+    });
+    expect(await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" })).toMatchObject({
+      kind: "accepted",
+    });
+    expect(t3.calls.filter(({ tool }) => tool === "t3_thread_send")).toHaveLength(3);
+  });
+
   test("a send that may have reached T3 before it went down stays indeterminate", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);

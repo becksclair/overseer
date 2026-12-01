@@ -9332,6 +9332,78 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request whose send T3 never received, after it answered the probe, waits again and is sent once", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      // T3 answers the probe, then refuses the connection for the send.
+      let refusals = 1;
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      voice.operator.dispatch = async (action) =>
+        action.kind === "prompt" && refusals-- > 0
+          ? {
+              kind: "rejected",
+              commandId: action.commandId,
+              reason: "T3 Code is not reachable",
+              unavailable: "unreachable",
+            }
+          : dispatch(action);
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(refusals).toBe(-1);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "active"]);
+      expect(
+        voice.runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.type === "TaskFailed"),
+      ).toHaveLength(1);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request cancelled while a send T3 never receives is under way is never sent", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const sending = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      const dispatch = voice.operator.dispatch.bind(voice.operator);
+      const unreachable = (commandId: string) => ({
+        kind: "rejected" as const,
+        commandId,
+        reason: "T3 Code is not reachable",
+        unavailable: "unreachable" as const,
+      });
+      // T3 goes down while the prompt is being sent, so neither it nor the abort reach it.
+      voice.operator.dispatch = async (action) => {
+        if (action.kind === "prompt" && voice.operator.available) {
+          sending.resolve();
+          await refused.promise;
+          return unreachable(action.commandId);
+        }
+        return voice.operator.available ? dispatch(action) : unreachable(action.commandId);
+      };
+
+      voice.operator.available = true;
+      await sending.promise;
+      voice.operator.available = false;
+      await voice.call("stop", "cancel_operator_task");
+      refused.resolve();
+      await until(() => voice.dispatches()[1]?.state === "cancelled");
+
+      voice.operator.available = true;
+      await Bun.sleep(100);
+      expect(voice.dispatches()[1]?.state).toBe("cancelled");
+      expect(voice.operator.actions).toEqual([]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("a held request whose thread cannot be reached when it is sent waits again, unsent", async () => {
     const operator = new SwitchableOperator();
     const manager = new SwitchableManager(operator);

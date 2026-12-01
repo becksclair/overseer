@@ -21,6 +21,10 @@
 \*   Requeue         dispatchPending could not resolve or create the thread
 \*                   because T3 did not answer, so it sent nothing and the
 \*                   held row waits again (ledger.ts requeueTaskDispatch)
+\*   RecordUnreached the send's connection was refused, so T3 never received
+\*                   it (a rejected result with unavailable): a held row waits
+\*                   again, or is cancelled if a Cancel reached it meanwhile,
+\*                   and any other row fails
 \*   Send            operator.dispatch, only after that claim has committed and
 \*                   the thread is bound, and only while no Cancel has ended the
 \*                   task (runtime.ts dispatchPending, canStillSend checked right
@@ -73,8 +77,8 @@ CONSTANTS Broken, SendBeforeBind, NoRecheck, RequeueAfterSend
 VARIABLES
   row,            \* absent | queued | pending | dispatching | active | indeterminate | failed | cancelled
   pc,             \* idle | claimed | sent   (process-local; a crash clears it)
-  outcome,        \* none | accepted | ambiguous | rejected
-  sent,           \* how many times operator.dispatch was called for this command
+  outcome,        \* none | accepted | ambiguous | rejected | unreached
+  sent,           \* how many times operator.dispatch handed this command to T3
   admitted,       \* the operator has taken the work
   bound,          \* the session's current generation has its thread recorded
   needsRecovery,  \* the process is down and the next start must recover first
@@ -82,11 +86,12 @@ VARIABLES
   asked,          \* a Cancel reached the task
   lateSend,       \* a send started after a Cancel reached the task
   held,           \* she chose to hold the request until T3 answers (queued_at)
-  available       \* T3 Code answers right now
+  available,      \* T3 Code answers right now
+  tried           \* a send to the thread began (sendStarted), whether or not T3 received it
 
 vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
-          held, available>>
-others == <<held, available>>
+          held, available, tried>>
+others == <<held, available, tried>>
 
 \* A session may already have its thread, or get it on this task's dispatch.
 \* Reset is refused while the row is nonterminal, so bound never goes back.
@@ -103,6 +108,7 @@ Init ==
   /\ lateSend = FALSE
   /\ held = FALSE
   /\ available \in BOOLEAN
+  /\ tried = FALSE
 
 Commit ==
   /\ ~needsRecovery
@@ -120,19 +126,19 @@ CommitQueued ==
   /\ row' = "queued"
   /\ held' = TRUE
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
-  /\ UNCHANGED available
+  /\ UNCHANGED <<available, tried>>
 
 GoDown ==
   /\ available
   /\ available' = FALSE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
-  /\ UNCHANGED held
+  /\ UNCHANGED <<held, tried>>
 
 ComeBack ==
   /\ ~available
   /\ available' = TRUE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
-  /\ UNCHANGED held
+  /\ UNCHANGED <<held, tried>>
 
 \* The first use of the generation, by this dispatch or anything else, creates the
 \* thread, which needs T3 to answer.
@@ -182,23 +188,29 @@ Requeue ==
 
 \* The claim is checked again right before the send, since resolving the thread
 \* waits on T3. sent stays bounded so a second handoff is visible and the check
-\* still ends.
+\* still ends. A refused connection proves T3 never received the send, so it
+\* does not count as a handoff.
 Send ==
   /\ pc = "claimed"
   /\ bound \/ SendBeforeBind
   /\ NoRecheck \/ row = "dispatching"
   /\ sent < 2
-  /\ sent' = sent + 1
   /\ lateSend' = (lateSend \/ asked)
   /\ pc' = "sent"
   /\ \/ /\ outcome' = "accepted"
+        /\ sent' = sent + 1
         /\ admitted' = TRUE
      \/ /\ outcome' = "rejected"
+        /\ sent' = sent + 1
         /\ UNCHANGED admitted
      \/ /\ outcome' = "ambiguous"
+        /\ sent' = sent + 1
         /\ admitted' \in {admitted, TRUE}
+     \/ /\ outcome' = "unreached"
+        /\ UNCHANGED <<sent, admitted>>
+  /\ tried' = TRUE
   /\ UNCHANGED <<row, bound, needsRecovery, aborting, asked>>
-  /\ UNCHANGED others
+  /\ UNCHANGED <<held, available>>
 
 NotSent ==
   /\ pc = "claimed"
@@ -282,6 +294,18 @@ RecordAmbiguous ==
   /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
 
+\* She was never told the held request started, so a Cancel that reached it
+\* while its send was under way ends it instead of letting it wait again.
+RecordUnreached ==
+  /\ pc = "sent"
+  /\ outcome = "unreached"
+  /\ row = "dispatching"
+  /\ row' = IF ~held THEN "failed" ELSE IF asked THEN "cancelled" ELSE "queued"
+  /\ pc' = "idle"
+  /\ outcome' = "none"
+  /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
+  /\ UNCHANGED others
+
 RecordRejected ==
   /\ pc = "sent"
   /\ outcome = "rejected"
@@ -326,6 +350,7 @@ Next ==
   \/ RecordAccepted
   \/ RecordAmbiguous
   \/ RecordRejected
+  \/ RecordUnreached
   \/ CancelPending
   \/ CancelClaimed
   \/ Abort
@@ -367,15 +392,16 @@ SentMeansBound == sent > 0 => bound
 \* starts what was cancelled, whatever T3 would answer an interrupt.
 NoSendAfterCancel == ~lateSend
 
-\* An interrupt goes only to a thread that may have the task's turn, so none
-\* is left unanswered for the next task's turn to take.
-AbortMeansSent == aborting => sent > 0
+\* An interrupt goes only to a thread whose send began, so none is left
+\* unanswered for the next task's turn to take. A send T3 never received leaves
+\* the thread idle, and T3 answers an interrupt of an idle thread at once.
+AbortMeansSent == aborting => tried
 
 TypeOk ==
   /\ row \in {"absent", "queued", "pending", "dispatching", "active", "indeterminate", "failed",
              "cancelled"}
   /\ pc \in {"idle", "claimed", "sent"}
-  /\ outcome \in {"none", "accepted", "ambiguous", "rejected"}
+  /\ outcome \in {"none", "accepted", "ambiguous", "rejected", "unreached"}
   /\ sent \in 0..2
   /\ admitted \in BOOLEAN
   /\ bound \in BOOLEAN
@@ -385,4 +411,5 @@ TypeOk ==
   /\ lateSend \in BOOLEAN
   /\ held \in BOOLEAN
   /\ available \in BOOLEAN
+  /\ tried \in BOOLEAN
 =============================================================================

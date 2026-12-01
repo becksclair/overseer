@@ -700,7 +700,9 @@ export class T3Operator implements OperatorContract {
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
     const prior = this.#commands.get(action.commandId);
     if (prior) return prior;
-    return this.#remember(await this.#attempt(action));
+    const result = await this.#attempt(action);
+    // T3 never received it, so a retry may send it.
+    return result.kind === "rejected" && result.unavailable ? result : this.#remember(result);
   }
 
   async #attempt(action: OperatorAction): Promise<OperatorResult> {
