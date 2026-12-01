@@ -304,7 +304,7 @@ export interface OperatorManagerContract {
   reportDefaultModel?(): Promise<OperatorModelChoice>;
   launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
   readOnlyInspector?(): T3ReadOnlyInspector;
-  /** The last known connection state. Never waits for a connection. */
+  /** The last known connection state. Never waits for a connection, though it may start one. */
   availability?(): OperatorAvailability;
   /** Asks T3 Code whether it answers now. Rejects with OperatorUnavailableError when it does not. */
   probe?(): Promise<void>;

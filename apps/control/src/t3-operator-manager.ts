@@ -70,7 +70,12 @@ export type T3OperatorSettings = {
   projectId?: string | undefined;
   workspaceRoot: string;
   onError?: (error: unknown) => void;
+  /** How old the last answer from T3 may be before a read of availability asks again. */
+  staleAfterMs?: number | undefined;
 };
+
+/** The apps poll `/health` every 2 s, so T3 is asked at most this often while one is open. */
+const AVAILABILITY_STALE_AFTER_MS = 10_000;
 
 export async function createT3OperatorManager(
   options: T3OperatorSettings,
@@ -131,12 +136,26 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
   #availability: OperatorAvailability = { status: "connecting" };
   #manager: T3OperatorManager | undefined;
   #attempt: Promise<T3OperatorManager> | undefined;
+  #refresh: Promise<void> | undefined;
+  #answeredAt = Date.now();
 
   constructor(settings: T3OperatorSettings) {
     this.#settings = settings;
   }
 
+  /**
+   * Returns the last known state at once. A read when that state is stale asks T3 again in the
+   * background, one request at a time, so the next read sees whether T3 still answers.
+   */
   availability(): OperatorAvailability {
+    const staleAfter = this.#settings.staleAfterMs ?? AVAILABILITY_STALE_AFTER_MS;
+    if (!this.#attempt && !this.#refresh && Date.now() - this.#answeredAt >= staleAfter)
+      // The outcome is recorded in the availability; the next stale read asks again.
+      this.#refresh = this.probe()
+        .catch(() => {})
+        .finally(() => {
+          this.#refresh = undefined;
+        });
     return this.#availability;
   }
 
@@ -165,6 +184,7 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
       )
       .finally(() => {
         this.#attempt = undefined;
+        this.#answeredAt = Date.now();
       });
     return this.#attempt;
   }
@@ -181,6 +201,8 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
       if (!reason) throw error;
       this.#availability = { status: "unavailable", reason };
       throw new OperatorUnavailableError(reason, { cause: error });
+    } finally {
+      this.#answeredAt = Date.now();
     }
     this.#availability = { status: "available" };
   }
