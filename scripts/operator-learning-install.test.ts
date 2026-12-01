@@ -123,103 +123,97 @@ test("configured project startup seeds its T3 workspace and preserves operator-o
   expect(calls).toEqual(["t3_project_read", "t3_project_read"]);
 });
 
-// The installed reader attaches the ledger by file: URI, which only the macOS system SQLite build accepts.
-test.skipIf(process.platform !== "darwin")(
-  "installed scheduled reader reviews and checkpoints a completed task outside the checkout",
-  async () => {
-    const database = join(directory, "daemon.sqlite");
-    const ledger = new Ledger(database);
-    try {
-      const connectionEpoch = startBoundSession(ledger, "voice", "openai", "desktop", {
-        voiceSessionId: "voice",
-        threadGeneration: 1,
-        contextEpoch: 1,
-        opencodeSessionId: "thread",
-        directory: "project",
-        agent: "t3",
-        providerId: "codex",
-        modelId: "test",
-        variant: "low",
-      });
-      ledger.commitCommand(
+test("installed scheduled reader reviews and checkpoints a completed task outside the checkout", async () => {
+  const database = join(directory, "daemon.sqlite");
+  const ledger = new Ledger(database);
+  try {
+    const connectionEpoch = startBoundSession(ledger, "voice", "openai", "desktop", {
+      voiceSessionId: "voice",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "thread",
+      directory: "project",
+      agent: "t3",
+      providerId: "codex",
+      modelId: "test",
+      variant: "low",
+    });
+    ledger.commitCommand(
+      {
+        protocolVersion: 1,
+        sessionId: "voice",
+        provider: "openai",
+        connectionEpoch,
+        eventId: "request",
+        commandId: "command",
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        taskId: "task",
+        payload: { instruction: "Check playback" },
+      },
+      () => [
         {
-          protocolVersion: 1,
-          sessionId: "voice",
-          provider: "openai",
-          connectionEpoch,
-          eventId: "request",
-          commandId: "command",
-          source: "desktop",
-          ingestionPolicy: "eligible",
-          createdAt: new Date().toISOString(),
-          type: "TaskSteer",
-          taskId: "task",
-          payload: { instruction: "Check playback" },
-        },
-        () => [
-          {
-            eventId: "accepted",
-            source: "operator",
-            ingestionPolicy: "eligible",
-            taskId: "task",
-            type: "TaskAccepted",
-            payload: { title: "Check playback" },
-          },
-        ],
-      );
-      ledger.claimTaskDispatch("command");
-      ledger.transitionTaskDispatch("command", "dispatching", "active");
-      ledger.appendTaskEvent(
-        "command",
-        {
-          eventId: sourceRef,
+          eventId: "accepted",
           source: "operator",
           ingestionPolicy: "eligible",
-          type: "TaskCompleted",
-          payload: { summary: "Playback verified" },
+          taskId: "task",
+          type: "TaskAccepted",
+          payload: { title: "Check playback" },
         },
-        "completed",
-      );
-    } finally {
-      ledger.close();
-    }
-
-    const instructions = await installOperatorLearning(workspace, database);
-    expect(await Bun.file(instructions).text()).toContain("history.js next");
-    async function history(...args: string[]) {
-      const child = Bun.spawn([process.execPath, ".overseer-learning/history.js", ...args], {
-        cwd: workspace,
-        env: { OVERSEER_T3_CREDENTIAL: credentialPath },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      expect(stderr).toBe("");
-      expect(exitCode).toBe(0);
-      return stdout;
-    }
-    const packet = JSON.parse(await history("next"));
-    expect(packet).toEqual({
-      sourceRef,
-      threadId: "thread",
-      completedAt: expect.any(String),
-      status: "completed",
-      request: "Check playback",
-      outcome: "Playback verified",
-      actions: [{ kind: "command_execution", status: "completed" }],
-    });
-    await history("done", packet.sourceRef);
-    expect(JSON.parse(await history("next"))).toBeNull();
-    expect(calls).toEqual(["t3_thread_read"]);
-    expect(await Bun.file(join(workspace, ".overseer-learning/reviewed.sqlite")).exists()).toBe(
-      true,
+      ],
     );
-  },
-);
+    ledger.claimTaskDispatch("command");
+    ledger.transitionTaskDispatch("command", "dispatching", "active");
+    ledger.appendTaskEvent(
+      "command",
+      {
+        eventId: sourceRef,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCompleted",
+        payload: { summary: "Playback verified" },
+      },
+      "completed",
+    );
+  } finally {
+    ledger.close();
+  }
+
+  const instructions = await installOperatorLearning(workspace, database);
+  expect(await Bun.file(instructions).text()).toContain("history.js next");
+  async function history(...args: string[]) {
+    const child = Bun.spawn([process.execPath, ".overseer-learning/history.js", ...args], {
+      cwd: workspace,
+      env: { OVERSEER_T3_CREDENTIAL: credentialPath },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout;
+  }
+  const packet = JSON.parse(await history("next"));
+  expect(packet).toEqual({
+    sourceRef,
+    threadId: "thread",
+    completedAt: expect.any(String),
+    status: "completed",
+    request: "Check playback",
+    outcome: "Playback verified",
+    actions: [{ kind: "command_execution", status: "completed" }],
+  });
+  await history("done", packet.sourceRef);
+  expect(JSON.parse(await history("next"))).toBeNull();
+  expect(calls).toEqual(["t3_thread_read"]);
+  expect(await Bun.file(join(workspace, ".overseer-learning/reviewed.sqlite")).exists()).toBe(true);
+});
 
 test("rejects a linked learning skill directory before installing the scheduled job", async () => {
   const shared = join(directory, "shared");

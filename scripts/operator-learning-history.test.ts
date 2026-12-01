@@ -1,13 +1,10 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test as bunTest } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
 import { markReviewed, nextEvidence, openHistory } from "./operator-learning-history.ts";
-
-// openHistory attaches the ledger by file: URI, which only the macOS system SQLite build accepts.
-const test = bunTest.skipIf(process.platform !== "darwin");
 
 const directories: string[] = [];
 const databases: Database[] = [];
@@ -209,7 +206,12 @@ test("excludes superseded, pending-deletion, ineligible, old and reset history b
     "UPDATE operator_thread_bindings SET status='active'; INSERT INTO deletion_operation_sessions VALUES('session')",
   );
   expect(await nextEvidence(db, unexpected)).toBeNull();
-  expect(() => db.exec("DELETE FROM ledger.session_events")).toThrow();
+  const events = () => ledger.query("SELECT count(*) AS count FROM session_events").get();
+  const before = events();
+  expect(() => db.exec("DELETE FROM ledger.session_events")).toThrow(
+    expect.objectContaining({ code: "SQLITE_READONLY" }),
+  );
+  expect(events()).toEqual(before);
 });
 
 test("rechecks deletion after pagination, and never marks a failed read complete", async () => {
