@@ -9008,6 +9008,46 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("an offer whose telling is overtaken by a newer request is not reopened", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      const told = Promise.withResolvers<void>();
+      const send = voice.openAiRealtime.sendFunctionOutput.bind(voice.openAiRealtime);
+      voice.openAiRealtime.sendFunctionOutput = async (input) => {
+        if (input.providerCallId === "ask") await told.promise;
+        return send(input);
+      };
+      await voice.call("ask", "delegate_to_operator", "Fix the failing build");
+      // She asks for something else before the first offer is told.
+      await voice.askWhileDown("ask-2", "Count the files");
+      told.resolve();
+      await until(() => voice.output("ask") !== undefined);
+      await Bun.sleep(20);
+
+      expect(voice.runtime.waitingTask("voice-1")).toMatchObject({
+        state: "offered",
+        instruction: "Count the files",
+      });
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("Reset ends the offer to hold a request from the conversation it cleared", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      voice.inbox.socket.send(
+        JSON.stringify(resetCommand("voice-1", voice.session.connectionEpoch)),
+      );
+      await until(() => voice.runtime.waitingTask("voice-1") === undefined);
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {

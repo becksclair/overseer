@@ -769,8 +769,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
      * one more if she has to be asked again.
      */
     offer?: { id: string; instruction: string; userTurns: number };
+    /** Advances whenever an offer ends, so an offer told late does not reopen over a newer turn. */
+    offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  const endOffer = (connection: OpenAiConnection) => {
+    connection.offer = undefined;
+    connection.offerRevision = (connection.offerRevision ?? 0) + 1;
+  };
   const closedOpenAiCalls = new Map<
     string,
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
@@ -938,6 +944,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!options.openAiRealtime) return;
+    const offerRevision = openAi.offerRevision;
     try {
       await options.openAiRealtime.waitUntilConnected({
         voiceSessionId: delegation.sessionId,
@@ -976,7 +983,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
-        openAi.state === "ready"
+        openAi.state === "ready" &&
+        openAi.offerRevision === offerRevision
       )
         openAi.offer = { id: delegation.commandId, instruction: offered, userTurns: 0 };
     } catch (error) {
@@ -1035,7 +1043,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const afterReset = (sessionId: string) => {
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
-    openAiConnections.get(sessionId)?.screen?.finish();
+    const connection = openAiConnections.get(sessionId);
+    connection?.screen?.finish();
+    // An offer belongs to the conversation Reset left behind.
+    if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
   };
 
@@ -3722,7 +3733,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Her yes holds the request it was judged against, only while that offer is open.
       const offer = call.offerId === connection.offer?.id ? connection.offer : undefined;
       if (offer) {
-        connection.offer = undefined;
+        endOffer(connection);
         commitQueued(call, connection.connectionEpoch, offer.id);
       }
       await options.openAiRealtime!.sendFunctionOutput({
@@ -3736,7 +3747,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (call.name === "cancel_operator_task") {
       // Her no to an offer ends that offer alone; it does not stop work, held or running.
       if (call.offerId !== undefined) {
-        if (connection.offer?.id === call.offerId) connection.offer = undefined;
+        if (connection.offer?.id === call.offerId) endOffer(connection);
         await options.openAiRealtime!.sendFunctionOutput({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
@@ -3765,8 +3776,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!call.instruction) throw new Error("Delegation instruction is missing");
-    // A new request replaces whatever was offered to be held.
-    connection.offer = undefined;
+    // A new request replaces whatever was offered to be held, or is still being offered.
+    endOffer(connection);
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
@@ -3869,7 +3880,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       // The offer to hold a request is answered in her next turns, or not at all.
       if (turn.role === "user" && connection.offer && ++connection.offer.userTurns > 2)
-        connection.offer = undefined;
+        endOffer(connection);
     },
     /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
