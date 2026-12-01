@@ -12,14 +12,15 @@
 \*                   any external call (ledger.ts claimTaskDispatch,
 \*                   runtime.ts dispatchPending)
 \*   Send            operator.dispatch, only after that claim has committed and
-\*                   the thread is bound, and only while no Cancel has reached
-\*                   the thread or ended the task (runtime.ts dispatchPending,
+\*                   the thread is bound, and only while no abort is unanswered
+\*                   and no Cancel has ended the task (runtime.ts dispatchPending,
 \*                   canStillSend and abortsInFlight, checked right before it)
 \*   NotSent         dispatchPending could not resolve or create the thread, so
 \*                   it records failed without sending
 \*   CancelPending   a TaskCancel for a row no one has claimed records cancelled
 \*                   without T3 (runtime.ts dispatchControl)
-\*   Abort           dispatchControl sends the Cancel's abort to the thread
+\*   Abort           dispatchControl sends the Cancel's abort to the session's
+\*                   thread, which it resolves first, so the thread is bound
 \*   AbortAnswered   the abort's answer: accepted records cancelled through
 \*                   appendTaskEvent, a refusal changes nothing
 \*   AwaitAbort      dispatchPending finds an abort already on its way, so it
@@ -61,7 +62,7 @@ VARIABLES
   bound,          \* the session's current generation has its thread recorded
   needsRecovery,  \* the process is down and the next start must recover first
   aborting,       \* a Cancel's abort was sent to the thread and is unanswered
-  lateSend        \* a send started after a Cancel reached the thread or ended the task
+  lateSend        \* a send started while an abort was unanswered or after a Cancel ended the task
 
 vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
@@ -136,6 +137,7 @@ CancelPending ==
 \* A Cancel for a claimed row can reach the thread before, during, or after the send.
 Abort ==
   /\ ~needsRecovery
+  /\ bound
   /\ row = "dispatching"
   /\ ~aborting
   /\ aborting' = TRUE
@@ -265,8 +267,11 @@ FailedMeansNotTaken == row = "failed" => ~admitted
 \* lets recovery fail an unbound claim as never sent.
 SentMeansBound == sent > 0 => bound
 
-\* Work is never sent after a Cancel has reached the thread or ended the task, so
-\* the operator never starts what was cancelled.
+\* Work is never sent while a Cancel's abort is unanswered or after a Cancel
+\* ended the task, so the operator never starts what was cancelled. The one
+\* exception is an abort answered with a refusal or an ambiguous result before
+\* the claim's recheck: the task is still live, so the claim sends it. A claim that finds its abort still
+\* unanswered waits, and then ends the task unsent whatever the answer.
 NoSendAfterCancel == ~lateSend
 
 TypeOk ==
