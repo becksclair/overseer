@@ -63,11 +63,14 @@ async function within<T>(milliseconds: number, what: string, work: Promise<T>): 
 async function operatorHealth(port: number, daemon: Bun.Subprocess) {
   for (const deadline = Date.now() + 30_000; ; await Bun.sleep(50)) {
     if (daemon.exitCode !== null) throw new Error(`overseerd exited with ${daemon.exitCode}`);
-    if (Date.now() > deadline) throw new Error("/health did not report the operator in 30 s");
-    const body = await fetch(`http://127.0.0.1:${port}/health`).then(
-      (response) => (response.ok ? response.json() : undefined),
-      () => undefined,
-    );
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("/health did not report the operator in 30 s");
+    // The signal also bounds reading the body, so a stalled reply ends at the deadline.
+    const body = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(remaining),
+    })
+      .then((response) => (response.ok ? response.json() : undefined))
+      .catch(() => undefined);
     if (body && body.operator?.status !== "connecting") return body;
   }
 }
