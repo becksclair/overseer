@@ -161,7 +161,8 @@ class FakeOperatorManager implements OperatorManagerContract {
       (this.operators.size === 0 && this.#primary.target.threadId === target.threadId
         ? this.#primary
         : new FakeOperator(target.threadId));
-    if (operator === this.#primary) this.#primaryTaken = true;
+    // A recorded thread with the primary's id takes it even when another object stands in for it.
+    if (target.threadId === this.#primary.target.threadId) this.#primaryTaken = true;
     this.operators.set(target.threadId, operator);
     return operator;
   }
