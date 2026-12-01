@@ -300,6 +300,8 @@ export interface OperatorManagerContract {
   readOnlyInspector?(): T3ReadOnlyInspector;
   /** The last known connection state. Never waits for a connection. */
   availability?(): OperatorAvailability;
+  /** Asks T3 Code whether it answers now. Rejects with OperatorUnavailableError when it does not. */
+  probe?(): Promise<void>;
 }
 
 const TRANSCRIPT_TAIL_WARNING =
@@ -1388,6 +1390,11 @@ export class T3OperatorManager implements OperatorManagerContract {
       { projectId: this.projectId, threadId: launched.threadId, model },
       this.#options,
     );
+  }
+
+  /** Reads the operator project, so it throws as any call does while T3 Code does not answer. */
+  async probe(): Promise<void> {
+    await this.#client.call("t3_project_read", { projectId: this.projectId });
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {

@@ -169,6 +169,22 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     return this.#attempt;
   }
 
+  /** Connects, or asks a connected T3 again: a connection made earlier says nothing about now. */
+  async probe(): Promise<void> {
+    const connected = this.#manager;
+    const manager = await this.connect();
+    if (!connected) return;
+    try {
+      await manager.probe();
+    } catch (error) {
+      const reason = operatorUnavailableReason(error);
+      if (!reason) throw error;
+      this.#availability = { status: "unavailable", reason };
+      throw new OperatorUnavailableError(reason, { cause: error });
+    }
+    this.#availability = { status: "available" };
+  }
+
   async create(
     voiceSessionId: string,
     threadGeneration: number,
