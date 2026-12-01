@@ -688,6 +688,28 @@ describe("T3Operator.dispatch", () => {
     ).toBe("accepted");
   });
 
+  test("a send T3 never received because it is down is a refusal that says so", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.stop();
+    expect(await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" })).toMatchObject({
+      kind: "rejected",
+      unavailable: "unreachable",
+    });
+  });
+
+  test("a send that may have reached T3 before it went down stays indeterminate", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.override("t3_thread_send", () => {
+      setTimeout(() => t3.stop(), 0);
+      return { httpStatus: 503 };
+    });
+    expect((await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" })).kind).toBe(
+      "indeterminate",
+    );
+  });
+
   test("definite failures are rejections", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);

@@ -95,7 +95,13 @@ export type OperatorQuestion = {
 
 export type OperatorResult =
   | { kind: "accepted"; commandId: string; providerMessageId?: string }
-  | { kind: "rejected"; commandId: string; reason: string }
+  | {
+      kind: "rejected";
+      commandId: string;
+      reason: string;
+      /** T3 Code did not answer, so it never received the action. */
+      unavailable?: OperatorUnavailableReason;
+    }
   | { kind: "indeterminate"; commandId: string; reason: string };
 
 export type OperatorEvent =
@@ -394,18 +400,28 @@ function reason(error: unknown): string {
 const isAmbiguous = (error: unknown) => error instanceof T3McpError && error.kind === "ambiguous";
 
 function failureResult(commandId: string, error: unknown): OperatorResult {
-  return isAmbiguous(error)
-    ? { kind: "indeterminate", commandId, reason: reason(error) }
-    : { kind: "rejected", commandId, reason: reason(error) };
+  if (isAmbiguous(error)) return { kind: "indeterminate", commandId, reason: reason(error) };
+  const unavailable = operatorUnavailableReason(error);
+  return {
+    kind: "rejected",
+    commandId,
+    reason: reason(error),
+    ...(unavailable ? { unavailable } : {}),
+  };
 }
 
 /** Retry a request that is safe to repeat (it carries T3's idempotency key) after ambiguity. */
 async function retryAmbiguous<T>(request: () => Promise<T>, attempts = 3): Promise<T> {
+  let ambiguous: unknown;
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await request();
     } catch (error) {
+      // A T3 that stopped answering cannot say whether the earlier attempt reached it.
+      if (ambiguous !== undefined && !isAmbiguous(error) && operatorUnavailableReason(error))
+        throw ambiguous;
       if (!isAmbiguous(error) || attempt >= attempts) throw error;
+      ambiguous = error;
       await Bun.sleep(250 * attempt);
     }
   }
