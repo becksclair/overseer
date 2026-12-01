@@ -1,10 +1,26 @@
 # Publishing Overseer to Vesper
 
-The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and update feeds under its tailnet HTTPS path `/overseer/updates/`. The SSH account for `vesper` needs write access to `/srv/overseer-updates`. The static server needs read access to the directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
+The release Mac signs both clients. Vesper serves the Mac ZIP, Android APK and update feeds under its tailnet HTTPS path `/overseer/updates/`. The publisher's SSH account on Vesper needs write access to the release root. The static server needs read access to that directory and its `stable` symlink. Vesper needs rsync and Python 3.11 or newer.
+
+## Configure the release Mac
+
+The update channel's addresses stay out of the repository. Put them in `~/.overseer/release.env` on the release Mac. The maintainer's private notes hold the real values.
+
+```sh
+OVERSEER_UPDATES_ORIGIN=https://<vesper-host>/overseer/updates
+OVERSEER_UPDATES_SSH_HOST=<ssh-alias>
+OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
+```
+
+- `OVERSEER_UPDATES_ORIGIN` is the HTTPS base that installed clients poll. Release builds embed it, and the publisher downloads from it to verify each release.
+- `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for Vesper.
+- `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
+
+A non-empty environment variable with the same name overrides the file. The publisher fails before it does any work if a value is missing. A publishable Mac build (`bun run release:mac --publishable`) and an Android release build fail without `OVERSEER_UPDATES_ORIGIN`, so a release never ships without its update channel. Builds that are not releases leave the updater off.
 
 ## Choose the version
 
-Read the `tag` in Vesper’s [stable release record](https://vesper.example.ts.net/overseer/updates/stable/release.json). Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
+Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/overseer/updates/stable/release.json`. Review changes since that tag, for example with `git log v0.1.26..HEAD` if the record says `v0.1.26`. Both platforms use one version. Choose the highest applicable bump across those changes and reset each component to its right to zero.
 
 | Bump  | When to use it                                                                                                            | Example starting from `0.1.26` |
 | ----- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
