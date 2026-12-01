@@ -397,6 +397,43 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test.each([
+    [
+      "unsure",
+      "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+    ],
+    [
+      "none",
+      "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.",
+    ],
+  ] as const)(
+    "while the offer is open, a %s turn starts nothing if the sideband drops while it is judged, and is told once it is back",
+    async (intent, note) => {
+      const live = harness({ intent });
+      await live.start();
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Fix the build",
+        offerId: "offer-1",
+      };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("I don't know, maybe.");
+      live.delegate("item_maybe");
+      await Bun.sleep(40);
+      live.state.stallNextAttach = true;
+      live.socket().onclose();
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.calls).toEqual([]);
+
+      live.socket().onopen();
+      expect(live.appends("thinking")).toMatchObject([
+        { delegation_id: "item_maybe", content: note },
+      ]);
+    },
+  );
+
   test("while nothing runs, a cancel of the held request is passed on", async () => {
     const live = harness({ intent: "cancel" });
     await live.start();

@@ -324,6 +324,8 @@ type ActiveCall = {
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
+  /** What held-back delegations must still be told, once the sideband is back. */
+  untold: Array<{ delegationId: string; note: string }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
@@ -719,6 +721,7 @@ export class OpenAiLiveGateway {
         delegations: new Set(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
+        untold: [],
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
@@ -808,6 +811,8 @@ export class OpenAiLiveGateway {
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           this.flushPendingVisualAnswers(call);
+          for (const { delegationId, note } of call.untold.splice(0))
+            this.tell(call, delegationId, note);
         },
         message: (event) =>
           this.handleMessage(
@@ -1276,11 +1281,16 @@ export class OpenAiLiveGateway {
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
-        // on it, so the work goes ahead as it does when the check is unsure.
-        if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
+        // on it, so the work goes ahead as it does when the check is unsure. While an offer is
+        // open the hand-off would carry the offered request in its transcript, so it is held back
+        // regardless and closed once the sideband is back.
+        if (
+          (intent === "none" || intent === "offer") &&
+          ((call.connected && call.socket) || waiting.waitingTask?.state === "offered")
+        ) {
           const held = intent === "offer" ? NOT_ASKED : NOT_WORK;
           call.heldBack.set(request.turn, held);
-          for (const id of [delegationId, ...folded]) this.append(call, "thinking", id, held);
+          for (const id of [delegationId, ...folded]) this.tell(call, id, held);
           void this.checkBackground(call, dialogue);
           return;
         }
@@ -1377,15 +1387,11 @@ export class OpenAiLiveGateway {
     folded: string[] = [],
   ): Promise<boolean> {
     const offerId = waitingTask?.state === "offered" ? waitingTask.offerId : undefined;
-    if (
-      intent === "unsure" &&
-      delegationId !== undefined &&
-      offerId !== undefined &&
-      call.connected &&
-      call.socket
-    ) {
+    // Held back even while the sideband is down: the hand-off would start the request she was
+    // only asked about.
+    if (intent === "unsure" && delegationId !== undefined && offerId !== undefined) {
       call.heldBack.set(turn, OFFER_UNCLEAR);
-      for (const id of [delegationId, ...folded]) this.append(call, "thinking", id, OFFER_UNCLEAR);
+      for (const id of [delegationId, ...folded]) this.tell(call, id, OFFER_UNCLEAR);
       return true;
     }
     if (intent !== "queue" && intent !== "cancel") return false;
@@ -2064,6 +2070,12 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
       return false;
     }
+  }
+
+  /** Close a held-back delegation with `note`, now or once the sideband is back. */
+  private tell(call: ActiveCall, delegationId: string, note: string): void {
+    if (!this.append(call, "thinking", delegationId, note))
+      call.untold.push({ delegationId, note });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */
