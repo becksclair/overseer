@@ -27,6 +27,7 @@ android {
         versionName "1.0"
         buildConfigField "String", "OVERSEER_RELEASE_TAG", '"development"'
         buildConfigField "String", "OVERSEER_RELEASE_SOURCE_COMMIT", '""'
+        buildConfigField "String", "OVERSEER_UPDATES_ORIGIN", '""'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -70,6 +71,12 @@ androidComponents {
             "OVERSEER_RELEASE_SOURCE_COMMIT",
             releaseIdentity.map {
                 new BuildConfigField("String", "\"${it.sourceCommit}\"", "Immutable source commit")
+            }
+        )
+        variant.buildConfigFields.put(
+            "OVERSEER_UPDATES_ORIGIN",
+            releaseUpdatesOrigin.map {
+                new BuildConfigField("String", "\"${it}\"", "Update channel origin")
             }
         )
     }

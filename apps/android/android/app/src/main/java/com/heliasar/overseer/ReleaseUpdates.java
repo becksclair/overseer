@@ -38,8 +38,10 @@ import org.json.JSONObject;
 /** Main-looper coordinator for the sideloaded release's foreground update checks. */
 public final class ReleaseUpdates extends BroadcastReceiver {
     private static final String LOG = "OverseerUpdates";
-    private static final HttpUrl ROOT = HttpUrl.get("https://vesper.example.ts.net/overseer/updates/");
-    private static final HttpUrl FEED = ROOT.resolve("stable/android.json");
+    // Release builds require an origin. Other builds have none and never check for updates.
+    private static final HttpUrl ROOT = BuildConfig.OVERSEER_UPDATES_ORIGIN.isEmpty()
+        ? null : HttpUrl.get(BuildConfig.OVERSEER_UPDATES_ORIGIN + "/");
+    private static final HttpUrl FEED = ROOT == null ? null : ROOT.resolve("stable/android.json");
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false).build();
@@ -103,7 +105,8 @@ public final class ReleaseUpdates extends BroadcastReceiver {
     }
 
     private static void check() {
-        if (foreground == null || checking || installInProgress(foreground) || updatePrompt != null) return;
+        if (ROOT == null || foreground == null || checking || installInProgress(foreground)
+            || updatePrompt != null) return;
         long snooze = foreground.getSharedPreferences("release-updates", 0)
             .getLong("remind-after", 0) - System.currentTimeMillis();
         if (snooze > 0) {
