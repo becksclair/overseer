@@ -24,13 +24,21 @@ export type TurnIntent =
   /** No confident verdict, or the request failed. */
   | "unsure";
 
+/**
+ * A request that could not start because her computer cannot be reached: `offered` while the
+ * offer to do it once it can is open, `queued` once she said yes and it waits to run.
+ */
+export type WaitingTask =
+  | { state: "offered"; instruction: string; offerId: string }
+  | { state: "queued"; instruction: string };
+
 export type TurnIntentRequest = {
   /** Recent turns, oldest first, ending with the turn being judged. */
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
   /** With no task running, the request that could not start and is offered or waiting to run. */
-  waitingTask?: { state: "offered" | "queued"; instruction: string };
+  waitingTask?: WaitingTask;
   /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
   /** The user explicitly offered screen context for this turn. */

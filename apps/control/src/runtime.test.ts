@@ -8744,6 +8744,7 @@ async function offlineVoiceCall(
     providerCallId: string,
     name: "delegate_to_operator" | "queue_operator_task" | "cancel_operator_task",
     instruction?: string,
+    offerId?: string,
   ) =>
     runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
@@ -8751,7 +8752,16 @@ async function offlineVoiceCall(
       providerCallId,
       name,
       ...(instruction ? { instruction } : {}),
+      ...(offerId ? { offerId } : {}),
     });
+  /** The offer open right now, if any. */
+  const offerId = () => {
+    const waiting = runtime.waitingTask("voice-1");
+    return waiting?.state === "offered" ? waiting.offerId : undefined;
+  };
+  /** Her yes or no, judged against the offer open right now. */
+  const answer = (providerCallId: string, name: "queue_operator_task" | "cancel_operator_task") =>
+    call(providerCallId, name, undefined, offerId());
   const output = (providerCallId: string) =>
     openAiRealtime.outputs.findLast((sent) => sent.providerCallId === providerCallId)?.output;
   /** Asks for work while T3 is down, and waits for the offer to hold it. */
@@ -8787,6 +8797,8 @@ async function offlineVoiceCall(
     inbox,
     session,
     call,
+    offerId,
+    answer,
     output,
     askWhileDown,
     said,
@@ -8829,6 +8841,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "offered",
         instruction: "Fix the failing build",
+        offerId: expect.any(String),
       });
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed"]);
       expect(voice.operator.actions).toEqual([]);
@@ -8842,7 +8855,7 @@ describe("queueing work while T3 is down", () => {
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
       voice.said("Yes please", 1_000);
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
 
       expect(voice.output("yes")).toEqual({ status: "queued" });
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
@@ -8882,13 +8895,45 @@ describe("queueing work while T3 is down", () => {
       await Bun.sleep(20);
       // The acknowledgment cannot reach the call, but the request was already stored.
       voice.openAiRealtime.connected = false;
-      await expect(voice.call("yes", "queue_operator_task")).rejects.toThrow();
+      await expect(voice.answer("yes", "queue_operator_task")).rejects.toThrow();
       expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
       await until(() => voice.manager.probes > 0);
 
       voice.operator.available = true;
       await until(() => voice.prompts().length === 1);
       expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a yes or a no judged against an offer a newer request replaced answers nothing", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      const first = voice.offerId();
+      await voice.askWhileDown("ask-2", "Count the files");
+      const second = voice.offerId();
+      expect(second).not.toBe(first);
+
+      await voice.call("stale-yes", "queue_operator_task", undefined, first);
+      expect(voice.output("stale-yes")).toEqual({ status: "not_queued" });
+      await voice.call("stale-no", "cancel_operator_task", undefined, first);
+      expect(voice.output("stale-no")).toEqual({ status: "not_queued" });
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "failed"]);
+      // The newer offer is still open, and her yes to it holds that request alone.
+      await voice.call("yes", "queue_operator_task", undefined, second);
+      expect(voice.output("yes")).toEqual({ status: "queued" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Count the files",
+      });
+
+      // A no judged against a newer offer leaves the request she held alone.
+      await voice.askWhileDown("ask-3", "Name the branch");
+      await voice.call("no", "cancel_operator_task", undefined, first);
+      expect(voice.output("no")).toEqual({ status: "not_queued" });
+      expect(voice.dispatches().filter(({ state }) => state === "queued")).toHaveLength(1);
     } finally {
       await voice.close();
     }
@@ -8902,13 +8947,13 @@ describe("queueing work while T3 is down", () => {
       voice.said("Hmm", 1_000);
       voice.said("Tell me about your day", 2_000);
       voice.said("Yes, tell me a joke", 3_000);
-      await voice.call("late-yes", "queue_operator_task");
+      await voice.answer("late-yes", "queue_operator_task");
       expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
 
       // She asks for something else instead.
       await voice.askWhileDown("ask-2", "Count the files");
       await voice.askWhileDown("ask-3", "Name the branch");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       expect(voice.dispatches().find(({ state }) => state === "queued")).toMatchObject({
         instruction: "Name the branch",
       });
@@ -8950,25 +8995,25 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall();
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       await voice.askWhileDown("ask-2", "Count the files");
       // Asked again after an unclear answer, she says no on her second turn.
       voice.said("Hmm, maybe", 1_000);
       voice.said("No, leave it", 2_000);
-      await voice.call("no", "cancel_operator_task");
+      await voice.answer("no", "cancel_operator_task");
 
       expect(voice.output("no")).toEqual({ status: "not_queued" });
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "queued",
         instruction: "Fix the failing build",
       });
-      await voice.call("late-yes", "queue_operator_task");
+      await voice.answer("late-yes", "queue_operator_task");
       expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
 
       await voice.askWhileDown("ask-3", "Name the branch");
       voice.said("Hmm, maybe", 3_000);
       voice.said("Yes, do that later", 4_000);
-      await voice.call("yes-3", "queue_operator_task");
+      await voice.answer("yes-3", "queue_operator_task");
       expect(voice.output("yes-3")).toEqual({ status: "queued" });
       expect(
         voice
@@ -8986,7 +9031,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall({ ledger: first });
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       expect(voice.output("yes")).toEqual({ status: "queued" });
     } finally {
       await voice.close();
@@ -9027,7 +9072,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall();
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       expect((await hangUp(voice.runtime.port, voice.session.connectionEpoch)).status).toBe(200);
       voice.operator.available = true;
       await until(() => voice.prompts().length === 1);
@@ -9050,7 +9095,7 @@ describe("queueing work while T3 is down", () => {
     const held = await offlineVoiceCall({ ledger: first });
     try {
       await held.askWhileDown("ask", "Fix the failing build");
-      await held.call("yes", "queue_operator_task");
+      await held.answer("yes", "queue_operator_task");
     } finally {
       await held.close();
       first.close();
@@ -9085,14 +9130,14 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall();
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       await voice.call("stop", "cancel_operator_task");
       expect(voice.output("stop")).toEqual({ status: "cancellation_requested" });
       await until(() => (voice.output("yes") as { status?: string })?.status === "cancelled");
       expect(voice.output("yes")).toEqual({ status: "cancelled" });
 
       await voice.askWhileDown("ask-2", "Count the files");
-      await voice.call("yes-2", "queue_operator_task");
+      await voice.answer("yes-2", "queue_operator_task");
       const held = voice.dispatches().find(({ state }) => state === "queued")!;
       voice.inbox.socket.send(
         JSON.stringify({
@@ -9121,7 +9166,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall({ recoveryRetryMs: 60_000 });
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       // While T3 is down, another request is offered too rather than refused as busy.
       await voice.askWhileDown("ask-2", "Count the files");
       expect(voice.output("ask-2")).toEqual({ status: "unavailable" });
@@ -9173,6 +9218,7 @@ describe("queueing work while T3 is down", () => {
       expect(voice.runtime.waitingTask("voice-1")).toEqual({
         state: "offered",
         instruction: "Fix the failing build",
+        offerId: expect.any(String),
       });
     } finally {
       await voice.close();
@@ -9246,7 +9292,7 @@ describe("queueing work while T3 is down", () => {
       onError: (error) => errors.push(error),
     });
     await voice.askWhileDown("ask", "Fix the failing build");
-    await voice.call("yes", "queue_operator_task");
+    await voice.answer("yes", "queue_operator_task");
     await until(() => probing === 1);
     await voice.close();
     operator.available = true;
@@ -9271,7 +9317,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall({ operator, manager });
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
       operator.available = true;
       // The held request is claimed, and its thread is being created.
       await until(() => creating === 1);
@@ -9298,7 +9344,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall({ operator, manager });
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
-      await voice.call("yes", "queue_operator_task");
+      await voice.answer("yes", "queue_operator_task");
 
       voice.operator.available = true;
       await until(() => voice.prompts().length === 1);

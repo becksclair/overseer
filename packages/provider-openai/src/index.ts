@@ -25,6 +25,7 @@ import {
   type RegisterJudge,
   type TurnClassifier,
   type TurnIntent,
+  type WaitingTask,
 } from "./intent.ts";
 
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
@@ -44,6 +45,7 @@ export {
   type ReplyJudge,
   type TurnClassifier,
   type TurnIntent,
+  type WaitingTask,
   type WatchDelivery,
   type WatchTriage,
 } from "./intent.ts";
@@ -106,6 +108,11 @@ export type FunctionCall = {
     | "submit_task_draft"
     | "prepare_context";
   instruction?: string;
+  /**
+   * For `queue_operator_task`, and a `cancel_operator_task` that answers an offer: the offer her
+   * answer was judged against. A newer offer is not answered by it.
+   */
+  offerId?: string;
   draft?: {
     requestId: string;
     kind: "question" | "approval";
@@ -114,12 +121,6 @@ export type FunctionCall = {
     response?: string;
   };
 };
-
-/**
- * A request that could not start because her computer cannot be reached: `offered` while the
- * offer to do it once it can is open, `queued` once she said yes and it waits to run.
- */
-export type WaitingTask = { state: "offered" | "queued"; instruction: string };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */
 export type LiveTurn = {
@@ -1267,10 +1268,13 @@ export class OpenAiLiveGateway {
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
-        const intent = await this.classify({ dialogue, ...this.waiting(call), ...inspection });
+        // Her answer is judged against this offer, and applies to it alone.
+        const waiting = this.waiting(call);
+        const intent = await this.classify({ dialogue, ...waiting, ...inspection });
         if (call.closed) return;
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
-        if (await this.routeWaiting(call, request.turn, intent, delegationId, folded)) return;
+        if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
+          return;
         // Held back only if the hand-off can be closed now; otherwise the voice model would wait
         // on it, so the work goes ahead as it does when the check is unsure.
         if ((intent === "none" || intent === "offer") && call.connected && call.socket) {
@@ -1330,12 +1334,13 @@ export class OpenAiLiveGateway {
         allowVisual: request.turn.provisionalVisual === true,
         ...(request.turn.androidScreen ? { screenOffered: true } : {}),
       };
-      const intent = await this.classify({ dialogue, ...this.waiting(call), ...inspection });
+      const waiting = this.waiting(call);
+      const intent = await this.classify({ dialogue, ...waiting, ...inspection });
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
       if (this.routeScreenIntent(call, request.turn, intent)) return;
-      if (await this.routeWaiting(call, request.turn, intent)) return;
+      if (await this.routeWaiting(call, request.turn, intent, waiting)) return;
       if (intent !== "delegate") return;
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
       call.claimed.add(request.turn);
@@ -1359,20 +1364,23 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Her yes to holding a request that could not start, her no, or her cancel of the held one. An
-   * unclear answer to the offer is neither consent nor new work, so it starts nothing.
+   * Her yes to holding a request that could not start, her no, or her cancel of the held one,
+   * as judged against `waiting`. An unclear answer to the offer is neither consent nor new work,
+   * so it starts nothing.
    */
   private async routeWaiting(
     call: ActiveCall,
     turn: DialogueTurn,
     intent: TurnIntent,
+    { waitingTask }: { waitingTask?: WaitingTask },
     delegationId?: string,
     folded: string[] = [],
   ): Promise<boolean> {
+    const offerId = waitingTask?.state === "offered" ? waitingTask.offerId : undefined;
     if (
       intent === "unsure" &&
       delegationId !== undefined &&
-      this.waiting(call).waitingTask?.state === "offered" &&
+      offerId !== undefined &&
       call.connected &&
       call.socket
     ) {
@@ -1389,6 +1397,9 @@ export class OpenAiLiveGateway {
       call,
       intent === "queue" ? "queue_operator_task" : "cancel_operator_task",
       delegationId,
+      undefined,
+      [],
+      offerId,
     );
     return true;
   }
@@ -1818,6 +1829,7 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
     instruction?: string,
     folded: string[] = [],
+    offerId?: string,
   ): Promise<void> {
     const providerCallId = delegationId ?? `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
     if (name === "delegate_to_operator") {
@@ -1832,6 +1844,7 @@ export class OpenAiLiveGateway {
         providerCallId,
         name,
         ...(instruction !== undefined ? { instruction } : {}),
+        ...(offerId !== undefined ? { offerId } : {}),
       }))();
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {

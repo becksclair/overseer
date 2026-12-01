@@ -325,15 +325,15 @@ describe("OpenAiLiveGateway", () => {
   test("a yes to holding a request is passed on as consent, whether or not the voice model delegates it", async () => {
     const live = harness({ intent: "queue" });
     await live.start();
-    live.state.waitingTask = { state: "offered", instruction: "Fix the build" };
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
     live.say("Yes please.");
     live.delegate("item_yes");
     await Bun.sleep(40);
     live.say("Sure, do that.");
     await Bun.sleep(120);
     expect(live.classified.map(({ waitingTask }) => waitingTask)).toEqual([
-      { state: "offered", instruction: "Fix the build" },
-      { state: "offered", instruction: "Fix the build" },
+      { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
+      { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
     ]);
     expect(
       live.calls.map(({ name, providerCallId, instruction }) => [
@@ -345,14 +345,37 @@ describe("OpenAiLiveGateway", () => {
       ["queue_operator_task", "item_yes", undefined],
       ["queue_operator_task", expect.stringMatching(/^overseer_/u), undefined],
     ]);
+    expect(live.calls.map(({ offerId }) => offerId)).toEqual(["offer-1", "offer-1"]);
     // Nothing started, so the voice model is not told that work did.
     expect(live.appends("thinking")).toEqual([]);
+  });
+
+  test("a yes judged against one offer is passed on for that offer, though a newer one replaced it", async () => {
+    const live = harness({ intent: "queue" });
+    await live.start();
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    const judged = Promise.withResolvers<void>();
+    live.state.classifyGate = judged.promise;
+    live.say("Yes please.");
+    live.delegate("item_yes");
+    await Bun.sleep(40);
+    // Another request could not start either while her yes was judged.
+    live.state.waitingTask = {
+      state: "offered",
+      instruction: "Count the files",
+      offerId: "offer-2",
+    };
+    judged.resolve();
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, offerId }) => [name, offerId])).toEqual([
+      ["queue_operator_task", "offer-1"],
+    ]);
   });
 
   test("an unclear answer to the offer to hold a request starts nothing, and her no is passed on", async () => {
     const live = harness({ intent: "unsure" });
     await live.start();
-    live.state.waitingTask = { state: "offered", instruction: "Fix the build" };
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
     live.say("Hmm, maybe.");
     live.delegate("item_maybe");
     await Bun.sleep(40);
@@ -1291,7 +1314,7 @@ describe("Decisions judges", () => {
     expect(
       await classify({
         dialogue,
-        waitingTask: { state: "offered", instruction: "Fix the build" },
+        waitingTask: { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
       }),
     ).toBe("unsure");
     await classify({ dialogue, waitingTask: { state: "queued", instruction: "Fix the build" } });

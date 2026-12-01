@@ -759,7 +759,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
      * A request T3 could not take, offered to be held until it answers: open for her next turn, and
      * one more if she has to be asked again.
      */
-    offer?: { instruction: string; userTurns: number };
+    offer?: { id: string; instruction: string; userTurns: number };
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
   const closedOpenAiCalls = new Map<
@@ -969,7 +969,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         openAiConnections.get(event.sessionId) === openAi &&
         openAi.state === "ready"
       )
-        openAi.offer = { instruction: offered, userTurns: 0 };
+        openAi.offer = { id: delegation.commandId, instruction: offered, userTurns: 0 };
     } catch (error) {
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
@@ -3686,10 +3686,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (call.name === "queue_operator_task") {
-      // Her yes holds the offered request until T3 answers; without an open offer, nothing is.
-      const offer = connection.offer;
-      connection.offer = undefined;
-      if (offer) commitQueued(call, connection.connectionEpoch, offer.instruction);
+      // Her yes holds the request it was judged against, only while that offer is open.
+      const offer = call.offerId === connection.offer?.id ? connection.offer : undefined;
+      if (offer) {
+        connection.offer = undefined;
+        commitQueued(call, connection.connectionEpoch, offer.instruction);
+      }
       await options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
@@ -3699,10 +3701,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (call.name === "cancel_operator_task") {
-      const declined = connection.offer !== undefined;
-      connection.offer = undefined;
-      // With nothing running, her no answers the offer; it does not stop what she held earlier.
-      if (declined && active?.sessionId !== call.voiceSessionId) {
+      // Her no to an offer ends that offer alone; it does not stop work, held or running.
+      if (call.offerId !== undefined) {
+        if (connection.offer?.id === call.offerId) connection.offer = undefined;
         await options.openAiRealtime!.sendFunctionOutput({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
@@ -3789,7 +3790,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     waitingTask(sessionId: string): WaitingTask | undefined {
       const connection = openAiConnections.get(sessionId);
       if (connection?.state === "ready" && connection.offer)
-        return { state: "offered", instruction: connection.offer.instruction };
+        return {
+          state: "offered",
+          instruction: connection.offer.instruction,
+          offerId: connection.offer.id,
+        };
       const held = queuedTask(sessionId);
       return held ? { state: "queued", instruction: held.instruction } : undefined;
     },
