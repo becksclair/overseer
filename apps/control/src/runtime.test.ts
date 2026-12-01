@@ -7284,9 +7284,15 @@ class SwitchableManager extends FakeOperatorManager {
 }
 
 /** A ledger left by a daemon that stopped with one task in the given dispatch state. */
-function stoppedWith(state: "pending" | "active") {
+function stoppedWith(state: "pending" | "active", threadId?: string) {
   const ledger = new Ledger(":memory:");
-  const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
+  const epoch = startBoundSession(
+    ledger,
+    "voice-1",
+    "openai",
+    "desktop",
+    binding("voice-1", threadId),
+  );
   ledger.commitCommand(taskCommand("voice-1", epoch, "recovered"), () => [
     {
       eventId: "recovered-accepted",
@@ -7516,6 +7522,57 @@ describe("operator unavailable", () => {
     }
   });
 
+  test("a recovery that finishes after its pending task was cancelled leaves another session's task subscribed", async () => {
+    const ledger = stoppedWith("pending", "operator-session-voice-1");
+    const operator = new SwitchableOperator();
+    const manager = new SwitchableManager(operator);
+    // The recovered session's thread, whose subscription the test holds open.
+    const recovered = new GatedSubscriptionOperator("operator-session-voice-1");
+    manager.operators.set(recovered.target.threadId, recovered);
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      operator.available = true;
+      await until(() => recovered.subscribing === 1);
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+      const second = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      second.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-2",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const secondSession = await second.type("session");
+      second.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", secondSession.connectionEpoch, "next"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => ledger.taskDispatchForCommand("next")?.state === "active");
+
+      recovered.firstSubscription.resolve();
+      await Bun.sleep(20);
+      operatorReply(operator, "reply-next", "Done.");
+      operatorFinish(operator, "run-next");
+      await until(() => ledger.taskDispatchForCommand("next")?.state === "completed");
+      expect(recovered.actions).toEqual([]);
+      inbox.socket.close();
+      second.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("a command waiting on recovery when the runtime closes is not sent", async () => {
     const ledger = stoppedWith("active");
     const operator = new SwitchableOperator();
@@ -7689,6 +7746,41 @@ class GatedSubscriptionOperator extends FakeOperator {
   }
 }
 
+/** Its first aborted event stream ends only when the test releases it, as a slow T3 read would. */
+class SlowStopOperator extends FakeOperator {
+  readonly stopped = Promise.withResolvers<void>();
+  stopping = false;
+
+  override async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const events = await super.events(signal);
+    const stop = async () => {
+      this.stopping = true;
+      await this.stopped.promise;
+    };
+    return (async function* () {
+      yield* events;
+      await stop();
+    })();
+  }
+}
+
+/** Starts `voice-1` and `voice-2` on one runtime, each with its own control socket. */
+async function twoSessions(port: number | undefined) {
+  const start = async (sessionId: string) => {
+    const inbox = await Inbox.open(`ws://127.0.0.1:${port}/v1/control`);
+    inbox.socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    return { inbox, epoch: (await inbox.type("session")).connectionEpoch as number };
+  };
+  return { first: await start("voice-1"), second: await start("voice-2") };
+}
+
 /** Starts `voice-1` and delegates task `c1`, whose send waits on its first subscription. */
 async function delegationAwaitingThread() {
   const operator = new GatedSubscriptionOperator();
@@ -7730,15 +7822,16 @@ async function answerTo(inbox: Inbox, commandId: string) {
   }
 }
 
-/** Choose the operator model for `voice-1`, which creates its thread if it has none. */
+/** Choose the operator model for a session, which creates its thread if it has none. */
 function changeModel(
   port: number | undefined,
   choice: OperatorModelChoice = {
     instanceId: OPERATOR_MODEL.instanceId,
     model: OPERATOR_MODEL.model,
   },
+  sessionId = "voice-1",
 ) {
-  return fetch(`http://127.0.0.1:${port}/v1/sessions/voice-1/operator-model`, {
+  return fetch(`http://127.0.0.1:${port}/v1/sessions/${sessionId}/operator-model`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(choice),
@@ -8392,6 +8485,114 @@ describe("operator thread created on first use", () => {
       inbox.socket.close();
     } finally {
       await runtime.close();
+    }
+  });
+
+  test("a task cancelled while its thread is created leaves the subscription with the task after it", async () => {
+    const operator = new FakeOperator();
+    const manager = new GatedCreateManager(operator);
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const { first, second } = await twoSessions(runtime.port);
+      expect((await changeModel(runtime.port, undefined, "voice-2")).status).toBe(200);
+      manager.gate = Promise.withResolvers<void>();
+      first.inbox.socket.send(JSON.stringify(taskCommand("voice-1", first.epoch, "c1")));
+      await until(() => manager.creating === 2);
+      first.inbox.socket.send(JSON.stringify(cancelTask(first.epoch)));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      second.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", second.epoch, "next"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+
+      manager.gate.resolve();
+      await until(() => runtime.ledger.operatorBinding("voice-1") !== undefined);
+      await Bun.sleep(20);
+      operatorReply(operator, "reply-next", "Done.");
+      operatorFinish(operator, "run-next");
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "completed");
+      expect(manager.operators.get("operator-session-voice-1")?.actions).toEqual([]);
+      first.inbox.socket.close();
+      second.inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a task cancelled while the previous subscription stops leaves the next task subscribed", async () => {
+    const operator = new SlowStopOperator();
+    const manager = new GatedCreateManager(operator);
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const { first, second } = await twoSessions(runtime.port);
+      // voice-2's thread is the one subscribed, and voice-1 already has its own.
+      second.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", second.epoch, "earlier"),
+          taskId: "task-0",
+        }),
+      );
+      await until(() => runtime.ledger.taskDispatchForCommand("earlier")?.state === "active");
+      operatorReply(operator, "reply-earlier", "Done.");
+      operatorFinish(operator, "run-earlier");
+      await until(() => runtime.ledger.taskDispatchForCommand("earlier")?.state === "completed");
+      expect((await changeModel(runtime.port)).status).toBe(200);
+
+      first.inbox.socket.send(JSON.stringify(taskCommand("voice-1", first.epoch, "c1")));
+      await until(() => operator.stopping);
+      first.inbox.socket.send(JSON.stringify(cancelTask(first.epoch)));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      second.inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-2", second.epoch, "next"),
+          taskId: "task-2",
+        }),
+      );
+      await Bun.sleep(20);
+      operator.stopped.resolve();
+
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+      operatorReply(operator, "reply-next", "Done.");
+      operatorFinish(operator, "run-next");
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "completed");
+      expect(manager.operators.get("operator-session-voice-1")?.actions).toEqual([]);
+      first.inbox.socket.close();
+      second.inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a task waiting on its thread's events when the runtime closes is not sent, even on a ledger left open", async () => {
+    const operator = new GatedSubscriptionOperator();
+    const ledger = new Ledger(":memory:");
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => operator.subscribing === 1);
+      inbox.socket.close();
+      await runtime.close();
+
+      operator.firstSubscription.resolve();
+      await until(() => ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
+      await Bun.sleep(20);
+      expect(operator.actions).toEqual([]);
+      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("failed");
+    } finally {
+      ledger.close();
     }
   });
 

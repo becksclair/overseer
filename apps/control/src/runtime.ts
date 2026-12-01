@@ -522,6 +522,10 @@ function operatorUnreachable(error: unknown): boolean {
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
 
+/** What a caller waiting on T3 gets once overseerd is closing: it sends nothing, as in an outage. */
+const closingError = () =>
+  new OperatorUnavailableError("unreachable", { cause: new Error("overseerd is closing") });
+
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   if (result.kind === "indeterminate")
     return "Operator dispatch is indeterminate and requires reconciliation";
@@ -1007,10 +1011,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const stopEventLoop = async () => {
     eventAbort?.abort();
+    // Nobody may take the aborted loop for a live one while it winds down.
+    subscribedOperator = undefined;
     await eventTask;
     eventAbort = undefined;
     eventTask = undefined;
-    subscribedOperator = undefined;
   };
 
   const continueDeletion = async (
@@ -1134,9 +1139,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (closing) {
         // An injected ledger stays open after close, so binding here would let the task be sent.
         await discard();
-        throw new OperatorUnavailableError("unreachable", {
-          cause: new Error("overseerd is closing"),
-        });
+        throw closingError();
       }
       let bound: boolean;
       try {
@@ -1170,15 +1173,47 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return operator;
   };
 
-  const operatorForSession = async (sessionId: string): Promise<OperatorContract> => {
+  /** Whether `task` is the one the operator is working for. */
+  const isActive = (task: TaskDispatch) => active?.commandId === task.commandId;
+
+  /**
+   * Moves the one event subscription to `operator`, whose events were just subscribed, while
+   * `holds` says the caller still holds the operator. Otherwise, or once overseerd is closing, the
+   * new subscription is closed and the current one stays with whoever holds the operator now.
+   */
+  const moveSubscription = async (
+    operator: OperatorContract,
+    events: AsyncIterable<OperatorEvent>,
+    abort: AbortController,
+    holds: () => boolean,
+  ): Promise<boolean> => {
+    if (!closing && holds()) {
+      await stopEventLoop();
+      if (!closing && holds()) {
+        startEventLoop(operator, events, abort);
+        return true;
+      }
+    }
+    abort.abort();
+    // An injected ledger stays open after close, so the caller would still pass canStillSend.
+    if (closing) throw closingError();
+    return false;
+  };
+
+  /**
+   * The task's thread, subscribed while the operator is working for the task. A task that ended
+   * while its thread was resolved leaves the subscription with the task after it, and
+   * canStillSend refuses to send for it.
+   */
+  const operatorForSession = async (task: TaskDispatch): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
-    if (recovery?.sessionId === sessionId) await recoverOperator();
-    const operator = await sessionThread(sessionId);
+    if (recovery?.sessionId === task.sessionId) await recoverOperator();
+    const operator = await sessionThread(task.sessionId);
     if (subscribedOperator?.target.threadId === operator.target.threadId) return subscribedOperator;
-    await stopEventLoop();
+    if (!isActive(task)) return operator;
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
-    startEventLoop(operator, events, abort);
+    await moveSubscription(operator, events, abort, () => isActive(task));
     return operator;
   };
 
@@ -1187,12 +1222,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * T3, and meanwhile a Cancel can end the task and a Reset then supersede its thread.
    */
   const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
-    active?.commandId === task.commandId &&
+    isActive(task) &&
     ledger.operatorBinding(task.sessionId)?.opencodeSessionId === operator.target.threadId;
 
-  /** The session's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
-  const resolveOperator = (sessionId: string) =>
-    operatorForSession(sessionId).catch((error: unknown) => {
+  /** The task's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
+  const resolveOperator = (task: TaskDispatch) =>
+    operatorForSession(task).catch((error: unknown) => {
       if (!operatorUnreachable(error)) options.onError?.(error);
       return undefined;
     });
@@ -1271,7 +1306,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.taskId !== report.taskId
     )
       return;
-    const operator = await operatorForSession(report.voiceSessionId);
+    const operator = await operatorForSession(task);
     if (!canStillSend(task, operator)) return;
     if (operator.target.threadId !== report.coordinatorOpenCodeSessionId) {
       ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "binding_superseded");
@@ -1354,7 +1389,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
-        operator = await operatorForSession(claimed.sessionId);
+        operator = await operatorForSession(claimed);
       } catch (error) {
         unavailable = operatorUnreachable(error);
         if (!unavailable) options.onError?.(error);
@@ -1455,7 +1490,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const abort = claimed.kind === "abort";
     if (abort) abortsInFlight.add(task.taskId);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
-    const operator = await resolveOperator(claimed.sessionId);
+    const operator = await resolveOperator(task);
     let result: OperatorResult;
     const idleAbort = idleAbortEventId(claimed.commandId);
     if (!operator || !canStillSend(task, operator))
@@ -1568,7 +1603,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
-    const operator = await resolveOperator(claimed.sessionId);
+    const operator = await resolveOperator(task);
     let result: OperatorResult;
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
@@ -2497,7 +2532,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
   t3Watcher?.start();
 
-  const isActive = (task: ActiveTask) => active?.commandId === task.commandId;
   /** The operator question the task is still waiting on; it may have been answered on screen. */
   const openQuestion = (task: ActiveTask) =>
     task.question &&
@@ -2631,7 +2665,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const commandId = `${task.commandId}:${kind}`;
     let result: OperatorResult;
     try {
-      const operator = await operatorForSession(task.sessionId);
+      const operator = await operatorForSession(task);
       if (!canStillSend(task, operator)) return !isActive(task);
       // This starts a turn too, so a Cancel has to interrupt the thread from here on.
       task.sendStarted = true;
@@ -2980,16 +3014,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!pending) return Promise.resolve();
     pending.attempt ??= (async () => {
       const { operator, events, abort } = await subscribeRecovered(pending.sessionId);
-      await stopEventLoop();
-      if (closing) {
-        abort.abort();
-        // Callers treat this as T3 being unavailable, so nothing waiting on recovery is sent.
-        throw new OperatorUnavailableError("unreachable", {
-          cause: new Error("overseerd is closing"),
-        });
-      }
+      // Once the recovered task was cancelled unsent, another session's task can hold the
+      // operator. The recovered session has no run to replay then, and its next use recovers it.
+      const holds = () => !active || active.sessionId === pending.sessionId;
+      if (!(await moveSubscription(operator, events, abort, holds))) return;
       sessionOperators.set(pending.sessionId, operator);
-      startEventLoop(operator, events, abort);
       clearTimeout(pending.retry);
       recovery = undefined;
       resumeRecoveredWork();
