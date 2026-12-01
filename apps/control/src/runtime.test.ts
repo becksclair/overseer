@@ -8709,6 +8709,14 @@ describe("operator thread created on first use", () => {
   });
 });
 
+/** A send T3 never received because it refused the connection. */
+const unreachable = (commandId: string) => ({
+  kind: "rejected" as const,
+  commandId,
+  reason: "T3 Code is not reachable",
+  unavailable: "unreachable" as const,
+});
+
 /** A voice call whose T3 Code goes down before the first request, so the session has no thread. */
 async function offlineVoiceCall(
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> & {
@@ -9453,12 +9461,6 @@ describe("queueing work while T3 is down", () => {
       const sending = Promise.withResolvers<void>();
       const refused = Promise.withResolvers<void>();
       const dispatch = voice.operator.dispatch.bind(voice.operator);
-      const unreachable = (commandId: string) => ({
-        kind: "rejected" as const,
-        commandId,
-        reason: "T3 Code is not reachable",
-        unavailable: "unreachable" as const,
-      });
       // T3 goes down while the prompt is being sent, so neither it nor the abort reach it.
       voice.operator.dispatch = async (action) => {
         if (action.kind === "prompt" && voice.operator.available) {

@@ -531,9 +531,9 @@ async function realTraces(): Promise<void> {
 
     // A Cancel she was told succeeded, of a held or a pending task, whose cancellation was not
     // recorded before the crash: startup ends the task, and nothing is sent.
-    for (const queued of [true, false]) {
-      const cancelled = join(directory, `cancelled-${queued ? "queued" : "pending"}.sqlite`);
-      await seed(cancelled, true, queued);
+    for (const held of [true, false]) {
+      const cancelled = join(directory, `cancelled-${held ? "queued" : "pending"}.sqlite`);
+      await seed(cancelled, true, held);
       cancelWithoutRecording(cancelled);
       await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });
       await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });

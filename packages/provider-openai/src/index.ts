@@ -1861,8 +1861,7 @@ export class OpenAiLiveGateway {
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (name === "delegate_to_operator") this.endWork(call, providerCallId);
-      else if (call.work)
-        call.work.folded = call.work.folded.filter((folded) => folded !== providerCallId);
+      else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
       this.append(
         call,
         "commentary",
