@@ -49,7 +49,14 @@ async function serveDaemon(environment: Record<string, string>) {
     };
     const body = await health();
     child.kill("SIGTERM");
-    return { body, exitCode: await child.exited, stderr: await stderr };
+    // A daemon that ignores SIGTERM fails here, and `finally` kills it.
+    const deadline = Promise.withResolvers<undefined>();
+    const timer = setTimeout(() => deadline.resolve(undefined), 5_000);
+    const exitCode = await Promise.race([child.exited, deadline.promise]).finally(() =>
+      clearTimeout(timer),
+    );
+    if (exitCode === undefined) throw new Error("overseerd did not exit within 5 s of SIGTERM");
+    return { body, exitCode, stderr: await stderr };
   } finally {
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;
