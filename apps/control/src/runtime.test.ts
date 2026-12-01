@@ -13,7 +13,11 @@ import type {
   OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { T3McpError } from "@overseer/t3-operator";
+import {
+  OperatorUnavailableError,
+  T3McpError,
+  type OperatorAvailability,
+} from "@overseer/t3-operator";
 import {
   loadBundledPersonas,
   OPENAI_LIVE_CALL_RULES,
@@ -7229,6 +7233,98 @@ describe("sending work back to the operator", () => {
       } finally {
         await close();
       }
+    }
+  });
+});
+
+/** A T3 thread that fails to subscribe while T3 Code is down, and records each subscription. */
+class SwitchableOperator extends FakeOperator {
+  available = true;
+  readonly resumes: boolean[] = [];
+
+  override async events(
+    signal?: AbortSignal,
+    options?: { resume?: boolean },
+  ): Promise<AsyncIterable<OperatorEvent>> {
+    if (!this.available)
+      throw new T3McpError("T3 Code is not reachable", "definite", "unreachable");
+    this.resumes.push(options?.resume === true);
+    return super.events(signal);
+  }
+}
+
+/** The lazy manager's behavior: it throws OperatorUnavailableError until T3 Code returns. */
+class SwitchableManager extends FakeOperatorManager {
+  readonly #operator: SwitchableOperator;
+
+  constructor(operator: SwitchableOperator) {
+    super(operator);
+    this.#operator = operator;
+  }
+
+  availability(): OperatorAvailability {
+    return this.#operator.available
+      ? { status: "available" }
+      : { status: "unavailable", reason: "unreachable" };
+  }
+
+  override async create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    model: OperatorModelSelection,
+    runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract> {
+    if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
+    return super.create(voiceSessionId, threadGeneration, model, runtimeMode);
+  }
+
+  override async bind(target: OperatorTarget): Promise<OperatorContract> {
+    if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
+    return super.bind(target);
+  }
+}
+
+describe("operator unavailable", () => {
+  test("a delegation while T3 is down fails as retryable without being sent", async () => {
+    const operator = new SwitchableOperator();
+    const runtime = await createOperatorRuntime({ operators: new SwitchableManager(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+
+      operator.available = false;
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "down")));
+      await until(() => runtime.ledger.taskDispatchForCommand("down")?.state === "failed");
+      expect(operator.actions).toEqual([]);
+      expect(
+        runtime.ledger.replay("voice-1", 0).events.find((event) => event.type === "TaskFailed")
+          ?.payload,
+      ).toEqual({
+        code: "operator_unavailable",
+        message: "The operator is unavailable, so the task was not sent",
+        retryable: true,
+      });
+
+      operator.available = true;
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "returned"),
+          taskId: "task-2",
+        }),
+      );
+      await until(() => runtime.ledger.taskDispatchForCommand("returned")?.state === "active");
+      expect(operator.actions).toEqual([expect.objectContaining({ commandId: "returned" })]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
     }
   });
 });

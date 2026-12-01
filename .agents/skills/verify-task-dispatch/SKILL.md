@@ -58,6 +58,7 @@ Left out:
 
 - Cancel, permission, and question actions, and their own `dispatching` to `indeterminate` quarantine.
 - Delegation steers and coordinator-report delivery.
+- A claimed task that fails before the send, because an attachment is missing or the operator cannot be resolved. `dispatchPending` records it `failed` with no send. That step cannot add a send, but `FailedMeansRefused` (`failed` implies one send) is stricter than the code.
 - The later send-back on an already `active` task (`SEND_BACK` in `runtime.ts`). That is a second prompt on purpose, after the operator has reported a failed or partial turn, and it is a different promise.
 - Voice-callback delivery, Reset, and deletion.
 - Two voice sessions. The unique index is what keeps a second nonterminal row from existing; the traces check that refusal, and the model does not contain a second row.

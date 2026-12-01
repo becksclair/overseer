@@ -523,6 +523,9 @@ function operatorUnreachable(error: unknown): boolean {
   );
 }
 
+/** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
+const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   return result.kind === "indeterminate"
     ? "Operator dispatch is indeterminate and requires reconciliation"
@@ -1317,19 +1320,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         reason: "A submitted attachment is missing or corrupt",
       };
     }
-    try {
-      if (!result) {
-        const operator = await operatorForSession(claimed.sessionId);
+    let operator: OperatorContract | undefined;
+    let unavailable = false;
+    if (!result) {
+      // Resolving the operator sends nothing, so its failure fails the task outright.
+      try {
+        operator = await operatorForSession(claimed.sessionId);
+      } catch (error) {
+        unavailable = operatorUnreachable(error);
+        result = { ...NOT_SENT, commandId: claimed.commandId };
+      }
+    }
+    if (operator) {
+      try {
         result = await operator.dispatch(
           promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
         );
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.commandId,
+          reason: "Operator dispatch threw after the attempt began",
+        };
       }
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.commandId,
-        reason: "Operator dispatch threw after the attempt began",
-      };
     }
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
@@ -1364,7 +1377,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "operator",
         ingestionPolicy: "eligible",
         type: "TaskFailed",
-        payload: { code: "operator_rejected", message: safeFailure(result), retryable: false },
+        payload: unavailable
+          ? {
+              code: "operator_unavailable",
+              message: "The operator is unavailable, so the task was not sent",
+              retryable: true,
+            }
+          : { code: "operator_rejected", message: safeFailure(result), retryable: false },
       },
       "failed",
     );
@@ -1387,18 +1406,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
-    let result: OperatorResult;
     if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
-    try {
-      const operator = await operatorForSession(claimed.sessionId);
-      result = await operator.dispatch(actionFromDurable(claimed));
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.commandId,
-        reason: "Operator control dispatch threw",
-      };
-    }
+    // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
+    const operator = await operatorForSession(claimed.sessionId).catch(() => undefined);
+    let result: OperatorResult;
+    if (!operator) result = { ...NOT_SENT, commandId: claimed.commandId };
+    else
+      try {
+        result = await operator.dispatch(actionFromDurable(claimed));
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.commandId,
+          reason: "Operator control dispatch threw",
+        };
+      }
     if (claimed.kind === "abort") abortsInFlight.delete(task.taskId);
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
@@ -1501,42 +1523,45 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
+    // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
+    const operator = await operatorForSession(claimed.sessionId).catch(() => undefined);
     let result: OperatorResult;
-    try {
-      const operator = await operatorForSession(claimed.sessionId);
-      const currentTask = active;
-      const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
-      if (
-        !currentTask ||
-        currentTask.state !== "active" ||
-        currentTask.sessionId !== claimed.sessionId ||
-        currentTask.taskId !== claimed.taskId ||
-        currentDelegation?.delegationId !== claimed.delegationId ||
-        currentDelegation.callbackState !== "waiting_terminal"
-      ) {
-        ledger.transitionDelegationSteer(
-          claimed.steerId,
-          "dispatching",
-          "failed",
-          "Delegation ended before steer dispatch",
-        );
-        return;
+    if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
+    else
+      try {
+        const currentTask = active;
+        const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+        if (
+          !currentTask ||
+          currentTask.state !== "active" ||
+          currentTask.sessionId !== claimed.sessionId ||
+          currentTask.taskId !== claimed.taskId ||
+          currentDelegation?.delegationId !== claimed.delegationId ||
+          currentDelegation.callbackState !== "waiting_terminal"
+        ) {
+          ledger.transitionDelegationSteer(
+            claimed.steerId,
+            "dispatching",
+            "failed",
+            "Delegation ended before steer dispatch",
+          );
+          return;
+        }
+        result = await operator.dispatch({
+          kind: "prompt",
+          text: claimed.instruction,
+          deviceContext: deviceContext(claimed.sessionId),
+          commandId: claimed.steerId,
+          ingestionPolicy: currentTask.ingestionPolicy,
+          delivery: "steer",
+        });
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.steerId,
+          reason: "Operator steer dispatch threw after the attempt began",
+        };
       }
-      result = await operator.dispatch({
-        kind: "prompt",
-        text: claimed.instruction,
-        deviceContext: deviceContext(claimed.sessionId),
-        commandId: claimed.steerId,
-        ingestionPolicy: currentTask.ingestionPolicy,
-        delivery: "steer",
-      });
-    } catch {
-      result = {
-        kind: "indeterminate",
-        commandId: claimed.steerId,
-        reason: "Operator steer dispatch threw after the attempt began",
-      };
-    }
     if (result.kind === "indeterminate") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
