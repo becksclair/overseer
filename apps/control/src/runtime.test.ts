@@ -8874,6 +8874,26 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request is sent once T3 returns even when her call never heard it was held", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      // Whatever the failed request scheduled has run.
+      await Bun.sleep(20);
+      // The acknowledgment cannot reach the call, but the request was already stored.
+      voice.openAiRealtime.connected = false;
+      await expect(voice.call("yes", "queue_operator_task")).rejects.toThrow();
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "queued"]);
+      await until(() => voice.manager.probes > 0);
+
+      voice.operator.available = true;
+      await until(() => voice.prompts().length === 1);
+      expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {

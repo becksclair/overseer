@@ -3555,6 +3555,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       undefined,
       { queued: true },
     );
+    // It is stored now, so it is sent once T3 answers whether or not the call hears it was held.
+    drainSoon();
   };
 
   const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
@@ -3694,7 +3696,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerCallId: call.providerCallId,
         output: { status: offer ? "queued" : "not_queued" },
       });
-      if (offer) drainSoon();
       return;
     }
     if (call.name === "cancel_operator_task") {
