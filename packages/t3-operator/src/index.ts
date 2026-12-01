@@ -1278,7 +1278,7 @@ This project hosts Overseer voice-session backend threads. Requests arrive from 
 - End with the next step when there is a real one: offer the fix for what you found, name what is worth checking next, or ask for the one decision you need. One short sentence, and never a generic offer of more help.
 `;
 
-function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {
+export function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {
   const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
   return {
     instanceId: selection.instanceId,

@@ -33,6 +33,7 @@ import type {
 import {
   idleAbortEventId,
   localMediaLinks,
+  modelChoice,
   operatorUnavailableReason,
   OperatorUnavailableError,
 } from "@overseer/t3-operator";
@@ -2154,9 +2155,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!options.operators.threadModel) throw new Error("No configurable operator thread");
         if (choice && active?.sessionId === sessionId)
           throw new Error("Wait for the operator to finish before changing models");
+        const binding = ledger.operatorBinding(sessionId);
+        // Opening a session reads its model, so only a change creates the thread.
+        if (!binding && !choice)
+          return modelChoice(operatorModel(ledger.sessionSettings(sessionId).desired));
         const threadId =
-          ledger.operatorBinding(sessionId)?.opencodeSessionId ??
-          (await createThread(sessionId)).target.threadId;
+          binding?.opencodeSessionId ?? (await createThread(sessionId)).target.threadId;
         return options.operators.threadModel(threadId, choice);
       },
       operatorCatalog: async (search) =>

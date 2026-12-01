@@ -7676,6 +7676,15 @@ async function delegationAwaitingThread() {
   return { operator, manager, runtime, inbox, session };
 }
 
+/** Choose the operator model for `voice-1`, which creates its thread if it has none. */
+function changeModel(port: number | undefined) {
+  return fetch(`http://127.0.0.1:${port}/v1/sessions/voice-1/operator-model`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ instanceId: OPERATOR_MODEL.instanceId, model: OPERATOR_MODEL.model }),
+  });
+}
+
 /** A daemon's ledger, stopped with one task on a session whose thread was never created. */
 function stoppedUnbound(state: "pending" | "dispatching") {
   const ledger = new Ledger(":memory:");
@@ -7895,7 +7904,7 @@ describe("operator thread created on first use", () => {
       );
       const session = await inbox.type("session");
       await inbox.type("event");
-      const model = fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/voice-1/operator-model`);
+      const model = changeModel(runtime.port);
       await until(() => manager.creating === 1);
 
       const preview = (await (
@@ -7956,7 +7965,7 @@ describe("operator thread created on first use", () => {
       );
       const session = await inbox.type("session");
       await inbox.type("event");
-      const model = fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/voice-1/operator-model`);
+      const model = changeModel(runtime.port);
       await until(() => manager.creating === 1);
       inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
       expect((await inbox.type("command")).outcome.reset).toMatchObject({ threadGeneration: 2 });
@@ -8002,6 +8011,50 @@ describe("operator thread created on first use", () => {
     } finally {
       await runtime.close();
       ledger.close();
+    }
+  });
+
+  test("reading a session's model before its thread exists answers from its settings", async () => {
+    const manager = new GatedCreateManager(new FakeOperator());
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await inbox.type("session");
+      // New sessions would now get another model; this one keeps what it recorded at start.
+      const defaults = runtime.ledger.defaultSettings();
+      runtime.ledger.updateDefaultSettings(defaults.revision, {
+        ...defaults.settings,
+        operator: { ...defaults.settings.operator, model: "another-model" },
+      });
+
+      const read = await fetch(
+        `http://127.0.0.1:${runtime.port}/v1/sessions/voice-1/operator-model`,
+      );
+      expect(read.status).toBe(200);
+      expect(await read.json()).toEqual({
+        instanceId: OPERATOR_MODEL.instanceId,
+        model: OPERATOR_MODEL.model,
+        effort: "low",
+      });
+      expect(manager.created).toEqual([]);
+      expect(runtime.ledger.operatorBinding("voice-1")).toBeUndefined();
+
+      expect((await changeModel(runtime.port)).status).toBe(200);
+      expect(manager.created).toEqual([
+        expect.objectContaining({ voiceSessionId: "voice-1", model: OPERATOR_MODEL }),
+      ]);
+      expect(runtime.ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("operator-session");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
     }
   });
 
