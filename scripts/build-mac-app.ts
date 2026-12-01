@@ -7,8 +7,9 @@
  * failing that, "Apple Development" (free account) identity, else an ad-hoc signature. A real
  * identity keeps macOS privacy grants such as microphone access across rebuilds; ad-hoc does not.
  *
- * --publishable enables the release feed and requires a persistent signing identity. On Svartal
- * it selects the dedicated personal release keychain by default.
+ * --publishable enables the release feed and requires a persistent signing identity and
+ * OVERSEER_UPDATES_ORIGIN from ~/.overseer/release.env or the environment. On Svartal it selects
+ * the dedicated personal release keychain by default.
  *
  * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
@@ -16,6 +17,7 @@ import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/pr
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
+import { readReleaseConfig } from "./release-config.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const BUNDLE_ID = "com.heliasar.overseer";
@@ -111,6 +113,9 @@ export async function buildBundledDaemon(contents: string): Promise<string> {
 
 export async function buildMacApp(outputRoot: string, publishable = false): Promise<string> {
   if (process.platform !== "darwin") throw new Error("Overseer.app can only be built on macOS");
+  const updatesOrigin = publishable
+    ? readReleaseConfig("OVERSEER_UPDATES_ORIGIN").OVERSEER_UPDATES_ORIGIN
+    : "";
   const signingDirectory = join(homedir(), "Library/Application Support/Overseer Release Signing");
   const personalKeychain = join(signingDirectory, "signing.keychain-db");
   const explicit = process.env.OVERSEER_MAC_SIGNING_IDENTITY;
@@ -148,12 +153,12 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
   // Desktop payload, laid out like apps/desktop: package.json, the two pages, and dist/.
   const payload = join(appRoot, "Contents/Resources/app");
   await mkdir(payload, { recursive: true });
-  await buildDesktopArtifacts({ outputRoot: join(payload, "dist") });
+  await buildDesktopArtifacts({ outputRoot: join(payload, "dist"), updatesOrigin });
   for (const page of ["renderer.html", "bubble.html"])
     await cp(join(projectRoot, "apps/desktop", page), join(payload, page));
   await writeFile(
     join(payload, "package.json"),
-    `${JSON.stringify({ name: "overseer", productName: "Overseer", version, main: "dist/main.cjs", overseerReleaseUpdates: publishable }, null, 2)}\n`,
+    `${JSON.stringify({ name: "overseer", productName: "Overseer", version, main: "dist/main.cjs" }, null, 2)}\n`,
   );
 
   // Identity: rename the executable and set what macOS shows and asks permission for.

@@ -1,6 +1,7 @@
 import { app, autoUpdater, ipcMain, type BrowserWindow } from "electron";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+
+/** Set by scripts/build-desktop.ts. Only publishable Mac builds carry an origin. */
+declare const OVERSEER_UPDATES_ORIGIN: string;
 
 export type MacUpdateState = "checking" | "current" | "downloading" | "ready" | "failed";
 
@@ -9,9 +10,7 @@ export function installMacReleaseUpdater(
   allowClose: () => void,
   stopDaemon: () => Promise<void>,
 ): void {
-  if (process.platform !== "darwin" || !app.isPackaged) return;
-  const metadata = JSON.parse(readFileSync(join(app.getAppPath(), "package.json"), "utf8"));
-  if (metadata.overseerReleaseUpdates !== true) return;
+  if (process.platform !== "darwin" || !app.isPackaged || !OVERSEER_UPDATES_ORIGIN) return;
 
   let state: MacUpdateState;
   let installing = false;
@@ -40,7 +39,7 @@ export function installMacReleaseUpdater(
   }
 
   autoUpdater.setFeedURL({
-    url: `https://vesper.example.ts.net/overseer/updates/stable/mac-${process.arch}.json`,
+    url: `${OVERSEER_UPDATES_ORIGIN}/stable/mac-${process.arch}.json`,
     serverType: "json",
   });
   autoUpdater.on("error", failed);
