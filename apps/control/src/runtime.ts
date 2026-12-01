@@ -2613,6 +2613,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     try {
       const operator = await operatorForSession(task.sessionId);
+      if (!canStillSend(task, operator)) return !isActive(task);
       result = await operator.dispatch({
         kind: "prompt",
         commandId,
