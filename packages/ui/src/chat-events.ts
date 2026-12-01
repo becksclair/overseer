@@ -26,7 +26,6 @@ export function createHeldTasks() {
       if (started || ended) held.splice(index, 1);
       return started ? taskId : undefined;
     },
-    has: (taskId: string | undefined) => taskId !== undefined && held.includes(taskId),
     /** The task Stop cancels: the running one, otherwise the newest held request. */
     stopTarget: (running: string | undefined) => running ?? held.at(-1),
     clear: () => void held.splice(0),
