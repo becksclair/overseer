@@ -1,10 +1,13 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test as bunTest } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
 import { markReviewed, nextEvidence, openHistory } from "./operator-learning-history.ts";
+
+// openHistory attaches the ledger by file: URI, which only the macOS system SQLite build accepts.
+const test = bunTest.skipIf(process.platform !== "darwin");
 
 const directories: string[] = [];
 const databases: Database[] = [];
