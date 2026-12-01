@@ -1046,6 +1046,20 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toHaveLength(1);
   });
 
+  test("says so when what she says while work runs could not be passed on to it", async () => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    // Work held from an earlier call runs, and this call cannot add to it.
+    live.state.activeTask = "Fix the build";
+    live.state.failCalls = true;
+    live.say("Also check the release notes.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_1", content: "That request could not be started." },
+    ]);
+  });
+
   test("ignores events replayed after a re-attach", async () => {
     const live = harness();
     await live.start();

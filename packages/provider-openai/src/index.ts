@@ -1857,9 +1857,12 @@ export class OpenAiLiveGateway {
       await sent;
     } catch (error) {
       this.opts.onError?.(error);
-      if (name !== "delegate_to_operator") return;
-      // Nothing started, so nothing will report back: say so instead of leaving her waiting.
-      this.endWork(call, providerCallId);
+      if (name !== "delegate_to_operator" && name !== "steer_operator") return;
+      // Nothing started or reached the work, so nothing will report back: say so instead of
+      // leaving her waiting.
+      if (name === "delegate_to_operator") this.endWork(call, providerCallId);
+      else if (call.work)
+        call.work.folded = call.work.folded.filter((folded) => folded !== providerCallId);
       this.append(call, "commentary", providerCallId, "That request could not be started.");
     }
   }
