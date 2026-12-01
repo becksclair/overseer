@@ -3862,6 +3862,8 @@ export class Ledger {
             type: "TaskProgress",
             payload: {
               message: "Operator dispatch is indeterminate and requires reconciliation",
+              // A held task T3 may have now holds the operator.
+              ...(dispatch.queuedAt ? { started: true as const } : {}),
             },
           },
           dispatch.commandId,

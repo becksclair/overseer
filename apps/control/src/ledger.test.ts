@@ -2610,6 +2610,29 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("a held claim that recovery quarantines is reported as started, so it no longer waits", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("session-1", "openai", "android");
+    expect(ledger.bindOperatorThread(operatorBinding("session-1", "opencode-1"))).toBe(true);
+    ledger.commitCommand(
+      command(epoch),
+      () => [accepted("accepted-1")],
+      undefined,
+      undefined,
+      undefined,
+      {
+        queued: true,
+      },
+    );
+    ledger.claimTaskDispatch("command-1");
+    expect(ledger.recoverTaskDispatches()[0]?.state).toBe("indeterminate");
+    expect(ledger.replay("session-1", 0).events.at(-1)).toMatchObject({
+      type: "TaskProgress",
+      payload: { started: true },
+    });
+    ledger.close();
+  });
+
   test("migrates v31 dispatches to a table that holds queued tasks outside the task slot", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
