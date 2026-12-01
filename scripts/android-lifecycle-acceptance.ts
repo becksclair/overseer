@@ -31,12 +31,12 @@ let forwarded = false;
 let devtoolsForwardPort: string | undefined;
 let socket: WebSocket | undefined;
 
-function binding(sessionId: string, generation = 1): OperatorBinding {
+function binding(sessionId: string): OperatorBinding {
   return {
     voiceSessionId: sessionId,
-    threadGeneration: generation,
-    contextEpoch: generation,
-    opencodeSessionId: `operator-${sessionId}-g${generation}`,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    opencodeSessionId: `operator-${sessionId}-g1`,
     directory: "/acceptance",
     agent: "overseer",
     providerId: "openai",
@@ -62,14 +62,9 @@ enrollDevice();
 for (const sessionId of [sessionA, sessionB, blockedSession]) {
   const initial = binding(sessionId);
   backendGenerations.set(initial.opencodeSessionId, { contentItems: 0 });
-  ledger.startSessionConnection(
-    sessionId,
-    "openai",
-    "android",
-    initial,
-    DEFAULT_VOICE_SETTINGS,
-    deviceId,
-  );
+  ledger.startSessionConnection(sessionId, "openai", "android", DEFAULT_VOICE_SETTINGS, deviceId);
+  // Each session's thread exists, as it does after its first task.
+  ledger.bindOperatorThread(initial);
 }
 const blockedEpoch = ledger
   .sessionCatalogPage(deviceId, { limit: 50 })
@@ -151,21 +146,6 @@ const service = createControlService({
       explicitResumeSessionId = sessionId;
       explicitResumeEpoch = connectionEpoch;
     }
-  },
-  prepareReset: async (command) => {
-    const current = ledger.assertSessionResetAllowed(command);
-    const next = binding(command.sessionId, current.threadGeneration + 1);
-    backendGenerations.set(next.opencodeSessionId, { contentItems: 0 });
-    let committed = false;
-    return {
-      binding: next,
-      commit() {
-        committed = true;
-      },
-      async rollback() {
-        if (!committed) backendGenerations.delete(next.opencodeSessionId);
-      },
-    };
   },
   executeDeletion: async (command, actorId, androidDeviceId) => {
     const prepared = ledger.prepareDeletion(command, actorId, androidDeviceId);
@@ -417,14 +397,15 @@ try {
 
   await evaluate(clickAction(sessionA, "Reset"));
   await waitFor(
-    "document.querySelector('#session-lifecycle-status')?.textContent?.includes('verified empty operator thread')",
+    "document.querySelector('#session-lifecycle-status')?.textContent?.includes('starts empty with the next task')",
     "verified Reset generation",
   );
-  const resetBinding = ledger.operatorBinding(sessionA);
+  // The new generation has no thread until its first task creates an empty one.
+  const resetGeneration = ledger.operatorGeneration(sessionA);
   const resetEmptyGeneration =
-    resetBinding?.threadGeneration === 2 &&
-    resetBinding.contextEpoch === 2 &&
-    backendGenerations.get(resetBinding.opencodeSessionId)?.contentItems === 0;
+    resetGeneration?.threadGeneration === 2 &&
+    resetGeneration.contextEpoch === 2 &&
+    ledger.operatorBinding(sessionA) === undefined;
 
   const outstandingBlocked = Boolean(
     await evaluate(`(() => {

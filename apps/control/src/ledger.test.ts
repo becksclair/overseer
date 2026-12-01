@@ -13,6 +13,7 @@ import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
 } from "@overseer/protocol";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
+import { resetBoundSession, startBoundSession } from "./test-support.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -76,7 +77,8 @@ function operatorBinding(
 
 function createVoiceLedger() {
   const ledger = new Ledger(":memory:");
-  const epoch = ledger.startSessionConnection(
+  const epoch = startBoundSession(
+    ledger,
     "voice-1",
     "openai",
     "desktop",
@@ -185,7 +187,8 @@ function workerReport(reportCapability: string, overrides: Record<string, unknow
 }
 
 function startCoordinatorParent(ledger: Ledger): number {
-  const epoch = ledger.startSessionConnection(
+  const epoch = startBoundSession(
+    ledger,
     "session-1",
     "openai",
     "desktop",
@@ -253,7 +256,8 @@ function lateOutcomePresentation(
 describe("SQLite ledger", () => {
   test("captures an idempotent bounded same-epoch context snapshot", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -328,7 +332,8 @@ describe("SQLite ledger", () => {
   test("restores byte-identical snapshots after restart and fences stale connections", () => {
     const path = databasePath();
     const ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -359,7 +364,8 @@ describe("SQLite ledger", () => {
 
   test("Reset creates a hard snapshot boundary and fences the prior epoch", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -376,7 +382,8 @@ describe("SQLite ledger", () => {
     const oldRequest = snapshotRequest(epoch, { snapshotId: "old-snapshot" });
     ledger.captureContextSnapshot(oldRequest);
     const personaHash = ledger.personaSnapshot("session-1").hashes.package;
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(epoch),
       operatorBinding("session-1", "opencode-2", 2, 2),
     );
@@ -404,7 +411,8 @@ describe("SQLite ledger", () => {
 
   test("applies deterministic item and UTF-8 limits without leaking excluded events", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -446,7 +454,8 @@ describe("SQLite ledger", () => {
 
   test("projects failed and cancelled tasks without their unsafe payload text", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -494,7 +503,8 @@ describe("SQLite ledger", () => {
   test("migrates an active Reset generation at a conservative snapshot cutover", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -508,7 +518,8 @@ describe("SQLite ledger", () => {
       type: "UserTurnFinal",
       payload: { turnId: "before", text: "must not cross migration" },
     });
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(epoch),
       operatorBinding("session-1", "opencode-2", 2, 2),
     );
@@ -545,7 +556,8 @@ describe("SQLite ledger", () => {
   test("materializes a bounded immutable TaskSteer transcript tail at commit", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -627,7 +639,8 @@ describe("SQLite ledger", () => {
 
   test("fences requested TaskSteer tails to the active Reset context", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -640,7 +653,8 @@ describe("SQLite ledger", () => {
       type: "UserTurnFinal",
       payload: { turnId: "before", text: "SECRET_PRE_RESET" },
     });
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(epoch),
       operatorBinding("session-1", "opencode-after-reset", 2, 2),
     );
@@ -663,7 +677,8 @@ describe("SQLite ledger", () => {
   test("distinguishes omitted, empty, and unavailable TaskSteer tails atomically", () => {
     const omittedPath = databasePath();
     let omitted = new Ledger(omittedPath);
-    const omittedEpoch = omitted.startSessionConnection(
+    const omittedEpoch = startBoundSession(
+      omitted,
       "session-1",
       "openai",
       "desktop",
@@ -678,11 +693,12 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(30);
+    ).toBe(31);
     omitted.close();
 
     const empty = new Ledger(":memory:");
-    const emptyEpoch = empty.startSessionConnection(
+    const emptyEpoch = startBoundSession(
+      empty,
       "session-1",
       "openai",
       "desktop",
@@ -695,7 +711,8 @@ describe("SQLite ledger", () => {
     empty.close();
 
     const unavailable = new Ledger(":memory:");
-    const unavailableEpoch = unavailable.startSessionConnection(
+    const unavailableEpoch = startBoundSession(
+      unavailable,
       "session-1",
       "openai",
       "desktop",
@@ -742,7 +759,8 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow();
 
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "voice-settings",
       "openai",
       "desktop",
@@ -763,7 +781,8 @@ describe("SQLite ledger", () => {
   test("migrates v7 sessions to explicit snapshots on the current voice model", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "legacy-voice",
       "openai",
       "desktop",
@@ -791,7 +810,8 @@ describe("SQLite ledger", () => {
   test("moves stored Realtime voice models to GPT-Live", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "realtime-voice",
       "openai",
       "desktop",
@@ -822,7 +842,8 @@ describe("SQLite ledger", () => {
   test("opens a v26 ledger whose stored settings carry the removed Realtime audio settings", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "v26-voice",
       "openai",
       "desktop",
@@ -901,7 +922,8 @@ describe("SQLite ledger", () => {
   test("migrates v2 OpenCode thinking-effort settings to the T3 operator selection", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "v2-voice",
       "openai",
       "desktop",
@@ -1173,7 +1195,8 @@ describe("SQLite ledger", () => {
       }),
     ).toThrow("outstanding coordinator child work");
     expect(() =>
-      ledger.commitSessionReset(
+      resetBoundSession(
+        ledger,
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ),
@@ -1192,7 +1215,8 @@ describe("SQLite ledger", () => {
       }),
     ).report;
     expect(() =>
-      ledger.commitSessionReset(
+      resetBoundSession(
+        ledger,
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ),
@@ -1230,7 +1254,8 @@ describe("SQLite ledger", () => {
       ),
     ).not.toBeNull();
     expect(
-      ledger.commitSessionReset(
+      resetBoundSession(
+        ledger,
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ).outcome.reset,
@@ -1426,7 +1451,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(30);
+    ).toBe(31);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1656,7 +1681,8 @@ describe("SQLite ledger", () => {
     ledger = new Ledger(path);
     expect(JSON.stringify(ledger.lateOutcomeCandidate("candidate-1"))).toBe(serialized);
     expect(
-      ledger.commitSessionReset(
+      resetBoundSession(
+        ledger,
         resetCommand(epoch),
         operatorBinding("session-1", "opencode-after-reset", 2, 2),
       ).outcome.reset,
@@ -1806,7 +1832,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(30);
+    ).toBe(31);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -1819,7 +1845,8 @@ describe("SQLite ledger", () => {
   test("durably records terminal delegation callbacks with exact tuple CAS", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "android",
@@ -1902,7 +1929,8 @@ describe("SQLite ledger", () => {
     unbound.close();
 
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "android",
@@ -1960,7 +1988,8 @@ describe("SQLite ledger", () => {
   test("durably coalesces a payload-free bounded voice update projection", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -2080,7 +2109,8 @@ describe("SQLite ledger", () => {
   test("does not infer voice projections for pre-cutover delegations", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -2123,7 +2153,8 @@ describe("SQLite ledger", () => {
 
   test("creates exclusive operator bindings and resumes only recorded sessions", () => {
     const ledger = new Ledger(":memory:");
-    const firstEpoch = ledger.startSessionConnection(
+    const firstEpoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
@@ -2131,7 +2162,8 @@ describe("SQLite ledger", () => {
     );
     expect(firstEpoch).toBe(1);
     expect(ledger.operatorBinding("voice-1")).toEqual(operatorBinding("voice-1", "opencode-1"));
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "voice-2",
       "openai",
       "desktop",
@@ -2149,7 +2181,8 @@ describe("SQLite ledger", () => {
     expect(ledger.resumeSessionConnection("voice-1", "openai", "desktop")).toBe(2);
     expect(ledger.operatorBinding("voice-1")?.opencodeSessionId).toBe("opencode-1");
     expect(() =>
-      ledger.startSessionConnection(
+      startBoundSession(
+        ledger,
         "voice-3",
         "openai",
         "desktop",
@@ -2161,7 +2194,8 @@ describe("SQLite ledger", () => {
       "Unknown session unknown",
     );
     expect(() =>
-      ledger.startSessionConnection(
+      startBoundSession(
+        ledger,
         "voice-1",
         "openai",
         "desktop",
@@ -2173,13 +2207,15 @@ describe("SQLite ledger", () => {
 
   test("catalogs active generations and recoverable deletion state without backend identities", () => {
     const ledger = new Ledger(":memory:");
-    const firstEpoch = ledger.startSessionConnection(
+    const firstEpoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
       operatorBinding("voice-1", "opencode-1"),
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "voice-2",
       "openai",
       "desktop",
@@ -2192,7 +2228,8 @@ describe("SQLite ledger", () => {
       type: "UserTurnFinal",
       payload: { turnId: "turn-before-reset", text: "History before reset" },
     });
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(firstEpoch, { sessionId: "voice-1", source: "desktop" }),
       operatorBinding("voice-1", "opencode-reset", 2, 2),
     );
@@ -2215,7 +2252,8 @@ describe("SQLite ledger", () => {
       state: "indeterminate",
       error: "transport lost",
     });
-    const thirdEpoch = ledger.startSessionConnection(
+    const thirdEpoch = startBoundSession(
+      ledger,
       "voice-3",
       "openai",
       "desktop",
@@ -2263,7 +2301,8 @@ describe("SQLite ledger", () => {
 
   test("only the owning Android library includes the current generation's task title and state", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "phone",
       "openai",
       "android",
@@ -2297,7 +2336,8 @@ describe("SQLite ledger", () => {
       payload: { summary: "Finished" },
     });
     expect(item()?.state).toBe("completed");
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(epoch, { sessionId: "phone", source: "android" }),
       operatorBinding("phone", "next", 2, 2),
     );
@@ -2308,7 +2348,8 @@ describe("SQLite ledger", () => {
   test("a new command reusing a cancelled task ID does not inherit its question", () => {
     const ledger = new Ledger(":memory:");
     try {
-      const epoch = ledger.startSessionConnection(
+      const epoch = startBoundSession(
+        ledger,
         "session-1",
         "openai",
         "android",
@@ -2354,7 +2395,8 @@ describe("SQLite ledger", () => {
     (outcome) => {
       const ledger = new Ledger(":memory:");
       try {
-        const epoch = ledger.startSessionConnection(
+        const epoch = startBoundSession(
+          ledger,
           "session-1",
           "openai",
           "android",
@@ -2441,13 +2483,15 @@ describe("SQLite ledger", () => {
   test("pages through a persisted session ID longer than the cursor boundary", () => {
     const ledger = new Ledger(":memory:");
     const oversizedSessionId = `session-${"x".repeat(1_500)}`;
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       oversizedSessionId,
       "openai",
       "desktop",
       operatorBinding(oversizedSessionId, `opencode-${oversizedSessionId}`),
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "next-session",
       "openai",
       "desktop",
@@ -2466,10 +2510,111 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("atomically rotates one active binding and preserves exact history across restart", () => {
+  test("migrates v30 bindings to generations whose thread may be created later", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
+      "voice-1",
+      "openai",
+      "desktop",
+      operatorBinding("voice-1", "opencode-1"),
+    );
+    resetBoundSession(
+      ledger,
+      resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
+      operatorBinding("voice-1", "opencode-2", 2, 2),
+    );
+    startBoundSession(
+      ledger,
+      "voice-2",
+      "openai",
+      "desktop",
+      operatorBinding("voice-2", "opencode-3"),
+    );
+    // Rebuild the table as schema 30 had it, including a migrated row with no boundary.
+    ledger.database.exec(`
+      ALTER TABLE operator_thread_bindings RENAME TO current_bindings;
+      CREATE TABLE operator_thread_bindings (
+        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+        context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+        opencode_session_id TEXT NOT NULL UNIQUE,
+        directory TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active','superseded')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        context_start_sequence INTEGER CHECK (
+          context_start_sequence IS NULL OR context_start_sequence >= 0
+        ),
+        PRIMARY KEY (voice_session_id, thread_generation),
+        UNIQUE (voice_session_id, context_epoch)
+      ) STRICT;
+      INSERT INTO operator_thread_bindings SELECT
+        voice_session_id, thread_generation, context_epoch, opencode_session_id, directory, agent,
+        provider_id, model_id, variant, status, created_at, updated_at, context_start_sequence
+      FROM current_bindings;
+      DROP TABLE current_bindings;
+      CREATE UNIQUE INDEX operator_thread_bindings_one_active
+        ON operator_thread_bindings (voice_session_id) WHERE status = 'active';
+      UPDATE operator_thread_bindings SET context_start_sequence = NULL
+        WHERE voice_session_id = 'voice-2';
+      PRAGMA user_version = 30;
+    `);
+    const before = ledger.database
+      .query("SELECT * FROM operator_thread_bindings ORDER BY voice_session_id, thread_generation")
+      .all();
+    ledger.close();
+
+    ledger = new Ledger(path);
+    expect(
+      ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
+        ?.user_version,
+    ).toBe(31);
+    expect(
+      ledger.database
+        .query(
+          "SELECT * FROM operator_thread_bindings ORDER BY voice_session_id, thread_generation",
+        )
+        .all(),
+    ).toEqual(before);
+    expect(
+      ledger.database
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE tbl_name = 'operator_thread_bindings' AND type = 'index' AND sql IS NOT NULL",
+        )
+        .all(),
+    ).toEqual([{ name: "operator_thread_bindings_one_active" }]);
+    expect(ledger.operatorBindingHistory("voice-1")).toEqual([
+      { ...operatorBinding("voice-1", "opencode-1"), status: "superseded" },
+      { ...operatorBinding("voice-1", "opencode-2", 2, 2), status: "active" },
+    ]);
+    expect(() =>
+      ledger.database.exec(`
+        INSERT INTO operator_thread_bindings (
+          voice_session_id, thread_generation, context_epoch, status, created_at, updated_at
+        ) VALUES ('voice-2', 2, 2, 'active', 'now', 'now')
+      `),
+    ).toThrow("UNIQUE constraint failed");
+    expect(() =>
+      ledger.database.exec(`
+        UPDATE operator_thread_bindings SET directory = NULL WHERE voice_session_id = 'voice-2'
+      `),
+    ).toThrow("CHECK constraint failed");
+    ledger.database.exec("DELETE FROM sessions WHERE session_id = 'voice-2'");
+    expect(ledger.operatorBindingHistory("voice-2")).toEqual([]);
+    ledger.close();
+  });
+
+  test("Reset starts a generation with no thread, which its first use binds once", () => {
+    const path = databasePath();
+    let ledger = new Ledger(path);
+    const epoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
@@ -2483,26 +2628,33 @@ describe("SQLite ledger", () => {
       sessionId: "voice-1",
       source: "desktop",
     });
-    const result = ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2));
+    const result = ledger.commitSessionReset(reset);
     expect(result.outcome.reset).toEqual({
       previousThreadGeneration: 1,
       threadGeneration: 2,
       previousContextEpoch: 1,
       contextEpoch: 2,
-      previousOpenCodeSessionId: "opencode-1",
-      openCodeSessionId: "opencode-2",
+    });
+    expect(ledger.operatorBinding("voice-1")).toBeUndefined();
+    expect(ledger.operatorGeneration("voice-1")).toEqual({
+      voiceSessionId: "voice-1",
+      threadGeneration: 2,
+      contextEpoch: 2,
     });
     expect(ledger.operatorBindingHistory("voice-1")).toEqual([
       { ...operatorBinding("voice-1", "opencode-1"), status: "superseded" },
-      { ...operatorBinding("voice-1", "opencode-2", 2, 2), status: "active" },
+      { voiceSessionId: "voice-1", threadGeneration: 2, contextEpoch: 2, status: "active" },
     ]);
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "stale", 1, 1))).toBe(false);
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "opencode-2", 2, 2))).toBe(true);
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "another", 2, 2))).toBe(false);
     ledger.close();
 
     ledger = new Ledger(path);
     expect(ledger.operatorBinding("voice-1")).toEqual(
       operatorBinding("voice-1", "opencode-2", 2, 2),
     );
-    expect(ledger.commitSessionReset(reset, operatorBinding("voice-1", "unused", 2, 2))).toEqual({
+    expect(ledger.commitSessionReset(reset)).toEqual({
       duplicate: true,
       outcome: result.outcome,
       events: [],
@@ -2512,11 +2664,53 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("a session frozen for deletion binds no thread", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    expect(preview.targetCount).toBe(0);
+    const prepared = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, {
+        sessionId: "voice-1",
+        source: "desktop",
+      }),
+      "actor-1",
+    );
+    expect(prepared.operation.targets).toEqual([]);
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "opencode-1"))).toBe(false);
+    expect(ledger.operatorBindingOwner("opencode-1")).toBeUndefined();
+    ledger.finalizeDeletion(prepared.operation.deletionOperationId);
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "opencode-1"))).toBe(false);
+    ledger.close();
+  });
+
+  test("a thread created after a deletion preview invalidates the preview", () => {
+    const ledger = new Ledger(":memory:");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
+    const preview = ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    expect(ledger.bindOperatorThread(operatorBinding("voice-1", "opencode-1"))).toBe(true);
+    expect(() =>
+      ledger.prepareDeletion(
+        deletionCommand(epoch, preview.confirmationToken, {
+          sessionId: "voice-1",
+          source: "desktop",
+        }),
+        "actor-1",
+      ),
+    ).toThrow("Deletion thread target set changed");
+    ledger.close();
+  });
+
   test("fails Reset closed for stale identity and every durable outstanding action", () => {
     {
       const { ledger, epoch } = createVoiceLedger();
       expect(() =>
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           resetCommand(epoch, {
             sessionId: "voice-1",
             source: "desktop",
@@ -2527,7 +2721,8 @@ describe("SQLite ledger", () => {
       ).toThrow("Stale Reset generation");
       ledger.resumeSessionConnection("voice-1", "openai", "desktop");
       expect(() =>
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
           operatorBinding("voice-1", "opencode-2", 2, 2),
         ),
@@ -2547,7 +2742,8 @@ describe("SQLite ledger", () => {
         () => [accepted("work-accepted")],
       );
       expect(() =>
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
           operatorBinding("voice-1", "opencode-2", 2, 2),
         ),
@@ -2555,7 +2751,8 @@ describe("SQLite ledger", () => {
       ledger.claimTaskDispatch("work-command");
       ledger.recoverTaskDispatches();
       expect(() =>
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
           operatorBinding("voice-1", "opencode-2", 2, 2),
         ),
@@ -2570,7 +2767,8 @@ describe("SQLite ledger", () => {
         )
         .run("voice-1");
       expect(() =>
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
           operatorBinding("voice-1", "opencode-2", 2, 2),
         ),
@@ -2581,7 +2779,8 @@ describe("SQLite ledger", () => {
 
   test("blocks Reset through terminal callback delivery and operator settling", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
@@ -2616,7 +2815,7 @@ describe("SQLite ledger", () => {
     });
     const reset = resetCommand(epoch, { sessionId: "voice-1", source: "desktop" });
     expect(() =>
-      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
+      resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("outstanding delegation callback");
     expect(
       ledger.claimDelegationCallback(
@@ -2634,11 +2833,11 @@ describe("SQLite ledger", () => {
     );
     ledger.setOperatorSettling(true);
     expect(() =>
-      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
+      resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)),
     ).toThrow("operator is settling");
     ledger.setOperatorSettling(false);
     expect(
-      ledger.commitSessionReset(reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
+      resetBoundSession(ledger, reset, operatorBinding("voice-1", "opencode-2", 2, 2)).outcome.reset
         ?.threadGeneration,
     ).toBe(2);
     expect(() =>
@@ -2947,13 +3146,15 @@ describe("SQLite ledger", () => {
   test("freezes every superseded binding and resumes verified finalization after restart", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
       operatorBinding("voice-1", "opencode-g1"),
     );
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(epoch, { sessionId: "voice-1", source: "desktop" }),
       operatorBinding("voice-1", "opencode-g2", 2, 2),
     );
@@ -3017,7 +3218,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(30);
+    ).toBe(31);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -3034,7 +3235,8 @@ describe("SQLite ledger", () => {
 
   test("binds confirmation to actor, scope, snapshot, expiry, single use, and exact retries", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
@@ -3093,7 +3295,8 @@ describe("SQLite ledger", () => {
 
   test("preserves failed and indeterminate operations until every target verifies absent", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "voice-1",
       "openai",
       "desktop",
@@ -3131,7 +3334,8 @@ describe("SQLite ledger", () => {
 
   test("scopes Android delete-all snapshots and retries to the owning device", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "android-a-1",
       "openai",
       "android",
@@ -3139,7 +3343,8 @@ describe("SQLite ledger", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-a",
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "android-a-2",
       "openai",
       "android",
@@ -3147,7 +3352,8 @@ describe("SQLite ledger", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-a",
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "android-b",
       "openai",
       "android",
@@ -3155,7 +3361,8 @@ describe("SQLite ledger", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-b",
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "desktop",
       "openai",
       "desktop",
@@ -3255,7 +3462,8 @@ describe("SQLite ledger", () => {
 
   test("exposes and enforces outstanding-work blocking for an owning Android device", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "android-owned",
       "openai",
       "android",
@@ -3297,13 +3505,15 @@ describe("SQLite ledger", () => {
 
   test("delete-all freezes new sessions and reports content-free partial progress", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "voice-a",
       "openai",
       "desktop",
       operatorBinding("voice-a", "opencode-a"),
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "voice-b",
       "openai",
       "android",
@@ -3585,7 +3795,8 @@ describe("SQLite ledger", () => {
 
   test("persists one idempotent same-delegation steer without creating a task lifecycle", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3649,7 +3860,8 @@ describe("SQLite ledger", () => {
 
   test("fails closed for stale, mismatched, duplicate-provider, and terminal steering", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3710,7 +3922,8 @@ describe("SQLite ledger", () => {
 
   test("marks an in-flight steer indeterminate on recovery and refuses a second claim", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3750,7 +3963,8 @@ describe("SQLite ledger", () => {
   test("persists fenced owning-client deliveries and only local receipt state", () => {
     const path = databasePath();
     const ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3894,7 +4108,8 @@ describe("SQLite ledger", () => {
 
   test("rejects cross-owner, stale generation, context, connection, and invalid receipt fences", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3936,7 +4151,8 @@ describe("SQLite ledger", () => {
 
   test("bounds unacknowledged owning-client deliveries per connection", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -3961,7 +4177,8 @@ describe("SQLite ledger", () => {
 
   test("binds Android deliveries to the session's enrolled-device identity", () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "android-session",
       "gemini",
       "android",
@@ -4043,7 +4260,7 @@ describe("SQLite ledger", () => {
   test("migrates schema 21 sessions and materialized V2 settings to Base", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    ledger.startSessionConnection("legacy-persona", "openai", "desktop", {
+    startBoundSession(ledger, "legacy-persona", "openai", "desktop", {
       voiceSessionId: "legacy-persona",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -4102,7 +4319,8 @@ describe("SQLite ledger", () => {
     const bundled = loadBundledPersonas();
     const baseSettings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
     const ledger = new Ledger(path, baseSettings, bundled);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "hash-conflict",
       "openai",
       "desktop",
@@ -4132,7 +4350,8 @@ describe("SQLite ledger", () => {
     const path = databasePath();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
     const ledger = new Ledger(path, settings);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "legacy-hash-conflict",
       "openai",
       "desktop",
@@ -4157,7 +4376,8 @@ describe("SQLite ledger", () => {
       settings,
       new PersonaRegistry([legacyBaseV1Snapshot(), bundled.get("sky")]),
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "persona-old",
       "openai",
       "desktop",
@@ -4178,7 +4398,8 @@ describe("SQLite ledger", () => {
     ledger.close();
 
     ledger = new Ledger(path, settings, bundled);
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "persona-new",
       "openai",
       "desktop",
@@ -4206,7 +4427,8 @@ describe("SQLite ledger", () => {
   test("resumes and Resets a stored Sky revision 2 snapshot byte-identically", () => {
     const path = databasePath();
     let ledger = new Ledger(path);
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "sky-r2",
       "openai",
       "desktop",
@@ -4241,7 +4463,8 @@ describe("SQLite ledger", () => {
     ledger = new Ledger(path);
     expect(ledger.personaSnapshot("sky-r2")).toEqual(legacy);
     const resumedEpoch = ledger.resumeSessionConnection("sky-r2", "openai", "desktop");
-    ledger.commitSessionReset(
+    resetBoundSession(
+      ledger,
       resetCommand(resumedEpoch, {
         sessionId: "sky-r2",
         eventId: "sky-r2-reset-event",

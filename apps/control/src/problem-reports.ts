@@ -90,7 +90,7 @@ export class ProblemReports {
           context_start: session?.contextStartSequence ?? 0,
           through_sequence: session?.lastSequence ?? 0,
           operator_thread: session
-            ? this.ledger.operatorBinding(session.sessionId)!.opencodeSessionId
+            ? (this.ledger.operatorBinding(session.sessionId)?.opencodeSessionId ?? null)
             : null,
           captured_at: new Date().toISOString(),
           receipt_json: null,

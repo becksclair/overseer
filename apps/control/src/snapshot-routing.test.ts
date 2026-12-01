@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Ledger } from "./ledger.ts";
+import { startBoundSession } from "./test-support.ts";
 import { createControlService } from "./service.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 
@@ -136,7 +137,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
   test("visual turns marked ingestionPolicy:'exclude' never leak into subsequent TaskSteer transcript tails", () => {
     const ledger = new Ledger(":memory:");
     try {
-      const epoch = ledger.startSessionConnection("sess-canary", "openai", "desktop", {
+      const epoch = startBoundSession(ledger, "sess-canary", "openai", "desktop", {
         voiceSessionId: "sess-canary",
         threadGeneration: 1,
         contextEpoch: 1,
@@ -675,7 +676,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
     const ledger = new Ledger(":memory:");
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     try {
-      const epoch = ledger.startSessionConnection("sess-promo", "openai", "desktop", {
+      const epoch = startBoundSession(ledger, "sess-promo", "openai", "desktop", {
         voiceSessionId: "sess-promo",
         threadGeneration: 1,
         contextEpoch: 1,

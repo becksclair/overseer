@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
 import { Ledger, type EventDraft } from "./ledger.ts";
+import { startBoundSession } from "./test-support.ts";
 
 const roots: string[] = [];
 
@@ -16,7 +17,8 @@ function setup(threadId = "operator-1") {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
   const ledger = new Ledger(join(root, "ledger.sqlite"));
-  const epoch = ledger.startSessionConnection(
+  const epoch = startBoundSession(
+    ledger,
     "session-1",
     "openai",
     "desktop",

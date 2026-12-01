@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { startBoundSession } from "../apps/control/src/test-support.ts";
 import { createT3OperatorManager } from "../apps/control/src/t3-operator-manager.ts";
 import { installOperatorLearning } from "./operator-learning-install.ts";
 
@@ -129,7 +130,7 @@ test.skipIf(process.platform !== "darwin")(
     const database = join(directory, "daemon.sqlite");
     const ledger = new Ledger(database);
     try {
-      const connectionEpoch = ledger.startSessionConnection("voice", "openai", "desktop", {
+      const connectionEpoch = startBoundSession(ledger, "voice", "openai", "desktop", {
         voiceSessionId: "voice",
         threadGeneration: 1,
         contextEpoch: 1,

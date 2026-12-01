@@ -53,12 +53,12 @@ import {
   type DurableOperatorAction,
   type EventDraft,
   type OperatorBinding,
+  type OperatorGeneration,
   type TaskDispatch,
   type TaskDispatchState,
 } from "./ledger.ts";
 import {
   createControlService,
-  ResumeUnavailableError,
   type ControlServiceOptions,
   type PreparedSession,
   type SessionBootstrap,
@@ -369,15 +369,11 @@ function targetFromBinding(binding: OperatorBinding): OperatorTarget {
 }
 
 function bindingFromOperator(
-  voiceSessionId: string,
+  generation: OperatorGeneration,
   operator: OperatorContract,
-  threadGeneration = 1,
-  contextEpoch = 1,
 ): OperatorBinding {
   return {
-    voiceSessionId,
-    threadGeneration,
-    contextEpoch,
+    ...generation,
     opencodeSessionId: operator.target.threadId,
     directory: operator.target.projectId,
     agent: "t3",
@@ -640,8 +636,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let eventAbort: AbortController | undefined;
   let eventTask: Promise<void> | undefined;
   let recoveredOperatorEvents: AsyncIterable<OperatorEvent> | undefined;
+  // A recovered task whose session has no thread yet was never sent, so it has no run to replay.
   const subscriptionSessionId =
-    recoveredTask?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+    (recoveredTask && ledger.operatorBinding(recoveredTask.sessionId)
+      ? recoveredTask.sessionId
+      : undefined) ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
   // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
   // was never dispatched must not inherit the previous run's events.
   const resume = recoveredTask?.state === "active" || operatorSettling;
@@ -773,7 +772,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
-    const binding = ledger.operatorBinding(event.sessionId);
+    const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
     const activeGemini = geminiConnections.get(event.sessionId);
     const closedGemini =
@@ -948,99 +947,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
-    if (session.mode === "start") {
-      let operator: OperatorContract | undefined;
-      let binding: OperatorBinding | undefined;
-      try {
-        const settings = ledger.defaultSettings().settings;
-        operator = await options.operators.create(
-          session.sessionId,
-          1,
-          operatorModel(settings),
-          settings.operator.runtime_mode,
-        );
-        binding = bindingFromOperator(session.sessionId, operator);
-        const committedOperator = operator;
-        let committed = false;
-        return {
-          binding,
-          settings,
-          commit() {
-            sessionOperators.set(session.sessionId, committedOperator);
-            committed = true;
-          },
-          async rollback() {
-            if (!committed && ledger.operatorBindingOwner(binding!.opencodeSessionId) === undefined)
-              await options.operators.discard(committedOperator);
-          },
-        };
-      } catch (error) {
-        if (
-          operator &&
-          (!binding || ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
-        )
-          await options.operators.discard(operator).catch(() => undefined);
-        throw error;
-      }
+    // A session starts and resumes without T3; its thread is created on first use.
+    if (session.mode === "resume") {
+      const settings = ledger.sessionSettings(session.sessionId);
+      const persona = ledger.personaSnapshot(session.sessionId);
+      if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
+        throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
     }
-    const binding = ledger.operatorBinding(session.sessionId);
-    if (!binding) throw new Error(`Unknown session ${session.sessionId}`);
-    const settings = ledger.sessionSettings(session.sessionId);
-    const persona = ledger.personaSnapshot(session.sessionId);
-    if (settings.desired.persona_id !== persona.id || settings.applied.persona_id !== persona.id)
-      throw new Error(`Recorded settings and persona snapshot disagree for ${session.sessionId}`);
-    const operator = await options.operators
-      .bind(targetFromBinding(binding))
-      .catch((error: unknown) => {
-        if (operatorUnreachable(error))
-          throw new ResumeUnavailableError("The operator is temporarily unavailable", {
-            cause: error,
-          });
-        throw error;
-      });
-    return {
-      commit() {
-        sessionOperators.set(session.sessionId, operator);
-      },
-      rollback() {
-        /* Binding verification has no external side effect to roll back. */
-      },
-    };
+    return { commit() {}, rollback() {} };
   };
 
-  const prepareReset = async (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => {
-    const current = ledger.assertSessionResetAllowed(command);
-    const settings = ledger.sessionSettings(command.sessionId).desired;
-    const threadGeneration = current.threadGeneration + 1;
-    const contextEpoch = current.contextEpoch + 1;
-    const operator = await options.operators.create(
-      command.sessionId,
-      threadGeneration,
-      operatorModel(settings),
-      settings.operator.runtime_mode,
-    );
-    const binding = bindingFromOperator(
-      command.sessionId,
-      operator,
-      threadGeneration,
-      contextEpoch,
-    );
-    let committed = false;
-    return {
-      binding,
-      commit() {
-        sessionOperators.set(command.sessionId, operator);
-        snapshots.clear(command.sessionId);
-        clearVisualContext(command.sessionId);
-        openAiConnections.get(command.sessionId)?.screen?.finish();
-        bookmarks.clear(command.sessionId);
-        committed = true;
-      },
-      async rollback() {
-        if (!committed && ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
-          await options.operators.discard(operator);
-      },
-    };
+  /** A committed Reset leaves the superseded generation's in-process state behind. */
+  const afterReset = (sessionId: string) => {
+    snapshots.clear(sessionId);
+    clearVisualContext(sessionId);
+    openAiConnections.get(sessionId)?.screen?.finish();
+    bookmarks.clear(sessionId);
   };
 
   function startEventLoop(
@@ -1164,19 +1086,58 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       true,
     );
 
+  const creatingThreads = new Map<string, Promise<OperatorContract>>();
+
+  /**
+   * The one place a session's thread is created: on the first use of each generation, from the
+   * session's own settings, and recorded before anything is sent to it. Concurrent first uses of
+   * a generation share the creation.
+   */
+  const createThread = async (sessionId: string): Promise<OperatorContract> => {
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!generation) throw new Error(`Session ${sessionId} has no active operator binding`);
+    const key = `${sessionId}:${generation.threadGeneration}`;
+    const pending = creatingThreads.get(key);
+    if (pending) return pending;
+    const creation = (async () => {
+      const settings = ledger.sessionSettings(sessionId).desired;
+      const operator = await options.operators.create(
+        sessionId,
+        generation.threadGeneration,
+        operatorModel(settings),
+        settings.operator.runtime_mode,
+      );
+      const binding = bindingFromOperator(generation, operator);
+      if (!ledger.bindOperatorThread(binding)) {
+        // Deleted or Reset meanwhile. Creation is keyed by session and generation, so the
+        // thread may be one this generation already recorded.
+        if (ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined)
+          await options.operators.discard(operator).catch((error) => options.onError?.(error));
+        throw new Error(`Session ${sessionId} changed while its operator thread was created`);
+      }
+      sessionOperators.set(sessionId, operator);
+      return operator;
+    })().finally(() => creatingThreads.delete(key));
+    creatingThreads.set(key, creation);
+    return creation;
+  };
+
+  /** The session's thread, created on its first use. */
+  const sessionThread = async (sessionId: string): Promise<OperatorContract> => {
+    const binding = ledger.operatorBinding(sessionId);
+    if (!binding) return createThread(sessionId);
+    const cached = sessionOperators.get(sessionId);
+    if (cached?.target.threadId === binding.opencodeSessionId) return cached;
+    const operator = await options.operators.bind(targetFromBinding(binding));
+    sessionOperators.set(sessionId, operator);
+    return operator;
+  };
+
   const operatorForSession = async (sessionId: string): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
     if (recovery?.sessionId === sessionId) await recoverOperator();
-    const binding = ledger.operatorBinding(sessionId);
-    if (!binding) throw new Error(`Session ${sessionId} has no active operator binding`);
-    if (subscribedOperator?.target.threadId === binding.opencodeSessionId)
-      return subscribedOperator;
-    const cached = sessionOperators.get(sessionId);
-    const operator =
-      cached?.target.threadId === binding.opencodeSessionId
-        ? cached
-        : await options.operators.bind(targetFromBinding(binding));
-    if (cached !== operator) sessionOperators.set(sessionId, operator);
+    const operator = await sessionThread(sessionId);
+    if (subscribedOperator?.target.threadId === operator.target.threadId) return subscribedOperator;
     await stopEventLoop();
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
@@ -1786,7 +1747,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Drafts are deliberately acknowledged without entering the command ledger.
       // The owning client must independently render and arm the exact pending request.
       const result = { status: "draft_received" } as const;
-      const binding = ledger.operatorBinding(input.sessionId);
+      const binding = ledger.operatorGeneration(input.sessionId);
       const pending = active ? ledger.pendingTaskRequest(input.sessionId, active.taskId) : null;
       if (
         !active ||
@@ -2174,19 +2135,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       onSnapshotCleared: clearVisualContext,
       prepareSession,
-      prepareReset,
+      afterReset,
       executeDeletion,
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
-        const binding = ledger.operatorBinding(sessionId);
-        if (!binding || !options.operators.threadModel)
-          throw new Error("No configurable operator thread");
+        if (!options.operators.threadModel) throw new Error("No configurable operator thread");
         if (choice && active?.sessionId === sessionId)
           throw new Error("Wait for the operator to finish before changing models");
-        return options.operators.threadModel(binding.opencodeSessionId, choice);
+        const threadId =
+          ledger.operatorBinding(sessionId)?.opencodeSessionId ??
+          (await createThread(sessionId)).target.threadId;
+        return options.operators.threadModel(threadId, choice);
       },
       operatorCatalog: async (search) =>
         (await options.operators.catalog(search)).providers.map((provider) => ({
@@ -2226,7 +2188,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const owner = assertOwner();
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
-            const binding = ledger.operatorBinding(sessionId);
+            const binding = ledger.operatorGeneration(sessionId);
             if (!binding)
               throw new Error(`Voice session ${sessionId} has no active operator binding`);
             const snapshotRequest = {
@@ -2445,7 +2407,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (terminal) void deliverTerminalCallback(terminal);
             }
           }
-          const binding = ledger.operatorBinding(session.sessionId);
+          const binding = ledger.operatorGeneration(session.sessionId);
           if (!binding)
             throw new Error(`Voice session ${session.sessionId} has no active operator binding`);
           const snapshotRequest = {
@@ -3371,7 +3333,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!call.draft || call.draft.requestId.length === 0)
         throw new Error("Task draft is missing");
       const task = active;
-      const binding = ledger.operatorBinding(call.voiceSessionId);
+      const binding = ledger.operatorGeneration(call.voiceSessionId);
       if (!task || task.sessionId !== call.voiceSessionId || !binding)
         throw new Error("No matching active task for draft");
       const pending = ledger.pendingTaskRequest(call.voiceSessionId, task.taskId);
