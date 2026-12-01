@@ -76,7 +76,10 @@ async function operatorHealth(port: number, daemon: Bun.Subprocess) {
   }
 }
 
-/** Open a desktop voice session over the control socket and return its connection epoch. */
+/**
+ * Open a desktop voice session over the control socket and return its connection epoch once the
+ * daemon has recorded it ready. A resume replays the earlier SessionReady, flagged as a replay.
+ */
 async function openVoiceSession(
   port: number,
   token: string,
@@ -94,9 +97,17 @@ async function openVoiceSession(
       socket.addEventListener("open", () =>
         socket.send(JSON.stringify({ ...bootstrap, provider: "openai", owner: "desktop" })),
       );
+      let epoch = 0;
       socket.addEventListener("message", (event) => {
         const message = JSON.parse(String(event.data));
-        if (message.type === "session") resolveSession(message.connectionEpoch);
+        if (message.type === "session") epoch = message.connectionEpoch;
+        if (
+          message.type === "event" &&
+          !message.replay &&
+          message.event.type === "SessionReady" &&
+          message.event.connectionEpoch === epoch
+        )
+          resolveSession(epoch);
         if (message.type === "error")
           reject(new Error(`${bootstrap.type} was refused: ${message.error.message}`));
       });
