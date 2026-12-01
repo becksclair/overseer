@@ -27,6 +27,7 @@ import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import type { OperatorAvailability } from "@overseer/t3-operator";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
@@ -136,6 +137,8 @@ export type ControlServiceOptions = {
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
   launchProblemReport?: LaunchReport;
+  /** Cached operator connection state for `/health`; reading it never connects. */
+  operatorAvailability?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
   /** Live operator model catalog for the settings capabilities response. */
@@ -670,7 +673,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     port: options.port ?? 0,
     fetch: async (request, bunServer) => {
       const url = new URL(request.url);
-      if (url.pathname === "/health" && request.method === "GET") return json({ ok: true });
+      if (url.pathname === "/health" && request.method === "GET") {
+        const operator = options.operatorAvailability?.();
+        return json({ ok: true, ...(operator ? { operator } : {}) });
+      }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)
           return errorResponse("unavailable", "Android enrollment is unavailable", 503);

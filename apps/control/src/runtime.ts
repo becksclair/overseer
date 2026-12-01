@@ -30,7 +30,13 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/t3-operator";
-import { idleAbortEventId, localMediaLinks, T3McpError } from "@overseer/t3-operator";
+import {
+  idleAbortEventId,
+  localMediaLinks,
+  OperatorUnavailableError,
+  T3CredentialError,
+  T3McpError,
+} from "@overseer/t3-operator";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
@@ -505,6 +511,18 @@ function spokenFailureReason(message: string): string {
   return message.trim().slice(0, 300);
 }
 
+/** T3 Code is down, or will not accept Overseer's credential right now. Nothing was sent. */
+function operatorUnreachable(error: unknown): boolean {
+  if (error instanceof OperatorUnavailableError || error instanceof T3CredentialError) return true;
+  return (
+    error instanceof T3McpError &&
+    (error.kind === "ambiguous" ||
+      error.code === "unreachable" ||
+      error.code === "session_expired" ||
+      error.code === "unauthorized")
+  );
+}
+
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   return result.kind === "indeterminate"
     ? "Operator dispatch is indeterminate and requires reconciliation"
@@ -958,12 +976,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const operator = await options.operators
       .bind(targetFromBinding(binding))
       .catch((error: unknown) => {
-        if (
-          error instanceof T3McpError &&
-          (error.kind === "ambiguous" ||
-            error.code === "unreachable" ||
-            error.code === "session_expired")
-        )
+        if (operatorUnreachable(error))
           throw new ResumeUnavailableError("The operator is temporarily unavailable", {
             cause: error,
           });
@@ -2096,6 +2109,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       executeDeletion,
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
+      operatorAvailability: () => options.operators.availability?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         const binding = ledger.operatorBinding(sessionId);
@@ -2945,7 +2959,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     prompt: string,
     kind: QuietWorkKind,
   ): Promise<{ completed: boolean; brief?: string }> => {
-    if (!options.openAiRealtime?.addBackground || options.backgroundChecksEnabled === false)
+    // Look-ups wait for T3 Code: while it is down they neither connect nor report errors.
+    if (
+      !options.openAiRealtime?.addBackground ||
+      options.backgroundChecksEnabled === false ||
+      (options.operators.availability?.().status ?? "available") !== "available"
+    )
       return { completed: false };
     const lane = quietLanes.get(call.voiceSessionId) ?? { count: 0, briefs: [] };
     quietLanes.set(call.voiceSessionId, lane);
@@ -3041,7 +3060,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!trimmed || /^nothing relevant\.?$/iu.test(trimmed)) return { completed: true };
       return { completed: true, brief: trimmed };
     } catch (error) {
-      options.onError?.(error);
+      if (!operatorUnreachable(error)) options.onError?.(error);
       return { completed: false };
     } finally {
       clearTimeout(timer);

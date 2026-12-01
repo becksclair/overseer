@@ -12,109 +12,115 @@ function freePort(): number {
   return port;
 }
 
-function startDaemon(environment: Record<string, string>) {
+/** Run the real CLI with only the test's T3 settings, never the developer's live ones. */
+async function serveDaemon(environment: Record<string, string>) {
   const directory = mkdtempSync(join(tmpdir(), "overseerd-startup-"));
-  // The daemon must reach only the test's T3 settings, never the developer's live ones.
   const inherited: Record<string, string | undefined> = { ...process.env };
   delete inherited.OVERSEER_T3_ORIGIN;
   delete inherited.OVERSEER_T3_PROJECT_ID;
-  const env = {
-    ...inherited,
-    HOME: directory,
-    OVERSEER_PROJECT_DIR: directory,
-    OVERSEER_PORT: String(freePort()),
-    OVERSEER_DATABASE: join(directory, "ledger.sqlite"),
-    OVERSEER_T3_WORKSPACE: join(directory, "operator"),
-    ...environment,
-  };
+  const port = freePort();
+  const child = Bun.spawn(["bun", entrypoint], {
+    // A temporary cwd keeps Bun from loading the repository's .env into the daemon.
+    cwd: directory,
+    env: {
+      ...inherited,
+      HOME: directory,
+      OPENAI_API_KEY: "local-test-key",
+      OVERSEER_PROJECT_DIR: directory,
+      OVERSEER_PORT: String(port),
+      OVERSEER_DATABASE: join(directory, "ledger.sqlite"),
+      OVERSEER_T3_WORKSPACE: join(directory, "operator"),
+      ...environment,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stderr = new Response(child.stderr).text();
   try {
-    const result = Bun.spawnSync(["bun", entrypoint], {
-      // A temporary cwd keeps Bun from loading the repository's .env into the daemon.
-      cwd: directory,
-      env,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    return { exitCode: result.exitCode, stderr: result.stderr.toString() };
+    const health = async () => {
+      for (const deadline = Date.now() + 10_000; Date.now() < deadline; await Bun.sleep(20)) {
+        const body = await fetch(`http://127.0.0.1:${port}/health`).then(
+          (response) => (response.ok ? response.json() : undefined),
+          () => undefined,
+        );
+        if (body && body.operator?.status !== "connecting") return body;
+      }
+      throw new Error("overseerd did not report its operator state");
+    };
+    const body = await health();
+    child.kill("SIGTERM");
+    return { body, exitCode: await child.exited, stderr: await stderr };
   } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-describe("overseerd startup", () => {
-  test("explains a missing T3 credential and how to fix it, without a stack trace", () => {
-    const { exitCode, stderr } = startDaemon({
+function credentialFile(contents: string) {
+  const directory = mkdtempSync(join(tmpdir(), "overseerd-credential-"));
+  const path = join(directory, "t3.json");
+  writeFileSync(path, contents);
+  return { path, [Symbol.dispose]: () => rmSync(directory, { recursive: true, force: true }) };
+}
+
+const unreachableCredential = JSON.stringify({
+  origin: "http://127.0.0.1:1",
+  clientId: "client",
+  accessToken: "token",
+  expiresAt: Date.now() + 60_000,
+});
+
+// Each case boots one or two real daemons, which can outlast the default 5 s on a cold runner.
+describe("overseerd startup without T3 Code", () => {
+  test("serves with a missing credential and says how to fix it, without a stack trace", async () => {
+    const { body, exitCode, stderr } = await serveDaemon({
       OVERSEER_T3_CREDENTIAL: join(tmpdir(), `missing-${crypto.randomUUID()}.json`),
     });
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("overseerd could not start: No T3 Code credential at");
+    expect(body).toEqual({
+      ok: true,
+      operator: { status: "unavailable", reason: "credential-missing" },
+    });
+    expect(stderr).toContain("T3 Code is unavailable; overseerd will connect when it is needed.");
+    expect(stderr).toContain("No T3 Code credential at");
     expect(stderr).toContain("Run `bun run t3:sign-in`");
     expect(stderr).not.toContain("    at ");
-  });
+    expect(exitCode).toBe(0);
+  }, 30_000);
 
-  test("explains a malformed T3 credential, including valid JSON of the wrong shape", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "overseerd-credential-"));
-    try {
-      for (const contents of ["{", "null"]) {
-        const credential = join(directory, "t3.json");
-        await Bun.write(credential, contents);
-        const { exitCode, stderr } = startDaemon({ OVERSEER_T3_CREDENTIAL: credential });
-        expect(exitCode).toBe(1);
-        expect(stderr).toContain(`The T3 Code credential at ${credential} is malformed.`);
-        expect(stderr).not.toContain("    at ");
-      }
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+  test("serves with a malformed credential, including valid JSON of the wrong shape", async () => {
+    for (const contents of ["{", "null"]) {
+      using credential = credentialFile(contents);
+      const { body, stderr } = await serveDaemon({ OVERSEER_T3_CREDENTIAL: credential.path });
+      expect(body.operator).toEqual({ status: "unavailable", reason: "credential-invalid" });
+      expect(stderr).toContain(`The T3 Code credential at ${credential.path} is malformed.`);
     }
-  });
+  }, 30_000);
 
-  test("explains an unreachable T3 server and how to fix it", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "overseerd-credential-"));
-    try {
-      const credential = join(directory, "t3.json");
-      await Bun.write(
-        credential,
-        JSON.stringify({
-          origin: "http://127.0.0.1:1",
-          clientId: "client",
-          accessToken: "token",
-          expiresAt: Date.now() + 60_000,
-        }),
-      );
-      const { exitCode, stderr } = startDaemon({ OVERSEER_T3_CREDENTIAL: credential });
-      expect(exitCode).toBe(1);
+  test("serves while T3 is unreachable, with or without a configured project", async () => {
+    for (const project of [{}, { OVERSEER_T3_PROJECT_ID: "project-1" }] as Record<
+      string,
+      string
+    >[]) {
+      using credential = credentialFile(unreachableCredential);
+      const { body, exitCode, stderr } = await serveDaemon({
+        OVERSEER_T3_CREDENTIAL: credential.path,
+        ...project,
+      });
+      expect(body.operator).toEqual({ status: "unavailable", reason: "unreachable" });
       expect(stderr).toContain("T3 Code is not reachable at http://127.0.0.1:1");
       expect(stderr).toContain("Start T3 Code");
-      expect(stderr).not.toContain("    at ");
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
+      expect(exitCode).toBe(0);
     }
-  });
-
-  test("checks T3 at startup even with a configured project", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "overseerd-credential-"));
-    try {
-      const credential = join(directory, "t3.json");
-      await Bun.write(
-        credential,
-        JSON.stringify({
-          origin: "http://127.0.0.1:1",
-          clientId: "client",
-          accessToken: "token",
-          expiresAt: Date.now() + 60_000,
-        }),
-      );
-      const { exitCode, stderr } = startDaemon({
-        OVERSEER_T3_CREDENTIAL: credential,
-        OVERSEER_T3_PROJECT_ID: "project-1",
-      });
-      expect(exitCode).toBe(1);
-      expect(stderr).toContain("T3 Code is not reachable at http://127.0.0.1:1");
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+  }, 30_000);
 });
+
+const operatorStatus = async (port: number) =>
+  (
+    (await (await fetch(`http://127.0.0.1:${port}/health`)).json()) as {
+      operator: { status: string };
+    }
+  ).operator.status;
 
 /** Run the real CLI with its own home, ledger, operator workspace, and local T3 stand-in. */
 function daemonFixture() {
@@ -207,6 +213,8 @@ describe("overseerd listener ownership", () => {
         expect(new TextDecoder().decode(first.value)).toContain(
           `overseerd listening on 127.0.0.1:${fixture.port}`,
         );
+        // The owner connects to T3 after it starts serving; count its requests once it has.
+        while ((await operatorStatus(fixture.port)) !== "available") await Bun.sleep(20);
         const requests = fixture.requests;
         const otherProject = join(fixture.home, "competing-project");
         const contender = fixture.spawn(!desktopOwned, { OVERSEER_PROJECT_DIR: otherProject });
@@ -254,7 +262,7 @@ describe("overseerd listener ownership", () => {
     });
   }
 
-  test("desktop parent EOF while waiting for T3 releases the bound port", async () => {
+  test("serves while T3 hangs, and desktop parent EOF still releases the bound port", async () => {
     const fixture = daemonFixture();
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -265,10 +273,16 @@ describe("overseerd listener ownership", () => {
       });
       const child = fixture.spawn(true);
       await started.promise;
-      expect((await fetch(`http://127.0.0.1:${fixture.port}/health`)).status).toBe(503);
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+        "overseerd listening",
+      );
+      expect(await (await fetch(`http://127.0.0.1:${fixture.port}/health`)).json()).toEqual({
+        ok: true,
+        operator: { status: "connecting" },
+      });
       child.stdin.end();
       expect(await child.exited).toBe(0);
-      expect(await new Response(child.stdout).text()).not.toContain("overseerd listening");
       const next = Bun.serve({
         hostname: "127.0.0.1",
         port: fixture.port,

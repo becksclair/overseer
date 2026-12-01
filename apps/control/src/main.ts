@@ -20,11 +20,10 @@ import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
-import { createT3OperatorManager } from "./t3-operator-manager.ts";
+import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
-import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -132,7 +131,7 @@ async function startDaemon(
   macAppOwned: boolean,
 ) {
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
-  const operators = await createT3OperatorManager({
+  const operators = new LazyT3OperatorManager({
     credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
     origin: process.env.OVERSEER_T3_ORIGIN,
     projectId: process.env.OVERSEER_T3_PROJECT_ID,
@@ -140,6 +139,14 @@ async function startDaemon(
     onError: (error) =>
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
+  // Voice and control serve without T3 Code; the operator connects on first use once it returns.
+  operators
+    .connect()
+    .catch((error: unknown) =>
+      console.error(
+        `T3 Code is unavailable; overseerd will connect when it is needed. ${errorMessage((error as Error).cause)}`,
+      ),
+    );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
   // The gateway and the runtime need each other; the runtime is bound once it exists.
@@ -311,14 +318,7 @@ async function startDaemon(
 
 if (import.meta.main)
   await main().catch((error: unknown) => {
-    if (
-      !(
-        error instanceof StartupError ||
-        error instanceof T3CredentialError ||
-        error instanceof T3McpError
-      )
-    )
-      throw error;
+    if (!(error instanceof StartupError)) throw error;
     console.error(`overseerd could not start: ${error.message}`);
     process.exit(1);
   });

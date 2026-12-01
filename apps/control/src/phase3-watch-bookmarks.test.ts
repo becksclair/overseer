@@ -29,7 +29,6 @@ function mkOperator(threadId: string): OperatorContract {
 function createFakeOperators(inspector?: T3ReadOnlyInspector): OperatorManagerContract {
   let seq = 0;
   return {
-    projectId: "proj-1",
     create: async () => mkOperator(`thread-${++seq}`),
     bind: async (target) => mkOperator(target.threadId),
     discard: async () => {},

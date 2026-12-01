@@ -48,7 +48,6 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       readPendingQuestion: async () => ({}),
     };
     const operators: OperatorManagerContract = {
-      projectId: "proj-1",
       create: async () => fakeOperator,
       bind: async () => fakeOperator,
       deleteTarget: async (target) => ({ kind: "verified-absent", target }),
@@ -242,7 +241,6 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       },
     };
     const operators: OperatorManagerContract = {
-      projectId: "proj-1",
       create: async () => indeterminateOperator,
       bind: async () => indeterminateOperator,
       deleteTarget: async (target) => ({ kind: "verified-absent", target }),
