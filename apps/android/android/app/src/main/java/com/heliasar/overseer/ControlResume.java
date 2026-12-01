@@ -64,10 +64,6 @@ final class ControlResume {
             voiceCallId != null && voiceCallId.equals(serviceId);
     }
 
-    boolean acceptsBootstrapRetry(String code) {
-        return established && "resume_unavailable".equals(code);
-    }
-
     long nextDelayMillis() {
         long ceiling = Math.min(30_000L, 500L << Math.min(attempts, 6));
         attempts = Math.min(attempts + 1, 6);

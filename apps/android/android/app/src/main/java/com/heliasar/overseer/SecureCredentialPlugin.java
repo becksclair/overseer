@@ -1263,7 +1263,6 @@ public class SecureCredentialPlugin extends Plugin {
             else if (wrist != null && wrist.session().equals(target.sessionId)) bootstrap.put("voiceCallId", wrist.call());
             else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
             WebSocket opened = Clients.CONTROL.newWebSocket(controlRequest, new WebSocketListener() {
-                private boolean retryingBootstrap;
                 private boolean refused;
 
                 @Override public void onOpen(@NonNull WebSocket socket, @NonNull Response response) {
@@ -1319,13 +1318,6 @@ public class SecureCredentialPlugin extends Plugin {
                                     }
                                 }
                             } else if ("error".equals(type) && !target.ready) {
-                                JSONObject error = value.optJSONObject("error");
-                                if (target.acceptsBootstrapRetry(error == null ? null : error.optString("code"))) {
-                                    // Retry this handshake without terminating pending work in the renderer.
-                                    retryingBootstrap = true;
-                                    socket.cancel();
-                                    return;
-                                }
                                 target.established = false;
                                 refused = true;
                                 socket.close(1008, "Session refused");
@@ -1357,13 +1349,11 @@ public class SecureCredentialPlugin extends Plugin {
                         if (pending != null) pending.reject("Control handshake failed", "CONTROL_UNAVAILABLE",
                             new IOException("Control handshake failed", error));
                         retryable = retryable && !refused;
-                        if (!retryingBootstrap || !retryable) {
-                            JSObject status = new JSObject();
-                            status.put("state", state);
-                            status.put("code", code);
-                            status.put("terminal", !retryable);
-                            notifyListeners("controlStatus", status);
-                        }
+                        JSObject status = new JSObject();
+                        status.put("state", state);
+                        status.put("code", code);
+                        status.put("terminal", !retryable);
+                        notifyListeners("controlStatus", status);
                         if (retryable) scheduleResume(false);
                         else {
                             resume = null;
