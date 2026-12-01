@@ -1,0 +1,197 @@
+# Overseer Harness Migration Roadmap
+
+This roadmap defines the phased transition of `overseerd` from a T3-coupled voice wrapper into an independent, general-purpose personal bot runtime—while preserving T3 Code as Overseer's coding arm and keeping every stage independently shippable and verifiable.
+
+## Release order
+
+Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The stage exit checks below track implementation readiness.
+
+1. Establish deterministic cloud CI, then make voice and control available while T3 is offline. Add the offline startup assertion when the decoupling lands.
+2. Ship a local one-shot reminder. The daemon owns the clock, the reminder and its acknowledgement. Remote desktop mode and the learning routine ship independently after their prerequisites.
+3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
+4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
+
+## Governing ADRs and Evidence
+
+- [ADR 0001: Owned Brain Substrate on Pi, Bun Native Primitives, and Zod](../adr/0001-owned-brain-on-pi-and-bun.md)
+- [ADR 0002: Provider-Agnostic Model Routing, Tandems, and Fail-Closed Auth](../adr/0002-model-routing-and-fail-closed-auth.md)
+- [ADR 0003: Unified Tool Plane, Approvals, Fencing, Hooks, and Portable Plugins](../adr/0003-tool-plane-mcp-and-portable-plugins.md)
+- [ADR 0004: Durable Bot Clock, Routines, Watch Rules, and Desktop/Remote Topology](../adr/0004-durable-routines-and-daemon-topology.md)
+- [Minimal Agent Harness, Spike 0](../spikes/minimal-agent-harness-2026-11-29.md) (merged in PR `#65`)
+
+## Target Architecture at a Glance
+
+```mermaid
+flowchart LR
+    U["User"]
+    D["macOS Desktop<br/>(close-to-tray / remote toggle)"]
+    A["Android / Wear<br/>(Tailnet)"]
+    V["GPT-Live-1.1 / Gemini Live<br/>(direct media, API key)"]
+
+    subgraph OVR["overseerd (Bun 1.4.5+ compiled binary)"]
+        C["Control, Auth, Ledger<br/>(Zod-validated boundaries)"]
+        S["Bot Clock & Watch Rules<br/>(bun:sqlite + Bun.cron)"]
+        B["Owned Brain & Typed Subagents<br/>(@overseer/brain-operator on Pi)"]
+        R["Decisions Router &<br/>Taint Auto-Approve Gate"]
+        TP["Tool, Hook & Plugin Plane<br/>(lazy MCP + ~/.agents & ~/.overseer)"]
+    end
+
+    OAI["OpenAI Subscription<br/>(openai-codex, SSE/WS)"]
+    OL["Ollama Cloud<br/>(direct HTTPS endpoint)"]
+    CL["Claude<br/>(API credits / claude -p)"]
+    HM["Hindsight Memory<br/>(MCP + daemon capture)"]
+    OS["OS & Personal Tools<br/>(sky-cua, browser MCP, Google App)"]
+    T3["T3 Code<br/>(lazy WorkerLane for coding)"]
+
+    U <--> D
+    U <--> A
+    D ==> V
+    A ==> V
+    D <--> C
+    A <--> C
+    V <--> C
+    C <--> B
+    S --> B
+    B <--> R
+    B --> OAI
+    B --> OL
+    B --> CL
+    B <--> TP
+    TP <--> HM
+    TP <--> OS
+    TP -.->|"lazy, optional"| T3
+```
+
+---
+
+## Completed Foundation & Short Pre-Stage-3 Investigations
+
+### Spike 0 — Substrate & Packaging Gate (Complete, PR `#65`)
+
+- Proved `@earendil-works/pi-agent-core@1.6.0` + `@earendil-works/pi-ai@1.6.0` under Bun `1.4.5`, TypeScript `7.0.2`, and `scripts/build-mac-app.ts`'s `bun build --compile` flags (+1.5 MiB binary delta, 0.2 s compile).
+- Caught and resolved the compiled-binary OAuth failure (`registerBunOAuthFlows()` required at startup).
+- Proved `openai-codex` prompt purity (`store: false`, zero injected instructions), signed reasoning replay across restarts, abort-then-continue, fail-closed auth, and 10/10 tool-calling reliability on Ollama `:cloud` models (`gpt-oss:120b-cloud` at 0.72 s median TTFT, `glm-5.3:cloud` at 0.74 s).
+
+### Pre-Stage-3 Technical Findings (Verified) & Remaining Live Checks
+
+1. **Responses WebSocket transport (Verified in Pi `1.6.0`):** `openai-codex` already ships full WebSocket support (`wss://chatgpt.com/backend-api/codex/responses`), connection pooling (5 min idle / 45 min max age), and `previous_response_id` delta continuation on `transport: "auto"` with zero extra deps (plain `openai` `/v1/responses` is SSE-only). Remaining live gate: one compiled-binary WebSocket turn + multi-turn tool call confirming `connectionsReused >= 1`, `deltaRequests >= 1`, and `cleanupSessionResources(sessionId)` teardown.
+2. **Claude & Direct Ollama Cloud HTTPS (Verified in Pi `1.6.0` & live `/v1/models`):**
+   - Direct Ollama Cloud lives at `https://ollama.com/v1` with Bearer `OLLAMA_API_KEY` and bare model slugs (`glm-5.3`, `deepseek-v4.1-flash`, `gpt-oss:120b` — no `:cloud` suffix). Remaining live check: latency/tool benchmark comparing `glm-5.3` (`low`) vs. `deepseek-v4.1-flash` (`none`/`low`) for `quietPrep`/routines.
+   - Claude has two candidate routes. Validate direct API credentials and prove the CLI worker's tool, hook and credential boundaries before enabling either route. See ADR 0002.
+3. **T3 scheduled task runner study (Complete):** Extracted `forkParked` startup recovery, CAS edit/run-state separation, `DueHint` idle cache, dual overlap locking, stable `created_at DESC, id ASC` ordering, `clientRequestId` idempotency, and bucketed retention + coalescing windows into ADR 0004.
+
+---
+
+## Stage 1 — Pure Decoupling (Zero Pi Dependency)
+
+**Objective:** Remove T3 Code as a startup and architectural dependency of `overseerd` without changing the active operator behavior yet.
+
+### Deliverables
+
+1. **Set up Cloud CI (`.github/workflows/ci.yml`):** Stand up GitHub Actions CI pinned to Bun `1.4.5` running on every PR and push to `main`—with Java available for the verifier’s checksum-pinned TLC jar, executing `bun run check` (`format:check`, `lint`, `typecheck`, tests), `bun run verify:task-dispatch`, and a macOS compiled-binary (`bun build --compile`) offline-startup smoke job so every stage of the migration is continuously verified in the cloud.
+2. **Extract `@overseer/operator-contract`:** Move neutral operator interfaces (`OperatorContract`, `OperatorManagerContract`, `OperatorAction`, `OperatorEvent`, `OperatorTarget`, `OperatorAssetSource`, display types) out of `@overseer/t3-operator`, backed by Zod schemas where boundaries cross processes or configs. Keep `@overseer/t3-operator` strictly as the T3 adapter implementation.
+3. **Eliminate the T3 boot gate:** Refactor `apps/control/src/main.ts` and `apps/control/src/t3-operator-manager.ts` so `overseerd` starts cleanly when T3 Code is offline or its 30-day token is expired/missing. Surface T3 availability as a structured health/capability state and connect lazily on demand. Offer to queue coding requests while T3 is offline. Only dispatch on reconnect if the user accepted the offer.
+4. **Align repository documentation:** Keep `README.md` and `docs/architecture/` synchronized with the accepted ADRs.
+
+### Exit Gate (Proof Bar)
+
+- GitHub Actions CI (`.github/workflows/ci.yml`) is green on PR and `main`, including the macOS compiled-binary offline-startup smoke test.
+- Stop T3 Code (or remove/expire `~/.overseer/t3-mcp-client.json`), start `overseerd` in both dev and compiled-binary modes, and verify `/health`, control WebSocket, and voice startup succeed with T3 reported unavailable.
+- Restore T3 Code without restarting `overseerd` and verify a delegated task connects lazily and completes.
+- Repeat recovery with an existing active or settling task. When T3 returns, reconcile the original handoff and verify the worker received the task at most once.
+- Existing `bun run check` and `bun run verify:task-dispatch` remain green.
+
+---
+
+## Stage 2 — Durable Bot Clock, Routines, Watch Rules & Daemon Topology
+
+**Objective:** Give `overseerd` its own reliable clock, persistent event-watch state, and desktop tray / remote daemon topology—completely independent of T3 Code.
+
+### Deliverables
+
+1. **Dedicated SQLite scheduler & watch-rule modules (same DB file, outside `ledger.ts`):**
+   - Implement `routines`, `routine_runs`, `watch_rules`, and `watch_events` using `bun:sqlite`, `Bun.cron.parse`, and Zod-validated routine schemas in separate modules—do not expand `apps/control/src/ledger.ts`.
+   - Enforce atomic claim + `next_due_at` advance with unique `(routine_id, occurrence_key)` keys, IANA timezones, and explicit `missed_run_policy` (`coalesce`, `skip`, `run_once`).
+   - Persist `WatchRulesBroker` rules, `seenEventIds` deduplication, and unread queues across restarts.
+2. **Ship a daemon-native reminder first.** Prove that the clock can deliver a reminder across restart with T3 offline. Move the daily `kate-learn` routine after its evidence reader and skill writer can run independently. Keep one scheduler active for that routine at cutover.
+3. **Separate follow-up for remote desktop control:**
+   - The desktop already hides its window on close. Verify the bundled daemon keeps delivering reminders while hidden and stops on full Quit.
+   - After the local reminder gate, add a **Local bundled vs. Remote `overseerd` URL + token** setting in desktop preferences so the same compact app can drive a headless always-on `overseerd` host.
+
+### Exit Gate (Proof Bar)
+
+- **Cutover test:** Shut T3 Code down completely, start Overseer, create a one-shot reminder by voice or API, stop the daemon before it is due, and restart it after the due time. Verify one shared overdue item with its original due time. Reconnecting a client must show the same item. Acknowledging it on one client must clear it on the others.
+- Confirm `WatchRulesBroker` rules and dedup state survive a daemon restart without re-emitting delivered alerts.
+
+---
+
+## Stage 3 — Owned Brain + Parallel Tool/Plugin Plane + A/B Switch
+
+**Objective:** Stand up Overseer's owned general-purpose brain alongside the T3 operator so both can be compared head-to-head on latency, reliability, and feel—**with a complete first-class tool, memory, approval, and fencing plane built in parallel** so the first opt-in session can complete a useful task. The first trial gate below precedes completion of both tracks.
+
+### Stage 3 Pre-Flight Gate — Pi WebSocket Foundation Hardening
+
+Before building `@overseer/brain-operator` on top of Pi `1.6.0`, resolve all three Pi WebSocket gotchas cleanly upfront (via Bun `patchedDependencies` / upstream PR plus wrapper lifecycle enforcement) so the new brain starts on a solid foundation:
+
+1. **Session teardown & idle timer hygiene:** Enforce `cleanupSessionResources(sessionId)` on session close/shutdown and unref/clean pooled idle timers so shutdown never hangs.
+2. **Recoverable SSE fallback:** Replace Pi's permanent per-session `websocketSseFallbackSessions` pin with bounded backoff/reset + debug stats telemetry.
+3. **Upgrade header and compiled WebSocket check:** Capture the expected upgrade header and verify its value on the wire before changing Pi. Prove live + CI-mocked compiled-binary WebSocket turns (`connectionsReused >= 1`, `deltaRequests >= 1`, clean abort).
+
+The first opt-in trial uses the proven SSE route. Enable WebSocket after the compiled upgrade, reuse, recovery and teardown checks pass.
+
+### Parallel Track A — Brain Runtime & Routing (`@overseer/brain-operator`)
+
+1. Wrap pinned `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` inside `@overseer/brain-operator` implementing `@overseer/operator-contract`.
+2. **Base prompt & typed subagents:** Adapt `grok-bot.md` alongside Kate's persona; implement typed subagents (`executor`, `computerUse`, `quietPrep`, `coding`/T3) backed by one Zod-validated config file mapping subagent types and `(provider, model, effort)` tandems.
+3. **Provider-agnostic routing & failover:**
+   - Wire `Decisions`-based adaptive tandem selection (once per task/subagent dispatch).
+   - Support OpenAI (`openai-codex`, SSE or verified WebSocket), direct Ollama Cloud HTTPS endpoint (`glm-5.3` / `deepseek-v4.1-flash`), and Claude (API credits / `claude -p`).
+   - Enforce fail-closed auth by default (`Models.getAuth()` pre-flight, `registerBunOAuthFlows()` at startup, owner-only `0600` credential store) with optional configurable `fallbackTandem` under ADR 0002. With no fallback configured, report the failure. With a configured fallback, resume only before an effect or from a reconciled receipt. An uncertain effect pauses the run.
+4. **Durable transcript & A/B switch:**
+   - Dedicated `brain_transcripts` SQLite module (same DB file, outside `ledger.ts`) persisting `agent.state.messages` + `thinkingSignature` + `responseId`.
+   - Mid-tool cancellation mapped to abort + re-prompt; queued `steer()` for post-tool-batch updates.
+   - Wire `OVERSEER_OPERATOR_DRIVER=brain|t3` (and runtime setting) for new session generations. Persist the selected driver and its opaque target. Resume active generations on their original driver.
+   - Fold a compiled-binary OAuth + brain smoke gate into the macOS build/release verification path.
+
+### Parallel Track B — Tool Plane, Approvals, Fencing, Hooks & Portable Plugins
+
+1. **Hindsight MCP + daemon capture:** Connect `overseerd` directly to Hindsight for memory recall/retention and wire daemon-side conversation capture so memory keeps accumulating in `brain` mode.
+2. **Native & self-control tools:** Expose existing daemon capabilities (display assets, phone actions/bookmarks, weather) plus internal self-control/introspection tools (routines, skills, config, daemon health).
+3. **Lazy T3 `WorkerLane`:** Expose `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel`, and a temporary read-only `codex_lookup` bridge (until Stage 4 migrates remaining connectors). Strip Overseer and recursive T3 MCP servers from delegated worker threads.
+4. **Portable Plugin & Hook Loader:** Discover plugins from `~/.agents/plugins` and `~/.overseer/plugins` (`plugin.json`, `.cursor-plugin/plugin.json`, `.codex-plugin/plugin.json`) using `Bun.Glob` / `Bun.YAML` / Zod; wire `skills/*/SKILL.md`, lazy-connected `mcp.json`/`.mcp.json` (stdio + Streamable HTTP), `commands/`, opt-in `rules/`, and configurable lifecycle hooks (user scripts + opt-in plugin hooks).
+5. **Two-Card Approval UX & 3-Layer Injection Defense:**
+   - Implement native **Draft Card** (outbound comms) and **Action Approval Card** (`os-control` / destructive ops) across Desktop and Android. The first release supports one-use confirmation of the exact displayed action or draft.
+   - Apply daemon policy before classification. A classifier may require confirmation for an eligible action. It cannot grant a denied action or waive one-use consent. On voice-only calls, use the exact-draft readback and fresh confirmation in ADR 0003.
+   - Ship the automated **sandboxed prompt-injection test suite** (~15 realistic attacks).
+
+### Exit Gate (Proof Bar)
+
+- **First opt-in gate:** Complete a real read-only lookup, one approved effect, Hindsight recall and a terminal callback to a live voice session. Keep T3 as the default until the user reviews trial results.
+- **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
+- **Security & injection gate:** Automated ~15-attack sandboxed prompt-injection test suite passes (fencing + structural gate + taint Decisions gate).
+- **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh check, Ollama Cloud routine turn, and Hindsight MCP connection from a clean temp directory.
+
+---
+
+## Stage 4 — Full Personal Bot Surface & Connector Independence
+
+**Objective:** Make Overseer a full personal operating assistant and retire the temporary Codex lookup bridge where owned MCP connectors beat it.
+
+### Deliverables
+
+1. **OS & personal automation tools:** Wire `sky-cua`, browser MCP, and macOS services/Shortcuts behind explicit `os-control` risk tiers, Draft/Approval cards, and trigger scoping.
+2. **Verified Google App & personal connector migration:** Submit a proper Google App for Google MCP servers (eliminating preview reauth churn) and migrate personal connectors (Calendar, Gmail, Contacts, Drive, Fastmail, Obsidian, WhatsApp) into `overseerd`-owned MCP servers or portable plugins.
+3. **Plugin import helpers:** Add import flows for plugins from other harnesses into `~/.overseer/plugins`.
+4. **Retire legacy OpenCode compatibility** once no active references remain.
+
+---
+
+## Guardrails & Anti-Patterns to Reject
+
+- **Two sources of truth:** Never treat Pi session files or external harness thread history as authoritative over Overseer's SQLite ledger.
+- **Silent billing failover:** Never silently fall back to an unconfigured metered API key; automatic failover requires an explicit `fallbackTandem` and a safe resume point under ADR 0002.
+- **Expanding `ledger.ts`:** Keep new brain, scheduler, watch, and plugin tables in dedicated modules sharing the SQLite DB file.
+- **Coding tools in the general brain:** Give the brain personal/OS tools (`sky-cua`, browser MCP, macOS services), not raw repo-editing shell/file tools; coding work goes to T3.
+- **Worker recursion:** Delegated worker threads must never inherit Overseer or recursive T3 MCP servers.
+- **Runaway routines:** Routines cannot create/modify routines, untrusted triggers default read-only, and every run carries explicit tool-call and token budgets.
+- **Commitments only in prose:** Open loops, reminders, approvals, and side-effect receipts live in structured SQLite records so compaction cannot erase them.
