@@ -85,6 +85,8 @@ function accepted(commandId: string, taskId: string): EventDraft {
 
 class CountingOperator implements OperatorContract {
   readonly prompts: OperatorAction[] = [];
+  /** Sends that reached the thread before the ledger recorded it as the session's. */
+  sentBeforeBind = 0;
   /** Whether each event subscription asked T3 to replay the latest run. */
   readonly resumes: boolean[] = [];
   readonly target: OperatorTarget = {
@@ -93,9 +95,15 @@ class CountingOperator implements OperatorContract {
     model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
   };
 
-  constructor(private readonly kind: OperatorResult["kind"]) {}
+  constructor(
+    private readonly kind: OperatorResult["kind"],
+    private readonly ledger: Ledger,
+  ) {}
 
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    // Recovery fails an unbound claim as never sent, which is sound only if no send precedes the bind.
+    if (this.ledger.operatorBinding(SESSION)?.opencodeSessionId !== this.target.threadId)
+      this.sentBeforeBind += 1;
     this.prompts.push(action);
     if (this.kind === "accepted") return { kind: "accepted", commandId: action.commandId };
     if (this.kind === "rejected")
@@ -261,17 +269,19 @@ function claimWithoutSending(path: string): void {
 }
 
 async function boot(path: string, kind: OperatorResult["kind"], available: boolean) {
-  const operator = new CountingOperator(kind);
+  // The operator reads the runtime's own ledger, so it sees exactly what was recorded before a send.
+  const ledger = new Ledger(path);
+  const operator = new CountingOperator(kind, ledger);
   const manager = new CountingManager(operator);
   manager.available = available;
   const errors: unknown[] = [];
   const runtime = await createOperatorRuntime({
-    ledgerPath: path,
+    ledger,
     operators: manager,
     recoveryRetryMs: 10,
     onError: (error) => errors.push(error),
   });
-  return { runtime, operator, manager, errors };
+  return { runtime, ledger, operator, manager, errors };
 }
 
 /**
@@ -291,7 +301,7 @@ async function expectHandoffs(
     creates?: number;
   },
 ): Promise<void> {
-  const { runtime, operator, manager, errors } = await boot(
+  const { runtime, ledger, operator, manager, errors } = await boot(
     path,
     kind,
     !expected.outage && !expected.down,
@@ -312,6 +322,8 @@ async function expectHandoffs(
     let state: string | undefined;
     for (;;) {
       state = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
+      if (operator.sentBeforeBind > 0)
+        throw new Error("the operator was sent the task before the session's thread was recorded");
       if (operator.prompts.length > expected.prompts)
         throw new Error(
           `the operator was handed the task ${operator.prompts.length} times; expected ${expected.prompts}`,
@@ -355,6 +367,7 @@ async function expectHandoffs(
     if (!refused) throw new Error(`a second task was stored while the first was ${expected.state}`);
   } finally {
     await runtime.close();
+    ledger.close();
   }
 }
 
