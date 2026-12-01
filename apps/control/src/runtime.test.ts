@@ -8101,6 +8101,36 @@ describe("operator thread created on first use", () => {
     }
   });
 
+  test("a task cancelled while its thread is created is never sent", async () => {
+    const operator = new FakeOperator();
+    const manager = new GatedCreateManager(operator);
+    manager.gate = Promise.withResolvers<void>();
+    const runtime = await createOperatorRuntime({ operators: manager });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+      await until(() => manager.creating === 1);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      while ((await inbox.type("command")).commandId !== "cancel");
+
+      manager.gate.resolve();
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      expect(operator.actions.filter(({ kind }) => kind === "prompt")).toEqual([]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("a task whose Cancel is on its way when its thread resolves is cancelled unsent", async () => {
     const { operator, runtime, inbox, session } = await delegationAwaitingThread();
     try {
