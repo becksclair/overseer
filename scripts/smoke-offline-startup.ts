@@ -1,6 +1,7 @@
 /**
  * Check that overseerd starts and serves with no T3 Code credential, both compiled the way the
- * Mac app ships it and from source.
+ * Mac app ships it and from source: /health, and a voice session started and resumed over the
+ * control socket.
  *
  * Each run uses an empty temporary directory as its working directory and HOME, so it never
  * reads the user's ~/.overseer, a T3 credential or the repository's .env. OpenAI gets a dummy
@@ -75,7 +76,15 @@ async function operatorHealth(port: number, daemon: Bun.Subprocess) {
   }
 }
 
-async function openControlSocket(port: number, token: string): Promise<void> {
+/**
+ * Open a desktop voice session over the control socket and return its connection epoch once the
+ * daemon has recorded it ready. A resume replays the earlier SessionReady, flagged as a replay.
+ */
+async function openVoiceSession(
+  port: number,
+  token: string,
+  bootstrap: { type: "start" | "resume"; sessionId: string },
+): Promise<number> {
   const BunWebSocket = WebSocket as unknown as new (
     url: string,
     options: Bun.WebSocketOptions,
@@ -84,8 +93,24 @@ async function openControlSocket(port: number, token: string): Promise<void> {
     headers: { authorization: `Bearer ${token}` },
   });
   try {
-    await new Promise<void>((resolveOpen, reject) => {
-      socket.addEventListener("open", () => resolveOpen(), { once: true });
+    return await new Promise<number>((resolveSession, reject) => {
+      socket.addEventListener("open", () =>
+        socket.send(JSON.stringify({ ...bootstrap, provider: "openai", owner: "desktop" })),
+      );
+      let epoch = 0;
+      socket.addEventListener("message", (event) => {
+        const message = JSON.parse(String(event.data));
+        if (message.type === "session") epoch = message.connectionEpoch;
+        if (
+          message.type === "event" &&
+          !message.replay &&
+          message.event.type === "SessionReady" &&
+          message.event.connectionEpoch === epoch
+        )
+          resolveSession(epoch);
+        if (message.type === "error")
+          reject(new Error(`${bootstrap.type} was refused: ${message.error.message}`));
+      });
       socket.addEventListener("error", () => reject(new Error("the control socket failed")));
       socket.addEventListener("close", (event) =>
         reject(new Error(`the control socket closed with ${event.code}`)),
@@ -139,13 +164,25 @@ async function smoke(mode: string, command: string[]): Promise<void> {
       throw new Error(`/health returned ${JSON.stringify(health)}`);
     // The daemon publishes its control token under HOME after it starts serving /health.
     const token = await publishedToken(join(home, ".overseer", `control-token-${port}`));
-    await within(5_000, "the control socket", openControlSocket(port, token));
+    const sessionId = crypto.randomUUID();
+    const started = await within(
+      5_000,
+      "starting a voice session",
+      openVoiceSession(port, token, { type: "start", sessionId }),
+    );
+    const resumed = await within(
+      5_000,
+      "resuming the voice session",
+      openVoiceSession(port, token, { type: "resume", sessionId }),
+    );
+    if (resumed !== started + 1)
+      throw new Error(`resume returned epoch ${resumed} after start's ${started}`);
     daemon.kill("SIGTERM");
     const exitCode = await within(10_000, "SIGTERM", daemon.exited);
     if (exitCode !== 0) throw new Error(`overseerd exited with ${exitCode} after SIGTERM`);
     if (trap.attempts > 0) throw new Error(`${trap.attempts} outbound connections were attempted`);
     console.log(
-      `${mode}: /health ${JSON.stringify(health)}; control socket accepted; SIGTERM exit 0; no outbound connections`,
+      `${mode}: /health ${JSON.stringify(health)}; voice session started and resumed; SIGTERM exit 0; no outbound connections`,
     );
   } catch (error) {
     if (daemon.exitCode === null) daemon.kill("SIGKILL");

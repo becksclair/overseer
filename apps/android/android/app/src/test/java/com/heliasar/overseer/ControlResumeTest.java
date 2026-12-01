@@ -26,16 +26,6 @@ public class ControlResumeTest {
         assertTrue(silent.canResume(true, false));
     }
 
-    @Test public void onlyAnEstablishedSessionRetriesTemporaryBootstrapErrors() {
-        assertFalse(call.acceptsBootstrapRetry("resume_unavailable"));
-        call.session("thread", "android", "openai", 1);
-        call.ready("thread", 1, false);
-        call.beginAttempt();
-        assertTrue(call.acceptsBootstrapRetry("resume_unavailable"));
-        assertFalse(call.acceptsBootstrapRetry("invalid_message"));
-        assertFalse(call.acceptsBootstrapRetry(null));
-    }
-
     @Test public void resumeUsesOnlyTheAppliedCursorAndCurrentServiceForMedia() {
         call.session("thread", "android", "openai", 1);
         call.ready("thread", 1, false);

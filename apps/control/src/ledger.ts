@@ -105,7 +105,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 30;
+const SCHEMA_VERSION = 31;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -188,8 +188,6 @@ export type CommandOutcome = {
     threadGeneration: number;
     previousContextEpoch: number;
     contextEpoch: number;
-    previousOpenCodeSessionId: string;
-    openCodeSessionId: string;
   };
 };
 
@@ -318,10 +316,15 @@ type SessionCatalogDeletionRow = {
   indeterminate_count: number;
 };
 
-export type OperatorBinding = {
+/** A voice session's operator context. Reset advances it; its T3 thread is created on first use. */
+export type OperatorGeneration = {
   voiceSessionId: string;
   threadGeneration: number;
   contextEpoch: number;
+};
+
+/** A generation whose T3 thread exists. */
+export type OperatorBinding = OperatorGeneration & {
   opencodeSessionId: string;
   directory: string;
   agent: string;
@@ -330,7 +333,9 @@ export type OperatorBinding = {
   variant: string;
 };
 
-export type OperatorBindingRecord = OperatorBinding & { status: "active" | "superseded" };
+export type OperatorBindingRecord = (OperatorGeneration | OperatorBinding) & {
+  status: "active" | "superseded";
+};
 
 type OperatorBindingRow = {
   voice_session_id: string;
@@ -343,6 +348,19 @@ type OperatorBindingRow = {
   model_id: string;
   variant: string;
   status: "active" | "superseded";
+};
+
+/** A binding row; the thread columns are null until the generation's thread is created. */
+type OperatorGenerationRow = Pick<
+  OperatorBindingRow,
+  "voice_session_id" | "thread_generation" | "context_epoch" | "status"
+> & {
+  opencode_session_id: string | null;
+  directory: string | null;
+  agent: string | null;
+  provider_id: string | null;
+  model_id: string | null;
+  variant: string | null;
 };
 
 type DeletionPreviewRow = {
@@ -966,6 +984,55 @@ export class Ledger {
           PRAGMA user_version = 30;
         `);
       });
+    if (version < 31) this.migrateLazyOperatorThreads();
+  }
+
+  /** A generation's thread columns stay null until its first use creates the thread. */
+  private migrateLazyOperatorThreads(): void {
+    this.transaction(() => {
+      this.database.exec(`
+        ALTER TABLE operator_thread_bindings RENAME TO operator_thread_bindings_v30;
+        CREATE TABLE operator_thread_bindings (
+          voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+          context_epoch INTEGER NOT NULL CHECK (context_epoch > 0),
+          opencode_session_id TEXT UNIQUE,
+          directory TEXT,
+          agent TEXT,
+          provider_id TEXT,
+          model_id TEXT,
+          variant TEXT,
+          status TEXT NOT NULL CHECK (status IN ('active','superseded')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          context_start_sequence INTEGER CHECK (
+            context_start_sequence IS NULL OR context_start_sequence >= 0
+          ),
+          PRIMARY KEY (voice_session_id, thread_generation),
+          UNIQUE (voice_session_id, context_epoch),
+          CHECK (
+            (opencode_session_id IS NULL AND directory IS NULL AND agent IS NULL AND
+             provider_id IS NULL AND model_id IS NULL AND variant IS NULL) OR
+            (opencode_session_id IS NOT NULL AND directory IS NOT NULL AND agent IS NOT NULL AND
+             provider_id IS NOT NULL AND model_id IS NOT NULL AND variant IS NOT NULL)
+          )
+        ) STRICT;
+        INSERT INTO operator_thread_bindings (
+          voice_session_id, thread_generation, context_epoch, opencode_session_id, directory,
+          agent, provider_id, model_id, variant, status, created_at, updated_at,
+          context_start_sequence
+        )
+        SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id, directory,
+               agent, provider_id, model_id, variant, status, created_at, updated_at,
+               context_start_sequence
+        FROM operator_thread_bindings_v30;
+        DROP TABLE operator_thread_bindings_v30;
+        CREATE UNIQUE INDEX operator_thread_bindings_one_active
+          ON operator_thread_bindings (voice_session_id)
+          WHERE status = 'active';
+        PRAGMA user_version = 31;
+      `);
+    });
   }
 
   private migrateChatAssets(): void {
@@ -2177,22 +2244,75 @@ export class Ledger {
     });
   }
 
+  /** The session's current generation, whether or not its thread exists yet. */
+  operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
+    const row = this.database
+      .query<{ thread_generation: number; context_epoch: number }, [string]>(`
+        SELECT thread_generation, context_epoch FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .get(voiceSessionId);
+    if (row === null) return undefined;
+    return {
+      voiceSessionId,
+      threadGeneration: row.thread_generation,
+      contextEpoch: row.context_epoch,
+    };
+  }
+
+  /** The current generation's thread; undefined until its first use creates one. */
   operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
     const row = this.database
       .query<OperatorBindingRow, [string]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
                directory, agent, provider_id, model_id, variant, status
         FROM operator_thread_bindings
-        WHERE voice_session_id = ? AND status = 'active'
+        WHERE voice_session_id = ? AND status = 'active' AND opencode_session_id IS NOT NULL
     `)
       .get(voiceSessionId);
     if (row === null) return undefined;
     return this.mapOperatorBinding(row);
   }
 
+  /**
+   * Record the thread created for the binding's generation. Returns false, changing nothing, once
+   * that generation is no longer current, already has a thread, or its session is being deleted.
+   */
+  bindOperatorThread(binding: OperatorBinding): boolean {
+    return this.transaction(
+      () =>
+        this.database
+          .query(`
+            UPDATE operator_thread_bindings
+            SET opencode_session_id = ?, directory = ?, agent = ?, provider_id = ?,
+                model_id = ?, variant = ?, updated_at = ?
+            WHERE voice_session_id = ? AND thread_generation = ? AND context_epoch = ?
+              AND status = 'active' AND opencode_session_id IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM deletion_operation_sessions s
+                JOIN deletion_operations o ON o.deletion_operation_id = s.deletion_operation_id
+                WHERE s.session_id = ? AND o.state <> 'finalized'
+              )
+          `)
+          .run(
+            binding.opencodeSessionId,
+            binding.directory,
+            binding.agent,
+            binding.providerId,
+            binding.modelId,
+            binding.variant,
+            new Date().toISOString(),
+            binding.voiceSessionId,
+            binding.threadGeneration,
+            binding.contextEpoch,
+            binding.voiceSessionId,
+          ).changes === 1,
+    );
+  }
+
   operatorBindingHistory(voiceSessionId: string): OperatorBindingRecord[] {
     return this.database
-      .query<OperatorBindingRow, [string]>(`
+      .query<OperatorGenerationRow, [string]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
                directory, agent, provider_id, model_id, variant, status
         FROM operator_thread_bindings
@@ -2200,11 +2320,22 @@ export class Ledger {
         ORDER BY thread_generation
       `)
       .all(voiceSessionId)
-      .map((row) => Object.assign(this.mapOperatorBinding(row), { status: row.status }));
+      .map((row) =>
+        Object.assign(
+          row.opencode_session_id === null
+            ? {
+                voiceSessionId: row.voice_session_id,
+                threadGeneration: row.thread_generation,
+                contextEpoch: row.context_epoch,
+              }
+            : this.mapOperatorBinding(row as OperatorBindingRow),
+          { status: row.status },
+        ),
+      );
   }
 
-  /** The active primary operator may act only on the current owner of its session. */
-  operatorActionSession(threadId: string) {
+  /** The session's current owner, which actions for the session reach. */
+  actionSession(sessionId: string) {
     const session = this.database
       .query<
         {
@@ -2218,18 +2349,28 @@ export class Ledger {
       >(`
         SELECT s.session_id AS sessionId, s.owner, s.provider, s.connection_epoch AS epoch,
                s.android_device_id AS deviceId
-        FROM operator_thread_bindings b
-        JOIN sessions s ON s.session_id = b.voice_session_id
+        FROM sessions s
         LEFT JOIN android_devices d ON d.device_id = s.android_device_id
-        WHERE b.opencode_session_id = ? AND b.status = 'active' AND s.status = 'active'
+        WHERE s.session_id = ? AND s.status = 'active'
           AND ((s.owner = 'android' AND d.status = 'active') OR
                (s.owner = 'desktop' AND s.android_device_id IS NULL))
       `)
-      .get(threadId);
+      .get(sessionId);
     // The session row records the connected client; a later event can release or transfer ownership.
     return session && latestSessionOwner(this.database, session.sessionId) === session.owner
       ? session
       : null;
+  }
+
+  /** The active primary operator may act only on the current owner of its session. */
+  operatorActionSession(threadId: string) {
+    const binding = this.database
+      .query<{ voice_session_id: string }, [string]>(`
+        SELECT voice_session_id FROM operator_thread_bindings
+        WHERE opencode_session_id = ? AND status = 'active'
+      `)
+      .get(threadId);
+    return binding ? this.actionSession(binding.voice_session_id) : null;
   }
 
   operatorBindingOwner(opencodeSessionId: string): string | undefined {
@@ -2902,13 +3043,14 @@ export class Ledger {
     };
   }
 
-  assertSessionResetAllowed(input: unknown): OperatorBinding {
+  assertSessionResetAllowed(input: unknown): OperatorGeneration {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
     return this.transaction(() => this.assertSessionResetAllowedInside(command));
   }
 
-  commitSessionReset(input: unknown, binding: OperatorBinding): CommitResult {
+  /** Supersede the current generation. The next one's thread is created on its first use. */
+  commitSessionReset(input: unknown): CommitResult {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
@@ -2930,19 +3072,6 @@ export class Ledger {
       }
 
       const current = this.assertSessionResetAllowedInside(command);
-      if (
-        binding.voiceSessionId !== command.sessionId ||
-        binding.threadGeneration !== current.threadGeneration + 1 ||
-        binding.contextEpoch !== current.contextEpoch + 1 ||
-        binding.opencodeSessionId === current.opencodeSessionId ||
-        binding.directory !== current.directory ||
-        binding.agent !== current.agent ||
-        binding.providerId !== current.providerId ||
-        binding.modelId !== current.modelId ||
-        binding.variant !== current.variant
-      )
-        throw new Error("Prepared Reset binding does not exactly advance the active generation");
-
       const now = new Date().toISOString();
       const superseded = this.database
         .query(`
@@ -2953,38 +3082,23 @@ export class Ledger {
         `)
         .run(now, command.sessionId, current.threadGeneration, current.contextEpoch);
       if (superseded.changes !== 1) throw new Error("Active Reset binding changed concurrently");
-      this.database
-        .query(`
-          INSERT INTO operator_thread_bindings (
-            voice_session_id, thread_generation, context_epoch, opencode_session_id,
-            directory, agent, provider_id, model_id, variant, status, context_start_sequence,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-        `)
-        .run(
-          binding.voiceSessionId,
-          binding.threadGeneration,
-          binding.contextEpoch,
-          binding.opencodeSessionId,
-          binding.directory,
-          binding.agent,
-          binding.providerId,
-          binding.modelId,
-          binding.variant,
-          this.session(command.sessionId).last_event_sequence,
-          now,
-          now,
-        );
+      this.insertOperatorGenerationInside(
+        {
+          voiceSessionId: command.sessionId,
+          threadGeneration: current.threadGeneration + 1,
+          contextEpoch: current.contextEpoch + 1,
+        },
+        this.session(command.sessionId).last_event_sequence,
+        now,
+      );
       const outcome: CommandOutcome = {
         status: "succeeded",
         eventRefs: [],
         reset: {
           previousThreadGeneration: current.threadGeneration,
-          threadGeneration: binding.threadGeneration,
+          threadGeneration: current.threadGeneration + 1,
           previousContextEpoch: current.contextEpoch,
-          contextEpoch: binding.contextEpoch,
-          previousOpenCodeSessionId: current.opencodeSessionId,
-          openCodeSessionId: binding.opencodeSessionId,
+          contextEpoch: current.contextEpoch + 1,
         },
       };
       const historyGeneration = this.database
@@ -3016,16 +3130,35 @@ export class Ledger {
     });
   }
 
+  private insertOperatorGenerationInside(
+    generation: OperatorGeneration,
+    contextStartSequence: number,
+    now: string,
+  ): void {
+    this.database
+      .query(`
+        INSERT INTO operator_thread_bindings (
+          voice_session_id, thread_generation, context_epoch, status, context_start_sequence,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 'active', ?, ?, ?)
+      `)
+      .run(
+        generation.voiceSessionId,
+        generation.threadGeneration,
+        generation.contextEpoch,
+        contextStartSequence,
+        now,
+        now,
+      );
+  }
+
   startSessionConnection(
     sessionId: string,
     provider: Provider,
     owner: SessionOwner,
-    binding: OperatorBinding,
     settings: VoiceSettings = this.defaultSettings().settings,
     androidDeviceId?: string,
   ): number {
-    if (binding.voiceSessionId !== sessionId)
-      throw new Error(`Operator binding belongs to ${binding.voiceSessionId}, not ${sessionId}`);
     return this.transaction(() => {
       const tombstone = this.database
         .query<{ tombstone_id: string }, [string]>(`
@@ -3054,27 +3187,11 @@ export class Ledger {
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
         .run(sessionId, provider, historyGeneration, owner, androidDeviceId ?? null, now, now);
-      this.database
-        .query(`
-          INSERT INTO operator_thread_bindings (
-            voice_session_id, thread_generation, context_epoch, opencode_session_id,
-            directory, agent, provider_id, model_id, variant, status, context_start_sequence,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
-        `)
-        .run(
-          binding.voiceSessionId,
-          binding.threadGeneration,
-          binding.contextEpoch,
-          binding.opencodeSessionId,
-          binding.directory,
-          binding.agent,
-          binding.providerId,
-          binding.modelId,
-          binding.variant,
-          now,
-          now,
-        );
+      this.insertOperatorGenerationInside(
+        { voiceSessionId: sessionId, threadGeneration: 1, contextEpoch: 1 },
+        0,
+        now,
+      );
       const snapshot = selectableVoiceSettingsSchema.parse(settings);
       const persona = this.#personas.get(snapshot.persona_id);
       this.database
@@ -3118,7 +3235,7 @@ export class Ledger {
       const session = this.session(sessionId);
       if (session.provider !== provider)
         throw new Error(`Session ${sessionId} is bound to ${session.provider}`);
-      if (!this.operatorBinding(sessionId))
+      if (!this.operatorGeneration(sessionId))
         throw new Error(`Session ${sessionId} has no active OpenCode binding`);
       this.assertSessionAuthorized(sessionId, androidDeviceId);
       return this.advanceConnectionInside(sessionId, owner, new Date().toISOString());
@@ -3611,6 +3728,31 @@ export class Ledger {
   }
 
   recoverTaskDispatches(): TaskDispatch[] {
+    // A generation's thread is bound before anything is sent to it, and Reset waits for the
+    // dispatch to end, so a claim whose generation still has no thread was never sent.
+    const unsent = this.database
+      .query<{ command_id: string }, []>(`
+        SELECT d.command_id FROM task_dispatches d
+        JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
+        WHERE d.state = 'dispatching' AND b.opencode_session_id IS NULL
+      `)
+      .all();
+    for (const { command_id } of unsent)
+      this.appendTaskEvent(
+        command_id,
+        {
+          eventId: `dispatch-failed:${command_id}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskFailed",
+          payload: {
+            code: "operator_unavailable",
+            message: "Overseer stopped before the task was sent",
+            retryable: true,
+          },
+        },
+        "failed",
+      );
     return this.transaction(() => {
       const interrupted = this.database
         .query<TaskDispatchRow, []>("SELECT * FROM task_dispatches WHERE state = 'dispatching'")
@@ -3843,7 +3985,7 @@ export class Ledger {
       accepted.commandId !== delegation.commandId
     )
       throw new Error("Voice projection acceptance does not match its delegation");
-    const binding = this.operatorBinding(delegation.sessionId);
+    const binding = this.operatorGeneration(delegation.sessionId);
     if (!binding) throw new Error("Voice projection requires an active operator binding");
     const now = new Date().toISOString();
     this.database
@@ -3893,7 +4035,7 @@ export class Ledger {
     if (!kind) return;
     const state = this.voiceProjectionTask(event.sessionId, event.taskId);
     if (!state || state.policy_version !== VOICE_UPDATE_POLICY_VERSION) return;
-    const binding = this.operatorBinding(event.sessionId);
+    const binding = this.operatorGeneration(event.sessionId);
     if (
       !binding ||
       binding.threadGeneration !== state.thread_generation ||
@@ -4036,7 +4178,7 @@ export class Ledger {
         `)
         .get(request.delegationId, request.voiceSessionId, request.taskId);
       if (!state) throw new Error("Unknown or mismatched voice projection");
-      const binding = this.operatorBinding(request.voiceSessionId);
+      const binding = this.operatorGeneration(request.voiceSessionId);
       if (!binding) throw new Error("Voice projection session has no active operator binding");
       if (
         binding.threadGeneration !== request.expectedThreadGeneration ||
@@ -4132,7 +4274,7 @@ export class Ledger {
       throw new Error(
         `Stale connection epoch ${connectionEpoch}; current epoch is ${session.connection_epoch}`,
       );
-    const binding = this.operatorBinding(voiceSessionId);
+    const binding = this.operatorGeneration(voiceSessionId);
     if (!binding) return null;
     const state = this.database
       .query<VoiceProjectionTaskRow, [string, number, number]>(`
@@ -4779,7 +4921,7 @@ export class Ledger {
         throw new Error(`Late outcome already materialized as ${existingTuple.candidate_id}`);
 
       this.session(request.voiceSessionId);
-      const binding = this.operatorBinding(request.voiceSessionId);
+      const binding = this.operatorGeneration(request.voiceSessionId);
       if (!binding) throw new Error("Late outcome session has no active operator binding");
       if (
         binding.threadGeneration !== request.expectedThreadGeneration ||
@@ -4922,7 +5064,7 @@ export class Ledger {
         throw new Error(
           `Stale connection epoch ${request.connectionEpoch}; current epoch is ${session.connection_epoch}`,
         );
-      const binding = this.operatorBinding(request.currentVoiceSessionId);
+      const binding = this.operatorGeneration(request.currentVoiceSessionId);
       if (!binding) throw new Error("Late outcome current session has no active operator binding");
       if (
         binding.threadGeneration !== request.expectedCurrentThreadGeneration ||
@@ -5648,6 +5790,7 @@ export class Ledger {
     androidDeviceId?: string,
   ): {
     sessions: SessionRow[];
+    /** The sessions' threads; a generation whose thread was never created has none. */
     bindings: OperatorBindingRow[];
     sessionGenerationsJson: string;
     targetFingerprint: string;
@@ -5677,8 +5820,8 @@ export class Ledger {
     }
     if (sessions.length === 0) throw new Error("There is no history to delete");
     const placeholders = sessions.map(() => "?").join(",");
-    const bindings = this.database
-      .query<OperatorBindingRow, string[]>(`
+    const generations = this.database
+      .query<OperatorGenerationRow, string[]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
                directory, agent, provider_id, model_id, variant, status
         FROM operator_thread_bindings
@@ -5686,6 +5829,9 @@ export class Ledger {
         ORDER BY voice_session_id, thread_generation
       `)
       .all(...sessions.map(({ session_id }) => session_id));
+    const bindings = generations.filter(
+      (row): row is OperatorBindingRow => row.opencode_session_id !== null,
+    );
     const owners = new Map<string, string>();
     for (const binding of bindings) {
       const owner = owners.get(binding.opencode_session_id);
@@ -5700,9 +5846,10 @@ export class Ledger {
       })),
     );
     const targetFingerprint = new Bun.CryptoHasher("sha256")
+      // A thread created after the preview changes this, so the preview no longer confirms.
       .update(
         JSON.stringify(
-          bindings.map((binding) => ({
+          generations.map((binding) => ({
             voiceSessionId: binding.voice_session_id,
             threadGeneration: binding.thread_generation,
             contextEpoch: binding.context_epoch,
@@ -5926,7 +6073,7 @@ export class Ledger {
 
   private assertSessionResetAllowedInside(
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
-  ): OperatorBinding {
+  ): OperatorGeneration {
     const session = this.session(command.sessionId);
     if (session.provider !== command.provider)
       throw new Error(`Provider mismatch for ${command.sessionId}`);
@@ -5934,7 +6081,7 @@ export class Ledger {
       throw new Error(
         `Stale connection epoch ${command.connectionEpoch}; current epoch is ${session.connection_epoch}`,
       );
-    const binding = this.operatorBinding(command.sessionId);
+    const binding = this.operatorGeneration(command.sessionId);
     if (!binding) throw new Error(`Session ${command.sessionId} has no active OpenCode binding`);
     if (
       binding.threadGeneration !== command.payload.expectedThreadGeneration ||
@@ -6737,7 +6884,7 @@ export class Ledger {
       | ClientDeliveryRead
       | ClientDeliveryAck
       | LateOutcomeRecoveryRequest,
-  ): OperatorBinding {
+  ): OperatorGeneration {
     const session = this.database
       .query<ClientDeliverySessionRow, [string]>(`
         SELECT owner, android_device_id, connection_epoch FROM sessions WHERE session_id = ?
@@ -6757,7 +6904,7 @@ export class Ledger {
         throw new Error("Client delivery recipient is not the owning Android device");
     } else if (session.android_device_id !== null)
       throw new Error("Client delivery desktop recipient cannot own an Android session");
-    const binding = this.operatorBinding(request.voiceSessionId);
+    const binding = this.operatorGeneration(request.voiceSessionId);
     if (!binding) throw new Error(`Session ${request.voiceSessionId} has no active binding`);
     if (binding.threadGeneration !== request.expectedThreadGeneration)
       throw new Error("Stale client delivery thread generation");
@@ -6768,7 +6915,7 @@ export class Ledger {
 
   private assertClientDeliveryPayload(
     request: ClientDeliveryEnqueue,
-    binding: OperatorBinding,
+    binding: OperatorGeneration,
   ): void {
     if (request.payload.kind === "context_snapshot") {
       const snapshot = request.payload.snapshot;

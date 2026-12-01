@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
+import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
@@ -171,7 +172,7 @@ describe("control service", () => {
       },
       prepareSession: async (session) => {
         prepared.push(session.provider);
-        return { binding: sessionBinding(session.sessionId), commit() {}, rollback() {} };
+        return { commit() {}, rollback() {} };
       },
     });
     const base = `127.0.0.1:${service.port}`;
@@ -306,7 +307,8 @@ describe("control service", () => {
       const credentialB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
       enrollTestDevice(ledger, deviceA, credentialA, "Device A");
       enrollTestDevice(ledger, deviceB, credentialB, "Device B");
-      const epoch = ledger.startSessionConnection(
+      const epoch = startBoundSession(
+        ledger,
         "gemini-android",
         "gemini",
         "android",
@@ -392,7 +394,8 @@ describe("control service", () => {
     const ledger = new Ledger(":memory:");
     const owner = crypto.randomUUID();
     enrollTestDevice(ledger, owner, "a".repeat(43), "Phone");
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "mobile",
       "openai",
       "android",
@@ -433,7 +436,7 @@ describe("control service", () => {
 
   test("serves one validated settings contract with revision and session fencing", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection("settings-session", "openai", "desktop", {
+    startBoundSession(ledger, "settings-session", "openai", "desktop", {
       voiceSessionId: "settings-session",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -773,8 +776,10 @@ describe("control service", () => {
             ? { kind: "device", deviceId }
             : request.headers.get("authorization") === "Bearer desktop",
         prepareSession: async (init) => ({
-          binding: sessionBinding(init.sessionId),
-          commit() {},
+          // The session's thread exists, as it does once its first delegation created it.
+          commit() {
+            if (init.mode === "start") ledger.bindOperatorThread(sessionBinding(init.sessionId));
+          },
           rollback() {},
         }),
       });
@@ -1039,7 +1044,7 @@ describe("control service", () => {
     const ledger = new Ledger(":memory:");
     const sessionId = "delayed-resume";
     const binding = sessionBinding(sessionId);
-    ledger.startSessionConnection(sessionId, "openai", "desktop", binding);
+    startBoundSession(ledger, sessionId, "openai", "desktop", binding);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let firstResume = true;
@@ -1111,8 +1116,11 @@ describe("control service", () => {
         return false;
       },
       prepareSession: async (session) => ({
-        binding: sessionBinding(session.sessionId),
-        commit() {},
+        // The session's thread exists, as it does once its first delegation created it.
+        commit() {
+          if (session.mode === "start")
+            ledger.bindOperatorThread(sessionBinding(session.sessionId));
+        },
         rollback() {},
       }),
       decide: (input) => [
@@ -1179,7 +1187,7 @@ describe("control service", () => {
 
   test("binds deletion preview and execution to the authenticated websocket client", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection("session-1", "openai", "desktop", {
+    startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -1280,7 +1288,7 @@ describe("control service", () => {
 
   test("surfaces and resumes a recoverable deletion operation for the same actor", async () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection("session-1", "openai", "desktop", {
+    const epoch = startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -1365,7 +1373,8 @@ describe("control service", () => {
 
   test("keeps Android indeterminate deletion visible and retries only for its device", async () => {
     const ledger = new Ledger(":memory:");
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       "android-a",
       "openai",
       "android",
@@ -1462,7 +1471,8 @@ describe("control service", () => {
 
   test("delivers only to the authenticated owning client and records local receipts", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "delivery-session",
       "openai",
       "desktop",
@@ -1574,7 +1584,8 @@ describe("control service", () => {
 
   test("atomically retrieves and reconnects one late result for the same desktop owner", async () => {
     const ledger = new Ledger(":memory:");
-    const initialEpoch = ledger.startSessionConnection(
+    const initialEpoch = startBoundSession(
+      ledger,
       "session-1",
       "openai",
       "desktop",
@@ -1718,7 +1729,8 @@ describe("control service", () => {
 
   test("does not publish current raw events to a replaced connection epoch", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "epoch-fenced-events",
       "openai",
       "desktop",
@@ -1791,7 +1803,8 @@ describe("control service", () => {
       const ledger = new Ledger(":memory:");
       if (scenario.deviceId && scenario.credential)
         enrollTestDevice(ledger, scenario.deviceId, scenario.credential, "Status device");
-      ledger.startSessionConnection(
+      startBoundSession(
+        ledger,
         scenario.sessionId,
         scenario.provider,
         scenario.owner,
@@ -2037,7 +2050,8 @@ describe("control service", () => {
           `${scenario.provider}-session`,
           `${scenario.provider}-call`,
         );
-        ledger.commitSessionReset(
+        resetBoundSession(
+          ledger,
           {
             protocolVersion: 1,
             sessionId: scenario.sessionId,
@@ -2131,7 +2145,8 @@ describe("control service", () => {
     const ledger = new Ledger(":memory:");
     const deviceId = "phone";
     const sessionId = "gemini-session";
-    const epoch = ledger.startSessionConnection(
+    const epoch = startBoundSession(
+      ledger,
       sessionId,
       "gemini",
       "android",
@@ -2191,7 +2206,8 @@ describe("control service", () => {
     const ledger = new Ledger(":memory:");
     const id = "session-1";
     const device = "prompt-device";
-    let epoch = ledger.startSessionConnection(
+    let epoch = startBoundSession(
+      ledger,
       id,
       "openai",
       "android",
@@ -2248,72 +2264,6 @@ describe("control service", () => {
         event: { type: "SessionReady" },
         pendingPrompt: null,
       });
-    } finally {
-      await service.close();
-      ledger.close();
-    }
-  });
-
-  test("rolls back a prepared Reset when its atomic connection fence goes stale", async () => {
-    const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection("session-1", "openai", "desktop", {
-      voiceSessionId: "session-1",
-      threadGeneration: 1,
-      contextEpoch: 1,
-      opencodeSessionId: "opencode-1",
-      directory: "/project",
-      agent: "overseer",
-      providerId: "openai",
-      modelId: "gpt-5.6-terra",
-      variant: "low",
-    });
-    let rolledBack = 0;
-    const service = createControlService({
-      ledger,
-      prepareReset: async () => {
-        ledger.resumeSessionConnection("session-1", "openai", "desktop");
-        return {
-          binding: {
-            voiceSessionId: "session-1",
-            threadGeneration: 2,
-            contextEpoch: 2,
-            opencodeSessionId: "opencode-2",
-            directory: "/project",
-            agent: "overseer",
-            providerId: "openai",
-            modelId: "gpt-5.6-terra",
-            variant: "low",
-          },
-          commit() {
-            throw new Error("Reset must not commit after the fence changes");
-          },
-          rollback() {
-            rolledBack += 1;
-          },
-        };
-      },
-    });
-    try {
-      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "resume",
-          sessionId: "session-1",
-          provider: "openai",
-          owner: "desktop",
-          afterSequence: 0,
-        }),
-      );
-      const session = await inbox.next("session");
-      await inbox.next("event");
-      inbox.socket.send(JSON.stringify(resetCommand(session.connectionEpoch)));
-      expect(await inbox.next("error")).toMatchObject({
-        error: { message: expect.stringContaining("Stale connection epoch") },
-      });
-      expect(rolledBack).toBe(1);
-      expect(ledger.operatorBinding("session-1")?.opencodeSessionId).toBe("opencode-1");
-      expect(ledger.operatorBindingHistory("session-1")).toHaveLength(1);
-      inbox.socket.close();
     } finally {
       await service.close();
       ledger.close();
@@ -2455,7 +2405,8 @@ describe("control service", () => {
 
   test("fences Android lifecycle mutations to the owning device", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "android-a",
       "openai",
       "android",
@@ -2463,7 +2414,8 @@ describe("control service", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-a",
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "android-b",
       "openai",
       "android",
@@ -2471,12 +2423,7 @@ describe("control service", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-b",
     );
-    ledger.startSessionConnection(
-      "desktop-only",
-      "openai",
-      "desktop",
-      sessionBinding("desktop-only"),
-    );
+    startBoundSession(ledger, "desktop-only", "openai", "desktop", sessionBinding("desktop-only"));
     const service = createControlService({
       ledger,
       authenticate: (request) => {
@@ -2487,19 +2434,6 @@ describe("control service", () => {
         return false;
       },
       prepareSession: async () => ({ commit() {}, async rollback() {} }),
-      prepareReset: async (input) => {
-        const current = ledger.assertSessionResetAllowed(input);
-        return {
-          binding: {
-            ...current,
-            threadGeneration: current.threadGeneration + 1,
-            contextEpoch: current.contextEpoch + 1,
-            opencodeSessionId: `${current.opencodeSessionId}-reset`,
-          },
-          commit() {},
-          async rollback() {},
-        };
-      },
       executeDeletion: async (input, actorId, androidDeviceId) => {
         const prepared = ledger.prepareDeletion(input, actorId, androidDeviceId);
         for (const target of prepared.operation.targets)
@@ -2625,7 +2559,8 @@ describe("control service", () => {
         sessionCount: number;
         targetCount: number;
       };
-      expect(allPreview).toMatchObject({ sessionCount: 1, targetCount: 2 });
+      // The generation Reset started has no thread until its first use.
+      expect(allPreview).toMatchObject({ sessionCount: 1, targetCount: 1 });
       inbox.socket.send(
         JSON.stringify({
           protocolVersion: 1,
@@ -2645,7 +2580,7 @@ describe("control service", () => {
         commandId: "android-delete-command",
         outcome: {
           status: "succeeded",
-          deletion: { state: "finalized", sessionCount: 1, targetCount: 2 },
+          deletion: { state: "finalized", sessionCount: 1, targetCount: 1 },
         },
       });
       expect(await (await fetch(`${base}/v1/sessions`, { headers })).json()).toEqual({
@@ -2668,7 +2603,7 @@ describe("control service", () => {
 
   test("keeps the durable Reset result authoritative if cache publication fails", async () => {
     const ledger = new Ledger(":memory:");
-    ledger.startSessionConnection("session-1", "openai", "desktop", {
+    startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
       contextEpoch: 1,
@@ -2686,25 +2621,9 @@ describe("control service", () => {
         errors.push(error);
         throw new Error("diagnostic reporter failed");
       },
-      prepareReset: async () => ({
-        binding: {
-          voiceSessionId: "session-1",
-          threadGeneration: 2,
-          contextEpoch: 2,
-          opencodeSessionId: "opencode-2",
-          directory: "/project",
-          agent: "overseer",
-          providerId: "openai",
-          modelId: "gpt-5.6-terra",
-          variant: "low",
-        },
-        commit() {
-          throw new Error("cache publication failed");
-        },
-        rollback() {
-          throw new Error("a committed Reset must not roll back its active thread");
-        },
-      }),
+      afterReset: () => {
+        throw new Error("cache publication failed");
+      },
     });
     try {
       const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
@@ -2724,16 +2643,17 @@ describe("control service", () => {
       expect(await inbox.next("command")).toMatchObject({
         commandId: "reset-1",
         duplicate: false,
-        outcome: { status: "succeeded", reset: { openCodeSessionId: "opencode-2" } },
+        outcome: { status: "succeeded", reset: { threadGeneration: 2, contextEpoch: 2 } },
       });
       expect(errors).toEqual([new Error("cache publication failed")]);
-      expect(ledger.operatorBinding("session-1")?.opencodeSessionId).toBe("opencode-2");
+      expect(ledger.operatorGeneration("session-1")?.threadGeneration).toBe(2);
       inbox.socket.send(JSON.stringify(reset));
       expect(await inbox.next("command")).toMatchObject({
         commandId: "reset-1",
         duplicate: true,
-        outcome: { status: "succeeded", reset: { openCodeSessionId: "opencode-2" } },
+        outcome: { status: "succeeded", reset: { threadGeneration: 2, contextEpoch: 2 } },
       });
+      expect(errors).toHaveLength(1);
       inbox.socket.close();
     } finally {
       await service.close();
@@ -2744,8 +2664,9 @@ describe("control service", () => {
   test("serves bounded keyset pages, strict cursor errors, status, and scoped exact lookup", async () => {
     const ledger = new Ledger(":memory:");
     for (const sessionId of ["tie-a", "tie-b", "tie-c"])
-      ledger.startSessionConnection(sessionId, "openai", "desktop", sessionBinding(sessionId));
-    ledger.startSessionConnection(
+      startBoundSession(ledger, sessionId, "openai", "desktop", sessionBinding(sessionId));
+    startBoundSession(
+      ledger,
       "owned-a",
       "openai",
       "android",
@@ -2753,7 +2674,8 @@ describe("control service", () => {
       DEFAULT_VOICE_SETTINGS,
       "device-a",
     );
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       "owned-b",
       "openai",
       "android",
@@ -2856,18 +2778,14 @@ describe("control service", () => {
   test("accepts canonical cursors for long persisted session IDs", async () => {
     const ledger = new Ledger(":memory:");
     const oversizedSessionId = `session-${"x".repeat(1_500)}`;
-    ledger.startSessionConnection(
+    startBoundSession(
+      ledger,
       oversizedSessionId,
       "openai",
       "desktop",
       sessionBinding(oversizedSessionId),
     );
-    ledger.startSessionConnection(
-      "next-session",
-      "openai",
-      "desktop",
-      sessionBinding("next-session"),
-    );
+    startBoundSession(ledger, "next-session", "openai", "desktop", sessionBinding("next-session"));
     ledger.database
       .query("UPDATE sessions SET updated_at = ? WHERE session_id IN (?, ?)")
       .run("2026-08-12T00:00:00.000Z", oversizedSessionId, "next-session");

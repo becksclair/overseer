@@ -1,12 +1,7 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
-import {
-  Ledger,
-  SessionAuthorizationError,
-  type EventDraft,
-  type OperatorBinding,
-} from "./ledger.ts";
+import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -15,7 +10,6 @@ import type {
   GeminiControlServerMessage,
   Provider,
   SessionOwner,
-  VoiceSettings,
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { PhoneActions } from "./phone-actions.ts";
@@ -87,17 +81,7 @@ export type SessionBootstrap = {
   afterSequence: number;
 };
 export type PreparedSession = {
-  binding?: OperatorBinding;
-  settings?: VoiceSettings;
   commit(): void | Promise<void>;
-  rollback(): void | Promise<void>;
-};
-export class ResumeUnavailableError extends Error {}
-
-export type PreparedReset = {
-  binding: OperatorBinding;
-  /** Publishes only recoverable in-process state after the ledger commit. */
-  commit(): void;
   rollback(): void | Promise<void>;
 };
 export type OpenAiCallRequest = {
@@ -144,9 +128,8 @@ export type ControlServiceOptions = {
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
-  prepareReset?: (
-    command: Extract<CommandEnvelope, { type: "SessionReset" }>,
-  ) => Promise<PreparedReset>;
+  /** Clears in-process state of the generation a committed Reset superseded. */
+  afterReset?: (sessionId: string) => void;
   executeDeletion?: (
     command: Extract<CommandEnvelope, { type: "HistoryDeleteSession" | "HistoryDeleteAll" }>,
     actorId: string,
@@ -493,7 +476,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const phoneActions = new PhoneActions();
   const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
   function actionTarget(threadId: string) {
-    const session = ledger.operatorActionSession(threadId);
+    return targetFor(ledger.operatorActionSession(threadId));
+  }
+  function sessionActionTarget(sessionId: string) {
+    return targetFor(ledger.actionSession(sessionId));
+  }
+  function targetFor(session: ReturnType<Ledger["actionSession"]>) {
     if (!session) return;
     for (const [socket, data] of clients) {
       if (
@@ -512,8 +500,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   function conversationDeviceContext(sessionId: string): string {
     const owner = latestSessionOwner(ledger.database, sessionId);
-    const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
-    const target = threadId ? actionTarget(threadId) : undefined;
+    const target = sessionActionTarget(sessionId);
     return describeConversationDevice(
       owner,
       !!target?.socket && target.session.owner === owner,
@@ -521,9 +508,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   async function callLocality(sessionId: string, epoch: number) {
-    const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
-    if (!threadId) return;
-    const target = actionTarget(threadId);
+    const target = sessionActionTarget(sessionId);
     if (!target?.socket?.data.callLocality || target.session.epoch !== epoch) return;
     const result = await phoneActions.send(target.socket, sessionId, epoch, {
       kind: "local_context",
@@ -532,7 +517,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       result.status === "local_context" &&
       result.locality &&
       result.observedAt &&
-      actionTarget(threadId)?.socket === target.socket
+      sessionActionTarget(sessionId)?.socket === target.socket
     )
       return {
         locality: result.locality,
@@ -1848,11 +1833,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                         init.sessionId,
                         init.provider,
                         init.owner,
-                        prepared.binding ??
-                          (() => {
-                            throw new Error("New session preparation did not provide a binding");
-                          })(),
-                        prepared.settings,
+                        undefined,
                         data.principal.kind === "device" ? data.principal.deviceId : undefined,
                       )
                     : ledger.resumeSessionConnection(
@@ -1906,6 +1887,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
+            const generation = ledger.operatorGeneration(init.sessionId);
             const geminiInstructions =
               init.provider === "gemini"
                 ? `${persona.effective.live}\n\n${SPOKEN_FAREWELL_RULE}\n\n${describeConversationDevice(data.owner, !!data.actionProvider, data.intentActions)}`
@@ -1918,8 +1900,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 provider: init.provider,
                 recipientId: data.clientId,
                 owner: init.owner,
-                threadGeneration: ledger.operatorBinding(init.sessionId)?.threadGeneration,
-                contextEpoch: ledger.operatorBinding(init.sessionId)?.contextEpoch,
+                threadGeneration: generation?.threadGeneration,
+                contextEpoch: generation?.contextEpoch,
                 persona: {
                   id: persona.id,
                   revision: persona.revision,
@@ -1939,15 +1921,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     : { provider: "openai", voice: persona.voices.openai },
               }),
             );
-            const binding = ledger.operatorBinding(init.sessionId);
-            if (binding)
+            if (generation)
               for (const delivery of ledger.recoverPendingLateOutcomeDeliveries({
                 voiceSessionId: init.sessionId,
                 recipientId: data.clientId,
                 owner: init.owner,
                 connectionEpoch: epoch,
-                expectedThreadGeneration: binding.threadGeneration,
-                expectedContextEpoch: binding.contextEpoch,
+                expectedThreadGeneration: generation.threadGeneration,
+                expectedContextEpoch: generation.contextEpoch,
                 afterCursor: 0,
               }))
                 socket.send(
@@ -2102,33 +2083,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (command.type === "SessionReset") {
-            const existing = ledger.commandResult(command);
-            if (existing) {
-              socket.send(
-                JSON.stringify({
-                  type: "command",
-                  commandId: command.commandId,
-                  duplicate: true,
-                  outcome: existing.outcome,
-                }),
-              );
-              return;
-            }
-            if (!options.prepareReset) throw new Error("Session Reset is unavailable");
-            const prepared = await options.prepareReset(command);
-            let result: ReturnType<Ledger["commitSessionReset"]>;
-            try {
-              result = ledger.commitSessionReset(command, prepared.binding);
-            } catch (error) {
-              await prepared.rollback();
-              throw error;
-            }
-            if (result.duplicate) await prepared.rollback();
-            else {
+            const result = ledger.commitSessionReset(command);
+            if (!result.duplicate) {
               try {
-                await prepared.commit();
+                options.afterReset?.(command.sessionId);
               } catch (error) {
-                // The durable binding is authoritative; runtime lookup reconciles stale cache state.
                 try {
                   options.onError?.(error);
                 } catch {
@@ -2182,13 +2141,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify({
               type: "error",
               ...(commandId ? { commandId } : {}),
-              error: {
-                code:
-                  error instanceof ResumeUnavailableError
-                    ? "resume_unavailable"
-                    : "invalid_message",
-                message: safeMessage(error),
-              },
+              error: { code: "invalid_message", message: safeMessage(error) },
             }),
           );
         }

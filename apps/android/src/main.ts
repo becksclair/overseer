@@ -2480,8 +2480,6 @@ function resetOutcome(receipt: { outcome: unknown }, selected: SessionCatalogIte
           threadGeneration?: unknown;
           previousContextEpoch?: unknown;
           contextEpoch?: unknown;
-          previousOpenCodeSessionId?: unknown;
-          openCodeSessionId?: unknown;
         };
       }
     | undefined;
@@ -2491,10 +2489,7 @@ function resetOutcome(receipt: { outcome: unknown }, selected: SessionCatalogIte
     reset?.previousThreadGeneration !== selected.threadGeneration ||
     reset.threadGeneration !== selected.threadGeneration + 1 ||
     reset.previousContextEpoch !== selected.contextEpoch ||
-    reset.contextEpoch !== selected.contextEpoch + 1 ||
-    typeof reset.previousOpenCodeSessionId !== "string" ||
-    typeof reset.openCodeSessionId !== "string" ||
-    reset.previousOpenCodeSessionId === reset.openCodeSessionId
+    reset.contextEpoch !== selected.contextEpoch + 1
   )
     throw new Error("Reset did not verify a new empty operator generation");
   return reset;
@@ -2535,7 +2530,7 @@ async function resetSession(item: SessionCatalogItem) {
   }
   clearWorkStatus();
   clearChat();
-  sessionLifecycleStatus.textContent = `Generation ${current.threadGeneration} is ready with a verified empty operator thread.`;
+  sessionLifecycleStatus.textContent = `Generation ${current.threadGeneration} is ready. Its operator thread starts empty with the next task.`;
 }
 
 function finishLocalDeletion(scope: HistoryScope) {

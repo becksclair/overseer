@@ -3,9 +3,12 @@
  * across a crash after the claim is saved.
  *
  * TLC 1.7.4 explores every order of the steps in specs/task-dispatch. A second
- * run of that model, with the quarantine removed, must find a second handoff.
- * The traces below then run those crash states through the real ledger and
- * the real runtime startup gate.
+ * run of that model, with the quarantine removed, must find a second handoff,
+ * a third, sending before the session's thread is recorded, must fail work the
+ * operator took, and a fourth, sending without looking again after the thread
+ * is resolved, must send work a Cancel already stopped. The traces below then
+ * run those crash states through the real ledger and the real runtime startup
+ * gate.
  *
  * Usage: bun run verify:task-dispatch
  */
@@ -84,6 +87,8 @@ function accepted(commandId: string, taskId: string): EventDraft {
 
 class CountingOperator implements OperatorContract {
   readonly prompts: OperatorAction[] = [];
+  /** Sends that reached the thread before the ledger recorded it as the session's. */
+  sentBeforeBind = 0;
   /** Whether each event subscription asked T3 to replay the latest run. */
   readonly resumes: boolean[] = [];
   readonly target: OperatorTarget = {
@@ -92,9 +97,15 @@ class CountingOperator implements OperatorContract {
     model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
   };
 
-  constructor(private readonly kind: OperatorResult["kind"]) {}
+  constructor(
+    private readonly kind: OperatorResult["kind"],
+    private readonly ledger: Ledger,
+  ) {}
 
   async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    // Recovery fails an unbound claim as never sent, which is sound only if no send precedes the bind.
+    if (this.ledger.operatorBinding(SESSION)?.opencodeSessionId !== this.target.threadId)
+      this.sentBeforeBind += 1;
     this.prompts.push(action);
     if (this.kind === "accepted") return { kind: "accepted", commandId: action.commandId };
     if (this.kind === "rejected")
@@ -133,8 +144,10 @@ class CountingOperator implements OperatorContract {
 
 class CountingManager implements OperatorManagerContract {
   readonly projectId = "/project";
-  /** False while T3 Code is down: binding fails as the lazy manager's does. */
+  /** False while T3 Code is down: creating and binding fail as the lazy manager's do. */
   available = true;
+  /** How many times the session's thread was created. */
+  creates = 0;
 
   constructor(private readonly operator: CountingOperator) {}
 
@@ -144,6 +157,8 @@ class CountingManager implements OperatorManagerContract {
     _model: OperatorModelSelection,
     _runtimeMode: OperatorThreadMode,
   ): Promise<OperatorContract> {
+    if (!this.available) throw new OperatorUnavailableError("unreachable");
+    this.creates += 1;
     return this.operator;
   }
 
@@ -219,10 +234,13 @@ function stateCount(output: string): string {
   return match?.[1] ?? "an unknown number of";
 }
 
-async function seed(path: string): Promise<void> {
+/** A stopped daemon's ledger with one pending task; `bound` when its thread already exists. */
+async function seed(path: string, bound = true): Promise<void> {
   const ledger = new Ledger(path);
   try {
-    const epoch = ledger.startSessionConnection(SESSION, "openai", "desktop", binding());
+    const epoch = ledger.startSessionConnection(SESSION, "openai", "desktop");
+    if (bound && !ledger.bindOperatorThread(binding()))
+      throw new Error("the session's thread could not be bound");
     ledger.commitCommand(steer(COMMAND, TASK, epoch), () => [accepted(COMMAND, TASK)]);
     const stored = ledger.taskDispatchForCommand(COMMAND);
     if (stored?.state !== "pending") throw new Error("accepting the task did not leave it pending");
@@ -253,29 +271,43 @@ function claimWithoutSending(path: string): void {
 }
 
 async function boot(path: string, kind: OperatorResult["kind"], available: boolean) {
-  const operator = new CountingOperator(kind);
+  // The operator reads the runtime's own ledger, so it sees exactly what was recorded before a send.
+  const ledger = new Ledger(path);
+  const operator = new CountingOperator(kind, ledger);
   const manager = new CountingManager(operator);
   manager.available = available;
   const errors: unknown[] = [];
   const runtime = await createOperatorRuntime({
-    ledgerPath: path,
+    ledger,
     operators: manager,
     recoveryRetryMs: 10,
     onError: (error) => errors.push(error),
   });
-  return { runtime, operator, manager, errors };
+  return { runtime, ledger, operator, manager, errors };
 }
 
 /**
  * Start the runtime on a stopped daemon's ledger and wait for the dispatch to settle. With
- * `outage`, T3 is unavailable at startup: nothing may move until it returns.
+ * `outage`, T3 is unavailable at startup: nothing may move until it returns. With `down`, it
+ * stays unavailable. `creates` counts the session threads created.
  */
 async function expectHandoffs(
   path: string,
   kind: OperatorResult["kind"],
-  expected: { state: string; prompts: number; resumes?: boolean[]; outage?: boolean },
+  expected: {
+    state: string;
+    prompts: number;
+    resumes?: boolean[];
+    outage?: boolean;
+    down?: boolean;
+    creates?: number;
+  },
 ): Promise<void> {
-  const { runtime, operator, manager, errors } = await boot(path, kind, !expected.outage);
+  const { runtime, ledger, operator, manager, errors } = await boot(
+    path,
+    kind,
+    !expected.outage && !expected.down,
+  );
   try {
     if (expected.outage) {
       const before = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
@@ -292,6 +324,8 @@ async function expectHandoffs(
     let state: string | undefined;
     for (;;) {
       state = runtime.ledger.taskDispatchForCommand(COMMAND)?.state;
+      if (operator.sentBeforeBind > 0)
+        throw new Error("the operator was sent the task before the session's thread was recorded");
       if (operator.prompts.length > expected.prompts)
         throw new Error(
           `the operator was handed the task ${operator.prompts.length} times; expected ${expected.prompts}`,
@@ -316,6 +350,10 @@ async function expectHandoffs(
       throw new Error(
         `the operator was subscribed with resume [${operator.resumes.join()}]; expected [${expected.resumes.join()}]`,
       );
+    if (expected.creates !== undefined && manager.creates !== expected.creates)
+      throw new Error(
+        `the session's thread was created ${manager.creates} times; expected ${expected.creates}`,
+      );
     const held = new Set(["pending", "dispatching", "active", "indeterminate"]);
     if (!held.has(expected.state)) return;
     const epoch = runtime.ledger.taskDispatchForCommand(COMMAND)?.connectionEpoch;
@@ -331,6 +369,7 @@ async function expectHandoffs(
     if (!refused) throw new Error(`a second task was stored while the first was ${expected.state}`);
   } finally {
     await runtime.close();
+    ledger.close();
   }
 }
 
@@ -374,6 +413,42 @@ async function realTraces(): Promise<void> {
       resumes: [true],
       outage: true,
     });
+
+    // The session's thread was never created. A pending task creates it, then is sent once;
+    // after the next crash the thread exists and its run is replayed.
+    const unbound = join(directory, "unbound.sqlite");
+    await seed(unbound, false);
+    await expectHandoffs(unbound, "accepted", {
+      state: "active",
+      prompts: 1,
+      resumes: [false],
+      creates: 1,
+    });
+    await expectHandoffs(unbound, "accepted", {
+      state: "active",
+      prompts: 0,
+      resumes: [true],
+      creates: 0,
+    });
+
+    // A claim on a session with no thread was never sent, because the thread is recorded
+    // before any send. Recovery fails it as not sent, and nothing is created or sent.
+    const unboundClaim = join(directory, "unbound-claim.sqlite");
+    await seed(unboundClaim, false);
+    claimWithoutSending(unboundClaim);
+    await expectHandoffs(unboundClaim, "accepted", { state: "failed", prompts: 0, creates: 0 });
+    await expectHandoffs(unboundClaim, "accepted", { state: "failed", prompts: 0, creates: 0 });
+
+    // With T3 down, a pending task on a session with no thread cannot create one, so it fails
+    // as not sent, like a new task would.
+    const unboundOutage = join(directory, "unbound-outage.sqlite");
+    await seed(unboundOutage, false);
+    await expectHandoffs(unboundOutage, "accepted", {
+      state: "failed",
+      prompts: 0,
+      creates: 0,
+      down: true,
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -391,8 +466,14 @@ if (sound.code !== 0 || !sound.output.includes("No error has been found"))
 const broken = tlc(jar, "TaskDispatchBroken.cfg");
 if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is violated"))
   fail("removing the quarantine did not fail the check", broken.output);
+const unbound = tlc(jar, "TaskDispatchSendBeforeBind.cfg");
+if (unbound.code === 0 || !unbound.output.includes("Invariant FailedMeansNotTaken is violated"))
+  fail("sending before the thread is bound did not fail the check", unbound.output);
+const unchecked = tlc(jar, "TaskDispatchNoRecheck.cfg");
+if (unchecked.code === 0 || !unchecked.output.includes("Invariant NoSendAfterCancel is violated"))
+  fail("sending without a recheck after Cancel did not fail the check", unchecked.output);
 await realTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, and removing that quarantine makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound, a Cancel that lands first stops the send, and removing any of those guards makes the model fail.\n`,
 );

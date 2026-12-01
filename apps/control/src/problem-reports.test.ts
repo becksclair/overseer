@@ -3,10 +3,11 @@ import { expect, test } from "bun:test";
 import type { ProblemReportLaunch } from "@overseer/t3-operator";
 import { PROBLEM_REPORT_SKILL_PATH } from "./problem-reports.ts";
 import { createControlService, Ledger } from "./service.ts";
+import { startBoundSession } from "./test-support.ts";
 
 test("report retries send the original conversation once and return its receipt after restart", async () => {
   const ledger = new Ledger(":memory:");
-  const epoch = ledger.startSessionConnection("session", "openai", "desktop", {
+  const epoch = startBoundSession(ledger, "session", "openai", "desktop", {
     voiceSessionId: "session",
     threadGeneration: 1,
     contextEpoch: 1,
