@@ -7516,4 +7516,35 @@ describe("operator unavailable", () => {
       ledger.close();
     }
   });
+
+  test("a command waiting on recovery when the runtime closes is not sent", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+      recoveryRetryMs: 60_000,
+    });
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      // Recovery is still subscribing when the runtime closes.
+      const subscribe = operator.events.bind(operator);
+      operator.events = async (signal, options) => {
+        await Bun.sleep(100);
+        return subscribe(signal, options);
+      };
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await Bun.sleep(30);
+      inbox.socket.close();
+      await runtime.close();
+      await Bun.sleep(200);
+      expect(operator.actions).toEqual([]);
+      expect(operator.resumes).toEqual([true]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
 });

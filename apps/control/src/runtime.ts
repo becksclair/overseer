@@ -2968,7 +2968,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pending.attempt ??= (async () => {
       const { operator, events, abort } = await subscribeRecovered(pending.sessionId);
       await stopEventLoop();
-      if (closing) return abort.abort();
+      if (closing) {
+        abort.abort();
+        // Callers treat this as T3 being unavailable, so nothing waiting on recovery is sent.
+        throw new OperatorUnavailableError("unreachable", {
+          cause: new Error("overseerd is closing"),
+        });
+      }
       sessionOperators.set(pending.sessionId, operator);
       startEventLoop(operator, events, abort);
       clearTimeout(pending.retry);
