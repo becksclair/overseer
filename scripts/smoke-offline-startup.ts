@@ -1,0 +1,154 @@
+/**
+ * Check that overseerd starts and serves with no T3 Code credential, both compiled the way the
+ * Mac app ships it and from source.
+ *
+ * Each run uses an empty temporary directory as its working directory and HOME, so it never
+ * reads the user's ~/.overseer, a T3 credential or the repository's .env. OpenAI gets a dummy
+ * key, and HTTP(S)_PROXY points at a local listener that counts connection attempts. The
+ * check fails if anything tried to reach the network through it.
+ *
+ * Usage: bun run smoke:offline-startup
+ */
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { buildBundledDaemon } from "./build-mac-app.ts";
+
+const EXPECTED_HEALTH = {
+  ok: true,
+  operator: { status: "unavailable", reason: "credential-missing" },
+};
+
+function freePort(): number {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = server.port!;
+  server.stop(true);
+  return port;
+}
+
+/** A proxy that accepts nothing: it only counts who tried to connect. */
+function connectionTrap() {
+  let attempts = 0;
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        attempts += 1;
+        socket.end();
+      },
+      data() {},
+    },
+  });
+  return {
+    url: `http://127.0.0.1:${listener.port}`,
+    get attempts() {
+      return attempts;
+    },
+    stop: () => listener.stop(true),
+  };
+}
+
+async function within<T>(milliseconds: number, what: string, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${what} took over ${milliseconds} ms`)),
+      milliseconds,
+    );
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function operatorHealth(port: number, daemon: Bun.Subprocess) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(50)) {
+    if (daemon.exitCode !== null) throw new Error(`overseerd exited with ${daemon.exitCode}`);
+    if (Date.now() > deadline) throw new Error("/health did not report the operator in 30 s");
+    const body = await fetch(`http://127.0.0.1:${port}/health`).then(
+      (response) => (response.ok ? response.json() : undefined),
+      () => undefined,
+    );
+    if (body && body.operator?.status !== "connecting") return body;
+  }
+}
+
+async function openControlSocket(port: number, token: string): Promise<void> {
+  const BunWebSocket = WebSocket as unknown as new (
+    url: string,
+    options: Bun.WebSocketOptions,
+  ) => WebSocket;
+  const socket = new BunWebSocket(`ws://127.0.0.1:${port}/v1/control`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  try {
+    await new Promise<void>((resolveOpen, reject) => {
+      socket.addEventListener("open", () => resolveOpen(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("the control socket failed")));
+      socket.addEventListener("close", (event) =>
+        reject(new Error(`the control socket closed with ${event.code}`)),
+      );
+    });
+  } finally {
+    socket.close();
+  }
+}
+
+async function smoke(mode: string, command: string[]): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), "overseerd-offline-"));
+  const port = freePort();
+  const trap = connectionTrap();
+  const daemon = Bun.spawn(command, {
+    cwd: home,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: home,
+      OPENAI_API_KEY: "offline-smoke-key",
+      OVERSEER_PORT: String(port),
+      HTTP_PROXY: trap.url,
+      HTTPS_PROXY: trap.url,
+      http_proxy: trap.url,
+      https_proxy: trap.url,
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const output = Promise.all([
+    new Response(daemon.stdout).text(),
+    new Response(daemon.stderr).text(),
+  ]);
+  try {
+    const health = await operatorHealth(port, daemon);
+    if (!Bun.deepEquals(health, EXPECTED_HEALTH))
+      throw new Error(`/health returned ${JSON.stringify(health)}`);
+    // The daemon publishes its control token under HOME, which is the temporary directory.
+    const token = (await readFile(join(home, ".overseer", `control-token-${port}`), "utf8")).trim();
+    await within(5_000, "the control socket", openControlSocket(port, token));
+    daemon.kill("SIGTERM");
+    const exitCode = await within(10_000, "SIGTERM", daemon.exited);
+    if (exitCode !== 0) throw new Error(`overseerd exited with ${exitCode} after SIGTERM`);
+    if (trap.attempts > 0) throw new Error(`${trap.attempts} outbound connections were attempted`);
+    console.log(
+      `${mode}: /health ${JSON.stringify(health)}; control socket accepted; SIGTERM exit 0; no outbound connections`,
+    );
+  } catch (error) {
+    if (daemon.exitCode === null) daemon.kill("SIGKILL");
+    const [stdout, stderr] = await output;
+    console.error(`${mode} failed.\n--- stdout\n${stdout}--- stderr\n${stderr}`);
+    throw error;
+  } finally {
+    trap.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+const build = await mkdtemp(join(tmpdir(), "overseerd-offline-build-"));
+try {
+  await smoke("compiled", [await buildBundledDaemon(join(build, "Contents"))]);
+  await smoke("source", [
+    process.execPath,
+    resolve(import.meta.dir, "../apps/control/src/main.ts"),
+  ]);
+} finally {
+  await rm(build, { recursive: true, force: true });
+}
