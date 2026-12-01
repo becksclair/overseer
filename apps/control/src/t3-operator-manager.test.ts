@@ -161,6 +161,7 @@ test("an unavailable skills directory reports the installation failure and allow
 function t3StandIn(workspaceRoot: string) {
   let projectReads = 0;
   let hold: Promise<void> | undefined;
+  let refuseProject = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -171,6 +172,8 @@ function t3StandIn(workspaceRoot: string) {
       if (method === "tools/call" && params.name === "t3_project_read") {
         projectReads += 1;
         await hold;
+        if (refuseProject)
+          return Response.json({ jsonrpc: "2.0", id, error: { message: "project not found" } });
         structuredContent = { workspaceRoot };
       }
       if (method === "tools/call" && params.name === "t3_thread_read")
@@ -188,6 +191,9 @@ function t3StandIn(workspaceRoot: string) {
     },
     holdProjectReads(until: Promise<void>) {
       hold = until;
+    },
+    set refuseProject(refuse: boolean) {
+      refuseProject = refuse;
     },
     stop: () => server.stop(true),
   };
@@ -210,14 +216,16 @@ async function lazyFixture() {
       JSON.stringify({ origin, clientId: "test", accessToken: "fixture", expiresAt }),
       { mode: 0o600 },
     );
+  const errors: unknown[] = [];
   const manager = new LazyT3OperatorManager({
     credentialPath,
     projectId: "project",
     workspaceRoot,
-    onError: () => undefined,
+    onError: (error) => errors.push(error),
   });
   return {
     manager,
+    errors,
     workspaceRoot,
     credentialPath,
     writeCredential,
@@ -288,6 +296,26 @@ test("concurrent uses share one connection attempt and its result", async () => 
       target,
     ]);
     expect(t3.projectReads).toBe(1);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});
+
+test("a T3 that refuses the configured project is a failure, not an outage", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    await fixture.writeCredential(t3.origin);
+    t3.refuseProject = true;
+    const error = await fixture.manager.bind(target).catch((failure: unknown) => failure);
+    expect(error).not.toBeInstanceOf(OperatorUnavailableError);
+    expect((error as Error).message).toContain("project not found");
+    expect(fixture.manager.availability()).toEqual({ status: "failed" });
+
+    t3.refuseProject = false;
+    expect((await fixture.manager.bind(target)).target).toEqual(target);
+    expect(fixture.manager.availability()).toEqual({ status: "available" });
   } finally {
     t3.stop();
     await fixture.cleanup();

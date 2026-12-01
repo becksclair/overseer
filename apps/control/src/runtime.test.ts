@@ -7256,6 +7256,8 @@ class SwitchableOperator extends FakeOperator {
 /** The lazy manager's behavior: it throws OperatorUnavailableError until T3 Code returns. */
 class SwitchableManager extends FakeOperatorManager {
   readonly #operator: SwitchableOperator;
+  /** T3 is up but refuses the recorded thread. */
+  refuseThreads = false;
 
   constructor(operator: SwitchableOperator) {
     super(operator);
@@ -7280,6 +7282,7 @@ class SwitchableManager extends FakeOperatorManager {
 
   override async bind(target: OperatorTarget): Promise<OperatorContract> {
     if (!this.#operator.available) throw new OperatorUnavailableError("unreachable");
+    if (this.refuseThreads) throw new T3McpError("thread not found", "definite", "not_found");
     return super.bind(target);
   }
 }
@@ -7542,6 +7545,38 @@ describe("operator unavailable", () => {
       await Bun.sleep(200);
       expect(operator.actions).toEqual([]);
       expect(operator.resumes).toEqual([true]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a recorded thread T3 refuses after it returns is reported once, and the next use retries", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const errors: unknown[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 5,
+      onError: (error) => errors.push(error),
+    });
+    try {
+      operator.available = true;
+      manager.refuseThreads = true;
+      await until(() => errors.length > 0);
+      await Bun.sleep(200);
+      expect(errors.map((error) => (error as Error).message)).toEqual(["thread not found"]);
+
+      manager.refuseThreads = false;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+      expect(operator.actions[0]).toMatchObject({ kind: "abort", commandId: "cancel" });
+      expect(operator.resumes).toEqual([true]);
+      inbox.socket.close();
     } finally {
       await runtime.close();
       ledger.close();

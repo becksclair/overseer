@@ -33,9 +33,8 @@ import type {
 import {
   idleAbortEventId,
   localMediaLinks,
+  operatorUnavailableReason,
   OperatorUnavailableError,
-  T3CredentialError,
-  T3McpError,
 } from "@overseer/t3-operator";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
@@ -518,14 +517,7 @@ function spokenFailureReason(message: string): string {
 
 /** T3 Code is down, or will not accept Overseer's credential right now. Nothing was sent. */
 function operatorUnreachable(error: unknown): boolean {
-  if (error instanceof OperatorUnavailableError || error instanceof T3CredentialError) return true;
-  return (
-    error instanceof T3McpError &&
-    (error.kind === "ambiguous" ||
-      error.code === "unreachable" ||
-      error.code === "session_expired" ||
-      error.code === "unauthorized")
-  );
+  return operatorUnavailableReason(error) !== undefined;
 }
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
@@ -2991,7 +2983,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!recovery || closing) return;
     recovery.retry = setTimeout(() => {
       recoverOperator().catch((error: unknown) => {
-        if (!operatorUnreachable(error)) options.onError?.(error);
+        // Retrying cannot fix any other failure, so it is reported once. Recovery stays set, and
+        // the session's next use tries again.
+        if (!operatorUnreachable(error)) return options.onError?.(error);
         retryRecovery(Math.min(delay * 2, 30_000));
       });
     }, delay);

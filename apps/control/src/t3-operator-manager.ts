@@ -7,12 +7,12 @@ import {
   OperatorUnavailableError,
   T3CredentialError,
   T3McpClient,
-  T3McpError,
   T3OperatorManager,
   defaultT3CredentialPath,
   ensureLearningSkill,
   ensureT3OperatorProject,
   operatorSkillsDirectory,
+  operatorUnavailableReason,
   readT3Credential,
   t3AccessToken,
   type OperatorAvailability,
@@ -22,7 +22,6 @@ import {
   type OperatorModelSelection,
   type OperatorTarget,
   type OperatorThreadMode,
-  type OperatorUnavailableReason,
   type ProblemReportLaunch,
   type T3ReadOnlyInspector,
 } from "@overseer/t3-operator";
@@ -122,12 +121,6 @@ export async function createT3OperatorManager(
   return new T3OperatorManager({ client, projectId, onError: options.onError });
 }
 
-function unavailableReason(error: unknown): OperatorUnavailableReason {
-  if (error instanceof T3CredentialError) return `credential-${error.reason}`;
-  if (error instanceof T3McpError && error.code === "unauthorized") return "credential-invalid";
-  return "unreachable";
-}
-
 /**
  * Serves before T3 Code can be reached. Each use connects if needed: it reads the credential
  * again, resolves the project and installs the skills. Concurrent uses share one attempt, a
@@ -147,7 +140,10 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     return this.#availability;
   }
 
-  /** Rejects with OperatorUnavailableError, whose cause is the underlying failure. */
+  /**
+   * Rejects with OperatorUnavailableError, whose cause is the underlying failure, while T3 is
+   * unavailable. Any other failure, such as an unknown project, is rethrown unchanged.
+   */
   connect(): Promise<T3OperatorManager> {
     if (this.#manager) return Promise.resolve(this.#manager);
     this.#attempt ??= createT3OperatorManager(this.#settings)
@@ -158,7 +154,11 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
           return manager;
         },
         (error: unknown) => {
-          const reason = unavailableReason(error);
+          const reason = operatorUnavailableReason(error);
+          if (!reason) {
+            this.#availability = { status: "failed" };
+            throw error;
+          }
           this.#availability = { status: "unavailable", reason };
           throw new OperatorUnavailableError(reason, { cause: error });
         },

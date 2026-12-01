@@ -24,7 +24,7 @@ import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
-import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
+import { OperatorUnavailableError, T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -144,9 +144,11 @@ async function startDaemon(
   operators
     .connect()
     .catch((error: unknown) =>
-      console.error(
-        `T3 Code is unavailable; overseerd will connect when it is needed. ${errorMessage((error as Error).cause)}`,
-      ),
+      error instanceof OperatorUnavailableError
+        ? console.error(
+            `T3 Code is unavailable; overseerd will connect when it is needed. ${errorMessage(error.cause)}`,
+          )
+        : console.error("T3 operator could not connect", errorMessage(error)),
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
@@ -319,7 +321,7 @@ async function startDaemon(
 
 if (import.meta.main)
   await main().catch((error: unknown) => {
-    // T3 errors reach here only when startup finds a recorded thread T3 refuses, not an outage.
+    // T3 errors reach here only when T3 refuses a recorded thread or the project, not an outage.
     if (
       !(
         error instanceof StartupError ||
