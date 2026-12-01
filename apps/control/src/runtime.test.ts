@@ -33,7 +33,11 @@ import {
 import { Ledger } from "./ledger.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { type AndroidScreenOffer, OpenAiLiveGateway } from "@overseer/provider-openai";
+import {
+  AcknowledgementFailed,
+  type AndroidScreenOffer,
+  OpenAiLiveGateway,
+} from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -6026,6 +6030,44 @@ describe("sending work back to the operator", () => {
       await close();
     }
   });
+
+  test.each(["addition", "answer"] as const)(
+    "an %s that reached the work says so when the call cannot be told",
+    async (said) => {
+      const operator = new FakeOperator();
+      const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+      try {
+        if (said === "answer")
+          operator.emit({
+            kind: "question",
+            eventId: "request-1:question",
+            threadId: "operator-session",
+            requestId: "request-1",
+            prompt: "Which checkout?",
+            questions: [{ header: "Checkout", question: "Which checkout?", options: [] }],
+            verbatim: {},
+          });
+        await until(() => openAiRealtime.outputs.length === (said === "answer" ? 1 : 0));
+        openAiRealtime.sendFunctionOutput = async () => {
+          throw new Error("sideband send failed");
+        };
+        const sent = runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "steer-call",
+          name: "steer_operator",
+          instruction: "The overseer one",
+        });
+        await expect(sent).rejects.toBeInstanceOf(AcknowledgementFailed);
+        await expect(sent).rejects.toMatchObject({
+          status: said === "answer" ? "answered" : "steered",
+        });
+        expect(operator.actions.at(-1)?.kind).toBe(said === "answer" ? "question" : "prompt");
+        expect(operator.actions).toHaveLength(2);
+      } finally {
+        await close();
+      }
+    },
+  );
 
   test("speaks an operator question and passes the spoken answer back as its answer", async () => {
     const operator = new FakeOperator();

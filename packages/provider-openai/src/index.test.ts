@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AcknowledgementFailed,
   createAnswerPicker,
   createDecisionsClassifier,
   createReplyJudge,
@@ -61,6 +62,8 @@ function harness(
     waitingTask?: WaitingTask;
     intent: TurnIntent;
     failCalls?: boolean;
+    /** Calls reach the runtime, then throw this. */
+    callError?: unknown;
     /** Calls wait for this before they return, like a task start that takes a while. */
     callGate?: Promise<void>;
     /** Judgements wait for this before they return. */
@@ -101,6 +104,7 @@ function harness(
       if (state.failCalls) throw new Error("rejected");
       calls.push(call);
       await state.callGate;
+      if (state.callError) throw state.callError;
     },
     onTurn: (turn) => turns.push(turn),
     onError: (error) => errors.push(error),
@@ -1083,6 +1087,20 @@ describe("OpenAiLiveGateway", () => {
         content:
           "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
       },
+    ]);
+  });
+
+  test("an addition that reached the work is not reported as lost when telling the call so fails", async () => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    live.state.activeTask = "Fix the build";
+    live.state.callError = new AcknowledgementFailed("steered");
+    live.say("Also check the release notes.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toEqual([]);
+    expect(live.appends("thinking")).toMatchObject([
+      { delegation_id: "item_1", content: "Her addition was passed on to the running work." },
     ]);
   });
 

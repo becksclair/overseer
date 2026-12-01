@@ -1,4 +1,5 @@
 import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
+import { AcknowledgementFailed } from "@overseer/provider-openai";
 import type {
   AndroidScreenOffer,
   AnswerPicker,
@@ -592,6 +593,15 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     reply: action.kind === "permission_once" ? "once" : "reject",
     commandId: action.commandId,
   };
+}
+
+/** Tells the call her words reached the work; a failure says they did, though it was not told. */
+async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<void>) {
+  try {
+    await tell();
+  } catch (cause) {
+    throw new AcknowledgementFailed(status, { cause });
+  }
 }
 
 export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
@@ -1793,16 +1803,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // The operator is answering more now, so a finished round's replies are parts again.
     if (active === task) task.finishing = false;
     if (!acknowledge || !options.openAiRealtime) return;
-    await options.openAiRealtime.waitUntilConnected({
-      voiceSessionId: claimed.sessionId,
-      providerSessionId: claimed.providerSessionId,
-    });
-    await options.openAiRealtime.sendFunctionOutput({
-      voiceSessionId: claimed.sessionId,
-      providerSessionId: claimed.providerSessionId,
-      providerCallId: claimed.providerCallId,
-      output: { status: "steered" },
-      createResponse: false,
+    const realtime = options.openAiRealtime;
+    await delivered("steered", async () => {
+      await realtime.waitUntilConnected({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+      });
+      await realtime.sendFunctionOutput({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+        providerCallId: claimed.providerCallId,
+        output: { status: "steered" },
+        createResponse: false,
+      });
     });
   };
 
@@ -3701,12 +3714,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Refused again: the question is gone, so what she said goes to the work as an addition.
         if (!refused || askAgain) {
-          await options.openAiRealtime!.sendFunctionOutput({
-            voiceSessionId: call.voiceSessionId,
-            providerSessionId: call.providerSessionId,
-            providerCallId: call.providerCallId,
-            output: { status: askAgain ? "answer_refused" : "answered" },
-          });
+          const tell = () =>
+            options.openAiRealtime!.sendFunctionOutput({
+              voiceSessionId: call.voiceSessionId,
+              providerSessionId: call.providerSessionId,
+              providerCallId: call.providerCallId,
+              output: { status: askAgain ? "answer_refused" : "answered" },
+            });
+          await (askAgain ? tell() : delivered("answered", tell));
           return;
         }
       }

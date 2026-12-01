@@ -90,6 +90,19 @@ type SocketFactory = (
 ) => Promise<Socket>;
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Thrown by `onFunctionCall` when her words reached the work but the call could not be told so.
+ * The call is then not told that they did not.
+ */
+export class AcknowledgementFailed extends Error {
+  constructor(
+    readonly status: "steered" | "answered",
+    options?: ErrorOptions,
+  ) {
+    super(`The ${status} acknowledgement did not reach the call`, options);
+  }
+}
+
 export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -458,6 +471,11 @@ const WAITING_STATE = {
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
 const OFFER_UNCLEAR =
   "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.";
+/** What the voice model is told once her words reached the running work. */
+const ACKNOWLEDGED = {
+  steered: "Her addition was passed on to the running work.",
+  answered: "Her answer was passed on and the work is going on.",
+} as const;
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
 const NOT_ASKED =
@@ -1862,6 +1880,9 @@ export class OpenAiLiveGateway {
       await sent;
     } catch (error) {
       this.opts.onError?.(error);
+      // They reached the work, so she is not told they did not.
+      if (error instanceof AcknowledgementFailed)
+        return this.tell(call, providerCallId, ACKNOWLEDGED[error.status]);
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
@@ -2163,16 +2184,14 @@ export class OpenAiLiveGateway {
       deliver("thinking", "Nothing was set aside to do later. Do not say it was.");
     else if (output.status === "cancellation_requested")
       deliver("thinking", "The running work is being cancelled.");
-    else if (output.status === "steered")
-      deliver("thinking", "Her addition was passed on to the running work.");
+    else if (output.status === "steered") deliver("thinking", ACKNOWLEDGED.steered);
     else if (output.status === "partial") {
       deliver(
         "commentary",
         `Part of the result is in, and the rest is still being worked on: ${trimmed(output.summary)}`,
       );
       if (trimmed(output.summary)) told(`(partial) ${trimmed(output.summary)}`);
-    } else if (output.status === "answered")
-      deliver("thinking", "Her answer was passed on and the work is going on.");
+    } else if (output.status === "answered") deliver("thinking", ACKNOWLEDGED.answered);
     else if (output.status === "answer_refused")
       deliver(
         "commentary",
