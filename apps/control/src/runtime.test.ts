@@ -7649,6 +7649,33 @@ class GatedCreateManager extends FakeOperatorManager {
   }
 }
 
+/** Holds its first event subscription until the test releases it; later ones open at once. */
+class GatedSubscriptionOperator extends DeferredAbortOperator {
+  readonly firstSubscription = Promise.withResolvers<void>();
+  subscribing = 0;
+
+  override async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    this.subscribing += 1;
+    if (this.subscribing === 1) await this.firstSubscription.promise;
+    return super.events(signal);
+  }
+}
+
+/** Starts `voice-1` and delegates task `c1`, whose send waits on its first subscription. */
+async function delegationAwaitingThread() {
+  const operator = new GatedSubscriptionOperator();
+  const manager = managerFor(operator);
+  const runtime = await createOperatorRuntime({ operators: manager });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  inbox.socket.send(
+    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+  await until(() => operator.subscribing === 1);
+  return { operator, manager, runtime, inbox, session };
+}
+
 /** A daemon's ledger, stopped with one task on a session whose thread was never created. */
 function stoppedUnbound(state: "pending" | "dispatching") {
   const ledger = new Ledger(":memory:");
@@ -7975,6 +8002,57 @@ describe("operator thread created on first use", () => {
     } finally {
       await runtime.close();
       ledger.close();
+    }
+  });
+
+  test("a task cancelled while its thread is resolved is not sent to it, even after Reset", async () => {
+    const { operator, manager, runtime, inbox, session } = await delegationAwaitingThread();
+    try {
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+      operator.resolveAbort({ kind: "accepted", commandId: operator.actions[0]!.commandId });
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      // The idle thread ends the cancelled turn, which lets Reset through.
+      operator.emit({ kind: "cancelled", eventId: "run-1", threadId: "operator-session" });
+      await until(() => !runtime.ledger.operatorSettling());
+      inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+      await until(() => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+
+      operator.firstSubscription.resolve();
+      await Bun.sleep(20);
+      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
+      expect(manager.created).toHaveLength(1);
+      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("cancelled");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  test("a task whose Cancel is on its way when its thread resolves is cancelled unsent", async () => {
+    const { operator, runtime, inbox, session } = await delegationAwaitingThread();
+    try {
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.actions.length === 1);
+
+      operator.firstSubscription.resolve();
+      await until(
+        () =>
+          operator.actions.length > 1 ||
+          runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled",
+      );
+      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
+      operator.resolveAbort({ kind: "accepted", commandId: operator.actions[0]!.commandId });
+      await Bun.sleep(20);
+      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
+      expect(
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.type === "TaskCancelled"),
+      ).toHaveLength(1);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
     }
   });
 

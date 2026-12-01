@@ -12,9 +12,20 @@
 \*                   any external call (ledger.ts claimTaskDispatch,
 \*                   runtime.ts dispatchPending)
 \*   Send            operator.dispatch, only after that claim has committed and
-\*                   the thread is bound (runtime.ts dispatchPending)
+\*                   the thread is bound, and only while no Cancel has reached
+\*                   the thread or ended the task (runtime.ts dispatchPending,
+\*                   canStillSend and abortsInFlight, checked right before it)
 \*   NotSent         dispatchPending could not resolve or create the thread, so
 \*                   it records failed without sending
+\*   CancelPending   a TaskCancel for a row no one has claimed records cancelled
+\*                   without T3 (runtime.ts dispatchControl)
+\*   Abort           dispatchControl sends the Cancel's abort to the thread
+\*   AbortAnswered   the abort's answer: accepted records cancelled through
+\*                   appendTaskEvent, a refusal changes nothing
+\*   CancelUnsent    dispatchPending finds an abort already on its way, so it
+\*                   records cancelled instead of sending
+\*   Skip            dispatchPending finds the task already ended and sends nothing
+\*   RecordLate      an answer that arrives after the task ended records nothing
 \*   RecordAccepted  transitionTaskDispatch dispatching → active
 \*   RecordAmbiguous transitionTaskDispatch dispatching → indeterminate
 \*   RecordRejected  appendTaskEvent records failed for a refused dispatch
@@ -30,21 +41,27 @@
 \* so the startup gate sends the task a second time.
 \* SendBeforeBind models a send that no longer waits for the binding: a crash
 \* between the send and the binding leaves a row recovery wrongly fails.
+\* NoRecheck models a send that does not look again after resolving the thread:
+\* a Cancel that lands meanwhile is overtaken by the work it cancelled.
+\* Reset needs the row ended first, so a send that waits for a live row cannot
+\* reach a superseded thread either.
 
 EXTENDS Integers
 
-CONSTANTS Broken, SendBeforeBind
+CONSTANTS Broken, SendBeforeBind, NoRecheck
 
 VARIABLES
-  row,            \* absent | pending | dispatching | active | indeterminate | failed
+  row,            \* absent | pending | dispatching | active | indeterminate | failed | cancelled
   pc,             \* idle | claimed | sent   (process-local; a crash clears it)
   outcome,        \* none | accepted | ambiguous | rejected
   sent,           \* how many times operator.dispatch was called for this command
   admitted,       \* the operator has taken the work
   bound,          \* the session's current generation has its thread recorded
-  needsRecovery   \* the process is down and the next start must recover first
+  needsRecovery,  \* the process is down and the next start must recover first
+  aborting,       \* a Cancel's abort was sent to the thread and is unanswered
+  lateSend        \* a send started after a Cancel reached the thread or ended the task
 
-vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery>>
+vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 \* A session may already have its thread, or get it on this task's dispatch.
 \* Reset is refused while the row is nonterminal, so bound never goes back.
@@ -56,13 +73,15 @@ Init ==
   /\ admitted = FALSE
   /\ bound \in BOOLEAN
   /\ needsRecovery = FALSE
+  /\ aborting = FALSE
+  /\ lateSend = FALSE
 
 Commit ==
   /\ ~needsRecovery
   /\ pc = "idle"
   /\ row = "absent"
   /\ row' = "pending"
-  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 \* The first use of the generation, by this dispatch or anything else, creates the thread.
 Bind ==
@@ -70,7 +89,7 @@ Bind ==
   /\ ~bound
   /\ pc \in {"idle", "claimed"}
   /\ bound' = TRUE
-  /\ UNCHANGED <<row, pc, outcome, sent, admitted, needsRecovery>>
+  /\ UNCHANGED <<row, pc, outcome, sent, admitted, needsRecovery, aborting, lateSend>>
 
 Claim ==
   /\ ~needsRecovery
@@ -78,14 +97,18 @@ Claim ==
   /\ row = "pending"
   /\ row' = "dispatching"
   /\ pc' = "claimed"
-  /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
-\* sent stays bounded so a second handoff is visible and the check still ends.
+\* The claim is checked again right before the send, since resolving the thread
+\* waits on T3. sent stays bounded so a second handoff is visible and the check
+\* still ends.
 Send ==
   /\ pc = "claimed"
   /\ bound \/ SendBeforeBind
+  /\ NoRecheck \/ (row = "dispatching" /\ ~aborting)
   /\ sent < 2
   /\ sent' = sent + 1
+  /\ lateSend' = (lateSend \/ row # "dispatching" \/ aborting)
   /\ pc' = "sent"
   /\ \/ /\ outcome' = "accepted"
         /\ admitted' = TRUE
@@ -93,14 +116,57 @@ Send ==
         /\ UNCHANGED admitted
      \/ /\ outcome' = "ambiguous"
         /\ admitted' \in {admitted, TRUE}
-  /\ UNCHANGED <<row, bound, needsRecovery>>
+  /\ UNCHANGED <<row, bound, needsRecovery, aborting>>
 
 NotSent ==
   /\ pc = "claimed"
   /\ row = "dispatching"
   /\ row' = "failed"
   /\ pc' = "idle"
-  /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+
+CancelPending ==
+  /\ ~needsRecovery
+  /\ row = "pending"
+  /\ row' = "cancelled"
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+
+\* A Cancel for a claimed row can reach the thread before, during, or after the send.
+Abort ==
+  /\ ~needsRecovery
+  /\ row = "dispatching"
+  /\ ~aborting
+  /\ aborting' = TRUE
+  /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, lateSend>>
+
+AbortAnswered ==
+  /\ aborting
+  /\ aborting' = FALSE
+  /\ row' \in IF row \in {"dispatching", "active"} THEN {"cancelled", row} ELSE {row}
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, lateSend>>
+
+CancelUnsent ==
+  /\ ~NoRecheck
+  /\ pc = "claimed"
+  /\ row = "dispatching"
+  /\ aborting
+  /\ row' = "cancelled"
+  /\ pc' = "idle"
+  /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+
+Skip ==
+  /\ ~NoRecheck
+  /\ pc = "claimed"
+  /\ row # "dispatching"
+  /\ pc' = "idle"
+  /\ UNCHANGED <<row, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+
+RecordLate ==
+  /\ pc = "sent"
+  /\ row # "dispatching"
+  /\ pc' = "idle"
+  /\ outcome' = "none"
+  /\ UNCHANGED <<row, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 RecordAccepted ==
   /\ pc = "sent"
@@ -109,7 +175,7 @@ RecordAccepted ==
   /\ row' = "active"
   /\ pc' = "idle"
   /\ outcome' = "none"
-  /\ UNCHANGED <<sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 RecordAmbiguous ==
   /\ pc = "sent"
@@ -118,7 +184,7 @@ RecordAmbiguous ==
   /\ row' = "indeterminate"
   /\ pc' = "idle"
   /\ outcome' = "none"
-  /\ UNCHANGED <<sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 RecordRejected ==
   /\ pc = "sent"
@@ -127,14 +193,15 @@ RecordRejected ==
   /\ row' = "failed"
   /\ pc' = "idle"
   /\ outcome' = "none"
-  /\ UNCHANGED <<sent, admitted, bound, needsRecovery>>
+  /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
 Crash ==
   /\ ~needsRecovery
   /\ needsRecovery' = TRUE
   /\ pc' = "idle"
   /\ outcome' = "none"
-  /\ UNCHANGED <<row, sent, admitted, bound>>
+  /\ aborting' = FALSE
+  /\ UNCHANGED <<row, sent, admitted, bound, lateSend>>
 
 Recover ==
   /\ needsRecovery
@@ -143,7 +210,7 @@ Recover ==
               IF Broken THEN "pending"
               ELSE IF bound THEN "indeterminate" ELSE "failed"
             ELSE row
-  /\ UNCHANGED <<pc, outcome, sent, admitted, bound>>
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, aborting, lateSend>>
 
 Next ==
   \/ Commit
@@ -154,6 +221,12 @@ Next ==
   \/ RecordAccepted
   \/ RecordAmbiguous
   \/ RecordRejected
+  \/ CancelPending
+  \/ Abort
+  \/ AbortAnswered
+  \/ CancelUnsent
+  \/ Skip
+  \/ RecordLate
   \/ Crash
   \/ Recover
 
@@ -182,12 +255,18 @@ FailedMeansNotTaken == row = "failed" => ~admitted
 \* lets recovery fail an unbound claim as never sent.
 SentMeansBound == sent > 0 => bound
 
+\* Work is never sent after a Cancel has reached the thread or ended the task, so
+\* the operator never starts what was cancelled.
+NoSendAfterCancel == ~lateSend
+
 TypeOk ==
-  /\ row \in {"absent", "pending", "dispatching", "active", "indeterminate", "failed"}
+  /\ row \in {"absent", "pending", "dispatching", "active", "indeterminate", "failed", "cancelled"}
   /\ pc \in {"idle", "claimed", "sent"}
   /\ outcome \in {"none", "accepted", "ambiguous", "rejected"}
   /\ sent \in 0..2
   /\ admitted \in BOOLEAN
   /\ bound \in BOOLEAN
   /\ needsRecovery \in BOOLEAN
+  /\ aborting \in BOOLEAN
+  /\ lateSend \in BOOLEAN
 =============================================================================

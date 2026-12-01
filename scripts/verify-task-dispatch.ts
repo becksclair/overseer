@@ -4,9 +4,11 @@
  *
  * TLC 1.7.4 explores every order of the steps in specs/task-dispatch. A second
  * run of that model, with the quarantine removed, must find a second handoff,
- * and a third, sending before the session's thread is recorded, must fail work
- * the operator took. The traces below then run those crash states through the
- * real ledger and the real runtime startup gate.
+ * a third, sending before the session's thread is recorded, must fail work the
+ * operator took, and a fourth, sending without looking again after the thread
+ * is resolved, must send work a Cancel already stopped. The traces below then
+ * run those crash states through the real ledger and the real runtime startup
+ * gate.
  *
  * Usage: bun run verify:task-dispatch
  */
@@ -467,8 +469,11 @@ if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is vio
 const unbound = tlc(jar, "TaskDispatchSendBeforeBind.cfg");
 if (unbound.code === 0 || !unbound.output.includes("Invariant FailedMeansNotTaken is violated"))
   fail("sending before the thread is bound did not fail the check", unbound.output);
+const unchecked = tlc(jar, "TaskDispatchNoRecheck.cfg");
+if (unchecked.code === 0 || !unchecked.output.includes("Invariant NoSendAfterCancel is violated"))
+  fail("sending without a recheck after Cancel did not fail the check", unchecked.output);
 await realTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound, and removing either guard makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound, a Cancel that lands first stops the send, and removing any of those guards makes the model fail.\n`,
 );

@@ -946,6 +946,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return committed;
   };
 
+  /** Ends the active task as cancelled, recorded under `commandId`. */
+  const cancelActive = (task: ActiveTask, commandId: string) => {
+    append(
+      task,
+      {
+        eventId: `cancelled:${commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskCancelled",
+        payload: {},
+      },
+      "cancelled",
+    );
+    active = undefined;
+  };
+
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
     // A session starts and resumes without T3; its thread is created on first use.
     if (session.mode === "resume") {
@@ -1145,6 +1161,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return operator;
   };
 
+  /**
+   * Whether work for `task` may still be sent to `operator`. Resolving the operator can wait on
+   * T3, and meanwhile a Cancel can end the task and a Reset then supersede its thread.
+   */
+  const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
+    active?.commandId === task.commandId &&
+    ledger.operatorBinding(task.sessionId)?.opencodeSessionId === operator.target.threadId;
+
   /** The session's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
   const resolveOperator = (sessionId: string) =>
     operatorForSession(sessionId).catch((error: unknown) => {
@@ -1227,6 +1251,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return;
     const operator = await operatorForSession(report.voiceSessionId);
+    if (!canStillSend(task, operator)) return;
     if (operator.target.threadId !== report.coordinatorOpenCodeSessionId) {
       ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "binding_superseded");
       replayDeferredCoordinatorCompletion();
@@ -1316,17 +1341,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     }
     if (operator) {
-      try {
-        result = await operator.dispatch(
-          promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
-        );
-      } catch {
-        result = {
-          kind: "indeterminate",
-          commandId: claimed.commandId,
-          reason: "Operator dispatch threw after the attempt began",
-        };
-      }
+      if (!canStillSend(claimed, operator)) result = { ...NOT_SENT, commandId: claimed.commandId };
+      else if (abortsInFlight.has(claimed.taskId)) {
+        // A Cancel is already on its way to the thread, which never got this task.
+        cancelActive(claimed, claimed.commandId);
+        return;
+      } else
+        try {
+          result = await operator.dispatch(
+            promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
+          );
+        } catch {
+          result = {
+            kind: "indeterminate",
+            commandId: claimed.commandId,
+            reason: "Operator dispatch threw after the attempt began",
+          };
+        }
     }
     if (!result) throw new Error("Operator dispatch produced no result");
     if (!active || active.commandId !== claimed.commandId) return;
@@ -1397,25 +1428,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       claimed.kind === "abort" &&
       ledger.taskDispatchForCommand(task.commandId)?.state === "pending"
     ) {
-      append(
-        task,
-        {
-          eventId: `cancelled:${claimed.commandId}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCancelled",
-          payload: {},
-        },
-        "cancelled",
-      );
-      active = undefined;
+      cancelActive(task, claimed.commandId);
       return "accepted";
     }
     if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
-    if (!operator) result = { ...NOT_SENT, commandId: claimed.commandId };
+    if (!operator || !canStillSend(task, operator))
+      result = { ...NOT_SENT, commandId: claimed.commandId };
     else
       try {
         result = await operator.dispatch(actionFromDurable(claimed));
@@ -1470,18 +1491,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       failuresDuringAbort.delete(task.taskId);
       ledger.setOperatorSettling(true);
       operatorSettling = true;
-      append(
-        task,
-        {
-          eventId: `cancelled:${claimed.commandId}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCancelled",
-          payload: {},
-        },
-        "cancelled",
-      );
-      active = undefined;
+      cancelActive(task, claimed.commandId);
     } else {
       ledger.transitionOperatorAction(claimed.commandId, "dispatching", "completed");
     }
@@ -1538,9 +1548,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
         if (
           !currentTask ||
+          !canStillSend(task, operator) ||
           currentTask.state !== "active" ||
-          currentTask.sessionId !== claimed.sessionId ||
-          currentTask.taskId !== claimed.taskId ||
           currentDelegation?.delegationId !== claimed.delegationId ||
           currentDelegation.callbackState !== "waiting_terminal"
         ) {
