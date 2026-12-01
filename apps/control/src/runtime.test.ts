@@ -8796,6 +8796,29 @@ async function offlineVoiceCall(
   };
 }
 
+/** The newest late outcome `voice-1` has for the control connection `session`. */
+const lateOutcome = (
+  runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
+  session: Record<string, any>,
+) =>
+  runtime.ledger.claimLatestLateOutcomeRecovery({
+    requestId: crypto.randomUUID(),
+    voiceSessionId: "voice-1",
+    recipientId: session.recipientId,
+    owner: "desktop",
+    connectionEpoch: session.connectionEpoch,
+    expectedThreadGeneration: session.threadGeneration,
+    expectedContextEpoch: session.contextEpoch,
+  })?.delivery?.payload;
+
+/** Hangs up the OpenAI call of `voice-1`. */
+const hangUp = (port: number | undefined, connectionEpoch: number) =>
+  fetch(`http://127.0.0.1:${port}/v1/openai/calls`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
+  });
+
 describe("queueing work while T3 is down", () => {
   test("a request while T3 is down is offered to be held, and nothing is stored to send", async () => {
     const voice = await offlineVoiceCall();
@@ -8980,26 +9003,6 @@ describe("queueing work while T3 is down", () => {
   });
 
   test("a held request's result after the accepting call ended is kept for her, also across a restart", async () => {
-    const lateOutcome = (
-      runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
-      session: Record<string, any>,
-    ) =>
-      runtime.ledger.claimLatestLateOutcomeRecovery({
-        requestId: crypto.randomUUID(),
-        voiceSessionId: "voice-1",
-        recipientId: session.recipientId,
-        owner: "desktop",
-        connectionEpoch: session.connectionEpoch,
-        expectedThreadGeneration: session.threadGeneration,
-        expectedContextEpoch: session.contextEpoch,
-      })?.delivery?.payload;
-    const hangUp = (port: number | undefined, connectionEpoch: number) =>
-      fetch(`http://127.0.0.1:${port}/v1/openai/calls`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
-      });
-
     // The call that accepted it has ended by the time T3 returns.
     const voice = await offlineVoiceCall();
     try {

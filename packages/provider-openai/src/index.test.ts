@@ -1248,6 +1248,11 @@ const answering = (answers: unknown[], status = 200) => {
   return { bodies, fetcher };
 };
 
+/** The description a Decisions request gave the `delegate` choice. */
+const delegate = (body: any) =>
+  body.questions[0].choices.find((choice: { value: string }) => choice.value === "delegate")
+    .description;
+
 /** The classifier's verdict on an addition while work runs, given one Decisions answer. */
 const judgeAddition = (choice: string, confidence: number, probabilities: Record<string, number>) =>
   createDecisionsClassifier({
@@ -1300,9 +1305,6 @@ describe("Decisions judges", () => {
       ["delegate", "offer", "none"],
     ]);
     // While the offer is open, a yes to it is never also a new request.
-    const delegate = (body: any) =>
-      body.questions[0].choices.find((choice: { value: string }) => choice.value === "delegate")
-        .description;
     expect(delegate(verdict.bodies[0])).not.toContain("offer");
     expect(delegate(verdict.bodies[2])).toContain("accepts the assistant's offer to do it");
     expect(verdict.bodies[0].input[0].content).toContain(
