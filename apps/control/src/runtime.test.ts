@@ -7676,6 +7676,25 @@ async function delegationAwaitingThread() {
   return { operator, manager, runtime, inbox, session };
 }
 
+/** Delegates a further task on `voice-1`, with its own task id. */
+function delegateAnother(inbox: Inbox, connectionEpoch: number, commandId: string) {
+  inbox.socket.send(
+    JSON.stringify({
+      ...taskCommand("voice-1", connectionEpoch, commandId),
+      taskId: `task-${commandId}`,
+    }),
+  );
+}
+
+/** The control socket's answer to `commandId`: its receipt, or the error that refused it. */
+async function answerTo(inbox: Inbox, commandId: string) {
+  for (;;) {
+    const message = await inbox.next();
+    if (message.commandId === commandId && (message.type === "command" || message.type === "error"))
+      return message;
+  }
+}
+
 /** Choose the operator model for `voice-1`, which creates its thread if it has none. */
 function changeModel(port: number | undefined) {
   return fetch(`http://127.0.0.1:${port}/v1/sessions/voice-1/operator-model`, {
@@ -8131,32 +8150,81 @@ describe("operator thread created on first use", () => {
     }
   });
 
-  test("a task whose Cancel is on its way when its thread resolves is cancelled unsent", async () => {
+  test("a task whose Cancel is on its way when its thread resolves holds the thread until the Cancel settles", async () => {
     const { operator, runtime, inbox, session } = await delegationAwaitingThread();
     try {
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
       await until(() => operator.actions.length === 1);
-
       operator.firstSubscription.resolve();
-      await until(
-        () =>
-          operator.actions.length > 1 ||
-          runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled",
-      );
-      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
-      operator.resolveAbort({ kind: "accepted", commandId: operator.actions[0]!.commandId });
-      await Bun.sleep(20);
-      expect(operator.actions.map(({ kind }) => kind)).toEqual(["abort"]);
+      await until(() => operator.subscriptions === 2);
+
+      delegateAnother(inbox, session.connectionEpoch, "early");
+      const early = await answerTo(inbox, "early");
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+      delegateAnother(inbox, session.connectionEpoch, "settling");
+      const settling = await answerTo(inbox, "settling");
+      // The interrupt found the thread idle, which the operator reports as a cancelled turn.
+      operator.emit({
+        kind: "cancelled",
+        eventId: "cancel:no-active-run",
+        threadId: "operator-session",
+      });
+      await until(() => !runtime.ledger.operatorSettling());
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+
       expect(
         runtime.ledger
           .replay("voice-1", 0)
-          .events.filter((event) => event.type === "TaskCancelled"),
-      ).toHaveLength(1);
+          .events.filter((event) => event.type === "TaskCancelled")
+          .map((event) => event.taskId),
+      ).toEqual(["task-1"]);
+      expect(early).toMatchObject({ type: "error" });
+      expect(settling).toMatchObject({
+        type: "error",
+        error: { message: expect.stringContaining("settling the previous task") },
+      });
+      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
+        "abort:cancel",
+        "prompt:next",
+      ]);
       inbox.socket.close();
     } finally {
       await runtime.close();
     }
   });
+
+  test.each(["rejected", "indeterminate"] as const)(
+    "a task whose Cancel is %s after its thread resolves is cancelled unsent",
+    async (answer) => {
+      const { operator, runtime, inbox, session } = await delegationAwaitingThread();
+      try {
+        inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+        await until(() => operator.actions.length === 1);
+        operator.firstSubscription.resolve();
+        await until(() => operator.subscriptions === 2);
+
+        operator.resolveAbort({
+          kind: answer,
+          commandId: "cancel",
+          reason: "T3 did not interrupt",
+        });
+        await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+        // Only an accepted abort reports a cancelled turn, so nothing waits for one.
+        expect(runtime.ledger.operatorSettling()).toBe(false);
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+        expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
+          "abort:cancel",
+          "prompt:next",
+        ]);
+        inbox.socket.close();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   test("a pending task on a session with no thread is sent once after restart", async () => {
     const ledger = stoppedUnbound("pending");

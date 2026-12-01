@@ -22,8 +22,10 @@
 \*   Abort           dispatchControl sends the Cancel's abort to the thread
 \*   AbortAnswered   the abort's answer: accepted records cancelled through
 \*                   appendTaskEvent, a refusal changes nothing
-\*   CancelUnsent    dispatchPending finds an abort already on its way, so it
-\*                   records cancelled instead of sending
+\*   AwaitAbort      dispatchPending finds an abort already on its way, so it
+\*                   waits for the abort's answer instead of sending
+\*   CancelUnsent    once that answer is handled, a row the abort did not end is
+\*                   recorded cancelled, still unsent
 \*   Skip            dispatchPending finds the task already ended and sends nothing
 \*   RecordLate      an answer that arrives after the task ended records nothing
 \*   RecordAccepted  transitionTaskDispatch dispatching → active
@@ -52,7 +54,7 @@ CONSTANTS Broken, SendBeforeBind, NoRecheck
 
 VARIABLES
   row,            \* absent | pending | dispatching | active | indeterminate | failed | cancelled
-  pc,             \* idle | claimed | sent   (process-local; a crash clears it)
+  pc,             \* idle | claimed | awaiting | sent   (process-local; a crash clears it)
   outcome,        \* none | accepted | ambiguous | rejected
   sent,           \* how many times operator.dispatch was called for this command
   admitted,       \* the operator has taken the work
@@ -145,12 +147,19 @@ AbortAnswered ==
   /\ row' \in IF row \in {"dispatching", "active"} THEN {"cancelled", row} ELSE {row}
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, lateSend>>
 
-CancelUnsent ==
+AwaitAbort ==
   /\ ~NoRecheck
   /\ pc = "claimed"
   /\ row = "dispatching"
   /\ aborting
-  /\ row' = "cancelled"
+  /\ pc' = "awaiting"
+  /\ UNCHANGED <<row, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+
+\* An accepted abort has already recorded cancelled; a refused one leaves the row to this step.
+CancelUnsent ==
+  /\ pc = "awaiting"
+  /\ ~aborting
+  /\ row' = IF row = "dispatching" THEN "cancelled" ELSE row
   /\ pc' = "idle"
   /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
@@ -224,6 +233,7 @@ Next ==
   \/ CancelPending
   \/ Abort
   \/ AbortAnswered
+  \/ AwaitAbort
   \/ CancelUnsent
   \/ Skip
   \/ RecordLate
@@ -261,7 +271,7 @@ NoSendAfterCancel == ~lateSend
 
 TypeOk ==
   /\ row \in {"absent", "pending", "dispatching", "active", "indeterminate", "failed", "cancelled"}
-  /\ pc \in {"idle", "claimed", "sent"}
+  /\ pc \in {"idle", "claimed", "awaiting", "sent"}
   /\ outcome \in {"none", "accepted", "ambiguous", "rejected"}
   /\ sent \in 0..2
   /\ admitted \in BOOLEAN

@@ -627,7 +627,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
       }
     : undefined;
-  const abortsInFlight = new Set<string>();
+  /** Each task's abort from its claim until its answer has been handled. */
+  const abortsInFlight = new Map<string, Promise<void>>();
   const failuresDuringAbort = new Map<
     string,
     { event: OperatorEvent; operatorSessionId: string }
@@ -1351,10 +1352,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     }
     if (operator) {
+      const abort = abortsInFlight.get(claimed.taskId);
       if (!canStillSend(claimed, operator)) result = { ...NOT_SENT, commandId: claimed.commandId };
-      else if (abortsInFlight.has(claimed.taskId)) {
-        // A Cancel is already on its way to the thread, which never got this task.
-        cancelActive(claimed, claimed.commandId);
+      else if (abort) {
+        // A Cancel is already on its way to the thread, which never got this task. An accepted
+        // one ends the task and holds the thread until its cancelled turn arrives. Only an
+        // accepted abort reports that turn, so after any other answer the task ends here.
+        await abort;
+        if (active?.commandId === claimed.commandId) cancelActive(claimed, claimed.commandId);
         return;
       } else
         try {
@@ -1441,7 +1446,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       cancelActive(task, claimed.commandId);
       return "accepted";
     }
-    if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
+    const abort = claimed.kind === "abort" ? Promise.withResolvers<void>() : undefined;
+    if (abort) abortsInFlight.set(task.taskId, abort.promise);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
@@ -1457,7 +1463,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           reason: "Operator control dispatch threw",
         };
       }
-    if (claimed.kind === "abort") abortsInFlight.delete(task.taskId);
+    if (abort) {
+      abortsInFlight.delete(task.taskId);
+      // A claim waiting on it resumes only after the rest of this answer, which never awaits.
+      abort.resolve();
+    }
     if (!active || active.commandId !== task.commandId) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
     if (claimed.kind === "abort") active.retried = true;
