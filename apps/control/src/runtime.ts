@@ -524,8 +524,10 @@ function operatorUnreachable(error: unknown): boolean {
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
 
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
-  return result.kind === "indeterminate"
-    ? "Operator dispatch is indeterminate and requires reconciliation"
+  if (result.kind === "indeterminate")
+    return "Operator dispatch is indeterminate and requires reconciliation";
+  return result.reason === NOT_SENT.reason
+    ? "The operator could not be reached, so nothing was sent"
     : "The operator rejected the dispatch";
 }
 
@@ -1182,6 +1184,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return operator;
   };
 
+  /** The session's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
+  const resolveOperator = (sessionId: string) =>
+    operatorForSession(sessionId).catch((error: unknown) => {
+      if (!operatorUnreachable(error)) options.onError?.(error);
+      return undefined;
+    });
+
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const settleOnHangup = (sessionId: string) => {
     closeQuietLane(sessionId);
@@ -1341,6 +1350,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operator = await operatorForSession(claimed.sessionId);
       } catch (error) {
         unavailable = operatorUnreachable(error);
+        if (!unavailable) options.onError?.(error);
         result = { ...NOT_SENT, commandId: claimed.commandId };
       }
     }
@@ -1442,7 +1452,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (claimed.kind === "abort") abortsInFlight.add(task.taskId);
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
-    const operator = await operatorForSession(claimed.sessionId).catch(() => undefined);
+    const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
     if (!operator) result = { ...NOT_SENT, commandId: claimed.commandId };
     else
@@ -1558,7 +1568,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
-    const operator = await operatorForSession(claimed.sessionId).catch(() => undefined);
+    const operator = await resolveOperator(claimed.sessionId);
     let result: OperatorResult;
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else

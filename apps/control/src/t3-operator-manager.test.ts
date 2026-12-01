@@ -321,3 +321,24 @@ test("a T3 that refuses the configured project is a failure, not an outage", asy
     await fixture.cleanup();
   }
 });
+
+test("a settle that cannot connect is reported unless T3 is only unavailable", async () => {
+  const fixture = await lazyFixture();
+  const t3 = t3StandIn(fixture.workspaceRoot);
+  try {
+    fixture.manager.settleWhenIdle(target);
+    await Bun.sleep(50);
+    expect(fixture.errors).toEqual([]);
+
+    await fixture.writeCredential(t3.origin);
+    t3.refuseProject = true;
+    fixture.manager.settleWhenIdle(target);
+    await Bun.sleep(50);
+    expect(fixture.errors.map((error) => (error as Error).message)).toEqual([
+      expect.stringContaining("project not found"),
+    ]);
+  } finally {
+    t3.stop();
+    await fixture.cleanup();
+  }
+});

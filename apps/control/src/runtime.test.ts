@@ -7582,4 +7582,53 @@ describe("operator unavailable", () => {
       ledger.close();
     }
   });
+
+  test("a control action whose operator cannot be resolved reports why, and says it was not sent", async () => {
+    const ledger = stoppedWith("active");
+    const operator = new SwitchableOperator();
+    operator.available = false;
+    const manager = new SwitchableManager(operator);
+    const errors: unknown[] = [];
+    const runtime = await createOperatorRuntime({
+      operators: manager,
+      ledger,
+      recoveryRetryMs: 60_000,
+      onError: (error) => errors.push(error),
+    });
+    const progress = () =>
+      ledger
+        .replay("voice-1", 0)
+        .events.filter((event) => event.type === "TaskProgress")
+        .map((event) => (event.payload as { message: string }).message);
+    try {
+      operator.available = true;
+      const { inbox, session } = await resumeRecovered(runtime.port);
+      manager.refuseThreads = true;
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => progress().length === 1);
+      expect(progress()).toEqual(["The operator could not be reached, so nothing was sent"]);
+      expect(errors.map((error) => (error as Error).message)).toEqual(["thread not found"]);
+
+      // A refusal from the operator itself still reads as one.
+      manager.refuseThreads = false;
+      operator.dispatch = async (action) => ({
+        kind: "rejected",
+        commandId: action.commandId,
+        reason: "busy",
+      });
+      inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(session.connectionEpoch),
+          commandId: "cancel-2",
+          eventId: "event-cancel-2",
+        }),
+      );
+      await until(() => progress().length === 2);
+      expect(progress()[1]).toBe("The operator rejected the dispatch");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
 });

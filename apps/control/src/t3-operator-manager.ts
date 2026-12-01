@@ -197,9 +197,12 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
   }
 
   settleWhenIdle(target: OperatorTarget): void {
+    // Best effort: a settle that cannot connect is dropped, and reported unless T3 is just down.
     this.connect().then(
       (manager) => manager.settleWhenIdle(target),
-      () => undefined,
+      (error: unknown) => {
+        if (!(error instanceof OperatorUnavailableError)) this.#settings.onError?.(error);
+      },
     );
   }
 
