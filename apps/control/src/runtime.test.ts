@@ -8795,6 +8795,7 @@ async function offlineVoiceCall(
     name: "delegate_to_operator" | "queue_operator_task" | "cancel_operator_task",
     instruction?: string,
     offerId?: string,
+    taskId?: string,
   ) =>
     runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
@@ -8803,6 +8804,7 @@ async function offlineVoiceCall(
       name,
       ...(instruction ? { instruction } : {}),
       ...(offerId ? { offerId } : {}),
+      ...(taskId ? { taskId } : {}),
     });
   /** The offer open right now, if any. */
   const offerId = () => {
@@ -9012,6 +9014,36 @@ describe("queueing work while T3 is down", () => {
       voice.operator.available = true;
       await until(() => voice.prompts().length === 1);
       expect(voice.prompts()).toEqual(["Fix the failing build"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("a held request claimed when T3 returns can still be cancelled by voice before it runs", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const created = Promise.withResolvers<void>();
+      const create = voice.manager.create.bind(voice.manager);
+      voice.manager.create = async (...args) => {
+        await created.promise;
+        return create(...args);
+      };
+
+      voice.operator.available = true;
+      await until(() => voice.dispatches().some(({ state }) => state === "dispatching"));
+      const waiting = voice.runtime.waitingTask("voice-1");
+      expect(waiting).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+        taskId: expect.any(String),
+      });
+
+      await voice.call("stop", "cancel_operator_task", undefined, undefined, waiting!.taskId);
+      created.resolve();
+      await until(() => voice.dispatches().at(-1)?.state === "cancelled");
+      expect(voice.prompts()).toEqual([]);
     } finally {
       await voice.close();
     }

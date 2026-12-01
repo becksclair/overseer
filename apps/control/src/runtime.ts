@@ -3860,7 +3860,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           instruction: connection.offer.instruction,
           offerId: connection.offer.id,
         };
-      const held = queuedTask(sessionId);
+      // A held request the drain claimed stays cancellable as held until it is running.
+      const held =
+        queuedTask(sessionId) ??
+        (active?.sessionId === sessionId && active.state === "dispatching" && active.queuedAt
+          ? active
+          : undefined);
       return held
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
         : undefined;
