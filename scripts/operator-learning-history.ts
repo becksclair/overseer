@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, constants } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,7 +26,11 @@ type Task = {
 // Its terminal event identifies the exact T3 run. A T3 project listing alone also
 // contains lookup, scheduled and test threads that have no active session binding.
 export function openHistory(ledgerPath: string, statePath: string) {
-  const db = new Database(statePath, { create: true });
+  // SQLITE_OPEN_URI lets ATTACH honour mode=ro where SQLite is not built with URI filenames on.
+  const db = new Database(
+    statePath,
+    constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE | constants.SQLITE_OPEN_URI,
+  );
   try {
     const ledger = pathToFileURL(ledgerPath);
     ledger.searchParams.set("mode", "ro");
