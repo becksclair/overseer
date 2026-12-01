@@ -23,8 +23,9 @@
 \*                   records cancelled without T3 (dispatchControl, sendStarted
 \*                   unset), so nothing is left to interrupt the next task
 \*   Abort           dispatchControl sends the Cancel's abort to the session's
-\*                   thread, only once the claim's send has begun; it resolves
-\*                   the thread first, so the thread is bound
+\*                   thread, only once the claim's send has begun or the task
+\*                   is active; it resolves the thread first, so the thread is
+\*                   bound
 \*   AbortAnswered   the abort's answer: accepted records cancelled through
 \*                   appendTaskEvent; a refusal or an ambiguous answer leaves the
 \*                   task live, as for any task the operator may be running
@@ -147,12 +148,13 @@ CancelClaimed ==
   /\ asked' = TRUE
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
 
-\* A Cancel for a claim whose send has begun can reach the thread before or after the send's answer.
+\* A Cancel for a claim whose send has begun can reach the thread before or after the send's
+\* answer, and a Cancel for an accepted task reaches it while the task is active.
 Abort ==
   /\ ~needsRecovery
   /\ bound
-  /\ pc = "sent"
-  /\ row = "dispatching"
+  /\ \/ pc = "sent" /\ row = "dispatching"
+     \/ row = "active"
   /\ ~aborting
   /\ aborting' = TRUE
   /\ asked' = TRUE
