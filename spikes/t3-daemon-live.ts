@@ -2,9 +2,10 @@
  * Live daemon-level acceptance against the local T3 Code server.
  *
  * Runs the real operator runtime with the real T3 operator manager (signed-in credential, the
- * dedicated operator project) and drives one voice session through: create, OpenAI delegation,
- * mid-run steer, structured question, cancellation, hang-up settle, resume, and deletion.
- * The realtime provider is a local stub; only the operator backend is real.
+ * dedicated operator project) and drives one voice session through: start, OpenAI delegation
+ * (which creates the session's thread), mid-run steer, structured question, cancellation, hang-up
+ * settle, resume, and deletion. The realtime provider is a local stub; only the operator backend
+ * is real.
  *
  * Usage: bun spikes/t3-daemon-live.ts
  */
@@ -132,20 +133,19 @@ try {
     };
   });
 
-  await step("create", async () => {
+  await step("start", async () => {
     await control.opened;
     control.ws.send(
       JSON.stringify({ type: "start", sessionId: SESSION, provider: "openai", owner: "desktop" }),
     );
     epoch = (await control.next("session", 60_000)).connectionEpoch;
-    threadId = runtime.ledger.operatorBinding(SESSION)!.opencodeSessionId;
-    const shell = await thread(threadId);
     await fetch(`${base}/v1/openai/calls`, {
       method: "POST",
       headers,
       body: JSON.stringify({ sessionId: SESSION, connectionEpoch: epoch, sdp: "v=0\r\n" }),
     });
-    return { threadId, runCount: shell.runCount, runtimeMode: shell.runtimeMode };
+    // The session's thread is created by its first delegation, not at start.
+    return { threadBound: runtime.ledger.operatorBinding(SESSION) !== undefined };
   });
 
   await step("delegate", async () => {
@@ -157,9 +157,19 @@ try {
       instruction: "Reply with exactly: live check ok",
     });
     const taskId = latestTaskId()!;
+    const binding = runtime.ledger.operatorBinding(SESSION);
+    if (!binding) throw new Error("The first delegation did not create the session's thread");
+    threadId = binding.opencodeSessionId;
+    const shell = await thread(threadId);
     const terminal = await waitFor("delegate terminal", () => terminalFor(taskId));
     await waitFor("function output", () => outputs.length > 0 || undefined, 10_000);
-    return { terminal: terminal.type, payload: terminal.payload, voiceOutputs: outputs.length };
+    return {
+      threadId,
+      runtimeMode: shell.runtimeMode,
+      terminal: terminal.type,
+      payload: terminal.payload,
+      voiceOutputs: outputs.length,
+    };
   });
 
   await step("steer", async () => {
