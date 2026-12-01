@@ -8854,10 +8854,11 @@ describe("queueing work while T3 is down", () => {
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {
-      // She talks past the offer: it was only for her next turn.
+      // She talks past the offer: it was only for her next turn, and one more to ask again.
       await voice.askWhileDown("ask", "Fix the failing build");
-      voice.said("No, leave it", 1_000);
-      voice.said("Yes, tell me a joke", 2_000);
+      voice.said("Hmm", 1_000);
+      voice.said("Tell me about your day", 2_000);
+      voice.said("Yes, tell me a joke", 3_000);
       await voice.call("late-yes", "queue_operator_task");
       expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
 
@@ -8897,6 +8898,40 @@ describe("queueing work while T3 is down", () => {
         "cancelled",
         "failed",
       ]);
+    } finally {
+      await voice.close();
+    }
+  });
+
+  test("her no to the offer drops it and leaves a request she held earlier alone", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.call("yes", "queue_operator_task");
+      await voice.askWhileDown("ask-2", "Count the files");
+      // Asked again after an unclear answer, she says no on her second turn.
+      voice.said("Hmm, maybe", 1_000);
+      voice.said("No, leave it", 2_000);
+      await voice.call("no", "cancel_operator_task");
+
+      expect(voice.output("no")).toEqual({ status: "not_queued" });
+      expect(voice.runtime.waitingTask("voice-1")).toEqual({
+        state: "queued",
+        instruction: "Fix the failing build",
+      });
+      await voice.call("late-yes", "queue_operator_task");
+      expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
+
+      await voice.askWhileDown("ask-3", "Name the branch");
+      voice.said("Hmm, maybe", 3_000);
+      voice.said("Yes, do that later", 4_000);
+      await voice.call("yes-3", "queue_operator_task");
+      expect(voice.output("yes-3")).toEqual({ status: "queued" });
+      expect(
+        voice
+          .dispatches()
+          .flatMap(({ instruction, state }) => (state === "queued" ? [instruction] : [])),
+      ).toEqual(["Fix the failing build", "Name the branch"]);
     } finally {
       await voice.close();
     }

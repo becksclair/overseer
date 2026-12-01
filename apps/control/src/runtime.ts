@@ -755,7 +755,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     surroundings?: CallSurroundings;
     screen?: AndroidScreenOffer;
     voiceCallId?: string;
-    /** A request T3 could not take, offered to be held until it answers: open for her next turn. */
+    /**
+     * A request T3 could not take, offered to be held until it answers: open for her next turn, and
+     * one more if she has to be asked again.
+     */
     offer?: { instruction: string; userTurns: number };
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
@@ -3695,7 +3698,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (call.name === "cancel_operator_task") {
+      const declined = connection.offer !== undefined;
       connection.offer = undefined;
+      // With nothing running, her no answers the offer; it does not stop what she held earlier.
+      if (declined && active?.sessionId !== call.voiceSessionId) {
+        await options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status: "not_queued" },
+        });
+        return;
+      }
       const task =
         active?.sessionId === call.voiceSessionId ? active : queuedTask(call.voiceSessionId);
       if (!task) throw new Error("No matching active task to cancel");
@@ -3808,8 +3822,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         service.publish,
       );
-      // The offer to hold a request is answered in her next turn, or not at all.
-      if (turn.role === "user" && connection.offer && ++connection.offer.userTurns > 1)
+      // The offer to hold a request is answered in her next turns, or not at all.
+      if (turn.role === "user" && connection.offer && ++connection.offer.userTurns > 2)
         connection.offer = undefined;
     },
     /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
