@@ -1095,6 +1095,8 @@ const eventPayloadSchemas = {
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({
     title: z.string().min(1).optional(),
+    /** Held until T3 Code answers: it does not hold the operator until it starts. */
+    queued: z.literal(true).optional(),
     submission: z
       .object({
         text: z.string(),
@@ -1106,6 +1108,8 @@ const eventPayloadSchemas = {
   TaskProgress: z.object({
     subagent: operatorSubagentSchema.optional(),
     message: z.string().min(1),
+    /** A held task was sent to T3 Code and now holds the operator. */
+    started: z.literal(true).optional(),
     itemId: z.string().min(1).optional(),
     detail: z
       .strictObject({

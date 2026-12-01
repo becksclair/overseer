@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
-import { createChatProjection } from "./chat-events";
+import { createChatProjection, createHeldTasks } from "./chat-events";
 
 function event(type: EventEnvelope["type"], payload: unknown, id = type as string): EventEnvelope {
   return eventEnvelopeSchema.parse({
@@ -138,4 +138,27 @@ test("replays one card per subagent and stops live elapsed time when its parent 
     subagent: { status: "completed", endedAt: "2026-01-01T00:00:00.000Z" },
   });
   expect(feed.rows(event("TaskCompleted", { summary: "Done" }))).toHaveLength(1);
+});
+
+test("requests held until T3 Code answers stay out of the way of new work, and each can be stopped", () => {
+  const held = createHeldTasks();
+  const on = (type: EventEnvelope["type"], payload: unknown, taskId: string) =>
+    held.apply({ ...event(type, payload, `${type}:${taskId}`), taskId });
+  on("TaskAccepted", { title: "Fix the build", queued: true }, "first");
+  on("TaskAccepted", { title: "Count the files", queued: true }, "second");
+  on("TaskAccepted", { title: "Name the branch" }, "running");
+  expect(held.has("first")).toBeTrue();
+  expect(held.has("running")).toBeFalse();
+
+  // Stop takes the running work first, then the newest held request, then the older one.
+  expect(held.stopTarget("running")).toBe("running");
+  on("TaskCompleted", {}, "running");
+  expect(held.stopTarget(undefined)).toBe("second");
+  on("TaskCancelled", {}, "second");
+  expect(held.stopTarget(undefined)).toBe("first");
+
+  // Once T3 Code answers, the held request runs.
+  expect(on("TaskProgress", { message: "Sent to T3 Code", started: true }, "first")).toBe("first");
+  expect(held.has("first")).toBeFalse();
+  expect(held.stopTarget(undefined)).toBeUndefined();
 });

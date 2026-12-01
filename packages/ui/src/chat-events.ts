@@ -1,6 +1,38 @@
 import type { EventEnvelope } from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 
+/**
+ * The requests a session holds until T3 Code answers, oldest first. They do not hold the
+ * operator, so they never block new work; each stays cancellable until it starts.
+ */
+export function createHeldTasks() {
+  const held: string[] = [];
+  return {
+    /** Tracks one event, and returns the held task it started, if it started one. */
+    apply(event: EventEnvelope): string | undefined {
+      const taskId = event.taskId;
+      if (taskId === undefined) return;
+      if (event.type === "TaskAccepted") {
+        if (event.payload.queued && !held.includes(taskId)) held.push(taskId);
+        return;
+      }
+      const index = held.indexOf(taskId);
+      if (index < 0) return;
+      const started = event.type === "TaskProgress" && event.payload.started === true;
+      const ended =
+        event.type === "TaskCompleted" ||
+        event.type === "TaskFailed" ||
+        event.type === "TaskCancelled";
+      if (started || ended) held.splice(index, 1);
+      return started ? taskId : undefined;
+    },
+    has: (taskId: string | undefined) => taskId !== undefined && held.includes(taskId),
+    /** The task Stop cancels: the running one, otherwise the newest held request. */
+    stopTarget: (running: string | undefined) => running ?? held.at(-1),
+    clear: () => void held.splice(0),
+  };
+}
+
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;

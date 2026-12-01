@@ -8887,6 +8887,33 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("a held request's events say it waits without holding the operator, then that it started", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      await voice.answer("yes", "queue_operator_task");
+      const held = voice.dispatches()[1]!;
+      const events = () =>
+        voice.runtime.ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.taskId === held.task_id)
+          .map(({ type, payload }) => ({ type, payload }));
+      expect(events()).toEqual([
+        { type: "TaskAccepted", payload: { title: "Fix the failing build", queued: true } },
+        { type: "TaskProgress", payload: { message: "Waiting for T3 Code to be available" } },
+      ]);
+
+      voice.operator.available = true;
+      await until(() => voice.dispatches()[1]?.state === "active");
+      expect(events().at(-1)).toEqual({
+        type: "TaskProgress",
+        payload: { message: "Sent to T3 Code", started: true },
+      });
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("a held request is sent once T3 returns even when her call never heard it was held", async () => {
     const voice = await offlineVoiceCall();
     try {

@@ -401,14 +401,21 @@ function taskId(command: CommandEnvelope): string {
   return command.taskId ?? command.commandId;
 }
 
-function taskAccepted(command: Extract<CommandEnvelope, { type: "TaskSteer" }>): EventDraft {
+/** `queued` when she chose to hold it until T3 Code answers. */
+function taskAccepted(
+  command: Extract<CommandEnvelope, { type: "TaskSteer" }>,
+  queued = false,
+): EventDraft {
   return {
     eventId: `accepted:${command.commandId}`,
     source: "operator",
     ingestionPolicy: "eligible",
     taskId: taskId(command),
     type: "TaskAccepted",
-    payload: { title: command.payload.instruction.slice(0, 120) },
+    payload: {
+      title: command.payload.instruction.slice(0, 120),
+      ...(queued ? { queued: true as const } : {}),
+    },
   };
 }
 
@@ -1486,6 +1493,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       retryQueue();
       return;
     }
+    // A held task leaves the queue for good once T3 may have it: now it holds the operator.
+    if (claimed.queuedAt && result.kind !== "rejected")
+      append(claimed, {
+        eventId: `started:${claimed.commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+        payload: { message: "Sent to T3 Code", started: true },
+      });
     if (result.kind === "accepted") {
       // Events and imports can already be using this object while the send is awaiting its ack.
       Object.assign(
@@ -3542,7 +3558,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.commitCommand(
       command,
       () => [
-        taskAccepted(command),
+        taskAccepted(command, true),
         {
           eventId: `queued:${commandId}`,
           source: "operator",
