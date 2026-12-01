@@ -160,6 +160,7 @@ async function startDaemon(
         | "handleVisualQuestion"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
+        | "waitingTask"
         | "recordVoiceTurn"
       >
     | undefined;
@@ -184,6 +185,7 @@ async function startDaemon(
     canInspectScreen: (voiceSessionId) =>
       voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
+    waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
       ? {}
