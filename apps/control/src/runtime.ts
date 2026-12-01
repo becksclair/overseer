@@ -3020,9 +3020,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!pending) return Promise.resolve();
     pending.attempt ??= (async () => {
       const { operator, events, abort } = await subscribeRecovered(pending.sessionId);
-      // Once the recovered task was cancelled unsent, another session's task can hold the
-      // operator. The recovered session has no run to replay then, and its next use recovers it.
-      const holds = () => !active || active.sessionId === pending.sessionId;
+      // Once the recovered task was cancelled unsent, another session's task, or its cancelled
+      // turn, can hold the operator. The recovered session has no run to replay then, and its
+      // next use recovers it.
+      const holds = () => {
+        const holder =
+          active?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+        return holder === undefined || holder === pending.sessionId;
+      };
       if (!(await moveSubscription(operator, events, abort, holds))) return;
       sessionOperators.set(pending.sessionId, operator);
       clearTimeout(pending.retry);

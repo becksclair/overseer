@@ -7523,56 +7523,76 @@ describe("operator unavailable", () => {
     }
   });
 
-  test("a recovery that finishes after its pending task was cancelled leaves another session's task subscribed", async () => {
-    const ledger = stoppedWith("pending", "operator-session-voice-1");
-    const operator = new SwitchableOperator();
-    const manager = new SwitchableManager(operator);
-    // The recovered session's thread, whose subscription the test holds open.
-    const recovered = new GatedSubscriptionOperator("operator-session-voice-1");
-    manager.operators.set(recovered.target.threadId, recovered);
-    operator.available = false;
-    const runtime = await createOperatorRuntime({
-      operators: manager,
-      ledger,
-      recoveryRetryMs: 10,
-    });
-    try {
-      operator.available = true;
-      await until(() => recovered.subscribing === 1);
-      const { inbox, session } = await resumeRecovered(runtime.port);
-      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-      await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
-      const second = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      second.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-2",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const secondSession = await second.type("session");
-      second.socket.send(
-        JSON.stringify({
-          ...taskCommand("voice-2", secondSession.connectionEpoch, "next"),
-          taskId: "task-2",
-        }),
-      );
-      await until(() => ledger.taskDispatchForCommand("next")?.state === "active");
+  test.each(["running", "settling"] as const)(
+    "a recovery that finishes after its pending task was cancelled leaves another session's %s task subscribed",
+    async (state) => {
+      const ledger = stoppedWith("pending", "operator-session-voice-1");
+      const operator = new SwitchableOperator();
+      const manager = new SwitchableManager(operator);
+      // The recovered session's thread, whose subscription the test holds open.
+      const recovered = new GatedSubscriptionOperator("operator-session-voice-1");
+      manager.operators.set(recovered.target.threadId, recovered);
+      operator.available = false;
+      const runtime = await createOperatorRuntime({
+        operators: manager,
+        ledger,
+        recoveryRetryMs: 10,
+      });
+      try {
+        operator.available = true;
+        await until(() => recovered.subscribing === 1);
+        const { inbox, session } = await resumeRecovered(runtime.port);
+        inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+        await until(() => ledger.taskDispatchForCommand("recovered")?.state === "cancelled");
+        const second = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+        second.socket.send(
+          JSON.stringify({
+            type: "start",
+            sessionId: "voice-2",
+            provider: "openai",
+            owner: "desktop",
+          }),
+        );
+        const secondSession = await second.type("session");
+        second.socket.send(
+          JSON.stringify({
+            ...taskCommand("voice-2", secondSession.connectionEpoch, "next"),
+            taskId: "task-2",
+          }),
+        );
+        await until(() => ledger.taskDispatchForCommand("next")?.state === "active");
+        if (state === "settling") {
+          // Its Cancel is accepted, so the thread is held until the cancelled turn ends.
+          second.socket.send(
+            JSON.stringify({
+              ...taskCommand("voice-2", secondSession.connectionEpoch, "cancel-next"),
+              taskId: "task-2",
+              type: "TaskCancel",
+              payload: { reason: "Stop" },
+            }),
+          );
+          await until(() => ledger.operatorSettling());
+        }
 
-      recovered.firstSubscription.resolve();
-      await Bun.sleep(20);
-      operatorReply(operator, "reply-next", "Done.");
-      operatorFinish(operator, "run-next");
-      await until(() => ledger.taskDispatchForCommand("next")?.state === "completed");
-      expect(recovered.actions).toEqual([]);
-      inbox.socket.close();
-      second.socket.close();
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
-  });
+        recovered.firstSubscription.resolve();
+        await Bun.sleep(20);
+        if (state === "running") {
+          operatorReply(operator, "reply-next", "Done.");
+          operatorFinish(operator, "run-next");
+          await until(() => ledger.taskDispatchForCommand("next")?.state === "completed");
+        } else {
+          operator.emit({ kind: "cancelled", eventId: "run-next", threadId: "operator-session" });
+          await until(() => !ledger.operatorSettling());
+        }
+        expect(recovered.actions).toEqual([]);
+        inbox.socket.close();
+        second.socket.close();
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("a command waiting on recovery when the runtime closes is not sent", async () => {
     const ledger = stoppedWith("active");
