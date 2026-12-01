@@ -8488,6 +8488,72 @@ describe("operator thread created on first use", () => {
     }
   });
 
+  test("an idle-thread answer to an earlier Cancel does not release the thread a later Cancel holds", async () => {
+    const operator = new DeferredAbortOperator();
+    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    try {
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      inbox.socket.send(JSON.stringify(taskCommand("voice-1", connectionEpoch, "c1")));
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      inbox.socket.send(JSON.stringify(cancelTask(connectionEpoch)));
+      await until(() => operator.actions.length === 2);
+      // The run finishes first, so T3 will answer that interrupt from an idle thread.
+      operatorReply(operator, "reply-1", "Done.");
+      operatorFinish(operator, "run-1");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "completed");
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
+
+      delegateAnother(inbox, connectionEpoch, "next");
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+      inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(connectionEpoch),
+          commandId: "cancel-next",
+          taskId: "task-next",
+        }),
+      );
+      await until(() => operator.actions.length === 4);
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel-next" });
+      await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "cancelled");
+
+      // The first Cancel's idle answer arrives only now, and is not the end of next's turn.
+      operator.emit({
+        kind: "cancelled",
+        eventId: "cancel:no-active-run",
+        threadId: "operator-session",
+      });
+      await Bun.sleep(20);
+      expect(runtime.ledger.operatorSettling()).toBe(true);
+      delegateAnother(inbox, connectionEpoch, "too-early");
+      expect(await answerTo(inbox, "too-early")).toMatchObject({
+        type: "error",
+        error: { message: expect.stringContaining("settling the previous task") },
+      });
+
+      // The answer to next's own Cancel releases the thread.
+      operator.emit({
+        kind: "cancelled",
+        eventId: "cancel-next:no-active-run",
+        threadId: "operator-session",
+      });
+      await until(() => !runtime.ledger.operatorSettling());
+      delegateAnother(inbox, connectionEpoch, "after");
+      await until(() => runtime.ledger.taskDispatchForCommand("after")?.state === "active");
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("a task cancelled while its thread is created leaves the subscription with the task after it", async () => {
     const operator = new FakeOperator();
     const manager = new GatedCreateManager(operator);

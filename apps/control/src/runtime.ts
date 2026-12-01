@@ -620,6 +620,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
     : undefined;
   let operatorSettling = ledger.operatorSettling();
+  /** The task whose cancelled turn the settling fence waits on, when this process cancelled it. */
+  let settlingFor: string | undefined;
+  /** The turn the fence waited on has ended, so the next task may have the thread. */
+  const settled = () => {
+    ledger.setOperatorSettling(false);
+    operatorSettling = false;
+    settlingFor = undefined;
+  };
   let coordinatorReportDelivery = Promise.resolve();
   let deferredCoordinatorCompletion:
     | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
@@ -1555,6 +1563,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       failuresDuringAbort.delete(task.taskId);
       ledger.setOperatorSettling(true);
       operatorSettling = true;
+      settlingFor = task.commandId;
       cancelActive(task, claimed.commandId);
     } else {
       ledger.transitionOperatorAction(claimed.commandId, "dispatching", "completed");
@@ -2550,8 +2559,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       "completed",
     );
     active = undefined;
-    ledger.setOperatorSettling(false);
-    operatorSettling = false;
+    settled();
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
@@ -2566,8 +2574,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     active = undefined;
     deferredCoordinatorCompletion = undefined;
-    ledger.setOperatorSettling(false);
-    operatorSettling = false;
+    settled();
   }
 
   /**
@@ -2806,14 +2813,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
     if (aborted !== undefined) {
       idleAborts.delete(event.eventId);
-      if (task && task.commandId !== aborted) return;
+      // It ends only the turn of the task its abort was for: the active one, or the one whose
+      // cancelled turn holds the thread.
+      if ((task?.commandId ?? settlingFor) !== aborted) return;
     }
     if (!task) {
       // Any terminal event ends the turn an accepted cancellation was waiting on.
-      if (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed") {
-        ledger.setOperatorSettling(false);
-        operatorSettling = false;
-      }
+      if (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
+        settled();
       return;
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
@@ -2976,8 +2983,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
         active = undefined;
         deferredCoordinatorCompletion = undefined;
-        ledger.setOperatorSettling(false);
-        operatorSettling = false;
+        settled();
         break;
     }
   }
