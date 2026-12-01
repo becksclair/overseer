@@ -9067,6 +9067,60 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test.each([true, false])(
+    "a Cancel she was told succeeded ends the task across a crash before it was recorded (held: %s)",
+    async (queued) => {
+      const path = runtimeDatabasePath();
+      const first = new Ledger(path);
+      const epoch = first.startSessionConnection("voice-1", "openai", "desktop");
+      first.commitCommand(
+        { ...taskCommand("voice-1", epoch, "work"), taskId: "task-work" },
+        () => [],
+        undefined,
+        undefined,
+        undefined,
+        { queued },
+      );
+      // The Cancel is acknowledged and claimed, and overseerd stops before the task is ended.
+      expect(
+        first.commitCommand(
+          {
+            ...taskCommand("voice-1", epoch, "cancel"),
+            taskId: "task-work",
+            type: "TaskCancel",
+            payload: { reason: "Stop" },
+          },
+          () => [],
+        ).outcome.status,
+      ).toBe("succeeded");
+      expect(first.claimOperatorAction("cancel")?.state).toBe("dispatching");
+      first.close();
+
+      const ledger = new Ledger(path);
+      const operator = new SwitchableOperator();
+      const runtime = await createOperatorRuntime({
+        operators: new SwitchableManager(operator),
+        ledger,
+        recoveryRetryMs: 10,
+      });
+      try {
+        expect(ledger.taskDispatchForCommand("work")?.state).toBe("cancelled");
+        expect(
+          ledger.database
+            .query<{ state: string }, []>(
+              "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+            )
+            .get()?.state,
+        ).toBe("completed");
+        await Bun.sleep(100);
+        expect(operator.actions).toEqual([]);
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
   test("a held request's result after the accepting call ended is kept for her, also across a restart", async () => {
     // The call that accepted it has ended by the time T3 returns.
     const voice = await offlineVoiceCall();

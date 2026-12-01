@@ -6,10 +6,11 @@
  * run of that model, with the quarantine removed, must find a second handoff,
  * a third, sending before the session's thread is recorded, must fail work the
  * operator took, a fourth, sending without looking again after the thread is
- * resolved, must send work a Cancel already stopped, and a fifth, queueing a
- * held request again after its send was answered, must find a second handoff.
- * The traces below then run those crash states through the real ledger and the
- * real runtime startup gate.
+ * resolved, must send work a Cancel already stopped, a fifth, queueing a
+ * held request again after its send was answered, must find a second handoff,
+ * and a sixth, a recovery that ignores a Cancel acknowledged before a crash,
+ * must send work she was told was cancelled. The traces below then run those
+ * crash states through the real ledger and the real runtime startup gate.
  *
  * Usage: bun run verify:task-dispatch
  */
@@ -277,6 +278,29 @@ async function seed(path: string, bound = true, queued = false): Promise<void> {
   }
 }
 
+/**
+ * She cancelled the stored task and was told it succeeded, and the daemon stopped after the
+ * Cancel's action was claimed but before the task was recorded as cancelled.
+ */
+function cancelWithoutRecording(path: string): void {
+  const ledger = new Ledger(path);
+  try {
+    const epoch = ledger.taskDispatchForCommand(COMMAND)?.connectionEpoch;
+    if (epoch === undefined) throw new Error("the task to cancel is missing");
+    const cancel = {
+      ...steer("cancel-command", TASK, epoch),
+      type: "TaskCancel" as const,
+      payload: { reason: "Stop" },
+    };
+    if (ledger.commitCommand(cancel, () => []).outcome.status !== "succeeded")
+      throw new Error("the Cancel was not acknowledged as succeeded");
+    if (ledger.claimOperatorAction("cancel-command")?.state !== "dispatching")
+      throw new Error("the Cancel's action was not claimed before the crash");
+  } finally {
+    ledger.close();
+  }
+}
+
 function claimWithoutSending(path: string): void {
   const ledger = new Ledger(path);
   try {
@@ -504,6 +528,16 @@ async function realTraces(): Promise<void> {
     await seed(queuedBoundClaim, true, true);
     claimWithoutSending(queuedBoundClaim);
     await expectHandoffs(queuedBoundClaim, "accepted", { state: "indeterminate", prompts: 0 });
+
+    // A Cancel she was told succeeded, of a held or a pending task, whose cancellation was not
+    // recorded before the crash: startup ends the task, and nothing is sent.
+    for (const queued of [true, false]) {
+      const cancelled = join(directory, `cancelled-${queued ? "queued" : "pending"}.sqlite`);
+      await seed(cancelled, true, queued);
+      cancelWithoutRecording(cancelled);
+      await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });
+      await expectHandoffs(cancelled, "accepted", { state: "cancelled", prompts: 0 });
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -530,8 +564,11 @@ if (unchecked.code === 0 || !unchecked.output.includes("Invariant NoSendAfterCan
 const requeued = tlc(jar, "TaskDispatchRequeueAfterSend.cfg");
 if (requeued.code === 0 || !requeued.output.includes("Invariant AtMostOneSend is violated"))
   fail("queueing a held request again after its send did not fail the check", requeued.output);
+const lost = tlc(jar, "TaskDispatchCancelLost.cfg");
+if (lost.code === 0 || !lost.output.includes("Invariant NoSendAfterCancel is violated"))
+  fail("recovering without an acknowledged Cancel did not fail the check", lost.output);
 await realTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a held task is queued again only when nothing was sent, and removing any of those guards makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, and removing any of those guards makes the model fail.\n`,
 );

@@ -3820,6 +3820,30 @@ export class Ledger {
           },
           "failed",
         );
+    // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
+    // task that was never sent is ended here, before startup can send it. The same append
+    // completes the Cancel.
+    const cancelled = this.database
+      .query<{ command_id: string; action_id: string }, []>(`
+        SELECT d.command_id, MIN(a.command_id) AS action_id FROM task_dispatches d
+        JOIN operator_actions a ON a.session_id = d.session_id AND a.task_id = d.task_id
+        WHERE d.state IN ('pending','queued') AND a.kind = 'abort'
+          AND a.state IN ('pending','dispatching','indeterminate')
+        GROUP BY d.command_id
+      `)
+      .all();
+    for (const { command_id, action_id } of cancelled)
+      this.appendTaskEvent(
+        command_id,
+        {
+          eventId: `cancelled:${action_id}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
+        },
+        "cancelled",
+      );
     return this.transaction(() => {
       const interrupted = this.database
         .query<TaskDispatchRow, []>("SELECT * FROM task_dispatches WHERE state = 'dispatching'")

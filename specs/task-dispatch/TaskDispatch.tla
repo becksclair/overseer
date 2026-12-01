@@ -31,12 +31,16 @@
 \*                   before it). The same step marks the claim sendStarted.
 \*   NotSent         dispatchPending could not resolve or create the thread, so
 \*                   it records failed without sending
-\*   CancelPending   a TaskCancel for a row no one has claimed, pending or
-\*                   queued, records cancelled without T3 (runtime.ts
-\*                   dispatchControl)
-\*   CancelClaimed   a TaskCancel for a claim that has not started its send also
-\*                   records cancelled without T3 (dispatchControl, sendStarted
-\*                   unset), so nothing is left to interrupt the next task
+\*   CancelCommit    ledger.commitCommand stores a TaskCancel's receipt as
+\*                   succeeded, for a row no one has claimed, pending or queued,
+\*                   or for a claim that has not started its send (sendStarted
+\*                   unset). She is told it is cancelled from here on.
+\*   CancelApply     dispatchControl then records cancelled without T3, so
+\*                   nothing is left to interrupt the next task. It runs in the
+\*                   same JavaScript turn as the receipt (service.ts calls
+\*                   afterCommit, and the voice path dispatchControl, with no
+\*                   await between), so only a crash can fall between the two:
+\*                   they are separate SQLite transactions.
 \*   Abort           dispatchControl sends the Cancel's abort to the session's
 \*                   thread, only once the claim's send has begun or the task
 \*                   is active; it resolves the thread first, so the thread is
@@ -53,8 +57,9 @@
 \*                   and whether the operator already took the work all survive
 \*   Recover         ledger.recoverTaskDispatches fails a dispatching row whose
 \*                   generation has no thread (nothing was sent), or queues it
-\*                   again when it was held, and turns any other dispatching
-\*                   row into indeterminate. createOperatorRuntime then calls
+\*                   again when it was held, then cancels a pending or queued
+\*                   row whose acknowledged Cancel was not applied, and turns
+\*                   any other dispatching row into indeterminate. createOperatorRuntime then calls
 \*                   dispatchPending only when the row is still pending, and
 \*                   a queued row waits for ClaimQueued (runtime.ts, the
 \*                   startup gate)
@@ -67,12 +72,14 @@
 \* a Cancel that lands meanwhile is overtaken by the work it cancelled.
 \* RequeueAfterSend models a held row queued again after its send was answered,
 \* refused or ambiguously, so the next claim sends it a second time.
+\* CancelLost models a recovery that ignores a Cancel acknowledged before a
+\* crash: startup sends the work she was told was cancelled.
 \* Reset needs the row ended first, so a send that waits for a live row cannot
 \* reach a superseded thread either.
 
 EXTENDS Integers
 
-CONSTANTS Broken, SendBeforeBind, NoRecheck, RequeueAfterSend
+CONSTANTS Broken, SendBeforeBind, NoRecheck, RequeueAfterSend, CancelLost
 
 VARIABLES
   row,            \* absent | queued | pending | dispatching | active | indeterminate | failed | cancelled
@@ -87,11 +94,14 @@ VARIABLES
   lateSend,       \* a send started after a Cancel reached the task
   held,           \* she chose to hold the request until T3 answers (queued_at)
   available,      \* T3 Code answers right now
-  tried           \* a send to the thread began (sendStarted), whether or not T3 received it
+  tried,          \* a send to the thread began (sendStarted), whether or not T3 received it
+  cancelReq,      \* a Cancel's succeeded receipt is stored and the row is not yet cancelled
+  cancelling      \* the process is between that receipt and applying it (a crash clears it)
 
 vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
-          held, available, tried>>
-others == <<held, available, tried>>
+          held, available, tried, cancelReq, cancelling>>
+others == <<held, available, tried, cancelReq, cancelling>>
+cancels == <<cancelReq, cancelling>>
 
 \* A session may already have its thread, or get it on this task's dispatch.
 \* Reset is refused while the row is nonterminal, so bound never goes back.
@@ -109,6 +119,8 @@ Init ==
   /\ held = FALSE
   /\ available \in BOOLEAN
   /\ tried = FALSE
+  /\ cancelReq = FALSE
+  /\ cancelling = FALSE
 
 Commit ==
   /\ ~needsRecovery
@@ -127,18 +139,21 @@ CommitQueued ==
   /\ held' = TRUE
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED <<available, tried>>
+  /\ UNCHANGED cancels
 
 GoDown ==
   /\ available
   /\ available' = FALSE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED <<held, tried>>
+  /\ UNCHANGED cancels
 
 ComeBack ==
   /\ ~available
   /\ available' = TRUE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED <<held, tried>>
+  /\ UNCHANGED cancels
 
 \* The first use of the generation, by this dispatch or anything else, creates the
 \* thread, which needs T3 to answer.
@@ -211,6 +226,7 @@ Send ==
   /\ tried' = TRUE
   /\ UNCHANGED <<row, bound, needsRecovery, aborting, asked>>
   /\ UNCHANGED <<held, available>>
+  /\ UNCHANGED cancels
 
 NotSent ==
   /\ pc = "claimed"
@@ -220,23 +236,25 @@ NotSent ==
   /\ UNCHANGED <<outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
 
-CancelPending ==
-  /\ ~needsRecovery
-  /\ row \in {"pending", "queued"}
-  /\ row' = "cancelled"
-  /\ asked' = TRUE
-  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
-  /\ UNCHANGED others
-
 \* The claim may still be resolving or creating the thread; its recheck then sends nothing.
-CancelClaimed ==
+CancelCommit ==
   /\ ~needsRecovery
-  /\ pc = "claimed"
-  /\ row = "dispatching"
-  /\ row' = "cancelled"
+  /\ ~cancelReq
+  /\ \/ row \in {"pending", "queued"}
+     \/ pc = "claimed" /\ row = "dispatching"
+  /\ cancelReq' = TRUE
+  /\ cancelling' = TRUE
   /\ asked' = TRUE
-  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
-  /\ UNCHANGED others
+  /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
+  /\ UNCHANGED <<held, available, tried>>
+
+CancelApply ==
+  /\ cancelling
+  /\ row' = "cancelled"
+  /\ cancelReq' = FALSE
+  /\ cancelling' = FALSE
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
+  /\ UNCHANGED <<held, available, tried>>
 
 \* A Cancel for a claim whose send has begun can reach the thread before or after the send's
 \* answer, and a Cancel for an accepted task reaches it while the task is active.
@@ -322,43 +340,51 @@ Crash ==
   /\ pc' = "idle"
   /\ outcome' = "none"
   /\ aborting' = FALSE
+  /\ cancelling' = FALSE
   /\ UNCHANGED <<row, sent, admitted, bound, asked, lateSend>>
-  /\ UNCHANGED others
+  /\ UNCHANGED <<held, available, tried, cancelReq>>
 
+\* A Cancel acknowledged before the crash ends an unsent row before startup can
+\* claim it. A quarantined row keeps the Cancel for the abort path.
 Recover ==
   /\ needsRecovery
   /\ needsRecovery' = FALSE
-  /\ row' = IF row = "dispatching" THEN
-              IF Broken THEN "pending"
-              ELSE IF bound THEN "indeterminate"
-              ELSE IF held THEN "queued" ELSE "failed"
-            ELSE row
+  /\ LET recovered == IF row = "dispatching" THEN
+                         IF Broken THEN "pending"
+                         ELSE IF bound THEN "indeterminate"
+                         ELSE IF held THEN "queued" ELSE "failed"
+                       ELSE row
+     IN row' = IF cancelReq /\ ~CancelLost /\ recovered \in {"pending", "queued"}
+                 THEN "cancelled" ELSE recovered
+  /\ cancelReq' = FALSE
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, aborting, asked, lateSend>>
-  /\ UNCHANGED others
+  /\ UNCHANGED <<held, available, tried, cancelling>>
 
+\* Nothing else runs between a Cancel's receipt and its application, but a crash can.
 Next ==
-  \/ Commit
-  \/ CommitQueued
-  \/ GoDown
-  \/ ComeBack
-  \/ Bind
-  \/ Claim
-  \/ ClaimQueued
-  \/ Requeue
-  \/ Send
-  \/ NotSent
-  \/ RecordAccepted
-  \/ RecordAmbiguous
-  \/ RecordRejected
-  \/ RecordUnreached
-  \/ CancelPending
-  \/ CancelClaimed
-  \/ Abort
-  \/ AbortAnswered
-  \/ Skip
-  \/ RecordLate
+  \/ CancelApply
   \/ Crash
-  \/ Recover
+  \/ /\ ~cancelling
+     /\ \/ Commit
+        \/ CommitQueued
+        \/ GoDown
+        \/ ComeBack
+        \/ Bind
+        \/ Claim
+        \/ ClaimQueued
+        \/ Requeue
+        \/ Send
+        \/ NotSent
+        \/ RecordAccepted
+        \/ RecordAmbiguous
+        \/ RecordRejected
+        \/ RecordUnreached
+        \/ CancelCommit
+        \/ Abort
+        \/ AbortAnswered
+        \/ Skip
+        \/ RecordLate
+        \/ Recover
 
 Spec == Init /\ [][Next]_vars
 
@@ -412,4 +438,6 @@ TypeOk ==
   /\ held \in BOOLEAN
   /\ available \in BOOLEAN
   /\ tried \in BOOLEAN
+  /\ cancelReq \in BOOLEAN
+  /\ cancelling \in BOOLEAN
 =============================================================================
