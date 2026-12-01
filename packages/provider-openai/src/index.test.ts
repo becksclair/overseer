@@ -57,6 +57,7 @@ function harness(
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
   const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
+  const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
     waitingTask?: WaitingTask;
@@ -111,6 +112,7 @@ function harness(
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
     waitingTask: () => state.waitingTask,
+    offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     classify: async ({ dialogue, activeTask, waitingTask }) => {
       classified.push({
         ...(activeTask ? { activeTask } : {}),
@@ -144,6 +146,7 @@ function harness(
     errors,
     recordings,
     classified,
+    passedOffers,
     state,
     push,
     socket: () => socket,
@@ -375,6 +378,42 @@ describe("OpenAiLiveGateway", () => {
       ["queue_operator_task", "offer-1"],
     ]);
   });
+
+  test.each([
+    ["none", true, ["offer-1"]],
+    ["none", false, ["offer-1"]],
+    ["offer", true, ["offer-1"]],
+    ["delegate", false, ["offer-1"]],
+    ["unsure", true, []],
+    ["unsure", false, []],
+    ["queue", true, []],
+    ["cancel", false, []],
+  ] as const)(
+    "a %s turn while the offer is open reports whether she talked past it (delegated: %p)",
+    async (intent, delegated, passed) => {
+      const live = harness({ intent });
+      await live.start();
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Fix the build",
+        offerId: "offer-1",
+      };
+      const judged = Promise.withResolvers<void>();
+      live.state.classifyGate = judged.promise;
+      live.say("What's the weather like?");
+      if (delegated) live.delegate("item_1");
+      await Bun.sleep(delegated ? 40 : 120);
+      // A newer offer opened while she was judged: only the one she was judged against ends.
+      live.state.waitingTask = {
+        state: "offered",
+        instruction: "Count the files",
+        offerId: "offer-2",
+      };
+      judged.resolve();
+      await Bun.sleep(40);
+      expect(live.passedOffers).toEqual([...passed]);
+    },
+  );
 
   test("an unclear answer to the offer to hold a request starts nothing, and her no is passed on", async () => {
     const live = harness({ intent: "unsure" });

@@ -215,6 +215,8 @@ export type LiveGatewayOptions = {
   activeTask?: (voiceSessionId: string) => string | undefined;
   /** The request that could not start, offered or held until her computer can be reached. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
+  /** She talked past the offer `offerId`, so her later turns no longer answer it. */
+  offerPassed?: (voiceSessionId: string, offerId: string) => void;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
   /**
@@ -1297,6 +1299,7 @@ export class OpenAiLiveGateway {
         const waiting = this.waiting(call);
         const intent = await this.classify({ dialogue, ...waiting, ...inspection });
         if (call.closed) return;
+        this.passOffer(call, intent, waiting);
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
           return;
@@ -1369,6 +1372,7 @@ export class OpenAiLiveGateway {
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
+      this.passOffer(call, intent, waiting);
       if (this.routeScreenIntent(call, request.turn, intent)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting)) return;
       if (intent !== "delegate") return;
@@ -1391,6 +1395,17 @@ export class OpenAiLiveGateway {
     if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return {};
     const waitingTask = this.opts.waitingTask?.(call.voiceSessionId);
     return waitingTask ? { waitingTask } : {};
+  }
+
+  /** A turn that neither answers the offer it was judged against nor is unclear about it ends it. */
+  private passOffer(
+    call: ActiveCall,
+    intent: TurnIntent,
+    { waitingTask }: { waitingTask?: WaitingTask },
+  ) {
+    if (waitingTask?.state !== "offered") return;
+    if (intent === "unsure" || intent === "queue" || intent === "cancel") return;
+    this.opts.offerPassed?.(call.voiceSessionId, waitingTask.offerId);
   }
 
   /**

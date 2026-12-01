@@ -3870,6 +3870,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
         : undefined;
     },
+    /** She talked past the offer `offerId`; a report about an offer that already ended does nothing. */
+    offerPassed(sessionId: string, offerId: string) {
+      const connection = openAiConnections.get(sessionId);
+      if (connection?.offer?.id === offerId) endOffer(connection);
+    },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
       voiceSessionId: string;

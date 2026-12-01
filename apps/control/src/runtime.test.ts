@@ -9123,6 +9123,26 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("an offer she talks past is not answered by a later yes, and a stale report ends no newer offer", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      const passed = voice.offerId()!;
+      voice.runtime.offerPassed("voice-1", passed);
+      expect(voice.runtime.waitingTask("voice-1")).toBeUndefined();
+      await voice.call("late-yes", "queue_operator_task", undefined, passed);
+      expect(voice.output("late-yes")).toEqual({ status: "not_queued" });
+
+      await voice.askWhileDown("ask-2", "Count the files");
+      const open = voice.offerId();
+      voice.runtime.offerPassed("voice-1", passed);
+      expect(voice.offerId()).toBe(open);
+      expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "failed"]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {

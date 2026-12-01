@@ -161,6 +161,7 @@ async function startDaemon(
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
         | "waitingTask"
+        | "offerPassed"
         | "recordVoiceTurn"
       >
     | undefined;
@@ -186,6 +187,7 @@ async function startDaemon(
       voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
+    offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     // On unless OVERSEER_REGISTER_ROUTING=0: matches her tone to what the other person is doing.
     ...(process.env.OVERSEER_REGISTER_ROUTING === "0"
       ? {}
