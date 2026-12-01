@@ -159,3 +159,21 @@ test("requests held until T3 Code answers stay out of the way of new work, and e
   expect(on("TaskProgress", { message: "Sent to T3 Code", started: true }, "first")).toBe("first");
   expect(held.stopTarget(undefined)).toBeUndefined();
 });
+
+test("an operator reply belongs to the held request that started, not the newest one held", () => {
+  const feed = createChatProjection();
+  const on = (type: EventEnvelope["type"], payload: unknown, taskId: string) =>
+    feed.rows({ ...event(type, payload, `${type}:${taskId}`), taskId });
+  on("TaskAccepted", { title: "Fix the build", queued: true }, "first");
+  on("TaskAccepted", { title: "Count the files", queued: true }, "second");
+  on("TaskProgress", { message: "Sent to T3 Code", started: true }, "first");
+
+  const reply = feed.rows({
+    ...event("AssistantTurnFinal", { text: "The build passes", turnId: "turn" }),
+    taskId: undefined,
+  });
+  expect(reply[0]?.taskId).toBe("first");
+  expect(on("TaskCompleted", { summary: "The build passes" }, "first").at(-1)?.text).toBe(
+    "Completed",
+  );
+});

@@ -2,6 +2,15 @@ import type { EventEnvelope } from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 
 /**
+ * The task this event gives the operator to: work accepted to run now, or a held request once it
+ * was sent to T3 Code.
+ */
+export function operatorTask(event: EventEnvelope): string | undefined {
+  if (event.type === "TaskAccepted" && !event.payload.queued) return event.taskId;
+  if (event.type === "TaskProgress" && event.payload.started) return event.taskId;
+}
+
+/**
  * The requests a session holds until T3 Code answers, oldest first. They do not hold the
  * operator, so they never block new work; each stays cancellable until it starts.
  */
@@ -18,7 +27,7 @@ export function createHeldTasks() {
       }
       const index = held.indexOf(taskId);
       if (index < 0) return;
-      const started = event.type === "TaskProgress" && event.payload.started === true;
+      const started = operatorTask(event) === taskId;
       const ended =
         event.type === "TaskCompleted" ||
         event.type === "TaskFailed" ||
@@ -49,6 +58,7 @@ export function createChatProjection() {
   }
 
   function rows(event: EventEnvelope): ChatTimelineRow[] {
+    activeTaskId = operatorTask(event) ?? activeTaskId;
     const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
     const activity = (text: string): ChatTimelineRow => ({ ...key, role: "activity", text });
     switch (event.type) {
@@ -69,7 +79,6 @@ export function createChatProjection() {
           { ...key, role: "assistant", text: event.payload.text, assets: event.payload.assets },
         ];
       case "TaskAccepted": {
-        activeTaskId = event.taskId;
         const submission = event.payload.submission;
         const accepted = activity("Started working");
         if (!submission || (!submission.text && !submission.attachments.length)) return [accepted];
