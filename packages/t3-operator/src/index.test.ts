@@ -178,6 +178,20 @@ function fakeT3() {
       const { name, arguments: args } = message.params!;
       calls.push({ tool: name, args });
       const reply = await handle(name, args);
+      // A 404 is T3's reply to a session it no longer knows; other statuses are opaque failures.
+      if ("httpStatus" in reply && reply.httpStatus === 404)
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            error: {
+              code: -32600,
+              message:
+                "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session",
+            },
+          },
+          { status: 404 },
+        );
       if ("httpStatus" in reply) return new Response("boom", { status: Number(reply.httpStatus) });
       const result =
         "error" in reply

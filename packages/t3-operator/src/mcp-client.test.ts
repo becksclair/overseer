@@ -72,7 +72,19 @@ describe("T3McpClient", () => {
     const { client, methods } = serve((message) => {
       if (expired) {
         expired = false;
-        return new Response(null, { status: 404 });
+        // T3's reply to a session it no longer knows.
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: message.id,
+            error: {
+              code: -32600,
+              message:
+                "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session",
+            },
+          },
+          { status: 404 },
+        );
       }
       return Response.json({
         jsonrpc: "2.0",
