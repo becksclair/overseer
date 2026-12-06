@@ -75,7 +75,9 @@ try {
     },
   );
   void (async () => {
-    const reader = virtualDevice!.stderr.getReader();
+    const stderr = virtualDevice?.stderr;
+    if (!stderr || typeof stderr === "number") return;
+    const reader = stderr.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) return;

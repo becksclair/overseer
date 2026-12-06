@@ -21,10 +21,10 @@ describe("voice fixture service discovery", () => {
           expect(path).toBe("/home/test/.local/state/codex-voice/transcriber.json");
           return JSON.stringify(local);
         },
-        fetchHealth: (async () => {
+        fetchHealth: async () => {
           fetched = true;
           throw new Error("unexpected fetch");
-        }) as typeof fetch,
+        },
       },
     );
     expect(resolved).toEqual(local);
@@ -42,10 +42,10 @@ describe("voice fixture service discovery", () => {
         readText: async () => {
           throw Object.assign(new Error("missing"), { code: "ENOENT" });
         },
-        fetchHealth: (async (input) => {
+        fetchHealth: async (input) => {
           expect(input).toBe("https://fixtures.example/healthz");
           return Response.json({ capabilities: { speech: true, transcriptions: true } });
-        }) as typeof fetch,
+        },
       },
     );
     expect(resolved).toEqual({
@@ -73,10 +73,10 @@ describe("voice fixture service discovery", () => {
         { VOICE_HELIASAR_API_KEY: "remote-token" },
         {
           readText: missingDiscovery,
-          fetchHealth: (async () =>
+          fetchHealth: async () =>
             Response.json({
               capabilities: { speech: true, transcriptions: false },
-            })) as typeof fetch,
+            }),
         },
       ),
     ).rejects.toThrow("lacks speech or transcription");

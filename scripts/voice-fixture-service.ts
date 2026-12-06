@@ -9,7 +9,7 @@ export type VoiceFixtureService = {
 
 type Dependencies = {
   readText?: (path: string) => Promise<string>;
-  fetchHealth?: typeof fetch;
+  fetchHealth?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 };
 
 function discoveryPath(environment: NodeJS.ProcessEnv): string {

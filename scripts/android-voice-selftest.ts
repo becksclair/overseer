@@ -134,7 +134,7 @@ async function saveEvidence(
       payload: JSON.parse(payload),
     }));
   const bindings = db
-    .query(
+    .query<{ sessionId: string; projectId: string; threadId: string; agent: string }, []>(
       "SELECT voice_session_id AS sessionId, directory AS projectId, opencode_session_id AS threadId, agent FROM operator_thread_bindings",
     )
     .all();

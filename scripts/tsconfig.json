@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false
+  },
+  "include": ["./**/*.ts", "../apps/control/src/css.d.ts"]
+}

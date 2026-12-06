@@ -435,7 +435,7 @@ try {
   const deleteOneFinalized =
     ledger.deletionOperation(
       ledger.database
-        .query<{ deletion_operation_id: string }, []>(
+        .query<{ deletion_operation_id: string }, [string]>(
           "SELECT deletion_operation_id FROM deletion_operations WHERE target_session_id = ? ORDER BY created_at DESC LIMIT 1",
         )
         .get(sessionA)!.deletion_operation_id,

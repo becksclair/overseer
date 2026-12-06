@@ -131,10 +131,11 @@ try {
   }>;
   const target = targets.find((item) => item.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
   if (!target) throw new Error("Android WebView debug target is unavailable");
-  socket = new WebSocket(target);
+  const debugSocket = new WebSocket(target);
+  socket = debugSocket;
   await new Promise<void>((resolve, reject) => {
-    socket.addEventListener("open", () => resolve(), { once: true });
-    socket.addEventListener("error", () => reject(new Error("WebView debug socket failed")), {
+    debugSocket.addEventListener("open", () => resolve(), { once: true });
+    debugSocket.addEventListener("error", () => reject(new Error("WebView debug socket failed")), {
       once: true,
     });
   });
@@ -143,12 +144,12 @@ try {
     const encoded = JSON.stringify(chunks);
     try {
       await evaluate(
-        socket,
+        debugSocket,
         `window.overseerAndroidAcceptance.injectCapturePcm16(${encoded}, 48000)`,
       );
     } catch {
       const snapshot = (await evaluate(
-        socket,
+        debugSocket,
         `(() => {
           const fixture = window.overseerAndroidAcceptance;
           if (!fixture)
@@ -254,19 +255,19 @@ try {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       const states = (await evaluate(
-        socket,
+        debugSocket,
         `window.overseerAndroidAcceptance.states.slice(${stateStart})`,
       )) as string[];
       const speaking = states.indexOf("speaking");
       const released = (await evaluate(
-        socket,
+        debugSocket,
         `window.overseerAndroidAcceptance.providerEvents.slice(${eventStart}).includes("turn-released")`,
       )) as boolean;
       if (speaking >= 0 && states.slice(speaking + 1).includes("listening") && released) return;
       await Bun.sleep(100);
     }
     const providerEvents = (await evaluate(
-      socket,
+      debugSocket,
       "window.overseerAndroidAcceptance.providerEvents",
     )) as string[];
     const counts = Object.fromEntries(
