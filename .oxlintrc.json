@@ -10,7 +10,8 @@
     "nursery": "off"
   },
   "rules": {
-    "no-await-in-loop": "off"
+    "no-await-in-loop": "off",
+    "typescript/ban-ts-comment": "error"
   },
   "options": {
     "denyWarnings": true,

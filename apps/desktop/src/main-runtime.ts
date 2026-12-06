@@ -1,7 +1,5 @@
 // The desktop app's Electron main process: the window, the authenticated control-socket bridge to
-// overseerd, the Gemini host, and the IPC the renderer calls. This file is not type-checked; new
-// logic belongs in the checked TypeScript modules it imports.
-// @ts-nocheck
+// overseerd, the Gemini host, and the IPC the renderer calls.
 import {
   app,
   BrowserWindow,
@@ -13,6 +11,7 @@ import {
   session,
   shell,
   systemPreferences,
+  type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
 import { version as appVersion } from "../../../package.json";
@@ -34,13 +33,21 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
 import { createBoundedGeminiSocket } from "./gemini-main-host.ts";
-import { DesktopGeminiCoordinator, GeminiContextSnapshotStage } from "./gemini-main-coordinator.ts";
+import {
+  DesktopGeminiCoordinator,
+  GeminiContextSnapshotStage,
+  type DesktopControlIdentity,
+} from "./gemini-main-coordinator.ts";
 import {
   isCurrentControlRecord,
   permitsDesktopMedia,
   requireDaemonGemini,
 } from "./desktop-host-policy.ts";
-import { installVoiceBubble } from "./voice-bubble-main.ts";
+import {
+  installVoiceBubble,
+  type BubbleSnapshotState,
+  type VoiceBubbleController,
+} from "./voice-bubble-main.ts";
 import { desktopDeliveryRoute, forwardStagedDesktopDelivery } from "./desktop-delivery-router.ts";
 import {
   developmentRendererPage,
@@ -67,7 +74,39 @@ import {
   parseClientDeliveryControlServerMessage,
   type ClientDelivery,
   type ClientDeliveryReceipt,
+  type GeminiControlClientMessage,
 } from "@overseer/protocol";
+
+type ControlSendResult = {
+  sent: boolean;
+  duplicate?: boolean;
+  outcome?: unknown;
+  uncertain?: boolean;
+  reason?: string;
+};
+
+type PendingControlCommand = {
+  resolve(result: ControlSendResult): void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type ControlSocketRecord = {
+  socket: WebSocketClient;
+  clientId: string;
+  pending: Map<string, PendingControlCommand>;
+  identity?: DesktopControlIdentity;
+  openaiDataChannelId?: number;
+  pendingGeminiSessionRaw: string | undefined;
+};
+
+type ControlHttpResult =
+  | { available: true; body: unknown }
+  | { available: false; reason: string; status?: number; code?: unknown };
+
+type ControlHttpInit = Omit<RequestInit, "body"> & {
+  body?: RequestInit["body"] | ReturnType<typeof createReadStream>;
+  duplex?: "half";
+};
 
 const ownsDaemon = process.platform === "darwin" && app.isPackaged;
 const primaryInstance = !ownsDaemon || app.requestSingleInstanceLock();
@@ -89,7 +128,7 @@ const fieldTrials = app.commandLine.getSwitchValue("force-fieldtrials");
 const warpTrials = withWebRtcWarpTrials(fieldTrials);
 if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
-const controlSockets = new Map();
+const controlSockets = new Map<number, ControlSocketRecord>();
 const snapshotUiByWindow = new Map<
   number,
   {
@@ -109,11 +148,13 @@ const macMapHost = {
   },
 };
 // Browsing history disconnects the control socket after replay. Its media stays readable.
-let displayedSessionId;
-let activeRegionCaptureHandler;
+let displayedSessionId: string | undefined;
+let activeRegionCaptureHandler:
+  | (() => Promise<{ available: boolean; reason?: string }>)
+  | undefined;
 const geminiContextStage = new GeminiContextSnapshotStage();
 
-function settlePending(record, result) {
+function settlePending(record: ControlSocketRecord, result: ControlSendResult) {
   for (const pending of record.pending.values()) {
     clearTimeout(pending.timer);
     pending.resolve(result);
@@ -121,7 +162,7 @@ function settlePending(record, result) {
   record.pending.clear();
 }
 
-async function captureConversationDesignQa(window) {
+async function captureConversationDesignQa(window: BrowserWindow) {
   const output = process.env.OVERSEER_DESIGN_QA_OUTPUT;
   if (!output) throw new Error("OVERSEER_DESIGN_QA_OUTPUT is required");
   const width = Number(process.env.OVERSEER_DESIGN_QA_WIDTH ?? 520);
@@ -313,7 +354,7 @@ async function captureConversationDesignQa(window) {
   app.quit();
 }
 
-function closeControl(webContentsId) {
+function closeControl(webContentsId: number) {
   geminiContextStage.clear(webContentsId);
   const record = controlSockets.get(webContentsId);
   controlSockets.delete(webContentsId);
@@ -328,11 +369,11 @@ function closeControl(webContentsId) {
   snapshotUiByWindow.get(webContentsId)?.reset();
 }
 
-function closeGemini(webContentsId) {
+function closeGemini(webContentsId: number) {
   geminiCoordinator.close(webContentsId);
 }
 
-function sendGeminiControl(webContentsId, message) {
+function sendGeminiControl(webContentsId: number, message: GeminiControlClientMessage) {
   const record = controlSockets.get(webContentsId);
   if (!record || record.socket.readyState !== WebSocketClient.OPEN || !record.identity)
     return false;
@@ -419,20 +460,26 @@ async function controlHealth() {
   }
 }
 
-async function controlHttpRequest(endpointPath, options = {}, onUnconfirmed) {
+async function controlHttpRequest(
+  endpointPath: string,
+  options: ControlHttpInit = {},
+  onUnconfirmed?: () => ControlHttpResult,
+): Promise<ControlHttpResult> {
   const token = controlToken();
   if (!token)
     return {
       available: false,
       reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
     };
-  let response;
-  let text;
+  let response: Response | undefined;
+  let text: string;
   try {
     const url = new URL(endpointPath, controlHttpBaseUrl());
+    const headers = new Headers(options.headers);
+    headers.set("Authorization", `Bearer ${token}`);
     response = await fetch(url, {
-      ...options,
-      headers: { Authorization: `Bearer ${token}`, ...options.headers },
+      ...(options as RequestInit),
+      headers,
       signal: options.signal ?? AbortSignal.timeout(10_000),
     });
     text = await response.text();
@@ -443,9 +490,9 @@ async function controlHttpRequest(endpointPath, options = {}, onUnconfirmed) {
       reason: error instanceof Error ? error.message : "control request failed",
     };
   }
-  let body;
+  let body: { error?: { code?: unknown; message?: string } } | undefined;
   try {
-    body = text ? JSON.parse(text) : undefined;
+    body = text ? (JSON.parse(text) as typeof body) : undefined;
   } catch {
     body = undefined;
   }
@@ -498,7 +545,7 @@ function createWindow() {
   const ownerWebContentsId = window.webContents.id;
   const updateCanvasColor = () => window.setBackgroundColor(canvasColor());
   const rendererPage = developmentUrl ?? pathToFileURL(path.join(sourceRoot, "renderer.html")).href;
-  const fromDesktopPage = (event) =>
+  const fromDesktopPage = (event: IpcMainInvokeEvent) =>
     event.senderFrame === window.webContents.mainFrame &&
     event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
   const githubPreview = createGithubPreviewLookup();
@@ -549,15 +596,15 @@ function createWindow() {
       permitsDesktopMedia(ownerWebContentsId, webContents.id, permission, details.requestingUrl),
     ),
   );
-  let bubbleController;
-  let snapshotClearTimer;
-  let retainedSnapshotAppName;
+  let bubbleController: VoiceBubbleController | undefined;
+  let snapshotClearTimer: ReturnType<typeof setTimeout> | undefined;
+  let retainedSnapshotAppName: string | undefined;
   let snapshotGeneration = 0;
   let snapshotCaptureSequence = 0;
   let latestGestureSequence = 0;
   let displayedCaptureSequence = 0;
   let snapshotUiVersion = 0;
-  const setBubbleSnapshot = (state, autoHideMs) => {
+  const setBubbleSnapshot = (state: BubbleSnapshotState, autoHideMs?: number) => {
     if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
     snapshotClearTimer = undefined;
     if (state.active && state.appName) {
@@ -596,7 +643,7 @@ function createWindow() {
     displayCapture,
   });
   window.once("closed", () => snapshotUiByWindow.delete(ownerWebContentsId));
-  const showSnapshotFailure = (message, autoHideMs = 4_500) => {
+  const showSnapshotFailure = (message: string, autoHideMs = 4_500) => {
     setBubbleSnapshot(
       retainedSnapshotAppName
         ? { active: true, appName: retainedSnapshotAppName, message }
@@ -605,7 +652,7 @@ function createWindow() {
     );
   };
   let regionCaptureInFlight = false;
-  const triggerGestureCapture = async (mode) => {
+  const triggerGestureCapture = async (mode: "window" | "region") => {
     if (mode === "region" && regionCaptureInFlight)
       return { available: false, reason: "region capture is already in progress" };
     const record = controlSockets.get(ownerWebContentsId);
@@ -830,7 +877,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       reason: error instanceof Error ? error.message : "connect failed",
     };
   }
-  const record = {
+  const record: ControlSocketRecord = {
     socket,
     clientId: bootstrap.clientId,
     pending: new Map(),
@@ -930,6 +977,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                     },
                   );
                   const postGen = snapshotUiByWindow.get(event.sender.id)?.generation();
+                  const uploadedSnapshotId = uploaded.available
+                    ? (uploaded.body as { snapshot?: { snapshotId?: unknown } } | undefined)
+                        ?.snapshot?.snapshotId
+                    : undefined;
                   if (startGen !== undefined && postGen !== startGen) {
                     // Clear already fenced out startGen on the server via X-Snapshot-Generation; do
                     // not send a session-wide DELETE that could wipe a newer capture started after Clear.
@@ -937,10 +988,10 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                       status: "unavailable",
                       message: "Snapshot cleared during upload.",
                     };
-                  } else if (uploaded.available && uploaded.body?.snapshot?.snapshotId) {
+                  } else if (typeof uploadedSnapshotId === "string" && uploadedSnapshotId) {
                     if (captureSequence !== undefined)
                       snapshotUi?.displayCapture(captureSequence, captured.window.ownerName);
-                    result = { status: "captured", snapshotId: uploaded.body.snapshot.snapshotId };
+                    result = { status: "captured", snapshotId: uploadedSnapshotId };
                   } else {
                     result = {
                       status: "unavailable",
@@ -1085,7 +1136,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         });
       }
     } else if (message?.type === "error" && record.pending.size === 1) {
-      const [commandId, pending] = record.pending.entries().next().value;
+      const first = record.pending.entries().next().value;
+      if (!first) return;
+      const [commandId, pending] = first;
       clearTimeout(pending.timer);
       record.pending.delete(commandId);
       pending.resolve({
@@ -1230,10 +1283,14 @@ ipcMain.handle("attachments-pick", async (event, request) => {
   )
     return { available: false, reason: "Control session is not ready" };
   const requestId = request.requestId;
-  const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+  const parentWindow = BrowserWindow.fromWebContents(event.sender);
+  const dialogOptions = {
     title: "Attach files",
-    properties: ["openFile", "multiSelections"],
-  });
+    properties: ["openFile", "multiSelections"] as ("openFile" | "multiSelections")[],
+  };
+  const selected = await (parentWindow
+    ? dialog.showOpenDialog(parentWindow, dialogOptions)
+    : dialog.showOpenDialog(dialogOptions));
   if (selected.canceled) return { available: true };
   const files = await Promise.all(
     selected.filePaths.map(async (filePath) => ({
@@ -1254,7 +1311,7 @@ ipcMain.handle("attachments-pick", async (event, request) => {
   for (const { filePath } of files) {
     const uploadId = crypto.randomUUID();
     const filename = path.basename(filePath);
-    const publish = (update) => {
+    const publish = (update: Record<string, unknown>) => {
       if (!event.sender.isDestroyed())
         event.sender.send("attachment-upload-update", {
           requestId,
@@ -1289,7 +1346,8 @@ ipcMain.handle("attachments-pick", async (event, request) => {
         },
       );
       if (!response.available) throw new Error(response.reason);
-      publish({ state: "ready", attachment: response.body?.attachment });
+      const attachment = (response.body as { attachment?: unknown } | undefined)?.attachment;
+      publish({ state: "ready", attachment });
     } catch (error) {
       publish({
         state: "failed",
@@ -1507,7 +1565,7 @@ function sessionCatalogQuery(options: unknown): string {
   if (!options || typeof options !== "object") throw new Error("invalid session catalog options");
   const value = options as { limit?: unknown; cursor?: unknown };
   const limit = value.limit === undefined ? 50 : value.limit;
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     throw new Error("invalid session catalog limit");
   if (value.cursor !== undefined && (typeof value.cursor !== "string" || !value.cursor))
     throw new Error("invalid session catalog cursor");
@@ -1660,10 +1718,12 @@ if (!primaryInstance) {
     if (quitting) return;
     if (ownsDaemon) {
       try {
+        const environment = daemonEnvironment;
+        if (!environment) throw new Error("Daemon environment is unavailable.");
         daemon = startOwnedDaemon({
           executable: path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
           directory: daemonDirectory,
-          environment: daemonEnvironment,
+          environment,
           onUnexpectedExit: daemonFailed,
         });
         daemonEnvironment = undefined;
@@ -1673,7 +1733,7 @@ if (!primaryInstance) {
         if (!token) throw new Error("Could not read the bundled service's control token.");
         ownedRoute = { url: `ws://127.0.0.1:${port}/v1/control`, token };
       } catch (error) {
-        if (!quitting) daemonFailed(error.message);
+        if (!quitting) daemonFailed(error instanceof Error ? error.message : String(error));
         return;
       }
     }
