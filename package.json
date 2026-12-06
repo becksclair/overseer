@@ -19,7 +19,7 @@
     "format:check": "oxfmt -c .oxfmtrc.json --check .",
     "lint": "oxlint -c .oxlintrc.json .",
     "lint:fix": "oxlint -c .oxlintrc.json --fix .",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p scripts/tsconfig.json",
     "t3:sign-in": "bun run apps/control/src/t3-sign-in.ts",
     "learning:install": "bun run scripts/operator-learning-install.ts",
     "voice:selftest": "bun run scripts/voice-selftest.ts",
