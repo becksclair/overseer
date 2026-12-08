@@ -15,7 +15,7 @@
  * Usage: bun run verify:task-dispatch
  */
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -213,26 +213,40 @@ async function tlaJar(): Promise<string> {
   return jar;
 }
 
-function tlc(jar: string, config: string): { code: number; output: string } {
-  const result = Bun.spawnSync({
-    cmd: [
-      "java",
-      "-XX:+UseParallelGC",
-      "-cp",
-      jar,
-      "tlc2.TLC",
-      "-workers",
-      "1",
-      "-config",
-      config,
-      "TaskDispatch.tla",
-    ],
-    cwd: specDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const output = `${result.stdout.toString()}\n${result.stderr.toString()}`;
-  return { code: result.exitCode, output };
+async function tlc(jar: string, config: string): Promise<{ code: number; output: string }> {
+  // TLC writes its state and counterexample artifacts relative to the spec.
+  const directory = await mkdtemp(join(tmpdir(), "overseer-tlc-"));
+  try {
+    await copyFile(join(specDir, "TaskDispatch.tla"), join(directory, "TaskDispatch.tla"));
+    await copyFile(join(specDir, config), join(directory, config));
+
+    const result = Bun.spawn({
+      cmd: [
+        "java",
+        "-XX:+UseParallelGC",
+        `-Djava.io.tmpdir=${directory}`,
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-config",
+        config,
+        "TaskDispatch.tla",
+      ],
+      cwd: directory,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      result.exited,
+      new Response(result.stdout).text(),
+      new Response(result.stderr).text(),
+    ]);
+    return { code, output: `${stdout}\n${stderr}` };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 function stateCount(output: string): string {
@@ -549,22 +563,24 @@ function fail(title: string, output: string): never {
 }
 
 const jar = await tlaJar();
-const sound = tlc(jar, "TaskDispatch.cfg");
+const [sound, broken, unbound, unchecked, requeued, lost] = await Promise.all([
+  tlc(jar, "TaskDispatch.cfg"),
+  tlc(jar, "TaskDispatchBroken.cfg"),
+  tlc(jar, "TaskDispatchSendBeforeBind.cfg"),
+  tlc(jar, "TaskDispatchNoRecheck.cfg"),
+  tlc(jar, "TaskDispatchRequeueAfterSend.cfg"),
+  tlc(jar, "TaskDispatchCancelLost.cfg"),
+]);
 if (sound.code !== 0 || !sound.output.includes("No error has been found"))
   fail("the dispatch model failed", sound.output);
-const broken = tlc(jar, "TaskDispatchBroken.cfg");
 if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is violated"))
   fail("removing the quarantine did not fail the check", broken.output);
-const unbound = tlc(jar, "TaskDispatchSendBeforeBind.cfg");
 if (unbound.code === 0 || !unbound.output.includes("Invariant FailedMeansNotTaken is violated"))
   fail("sending before the thread is bound did not fail the check", unbound.output);
-const unchecked = tlc(jar, "TaskDispatchNoRecheck.cfg");
 if (unchecked.code === 0 || !unchecked.output.includes("Invariant NoSendAfterCancel is violated"))
   fail("sending without a recheck after Cancel did not fail the check", unchecked.output);
-const requeued = tlc(jar, "TaskDispatchRequeueAfterSend.cfg");
 if (requeued.code === 0 || !requeued.output.includes("Invariant AtMostOneSend is violated"))
   fail("queueing a held request again after its send did not fail the check", requeued.output);
-const lost = tlc(jar, "TaskDispatchCancelLost.cfg");
 if (lost.code === 0 || !lost.output.includes("Invariant NoSendAfterCancel is violated"))
   fail("recovering without an acknowledged Cancel did not fail the check", lost.output);
 await realTraces();
