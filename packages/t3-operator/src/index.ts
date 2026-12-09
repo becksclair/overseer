@@ -795,9 +795,11 @@ export class T3Operator implements OperatorContract {
     const retrySafe =
       action?.commandId === commandId &&
       (action.kind === "coordinator-report" ||
+        action.kind === "abort" ||
         (action.kind === "prompt" && !action.attachments?.length));
     if (!retrySafe) return prior;
-    // T3 deduplicates by client request id, so re-sending is an authoritative lookup.
+    // T3 deduplicates sends and interrupts by client request id, so re-sending is an
+    // authoritative lookup.
     this.#commands.delete(commandId);
     return this.dispatch(action);
   }

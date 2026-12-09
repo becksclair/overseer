@@ -702,6 +702,20 @@ describe("T3Operator.dispatch", () => {
     ).toBe("accepted");
   });
 
+  test("an interrupt whose answer was lost is asked again under the same key", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.override("t3_thread_interrupt", unavailable, unavailable, unavailable);
+    const abort = { kind: "abort", commandId: "cancel-1" } as const;
+    expect((await operator.dispatch(abort)).kind).toBe("indeterminate");
+    expect((await operator.reconcile("cancel-1", abort))?.kind).toBe("accepted");
+    const interrupts = t3.calls.filter((call) => call.tool === "t3_thread_interrupt");
+    expect(interrupts).toHaveLength(4);
+    expect(new Set(interrupts.map((call) => call.args.clientRequestId))).toEqual(
+      new Set(["cancel-1"]),
+    );
+  });
+
   test("a send T3 never received because it is down is a refusal that says so", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);

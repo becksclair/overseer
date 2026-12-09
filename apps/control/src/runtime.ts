@@ -45,6 +45,7 @@ import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { OperatorSlot } from "./operator-slot.ts";
 import {
   fetchLocalWeather,
   isCurrentObservation,
@@ -72,10 +73,10 @@ import {
 } from "./coordinator-worker-report.ts";
 
 type ActiveTask = TaskDispatch & {
-  /** A prompt for it has been handed to the operator; a `dispatching` claim without it sent nothing. */
-  sendStarted?: boolean;
-  /** The Cancel that took the abort path while its send was under way. */
+  /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
+  /** The prompt this process sent whose answer was ambiguous, so it may still be on its way. */
+  ambiguousSend?: OperatorAction;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -423,14 +424,14 @@ function taskAccepted(
 /** `queued` says a Cancel's task is held until T3 answers, so it has no operator yet. */
 function decision(
   command: CommandEnvelope,
-  active: ActiveTask | undefined,
-  operatorSettling: boolean,
+  slot: OperatorSlot<ActiveTask>,
   queued: boolean,
 ): EventDraft[] {
+  const active = slot.task;
   switch (command.type) {
     case "TaskSteer":
       if (active) throw new Error(`Operator is already handling task ${active.taskId}`);
-      if (operatorSettling) throw new Error("Operator is still settling the previous task");
+      if (!slot.free) throw new Error("Operator is still settling the previous task");
       return [taskAccepted(command)];
     case "TaskCancel":
     case "ApprovalRespond":
@@ -622,38 +623,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
   const recoveredTask = recovered[0];
   // Rebuild the reply so far, and whether the task was already sent back: each happens once.
-  let active: ActiveTask | undefined = recoveredTask ? { ...recoveredTask } : undefined;
-  for (const event of active ? ledger.replay(active.sessionId, 0).events : []) {
-    if (!active || event.taskId !== active.taskId) continue;
+  const recoveredActive: ActiveTask | undefined = recoveredTask ? { ...recoveredTask } : undefined;
+  for (const event of recoveredActive ? ledger.replay(recoveredActive.sessionId, 0).events : []) {
+    if (!recoveredActive || event.taskId !== recoveredActive.taskId) continue;
     if (event.type === "AssistantTurnFinal")
-      active.replyText =
-        active.accumulate &&
-        active.replyText !== undefined &&
-        active.replyText !== event.payload.text
-          ? `${active.replyText}\n\n${event.payload.text}`
+      recoveredActive.replyText =
+        recoveredActive.accumulate &&
+        recoveredActive.replyText !== undefined &&
+        recoveredActive.replyText !== event.payload.text
+          ? `${recoveredActive.replyText}\n\n${event.payload.text}`
           : event.payload.text;
     else if (event.type === "TaskDisplay") {
-      (active.publishedDisplayEvents ??= new Set()).add(event.eventId);
+      (recoveredActive.publishedDisplayEvents ??= new Set()).add(event.eventId);
       for (const asset of event.payload.assets)
-        (active.displayedAssetIds ??= new Set()).add(asset.id);
+        (recoveredActive.displayedAssetIds ??= new Set()).add(asset.id);
     } else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.retry.progress)
-      Object.assign(active, { retried: true, accumulate: true, replyText: undefined });
+      Object.assign(recoveredActive, { retried: true, accumulate: true, replyText: undefined });
     else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.rest.progress)
-      Object.assign(active, { askedForRest: true, accumulate: true });
+      Object.assign(recoveredActive, { askedForRest: true, accumulate: true });
   }
   const recoveredCoordinatorCompletion = recoveredTask
     ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
     : undefined;
-  let operatorSettling = ledger.operatorSettling();
-  /** The task whose cancelled turn the settling fence waits on, when this process cancelled it. */
-  let settlingFor: string | undefined;
-  /** The turn the fence waited on has ended, so the next task may have the thread. */
-  const settled = () => {
-    ledger.setOperatorSettling(undefined);
-    operatorSettling = false;
-    settlingFor = undefined;
-    drainSoon();
-  };
+  /** Who holds the operator, and what may still reach its thread (see operator-slot.ts). */
+  const slot = new OperatorSlot<ActiveTask>({
+    persistSettling: (sessionId) => ledger.setOperatorSettling(sessionId),
+    onIdle: () => drainSoon(),
+    onOrphanedAborts: () => reconcileAbortsSoon(),
+  });
+  const settlingAtStartup = ledger.operatorSettling();
+  slot.restore(
+    recoveredActive,
+    recoveredActive !== undefined && recoveredActive.state !== "pending",
+    settlingAtStartup,
+    ledger.operatorSettlingSessionId(),
+  );
   /** The next attempt to send the queued tasks while T3 does not answer, and its backoff. */
   const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
   let queueRetry: ReturnType<typeof setTimeout> | undefined;
@@ -672,7 +676,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorSessionId: recoveredCoordinatorCompletion.operatorSessionId,
       }
     : undefined;
-  const abortsInFlight = new Set<string>();
   /** The task command each sent abort was for, by the cancelled turn an idle thread reports. */
   const idleAborts = new Map<string, string>();
   const failuresDuringAbort = new Map<
@@ -688,10 +691,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const subscriptionSessionId =
     (recoveredTask && ledger.operatorBinding(recoveredTask.sessionId)
       ? recoveredTask.sessionId
-      : undefined) ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
+      : undefined) ?? (settlingAtStartup ? ledger.operatorSettlingSessionId() : undefined);
   // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
   // was never dispatched must not inherit the previous run's events.
-  const resume = recoveredTask?.state === "active" || operatorSettling;
+  const resume = recoveredTask?.state === "active" || settlingAtStartup;
   /** Bind the recovered session's thread and subscribe to it. */
   const subscribeRecovered = async (sessionId: string) => {
     const binding = ledger.operatorBinding(sessionId);
@@ -1022,8 +1025,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return committed;
   };
 
-  /** Ends the active task as cancelled, recorded under `commandId`. */
-  const cancelActive = (task: ActiveTask, commandId: string) => {
+  /**
+   * Ends the active task as cancelled, recorded under `commandId`. With `settle`, its interrupted
+   * turn still holds the thread.
+   */
+  const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     append(
       task,
       {
@@ -1035,7 +1041,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       "cancelled",
     );
-    active = undefined;
+    slot.endTask(task, settle);
   };
 
   const prepareSession = async (session: SessionBootstrap): Promise<PreparedSession> => {
@@ -1244,7 +1250,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /** Whether `task` is the one the operator is working for. */
-  const isActive = (task: TaskDispatch) => active?.commandId === task.commandId;
+  const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
 
   /** The session's task with this id if it is held until T3 answers, or its newest held task. */
   const queuedTask = (sessionId: string, id?: string) =>
@@ -1255,8 +1261,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const decide = (command: CommandEnvelope) =>
     decision(
       command,
-      active,
-      operatorSettling,
+      slot,
       command.type === "TaskCancel" &&
         command.taskId !== undefined &&
         queuedTask(command.sessionId, command.taskId) !== undefined,
@@ -1304,12 +1309,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /**
-   * Whether work for `task` may still be sent to `operator`. Resolving the operator can wait on
-   * T3, and meanwhile a Cancel can end the task and a Reset then supersede its thread.
+   * Whether a control action for `task` may still reach `operator`. Resolving the operator can
+   * wait on T3, and meanwhile a Cancel can end the task and a Reset then supersede its thread.
    */
-  const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
+  const canStillReach = (task: TaskDispatch, operator: OperatorContract) =>
     isActive(task) &&
     ledger.operatorBinding(task.sessionId)?.opencodeSessionId === operator.target.threadId;
+
+  /** Whether work for `task` may still be sent to `operator`: also, nothing is interrupting it. */
+  const canStillSend = (task: TaskDispatch, operator: OperatorContract) =>
+    slot.maySend(task) && canStillReach(task, operator);
 
   /** The task's operator, or undefined if it cannot be resolved. Only an outage goes unreported. */
   const resolveOperator = (task: TaskDispatch) =>
@@ -1384,7 +1393,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   const consumeCoordinatorReport = async (report: CoordinatorWorkerReport): Promise<void> => {
     if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
-    const task = active;
+    const task = slot.task;
     if (
       !task ||
       task.state !== "active" ||
@@ -1458,7 +1467,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const dispatchPending = async (pending: TaskDispatch, promptText?: string) => {
     const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
-    active = claimed;
+    slot.claim(claimed);
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
     try {
@@ -1482,35 +1491,53 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         result = { ...NOT_SENT, commandId: claimed.commandId };
       }
     }
-    if (operator) {
-      if (!canStillSend(claimed, operator)) result = { ...NOT_SENT, commandId: claimed.commandId };
-      else
-        try {
-          // From here on a Cancel has to interrupt the thread (see dispatchControl).
-          claimed.sendStarted = true;
-          result = await operator.dispatch(
-            promptAction(claimed, deviceContext(claimed.sessionId), attachments!, promptText),
+    let answered: (() => void) | undefined;
+    try {
+      if (operator) {
+        if (!canStillSend(claimed, operator))
+          result = { ...NOT_SENT, commandId: claimed.commandId };
+        else {
+          // From here on a Cancel waits for T3's answer, then interrupts the thread.
+          answered = slot.beginSend(claimed);
+          const action = promptAction(
+            claimed,
+            deviceContext(claimed.sessionId),
+            attachments!,
+            promptText,
           );
-        } catch {
-          result = {
-            kind: "indeterminate",
-            commandId: claimed.commandId,
-            reason: "Operator dispatch threw after the attempt began",
-          };
+          try {
+            result = await operator.dispatch(action);
+          } catch {
+            result = {
+              kind: "indeterminate",
+              commandId: claimed.commandId,
+              reason: "Operator dispatch threw after the attempt began",
+            };
+          }
+          if (result.kind === "indeterminate") claimed.ambiguousSend = action;
         }
+      }
+      if (!result) throw new Error("Operator dispatch produced no result");
+      if (isActive(claimed)) recordDispatch(claimed, result, unavailable);
+    } finally {
+      // The answer is recorded, so a Cancel that waited on it sees what T3 did with the prompt.
+      answered?.();
     }
-    if (!result) throw new Error("Operator dispatch produced no result");
-    if (!active || active.commandId !== claimed.commandId) return;
+  };
+
+  /** Records T3's answer to the task's prompt. */
+  const recordDispatch = (claimed: ActiveTask, result: OperatorResult, unavailable: boolean) => {
     // T3 that stopped answering after the thread was resolved never received the send either.
     const unreached =
       unavailable || (result.kind === "rejected" && result.unavailable !== undefined);
-    // Nothing reached T3, so she was not told it started: a Cancel meanwhile simply ends it.
-    if (unreached && claimed.queuedAt && claimed.cancelledBy)
+    // T3 did not take it, so a Cancel that waited on the send simply ends it: nothing is
+    // interrupted, and nothing is left to reach the next task.
+    if (result.kind === "rejected" && claimed.cancelledBy)
       return cancelActive(claimed, claimed.cancelledBy);
     if (unreached && claimed.queuedAt) {
       // Nothing was sent, and she chose to wait for T3: the task waits in the queue again.
       ledger.requeueTaskDispatch(claimed.commandId);
-      active = undefined;
+      slot.endTask(claimed);
       retryQueue();
       return;
     }
@@ -1526,19 +1553,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (result.kind === "accepted") {
       // Events and imports can already be using this object while the send is awaiting its ack.
       Object.assign(
-        active,
+        claimed,
         ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active"),
       );
       return;
     }
     if (result.kind === "indeterminate") {
-      active = ledger.transitionTaskDispatch(
-        claimed.commandId,
-        "dispatching",
-        "indeterminate",
-        safeFailure(result),
+      Object.assign(
+        claimed,
+        ledger.transitionTaskDispatch(
+          claimed.commandId,
+          "dispatching",
+          "indeterminate",
+          safeFailure(result),
+        ),
       );
-      append(active, {
+      append(claimed, {
         eventId: `dispatch-indeterminate:${claimed.commandId}`,
         source: "operator",
         ingestionPolicy: "eligible",
@@ -1564,7 +1594,72 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       "failed",
     );
-    active = undefined;
+    slot.endTask(claimed);
+  };
+
+  /**
+   * Where the task's ambiguously answered prompt is. T3 deduplicates a resend by its request id,
+   * so asking again either finds the prompt or delivers it now; until then it may still be on its
+   * way, and an interrupt could overtake it. A prompt with attachments has no request id to ask
+   * by, so its Cancel interrupts the thread without asking.
+   */
+  const reconcileSend = async (
+    task: ActiveTask,
+    operator: OperatorContract,
+  ): Promise<"accepted" | "rejected" | "indeterminate"> => {
+    const action = task.ambiguousSend;
+    if (!action) return "accepted";
+    if (action.kind === "prompt" && action.attachments?.length) {
+      task.ambiguousSend = undefined;
+      return "accepted";
+    }
+    if (!slot.maySend(task)) return "indeterminate";
+    const answered = slot.beginSend(task);
+    let result: OperatorResult | undefined;
+    try {
+      result = await operator.reconcile(action.commandId, action);
+    } catch {
+      result = undefined;
+    } finally {
+      answered();
+    }
+    // A refusal because T3 is down says nothing about the first attempt.
+    if (
+      !result ||
+      result.kind === "indeterminate" ||
+      (result.kind === "rejected" && result.unavailable)
+    )
+      return "indeterminate";
+    task.ambiguousSend = undefined;
+    return result.kind;
+  };
+
+  /** Sends an interrupt for `taskCommandId`, which holds the slot until T3 answers it for certain. */
+  const interrupt = async (
+    operator: OperatorContract,
+    taskCommandId: string,
+    action: OperatorAction,
+  ): Promise<OperatorResult> => {
+    const idleAbort = idleAbortEventId(action.commandId);
+    // Its task can end before the answer, and the next task must not take the idle turn.
+    idleAborts.set(idleAbort, taskCommandId);
+    slot.abortSent(action.commandId, taskCommandId, () =>
+      operator.reconcile(action.commandId, action),
+    );
+    let result: OperatorResult;
+    try {
+      result = await operator.dispatch(action);
+    } catch {
+      result = {
+        kind: "indeterminate",
+        commandId: action.commandId,
+        reason: "Operator control dispatch threw",
+      };
+    }
+    // Only an accepted abort reports an idle turn.
+    if (result.kind !== "accepted") idleAborts.delete(idleAbort);
+    slot.abortAnswered(action.commandId, result.kind);
+    return result;
   };
 
   /** The operator's answer to the action, or undefined when it was not dispatched. */
@@ -1590,7 +1685,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return "accepted";
     }
-    const task = active;
+    const task = slot.task;
     if (!task || task.sessionId !== claimed.sessionId || task.taskId !== claimed.taskId) {
       ledger.transitionOperatorAction(
         claimed.commandId,
@@ -1600,33 +1695,72 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
-    // The operator never got a task whose prompt is not sent yet, so it is cancelled here without
-    // T3: there is nothing to interrupt, and no interrupt is left to stop the next task. A claim
-    // still resolving the thread then finds the task ended and sends nothing. This commits before
-    // the operator is resolved, because resolving it can run recovery, which sends pending work.
-    const state = ledger.taskDispatchForCommand(task.commandId)?.state;
-    if (
-      claimed.kind === "abort" &&
-      (state === "pending" || (state === "dispatching" && !task.sendStarted))
-    ) {
-      cancelActive(task, claimed.commandId);
-      return "accepted";
+    if (claimed.kind === "abort") {
+      // The operator never got a task whose prompt is not sent yet, so it is cancelled here
+      // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
+      // task. A claim still resolving the thread then finds the task ended and sends nothing.
+      // This commits before the operator is resolved, because resolving it can run recovery,
+      // which sends pending work.
+      if (slot.state === "claiming") {
+        cancelActive(task, claimed.commandId);
+        return "accepted";
+      }
+      // A prompt is on its way to the thread. An interrupt sent now could reach T3 first, find
+      // no run, and leave the prompt to start one nobody tracks, so the Cancel waits for T3's
+      // answer. A prompt T3 did not take then ends the task with no interrupt.
+      if (slot.state === "sending") {
+        task.cancelledBy ??= claimed.commandId;
+        void slot
+          .afterSends()
+          .then(() => controlTask(claimed, task))
+          .catch((error: unknown) => options.onError?.(error));
+        return;
+      }
     }
+    return controlTask(claimed, task);
+  };
+
+  /** Sends a claimed control action for the task holding the operator, and records its answer. */
+  const controlTask = async (
+    claimed: DurableOperatorAction,
+    task: ActiveTask,
+  ): Promise<OperatorResult["kind"] | undefined> => {
+    // A task that ended meanwhile completed its actions with it.
+    if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    if (abort) {
-      abortsInFlight.add(task.taskId);
-      task.cancelledBy ??= claimed.commandId;
-    }
+    // The send it waited on is answered; from here it interrupts the thread like any Cancel.
+    if (task.cancelledBy === claimed.commandId) task.cancelledBy = undefined;
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
+    if (abort && operator && task.ambiguousSend && isActive(task)) {
+      const sent = await reconcileSend(task, operator);
+      if (!isActive(task)) return;
+      if (sent === "rejected") {
+        cancelActive(task, claimed.commandId);
+        return "accepted";
+      }
+      if (sent === "indeterminate") {
+        const reason = "T3 Code could not say whether the task reached it, so it was not stopped";
+        ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
+        append(task, {
+          eventId: `control-indeterminate:${claimed.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskProgress",
+          payload: { message: reason },
+        });
+        return "indeterminate";
+      }
+    }
+    // Nothing overtakes a send on the thread.
+    while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     let result: OperatorResult;
-    const idleAbort = idleAbortEventId(claimed.commandId);
-    if (!operator || !canStillSend(task, operator))
+    if (!operator || !canStillReach(task, operator))
       result = { ...NOT_SENT, commandId: claimed.commandId };
+    else if (claimed.kind === "abort")
+      result = await interrupt(operator, task.commandId, actionFromDurable(claimed));
     else
       try {
-        // Its task can end before the answer, and the next task must not take the idle turn.
-        if (abort) idleAborts.set(idleAbort, task.commandId);
         result = await operator.dispatch(actionFromDurable(claimed));
       } catch {
         result = {
@@ -1635,16 +1769,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           reason: "Operator control dispatch threw",
         };
       }
-    if (abort) {
-      // Only an accepted abort reports an idle turn.
-      if (result.kind !== "accepted") idleAborts.delete(idleAbort);
-      abortsInFlight.delete(task.taskId);
-      // A held task waits for it: its run would be on the thread this interrupt is for.
-      drainSoon();
-    }
-    if (!active || active.commandId !== task.commandId) return;
+    if (!isActive(task)) return;
     // She asked for this work to stop, so if it fails anyway that is final rather than retried.
-    if (claimed.kind === "abort") active.retried = true;
+    if (abort) task.retried = true;
     if (result.kind === "indeterminate") {
       ledger.transitionOperatorAction(
         claimed.commandId,
@@ -1681,12 +1808,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         handleOperatorEvent(deferredFailure.event, deferredFailure.operatorSessionId);
       return result.kind;
     }
-    if (claimed.kind === "abort") {
+    if (abort) {
       failuresDuringAbort.delete(task.taskId);
-      ledger.setOperatorSettling(task.sessionId);
-      operatorSettling = true;
-      settlingFor = task.commandId;
-      cancelActive(task, claimed.commandId);
+      // Its interrupted turn holds the thread until it ends.
+      cancelActive(task, claimed.commandId, true);
     } else {
       ledger.transitionOperatorAction(claimed.commandId, "dispatching", "completed");
     }
@@ -1698,10 +1823,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     acknowledge: boolean,
   ): Promise<void> => {
     const claimed = ledger.claimDelegationSteer(pending.steerId);
-    if (claimed && active?.taskId === claimed.taskId) {
-      active.accumulate = true;
-      active.round = (active.round ?? 0) + 1;
-      (active.additions ??= []).push(claimed.instruction);
+    if (claimed && slot.task?.taskId === claimed.taskId) {
+      slot.task.accumulate = true;
+      slot.task.round = (slot.task.round ?? 0) + 1;
+      (slot.task.additions ??= []).push(claimed.instruction);
     }
     if (!claimed) {
       const current = ledger.delegationSteerForProviderCall(
@@ -1718,7 +1843,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
       return;
     }
-    const task = active;
+    const task = slot.task;
     if (
       !task ||
       task.state !== "active" ||
@@ -1739,7 +1864,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
       try {
-        const currentTask = active;
+        const currentTask = slot.task;
         const currentDelegation = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
         if (
           !currentTask ||
@@ -1756,14 +1881,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           );
           return;
         }
-        result = await operator.dispatch({
-          kind: "prompt",
-          text: claimed.instruction,
-          deviceContext: deviceContext(claimed.sessionId),
-          commandId: claimed.steerId,
-          ingestionPolicy: currentTask.ingestionPolicy,
-          delivery: "steer",
-        });
+        // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
+        const answered = slot.beginSend(currentTask);
+        try {
+          result = await operator.dispatch({
+            kind: "prompt",
+            text: claimed.instruction,
+            deviceContext: deviceContext(claimed.sessionId),
+            commandId: claimed.steerId,
+            ingestionPolicy: currentTask.ingestionPolicy,
+            delivery: "steer",
+          });
+        } finally {
+          answered();
+        }
       } catch {
         result = {
           kind: "indeterminate",
@@ -1788,7 +1919,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         safeFailure(result),
       );
       // The operator never got it: it neither counts as sent nor ends the task with a reply.
-      if (active === task) {
+      if (slot.task === task) {
         task.round = (task.round ?? 1) - 1;
         task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
         const held = task.heldCompletion;
@@ -1801,7 +1932,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
     // The operator is answering more now, so a finished round's replies are parts again.
-    if (active === task) task.finishing = false;
+    if (slot.task === task) task.finishing = false;
     if (!acknowledge || !options.openAiRealtime) return;
     const realtime = options.openAiRealtime;
     await delivered("steered", async () => {
@@ -1955,21 +2086,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // The owning client must independently render and arm the exact pending request.
       const result = { status: "draft_received" } as const;
       const binding = ledger.operatorGeneration(input.sessionId);
-      const pending = active ? ledger.pendingTaskRequest(input.sessionId, active.taskId) : null;
+      const pending = slot.task
+        ? ledger.pendingTaskRequest(input.sessionId, slot.task.taskId)
+        : null;
       if (
-        !active ||
+        !slot.task ||
         !binding ||
         !pending ||
         pending.requestId !== message.arguments.request_id ||
         pending.kind !== message.arguments.kind
       )
         throw new Error("Task draft does not match the daemon-authoritative pending request");
-      if (active && binding)
+      if (slot.task && binding)
         service.sendVoiceNativeDraft(input.sessionId, input.connectionEpoch, {
           kind: message.arguments.kind,
           fence: {
             requestId: message.arguments.request_id,
-            taskId: active.taskId,
+            taskId: slot.task.taskId,
             sessionId: input.sessionId,
             connectionEpoch: input.connectionEpoch,
             providerGeneration: message.generation,
@@ -1992,7 +2125,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
 
     if (message.name === "steer_operator") {
-      const task = active;
+      const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== input.sessionId)
         throw new Error("No matching active task to steer");
       const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
@@ -2028,7 +2161,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (message.name === "cancel_operator_task") {
-      const task = active;
+      const task = slot.task;
       if (!task || task.sessionId !== input.sessionId)
         throw new Error("No matching active task to cancel");
       const commandId = crypto.randomUUID();
@@ -2335,7 +2468,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         if (!options.operators.threadModel) throw new Error("No configurable operator thread");
-        if (choice && active?.sessionId === sessionId)
+        if (choice && slot.task?.sessionId === sessionId)
           throw new Error("Wait for the operator to finish before changing models");
         const binding = ledger.operatorBinding(sessionId);
         // Opening a session reads its model, so only a change creates the thread.
@@ -2668,8 +2801,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       { ...base, type: "TaskCompleted", payload: { summary: task.replyText! } },
       "completed",
     );
-    active = undefined;
-    settled();
+    slot.endTask(task);
+    slot.settled();
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
@@ -2682,9 +2815,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       "failed",
     );
-    active = undefined;
+    slot.endTask(task);
     deferredCoordinatorCompletion = undefined;
-    settled();
+    slot.settled();
   }
 
   /**
@@ -2784,25 +2917,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       const operator = await operatorForSession(task);
       if (!canStillSend(task, operator)) return !isActive(task);
-      // This starts a turn too, so a Cancel has to interrupt the thread from here on.
-      task.sendStarted = true;
-      result = await operator.dispatch({
-        kind: "prompt",
-        commandId,
-        text: SEND_BACK[kind].prompt,
-        deviceContext: deviceContext(task.sessionId),
-        ingestionPolicy: task.ingestionPolicy,
-        delivery: "queue",
-      });
-      // Cancelled in the meantime: the run this just started is nobody's.
+      // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
+      const answered = slot.beginSend(task);
+      try {
+        result = await operator.dispatch({
+          kind: "prompt",
+          commandId,
+          text: SEND_BACK[kind].prompt,
+          deviceContext: deviceContext(task.sessionId),
+          ingestionPolicy: task.ingestionPolicy,
+          delivery: "queue",
+        });
+      } finally {
+        answered();
+      }
+      // Ended in the meantime: the run this just started is nobody's.
       if (!isActive(task) && result.kind === "accepted")
-        await operator.dispatch({ kind: "abort", commandId: `${commandId}:abort` });
+        await interrupt(operator, task.commandId, {
+          kind: "abort",
+          commandId: `${commandId}:abort`,
+        });
     } catch (error) {
       options.onError?.(error);
       return !isActive(task);
     }
     if (!isActive(task)) return true;
     if (result.kind !== "accepted") return false;
+    // A Cancel waited for this answer and now stops the run, so the retry is not announced.
+    if (task.cancelledBy) return true;
     append(task, { ...base, type: "TaskProgress", payload: { message: SEND_BACK[kind].progress } });
     void tellVoice(task, { status: SEND_BACK[kind].voice });
     return true;
@@ -2919,18 +3061,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
 
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
-    const task = active;
+    const task = slot.task;
     const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
     if (aborted !== undefined) {
       idleAborts.delete(event.eventId);
       // It ends only the turn of the task its abort was for: the active one, or the one whose
       // cancelled turn holds the thread.
-      if ((task?.commandId ?? settlingFor) !== aborted) return;
+      if ((task?.commandId ?? slot.settlingFor) !== aborted) return;
     }
     if (!task) {
       // Any terminal event ends the turn an accepted cancellation was waiting on.
       if (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
-        settled();
+        slot.settled();
       return;
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
@@ -3072,7 +3214,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         else completeTask(task, base);
         break;
       case "failed": {
-        if (abortsInFlight.has(task.taskId)) {
+        if (slot.abortInFlight(task.commandId)) {
           failuresDuringAbort.set(task.taskId, { event, operatorSessionId });
           return;
         }
@@ -3091,16 +3233,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       case "cancelled":
         append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
-        active = undefined;
+        slot.endTask(task);
         deferredCoordinatorCompletion = undefined;
-        settled();
+        slot.settled();
         break;
     }
   }
 
   function replayDeferredCoordinatorCompletion(): void {
     const deferred = deferredCoordinatorCompletion;
-    const task = active;
+    const task = slot.task;
     if (!deferred || !task || ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
       return;
     handleOperatorEvent(deferred.event, deferred.operatorSessionId);
@@ -3112,7 +3254,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** The recovery that sends to the operator, in order, once the recovered thread is subscribed. */
   const resumeRecoveredWork = () => {
-    if (active?.state === "pending") void dispatchPending(active);
+    if (slot.task?.state === "pending") void dispatchPending(slot.task);
     for (const action of recoveredActions) {
       if (action.state === "pending") void dispatchControl(action);
     }
@@ -3133,11 +3275,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Once the recovered task was cancelled unsent, another session's task, or its cancelled
       // turn, can hold the operator. The recovered session has no run to replay then, and its
       // next use recovers it.
-      const holds = () => {
-        const holder =
-          active?.sessionId ?? (operatorSettling ? ledger.operatorSettlingSessionId() : undefined);
-        return holder === undefined || holder === pending.sessionId;
-      };
+      const holds = () => slot.holder === undefined || slot.holder === pending.sessionId;
       if (!(await moveSubscription(operator, events, abort, holds))) return;
       sessionOperators.set(pending.sessionId, operator);
       clearTimeout(pending.retry);
@@ -3169,7 +3307,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * any other: a claim that cannot reach the thread sends nothing and queues the task again.
    */
   async function drainQueue(): Promise<void> {
-    if (closing || draining || active || operatorSettling || abortsInFlight.size) return;
+    if (closing || draining || !slot.free) return;
     if (ledger.queuedTaskDispatches().length === 0) return;
     draining = true;
     try {
@@ -3188,7 +3326,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     queueRetry = undefined;
     const next = ledger.queuedTaskDispatches()[0];
     // The claim refuses it if another task took the operator or a Cancel ended it meanwhile.
-    if (next && !active && !operatorSettling && !abortsInFlight.size) await dispatchPending(next);
+    if (next && slot.free) await dispatchPending(next);
   }
 
   /** Asks T3 again after the backoff, doubling it up to 30 s while T3 does not answer. */
@@ -3200,6 +3338,54 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }, queueRetryMs);
     queueRetry.unref?.();
     queueRetryMs = Math.min(queueRetryMs * 2, 30_000);
+  }
+
+  let abortRetry: ReturnType<typeof setTimeout> | undefined;
+  let abortRetryMs = firstQueueRetryMs;
+  let reconcilingAborts = false;
+
+  /** Asks T3 again, after `delay`, about interrupts left ambiguous when their task ended. */
+  function reconcileAbortsSoon(delay = 0): void {
+    if (closing || abortRetry) return;
+    abortRetry = setTimeout(() => {
+      abortRetry = undefined;
+      reconcileAborts().catch((error: unknown) => options.onError?.(error));
+    }, delay);
+    abortRetry.unref?.();
+  }
+
+  /**
+   * An interrupt T3 left ambiguous may still land, and once its task ended it would land on the
+   * next task's run, so the slot stays held until T3 answers it for certain. T3 deduplicates the
+   * interrupt by its request id, so asking again is an authoritative lookup. While T3 does not
+   * answer, it asks again with backoff.
+   */
+  async function reconcileAborts(): Promise<void> {
+    if (closing || reconcilingAborts || slot.task) return;
+    reconcilingAborts = true;
+    try {
+      for (const abort of slot.unresolvedAborts()) {
+        const idleAbort = idleAbortEventId(abort.commandId);
+        idleAborts.set(idleAbort, abort.taskCommandId);
+        const result = await abort.reconcile().catch(() => undefined);
+        const certain =
+          result !== undefined &&
+          result.kind !== "indeterminate" &&
+          !(result.kind === "rejected" && result.unavailable);
+        if (!certain || result.kind !== "accepted") idleAborts.delete(idleAbort);
+        if (closing) return;
+        if (certain) slot.abortAnswered(abort.commandId, result.kind);
+      }
+    } finally {
+      reconcilingAborts = false;
+    }
+    if (slot.task || !slot.unresolvedAborts().length) {
+      abortRetryMs = firstQueueRetryMs;
+      return;
+    }
+    const delay = abortRetryMs;
+    abortRetryMs = Math.min(abortRetryMs * 2, 30_000);
+    reconcileAbortsSoon(delay);
   }
 
   /** Tries the queue once the current caller has let go of the operator. */
@@ -3627,7 +3813,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (call.name === "submit_task_draft") {
       if (!call.draft || call.draft.requestId.length === 0)
         throw new Error("Task draft is missing");
-      const task = active;
+      const task = slot.task;
       const binding = ledger.operatorGeneration(call.voiceSessionId);
       if (!task || task.sessionId !== call.voiceSessionId || !binding)
         throw new Error("No matching active task for draft");
@@ -3676,7 +3862,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         call.providerCallId,
       );
       if (duplicate) return;
-      const task = active;
+      const task = slot.task;
       if (!task || task.state !== "active" || task.sessionId !== call.voiceSessionId)
         throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
@@ -3777,9 +3963,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       // A cancel of the held request names it: it may have started, or another held one may run.
       const task =
-        active?.sessionId === call.voiceSessionId &&
-        (call.taskId ?? active.taskId) === active.taskId
-          ? active
+        slot.task?.sessionId === call.voiceSessionId &&
+        (call.taskId ?? slot.task.taskId) === slot.task.taskId
+          ? slot.task
           : queuedTask(call.voiceSessionId, call.taskId);
       if (!task) throw new Error("No matching active task to cancel");
       await commitVoiceControl(call, connection.connectionEpoch, task, {
@@ -3843,7 +4029,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** The instruction of the task running for a voice session, if one is. */
     activeTaskInstruction(sessionId: string): string | undefined {
-      const task = active;
+      const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
       // Named so that her answer is recognised as being about the work, not small talk.
       const waiting = openQuestion(task);
@@ -3865,8 +4051,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // A held request the drain claimed stays cancellable as held until it is running.
       const held =
         queuedTask(sessionId) ??
-        (active?.sessionId === sessionId && active.state === "dispatching" && active.queuedAt
-          ? active
+        (slot.task?.sessionId === sessionId &&
+        slot.task.state === "dispatching" &&
+        slot.task.queuedAt
+          ? slot.task
           : undefined);
       return held
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }
@@ -4069,7 +4257,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
-      const task = active;
+      const task = slot.task;
       if (!task || task.state !== "active")
         throw new Error("No active coordinator task can issue child work");
       if (ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId))
@@ -4106,7 +4294,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       closing = true;
       clearTimeout(recovery?.retry);
       clearTimeout(queueRetry);
-      if (active) clearTimeout(active.partialTimer);
+      clearTimeout(abortRetry);
+      if (slot.task) clearTimeout(slot.task.partialTimer);
       await coordinatorReportDelivery;
       await stopEventLoop();
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
