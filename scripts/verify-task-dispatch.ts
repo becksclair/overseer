@@ -8,9 +8,14 @@
  * operator took, a fourth, sending without looking again after the thread is
  * resolved, must send work a Cancel already stopped, a fifth, queueing a
  * held request again after its send was answered, must find a second handoff,
- * and a sixth, a recovery that ignores a Cancel acknowledged before a crash,
- * must send work she was told was cancelled. The traces below then run those
- * crash states through the real ledger and the real runtime startup gate.
+ * a sixth, a recovery that ignores a Cancel acknowledged before a crash, must
+ * send work she was told was cancelled, a seventh, a Cancel that interrupts
+ * while its prompt is still on its way, and an eighth, one that interrupts
+ * after an ambiguous send without asking T3 where the prompt is, must leave a
+ * run nobody tracks, and a ninth, a slot that lets go of an interrupt T3
+ * answered ambiguously, must leave it able to land on the next task's run. The
+ * traces below then run those crash states through the real ledger and the
+ * real runtime startup gate, and run the operator slot's Cancel races live.
  *
  * Usage: bun run verify:task-dispatch
  */
@@ -144,6 +149,70 @@ class CountingOperator implements OperatorContract {
   }
 }
 
+/**
+ * A thread whose prompts wait until the trace answers them. It records every send and
+ * interrupt in the order they reached it, answers each interrupt with `abortAnswer`, and
+ * answers a repeated request from `reconciliations`.
+ */
+class SlotOperator implements OperatorContract {
+  readonly log: string[] = [];
+  abortAnswer: OperatorResult["kind"] = "accepted";
+  readonly reconciliations = new Map<string, OperatorResult>();
+  readonly target: OperatorTarget = {
+    projectId: "/project",
+    threadId: THREAD,
+    model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
+  };
+  readonly #prompts = new Map<string, (result: OperatorResult) => void>();
+  readonly #events: OperatorEvent[] = [];
+  #wake: (() => void) | undefined;
+
+  async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    this.log.push(`${action.kind}:${action.commandId}`);
+    if (action.kind === "abort")
+      return this.abortAnswer === "accepted"
+        ? { kind: "accepted", commandId: action.commandId }
+        : { kind: this.abortAnswer, commandId: action.commandId, reason: "no answer" };
+    if (action.kind !== "prompt") return { kind: "accepted", commandId: action.commandId };
+    return await new Promise<OperatorResult>((resolveSend) => {
+      this.#prompts.set(action.commandId, resolveSend);
+    });
+  }
+
+  answer(commandId: string, kind: OperatorResult["kind"]): void {
+    const answer = this.#prompts.get(commandId);
+    if (!answer) throw new Error(`the prompt ${commandId} is not waiting for an answer`);
+    this.#prompts.delete(commandId);
+    answer(kind === "accepted" ? { kind, commandId } : { kind, commandId, reason: "refused" });
+  }
+
+  async reconcile(commandId: string): Promise<OperatorResult | undefined> {
+    return this.reconciliations.get(commandId);
+  }
+
+  emit(event: OperatorEvent): void {
+    this.#events.push(event);
+    this.#wake?.();
+  }
+
+  async events(signal?: AbortSignal): Promise<AsyncIterable<OperatorEvent>> {
+    const events = this.#events;
+    const wait = () =>
+      new Promise<void>((resolveWake) => {
+        this.#wake = resolveWake;
+        signal?.addEventListener("abort", () => resolveWake(), { once: true });
+      });
+    return (async function* () {
+      for (;;) {
+        if (signal?.aborted) return;
+        const event = events.shift();
+        if (event) yield event;
+        else await wait();
+      }
+    })();
+  }
+}
+
 class CountingManager implements OperatorManagerContract {
   readonly projectId = "/project";
   /** False while T3 Code is down: creating and binding fail as the lazy manager's do. */
@@ -151,7 +220,7 @@ class CountingManager implements OperatorManagerContract {
   /** How many times the session's thread was created. */
   creates = 0;
 
-  constructor(private readonly operator: CountingOperator) {}
+  constructor(private readonly operator: OperatorContract) {}
 
   async create(
     _voiceSessionId: string,
@@ -557,20 +626,155 @@ async function realTraces(): Promise<void> {
   }
 }
 
+async function until(what: string, ready: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting until ${what}`);
+    await Bun.sleep(5);
+  }
+}
+
+/** A live runtime with one voice session on its control socket. */
+async function liveSession() {
+  const operator = new SlotOperator();
+  const errors: unknown[] = [];
+  const runtime = await createOperatorRuntime({
+    operators: new CountingManager(operator),
+    recoveryRetryMs: 10,
+    onError: (error) => errors.push(error),
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const messages: Array<Record<string, unknown>> = [];
+  socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+  await new Promise<void>((opened) => socket.addEventListener("open", () => opened()));
+  socket.send(
+    JSON.stringify({ type: "start", sessionId: SESSION, provider: "openai", owner: "desktop" }),
+  );
+  await until("the session started", () => messages.some(({ type }) => type === "session"));
+  const epoch = messages.find(({ type }) => type === "session")!.connectionEpoch as number;
+  const state = (commandId: string) => runtime.ledger.taskDispatchForCommand(commandId)?.state;
+  /** Sends a TaskSteer, or a TaskCancel of `TASK`, and returns the socket's answer to it. */
+  const command = async (commandId: string, cancel = false) => {
+    socket.send(
+      JSON.stringify(
+        cancel
+          ? { ...steer(commandId, TASK, epoch), type: "TaskCancel", payload: { reason: "Stop" } }
+          : steer(commandId, commandId === COMMAND ? TASK : `task-${commandId}`, epoch),
+      ),
+    );
+    await until(`the control socket answered ${commandId}`, () =>
+      messages.some((message) => message.commandId === commandId),
+    );
+    return messages.find((message) => message.commandId === commandId)!.type as string;
+  };
+  const expectLog = (expected: string[], when: string) => {
+    if (operator.log.join() !== expected.join())
+      throw new Error(
+        `${when}, the thread got [${operator.log.join(", ")}]; expected [${expected.join(", ")}]`,
+      );
+  };
+  const close = async () => {
+    socket.close();
+    await runtime.close();
+  };
+  return { operator, runtime, state, command, expectLog, close, errors };
+}
+
+/**
+ * The operator slot's Cancel races (#11), on the real runtime. A Cancel while the prompt is on
+ * its way interrupts only after T3 answered the send; one whose prompt T3 refused sends no
+ * interrupt at all; and an interrupt T3 left ambiguous holds the slot after its task ends until
+ * T3 answers it again for certain.
+ */
+async function slotTraces(): Promise<void> {
+  const overtaking = await liveSession();
+  try {
+    await overtaking.command(COMMAND);
+    await until("the prompt is on its way", () => overtaking.operator.log.length === 1);
+    await overtaking.command("cancel", true);
+    await Bun.sleep(50);
+    overtaking.expectLog([`prompt:${COMMAND}`], "while the prompt was on its way");
+    overtaking.operator.answer(COMMAND, "accepted");
+    await until("the task is cancelled", () => overtaking.state(COMMAND) === "cancelled");
+    overtaking.expectLog([`prompt:${COMMAND}`, "abort:cancel"], "after T3 took the prompt");
+  } finally {
+    await overtaking.close();
+  }
+
+  const refused = await liveSession();
+  try {
+    refused.operator.abortAnswer = "indeterminate";
+    await refused.command(COMMAND);
+    await until("the prompt is on its way", () => refused.operator.log.length === 1);
+    await refused.command("cancel", true);
+    refused.operator.answer(COMMAND, "rejected");
+    await until("the refused task is cancelled", () => refused.state(COMMAND) === "cancelled");
+    await refused.command("next");
+    await until("the next task runs", () => refused.state("next") === "dispatching");
+    refused.operator.answer("next", "accepted");
+    await until("the next task is active", () => refused.state("next") === "active");
+    refused.expectLog([`prompt:${COMMAND}`, "prompt:next"], "after a Cancel of a refused prompt");
+  } finally {
+    await refused.close();
+  }
+
+  const unresolved = await liveSession();
+  try {
+    await unresolved.command(COMMAND);
+    await until("the prompt is on its way", () => unresolved.operator.log.length === 1);
+    unresolved.operator.answer(COMMAND, "accepted");
+    await until("the task is active", () => unresolved.state(COMMAND) === "active");
+    unresolved.operator.abortAnswer = "indeterminate";
+    await unresolved.command("cancel", true);
+    await until("the interrupt was sent", () => unresolved.operator.log.includes("abort:cancel"));
+    unresolved.operator.emit({
+      kind: "assistant-text",
+      threadId: THREAD,
+      eventId: "reply-1",
+      messageID: "final",
+      text: "Done.",
+      finalized: true,
+    });
+    unresolved.operator.emit({ kind: "completed", eventId: "run-1", threadId: THREAD });
+    await until("the task completes", () => unresolved.state(COMMAND) === "completed");
+    if ((await unresolved.command("early")) !== "error")
+      throw new Error("a task was accepted while an ambiguous interrupt could still land on it");
+    unresolved.operator.reconciliations.set("cancel", { kind: "accepted", commandId: "cancel" });
+    for (let attempt = 0; ; attempt += 1) {
+      if ((await unresolved.command(`next-${attempt}`)) === "command") {
+        unresolved.operator.answer(`next-${attempt}`, "accepted");
+        break;
+      }
+      if (attempt > 50) throw new Error("the slot stayed held after T3 answered the interrupt");
+      await Bun.sleep(20);
+    }
+    unresolved.expectLog(
+      [`prompt:${COMMAND}`, "abort:cancel", `prompt:${unresolved.operator.log.at(-1)!.slice(7)}`],
+      "after the interrupt was answered",
+    );
+  } finally {
+    await unresolved.close();
+  }
+}
+
 function fail(title: string, output: string): never {
   process.stderr.write(`${title}\n${output}\n`);
   process.exit(1);
 }
 
 const jar = await tlaJar();
-const [sound, broken, unbound, unchecked, requeued, lost] = await Promise.all([
-  tlc(jar, "TaskDispatch.cfg"),
-  tlc(jar, "TaskDispatchBroken.cfg"),
-  tlc(jar, "TaskDispatchSendBeforeBind.cfg"),
-  tlc(jar, "TaskDispatchNoRecheck.cfg"),
-  tlc(jar, "TaskDispatchRequeueAfterSend.cfg"),
-  tlc(jar, "TaskDispatchCancelLost.cfg"),
-]);
+const [sound, broken, unbound, unchecked, requeued, lost, overtaken, unreconciled, forgotten] =
+  await Promise.all([
+    tlc(jar, "TaskDispatch.cfg"),
+    tlc(jar, "TaskDispatchBroken.cfg"),
+    tlc(jar, "TaskDispatchSendBeforeBind.cfg"),
+    tlc(jar, "TaskDispatchNoRecheck.cfg"),
+    tlc(jar, "TaskDispatchRequeueAfterSend.cfg"),
+    tlc(jar, "TaskDispatchCancelLost.cfg"),
+    tlc(jar, "TaskDispatchInterruptOvertakesSend.cfg"),
+    tlc(jar, "TaskDispatchSkipSendReconcile.cfg"),
+    tlc(jar, "TaskDispatchForgetUnresolvedAbort.cfg"),
+  ]);
 if (sound.code !== 0 || !sound.output.includes("No error has been found"))
   fail("the dispatch model failed", sound.output);
 if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is violated"))
@@ -583,8 +787,18 @@ if (requeued.code === 0 || !requeued.output.includes("Invariant AtMostOneSend is
   fail("queueing a held request again after its send did not fail the check", requeued.output);
 if (lost.code === 0 || !lost.output.includes("Invariant NoSendAfterCancel is violated"))
   fail("recovering without an acknowledged Cancel did not fail the check", lost.output);
+if (overtaken.code === 0 || !overtaken.output.includes("Invariant NoUntrackedRun is violated"))
+  fail("an interrupt that overtakes its send did not fail the check", overtaken.output);
+if (
+  unreconciled.code === 0 ||
+  !unreconciled.output.includes("Invariant NoUntrackedRun is violated")
+)
+  fail("interrupting after an ambiguous send unasked did not fail the check", unreconciled.output);
+if (forgotten.code === 0 || !forgotten.output.includes("Invariant NoInterruptLeak is violated"))
+  fail("letting go of an ambiguous interrupt did not fail the check", forgotten.output);
 await realTraces();
+await slotTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, and removing any of those guards makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, a Cancel interrupts only after T3 answered the send and placed an ambiguous one, an ambiguous interrupt holds the operator until T3 answers it, and removing any of those guards makes the model fail.\n`,
 );
