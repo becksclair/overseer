@@ -782,7 +782,7 @@ describe("control service", () => {
       const taskCommand = command(session.connectionEpoch);
       const busy = {
         commandId: taskCommand.commandId,
-        error: { code: "unavailable", message: "The ledger is busy; retry the request" },
+        error: { code: "unavailable", message: "The ledger is busy" },
       };
 
       peer.exec("BEGIN EXCLUSIVE");

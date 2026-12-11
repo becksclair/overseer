@@ -262,8 +262,7 @@ const safeMessage = (error: unknown) => {
 const busy = (error: unknown) =>
   error instanceof SQLiteError &&
   /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "");
-const LEDGER_BUSY = { code: "unavailable", message: "The ledger is busy; retry the request" };
-const ledgerBusy = () => errorResponse(LEDGER_BUSY.code, LEDGER_BUSY.message, 503);
+const ledgerBusy = () => errorResponse("unavailable", "The ledger is busy; retry the request", 503);
 /** A request that failed: ledger contention is a 503, anything else the given client error. */
 const requestFailure = (error: unknown, code: string, status = 400) =>
   busy(error) ? ledgerBusy() : errorResponse(code, safeMessage(error), status);
@@ -2478,10 +2477,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify({
               type: "error",
               ...(commandId ? { commandId } : {}),
-              // Contention is retryable: a command either committed nothing or resumes from its
-              // durable receipt under the same commandId. A session frame recovers by resuming.
+              // Contention, not the client's fault. The wire message promises no recovery: a
+              // command recovers by its receipt lookup, a partly opened session by resuming.
               error: busy(error)
-                ? LEDGER_BUSY
+                ? { code: "unavailable", message: "The ledger is busy" }
                 : { code: "invalid_message", message: safeMessage(error) },
             }),
           );
