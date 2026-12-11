@@ -43,10 +43,13 @@ export class DaemonToolPolicy {
     this.approvals = new DaemonToolApprovals(ledger, this.watchRules, options.now);
   }
 
-  bind(trigger: DaemonToolTrigger, currentScope: () => DaemonToolScope | undefined) {
-    const scope = currentScope();
-    if (!scope) throw new Error("An active task and authenticated owner are required");
-    const key = daemonToolScopeKey(scope);
+  bind(
+    trigger: DaemonToolTrigger,
+    currentScope: () => DaemonToolScope | undefined,
+    expectedScope = currentScope(),
+  ) {
+    if (!expectedScope) throw new Error("An active task and authenticated owner are required");
+    const key = daemonToolScopeKey(expectedScope);
     const tools = trigger === "user" ? [listWatchRules, removeWatchRule] : [listWatchRules];
     return {
       tools,

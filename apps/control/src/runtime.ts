@@ -48,6 +48,7 @@ import { WatchRuleStore } from "./watch-rule-store.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import {
   fetchLocalWeather,
   isCurrentObservation,
@@ -79,6 +80,8 @@ type ActiveTask = TaskDispatch & {
   cancelledBy?: string;
   /** A refused retry cannot end a different follow-up that T3 took in the meantime. */
   latestAcceptedFollowup?: string;
+  /** The initial run ended or handed over to another turn of this task. */
+  foregroundToolsClosed?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -1481,6 +1484,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const recovering = attempt === "dispatching" || attempt === "indeterminate";
     if (!recovering && !ledger.claimCoordinatorWorkerReportDelivery(report.reportId)) return;
     const answered = slot.beginSend(task);
+    task.foregroundToolsClosed = true;
     try {
       let result = recovering ? undefined : await operator.dispatch(action);
       for (
@@ -1525,7 +1529,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /** `promptText` replaces the instruction in what the operator is sent, not in the task. */
-  const dispatchPending = async (pending: TaskDispatch, promptText?: string) => {
+  const dispatchPending = async (
+    pending: TaskDispatch,
+    {
+      promptText,
+      foregroundToolScope,
+    }: { promptText?: string; foregroundToolScope?: DaemonToolScope } = {},
+  ) => {
     const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     slot.claim(claimed);
@@ -1553,6 +1563,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     }
     let answered: (() => void) | undefined;
+    let accepted = false;
+    const admission = foregroundToolScope && Promise.withResolvers<boolean>();
     try {
       if (operator) {
         if (!canStillSend(claimed, operator))
@@ -1567,7 +1579,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             promptText,
           );
           try {
-            result = await operator.dispatch(action);
+            const tools =
+              admission &&
+              foregroundToolScope &&
+              service.bindOperatorTools(
+                foregroundToolScope,
+                attachments!.length ? "read-only" : "user",
+                admission.promise,
+                () =>
+                  !closing &&
+                  slot.task === claimed &&
+                  !claimed.cancelledBy &&
+                  !claimed.foregroundToolsClosed,
+              );
+            result = tools
+              ? await operator.dispatch(action, { tools })
+              : await operator.dispatch(action);
           } catch {
             result = {
               kind: "indeterminate",
@@ -1578,9 +1605,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       }
       if (!result) throw new Error("Operator dispatch produced no result");
-      if (isActive(claimed)) recordDispatch(claimed, result, unavailable);
+      if (result.commandId !== claimed.commandId)
+        result = {
+          kind: "indeterminate",
+          commandId: claimed.commandId,
+          reason: "The operator answered for a different command",
+        };
+      if (isActive(claimed)) {
+        recordDispatch(claimed, result, unavailable);
+        accepted = result.kind === "accepted" && claimed.state === "active";
+      }
     } finally {
       // The answer is recorded, so a Cancel that waited on it sees what T3 did with the prompt.
+      admission?.resolve(accepted);
       answered?.();
     }
   };
@@ -1879,6 +1916,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
+    task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
       try {
@@ -2506,6 +2544,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       watchRules,
       bookmarks,
       activeToolDispatch(sessionId) {
+        if (closing) return;
         const task = slot.task;
         if (task?.state !== "active" || task.cancelledBy || task.sessionId !== sessionId) return;
         const saved = ledger.taskDispatchForCommand(task.commandId);
@@ -2859,7 +2898,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           });
         }
       },
-      afterCommit: async (command, commit) => {
+      afterCommit: async (command, commit, foregroundToolScope) => {
         if (commit.duplicate) return;
         if (command.type === "SessionRelease") {
           settleOnHangup(command.sessionId);
@@ -2868,7 +2907,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (command.type === "TaskSteer") {
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
-          await dispatchPending(pending);
+          await dispatchPending(pending, { foregroundToolScope });
           return;
         }
         const action = controlAction(command);
@@ -3186,12 +3225,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
     const eventId = `t3:${event.eventId}:${event.kind}`;
+    const alreadyRecorded = ledger.hasEvent(eventId);
+    const terminal =
+      event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed";
+    if (terminal && !alreadyRecorded) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
-    if (
-      slot.state === "sending" &&
-      (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
-    ) {
+    if (slot.state === "sending" && terminal) {
       void slot
         .afterSends()
         .then(() => {
@@ -3207,7 +3247,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           (task.generatedPaths ??= new Set()).add(source.path);
     }
     // A recovery replay can repeat events recorded before the restart; the ledger rejects those.
-    if (ledger.hasEvent(eventId)) {
+    if (alreadyRecorded) {
       // A question it is still waiting on is remembered again, so her spoken answer reaches it.
       if (event.kind === "question" && !task.question)
         task.question = { requestId: event.requestId, questions: event.questions };
@@ -4141,7 +4181,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
-    await dispatchPending(pending, withBackground(call.voiceSessionId, call.instruction));
+    await dispatchPending(pending, {
+      promptText: withBackground(call.voiceSessionId, call.instruction),
+    });
   };
 
   return {

@@ -167,9 +167,22 @@ export type OperatorCatalog = {
   }>;
 };
 
+export type OperatorToolBinding = {
+  tools: readonly { name: string; description: string; inputSchema: z.ZodType }[];
+  invoke(
+    name: string,
+    args: unknown,
+    call: { toolCallId: string; signal?: AbortSignal },
+  ): Promise<unknown>;
+};
+
+/** Live authority for this dispatch only. A reconciled action never carries it. */
+export type OperatorDispatchContext = { tools?: OperatorToolBinding };
+
 export interface OperatorContract {
   readonly target: OperatorTarget;
-  dispatch(action: OperatorAction): Promise<OperatorResult>;
+  /** Reports admission independently of any tool calls started by that prompt. */
+  dispatch(action: OperatorAction, context?: OperatorDispatchContext): Promise<OperatorResult>;
   /** Without an action, read only the receipt. Supplying the action may repeat the send. */
   reconcile(commandId: string, action?: OperatorAction): Promise<OperatorResult | undefined>;
   /**
