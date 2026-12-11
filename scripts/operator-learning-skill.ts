@@ -99,7 +99,7 @@ export async function listSkills(workspace: string) {
  * Hold the workspace's skill-write lock. SQLite's write lock belongs to this process, so the
  * operating system releases it if the process exits while writing.
  */
-async function withWriteLock<T>(workspace: string, waitMs: number, run: () => Promise<T>) {
+export async function withWriteLock<T>(workspace: string, waitMs: number, run: () => Promise<T>) {
   const directory = join(await realpath(workspace), ".overseer-learning");
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lock = new Database(join(directory, "skill-writes.sqlite"), { create: true });
@@ -135,7 +135,14 @@ export async function writeSkill(
   name: string,
   content: string,
   expected: string | "absent",
-  { waitMs = 2_000 } = {},
+  {
+    waitMs = 2_000,
+    onValidated,
+  }: {
+    waitMs?: number;
+    /** Runs under the lock once the write is certain to be attempted, before it is published. */
+    onValidated?: () => void;
+  } = {},
 ) {
   if (Buffer.byteLength(content) > MAX_BYTES)
     throw new SkillWriteError("Learned skills are limited to 64 KiB", "invalid");
@@ -161,6 +168,7 @@ export async function writeSkill(
           `${name} is not a learned skill; leave it to its owner`,
           "protected",
         );
+      onValidated?.();
       const file = await open(temporary, "wx", 0o600);
       try {
         await file.writeFile(content);
