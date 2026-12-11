@@ -8,7 +8,7 @@ import {
   configObject,
   hookEvents,
   manifestPaths,
-  mcpTransport,
+  parseMcpServer,
   skillMetadata,
   type PluginFormat,
   type PluginManifest,
@@ -232,7 +232,7 @@ async function mcpServers(
   report: Report,
 ) {
   const agent = format === "agent";
-  const entries = new Map<string, NonNullable<ReturnType<typeof mcpTransport>>>();
+  const entries = new Map<string, NonNullable<ReturnType<typeof parseMcpServer>>>();
   for await (const config of configSources(
     root,
     manifest.mcpServers,
@@ -247,14 +247,14 @@ async function mcpServers(
       continue;
     }
     for (const name of Object.keys(data).toSorted()) {
-      const transport = mcpTransport(data[name], agent);
-      if (!transport || !name.trim())
+      const declaration = parseMcpServer(data[name], agent);
+      if (!declaration || !name.trim())
         report(config.path, `Ignored invalid or unsupported MCP server "${name}".`);
       else if (entries.has(name)) report(config.path, `Ignored duplicate MCP server "${name}".`);
-      else entries.set(name, transport);
+      else entries.set(name, declaration);
     }
   }
-  return Array.from(entries, ([name, transport]) => ({ name, transport }));
+  return Array.from(entries, ([name, declaration]) => ({ name, declaration }));
 }
 
 function mcpServerEntries(value: unknown, agent: boolean) {
@@ -372,7 +372,7 @@ async function listComponents(
   };
 }
 
-export async function discoverPortablePlugins(configuredRoots?: readonly string[]) {
+async function discoverPackages(configuredRoots?: readonly string[]) {
   const roots = (
     configuredRoots ?? [
       join(homedir(), ".agents", "plugins"),
@@ -432,4 +432,34 @@ export async function discoverPortablePlugins(configuredRoots?: readonly string[
     }
   }
   return { roots, plugins, diagnostics };
+}
+
+export async function discoverPortablePlugins(configuredRoots?: readonly string[]) {
+  const { roots, plugins, diagnostics } = await discoverPackages(configuredRoots);
+  return {
+    roots,
+    plugins: plugins.map(({ components, ...plugin }) =>
+      Object.assign(plugin, {
+        components: {
+          ...components,
+          mcpServers: components.mcpServers.map(({ name, declaration }) => ({
+            name,
+            transport: declaration.type,
+          })),
+        },
+      }),
+    ),
+    diagnostics,
+  };
+}
+
+export async function findPortableMcpServer(
+  plugin: string,
+  server: string,
+  roots?: readonly string[],
+) {
+  const { plugins } = await discoverPackages(roots);
+  const pkg = plugins.find(({ name }) => name === plugin);
+  const entry = pkg?.components.mcpServers.find(({ name }) => name === server);
+  if (pkg && entry) return { root: pkg.root, format: pkg.format, declaration: entry.declaration };
 }

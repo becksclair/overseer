@@ -68,6 +68,11 @@ export async function main(): Promise<void> {
     return;
   }
   if (args[0] === "plugins") {
+    if (args[1] === "mcp") {
+      const { portableMcpCommand } = await import("./portable-mcp-cli.ts");
+      await portableMcpCommand(args.slice(2));
+      return;
+    }
     const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
     if (args[1] !== "list") throw new StartupError(usage);
     if (args.length === 3 && args[2] === "--help") {
