@@ -53,8 +53,7 @@
 \*                   and waits for the send's answer. Nothing is sent meanwhile.
 \*   Abort           dispatchControl (controlTask) sends the Cancel's interrupt
 \*                   (runtime.ts interrupt), only once the send's answer is
-\*                   recorded and the task is active or indeterminate, and for an
-\*                   ambiguous send only once ReconcileSend placed the prompt. It
+\*                   recorded and the task is known to have reached T3. It
 \*                   resolves the thread first, so the thread is bound. The slot
 \*                   moves to aborting.
 \*   InterruptLands  T3 receives the interrupt: it stops the run, or finds none
@@ -64,11 +63,9 @@
 \*                   appendTaskEvent; a refused connection means it never
 \*                   arrives; an ambiguous answer leaves the task live and the
 \*                   interrupt unresolved, held by the slot
-\*   ReconcileSend   a Cancel of a task whose send this process saw answered
-\*                   ambiguously first asks T3 again under the prompt's request
-\*                   id (runtime.ts reconcileSend). T3 deduplicates, so a prompt
-\*                   still on its way or lost lands now, and one T3 refused ends
-\*                   the task cancelled with no interrupt.
+\*   CancelUnknown   records the Cancel as indeterminate if the original receipt
+\*                   is unavailable. A definitive cached receipt can confirm
+\*                   admission or refusal. Neither path sends the prompt.
 \*   ReconcileAbort  once its task ended, an unresolved interrupt is asked again
 \*                   under its request id (runtime.ts reconcileAborts). T3
 \*                   deduplicates, so it lands now if it had not; the slot is
@@ -103,12 +100,13 @@
 \* InterruptOvertakesSend models a Cancel that interrupts while the prompt is
 \* still on its way: T3 finds no run, the task is recorded cancelled, and the
 \* prompt starts a run nobody tracks.
-\* SkipSendReconcile models a Cancel that interrupts after an ambiguous send
-\* without asking T3 where the prompt is: the same untracked run.
+\* InterruptUnknownSend models a Cancel that interrupts after an ambiguous send
+\* without a confirmed receipt: the same untracked run.
+\* ResendOnCancel retries a lost prompt after Cancel and violates NoSendAfterCancel.
 \* ForgetUnresolvedAbort models a slot that lets go of an interrupt T3 answered
 \* ambiguously: the task ends, the slot is free, and the interrupt is still on
 \* its way to the thread the next task will use.
-\* A prompt or an interrupt on its way when overseerd dies lands before it
+\* An interrupt on its way when overseerd dies lands before it
 \* starts again (Recover waits for them): restarting takes far longer than T3
 \* takes to act on a request it already has. Nothing durable holds the slot
 \* for them.
@@ -118,7 +116,7 @@
 EXTENDS Integers
 
 CONSTANTS Broken, SendBeforeBind, NoRecheck, RequeueAfterSend, CancelLost,
-          InterruptOvertakesSend, SkipSendReconcile, ForgetUnresolvedAbort
+          InterruptOvertakesSend, InterruptUnknownSend, ResendOnCancel, ForgetUnresolvedAbort
 
 VARIABLES
   row,            \* absent | queued | pending | dispatching | active | indeterminate | failed |
@@ -141,16 +139,14 @@ VARIABLES
   run,            \* the thread's run for this task: none | running | stopped | done
   interrupt,      \* T3's side of the interrupt: none | transit | landed
   unresolved,     \* the slot holds an interrupt T3 answered ambiguously (a crash clears it)
-  waiting,        \* a Cancel waits for the send's answer (cancelledBy; a crash clears it)
-  doubt           \* this process saw the send answered ambiguously and has not
-                  \* asked T3 where the prompt is (a crash clears it)
+  waiting         \* a Cancel waits for the send's answer (cancelledBy; a crash clears it)
 
 vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
           held, available, tried, cancelReq, cancelling, prompt, run, interrupt, unresolved,
-          waiting, doubt>>
+          waiting>>
 others == <<held, available, tried, cancelReq, cancelling>>
 cancels == <<cancelReq, cancelling>>
-slot == <<prompt, run, interrupt, unresolved, waiting, doubt>>
+slot == <<prompt, run, interrupt, unresolved, waiting>>
 
 Live == {"dispatching", "active", "indeterminate"}
 
@@ -187,7 +183,6 @@ Init ==
   /\ interrupt = "none"
   /\ unresolved = FALSE
   /\ waiting = FALSE
-  /\ doubt = FALSE
 
 Commit ==
   /\ ~needsRecovery
@@ -292,7 +287,7 @@ Send ==
   /\ UNCHANGED <<row, outcome, sent, admitted, bound, needsRecovery, aborting, asked>>
   /\ UNCHANGED <<held, available>>
   /\ UNCHANGED cancels
-  /\ UNCHANGED <<run, interrupt, unresolved, waiting, doubt>>
+  /\ UNCHANGED <<run, interrupt, unresolved, waiting>>
 
 \* A refused connection proves T3 never received the prompt, so it is lost and
 \* does not count as a handoff.
@@ -309,7 +304,7 @@ PromptLands ==
         /\ UNCHANGED <<sent, admitted, run>>
   /\ UNCHANGED <<row, pc, outcome, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<interrupt, unresolved, waiting, doubt>>
+  /\ UNCHANGED <<interrupt, unresolved, waiting>>
 
 \* An ambiguous answer can come while the prompt is still on its way.
 SendAnswered ==
@@ -364,7 +359,7 @@ CancelWait ==
   /\ asked' = TRUE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, run, interrupt, unresolved, doubt>>
+  /\ UNCHANGED <<prompt, run, interrupt, unresolved>>
 
 \* A Cancel of an accepted task, or of an indeterminate one whose send began, or the
 \* one that waited for its send's answer, interrupts the thread. Only one interrupt
@@ -376,8 +371,7 @@ Abort ==
   /\ ~unresolved
   /\ interrupt = "none"
   /\ \/ /\ pc = "idle"
-        /\ (row = "active" \/ (row = "indeterminate" /\ tried))
-        /\ (~doubt \/ SkipSendReconcile)
+        /\ (row = "active" \/ (InterruptUnknownSend /\ row = "indeterminate" /\ tried))
      \/ InterruptOvertakesSend /\ pc = "sending" /\ row = "dispatching"
   /\ aborting' = TRUE
   /\ asked' = TRUE
@@ -385,7 +379,7 @@ Abort ==
   /\ waiting' = FALSE
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, run, unresolved, doubt>>
+  /\ UNCHANGED <<prompt, run, unresolved>>
 
 \* T3 stops the run, or finds none and answers no_active_run.
 InterruptLands ==
@@ -394,7 +388,7 @@ InterruptLands ==
   /\ run' = IF run = "running" THEN "stopped" ELSE run
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, unresolved, waiting, doubt>>
+  /\ UNCHANGED <<prompt, unresolved, waiting>>
 
 \* Accepted (including no_active_run) records the task cancelled. A refused
 \* connection means the interrupt never arrives. An ambiguous answer leaves the
@@ -412,34 +406,32 @@ AbortAnswered ==
         /\ UNCHANGED <<row, interrupt>>
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, run, waiting, doubt>>
+  /\ UNCHANGED <<prompt, run, waiting>>
 
-\* T3 deduplicates the resend under the prompt's request id: one still on its way
-\* or lost lands now, the run that follows is interrupted next, and one T3 refused
-\* ends the task. The resend of a lost prompt delivers it after the Cancel; the
-\* interrupt that follows stops it (see the skill's Scope).
-ReconcileSend ==
+\* Reading the cached receipt cannot place a lost or delayed prompt. Even a landed
+\* prompt can lack a receipt. The row stays held until the outcome is known.
+CancelUnknown ==
   /\ ~needsRecovery
-  /\ doubt
   /\ pc = "idle"
   /\ row = "indeterminate"
-  /\ ~aborting
-  /\ doubt' = FALSE
   /\ asked' = TRUE
-  /\ \/ /\ prompt \in {"transit", "lost"}
-        /\ prompt' = "landed"
-        /\ sent' = sent + 1
-        /\ admitted' = TRUE
-        /\ run' = "running"
-        /\ UNCHANGED row
-     \/ /\ prompt = "landed"
-        /\ UNCHANGED <<prompt, sent, admitted, run, row>>
-     \/ /\ prompt = "refused"
-        /\ row' = "cancelled"
-        /\ UNCHANGED <<prompt, sent, admitted, run>>
-  /\ UNCHANGED <<pc, outcome, bound, needsRecovery, aborting, lateSend>>
+  /\ waiting' = FALSE
+  /\ row' \in CASE prompt = "landed" -> {"indeterminate", "active"}
+                  [] prompt = "refused" -> {"indeterminate", "cancelled"}
+                  [] OTHER -> {"indeterminate"}
+  /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<interrupt, unresolved, waiting>>
+  /\ UNCHANGED <<prompt, run, interrupt, unresolved>>
+
+\* Mutation: resend a lost prompt under the same request id after the Cancel.
+ResendLost ==
+  /\ ResendOnCancel /\ ~needsRecovery /\ asked
+  /\ row = "indeterminate" /\ prompt = "lost"
+  /\ prompt' = "transit"
+  /\ lateSend' = TRUE
+  /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked>>
+  /\ UNCHANGED others
+  /\ UNCHANGED <<run, interrupt, unresolved, waiting>>
 
 \* Once the task ended, the slot asks T3 again about its unresolved interrupt, which
 \* lands now if it had not.
@@ -452,7 +444,7 @@ ReconcileAbort ==
   /\ run' = IF interrupt = "transit" /\ run = "running" THEN "stopped" ELSE run
   /\ UNCHANGED <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, waiting, doubt>>
+  /\ UNCHANGED <<prompt, waiting>>
 
 \* The run finishes on its own.
 Complete ==
@@ -464,7 +456,7 @@ Complete ==
   /\ run' = "done"
   /\ UNCHANGED <<pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, interrupt, unresolved, waiting, doubt>>
+  /\ UNCHANGED <<prompt, interrupt, unresolved, waiting>>
 
 Skip ==
   /\ ~NoRecheck
@@ -495,7 +487,7 @@ RecordAccepted ==
   /\ UNCHANGED others
   /\ UNCHANGED slot
 
-\* This process remembers the ambiguous prompt, so a Cancel asks T3 about it first.
+\* A missing receipt keeps the task in its durable indeterminate state.
 RecordAmbiguous ==
   /\ pc = "sent"
   /\ outcome = "ambiguous"
@@ -503,7 +495,6 @@ RecordAmbiguous ==
   /\ row' = "indeterminate"
   /\ pc' = "idle"
   /\ outcome' = "none"
-  /\ doubt' = TRUE
   /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
   /\ UNCHANGED <<prompt, run, interrupt, unresolved, waiting>>
@@ -520,7 +511,7 @@ RecordUnreached ==
   /\ waiting' = FALSE
   /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, run, interrupt, unresolved, doubt>>
+  /\ UNCHANGED <<prompt, run, interrupt, unresolved>>
 
 \* T3 did not take it, so a Cancel that waited on the send ends it with no interrupt.
 RecordRejected ==
@@ -533,7 +524,7 @@ RecordRejected ==
   /\ waiting' = FALSE
   /\ UNCHANGED <<sent, admitted, bound, needsRecovery, aborting, asked, lateSend>>
   /\ UNCHANGED others
-  /\ UNCHANGED <<prompt, run, interrupt, unresolved, doubt>>
+  /\ UNCHANGED <<prompt, run, interrupt, unresolved>>
 
 \* T3's side (the prompt, its run, an interrupt on its way) survives a crash.
 Crash ==
@@ -545,17 +536,15 @@ Crash ==
   /\ cancelling' = FALSE
   /\ unresolved' = FALSE
   /\ waiting' = FALSE
-  /\ doubt' = FALSE
   /\ UNCHANGED <<row, sent, admitted, bound, asked, lateSend>>
   /\ UNCHANGED <<held, available, tried, cancelReq>>
   /\ UNCHANGED <<prompt, run, interrupt>>
 
 \* A Cancel acknowledged before the crash ends an unsent row before startup can
-\* claim it. A quarantined row keeps the Cancel for the abort path. A prompt or an
+\* claim it. A quarantined row can still have a prompt in transit. An
 \* interrupt on its way lands before the next start.
 Recover ==
   /\ needsRecovery
-  /\ prompt # "transit"
   /\ interrupt # "transit"
   /\ needsRecovery' = FALSE
   /\ LET recovered == IF row = "dispatching" THEN
@@ -597,7 +586,8 @@ Next ==
         \/ CancelWait
         \/ Abort
         \/ AbortAnswered
-        \/ ReconcileSend
+        \/ CancelUnknown
+        \/ ResendLost
         \/ ReconcileAbort
         \/ Complete
         \/ Skip
@@ -671,5 +661,4 @@ TypeOk ==
   /\ interrupt \in {"none", "transit", "landed"}
   /\ unresolved \in BOOLEAN
   /\ waiting \in BOOLEAN
-  /\ doubt \in BOOLEAN
 =============================================================================

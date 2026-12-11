@@ -693,6 +693,9 @@ describe("T3Operator.dispatch", () => {
     t3.override("t3_thread_send", unavailable, unavailable, unavailable);
     const result = await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" });
     expect(result.kind).toBe("indeterminate");
+    const callsBeforeReceiptRead = t3.calls.length;
+    expect(await operator.reconcile("c1")).toEqual(result);
+    expect(t3.calls).toHaveLength(callsBeforeReceiptRead);
     const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
     expect(sends).toHaveLength(3);
     expect(new Set(sends.map((call) => call.args.clientRequestId))).toEqual(new Set(["c1"]));

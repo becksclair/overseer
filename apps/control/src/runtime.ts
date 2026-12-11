@@ -75,8 +75,6 @@ import {
 type ActiveTask = TaskDispatch & {
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
-  /** The prompt this process sent whose answer was ambiguous, so it may still be on its way. */
-  ambiguousSend?: OperatorAction;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -1514,7 +1512,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               reason: "Operator dispatch threw after the attempt began",
             };
           }
-          if (result.kind === "indeterminate") claimed.ambiguousSend = action;
         }
       }
       if (!result) throw new Error("Operator dispatch produced no result");
@@ -1595,43 +1592,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       "failed",
     );
     slot.endTask(claimed);
-  };
-
-  /**
-   * Where the task's ambiguously answered prompt is. T3 deduplicates a resend by its request id,
-   * so asking again either finds the prompt or delivers it now; until then it may still be on its
-   * way, and an interrupt could overtake it. A prompt with attachments has no request id to ask
-   * by, so its Cancel interrupts the thread without asking.
-   */
-  const reconcileSend = async (
-    task: ActiveTask,
-    operator: OperatorContract,
-  ): Promise<"accepted" | "rejected" | "indeterminate"> => {
-    const action = task.ambiguousSend;
-    if (!action) return "accepted";
-    if (action.kind === "prompt" && action.attachments?.length) {
-      task.ambiguousSend = undefined;
-      return "accepted";
-    }
-    if (!slot.maySend(task)) return "indeterminate";
-    const answered = slot.beginSend(task);
-    let result: OperatorResult | undefined;
-    try {
-      result = await operator.reconcile(action.commandId, action);
-    } catch {
-      result = undefined;
-    } finally {
-      answered();
-    }
-    // A refusal because T3 is down says nothing about the first attempt.
-    if (
-      !result ||
-      result.kind === "indeterminate" ||
-      (result.kind === "rejected" && result.unavailable)
-    )
-      return "indeterminate";
-    task.ambiguousSend = undefined;
-    return result.kind;
   };
 
   /** Sends an interrupt for `taskCommandId`, which holds the slot until T3 answers it for certain. */
@@ -1728,19 +1688,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    // The send it waited on is answered; from here it interrupts the thread like any Cancel.
     if (task.cancelledBy === claimed.commandId) task.cancelledBy = undefined;
-    // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
-    if (abort && operator && task.ambiguousSend && isActive(task)) {
-      const sent = await reconcileSend(task, operator);
+    // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
+    // including on a fresh process where the original send's answer is no longer cached.
+    while (slot.state === "sending" && isActive(task)) await slot.afterSends();
+    if (!isActive(task)) return;
+    if (abort && task.state === "indeterminate") {
+      // With no action, reconcile only reads the receipt. Passing the prompt here can send it.
+      const receipt = await operator?.reconcile(task.commandId).catch(() => undefined);
+      while (slot.state === "sending" && isActive(task)) await slot.afterSends();
       if (!isActive(task)) return;
-      if (sent === "rejected") {
+      if (
+        receipt?.commandId === task.commandId &&
+        receipt.kind === "rejected" &&
+        !receipt.unavailable
+      ) {
         cancelActive(task, claimed.commandId);
         return "accepted";
       }
-      if (sent === "indeterminate") {
-        const reason = "T3 Code could not say whether the task reached it, so it was not stopped";
+      if (receipt?.commandId !== task.commandId || receipt.kind !== "accepted") {
+        const reason = "T3 Code could not confirm delivery. No interrupt was sent.";
         ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
         append(task, {
           eventId: `control-indeterminate:${claimed.commandId}`,
@@ -1751,9 +1719,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         return "indeterminate";
       }
+      if (task.state === "indeterminate")
+        Object.assign(
+          task,
+          ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"),
+        );
     }
-    // Nothing overtakes a send on the thread.
-    while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     let result: OperatorResult;
     if (!operator || !canStillReach(task, operator))
       result = { ...NOT_SENT, commandId: claimed.commandId };

@@ -251,6 +251,7 @@ class HeldSendOperator extends FakeOperator {
   readonly held = new Set(["c1"]);
   abortAnswer: OperatorResult["kind"] = "accepted";
   readonly reconciled: string[] = [];
+  readonly reconcileActions: OperatorAction[] = [];
   readonly #prompts = new Map<string, (result: OperatorResult) => void>();
 
   override async dispatch(action: OperatorAction): Promise<OperatorResult> {
@@ -277,7 +278,11 @@ class HeldSendOperator extends FakeOperator {
     );
   }
 
-  override async reconcile(commandId: string): Promise<OperatorResult | undefined> {
+  override async reconcile(
+    commandId: string,
+    action?: OperatorAction,
+  ): Promise<OperatorResult | undefined> {
+    if (action) this.reconcileActions.push(action);
     this.reconciled.push(commandId);
     return this.reconciliations.get(commandId);
   }
@@ -7921,15 +7926,36 @@ async function delegationAwaitingThread() {
 }
 
 /** Starts `voice-1` and sends task `c1`, whose prompt the operator holds until answered. */
-async function sendingTask(options: { recoveryRetryMs?: number } = {}) {
+async function sendingTask({
+  withAttachment,
+  ...options
+}: { recoveryRetryMs?: number; withAttachment?: boolean } = {}) {
   const operator = new HeldSendOperator();
   const runtime = await createOperatorRuntime({ operators: managerFor(operator), ...options });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+    "x-client-id": "slot-test",
+  });
   inbox.socket.send(
     JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
   );
   const session = await inbox.type("session");
-  inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
+  const command = taskCommand("voice-1", session.connectionEpoch, "c1");
+  const attachment = withAttachment
+    ? await runtime.attachments.upload({
+        sessionId: "voice-1",
+        ownerId: "slot-test",
+        epoch: session.connectionEpoch,
+        filename: "notes.txt",
+        body: new Response("task notes").body,
+      })
+    : undefined;
+  inbox.socket.send(
+    JSON.stringify(
+      attachment
+        ? { ...command, payload: { ...command.payload, attachmentIds: [attachment.id] } }
+        : command,
+    ),
+  );
   await until(() => operator.actions.length === 1);
   const close = async () => {
     inbox.socket.close();
@@ -8582,14 +8608,17 @@ describe("operator thread created on first use", () => {
   );
 
   test.each([
-    ["accepted", ["prompt:c1", "abort:cancel"], "cancelled"],
-    ["rejected", ["prompt:c1"], "cancelled"],
-    [undefined, ["prompt:c1"], "indeterminate"],
+    ["accepted", ["prompt:c1", "abort:cancel"], "cancelled", false],
+    ["rejected", ["prompt:c1"], "cancelled", false],
+    [undefined, ["prompt:c1"], "indeterminate", false],
+    [undefined, ["prompt:c1"], "indeterminate", true],
   ] as const)(
-    "a Cancel after an ambiguous send asks T3 about the prompt before interrupting, which answers %s",
-    async (reconciled, sent, state) => {
-      const { operator, runtime, inbox, session, close } = await sendingTask();
+    "a Cancel after an ambiguous send only reads the original receipt, which says %s",
+    async (reconciled, sent, state, withAttachment) => {
+      const { operator, runtime, inbox, session, close } = await sendingTask({ withAttachment });
       try {
+        if (withAttachment)
+          expect(operator.actions[0]).toMatchObject({ attachments: [{ filename: "notes.txt" }] });
         if (reconciled)
           operator.reconciliations.set(
             "c1",
@@ -8605,6 +8634,7 @@ describe("operator thread created on first use", () => {
         await until(() => operator.reconciled.length === 1);
         await Bun.sleep(20);
         // The prompt may still be on its way, so an interrupt waits until T3 says where it is.
+        expect(operator.reconcileActions).toEqual([]);
         expect(operator.reconciled).toEqual(["c1"]);
         expect(operator.sent()).toEqual([...sent]);
         expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe(state);

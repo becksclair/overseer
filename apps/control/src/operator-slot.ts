@@ -9,7 +9,7 @@ import type { OperatorResult } from "@overseer/t3-operator";
  * - `sending`: a prompt is on its way to the thread. A Cancel waits for T3's answer before it
  *   interrupts, so the interrupt cannot overtake the prompt, find no run, and leave the prompt to
  *   start a run nobody tracks.
- * - `running`: T3 has, or may have, the task. A Cancel interrupts the thread.
+ * - `running`: T3 has, or may have, the task. Cancel can interrupt once admission is confirmed.
  * - `aborting`: an interrupt is on its way, or T3 left its answer ambiguous. Nothing more is sent,
  *   and the slot stays held after its task ends, until T3 answers the interrupt for certain, so it
  *   cannot land on the next task's run.

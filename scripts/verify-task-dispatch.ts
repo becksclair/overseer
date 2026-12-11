@@ -11,7 +11,7 @@
  * a sixth, a recovery that ignores a Cancel acknowledged before a crash, must
  * send work she was told was cancelled, a seventh, a Cancel that interrupts
  * while its prompt is still on its way, and an eighth, one that interrupts
- * after an ambiguous send without asking T3 where the prompt is, must leave a
+ * after an ambiguous send without a receipt proving delivery, must leave a
  * run nobody tracks, and a ninth, a slot that lets go of an interrupt T3
  * answered ambiguously, must leave it able to land on the next task's run. The
  * traces below then run those crash states through the real ledger and the
@@ -635,11 +635,12 @@ async function until(what: string, ready: () => boolean): Promise<void> {
 }
 
 /** A live runtime with one voice session on its control socket. */
-async function liveSession() {
+async function liveSession(ledgerPath?: string, mode: "start" | "resume" = "start") {
   const operator = new SlotOperator();
   const errors: unknown[] = [];
   const runtime = await createOperatorRuntime({
     operators: new CountingManager(operator),
+    ledgerPath,
     recoveryRetryMs: 10,
     onError: (error) => errors.push(error),
   });
@@ -648,7 +649,13 @@ async function liveSession() {
   socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
   await new Promise<void>((opened) => socket.addEventListener("open", () => opened()));
   socket.send(
-    JSON.stringify({ type: "start", sessionId: SESSION, provider: "openai", owner: "desktop" }),
+    JSON.stringify({
+      type: mode,
+      sessionId: SESSION,
+      provider: "openai",
+      owner: "desktop",
+      afterSequence: 0,
+    }),
   );
   await until("the session started", () => messages.some(({ type }) => type === "session"));
   const epoch = messages.find(({ type }) => type === "session")!.connectionEpoch as number;
@@ -677,7 +684,11 @@ async function liveSession() {
     socket.close();
     await runtime.close();
   };
-  return { operator, runtime, state, command, expectLog, close, errors };
+  const actionState = (id: string) =>
+    runtime.ledger.database
+      .query<{ state: string }, [string]>("SELECT state FROM operator_actions WHERE command_id = ?")
+      .get(id)?.state;
+  return { operator, runtime, state, actionState, command, expectLog, close, errors };
 }
 
 /**
@@ -716,6 +727,43 @@ async function slotTraces(): Promise<void> {
     refused.expectLog([`prompt:${COMMAND}`, "prompt:next"], "after a Cancel of a refused prompt");
   } finally {
     await refused.close();
+  }
+
+  const directory = await mkdtemp(join(tmpdir(), "overseer-unknown-send-"));
+  const path = join(directory, "ledger.sqlite");
+  try {
+    const first = await liveSession(path);
+    try {
+      await first.command(COMMAND);
+      await until("the prompt is on its way", () => first.operator.log.length === 1);
+      await first.command("cancel", true);
+      first.operator.answer(COMMAND, "indeterminate");
+      await until("Cancel is indeterminate", () => first.actionState("cancel") === "indeterminate");
+      if ((await first.command("early")) !== "error")
+        throw new Error("ambiguous send freed the slot");
+      first.expectLog([`prompt:${COMMAND}`], "after an ambiguous send and Cancel");
+    } finally {
+      await first.close();
+    }
+
+    const recovered = await liveSession(path, "resume");
+    try {
+      await recovered.command("retry-cancel", true);
+      await until(
+        "the recovered Cancel is indeterminate",
+        () => recovered.actionState("retry-cancel") === "indeterminate",
+      );
+      if (
+        recovered.state(COMMAND) !== "indeterminate" ||
+        (await recovered.command("early-again")) !== "error"
+      )
+        throw new Error("restarting lost an ambiguous send");
+      recovered.expectLog([], "after restart and a second Cancel");
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 
   const unresolved = await liveSession();
@@ -763,18 +811,29 @@ function fail(title: string, output: string): never {
 }
 
 const jar = await tlaJar();
-const [sound, broken, unbound, unchecked, requeued, lost, overtaken, unreconciled, forgotten] =
-  await Promise.all([
-    tlc(jar, "TaskDispatch.cfg"),
-    tlc(jar, "TaskDispatchBroken.cfg"),
-    tlc(jar, "TaskDispatchSendBeforeBind.cfg"),
-    tlc(jar, "TaskDispatchNoRecheck.cfg"),
-    tlc(jar, "TaskDispatchRequeueAfterSend.cfg"),
-    tlc(jar, "TaskDispatchCancelLost.cfg"),
-    tlc(jar, "TaskDispatchInterruptOvertakesSend.cfg"),
-    tlc(jar, "TaskDispatchSkipSendReconcile.cfg"),
-    tlc(jar, "TaskDispatchForgetUnresolvedAbort.cfg"),
-  ]);
+const [
+  sound,
+  broken,
+  unbound,
+  unchecked,
+  requeued,
+  lost,
+  overtaken,
+  unreconciled,
+  forgotten,
+  resent,
+] = await Promise.all([
+  tlc(jar, "TaskDispatch.cfg"),
+  tlc(jar, "TaskDispatchBroken.cfg"),
+  tlc(jar, "TaskDispatchSendBeforeBind.cfg"),
+  tlc(jar, "TaskDispatchNoRecheck.cfg"),
+  tlc(jar, "TaskDispatchRequeueAfterSend.cfg"),
+  tlc(jar, "TaskDispatchCancelLost.cfg"),
+  tlc(jar, "TaskDispatchInterruptOvertakesSend.cfg"),
+  tlc(jar, "TaskDispatchInterruptUnknownSend.cfg"),
+  tlc(jar, "TaskDispatchForgetUnresolvedAbort.cfg"),
+  tlc(jar, "TaskDispatchResendOnCancel.cfg"),
+]);
 if (sound.code !== 0 || !sound.output.includes("No error has been found"))
   fail("the dispatch model failed", sound.output);
 if (broken.code === 0 || !broken.output.includes("Invariant AtMostOneSend is violated"))
@@ -796,9 +855,11 @@ if (
   fail("interrupting after an ambiguous send unasked did not fail the check", unreconciled.output);
 if (forgotten.code === 0 || !forgotten.output.includes("Invariant NoInterruptLeak is violated"))
   fail("letting go of an ambiguous interrupt did not fail the check", forgotten.output);
+if (resent.code === 0 || !resent.output.includes("Invariant NoSendAfterCancel is violated"))
+  fail("resending a lost prompt on Cancel did not fail the check", resent.output);
 await realTraces();
 await slotTraces();
 
 process.stdout.write(
-  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, a Cancel interrupts only after T3 answered the send and placed an ambiguous one, an ambiguous interrupt holds the operator until T3 answers it, and removing any of those guards makes the model fail.\n`,
+  `Task dispatch is handed to the operator at most once (${stateCount(sound.output)} model states). A crash after the claim quarantines the task, or fails it unsent when its thread was never bound and queues it again when it was held, a Cancel that lands first stops the send, a Cancel acknowledged before a crash ends the unsent task at startup, a held task is queued again only when nothing was sent, a Cancel interrupts only after T3 answered the send with proof it took the prompt, an ambiguous interrupt holds the operator until T3 answers it, and removing any of those guards makes the model fail.\n`,
 );
