@@ -60,21 +60,50 @@ const reminderItemSchema = z.object({
 });
 
 /**
+ * A reminder that will not fire until enabled. A paused one-shot keeps its due time; a paused
+ * recurring reminder has no next slot until it is enabled, so it carries none.
+ */
+const { dueAt, ...definitionFields } = scheduledFields;
+const pausedReminderSchema = z.discriminatedUnion("kind", [
+  z.object({
+    ...definitionFields,
+    /** When it fires if enabled before then. */
+    dueAt,
+    kind: z.literal("once"),
+    pausedAt: z.iso.datetime({ offset: true }),
+  }),
+  z.object({
+    ...definitionFields,
+    kind: z.literal("recurring"),
+    cron: z.string(),
+    missedRunPolicy: z.enum(["coalesce", "skip", "run_once"]),
+    pausedAt: z.iso.datetime({ offset: true }),
+  }),
+]);
+
+/** Entries this client cannot read are left out rather than failing the response. */
+const readable = <T>(schema: z.ZodType<T>) =>
+  z.array(z.unknown()).transform((entries) =>
+    entries.flatMap((entry) => {
+      const parsed = schema.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
+    }),
+  );
+
+/**
  * `GET /v1/reminders`. A reminder this client cannot read, such as a kind or policy added by a
  * newer daemon, is left out instead of failing the response, so its items still show.
  */
 export const reminderListResponseSchema = z.object({
-  reminders: z.array(z.unknown()).transform((entries) =>
-    entries.flatMap((entry) => {
-      const parsed = scheduledReminderSchema.safeParse(entry);
-      return parsed.success ? [parsed.data] : [];
-    }),
-  ),
+  reminders: readable(scheduledReminderSchema),
+  /** Absent from daemons that cannot pause reminders. */
+  pausedReminders: readable(pausedReminderSchema).default([]),
   items: z.array(reminderItemSchema),
 });
 
 export type ReminderItem = z.infer<typeof reminderItemSchema>;
 export type ScheduledReminder = z.infer<typeof scheduledReminderSchema>;
+export type PausedReminder = z.infer<typeof pausedReminderSchema>;
 
 /** `POST /v1/reminder-items/:id/ack`; the daemon accepts only lowercase UUIDs in the path. */
 export const reminderAckPath = (itemId: string) =>

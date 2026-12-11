@@ -41,6 +41,18 @@ export type ScheduledReminder = {
   missedRunPolicy?: MissedRunPolicy;
 };
 
+/**
+ * A reminder that will not fire until enabled. A paused one-shot keeps its due time; a paused
+ * recurring reminder has no next slot until it is enabled, so it carries none.
+ */
+export type PausedReminder = Omit<ScheduledReminder, "dueAt"> & {
+  pausedAt: string;
+  /** One-shots only: when it fires if enabled before then. */
+  dueAt?: string;
+};
+
+export type ReminderDefinition = ScheduledReminder | PausedReminder;
+
 export type ReminderItem = {
   id: string;
   reminderId: string;
@@ -69,6 +81,8 @@ export type ReminderCreate = {
 
 export type ReminderUpdate = {
   revision: number;
+  /** false pauses; true enables a paused reminder from its next slot after now. */
+  enabled?: boolean;
   title?: string;
   cron?: string;
   timezone?: string;
@@ -89,10 +103,11 @@ type RoutineRow = {
   run_count: number;
   last_fired_at: number | null;
   client_request_id: string | null;
+  paused_at: number | null;
 };
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
-  timezone, created_at, revision, run_count, last_fired_at, client_request_id`;
+  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at`;
 
 type ItemRow = {
   run_id: string;
@@ -114,12 +129,28 @@ const MANUAL_KEY = "manual:";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** Active reminders have a next due time; paused ones a pause time; neither is cancelled or spent. */
+const live = (row: RoutineRow | null): row is RoutineRow =>
+  row !== null && (row.next_due_at !== null || row.paused_at !== null);
+
+function reminderDefinition(row: RoutineRow): ReminderDefinition {
+  if (row.paused_at === null) return scheduledReminder(row);
+  return {
+    ...definitionFields(row),
+    pausedAt: iso(row.paused_at),
+    ...(row.kind === "once" ? { dueAt: iso(row.run_at!) } : {}),
+  };
+}
+
 function scheduledReminder(row: RoutineRow): ScheduledReminder {
+  return { ...definitionFields(row), dueAt: iso(row.next_due_at ?? row.run_at!) };
+}
+
+function definitionFields(row: RoutineRow): Omit<ScheduledReminder, "dueAt"> {
   return {
     id: row.routine_id,
     kind: row.kind,
     title: row.title,
-    dueAt: iso(row.next_due_at ?? row.run_at!),
     timezone: row.timezone,
     createdAt: iso(row.created_at),
     revision: row.revision,
@@ -300,6 +331,18 @@ export class ReminderStore {
   }
 
   /** Schema 36: recurring routines, ranged runs, and items that keep what they showed. */
+  /** Schema 40: a paused reminder keeps its definition and history but has no next due time. */
+  migratePause(): void {
+    this.#transaction(() => {
+      const applied = this.#database
+        .query<{ name: string }, []>("PRAGMA table_info(routines)")
+        .all()
+        .some(({ name }) => name === "paused_at");
+      if (!applied) this.#database.exec("ALTER TABLE routines ADD COLUMN paused_at INTEGER");
+      this.#database.exec("PRAGMA user_version = 40");
+    });
+  }
+
   migrateRecurring(): void {
     const applied = this.#database
       .query<{ name: string }, []>("PRAGMA table_info(routines)")
@@ -410,7 +453,7 @@ export class ReminderStore {
       .get(id);
   }
 
-  create(input: ReminderCreate, now: number): { reminder: ScheduledReminder; created: boolean } {
+  create(input: ReminderCreate, now: number): { reminder: ReminderDefinition; created: boolean } {
     const title = validTitle(input.title);
     if ((input.dueAt === undefined) === (input.cron === undefined))
       throw new Error("Send exactly one of dueAt or cron");
@@ -440,7 +483,7 @@ export class ReminderStore {
             `SELECT ${ROUTINE_COLUMNS} FROM routines WHERE client_request_id = ?`,
           )
           .get(clientRequestId);
-        if (existing) return { reminder: scheduledReminder(existing), created: false };
+        if (existing) return { reminder: reminderDefinition(existing), created: false };
         if (
           this.#database
             .query("SELECT 1 FROM reminder_request_tombstones WHERE client_request_id = ?")
@@ -476,19 +519,20 @@ export class ReminderStore {
           clientRequestId,
           now,
         );
-      return { reminder: scheduledReminder(this.#routine(id)!), created: true };
+      return { reminder: reminderDefinition(this.#routine(id)!), created: true };
     });
   }
 
   /**
-   * Edits a scheduled reminder at `revision`. Only a new cron or time zone moves its next due
-   * time; run history and a due time the clock advanced concurrently are never overwritten.
+   * Edits an active or paused reminder at `revision`. Only a new cron or time zone, or enabling,
+   * moves its next due time; run history and a due time the clock advanced concurrently are never
+   * overwritten. Pausing clears the next due time; enabling a recurring reminder resumes from its
+   * next slot after now, so slots that passed while paused are neither delivered nor missed.
    */
-  update(id: string, patch: ReminderUpdate, now: number): ScheduledReminder {
+  update(id: string, patch: ReminderUpdate, now: number): ReminderDefinition {
     return this.#transaction(() => {
       const row = this.#routine(id);
-      if (!row || row.next_due_at === null)
-        throw new ReminderNotFoundError("No scheduled reminder with that ID");
+      if (!live(row)) throw new ReminderNotFoundError("No scheduled reminder with that ID");
       if (row.revision !== patch.revision)
         throw new ReminderConflictError(`Reminder is at revision ${row.revision}`);
       if (row.kind === "once" && (patch.cron !== undefined || patch.missedRunPolicy !== undefined))
@@ -500,20 +544,33 @@ export class ReminderStore {
         patch.missedRunPolicy === undefined
           ? row.missed_run_policy
           : validPolicy(patch.missedRunPolicy);
+      const enabled = patch.enabled ?? row.paused_at === null;
       let nextDueAt = row.next_due_at;
-      if (row.kind === "recurring" && (cron !== row.cron || timezone !== row.timezone)) {
+      let pausedAt = row.paused_at;
+      if (!enabled) {
+        nextDueAt = null;
+        pausedAt ??= now;
+      } else if (row.kind === "once") {
+        if (pausedAt !== null && row.run_at! <= now)
+          throw new Error("dueAt has passed; create a new reminder instead");
+        nextDueAt = row.run_at;
+        pausedAt = null;
+      } else if (pausedAt !== null || cron !== row.cron || timezone !== row.timezone) {
         const next = nextSlot(cron!, now, timezone);
         if (next === undefined) throw new Error("cron never fires");
         nextDueAt = next;
+        pausedAt = null;
       }
+      if (!enabled && row.kind === "recurring" && nextSlot(cron!, now, timezone) === undefined)
+        throw new Error("cron never fires");
       this.#database
         .query(
           `UPDATE routines SET title = ?, timezone = ?, cron = ?, missed_run_policy = ?,
-             next_due_at = ?, revision = revision + 1
+             next_due_at = ?, paused_at = ?, revision = revision + 1
            WHERE routine_id = ?`,
         )
-        .run(title, timezone, cron, policy, nextDueAt, id);
-      return scheduledReminder(this.#routine(id)!);
+        .run(title, timezone, cron, policy, nextDueAt, pausedAt, id);
+      return reminderDefinition(this.#routine(id)!);
     });
   }
 
@@ -525,14 +582,15 @@ export class ReminderStore {
   cancel(id: string, now: number): boolean {
     return this.#transaction(() => {
       const row = this.#routine(id);
-      if (!row || row.next_due_at === null) return false;
+      if (!live(row)) return false;
       if (row.client_request_id !== null)
         this.#database
           .query("INSERT INTO reminder_request_tombstones VALUES (?, ?, ?)")
           .run(row.client_request_id, id, now);
       this.#database
         .query(
-          "UPDATE routines SET next_due_at = NULL, client_request_id = NULL WHERE routine_id = ?",
+          `UPDATE routines SET next_due_at = NULL, paused_at = NULL, client_request_id = NULL
+            WHERE routine_id = ?`,
         )
         .run(id);
       return true;
@@ -569,8 +627,7 @@ export class ReminderStore {
         .get(id, key);
       if (previous) return { item: reminderItem(previous), created: false };
       const row = this.#routine(id);
-      if (!row || row.next_due_at === null)
-        throw new ReminderNotFoundError("No scheduled reminder with that ID");
+      if (!live(row)) throw new ReminderNotFoundError("No scheduled reminder with that ID");
       const runId = crypto.randomUUID();
       this.#database
         .query(
@@ -598,6 +655,16 @@ export class ReminderStore {
         .get(runId)!;
       return { item: reminderItem(item), created: true };
     });
+  }
+
+  paused(): PausedReminder[] {
+    return this.#database
+      .query<RoutineRow, []>(
+        `SELECT ${ROUTINE_COLUMNS} FROM routines
+          WHERE paused_at IS NOT NULL ORDER BY created_at DESC, routine_id ASC`,
+      )
+      .all()
+      .map((row) => reminderDefinition(row) as PausedReminder);
   }
 
   /** Items every client shows until one of them acknowledges it. */
@@ -791,7 +858,7 @@ export class ReminderClock {
     return result;
   }
 
-  update(id: string, patch: ReminderUpdate): ScheduledReminder {
+  update(id: string, patch: ReminderUpdate): ReminderDefinition {
     const reminder = this.#store.update(id, patch, this.#now());
     this.#tick(true);
     return reminder;
@@ -814,7 +881,11 @@ export class ReminderClock {
   }
 
   list() {
-    return { reminders: this.#store.scheduled(), items: this.#store.unacknowledged() };
+    return {
+      reminders: this.#store.scheduled(),
+      pausedReminders: this.#store.paused(),
+      items: this.#store.unacknowledged(),
+    };
   }
 
   #tick(readHint: boolean): void {
