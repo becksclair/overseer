@@ -41,6 +41,7 @@ const T0 = Date.parse("2026-12-11T09:00:00.000Z");
 /** Rewinds a fresh ledger's reminder tables to schema 35 with pending, delivered and acked rows. */
 function seedSchema35(ledger: Ledger) {
   ledger.database.exec(`
+    DROP TABLE routine_executions;
     DROP TABLE reminder_items; DROP TABLE routine_runs; DROP TABLE routines;
     DROP TABLE reminder_request_tombstones;
     PRAGMA user_version = 33;
@@ -170,7 +171,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 41 });
+    ).toEqual({ user_version: 42 });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {
@@ -1437,7 +1438,7 @@ describe("pausing and enabling", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 41 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 42 });
     expect(ledger.reminders.scheduled()).toMatchObject([
       { id: reminder.id, dueAt: new Date(nineInMadrid(12)).toISOString(), runCount: 1 },
     ]);

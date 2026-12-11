@@ -1,4 +1,13 @@
 import type { Database } from "bun:sqlite";
+import {
+  claimExecution,
+  hasOpenExecution,
+  RoutineRunner,
+  validAction,
+  type RoutineAction,
+  type RoutineExecutor,
+  type RoutineRunnerOptions,
+} from "./routine-runs.ts";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
 
@@ -104,10 +113,12 @@ type RoutineRow = {
   last_fired_at: number | null;
   client_request_id: string | null;
   paused_at: number | null;
+  /** Set for routines that run something; NULL for reminders. */
+  action: string | null;
 };
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
-  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at`;
+  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action`;
 
 type ItemRow = {
   run_id: string;
@@ -129,9 +140,12 @@ const MANUAL_KEY = "manual:";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** Active reminders have a next due time; paused ones a pause time; neither is cancelled or spent. */
+/**
+ * A reminder the reminder API can act on: active (a next due time) or paused, and not a routine
+ * that runs something, which has its own surface.
+ */
 const live = (row: RoutineRow | null): row is RoutineRow =>
-  row !== null && (row.next_due_at !== null || row.paused_at !== null);
+  row !== null && row.action === null && (row.next_due_at !== null || row.paused_at !== null);
 
 function reminderDefinition(row: RoutineRow): ReminderDefinition {
   if (row.paused_at === null) return scheduledReminder(row);
@@ -523,6 +537,46 @@ export class ReminderStore {
     });
   }
 
+  /** The runner that starts and settles this store's claimed routine runs. */
+  routineRunner(
+    executors: Readonly<Record<string, RoutineExecutor>>,
+    options: RoutineRunnerOptions = {},
+  ): RoutineRunner {
+    return new RoutineRunner(this.#database, this.#transaction, executors, options);
+  }
+
+  /**
+   * Creates a recurring routine that runs `action` instead of delivering an item. Internal: the
+   * public reminder API never creates or shows these.
+   */
+  createRoutine(
+    input: {
+      title: string;
+      cron: string;
+      timezone: string;
+      missedRunPolicy?: string;
+      action: RoutineAction;
+    },
+    now: number,
+  ): string {
+    const title = validTitle(input.title);
+    const cron = validCron(input.cron);
+    const timezone = validTimezone(input.timezone);
+    const policy = validPolicy(input.missedRunPolicy ?? "coalesce");
+    const action = validAction(input.action);
+    const next = nextSlot(cron, now, timezone);
+    if (next === undefined) throw new Error("cron never fires");
+    const id = crypto.randomUUID();
+    this.#database
+      .query(
+        `INSERT INTO routines (routine_id, kind, title, timezone, cron, missed_run_policy,
+           next_due_at, created_at, action)
+         VALUES (?, 'recurring', ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, title, timezone, cron, policy, next, now, action);
+    return id;
+  }
+
   /**
    * Edits an active or paused reminder at `revision`. Only a new cron or time zone, or enabling,
    * moves its next due time; run history and a due time the clock advanced concurrently are never
@@ -601,7 +655,8 @@ export class ReminderStore {
     return this.#database
       .query<RoutineRow, []>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
-          WHERE next_due_at IS NOT NULL ORDER BY created_at DESC, routine_id ASC`,
+          WHERE next_due_at IS NOT NULL AND action IS NULL
+          ORDER BY created_at DESC, routine_id ASC`,
       )
       .all()
       .map(scheduledReminder);
@@ -661,7 +716,8 @@ export class ReminderStore {
     return this.#database
       .query<RoutineRow, []>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
-          WHERE paused_at IS NOT NULL ORDER BY created_at DESC, routine_id ASC`,
+          WHERE paused_at IS NOT NULL AND action IS NULL
+          ORDER BY created_at DESC, routine_id ASC`,
       )
       .all()
       .map((row) => reminderDefinition(row) as PausedReminder);
@@ -728,6 +784,9 @@ export class ReminderStore {
           item?: { missedSlots: number },
         ) => {
           const runId = crypto.randomUUID();
+          // A routine already running (or awaiting reconciliation) skips this slot instead.
+          const executes = item !== undefined && row.action !== null;
+          const overlaps = executes && hasOpenExecution(this.#database, row.routine_id);
           const claimed = this.#database
             .query(
               `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, slot_count,
@@ -738,15 +797,32 @@ export class ReminderStore {
             .run(
               runId,
               row.routine_id,
-              key,
+              overlaps ? `overlap:${dueAt}` : key,
               dueAt,
               slots,
               lowerBound ? 1 : 0,
-              item ? "claimed" : "skipped",
+              item && !overlaps ? "claimed" : "skipped",
               now,
-              item ? null : now,
+              item && !overlaps ? null : now,
             ).changes;
-          if (!claimed || !item) return;
+          if (!claimed || !item || overlaps) return;
+          if (executes) {
+            // Pin what runs now; later edits to the routine cannot change this run.
+            claimExecution(this.#database, {
+              runId,
+              routineId: row.routine_id,
+              title: row.title,
+              action: row.action!,
+              dueAt,
+              now,
+            });
+            this.#database
+              .query(
+                "UPDATE routines SET run_count = run_count + 1, last_fired_at = ? WHERE routine_id = ?",
+              )
+              .run(now, row.routine_id);
+            return;
+          }
           this.#database
             .query(
               `INSERT INTO reminder_items (run_id, title, timezone, fired_at, overdue, missed_slots,
@@ -813,6 +889,8 @@ export class ReminderStore {
 export type ReminderClockOptions = {
   now?: () => number;
   onFired?: (items: ReminderItem[]) => void;
+  /** Runs after every settle, so claimed routine runs can be started. */
+  onSettled?: () => void;
   onError?: (error: unknown) => void;
 };
 
@@ -825,6 +903,7 @@ export class ReminderClock {
   readonly #store: ReminderStore;
   readonly #now: () => number;
   readonly #onFired?: (items: ReminderItem[]) => void;
+  readonly #onSettled?: () => void;
   readonly #onError?: (error: unknown) => void;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #nextDueAt: number | undefined;
@@ -836,6 +915,7 @@ export class ReminderClock {
     this.#store = store;
     this.#now = options.now ?? Date.now;
     this.#onFired = options.onFired;
+    this.#onSettled = options.onSettled;
     this.#onError = options.onError;
   }
 
@@ -900,6 +980,12 @@ export class ReminderClock {
     this.#nextDueAt = this.#store.nextDueAt();
     this.#hintReadAt = now;
     if (fired.length > 0) this.#onFired?.(fired);
+    // A failed drain must not fail the edit that settled; the next settle drains again.
+    try {
+      this.#onSettled?.();
+    } catch (error) {
+      this.#onError?.(error);
+    }
   }
 
   #tick(readHint: boolean): void {

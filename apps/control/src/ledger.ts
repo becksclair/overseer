@@ -106,6 +106,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
+import { migrateRoutineExecutions } from "./routine-runs.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -116,7 +117,7 @@ import {
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 41;
+const SCHEMA_VERSION = 42;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1059,6 +1060,11 @@ export class Ledger {
       this.transaction(() => {
         migrateHindsightReceipts(this.database);
         this.database.exec("PRAGMA user_version = 41");
+      });
+    if (version < 42)
+      this.transaction(() => {
+        migrateRoutineExecutions(this.database);
+        this.database.exec("PRAGMA user_version = 42");
       });
   }
 
