@@ -45,7 +45,7 @@ export class DaemonToolPolicy {
 
   bind(trigger: DaemonToolTrigger, currentScope: () => DaemonToolScope | undefined) {
     const scope = currentScope();
-    if (!scope) throw new Error("An active task and desktop owner are required");
+    if (!scope) throw new Error("An active task and authenticated owner are required");
     const key = daemonToolScopeKey(scope);
     const tools = trigger === "user" ? [listWatchRules, removeWatchRule] : [listWatchRules];
     return {
@@ -75,6 +75,10 @@ export class DaemonToolPolicy {
 
   respond(command: DaemonApprovalCommand, currentScope: () => DaemonToolScope | undefined) {
     return this.approvals.respond(command, currentScope);
+  }
+
+  currentCard(owner: DaemonToolOwner, scope: DaemonToolScope | undefined) {
+    return this.approvals.currentCard(owner, scope);
   }
 
   lookup(command: DaemonApprovalCommand, owner: DaemonToolOwner) {

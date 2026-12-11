@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action-approval.ts";
+export type { ActionApproval, ActionApprovalControlMessage } from "./action-approval.ts";
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema } from "./reminders.ts";
 export type { ReminderItem, ScheduledReminder } from "./reminders.ts";

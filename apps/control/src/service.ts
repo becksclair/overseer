@@ -64,6 +64,7 @@ import {
   operatorModelChoiceSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  type ActionApprovalControlMessage,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -77,6 +78,7 @@ type SocketData = {
   callLocality?: boolean;
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
+  actionApprovalCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -560,13 +562,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     confirmingSocket?: ServerWebSocket<SocketData>,
   ): DaemonToolOwner | undefined {
     const target = targetFor(ledger.actionSession(sessionId), false);
-    if (
-      !target?.socket ||
-      target.session.owner !== "desktop" ||
-      target.socket.data.principal.kind !== "admin" ||
-      (confirmingSocket && confirmingSocket !== target.socket)
-    )
-      return;
+    if (!target?.socket || (confirmingSocket && confirmingSocket !== target.socket)) return;
     return {
       sessionId,
       connectionEpoch: target.session.epoch,
@@ -588,6 +584,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
       threadGeneration: generation.threadGeneration,
       contextEpoch: generation.contextEpoch,
     };
+  }
+  function sendActionApproval(socket: ServerWebSocket<SocketData>): void {
+    const { sessionId, epoch, actionApprovalCards } = socket.data;
+    if (!actionApprovalCards || !sessionId || !epoch || socket.readyState !== 1) return;
+    try {
+      const owner = daemonToolOwner(sessionId, socket);
+      const approval = owner
+        ? daemonTools.currentCard(owner, daemonToolScope(sessionId, socket))
+        : null;
+      const message: ActionApprovalControlMessage = {
+        type: "action.approval",
+        sessionId,
+        connectionEpoch: epoch,
+        approval,
+      };
+      socket.send(JSON.stringify(message));
+    } catch (error) {
+      try {
+        options.onError?.(error);
+      } catch {
+        // A notification failure cannot overturn the proposal or receipt.
+      }
+    }
   }
   function conversationDeviceContext(sessionId: string): string {
     const owner = latestSessionOwner(ledger.database, sessionId);
@@ -698,6 +717,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ) {
         try {
           (socket as any).send(JSON.stringify({ type: "event", event }));
+          if (event.type === "SessionOwnerChanged") sendActionApproval(socket);
         } catch {
           /* closed concurrently */
         }
@@ -2031,6 +2051,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             data.owner = init.owner;
+            data.actionApprovalCards = value.actionApprovalCards === 1;
             if (
               (data.principal.kind === "device" &&
                 init.owner === "android" &&
@@ -2058,6 +2079,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ) {
                 prior.androidScreen?.finish();
                 phoneActions.disconnect(previous);
+                sendActionApproval(previous);
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
@@ -2150,6 +2172,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
             mark("session-ready-sent");
+            sendActionApproval(socket);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
@@ -2239,10 +2262,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
             const owner = daemonToolOwner(command.sessionId, socket);
             if (!owner) throw new Error("Tool approval is outside the current owner");
-            const result = lookup
-              ? daemonTools.lookup(command, owner)
-              : daemonTools.respond(command, () => daemonToolScope(command.sessionId, socket));
-            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            try {
+              const result = lookup
+                ? daemonTools.lookup(command, owner)
+                : daemonTools.respond(command, () => daemonToolScope(command.sessionId, socket));
+              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            } finally {
+              sendActionApproval(socket);
+            }
             return;
           }
           if (lookup) {
@@ -2291,6 +2318,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 outcome: result.outcome,
               }),
             );
+            sendActionApproval(socket);
             return;
           }
           if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
@@ -2356,10 +2384,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
     watchRules,
     bookmarks,
     bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
-      return daemonTools.bind(trigger, () => {
+      const binding = daemonTools.bind(trigger, () => {
         const scope = daemonToolScope(sessionId);
         return scope?.dispatchId === dispatchId ? scope : undefined;
       });
+      return {
+        tools: binding.tools,
+        invoke(name: string, args: unknown) {
+          const result = binding.invoke(name, args);
+          if (name === "remove_watch_rule") {
+            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+            if (socket) sendActionApproval(socket);
+          }
+          return result;
+        },
+      };
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

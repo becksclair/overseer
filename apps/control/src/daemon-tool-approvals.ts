@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { CommandEnvelope } from "@overseer/protocol";
+import type { ActionApproval, CommandEnvelope } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import type { WatchRulesBroker } from "./watch-rules.ts";
@@ -52,9 +52,7 @@ type ApprovalRow = {
   response_command_id: string | null;
 };
 
-export function isDaemonApprovalId(id: string): boolean {
-  return id.startsWith("daemon:");
-}
+export { isDaemonApprovalId } from "@overseer/protocol";
 
 export function daemonToolScopeKey(scope: DaemonToolScope): string {
   return JSON.stringify([
@@ -166,6 +164,55 @@ export class DaemonToolApprovals {
         };
       })
       .immediate();
+  }
+
+  currentCard(owner: DaemonToolOwner, scope: DaemonToolScope | undefined): ActionApproval | null {
+    const row = this.database
+      .query<ApprovalRow & { receipt_state: string | null }, [string, string]>(`
+        SELECT approval.*, receipt.state AS receipt_state
+        FROM daemon_tool_approvals approval
+        LEFT JOIN command_receipts receipt ON receipt.command_id = approval.response_command_id
+        WHERE approval.session_id = ? AND approval.owner_id = ?
+        ORDER BY approval.seq DESC LIMIT 1
+      `)
+      .get(owner.sessionId, owner.ownerId);
+    if (!row || row.status === "superseded") return null;
+    if (row.status === "pending") {
+      if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
+        return null;
+      const rule = this.watchRules.findRule(row.rule_id);
+      if (!rule) return null;
+      return {
+        ...challenge(row, rule.name),
+        state: "pending",
+        taskId: scope.taskId,
+        reason: "Stop this rule from matching future events.",
+      };
+    }
+    if (!row.receipt_state) return null;
+    const generation = this.ledger.operatorGeneration(owner.sessionId);
+    const [, , , threadGeneration, contextEpoch] = JSON.parse(row.scope_key) as [
+      string,
+      string,
+      string,
+      number,
+      number,
+    ];
+    if (
+      generation?.threadGeneration !== threadGeneration ||
+      generation.contextEpoch !== contextEpoch
+    )
+      return null;
+    return {
+      state: "resolved",
+      approvalId: row.approval_id,
+      tool: "remove_watch_rule",
+      args: { ruleId: row.rule_id },
+      outcome:
+        row.receipt_state === "indeterminate" || row.status === "claimed"
+          ? "indeterminate"
+          : row.status,
+    };
   }
 
   respond(
