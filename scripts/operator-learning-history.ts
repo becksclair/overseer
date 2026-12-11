@@ -9,7 +9,13 @@ import {
   t3AccessToken,
 } from "../packages/t3-operator/src/credential.ts";
 import { T3McpClient, T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
-import { readSkill, sha256, writeSkill } from "./operator-learning-skill.ts";
+import {
+  readSkill,
+  sha256,
+  SkillWriteError,
+  withWriteLock,
+  writeSkill,
+} from "./operator-learning-skill.ts";
 
 type Task = {
   sourceRef: string;
@@ -350,15 +356,24 @@ export async function writeLearnedSkill(
       .get(sourceRef)
   )
     throw new Error("The completed operator task is no longer eligible");
-  db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
-    sourceRef,
-    workspace,
-    name,
-    sha256(content),
-  );
-  // A rejected write is never acknowledged, even if the skill already holds these bytes.
-  const written = await writeSkill(workspace, name, content, expected).catch((error: unknown) => {
-    db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+  if (expected === sha256(content))
+    throw new SkillWriteError(`${name} already holds this content; skip instead`, "invalid");
+  // The intent is recorded under the write lock only once the write passed its checks, so a
+  // refused or still-waiting write never leaves an intent that recovery could acknowledge.
+  let recorded = false;
+  const written = await writeSkill(workspace, name, content, expected, {
+    onValidated: () => {
+      db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
+        sourceRef,
+        workspace,
+        name,
+        sha256(content),
+      );
+      recorded = true;
+    },
+  }).catch((error: unknown) => {
+    // Only this write's own intent: an earlier run's published write stays recoverable.
+    if (recorded) db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
     throw error;
   });
   await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
@@ -373,15 +388,23 @@ export async function recoverSkillWrites(db: Database) {
     )
     .all();
   for (const write of pending) {
-    const skill = await readSkill(write.workspace, write.skill).catch(() => null);
-    const eligible = db
-      .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
-      .get(write.sourceRef);
-    if (eligible && skill?.learned && skill.sha256 === write.sha256)
-      await acknowledge(db, write.workspace, write.sourceRef, {
-        wrote: { skill: write.skill, sha256: write.sha256 },
-      });
-    else db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+    // Hold the write lock, so a writer that is still publishing this intent finishes first.
+    await withWriteLock(write.workspace, 0, async () => {
+      const skill = await readSkill(write.workspace, write.skill).catch(() => null);
+      const eligible = db
+        .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
+        .get(write.sourceRef);
+      if (eligible && skill?.learned && skill.sha256 === write.sha256)
+        await acknowledge(db, write.workspace, write.sourceRef, {
+          wrote: { skill: write.skill, sha256: write.sha256 },
+        });
+      else db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+    }).catch((error: unknown) => {
+      // A live writer holds the lock; its intent stays for it or a later run to settle.
+      if (error instanceof SkillWriteError && error.code === "busy") return;
+      // Anything else leaves the record pending.
+      db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+    });
   }
 }
 

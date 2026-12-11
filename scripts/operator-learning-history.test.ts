@@ -11,7 +11,7 @@ import {
   openHistory,
   writeLearnedSkill,
 } from "./operator-learning-history.ts";
-import { readSkill, writeSkill } from "./operator-learning-skill.ts";
+import { readSkill, sha256, writeSkill } from "./operator-learning-skill.ts";
 
 const directories: string[] = [];
 const databases: Database[] = [];
@@ -503,16 +503,62 @@ test("a run that died after its skill write is acknowledged once, unless the ski
     const ref = add(9);
     const content = learnedSkill("Retry.");
     // State a run leaves when it dies after the write and before the acknowledgement.
-    const { sha256 } = await writeSkill(workspace, "retry-playback", content, "absent");
+    const written = await writeSkill(workspace, "retry-playback", content, "absent");
     db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
       ref,
       workspace,
-      sha256,
+      written.sha256,
     );
-    if (changed) await writeSkill(workspace, "retry-playback", learnedSkill("Edited."), sha256);
+    if (changed)
+      await writeSkill(workspace, "retry-playback", learnedSkill("Edited."), written.sha256);
+    // A refused retry of the same create leaves the earlier run's intent in place.
+    await expect(
+      writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent"),
+    ).rejects.toMatchObject({ code: "conflict" });
     const packet = await nextEvidence(db, "local");
     expect(packet?.sourceRef).toBe(changed ? ref : undefined);
     expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
     expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: changed ? 0 : 1 });
   }
+});
+
+test("recovery never acknowledges a write that is waiting, refused or never published", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  // The skill already holds the exact bytes a waiting writer proposes.
+  const existing = await writeSkill(workspace, "retry-playback", content, "absent");
+  const holder = new Database(join(workspace, ".overseer-learning/skill-writes.sqlite"));
+  databases.push(holder);
+  holder.exec("BEGIN IMMEDIATE");
+  const waiting = writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent");
+  // nextEvidence runs recovery while the writer waits for the lock, and again as the lock frees,
+  // before the waiting writer's next attempt takes it.
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  holder.exec("ROLLBACK");
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  await expect(waiting).rejects.toMatchObject({ code: "conflict" });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+
+  // Rewriting identical bytes is not a write; the review skips instead.
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", content, existing.sha256),
+  ).rejects.toMatchObject({ code: "invalid" });
+
+  // A writer that validated, recorded its intent and still holds the lock is left alone.
+  const next = learnedSkill("Retry twice.");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    sha256(next),
+  );
+  holder.exec("BEGIN IMMEDIATE");
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 1 });
+  holder.exec("ROLLBACK");
+  // That writer died before publishing: the skill does not hold its write, so the record stays.
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
 });
