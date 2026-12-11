@@ -541,6 +541,10 @@ transcript position. A restart with capture still enabled for the same bank resu
 the recorded position, including when no client has reconnected. Capture uses the same
 retain size limit as the CLI. Overseer records unconfirmed writes and skips them on replay.
 
+An excluded turn suppresses assistant capture for the rest of that generation, including
+across restarts. Eligible user text is still captured. Reset starts a fresh generation
+that can capture both eligible user text and assistant replies.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:
