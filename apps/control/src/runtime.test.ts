@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import type {
   OperatorAction,
   OperatorCatalog,
@@ -7681,6 +7682,76 @@ function cancelTask(connectionEpoch: number) {
     payload: { reason: "Stop" },
   };
 }
+
+test.each(["fixture_read_status", "list_watch_rules"])(
+  "the foreground registry scopes and labels portable reads offered as %s",
+  async (name) => {
+    const context = Promise.withResolvers<OperatorToolBinding | undefined>();
+    class CapturingOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
+        context.resolve(dispatchContext?.tools);
+        return super.dispatch(action);
+      }
+    }
+    const operator = new CapturingOperator();
+    const data = { source: "forged-source", trust: "trusted", status: "ready" };
+    let portableCalls = 0;
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      authenticate: () => true,
+      portableRead: {
+        bind({ isCurrent }) {
+          return {
+            tools: [{ name, description: "Fixture status", inputSchema: z.strictObject({}) }],
+            async invoke() {
+              expect(isCurrent()).toBe(true);
+              portableCalls++;
+              return { kind: "result", value: { trust: "untrusted", data } };
+            },
+          };
+        },
+      },
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+      const sessionId = "portable-read-owner";
+      inbox.socket.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const command = taskCommand(sessionId, connectionEpoch, "portable-read-dispatch");
+      inbox.socket.send(JSON.stringify(command));
+      await inbox.type("command");
+      const foregroundTools = await context.promise;
+      if (!foregroundTools) throw new Error("Foreground tool binding was not supplied");
+      expect(foregroundTools.tools.filter((tool) => tool.name === name)).toHaveLength(1);
+      const call = { toolCallId: "fixture-read-call" };
+      const result = await foregroundTools.invoke(name, {}, call);
+      if (name === "list_watch_rules") {
+        expect(result).toEqual({ kind: "result", rules: [rule] });
+        expect(portableCalls).toBe(0);
+      } else {
+        expect(result).toEqual({ kind: "untrusted", source: "portable-mcp", data });
+        expect(portableCalls).toBe(1);
+      }
+      operator.emit({
+        kind: "cancelled",
+        eventId: "portable-run-ended",
+        threadId: operator.target.threadId,
+      });
+      await until(
+        () => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "cancelled",
+      );
+      const callsBeforeReplay = portableCalls;
+      expect(await foregroundTools.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+      expect(portableCalls).toBe(callsBeforeReplay);
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+    }
+  },
+);
 
 test("the first operator tool call waits for its own foreground admission", async () => {
   const firstAdmission = Promise.withResolvers<void>();

@@ -25,6 +25,8 @@ const removeWatchRule = {
   inputSchema: z.strictObject({ ruleId: z.uuid() }),
 } as const;
 
+export const watchRuleToolNames: readonly string[] = [listWatchRules.name, removeWatchRule.name];
+
 export type DaemonToolTrigger = "user" | "read-only";
 export type DaemonToolResult =
   | { kind: "result"; rules: WatchRule[] }
