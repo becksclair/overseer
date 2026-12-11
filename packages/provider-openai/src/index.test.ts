@@ -1458,6 +1458,22 @@ const judgeAddition = (choice: string, confidence: number, probabilities: Record
   });
 
 describe("Decisions judges", () => {
+  test("listening sounds leave an offline offer open while full answers are judged", async () => {
+    const verdict = answering([{ choice: "queue", confidence: 1 }]);
+    const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });
+    const waitingTask = {
+      state: "offered",
+      instruction: "Fix the build",
+      offerId: "offer",
+    } as const;
+    for (const text of ["Oh.", "Mm-hmm.", "Mhm", "Hmm…"])
+      expect(await classify({ waitingTask, dialogue: [{ role: "user", text }] })).toBe("unsure");
+    expect(verdict.bodies).toHaveLength(0);
+    expect(
+      await classify({ waitingTask, dialogue: [{ role: "user", text: "Oh, yes please." }] }),
+    ).toBe("queue");
+  });
+
   test("a request that could not start adds the choice to hold it, or to drop it once held", async () => {
     const verdict = answering([
       {

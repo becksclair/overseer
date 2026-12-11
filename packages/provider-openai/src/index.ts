@@ -30,6 +30,7 @@ import {
 
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
+  isOfferBackchannel,
   createAnswerPicker,
   createBackgroundJudge,
   type BackgroundJudge,

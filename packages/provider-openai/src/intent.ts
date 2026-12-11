@@ -201,9 +201,16 @@ async function decide(
   );
 }
 
+/** A listening sound on its own neither answers an offline offer nor moves on from it. */
+export function isOfferBackchannel(text: string): boolean {
+  return /^(?:oh+|m+|hm+|m+[-\s]?hm+)[.!?,…]*$/iu.test(text.trim());
+}
+
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
   return async ({ dialogue, activeTask, waitingTask, allowVisual, screenOffered }) => {
+    if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
+      return "unsure";
     const activeChoices = allowVisual
       ? ACTIVE_CHOICES
       : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
