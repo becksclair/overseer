@@ -1,4 +1,4 @@
-import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, open, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -58,9 +58,13 @@ async function componentPath(
   }
 }
 
-async function json(path: string, report: Report): Promise<unknown> {
+async function json(
+  path: string,
+  report: Report,
+  read = (file: string) => readFile(file, "utf8"),
+): Promise<unknown> {
   try {
-    return JSON.parse(await readFile(path, "utf8"));
+    return JSON.parse(await read(path));
   } catch {
     // Parser errors can contain config values. Report the source without echoing its contents.
     report(path, "Could not read valid JSON.");
@@ -147,26 +151,54 @@ async function markdownPaths(
   return files;
 }
 
+function portableSkillPaths(
+  root: string,
+  manifest: PluginManifest,
+  report: Report,
+  format: PluginFormat,
+) {
+  return markdownPaths(root, manifest.skills, "skills", "*/SKILL.md", report, format);
+}
+
+function portableCommandPaths(
+  root: string,
+  manifest: PluginManifest,
+  report: Report,
+  format: PluginFormat,
+) {
+  return markdownPaths(
+    root,
+    manifest.commands,
+    "commands",
+    "**/*.{md,mdc,markdown,txt}",
+    report,
+    format,
+  );
+}
+
+export async function portablePluginImportPaths(
+  root: string,
+  manifest: PluginManifest,
+  report: Report,
+  format: PluginFormat,
+) {
+  return {
+    skills: [...(await portableSkillPaths(root, manifest, report, format)).keys()],
+    commands: [...(await portableCommandPaths(root, manifest, report, format)).keys()],
+  };
+}
+
 async function skills(
   root: string,
-  declared: PluginManifest["skills"],
+  manifest: PluginManifest,
   report: Report,
   format: PluginFormat,
 ) {
   const entries = [];
-  for (const [path, file] of await markdownPaths(
-    root,
-    declared,
-    "skills",
-    "*/SKILL.md",
-    report,
-    format,
-  )) {
+  for (const [path, file] of await portableSkillPaths(root, manifest, report, format)) {
     try {
-      const data = skillMetadata.parse(await skillFrontmatter(file));
-      if (data.name !== basename(dirname(path)))
-        throw new Error("Skill name must match its directory.");
-      entries.push({ name: data.name, path });
+      await using handle = await open(file);
+      entries.push(await readPortableSkill(handle, path));
     } catch {
       report(file, "Invalid SKILL.md frontmatter or skill name.");
     }
@@ -174,8 +206,14 @@ async function skills(
   return entries;
 }
 
-async function skillFrontmatter(path: string) {
-  await using file = await open(path);
+export async function readPortableSkill(file: FileHandle, path: string) {
+  const data = skillMetadata.parse(await skillFrontmatter(file));
+  if (data.name !== basename(dirname(path)))
+    throw new Error("Skill name must match its directory.");
+  return { name: data.name, path };
+}
+
+async function skillFrontmatter(file: FileHandle) {
   const lines: string[] = [];
   let started = false;
   for await (const line of file.readLines({ highWaterMark: 4096, autoClose: false })) {
@@ -306,14 +344,18 @@ async function hasEntry(path: string, report: Report): Promise<boolean> {
 
 const formats = Object.keys(manifestPaths) as PluginFormat[];
 
-async function pluginManifest(root: string, report: Report) {
+export async function readPortablePluginManifest(
+  root: string,
+  report: Report,
+  read?: (path: string) => Promise<string>,
+) {
   for (const format of formats) {
     const path = manifestPaths[format];
     if (!(await hasEntry(join(root, path), report))) continue;
     const location = await componentPath(root, path, "file", report, true);
     if (!location) return;
     const file = location.target;
-    const raw = await json(file, report);
+    const raw = await json(read ? join(root, path) : file, report, read);
     if (raw === undefined) return;
     const schema = format === "agent" ? agentManifest : compatibleManifest;
     const result = schema.safeParse(raw);
@@ -349,19 +391,8 @@ async function listComponents(
 ) {
   const supplement = format === "codex";
   return {
-    skills: await skills(root, manifest.skills, report, format),
-    commands: [
-      ...(
-        await markdownPaths(
-          root,
-          manifest.commands,
-          "commands",
-          "**/*.{md,mdc,markdown,txt}",
-          report,
-          format,
-        )
-      ).keys(),
-    ],
+    skills: await skills(root, manifest, report, format),
+    commands: [...(await portableCommandPaths(root, manifest, report, format)).keys()],
     rules: [
       ...(
         await markdownPaths(root, manifest.rules, "rules", "**/*.{md,mdc,markdown}", report, format)
@@ -409,7 +440,7 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
         continue;
       }
       directories.add(pluginRoot);
-      const selected = await pluginManifest(pluginRoot, report);
+      const selected = await readPortablePluginManifest(pluginRoot, report);
       if (!selected) continue;
       const { format, manifest, file } = selected;
       const { name, version, description } = manifest;

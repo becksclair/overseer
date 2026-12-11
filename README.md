@@ -484,6 +484,34 @@ Cursor component declarations override defaults, and skill, command, and rule pa
 Codex declarations supplement defaults and may include multiple hook sources.
 Plugin content stays inert, and marketplace and vendor app configuration are ignored.
 
+### Import a local portable plugin
+
+Select the package directory that contains an Agent, Cursor, or Codex manifest.
+Use `--preview` to see the destination and file list without writing anything.
+Run the command without `--preview` to import it into `~/.overseer/plugins`.
+The bundled `overseerd` accepts the same `plugins import` arguments.
+
+```sh
+bun run apps/control/src/main.ts plugins import /path/to/package --preview
+bun run apps/control/src/main.ts plugins import /path/to/package
+bun run apps/control/src/main.ts plugins list
+```
+
+Pass `--root DIRECTORY` to use a different installation directory, and use the
+same `--root` with `plugins list` to inspect it. Import preserves the selected
+manifest format, name, version and description, valid cataloged `skills/*/SKILL.md`
+files, and cataloged Markdown documents under `commands/`. It excludes attachments,
+scripts, hidden documents, links, hooks, rules, MCP and vendor configuration,
+credential stores and grants. Import and preview both run offline before daemon
+startup.
+
+An existing destination path or duplicate name within the chosen root causes an
+error. The importer prepares the package in a private staging directory and
+publishes it only after the documents and complete manifest are in place.
+An interrupted import can leave a hidden `.overseer-import-*` staging directory.
+It is safe to retry the import. When listing across multiple roots, the first
+valid plugin with a given name still wins.
+
 ### Enable a portable MCP server
 
 Use the local operator command with the plugin and server names from `plugins list`.

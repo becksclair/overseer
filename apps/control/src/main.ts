@@ -78,13 +78,18 @@ export async function main(): Promise<void> {
     return;
   }
   if (args[0] === "plugins") {
+    if (args[1] === "import") {
+      const { portablePluginImportCommand } = await import("./portable-plugin-import.ts");
+      await portablePluginImportCommand(args.slice(2));
+      return;
+    }
     if (args[1] === "mcp") {
       const { portableMcpCommand } = await import("./portable-mcp-cli.ts");
       await portableMcpCommand(args.slice(2));
       return;
     }
     const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
-    if (args[1] !== "list") throw new StartupError(usage);
+    if (args[1] !== "list") throw new StartupError("Usage: overseerd plugins list|import|mcp");
     if (args.length === 3 && args[2] === "--help") {
       console.log(usage);
       return;
