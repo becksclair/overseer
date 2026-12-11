@@ -432,8 +432,13 @@ async function startDaemon(
   await publishControlToken();
   await phoneAccess.publish();
   let closing = false;
-  void configureObsidianRead(process.env.OVERSEER_OBSIDIAN_VAULT_ROOT, () =>
-    console.error("Obsidian note reading is unavailable"),
+  void configureObsidianRead(
+    process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
+    () => console.error("Obsidian note reading is unavailable"),
+    {
+      pathsJson: process.env.OVERSEER_OBSIDIAN_DISCOVERY_PATHS,
+      onInvalid: () => console.error("Obsidian note discovery has invalid configuration"),
+    },
   ).then((read) => {
     if (closing) read?.[Symbol.dispose]();
     else obsidian = read;

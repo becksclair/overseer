@@ -4,7 +4,11 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
-import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
+import {
+  obsidianFindNotesToolName,
+  obsidianReadNoteToolName,
+  type ObsidianReadBinding,
+} from "./obsidian-read.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -2761,6 +2765,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
           name === draftMessageToolName ||
+          name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )
         ? undefined
@@ -2808,7 +2813,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               };
             return result.kind === "retain" ? denied : result;
           }
-          if (obsidian && name === obsidianReadNoteToolName) {
+          if (obsidian?.tools.some((tool) => tool.name === name)) {
             if (!obsidianCurrent()) return denied;
             const result = await obsidian.invoke(name, args, call);
             return call.signal?.aborted || !obsidianCurrent() ? denied : result;

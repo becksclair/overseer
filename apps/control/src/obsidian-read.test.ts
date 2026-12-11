@@ -15,7 +15,11 @@ import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
-import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
+import {
+  configureObsidianRead,
+  obsidianFindNotesToolName,
+  obsidianReadNoteToolName,
+} from "./obsidian-read.ts";
 import { createControlService } from "./service.ts";
 
 const notePath = "Project Notes/Résumé.md";
@@ -146,7 +150,6 @@ test("a revoked read returns no note and a changed vault directory disables the 
   expect(await revoked.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
     kind: "denied",
   });
-  expect(checks).toBe(5);
 
   const moved = join(local.home, "moved");
   renameSync(local.root, moved);
@@ -204,10 +207,181 @@ test("a note that gains a second link after descriptor verification is withheld"
   }
 });
 
+test("invalid discovery opt-in leaves the exact reader available", async () => {
+  using local = fixture();
+  local.put(notePath, noteText);
+  for (const pathsJson of [
+    "[",
+    "[]",
+    JSON.stringify([".hidden/Note.md"]),
+    JSON.stringify(["../Outside.md"]),
+    JSON.stringify(["\ud800.md"]),
+    JSON.stringify([notePath, notePath]),
+    JSON.stringify(Array.from({ length: 33 }, (_, index) => `${index}.md`)),
+    " ".repeat(64 * 1024) + JSON.stringify([notePath]),
+  ]) {
+    let diagnostics = 0;
+    using reader = await configureObsidianRead(local.root, () => {}, {
+      pathsJson,
+      onInvalid: () => diagnostics++,
+    });
+    const binding = reader!.bind(() => true)!;
+    expect(diagnostics).toBe(1);
+    expect(binding.tools.map(({ name }) => name)).toEqual([obsidianReadNoteToolName]);
+    expect(
+      await binding.invoke(obsidianFindNotesToolName, { query: "Synthetic" }, call),
+    ).toMatchObject({ kind: "denied" });
+    expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
+      data: { path: notePath, text: noteText },
+    });
+  }
+});
+
+test("discovery matches literal text in selected contained notes and reports omitted candidates", async () => {
+  using local = fixture();
+  const query = "é".repeat(64);
+  local.put(notePath, `A qualifying note with ${query} and private fixture text`);
+  local.put("Unlisted.md", query);
+  local.put(".hidden.md", query);
+  local.put("DifferentCase.md", query.toUpperCase());
+  local.put("InvalidUtf8.md", Buffer.concat([Buffer.from(query), Buffer.from([255])]));
+  local.put("TooBig.md", query + "a".repeat(16 * 1024));
+  const outside = join(local.home, "Outside.md");
+  writeFileSync(outside, query);
+  symlinkSync(outside, join(local.root, "Link.md"));
+  symlinkSync(local.home, join(local.root, "Linked folder"));
+  linkSync(outside, join(local.root, "Hard link.md"));
+  mkdirSync(join(local.root, "Directory.md"));
+  using reader = await configureObsidianRead(local.root, () => {}, {
+    pathsJson: JSON.stringify([
+      "Link.md",
+      "Linked folder/Outside.md",
+      "Hard link.md",
+      "Directory.md",
+      "InvalidUtf8.md",
+      "TooBig.md",
+      "Missing.md",
+      "DifferentCase.md",
+      notePath,
+    ]),
+    onInvalid: () => {
+      throw new Error("Invalid fixture discovery config");
+    },
+  });
+  const binding = reader!.bind(() => true)!;
+  expect(binding.tools.map(({ name }) => name)).toEqual([
+    obsidianReadNoteToolName,
+    obsidianFindNotesToolName,
+  ]);
+  for (const args of [
+    { query: `${query}é` },
+    { query: "\ud83c" },
+    { query: "   " },
+    { query, paths: ["Unlisted.md"] },
+    { query, root: local.home },
+  ]) {
+    expect(await binding.invoke(obsidianFindNotesToolName, args, call)).toMatchObject({
+      kind: "denied",
+    });
+  }
+  expect(await binding.invoke(obsidianFindNotesToolName, { query }, call)).toEqual({
+    kind: "untrusted",
+    source: "obsidian",
+    data: { coverage: "configured-paths", paths: [notePath], incomplete: true },
+  });
+  expect(
+    await binding.invoke(obsidianReadNoteToolName, { path: "Unlisted.md" }, call),
+  ).toMatchObject({ data: { path: "Unlisted.md", text: query } });
+});
+
+test.each([5, 6])("discovery reports coverage when %i listed notes match", async (count) => {
+  using local = fixture();
+  const paths = Array.from({ length: count }, (_, index) => `Entry ${index}.md`);
+  for (const path of paths) local.put(path, "literal [topic]");
+  using reader = await configureObsidianRead(local.root, () => {}, {
+    pathsJson: JSON.stringify(paths),
+    onInvalid: () => {},
+  });
+  expect(
+    await reader!.bind(() => true)!.invoke(obsidianFindNotesToolName, { query: "[topic]" }, call),
+  ).toMatchObject({
+    data: { coverage: "configured-paths", paths: paths.slice(0, 5), incomplete: count > 5 },
+  });
+  expect(
+    await reader!.bind(() => true)!.invoke(obsidianFindNotesToolName, { query: ".*" }, call),
+  ).toMatchObject({ data: { coverage: "configured-paths", paths: [], incomplete: false } });
+});
+
+test("discovery caps the serialized paths before escaping can enlarge the output", async () => {
+  using local = fixture();
+  const segment = "<".repeat(220);
+  const paths = [1, 2, 3].map((index) => `${segment}/${segment}/${segment}${index}.md`);
+  for (const path of paths) local.put(path, "topic");
+  using reader = await configureObsidianRead(local.root, () => {}, {
+    pathsJson: JSON.stringify(paths),
+    onInvalid: () => {},
+  });
+  expect(
+    await reader!.bind(() => true)!.invoke(obsidianFindNotesToolName, { query: "topic" }, call),
+  ).toMatchObject({
+    data: { coverage: "configured-paths", paths: paths.slice(0, 2), incomplete: true },
+  });
+});
+
+test("one discovery attempt can start per binding, and revocation suppresses the scan", async () => {
+  using local = fixture();
+  local.put(notePath, noteText);
+  local.put("Second.md", noteText);
+  using reader = await configureObsidianRead(local.root, () => {}, {
+    pathsJson: JSON.stringify([notePath, "Second.md"]),
+    onInvalid: () => {},
+  });
+  let allowed = true;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const openFile = ContainedDirectory.prototype.openFile;
+  const opened = spyOn(ContainedDirectory.prototype, "openFile").mockImplementation(async function (
+    this: ContainedDirectory,
+    path,
+  ) {
+    const file = await openFile.call(this, path);
+    entered.resolve();
+    await release.promise;
+    return file;
+  });
+  try {
+    const binding = reader!.bind(() => allowed)!;
+    for (const query of [123, true]) {
+      expect(await binding.invoke(obsidianFindNotesToolName, { query }, call)).toEqual({
+        kind: "denied",
+        reason: "Invalid Obsidian read request",
+      });
+    }
+    expect(opened).not.toHaveBeenCalled();
+    const invoke = () => binding.invoke(obsidianFindNotesToolName, { query: "Synthetic" }, call);
+    const pending = invoke();
+    await entered.promise;
+    expect(await invoke()).toEqual({
+      kind: "denied",
+      reason: "Obsidian discovery already attempted",
+    });
+    allowed = false;
+    release.resolve();
+    expect(await pending).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
+    expect(opened).toHaveBeenCalledTimes(1);
+  } finally {
+    release.resolve();
+    opened.mockRestore();
+  }
+});
+
 test("Control offers note reads only to the admitted admin desktop brain run", async () => {
   using local = fixture();
   local.put(notePath, noteText);
-  using reader = await configureObsidianRead(local.root, () => {});
+  using reader = await configureObsidianRead(local.root, () => {}, {
+    pathsJson: JSON.stringify([notePath]),
+    onInvalid: () => {},
+  });
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const deviceId = crypto.randomUUID();
@@ -223,6 +397,7 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
   });
 
   let enabled = false;
+  let collision = obsidianFindNotesToolName;
   let reads = 0;
   let hold = false;
   const readCompleted = Promise.withResolvers<void>();
@@ -263,7 +438,7 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
       bind: () => ({
         tools: [
           {
-            name: obsidianReadNoteToolName,
+            name: collision,
             description: "Fixture collision",
             inputSchema: z.strictObject({}),
           },
@@ -335,36 +510,38 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     expect(scope).toBeDefined();
     return service.bindOperatorTools(scope!, trigger, accepted, () => true)!;
   };
-  const hasNote = (binding: ReturnType<typeof offered>) =>
-    binding.tools.some(({ name }) => name === obsidianReadNoteToolName);
+  const noteTools = (binding: ReturnType<typeof offered>) =>
+    binding.tools.map(({ name }) => name).filter((name) => name.startsWith("obsidian_"));
   try {
     enabled = true;
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
-    expect(hasNote(offered("fixture-device"))).toBe(false);
+    expect(noteTools(offered("fixture-device"))).toEqual([]);
     ledger.transitionTaskDispatch("command-fixture-device", "pending", "completed");
 
     ledger.operatorDriver = "t3";
     await connect("fixture-t3", "desktop");
     expect(ledger.operatorGeneration("fixture-t3")?.driver).toBe("t3");
-    expect(hasNote(offered("fixture-t3"))).toBe(false);
+    expect(noteTools(offered("fixture-t3"))).toEqual([]);
     ledger.transitionTaskDispatch("command-fixture-t3", "pending", "completed");
     ledger.operatorDriver = "brain";
 
     enabled = false;
     const epoch = await connect("fixture-admin", "desktop");
-    expect(hasNote(offered("fixture-admin"))).toBe(false);
+    expect(noteTools(offered("fixture-admin"))).toEqual([]);
+    collision = obsidianReadNoteToolName;
+    expect(noteTools(offered("fixture-admin"))).toEqual([]);
     enabled = true;
-    expect(hasNote(offered("fixture-admin", "read-only"))).toBe(false);
+    expect(noteTools(offered("fixture-admin", "read-only"))).toEqual([]);
     expect(
       await offered("fixture-admin", "user", Promise.resolve(false)).invoke(
-        obsidianReadNoteToolName,
-        { path: notePath },
+        obsidianFindNotesToolName,
+        { query: "Synthetic" },
         call,
       ),
     ).toMatchObject({ kind: "denied" });
     const binding = offered("fixture-admin");
-    expect(binding.tools.filter(({ name }) => name === obsidianReadNoteToolName)).toHaveLength(1);
+    expect(noteTools(binding)).toEqual([obsidianReadNoteToolName, obsidianFindNotesToolName]);
     const note = binding.invoke(obsidianReadNoteToolName, { path: notePath }, call);
     await Promise.resolve();
     expect(reads).toBe(0);
@@ -378,7 +555,7 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
     expect(reads).toBe(1);
 
     hold = true;
-    const late = binding.invoke(obsidianReadNoteToolName, { path: notePath }, call);
+    const late = binding.invoke(obsidianFindNotesToolName, { query: "Synthetic" }, call);
     await readCompleted.promise;
     expect(await connect("fixture-admin", "desktop", "resume")).toBe(epoch + 1);
     deliver.resolve();

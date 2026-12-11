@@ -1041,7 +1041,7 @@ const DAEMON_SOURCE = "daemon";
 
 /** Pi's view of a dispatch's tools. Failures reach the model without their text. */
 function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
-  return binding.tools.map(({ name, description, inputSchema }) => {
+  return binding.tools.map(({ name, description, inputSchema, validateRawArguments }) => {
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
     delete parameters.$schema;
@@ -1050,6 +1050,12 @@ function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
       label: name,
       description,
       parameters,
+      ...(validateRawArguments && {
+        prepareArguments(args: unknown) {
+          if (!inputSchema.safeParse(args).success) throw new Error("Invalid tool arguments");
+          return args;
+        },
+      }),
       // A call whose outcome is unknown after a restart is never made again.
       replay: "never",
       execute: async (toolCallId, args, signal) => {
