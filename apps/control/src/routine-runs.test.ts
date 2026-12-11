@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { ReminderNotFoundError } from "./reminders.ts";
 import {
@@ -479,9 +480,24 @@ describe("routine runs", () => {
     ).toThrow("action.executor");
   });
 
-  test("a populated schema 40 ledger upgrades to routine runs", async () => {
+  test("a populated schema 41 ledger upgrades to routine runs with its memory receipts intact", async () => {
     const path = await ledgerPath();
     let ledger = new Ledger(path);
+    // Schema 41's Hindsight state: a capture destination, a cursor, and settled and reserved retains.
+    ledger.startSessionConnection("voice-1", "openai", "desktop");
+    const scope = { sessionId: "voice-1", threadGeneration: 1 };
+    const receipts = new HindsightReceipts(ledger.database);
+    receipts.configureCapture("bank-a");
+    const captured = hindsightRetainRequest(scope, "capture", "c1", "bank-a", "synthetic turn");
+    expect(receipts.accountCapture(scope, 0, 1, captured)).toBe(true);
+    receipts.settle(captured.id, "completed");
+    const pending = hindsightRetainRequest(scope, "tool", "c2", "bank-a", "synthetic note");
+    expect(receipts.reserve(pending)).toBe(true);
+    const memory = () =>
+      ["hindsight_capture_policy", "hindsight_capture_cursors", "hindsight_retain_receipts"].map(
+        (table) => ledger.database.query(`SELECT * FROM ${table} ORDER BY 1, 2`).all(),
+      );
+    const before = memory();
     const { reminder } = ledger.reminders.create(
       { title: "Daily", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "daily" },
       nineInMadrid(10) - HOUR,
@@ -492,7 +508,7 @@ describe("routine runs", () => {
       DROP TABLE routine_executions;
       ALTER TABLE routines DROP COLUMN action;
       ALTER TABLE routines DROP COLUMN paused_by_run;
-      PRAGMA user_version = 40;
+      PRAGMA user_version = 41;
     `);
     ledger.close();
 
@@ -500,6 +516,13 @@ describe("routine runs", () => {
     cleanups.push(() => ledger.close());
     expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 42 });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(memory()).toEqual(before);
+    expect(before[2]).toHaveLength(2);
+    const upgraded = new HindsightReceipts(ledger.database);
+    expect(upgraded.captureDestination()).toBe("bank-a");
+    expect(upgraded.cursor(scope)).toBe(1);
+    expect(upgraded.find(captured.id)).toMatchObject({ status: "completed" });
+    expect(upgraded.find(pending.id)).toMatchObject({ status: "reserved" });
     expect(ledger.reminders.paused()).toMatchObject([{ id: reminder.id, runCount: 1 }]);
     expect(ledger.reminders.unacknowledged()).toEqual([item!]);
     expect(
