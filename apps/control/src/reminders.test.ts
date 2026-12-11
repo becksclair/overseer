@@ -525,7 +525,7 @@ describe("recurring reminders", () => {
     });
   });
 
-  test("a slot a full minute late is missed, so only the latest per-minute slot is on time", () => {
+  test("a recurring slot a full minute late is missed, but a one-shot needs more than a minute", () => {
     const ledger = new Ledger(":memory:");
     cleanups.push(() => ledger.close());
     const nine = Date.parse("2026-12-11T09:00:00Z");
@@ -550,12 +550,17 @@ describe("recurring reminders", () => {
         `${ids.skip} 09:02 0`,
       ].toSorted(),
     );
-    const late = new Ledger(":memory:");
-    cleanups.push(() => late.close());
-    late.reminders.create({ title: "Late", dueAt: new Date(nine).toISOString() }, nine - HOUR);
-    expect(late.reminders.fireDue(nine + 60_000, nine - HOUR)).toMatchObject([
-      { overdue: true, missedSlots: 1 },
-    ]);
+    // While running continuously, a one-shot exactly 60 s late is still on time (#24's contract);
+    // one millisecond more is overdue, and anything due while stopped is overdue at once.
+    const oneShot = (firedAt: number, runningSince: number) => {
+      const late = new Ledger(":memory:");
+      cleanups.push(() => late.close());
+      late.reminders.create({ title: "Late", dueAt: new Date(nine).toISOString() }, nine - HOUR);
+      return late.reminders.fireDue(firedAt, runningSince).map(({ overdue }) => overdue);
+    };
+    expect(oneShot(nine + 60_000, nine - HOUR)).toEqual([false]);
+    expect(oneShot(nine + 60_001, nine - HOUR)).toEqual([true]);
+    expect(oneShot(nine + 1, nine + 1)).toEqual([true]);
   });
 
   test("two daemons on one database settle a slot once", async () => {

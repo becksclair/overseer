@@ -3,8 +3,10 @@ import type { Database } from "bun:sqlite";
 export type ReminderTransaction = <T>(operation: () => T) => T;
 
 /**
- * A slot delivered at least this late while the daemon was running is missed and overdue. Cron
- * slots are at least a minute apart, so at most one slot is ever on time.
+ * Lateness allowed while the daemon is running. A one-shot is overdue only when more than this late.
+ * A recurring slot is missed when at least this late: cron slots are at least a minute apart, so
+ * the half-open window leaves at most one slot on time. Anything due while the daemon was stopped
+ * is overdue regardless.
  */
 export const REMINDER_OVERDUE_GRACE_MS = 60_000;
 const MAX_TITLE_LENGTH = 500;
@@ -566,10 +568,13 @@ export class ReminderStore {
   /**
    * Settles every due slot in one transaction, so each slot yields at most one item even across a
    * crash or a second daemon on the same file. A slot is missed when it came due before
-   * `runningSince` (the daemon was stopped) or is over the grace period late. Missed slots follow
+   * `runningSince` (the daemon was stopped) or is past the grace period (see
+   * `REMINDER_OVERDUE_GRACE_MS` for the two boundaries). Missed slots follow
    * the reminder's missed-run policy; a slot that is on time always fires once.
    */
   fireDue(now: number, runningSince: number): ReminderItem[] {
+    const lateOnce = (slot: number) =>
+      slot < runningSince || now - slot > REMINDER_OVERDUE_GRACE_MS;
     const missed = (slot: number) => slot < runningSince || now - slot >= REMINDER_OVERDUE_GRACE_MS;
     return this.#transaction(() => {
       const due = this.#database
@@ -639,7 +644,7 @@ export class ReminderStore {
           this.#database
             .query("UPDATE routines SET next_due_at = NULL WHERE routine_id = ?")
             .run(row.routine_id);
-          record(`once:${slot}`, slot, 1, false, { missedSlots: missed(slot) ? 1 : 0 });
+          record(`once:${slot}`, slot, 1, false, { missedSlots: lateOnce(slot) ? 1 : 0 });
           continue;
         }
         const slots = dueSlots(row.cron!, row.timezone, row.next_due_at!, now);
