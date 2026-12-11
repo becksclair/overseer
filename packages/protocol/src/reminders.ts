@@ -59,9 +59,17 @@ const reminderItemSchema = z.object({
   manual: z.literal(true).optional(),
 });
 
-/** `GET /v1/reminders`. */
+/**
+ * `GET /v1/reminders`. A reminder this client cannot read, such as a kind or policy added by a
+ * newer daemon, is left out instead of failing the response, so its items still show.
+ */
 export const reminderListResponseSchema = z.object({
-  reminders: z.array(scheduledReminderSchema),
+  reminders: z.array(z.unknown()).transform((entries) =>
+    entries.flatMap((entry) => {
+      const parsed = scheduledReminderSchema.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
+    }),
+  ),
   items: z.array(reminderItemSchema),
 });
 

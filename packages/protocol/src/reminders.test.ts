@@ -51,13 +51,18 @@ test("keeps recurring definitions, run state and missed-slot counts", () => {
       items: [coalesced, { ...item, missedSlots: 0 }],
     }),
   ).toEqual({ reminders: [recurring, once], items: [coalesced, { ...item, missedSlots: 0 }] });
-  for (const broken of [
+  // A reminder this client cannot read (malformed, or a kind or policy from a newer daemon) is
+  // left out, and the items alongside it still parse.
+  for (const unreadable of [
     { ...recurring, cron: undefined },
     { ...recurring, missedRunPolicy: "sometimes" },
     { ...recurring, kind: "weekly" },
     { ...once, runCount: -1 },
+    null,
   ])
-    expect(() => reminderListResponseSchema.parse({ reminders: [broken], items: [] })).toThrow();
+    expect<unknown>(
+      reminderListResponseSchema.parse({ reminders: [unreadable, once], items: [item] }),
+    ).toEqual({ reminders: [once], items: [item] });
   expect(() =>
     reminderListResponseSchema.parse({ reminders: [], items: [{ ...item, missedSlots: 1.5 }] }),
   ).toThrow();
