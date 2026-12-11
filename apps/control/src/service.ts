@@ -1,7 +1,7 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
-import { Ledger, SessionAuthorizationError, type EventDraft, type TaskDispatch } from "./ledger.ts";
+import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -139,6 +139,7 @@ export type ControlServiceOptions = {
   afterCommit?: (
     command: CommandEnvelope,
     result: ReturnType<Ledger["commitCommand"]>,
+    foregroundToolScope?: DaemonToolScope,
   ) => void | Promise<void>;
   onError?: (error: unknown) => void;
   launchProblemReport?: LaunchReport;
@@ -2377,6 +2378,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             return;
           }
+          let foregroundToolScope: DaemonToolScope | undefined;
+          if (command.type === "TaskSteer") {
+            if (data.epoch !== command.connectionEpoch) {
+              // An exact replay can receive its durable receipt across reconnects.
+              if (!ledger.commandResult(command))
+                throw new Error(
+                  `Stale connection epoch ${command.connectionEpoch} for this socket`,
+                );
+            } else if (command.taskId) {
+              foregroundToolScope = daemonToolScopeForDispatch(
+                command.sessionId,
+                { taskId: command.taskId, dispatchId: command.commandId },
+                socket,
+              );
+            }
+          }
           const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId);
           socket.send(
             JSON.stringify({
@@ -2387,8 +2404,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }),
           );
           if (options.afterCommit)
-            Promise.resolve(options.afterCommit(command, result)).catch((error) =>
-              options.onError?.(error),
+            Promise.resolve(options.afterCommit(command, result, foregroundToolScope)).catch(
+              (error) => options.onError?.(error),
             );
         } catch (error) {
           mark("message-rejected");
@@ -2426,26 +2443,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return bindDaemonTools(sessionId, dispatchId, trigger);
     },
     bindOperatorTools(
-      task: Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "connectionEpoch">,
+      expected: DaemonToolScope,
       trigger: DaemonToolTrigger,
-      admissionRecorded: Promise<void>,
-      isCurrentTask: () => boolean,
+      admissionAccepted: Promise<boolean>,
+      isCurrentRun: () => boolean,
     ): OperatorToolBinding | undefined {
-      const { sessionId, taskId, commandId, connectionEpoch } = task;
-      const dispatch = { taskId, dispatchId: commandId };
-      const expected = daemonToolScopeForDispatch(sessionId, dispatch);
-      if (!expected || expected.connectionEpoch !== connectionEpoch) return;
+      const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
-      const binding = bindDaemonTools(sessionId, commandId, trigger, expected);
+      const sameOwner = () => {
+        const current = daemonToolScopeForDispatch(sessionId, expected);
+        return current !== undefined && daemonToolScopeKey(current) === scopeKey;
+      };
+      if (!isCurrentRun() || !sameOwner()) return;
+      const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       return {
         tools: binding.tools,
         async invoke(name, args, { signal }) {
-          if (signal?.aborted || !isCurrentTask()) return denied;
-          const beforeAdmission = daemonToolScopeForDispatch(sessionId, dispatch);
-          if (!beforeAdmission || daemonToolScopeKey(beforeAdmission) !== scopeKey) return denied;
-          await admissionRecorded;
-          if (signal?.aborted || !isCurrentTask()) return denied;
+          if (signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
+          if (!(await admissionAccepted) || signal?.aborted || !isCurrentRun()) return denied;
           return binding.invoke(name, args);
         },
       };

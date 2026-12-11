@@ -7684,8 +7684,10 @@ function cancelTask(connectionEpoch: number) {
 
 test("the first operator tool call waits for its own foreground admission", async () => {
   const firstAdmission = Promise.withResolvers<void>();
+  const restAdmission = Promise.withResolvers<void>();
   const nextAdmission = Promise.withResolvers<void>();
   const firstBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
+  const restBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
   const nextBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
   let firstResult: Promise<unknown> | undefined;
   let firstSettled = false;
@@ -7696,6 +7698,9 @@ test("the first operator tool call waits for its own foreground admission", asyn
         void firstResult?.then(() => (firstSettled = true));
         firstBinding.resolve(context?.tools);
         await firstAdmission.promise;
+      } else if (action.commandId === "first-tool-task:rest") {
+        restBinding.resolve(context?.tools);
+        await restAdmission.promise;
       } else if (action.commandId === "next-tool-task") {
         nextBinding.resolve(context?.tools);
         await nextAdmission.promise;
@@ -7707,6 +7712,7 @@ test("the first operator tool call waits for its own foreground admission", asyn
   const runtime = await createOperatorRuntime({
     operators: managerFor(operator),
     authenticate: () => true,
+    judgeReply: async () => "partial",
   });
   const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
   const original = await Inbox.open(url, { "x-client-id": "first-tool-owner" });
@@ -7734,16 +7740,12 @@ test("the first operator tool call waits for its own foreground admission", asyn
       kind: "denied",
     });
 
-    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
-    const resumed = await replacement.type("session");
-    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    expect(await old.invoke("list_watch_rules", {}, toolCall)).toMatchObject({ kind: "denied" });
     operator.emit({
       kind: "assistant-text",
       eventId: "first-tool-reply",
       threadId: operator.target.threadId,
-      messageID: "final",
-      text: "Done.",
+      messageID: "partial",
+      text: "The first part is ready.",
       finalized: true,
     });
     operator.emit({
@@ -7751,9 +7753,38 @@ test("the first operator tool call waits for its own foreground admission", asyn
       eventId: "first-tool-complete",
       threadId: operator.target.threadId,
     });
+    expect(await restBinding.promise).toBeUndefined();
+    expect(runtime.ledger.taskDispatchForCommand(first.commandId)?.state).toBe("active");
+    expect(await old.invoke("list_watch_rules", {}, toolCall)).toMatchObject({ kind: "denied" });
+    restAdmission.resolve();
+    await until(() =>
+      operator.actions.some(({ commandId }) => commandId === "first-tool-task:rest"),
+    );
+    operator.emit({
+      kind: "assistant-text",
+      eventId: "rest-tool-reply",
+      threadId: operator.target.threadId,
+      messageID: "final",
+      text: "Done.",
+      finalized: true,
+    });
+    operator.emit({
+      kind: "completed",
+      eventId: "rest-tool-complete",
+      threadId: operator.target.threadId,
+    });
     await until(
       () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
     );
+
+    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const resumed = await replacement.type("session");
+    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
+    original.socket.send(
+      JSON.stringify(taskCommand(sessionId, resumed.connectionEpoch, "forged-task")),
+    );
+    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
+    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
 
     const next = {
       ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
@@ -7777,13 +7808,86 @@ test("the first operator tool call waits for its own foreground admission", asyn
     expect(await replacement.type("command")).toMatchObject({ duplicate: true });
     expect(operator.actions.map(({ commandId }) => commandId)).toEqual([
       first.commandId,
+      "first-tool-task:rest",
       next.commandId,
     ]);
   } finally {
     firstAdmission.resolve();
+    restAdmission.resolve();
     nextAdmission.resolve();
     original.socket.close();
     replacement.socket.close();
+    await runtime.close();
+  }
+});
+
+test("thread creation cannot transfer the submitting socket's tool authority", async () => {
+  const context = Promise.withResolvers<OperatorDispatchContext | undefined>();
+  class CapturingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
+      context.resolve(dispatchContext);
+      return super.dispatch(action);
+    }
+  }
+  const manager = new GatedCreateManager(new CapturingOperator());
+  manager.gate = Promise.withResolvers<void>();
+  const runtime = await createOperatorRuntime({ operators: manager, authenticate: () => true });
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const original = await Inbox.open(url, { "x-client-id": "submitting-owner" });
+  const replacement = await Inbox.open(url, { "x-client-id": "replacement-owner" });
+  const sessionId = "owner-during-tool-admission";
+  const session = { sessionId, provider: "openai", owner: "desktop" };
+  try {
+    original.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await original.type("session");
+    const command = taskCommand(sessionId, connectionEpoch, "slow-create-task");
+    original.socket.send(JSON.stringify(command));
+    await original.type("command");
+    await until(() => manager.creating === 1);
+
+    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const resumed = await replacement.type("session");
+    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
+    manager.gate.resolve();
+    expect(await context.promise).toBeUndefined();
+    await until(() => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "active");
+  } finally {
+    manager.gate.resolve();
+    original.socket.close();
+    replacement.socket.close();
+    await runtime.close();
+  }
+});
+
+test("another command's acceptance never releases foreground tool authority", async () => {
+  const callback = Promise.withResolvers<unknown>();
+  class WrongReceiptOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      callback.resolve(
+        context?.tools?.invoke("list_watch_rules", {}, { toolCallId: "early-call" }),
+      );
+      await super.dispatch(action);
+      return { kind: "accepted" as const, commandId: "unrelated-command" };
+    }
+  }
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new WrongReceiptOperator()),
+    authenticate: () => true,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  try {
+    const sessionId = "wrong-tool-receipt";
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    const command = taskCommand(sessionId, connectionEpoch, "tool-receipt-expected");
+    inbox.socket.send(JSON.stringify(command));
+    await inbox.type("command");
+    expect(await callback.promise).toMatchObject({ kind: "denied" });
+    expect(runtime.ledger.taskDispatchForCommand(command.commandId)?.state).toBe("indeterminate");
+  } finally {
+    inbox.socket.close();
     await runtime.close();
   }
 });
