@@ -27,6 +27,7 @@
     "codex:phone-wrapper": "bun run scripts/phone-operator-wrapper.ts",
     "codex:lookup-wrapper": "bun run scripts/codex-lookup-wrapper.ts",
     "spike:control-security": "bun run spikes/control-security.ts",
+    "spike:pi-transport": "bun run spikes/minimal-harness/src/gate-05-transport.ts",
     "wear:build": "bun run android:sync && mise exec -- apps/android/android/gradlew -p apps/android/android :app:assembleDebug :wear:assembleDebug --console=plain",
     "android:sync": "bun run --cwd apps/android sync",
     "android:build": "bun run --cwd apps/android build:android",

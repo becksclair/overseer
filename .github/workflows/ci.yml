@@ -60,6 +60,14 @@ jobs:
       - run: bun run smoke:offline-startup
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
 
+      # The Pi spike keeps its own lockfile; Pi stays out of the root workspace until the brain.
+      - name: Pi transport preflight (compiled, local mock)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          bun install --frozen-lockfile --cwd spikes/minimal-harness
+          bunx tsc -p spikes/minimal-harness/tsconfig.json --noEmit
+          bun run spike:pi-transport
+
       - name: Unmount test tmpfs
         if: ${{ always() && steps.test-tmpfs.outcome == 'success' }}
         run: sudo umount "${RUNNER_TEMP}/overseer-tests"

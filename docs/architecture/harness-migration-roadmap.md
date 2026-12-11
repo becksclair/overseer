@@ -146,6 +146,8 @@ Before building `@overseer/brain-operator` on top of Pi `1.6.0`, resolve all thr
 
 The first opt-in trial uses the proven SSE route. Enable WebSocket after the compiled upgrade, reuse, recovery and teardown checks pass.
 
+**Status (2026-12-11):** The deterministic compiled gate passes, and no Pi patch is needed. The upgrade header already reaches the wire. Unref'ing the idle timer would not stop an idle socket from holding the process open. Teardown and bounded SSE recovery live in the wrapper. CI runs `bun run spike:pi-transport` on Linux. The live WebSocket turn is still unverified. See [Pi transport preflight](../spikes/pi-transport-preflight-2026-12-11.md).
+
 ### Parallel Track A — Brain Runtime & Routing (`@overseer/brain-operator`)
 
 1. Wrap pinned `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` inside `@overseer/brain-operator` implementing `@overseer/operator-contract`.
