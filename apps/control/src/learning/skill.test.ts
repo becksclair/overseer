@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listSkills, readSkill, writeSkill } from "./operator-learning-skill.ts";
+import { listSkills, readSkill, writeSkill } from "./skill.ts";
 
 const directories: string[] = [];
 
@@ -143,7 +143,7 @@ test("two writer processes that read the same digest produce exactly one write",
         const child = Bun.spawn(
           [
             process.execPath,
-            join(import.meta.dir, "operator-learning-skill.ts"),
+            join(import.meta.dir, "../../../../scripts/operator-learning-skill.ts"),
             "write",
             name,
             file,

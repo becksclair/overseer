@@ -1,76 +1,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
+import { T3McpError } from "@overseer/t3-operator";
 import {
   acknowledge,
   markReviewed,
   nextEvidence,
   openHistory,
   writeLearnedSkill,
-} from "./operator-learning-history.ts";
-import { readSkill, sha256, writeSkill } from "./operator-learning-skill.ts";
+} from "./history.ts";
+import { readSkill, sha256, writeSkill } from "./skill.ts";
+import { cleanup, databases, fixture, learnedSkill, project, recordStep } from "./test-fixture.ts";
 
-const directories: string[] = [];
-const databases: Database[] = [];
-
-afterEach(() => {
-  for (const db of databases.splice(0)) db.close();
-  for (const directory of directories.splice(0))
-    rmSync(directory, { recursive: true, force: true });
-});
-
-function fixture() {
-  const base = mkdtempSync(join(tmpdir(), "overseer-learn-"));
-  directories.push(base);
-  const file = join(base, "ledger.sqlite");
-  const ledger = new Database(file, { create: true });
-  databases.push(ledger);
-  ledger.exec(`
-    CREATE TABLE operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent);
-    CREATE TABLE session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json);
-    CREATE TABLE task_dispatches(command_id, session_id, task_id, instruction, transcript_tail_json);
-    CREATE TABLE delegation_steers(session_id, task_id, state, instruction);
-    CREATE TABLE command_receipts(command_id, command_type, envelope_json);
-    CREATE TABLE deletion_operation_sessions(session_id);
-    INSERT INTO operator_thread_bindings VALUES ('session','thread','project',0,'active','t3');
-  `);
-  const stateFile = join(base, "reviewed.sqlite");
-  const db = openHistory(file, stateFile);
-  databases.push(db);
-  function add(
-    sequence: number,
-    session = "session",
-    status: "completed" | "failed" = "completed",
-  ) {
-    const ref = `t3:run-${sequence}:${status}:${status}`;
-    const command = `command-${sequence}`;
-    ledger
-      .query("INSERT INTO task_dispatches VALUES (?, ?, ?, ?, 'private voice transcript')")
-      .run(command, session, command, `request ${sequence}`);
-    ledger
-      .query("INSERT INTO command_receipts VALUES (?, 'TaskSteer', ?)")
-      .run(command, JSON.stringify({ source: "desktop", ingestionPolicy: "eligible" }));
-    ledger.query("INSERT INTO session_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-      ref,
-      session,
-      status === "completed" ? "TaskCompleted" : "TaskFailed",
-      new Date().toISOString(),
-      sequence,
-      command,
-      JSON.stringify({
-        source: "operator",
-        ingestionPolicy: "eligible",
-        taskId: command,
-        payload: { summary: `outcome ${sequence}` },
-      }),
-    );
-    return ref;
-  }
-  return { db, ledger, file, stateFile, add };
-}
+afterEach(cleanup);
 
 const thread = { threadId: "thread", projectId: "project", archived: false, parentThreadId: null };
 const item = {
@@ -342,29 +284,6 @@ test("skips work acknowledged by another reviewer during pagination but can use 
   expect(packet?.previous?.sourceRef).toBe(first);
 });
 
-function recordStep(
-  ledger: Database,
-  sequence: number,
-  eventId: string,
-  payload: Record<string, unknown>,
-  options: { command?: string; type?: string; policy?: string } = {},
-) {
-  const command = options.command ?? "command-9";
-  ledger.query("INSERT INTO session_events VALUES (?, 'session', ?, ?, ?, ?, ?)").run(
-    eventId,
-    options.type ?? "TaskProgress",
-    new Date().toISOString(),
-    sequence,
-    command,
-    JSON.stringify({
-      source: "operator",
-      ingestionPolicy: options.policy ?? "eligible",
-      taskId: command,
-      payload: { message: "step", ...payload },
-    }),
-  );
-}
-
 test("local mode reads typed steps and their real status from the ledger without T3", async () => {
   const { db, add, ledger } = fixture();
   const ref = add(9);
@@ -450,15 +369,6 @@ test("local mode skips to a describable task and marks an undescribable earlier 
   expect(packet?.previous).toBeUndefined();
   expect(packet?.previousPending).toBe(true);
 });
-
-const learnedSkill = (step: string) =>
-  `---\nname: retry-playback\ndescription: Use when playback fails.\nmetadata:\n  author: kate-learning\n---\n\n1. ${step}\n`;
-
-function project() {
-  const workspace = mkdtempSync(join(tmpdir(), "overseer-learn-project-"));
-  directories.push(workspace);
-  return workspace;
-}
 
 test("a learned-skill write acknowledges its record only once the skill holds it", async () => {
   const { db, add } = fixture();
