@@ -403,16 +403,34 @@ describe("brain operator", () => {
     expect(run.at(-1)?.kind).toBe("completed");
   });
 
-  test("managers reusing a thread ID clean up only their own Pi session", async () => {
-    const first = await setup();
-    const second = await setup();
-    expect(second.operator.target).toEqual(first.operator.target);
+  test("managers reusing a thread ID stream and clean up under their own Pi session", async () => {
+    const a = await setup();
+    const b = await setup();
+    expect(b.operator.target).toEqual(a.operator.target);
+    const turn = async (side: typeof a, text: string, commandId: string) => {
+      const events = await subscribe(side.operator);
+      await side.operator.dispatch({ kind: "prompt", text, commandId });
+      expect(texts(await untilTerminal(events))).toEqual([`Echo: ${text}`]);
+      return side.fixture.requests.at(-1)?.promptCacheKey;
+    };
+    const keyA = await turn(a, "from a", "a1");
+    const keyB = await turn(b, "from b", "b1");
+    expect(keyA).toBeString();
+    expect(keyB).toBeString();
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(a.operator.target.threadId);
+
     const cleaned: Array<string | undefined> = [];
     cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
-    await first.manager.discard(first.operator);
-    await second.manager.discard(second.operator);
-    expect(cleaned).toHaveLength(2);
-    expect(cleaned[0]).not.toBe(cleaned[1]);
+    a.manager.settleWhenIdle(a.operator.target);
+    await a.manager.discard(a.operator);
+    expect(cleaned).toEqual([keyA, keyA]);
+
+    // B keeps its session: settling it releases only its own key, and it streams on the same one.
+    expect(await turn(b, "b again", "b2")).toBe(keyB);
+    b.manager.settleWhenIdle(b.operator.target);
+    expect(await turn(b, "after settle", "b3")).toBe(keyB);
+    expect(cleaned).toEqual([keyA, keyA, keyB]);
   });
 
   test("closing a thread ends its event streams and rejects later actions", async () => {

@@ -8,7 +8,13 @@ import { join } from "node:path";
 
 type Item = Record<string, unknown>;
 
-export type FixtureRequest = { lastUserText: string; inputItems: number; userTexts: string[] };
+export type FixtureRequest = {
+  lastUserText: string;
+  inputItems: number;
+  userTexts: string[];
+  /** Pi's per-session key, as sent on the wire. */
+  promptCacheKey: string | undefined;
+};
 
 export function startCodexSseFixture() {
   const requests: FixtureRequest[] = [];
@@ -35,13 +41,14 @@ export function startCodexSseFixture() {
         new TextDecoder().decode(
           req.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(raw) : raw,
         ),
-      ) as { input?: Item[] };
+      ) as { input?: Item[]; prompt_cache_key?: string };
       const input = body.input ?? [];
       const lastUserText = lastUser(input);
       requests.push({
         lastUserText,
         inputItems: input.length,
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
+        promptCacheKey: body.prompt_cache_key,
       });
       started.shift()?.();
       // "(no reply)" ends the response without any output text.
