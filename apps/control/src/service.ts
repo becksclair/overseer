@@ -14,7 +14,7 @@ import type {
 import type { ServerWebSocket } from "bun";
 import { PhoneActions } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
-import { ReminderClock } from "./reminders.ts";
+import { ReminderClock, ReminderConflictError, ReminderNotFoundError } from "./reminders.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -1227,18 +1227,52 @@ export function createControlService(options: ControlServiceOptions = {}) {
               string,
               unknown
             >;
-            if (typeof body.title !== "string" || typeof body.dueAt !== "string")
-              throw new Error("title and dueAt are required");
+            if (typeof body.title !== "string") throw new Error("title is required");
             const { reminder, created } = reminders.create({
               title: body.title,
-              dueAt: body.dueAt,
+              ...(typeof body.dueAt === "string" ? { dueAt: body.dueAt } : {}),
+              ...(typeof body.cron === "string" ? { cron: body.cron } : {}),
               ...(typeof body.timezone === "string" ? { timezone: body.timezone } : {}),
+              ...(typeof body.missedRunPolicy === "string"
+                ? { missedRunPolicy: body.missedRunPolicy }
+                : {}),
               ...(typeof body.clientRequestId === "string"
                 ? { clientRequestId: body.clientRequestId }
                 : {}),
             });
             return json({ reminder }, created ? 201 : 200);
           } catch (error) {
+            return errorResponse(
+              "invalid_request",
+              safeMessage(error),
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+        }
+        if (reminderMatch?.[1] && request.method === "PATCH") {
+          try {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
+              throw new Error("revision is required");
+            const field = (name: string) =>
+              typeof body[name] === "string" ? { [name]: body[name] as string } : {};
+            return json({
+              reminder: reminders.update(reminderMatch[1], {
+                revision: body.revision,
+                ...field("title"),
+                ...field("cron"),
+                ...field("timezone"),
+                ...field("missedRunPolicy"),
+              }),
+            });
+          } catch (error) {
+            if (error instanceof ReminderNotFoundError)
+              return errorResponse("not_found", error.message, 404);
+            if (error instanceof ReminderConflictError)
+              return errorResponse("conflict", error.message, 409);
             return errorResponse(
               "invalid_request",
               safeMessage(error),

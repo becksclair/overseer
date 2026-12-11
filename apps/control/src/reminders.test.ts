@@ -4,7 +4,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "./ledger.ts";
-import { ReminderClock, type ReminderItem } from "./reminders.ts";
+import {
+  MAX_COUNTED_SLOTS,
+  ReminderClock,
+  ReminderConflictError,
+  ReminderNotFoundError,
+  type ReminderItem,
+} from "./reminders.ts";
 import { createControlService } from "./service.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -29,6 +35,26 @@ function call(base: string, token: string, route: string, init: RequestInit = {}
   });
 }
 const T0 = Date.parse("2026-12-11T09:00:00.000Z");
+
+/** Rewinds a fresh ledger's reminder tables to schema 35 with pending, delivered and acked rows. */
+function seedSchema35(ledger: Ledger) {
+  ledger.database.exec(`
+    DROP TABLE reminder_items; DROP TABLE routine_runs; DROP TABLE routines;
+    PRAGMA user_version = 33;
+  `);
+  ledger.reminders.migrate();
+  ledger.database.exec(`
+    INSERT INTO routines VALUES
+      ('pending', 'once', 'Pending', 'Europe/Oslo', ${T0 + HOUR}, ${T0 + HOUR}, 'req-1', ${T0}),
+      ('fired', 'once', 'Fired', 'Europe/Oslo', ${T0 - HOUR}, NULL, NULL, ${T0 - 2 * HOUR}),
+      ('acked', 'once', 'Acked', 'Europe/Oslo', ${T0}, NULL, NULL, ${T0 - 2 * HOUR});
+    INSERT INTO routine_runs VALUES
+      ('run-fired', 'fired', 'once:${T0 - HOUR}', ${T0 - HOUR}, 'completed', ${T0}, ${T0}),
+      ('run-acked', 'acked', 'once:${T0}', ${T0}, 'completed', ${T0}, ${T0});
+    INSERT INTO reminder_items VALUES ('run-fired', ${T0}, 1, NULL), ('run-acked', ${T0}, 0, ${T0});
+    PRAGMA user_version = 35;
+  `);
+}
 
 describe("one-shot reminders", () => {
   test("a reminder due while the daemon was stopped is delivered once on restart as overdue", async () => {
@@ -57,6 +83,7 @@ describe("one-shot reminders", () => {
         timezone: "Europe/Oslo",
         firedAt: "2026-12-11T12:00:00.000Z",
         overdue: true,
+        missedSlots: 1,
       },
     ]);
     expect(clock.list()).toEqual({ reminders: [], items: fired });
@@ -130,21 +157,99 @@ describe("one-shot reminders", () => {
     expect(ledger.reminders.scheduled()).toHaveLength(1);
   });
 
-  test("an old schema upgrades to the reminder tables", async () => {
+  test("a populated schema 35 ledger upgrades to recurring reminders", async () => {
     const path = await ledgerPath();
     let ledger = new Ledger(path);
-    ledger.database.exec(`
-      DROP TABLE reminder_items; DROP TABLE routine_runs; DROP TABLE routines;
-      PRAGMA user_version = 33;
-    `);
+    seedSchema35(ledger);
     ledger.close();
+
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 35 });
-    ledger.reminders.create({ title: "Upgraded", dueAt: new Date(T0 + 1).toISOString() }, T0);
-    expect(ledger.reminders.fireDue(T0 + 1, T0)).toHaveLength(1);
+    ).toEqual({ user_version: 36 });
+    expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    expect(ledger.reminders.scheduled()).toEqual([
+      {
+        id: "pending",
+        kind: "once",
+        title: "Pending",
+        dueAt: new Date(T0 + HOUR).toISOString(),
+        timezone: "Europe/Oslo",
+        createdAt: new Date(T0).toISOString(),
+        revision: 1,
+        runCount: 0,
+      },
+    ]);
+    expect(ledger.reminders.unacknowledged()).toEqual([
+      {
+        id: "run-fired",
+        reminderId: "fired",
+        title: "Fired",
+        dueAt: new Date(T0 - HOUR).toISOString(),
+        timezone: "Europe/Oslo",
+        firedAt: new Date(T0).toISOString(),
+        overdue: true,
+        missedSlots: 1,
+      },
+    ]);
+    expect(
+      ledger.database
+        .query(
+          `SELECT r.routine_id, r.run_count, r.last_fired_at, i.acknowledged_at, i.missed_slots
+             FROM routines r
+             LEFT JOIN routine_runs u ON u.routine_id = r.routine_id
+             LEFT JOIN reminder_items i ON i.run_id = u.run_id
+            ORDER BY r.routine_id`,
+        )
+        .all(),
+    ).toEqual([
+      {
+        routine_id: "acked",
+        run_count: 1,
+        last_fired_at: T0,
+        acknowledged_at: T0,
+        missed_slots: 0,
+      },
+      {
+        routine_id: "fired",
+        run_count: 1,
+        last_fired_at: T0,
+        acknowledged_at: null,
+        missed_slots: 1,
+      },
+      {
+        routine_id: "pending",
+        run_count: 0,
+        last_fired_at: null,
+        acknowledged_at: null,
+        missed_slots: null,
+      },
+    ]);
+    expect(
+      ledger.reminders.create(
+        { title: "Pending", dueAt: "2030-01-01T00:00:00Z", clientRequestId: "req-1" },
+        T0,
+      ).created,
+    ).toBe(false);
+    expect(ledger.reminders.fireDue(T0 + HOUR, T0)).toHaveLength(1);
+  });
+
+  test("a failed schema 36 rebuild rolls back and restores foreign key enforcement", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    seedSchema35(ledger);
+    const before = ledger.database.query("SELECT * FROM reminder_items").all();
+    ledger.database.exec("CREATE TABLE routines_v36 (blocker INTEGER)");
+    expect(() => ledger.reminders.migrateRecurring()).toThrow("routines_v36");
+    expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 35 });
+    expect(ledger.database.query("SELECT * FROM reminder_items").all()).toEqual(before);
+
+    ledger.database.exec("DROP TABLE routines_v36");
+    ledger.reminders.migrateRecurring();
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
+    expect(ledger.reminders.unacknowledged()).toHaveLength(1);
   });
 
   test("the running clock fires a reminder at its due time", async () => {
@@ -260,5 +365,342 @@ describe("one-shot reminders", () => {
     expect((await call(base, DESKTOP, ack, { method: "POST" })).status).toBe(204);
     const unknown = `/v1/reminder-items/${crypto.randomUUID()}/ack`;
     expect((await call(base, DESKTOP, unknown, { method: "POST" })).status).toBe(404);
+  });
+});
+
+const MADRID = "Europe/Madrid";
+/** 09:00 in Madrid (UTC+1 in December) on the given December 2026 day. */
+const nineInMadrid = (day: number) => Date.UTC(2026, 11, day, 8);
+
+/** Fires a New York daily reminder on time for `slots` slots and returns their due times. */
+function fireEach(cron: string, from: number, slots: number) {
+  const ledger = new Ledger(":memory:");
+  cleanups.push(() => ledger.close());
+  const { reminder } = ledger.reminders.create(
+    { title: cron, cron, timezone: "America/New_York" },
+    from,
+  );
+  const fired: string[] = [];
+  for (let index = 0; index < slots; index += 1) {
+    const due = Date.parse(
+      ledger.reminders.scheduled().find(({ id }) => id === reminder.id)!.dueAt,
+    );
+    const [item] = ledger.reminders.fireDue(due, from);
+    expect(item).toMatchObject({ overdue: false, missedSlots: 0 });
+    fired.push(item!.dueAt);
+  }
+  return fired;
+}
+
+function createPolicies(ledger: Ledger, cron: string, now: number, timezone = MADRID) {
+  const create = (missedRunPolicy: "coalesce" | "run_once" | "skip") =>
+    ledger.reminders.create({ title: missedRunPolicy, cron, timezone, missedRunPolicy }, now)
+      .reminder.id;
+  return { coalesce: create("coalesce"), run_once: create("run_once"), skip: create("skip") };
+}
+
+/** Each policy's runs as "key state slot_count", oldest first. */
+function runs(ledger: Ledger, ids: ReturnType<typeof createPolicies>) {
+  const of = (id: string) =>
+    ledger.database
+      .query<{ run: string }, [string]>(
+        `SELECT occurrence_key || ' ' || state || ' ' || slot_count AS run FROM routine_runs
+          WHERE routine_id = ? ORDER BY due_at, occurrence_key`,
+      )
+      .all(id)
+      .map(({ run }) => run);
+  return { coalesce: of(ids.coalesce), run_once: of(ids.run_once), skip: of(ids.skip) };
+}
+
+describe("recurring reminders", () => {
+  test("daily slots across both DST transitions fire once each at the right instant", () => {
+    // 02:30 does not exist on 8 March: it fires at 03:30 EDT, then 02:30 EDT again.
+    expect(fireEach("30 2 * * *", Date.parse("2026-03-07T12:00:00Z"), 3)).toEqual([
+      "2026-03-08T07:30:00.000Z",
+      "2026-03-09T06:30:00.000Z",
+      "2026-03-10T06:30:00.000Z",
+    ]);
+    // 01:30 happens twice on 1 November: it fires once, at the first (EDT) instance.
+    expect(fireEach("30 1 * * *", Date.parse("2026-10-31T12:00:00Z"), 3)).toEqual([
+      "2026-11-01T05:30:00.000Z",
+      "2026-11-02T06:30:00.000Z",
+      "2026-11-03T06:30:00.000Z",
+    ]);
+  });
+
+  test("three slots missed while stopped are settled by each policy on restart", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const ids = createPolicies(ledger, "0 9 * * *", nineInMadrid(13) + HOUR);
+    ledger.close();
+
+    // Stopped Monday 08:00 to Wednesday 10:00 Madrid time: Mon, Tue and Wed 09:00 were missed.
+    ledger = new Ledger(path);
+    const wednesday = nineInMadrid(16) + HOUR;
+    const clock = new ReminderClock(ledger.reminders, { now: () => wednesday });
+    clock.start();
+    clock.stop();
+    const { reminders, items } = clock.list();
+    const at = (day: number) => new Date(nineInMadrid(day)).toISOString();
+    expect(
+      items.map(({ reminderId, dueAt, overdue, missedSlots }) => ({
+        reminderId,
+        dueAt,
+        overdue,
+        missedSlots,
+      })),
+    ).toEqual([
+      { reminderId: ids.coalesce, dueAt: at(14), overdue: true, missedSlots: 3 },
+      { reminderId: ids.run_once, dueAt: at(16), overdue: true, missedSlots: 1 },
+    ]);
+    expect(runs(ledger, ids)).toEqual({
+      coalesce: [`coalesce:${nineInMadrid(14)} completed 3`],
+      run_once: [`skip:${nineInMadrid(14)} skipped 2`, `slot:${nineInMadrid(16)} completed 1`],
+      skip: [`skip:${nineInMadrid(14)} skipped 3`],
+    });
+    expect(
+      reminders
+        .map(({ id, dueAt, runCount }) => ({ id, dueAt, runCount }))
+        .toSorted((left, right) => left.id.localeCompare(right.id)),
+    ).toEqual(
+      [
+        { id: ids.coalesce, dueAt: at(17), runCount: 1 },
+        { id: ids.run_once, dueAt: at(17), runCount: 1 },
+        { id: ids.skip, dueAt: at(17), runCount: 0 },
+      ].toSorted((left, right) => left.id.localeCompare(right.id)),
+    );
+    ledger.close();
+
+    // Restarting again does not settle the same slots twice.
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.reminders.fireDue(wednesday + 1000, wednesday + 1000)).toEqual([]);
+    expect(ledger.reminders.unacknowledged()).toEqual(items);
+  });
+
+  test("a slot that is on time fires once beside a missed backlog under every policy", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const ids = createPolicies(ledger, "0 9 * * *", nineInMadrid(13) + HOUR);
+    // Started at 08:59:30 on Wednesday after missing Monday and Tuesday; Wednesday is on time.
+    const started = nineInMadrid(16) - 30_000;
+    const items = ledger.reminders.fireDue(nineInMadrid(16) + 5_000, started);
+    const at = (day: number) => new Date(nineInMadrid(day)).toISOString();
+    expect(
+      items
+        .map(({ reminderId, dueAt, missedSlots }) => `${reminderId} ${dueAt} ${missedSlots}`)
+        .toSorted(),
+    ).toEqual(
+      [
+        `${ids.coalesce} ${at(14)} 2`,
+        `${ids.coalesce} ${at(16)} 0`,
+        `${ids.run_once} ${at(15)} 1`,
+        `${ids.run_once} ${at(16)} 0`,
+        `${ids.skip} ${at(16)} 0`,
+      ].toSorted(),
+    );
+    expect(
+      items.filter(({ missedSlots }) => missedSlots === 0).every(({ overdue }) => !overdue),
+    ).toBe(true);
+    expect(runs(ledger, ids)).toEqual({
+      coalesce: [
+        `coalesce:${nineInMadrid(14)} completed 2`,
+        `slot:${nineInMadrid(16)} completed 1`,
+      ],
+      run_once: [
+        `skip:${nineInMadrid(14)} skipped 1`,
+        `slot:${nineInMadrid(15)} completed 1`,
+        `slot:${nineInMadrid(16)} completed 1`,
+      ],
+      skip: [`skip:${nineInMadrid(14)} skipped 2`, `slot:${nineInMadrid(16)} completed 1`],
+    });
+  });
+
+  test("two daemons on one database settle a slot once", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    const second = new Ledger(path);
+    cleanups.push(() => {
+      first.close();
+      second.close();
+    });
+    first.reminders.create(
+      { title: "Daily", cron: "0 9 * * *", timezone: MADRID },
+      nineInMadrid(13),
+    );
+    const due = nineInMadrid(14);
+    const fired = first.reminders.fireDue(due, due - HOUR);
+    expect(fired).toHaveLength(1);
+    expect(second.reminders.fireDue(due + 1000, due - HOUR)).toEqual([]);
+    expect(second.reminders.unacknowledged()).toEqual(fired);
+    expect(() =>
+      second.database
+        .query(
+          `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+           SELECT 'duplicate', routine_id, occurrence_key, due_at, 'claimed', 0 FROM routine_runs`,
+        )
+        .run(),
+    ).toThrow("UNIQUE");
+  });
+
+  test("an outage past the counting bound reports a lower bound and catches up once", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const ids = createPolicies(ledger, "* * * * *", T0, "UTC");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    const later = T0 + 2000 * 60_000 + 30_000;
+    const latest = new Date(later - 30_000).toISOString();
+    const items = ledger.reminders.fireDue(later, later);
+    expect(
+      items.map(({ reminderId, dueAt, missedSlots, missedSlotsLowerBound }) => ({
+        reminderId,
+        dueAt,
+        missedSlots,
+        missedSlotsLowerBound,
+      })),
+    ).toEqual([
+      {
+        reminderId: ids.coalesce,
+        dueAt: new Date(T0 + 60_000).toISOString(),
+        missedSlots: MAX_COUNTED_SLOTS,
+        missedSlotsLowerBound: true,
+      },
+      { reminderId: ids.run_once, dueAt: latest, missedSlots: 1, missedSlotsLowerBound: undefined },
+    ]);
+    expect(runs(ledger, ids)).toEqual({
+      coalesce: [`coalesce:${T0 + 60_000} completed ${MAX_COUNTED_SLOTS}`],
+      run_once: [
+        `skip:${T0 + 60_000} skipped ${MAX_COUNTED_SLOTS - 1}`,
+        `slot:${later - 30_000} completed 1`,
+      ],
+      skip: [`skip:${T0 + 60_000} skipped ${MAX_COUNTED_SLOTS}`],
+    });
+    for (const reminder of ledger.reminders.scheduled())
+      expect(reminder.dueAt).toBe(new Date(later + 30_000).toISOString());
+    ledger.close();
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.reminders.fireDue(later + 1000, later + 1000)).toEqual([]);
+  });
+
+  test("edits keep run state unless the schedule changes, and stale or deleted edits fail", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const { reminder } = ledger.reminders.create(
+      { title: "Daily", cron: "0 9 * * *", timezone: MADRID },
+      nineInMadrid(13),
+    );
+    ledger.reminders.fireDue(nineInMadrid(14), nineInMadrid(13));
+    const fired = ledger.reminders.scheduled()[0]!;
+    expect(fired).toMatchObject({
+      revision: 1,
+      runCount: 1,
+      dueAt: new Date(nineInMadrid(15)).toISOString(),
+    });
+
+    // Tuesday 09:00 is due but not yet fired; renaming must not skip it.
+    const renamed = ledger.reminders.update(
+      reminder.id,
+      { revision: 1, title: "Stand-up", missedRunPolicy: "skip" },
+      nineInMadrid(15) + HOUR,
+    );
+    expect(renamed).toEqual({ ...fired, title: "Stand-up", missedRunPolicy: "skip", revision: 2 });
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 1, title: "Stale" }, nineInMadrid(14)),
+    ).toThrow(ReminderConflictError);
+
+    const moved = ledger.reminders.update(
+      reminder.id,
+      { revision: 2, cron: "30 17 * * *" },
+      nineInMadrid(15) + HOUR,
+    );
+    expect(moved).toMatchObject({
+      cron: "30 17 * * *",
+      dueAt: "2026-12-15T16:30:00.000Z",
+      runCount: 1,
+      revision: 3,
+    });
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 3, cron: "0 0 30 2 *" }, nineInMadrid(14)),
+    ).toThrow("cron never fires");
+    expect(() =>
+      ledger.reminders.create({ title: "Bad", cron: "every day", timezone: MADRID }, T0),
+    ).toThrow("cron is invalid");
+    expect(() =>
+      ledger.reminders.create(
+        { title: "Both", cron: "0 9 * * *", dueAt: "2030-01-01T00:00:00Z" },
+        T0,
+      ),
+    ).toThrow("exactly one");
+
+    expect(ledger.reminders.cancel(reminder.id)).toBe(true);
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 3, title: "Back" }, nineInMadrid(14)),
+    ).toThrow(ReminderNotFoundError);
+    expect(ledger.reminders.scheduled()).toEqual([]);
+    // The delivered item keeps what it showed through the rename and the deletion.
+    const [item] = ledger.reminders.unacknowledged();
+    expect(item).toMatchObject({ reminderId: reminder.id, title: "Daily", timezone: MADRID });
+    expect(ledger.reminders.acknowledge(item!.id, nineInMadrid(16))).toBe(true);
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
+  });
+
+  test("cancelling releases request IDs: one-shots are removed, recurring ones stop", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const once = { title: "Once", dueAt: new Date(T0 + HOUR).toISOString(), clientRequestId: "a" };
+    const daily = { title: "Daily", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "b" };
+    const first = ledger.reminders.create(once, T0).reminder.id;
+    const second = ledger.reminders.create(daily, T0).reminder.id;
+    expect(ledger.reminders.cancel(first)).toBe(true);
+    expect(ledger.reminders.cancel(second)).toBe(true);
+    expect(ledger.reminders.cancel(second)).toBe(false);
+    expect(ledger.database.query("SELECT routine_id FROM routines").all()).toEqual([
+      { routine_id: second },
+    ]);
+    expect(ledger.reminders.create(once, T0).created).toBe(true);
+    expect(ledger.reminders.create(daily, T0).created).toBe(true);
+  });
+
+  test("the daemon API creates, edits and deletes a recurring reminder", async () => {
+    const service = createControlService({
+      ledgerPath: await ledgerPath(),
+      authenticate: (request) =>
+        request.headers.get("authorization") === `Bearer ${DESKTOP}` ? { kind: "admin" } : false,
+    });
+    cleanups.push(() => service.close());
+    const base = `http://127.0.0.1:${service.server.port}`;
+    const created = await call(base, DESKTOP, "/v1/reminders", {
+      method: "POST",
+      body: JSON.stringify({ title: "Stand-up", cron: "0 9 * * 1-5", timezone: MADRID }),
+    });
+    expect(created.status).toBe(201);
+    const { reminder } = (await created.json()) as { reminder: { id: string; revision: number } };
+    expect(reminder).toMatchObject({
+      kind: "recurring",
+      cron: "0 9 * * 1-5",
+      missedRunPolicy: "coalesce",
+      revision: 1,
+      runCount: 0,
+    });
+    const route = `/v1/reminders/${reminder.id}`;
+    const patch = (body: unknown) =>
+      call(base, DESKTOP, route, { method: "PATCH", body: JSON.stringify(body) });
+    const edited = await patch({ revision: 1, missedRunPolicy: "run_once" });
+    expect(edited.status).toBe(200);
+    expect(await edited.json()).toMatchObject({
+      reminder: { missedRunPolicy: "run_once", revision: 2 },
+    });
+    expect((await patch({ revision: 1, title: "Stale" })).status).toBe(409);
+    expect((await patch({ revision: 2, missedRunPolicy: "sometimes" })).status).toBe(400);
+    expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(204);
+    expect((await patch({ revision: 2, title: "Gone" })).status).toBe(404);
+    expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
+      reminders: [],
+      items: [],
+    });
   });
 });
