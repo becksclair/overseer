@@ -14,6 +14,9 @@ import {
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
+import { LEARNING_EXECUTOR, learningExecutor } from "./learning-executor.ts";
+import { learningRoutineTools } from "./learning/routine-tools.ts";
+import { currentOwner } from "./routine-transcripts.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -30,6 +33,7 @@ import {
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
@@ -181,11 +185,13 @@ async function startDaemon(
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
+  const operatorWorkspace =
+    process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({
     credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
     origin: process.env.OVERSEER_T3_ORIGIN,
     projectId: process.env.OVERSEER_T3_PROJECT_ID,
-    workspaceRoot: process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator"),
+    workspaceRoot: operatorWorkspace,
     onError: (error) =>
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
@@ -207,7 +213,28 @@ async function startDaemon(
   // T3 stays the default. New generations are pinned to the selected driver; the brain runs only
   // when the daemon also has its credential.
   ledger.operatorDriver = operatorDriver;
-  const brain = brainFromEnvironment(process.env, ledger.brainTranscripts.transcripts);
+  const brain = brainFromEnvironment(
+    process.env,
+    ledger.brainTranscripts.transcripts,
+    ledger.routineTranscripts.transcripts,
+  );
+  // Scheduled learning reviews run on the brain, but only for a routine created with the learning
+  // executor; none is created here.
+  const routineOwner = currentOwner();
+  const learning = learningExecutor({
+    brain: brain.manager,
+    model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    tools: learningRoutineTools({
+      ledgerPath,
+      statePath:
+        process.env.OVERSEER_LEARNING_STATE ??
+        join(operatorWorkspace, ".overseer-learning", "reviewed.sqlite"),
+      workspace: operatorWorkspace,
+    }),
+    database: ledger.database,
+    transcripts: ledger.routineTranscripts,
+    owner: routineOwner,
+  });
   const operators = new OperatorDrivers(t3Operators, brain, (voiceSessionId, threadGeneration) =>
     ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
   );
@@ -347,6 +374,8 @@ async function startDaemon(
     hostname,
     port,
     phoneMcpKey: phoneAccess.key,
+    routineExecutors: { [LEARNING_EXECUTOR]: learning },
+    routineOwner,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
