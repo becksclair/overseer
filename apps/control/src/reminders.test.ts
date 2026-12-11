@@ -200,7 +200,7 @@ describe("one-shot reminders", () => {
       body: JSON.stringify({ title: "Past", dueAt: "2020-01-01T00:00:00Z" }),
     });
     expect(past.status).toBe(400);
-    const dueAt = new Date(Date.now() + 300).toISOString();
+    const dueAt = new Date(Date.now() + 2_000).toISOString();
     const body = JSON.stringify({
       title: "Take the bread out",
       dueAt,
@@ -214,6 +214,10 @@ describe("one-shot reminders", () => {
     const retried = await call(base, PHONE, "/v1/reminders", { method: "POST", body });
     expect(retried.status).toBe(200);
     expect(await retried.json()).toEqual({ reminder });
+    const listed = (await (await call(base, DESKTOP, "/v1/reminders")).json()) as {
+      reminders: Array<{ id: string }>;
+    };
+    expect(listed.reminders.map(({ id }) => id)).toEqual([reminder.id]);
     const unwanted = (await (
       await call(base, DESKTOP, "/v1/reminders", {
         method: "POST",
@@ -231,7 +235,7 @@ describe("one-shot reminders", () => {
     ledger.close();
 
     // Stopped across the due time.
-    await Bun.sleep(500);
+    await Bun.sleep(Date.parse(dueAt) - Date.now() + 200);
     ledger = new Ledger(path);
     ({ service, base } = start());
     cleanups.push(async () => {
