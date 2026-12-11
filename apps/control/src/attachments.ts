@@ -1,6 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { open, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { statSync } from "node:fs";
+import {
+  lstat,
+  open,
+  mkdir,
+  readFile,
+  readdir,
+  readlink,
+  rename,
+  rm,
+  symlink,
+} from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { OperatorAssetSource } from "@overseer/operator-contract";
 import {
   localDisplayAssetRoots,
@@ -14,9 +25,49 @@ import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protoco
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
+const GENERATED_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const TEMPORARY_PREFIX = ".tmp-";
+const SPOOL_MARKER = ".overseer-attachment-spool-v1";
+const memoryLedgerIds = new WeakMap<Ledger, string>();
+
+function isTemporaryUpload(name: string): boolean {
+  return (
+    name.startsWith(TEMPORARY_PREFIX) && GENERATED_ID.test(name.slice(TEMPORARY_PREFIX.length))
+  );
+}
+
+async function statIfPresent(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function ledgerIdentity(ledger: Ledger, databasePath: string | undefined): string {
+  if (databasePath) {
+    // Same-volume moves keep this identity. Copies (including cross-volume moves) cannot claim it.
+    const { dev, ino, birthtimeNs } = statSync(databasePath, { bigint: true });
+    return `file-${dev}-${ino}-${birthtimeNs}`;
+  }
+  let identity = memoryLedgerIds.get(ledger);
+  if (!identity) {
+    identity = `memory-${randomUUID()}`;
+    memoryLedgerIds.set(ledger, identity);
+  }
+  return identity;
+}
+
+class UnownedAttachmentSpool extends Error {
+  constructor() {
+    super("Attachment root is not a dedicated spool for this ledger");
+  }
+}
 
 export class AttachmentStore {
   readonly root: string;
+  private readonly defaultRoot: string | undefined;
+  private readonly identity: string;
   private initialized: Promise<void>;
 
   constructor(
@@ -24,7 +75,12 @@ export class AttachmentStore {
     private readonly ledger: Ledger,
     private readonly displayRoots: DisplayAssetRoots = localDisplayAssetRoots(),
   ) {
-    this.root = root;
+    this.root = resolve(root);
+    const databasePath = ledger.database.filename;
+    const durableLedger =
+      databasePath && databasePath !== ":memory:" ? resolve(databasePath) : undefined;
+    this.defaultRoot = durableLedger && `${durableLedger}.attachments`;
+    this.identity = ledgerIdentity(ledger, durableLedger);
     this.initialized = this.initialize();
     // Observed so a failed first attempt is not an unhandled rejection; `ready()` retries it.
     this.initialized.catch(() => {});
@@ -38,7 +94,77 @@ export class AttachmentStore {
 
   private async initialize(): Promise<void> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
-    await this.sweep();
+    await this.assertPrivateRoot();
+    const entries = await readdir(this.root, { withFileTypes: true });
+    if (!entries.some(({ name }) => name === SPOOL_MARKER)) {
+      // Older versions used only a UUID for committed files and .tmp-<UUID> while streaming.
+      if (
+        entries.some(
+          (entry) =>
+            !entry.isFile() || (!GENERATED_ID.test(entry.name) && !isTemporaryUpload(entry.name)),
+        )
+      )
+        throw new UnownedAttachmentSpool();
+      // The ledger's standard sidecar is the original dedicated location.
+      if (this.root !== this.defaultRoot) {
+        const dedicated =
+          entries.length === 0
+            ? this.ledger.attachmentIds().length === 0
+            : await this.hasRegisteredFile(entries.map(({ name }) => name));
+        // A peer may have adopted the same root after readdir.
+        if (!dedicated && !(await this.hasMarker())) throw new UnownedAttachmentSpool();
+      }
+      try {
+        // A symlink stores the entire identity in one exclusive creation. Never follow its target.
+        await symlink(this.identity, join(this.root, SPOOL_MARKER));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+    await this.sweepOwned(Date.now());
+  }
+
+  private async assertPrivateRoot(): Promise<void> {
+    const root = await lstat(this.root);
+    const uid = process.getuid?.();
+    if (!root.isDirectory() || (root.mode & 0o022) !== 0 || (uid !== undefined && root.uid !== uid))
+      throw new UnownedAttachmentSpool();
+  }
+
+  private async hasMarker(): Promise<boolean> {
+    try {
+      return (await readlink(join(this.root, SPOOL_MARKER))) === this.identity;
+    } catch (error) {
+      if (!["ENOENT", "EINVAL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      return false;
+    }
+  }
+
+  private async assertOwnedRoot(): Promise<void> {
+    await this.assertPrivateRoot();
+    if (!(await this.hasMarker())) throw new UnownedAttachmentSpool();
+  }
+
+  private async hasRegisteredFile(names: string[]): Promise<boolean> {
+    for (const id of names) {
+      if (!GENERATED_ID.test(id)) continue;
+      const record = this.ledger.attachmentRecord(id);
+      if (!record) continue;
+      const path = join(this.root, id);
+      const file = await statIfPresent(path);
+      if (!file?.isFile() || file.size !== record.sizeBytes) continue;
+      try {
+        if (
+          createHash("sha256")
+            .update(await readFile(path))
+            .digest("hex") === record.sha256
+        )
+          return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    return false;
   }
 
   async upload(input: {
@@ -52,7 +178,7 @@ export class AttachmentStore {
     await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
     const id = randomUUID();
-    const temporaryPath = join(this.root, `.tmp-${id}`);
+    const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
     const finalPath = join(this.root, id);
     const handle = await open(temporaryPath, "wx", 0o600);
     const hash = createHash("sha256");
@@ -140,6 +266,7 @@ export class AttachmentStore {
 
   async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {
     await this.ready();
+    await this.assertOwnedRoot();
     this.ledger.removeReadyAttachment(id, sessionId, ownerId, epoch);
     await rm(join(this.root, id), { force: true });
   }
@@ -168,20 +295,29 @@ export class AttachmentStore {
   }
 
   async sweep(now = Date.now()): Promise<void> {
-    const expired = this.ledger.expireAttachmentRecords(now);
-    for (const record of expired) await rm(join(this.root, record.id), { force: true });
+    await this.ready();
+    await this.sweepOwned(now);
+  }
+
+  private async sweepOwned(now: number): Promise<void> {
+    await this.assertOwnedRoot();
+    const entries = await readdir(this.root, { withFileTypes: true });
+    this.ledger.expireAttachmentRecords(now);
     const retained = new Set(this.ledger.attachmentIds());
-    for (const entry of await readdir(this.root, { withFileTypes: true })) {
+    for (const entry of entries) {
       const path = join(this.root, entry.name);
       if (!entry.isFile()) continue;
-      if (entry.name.startsWith(".tmp-")) {
-        if (now - (await stat(path)).mtimeMs > READY_TTL_MS) await rm(path, { force: true });
-      } else if (!retained.has(entry.name)) await rm(path, { force: true });
+      if (isTemporaryUpload(entry.name)) {
+        const file = await statIfPresent(path);
+        if (file?.isFile() && now - file.mtimeMs > READY_TTL_MS) await rm(path, { force: true });
+      } else if (GENERATED_ID.test(entry.name) && !retained.has(entry.name))
+        await rm(path, { force: true });
     }
   }
 
   async deleteSession(sessionId: string): Promise<void> {
     await this.ready();
+    await this.assertOwnedRoot();
     const ids = this.ledger
       .attachmentIds()
       .filter((id) => this.ledger.attachmentRecord(id)?.sessionId === sessionId);
@@ -189,6 +325,10 @@ export class AttachmentStore {
   }
 
   async close(): Promise<void> {
-    await this.ready();
+    try {
+      await this.ready();
+    } catch (error) {
+      if (!(error instanceof UnownedAttachmentSpool)) throw error;
+    }
   }
 }
