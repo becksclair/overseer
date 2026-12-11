@@ -114,6 +114,7 @@ import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   isPointInsideOrb,
   mountProblemReporter,
+  mountReminderStrip,
   readVoiceOrbBands,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -157,6 +158,8 @@ type NativeBridge = {
     includeFavorites?: boolean;
   }): Promise<SettingsCapabilities>;
   getProblemReportDefaultModel(): Promise<unknown>;
+  getReminders(): Promise<unknown>;
+  ackReminderItem(options: { itemId: string }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
   setOperatorModel(
@@ -345,6 +348,8 @@ function syncHealthPolling() {
     renderConnectionBadge();
   } else if (!stopHealthPolling) {
     stopHealthPolling = watchServiceHealth(serviceOrigin, (online) => {
+      // Reconcile reminders acknowledged elsewhere while this phone could not reach the daemon.
+      if (online && serviceOnline !== true) reminderStrip.refresh();
       serviceOnline = online;
       renderConnectionBadge();
     });
@@ -927,6 +932,20 @@ const chatDrawerController = mountChatDrawer(
   },
 );
 mountChatPreferences($("#chat-preferences"));
+const reminderStrip = mountReminderStrip($("#reminders-root"), {
+  load: () => {
+    if (!enrolled || suspended) return Promise.reject(new Error("Not connected"));
+    return Native.getReminders();
+  },
+  acknowledge: async (itemId) => {
+    try {
+      await Native.ackReminderItem({ itemId });
+    } catch (error) {
+      // HTTP_404: another client already cleared it.
+      if ((error as { code?: unknown }).code !== "HTTP_404") throw error;
+    }
+  },
+});
 mountProblemReporter({
   button: $<HTMLButtonElement>("#report-problem"),
   host: $("#problem-reporter"),
@@ -3313,6 +3332,7 @@ void Native.addListener("foregroundReady", (event) => {
   foregroundEpoch = new AbortController();
   const signal = foregroundEpoch.signal;
   suspended = false;
+  reminderStrip.refresh();
   void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (enrolled) {
     void refreshMusicPlaybackAccess().catch(showError);

@@ -72,6 +72,7 @@ import {
   problemReportRequestSchema,
   problemReportResultSchema,
   parseClientDeliveryControlServerMessage,
+  reminderAckPath,
   type ClientDelivery,
   type ClientDeliveryReceipt,
   type GeminiControlClientMessage,
@@ -1453,6 +1454,17 @@ ipcMain.handle("watch-rules-remove", (_event, ruleId) => {
 ipcMain.handle("watch-rules-clear-unread", () =>
   controlHttpRequest("/v1/watch-rules/unread", { method: "DELETE" }),
 );
+ipcMain.handle("reminders-list", () => controlHttpRequest("/v1/reminders"));
+ipcMain.handle("reminders-ack", (_event, itemId) => {
+  let ackPath: string;
+  try {
+    ackPath = reminderAckPath(itemId);
+  } catch {
+    return { available: false, reason: "A reminder item ID is required" };
+  }
+  return controlHttpRequest(ackPath, { method: "POST" });
+});
+
 ipcMain.handle("bookmarks-list", (event) => {
   const record = controlSockets.get(event.sender.id);
   if (!record?.identity) return { available: false, reason: "Control session is not ready" };

@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
+export { reminderAckPath, reminderListResponseSchema } from "./reminders.ts";
+export type { ReminderItem } from "./reminders.ts";
 
 export {
   clearVoiceNativeState,

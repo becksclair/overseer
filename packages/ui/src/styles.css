@@ -915,3 +915,58 @@
   width: 1.8rem;
   min-height: 1.8rem;
 }
+
+.reminder-strip {
+  display: grid;
+  gap: 6px;
+  width: min(100%, 420px);
+  max-height: 30vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.reminder-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--ui-radius);
+  padding: 8px 10px;
+  color: var(--t3-foreground);
+  background: var(--t3-card);
+}
+
+.reminder-row[data-overdue="true"] {
+  border-color: var(--t3-danger-border);
+  background: var(--t3-danger);
+}
+
+.reminder-row__icon {
+  width: 18px;
+  height: 18px;
+  color: var(--t3-primary-text);
+}
+
+.reminder-row__copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  font-size: 0.82rem;
+}
+
+.reminder-row__copy strong {
+  overflow: hidden;
+  font-size: 0.9rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reminder-row__copy time {
+  color: var(--t3-foreground-secondary);
+}
+
+.reminder-row[data-overdue="true"] .reminder-row__copy time,
+.reminder-row__copy [role="alert"] {
+  color: var(--t3-danger-foreground);
+}

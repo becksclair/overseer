@@ -45,6 +45,7 @@ import {
   Plus,
   X,
   mountProblemReporter,
+  mountReminderStrip,
 } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
@@ -472,6 +473,8 @@ async function loadSettings() {
   settingsStatus.textContent = `Revision ${defaultsRevision}`;
 }
 function setServiceStatus(online: boolean) {
+  // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
+  if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
   statusLabel.textContent = online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
 }
@@ -635,6 +638,18 @@ mountProblemReporter({
   send: (report) => window.overseer.problemReports.send(report),
   openThread: (link) => window.overseer.openLink(link),
   platform: "desktop",
+});
+const reminderStrip = mountReminderStrip(element("#reminders-root"), {
+  load: async () => {
+    const result = await window.overseer.reminders.list();
+    if (!result.available) throw new Error(result.reason);
+    return result.body;
+  },
+  acknowledge: async (itemId) => {
+    const result = await window.overseer.reminders.ack(itemId);
+    // 404: another client already cleared it.
+    if (!result.available && result.status !== 404) throw new Error(result.reason);
+  },
 });
 const operatorPicker = mountOperatorPicker(element("#operator-picker-root"), {
   ensureSession: async () => (await ensureComposerControl()).sessionId,

@@ -98,6 +98,8 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    // Reminder polls must never queue ahead of voice signaling on the io thread.
+    private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
     private boolean choosingSaveLocation;
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
@@ -832,6 +834,33 @@ public class SecureCredentialPlugin extends Plugin {
         String encoded = encodePathComponent(deletionOperationId);
         runHttp(call, "/v1/history/deletion-operations/" + encoded + "/retry", "POST", new JSONObject());
     }
+    private static final java.util.regex.Pattern REMINDER_ITEM_ID = java.util.regex.Pattern.compile(
+        "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    );
+
+    /** The acknowledgement path for a fired reminder item, or null for anything but a UUID. */
+    static String reminderAckPath(String itemId) {
+        if (itemId == null) return null;
+        String normalized = itemId.toLowerCase(java.util.Locale.ROOT);
+        if (!REMINDER_ITEM_ID.matcher(normalized).matches()) return null;
+        return "/v1/reminder-items/" + normalized + "/ack";
+    }
+
+    @PluginMethod
+    public void getReminders(PluginCall call) {
+        runHttp(call, reminderIo, () -> execute(config(), "/v1/reminders", "GET", null));
+    }
+
+    @PluginMethod
+    public void ackReminderItem(PluginCall call) {
+        String path = reminderAckPath(call.getString("itemId"));
+        if (path == null) {
+            call.reject("Reminder item ID is required", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, reminderIo, () -> execute(config(), path, "POST", new JSONObject()));
+    }
+
     @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
     @PluginMethod public void setOperatorModel(PluginCall call) { operatorModel(call, true); }
 
@@ -1562,6 +1591,7 @@ public class SecureCredentialPlugin extends Plugin {
         endActiveCallBestEffort();
         closeControl();
         io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
+        reminderIo.shutdownNow();
         if (current == this) current = null;
     }
 }

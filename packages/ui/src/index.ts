@@ -58,3 +58,5 @@ export {
 } from "lucide-react";
 
 export { mountProblemReporter } from "./problem-reporter";
+
+export { mountReminderStrip } from "./reminder-strip";
