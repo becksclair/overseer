@@ -425,6 +425,13 @@ Choose one owner per host.
 - **Headless server.** Run `bun run apps/control/src/main.ts` from the checkout under your service
   manager with the daemon's environment. The server can serve enrolled phones without Electron.
   Update this installation when upgrading the server.
+- **Mac app on a remote service.** In Voice settings → Service connection, choose
+  **Remote overseerd** and enter the server address and its control token. Overseer checks the
+  token against that server, saves both to `~/.overseer/desktop-connection.json` (mode `0600`)
+  and restarts. It then skips the bundled service. Quitting the app leaves the remote service
+  running. A saved token only applies to the address it was entered for. Changing the address
+  needs the token again. Choosing **Bundled on this Mac** discards it. Plain `http`/`ws`
+  addresses are accepted for loopback only.
 
 For a Finder launch, put the daemon settings in `~/.overseer/daemon.env` (mode `0600`).
 The Mac app creates new databases at `~/Library/Application Support/Overseer/overseer.sqlite`.

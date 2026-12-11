@@ -39,7 +39,7 @@ import {
   shouldApplyDeviceListResponse,
 } from "./device-management.ts";
 
-type Panel = "sessions" | "settings" | "devices";
+type Panel = "sessions" | "settings" | "devices" | "connection";
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
@@ -368,10 +368,148 @@ function DeviceManagementPanel() {
   );
 }
 
+function ConnectionPanel() {
+  const active = usePanelActive("connection");
+  const [mode, setMode] = useState<"local" | "remote">("local");
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [savedUrl, setSavedUrl] = useState<string>();
+  const [current, setCurrent] = useState<string>();
+  const [error, setError] = useState<string>();
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!active) return;
+    setError(undefined);
+    setToken("");
+    void window.overseer.connection.get().then(({ saved, active: route }) => {
+      setMode(saved.mode === "local" ? "local" : "remote");
+      setUrl(saved.mode === "remote" ? saved.url : "");
+      setSavedUrl(saved.mode === "remote" ? saved.url : undefined);
+      setCurrent(
+        route.mode === "remote"
+          ? `overseerd at ${route.url}`
+          : route.mode === "unusable"
+            ? "none. The saved connection can't be used; choose one below."
+            : "Bundled service on this Mac",
+      );
+    });
+  }, [active]);
+
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError(undefined);
+    try {
+      const result = await window.overseer.connection.set(
+        mode === "remote" ? { mode, url, token } : { mode },
+      );
+      // On success the app relaunches; only failures come back here.
+      if (!result.available) setError(result.reason);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Couldn't save the connection.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <aside className="devices-panel connection-panel" aria-labelledby="connection-panel-title">
+      <div className="devices-panel__heading">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Back to voice settings"
+          onClick={() => setPanel("settings")}
+        >
+          <ChevronLeft aria-hidden="true" />
+        </Button>
+        <div>
+          <span className="eyebrow">App settings</span>
+          <h2 id="connection-panel-title">Service connection</h2>
+        </div>
+        <button className="panel-close" data-close-panel type="button">
+          Close
+        </button>
+      </div>
+
+      {current ? <p className="settings-note">Current service: {current}</p> : null}
+
+      <form className="settings-form connection-form" onSubmit={save}>
+        <fieldset>
+          <legend>Overseer service</legend>
+          <label className="connection-choice">
+            <input
+              type="radio"
+              name="connection-mode"
+              checked={mode === "local"}
+              onChange={() => setMode("local")}
+            />
+            <span>
+              <strong>Bundled on this Mac</strong>
+              <small>Overseer starts and stops its own service.</small>
+            </span>
+          </label>
+          <label className="connection-choice">
+            <input
+              type="radio"
+              name="connection-mode"
+              checked={mode === "remote"}
+              onChange={() => setMode("remote")}
+            />
+            <span>
+              <strong>Remote overseerd</strong>
+              <small>Connect to a service that runs on its own. Quitting leaves it running.</small>
+            </span>
+          </label>
+        </fieldset>
+        {mode === "remote" ? (
+          <>
+            <label>
+              Server address
+              <input
+                type="url"
+                required
+                placeholder="https://overseer.example.com"
+                value={url}
+                onChange={(event) => {
+                  setUrl(event.target.value);
+                  // A token typed for one address must not follow the user to another.
+                  setToken("");
+                }}
+              />
+            </label>
+            <label>
+              Control token
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={savedUrl && savedUrl === url ? "Saved for this server" : ""}
+                value={token}
+                onChange={(event) => setToken(event.target.value)}
+              />
+            </label>
+          </>
+        ) : null}
+        <div className="settings-note">Overseer restarts to apply the change.</div>
+        {error ? (
+          <p className="devices-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        <Button type="submit" disabled={saving}>
+          {saving ? "Checking…" : "Save and restart"}
+        </Button>
+      </form>
+    </aside>
+  );
+}
+
 function DesktopShell() {
   return (
     <>
       <DeviceManagementPanel />
+      <ConnectionPanel />
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -421,4 +559,5 @@ document.addEventListener("click", (event) => {
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-devices]")) setPanel("devices");
+  else if (target.closest("[data-open-connection]")) setPanel("connection");
 });

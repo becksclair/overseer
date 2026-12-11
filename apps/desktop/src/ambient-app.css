@@ -62,7 +62,9 @@ select {
   app-region: drag;
   user-select: none;
 }
-.topbar button {
+.topbar button,
+/* Panels render inside the draggable top bar; without this, their fields would drag the window. */
+.devices-panel {
   app-region: no-drag;
 }
 .operator-picker-dialog,
@@ -742,7 +744,8 @@ select {
   pointer-events: auto;
   transition-delay: 0s;
 }
-:root[data-panel="devices"] .devices-panel {
+:root[data-panel="devices"] .devices-panel:not(.connection-panel),
+:root[data-panel="connection"] .connection-panel {
   transform: translateX(0);
   visibility: visible;
   pointer-events: auto;
@@ -893,6 +896,42 @@ select {
 }
 .qr-meta span {
   color: var(--t3-foreground-secondary);
+}
+.connection-form fieldset {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.connection-form legend {
+  margin-bottom: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+.settings-form .connection-choice {
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 0.6rem;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--ui-radius);
+  padding: 0.65rem 0.8rem;
+  background: var(--t3-grouped-card);
+  cursor: pointer;
+}
+.settings-form .connection-choice input {
+  min-height: 0;
+  margin: 0.15rem 0 0;
+  accent-color: var(--t3-primary);
+}
+.connection-choice span {
+  display: grid;
+  gap: 0.18rem;
+}
+.connection-choice small {
+  color: var(--t3-foreground-secondary);
+  font-size: 0.72rem;
+  font-weight: 400;
 }
 .device-success {
   margin: 0;
