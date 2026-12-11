@@ -292,7 +292,7 @@ test("startup only offers an explicitly selected and pinned status read", async 
   using server = fixture(false);
   using enabled = await server.enable();
   const { ledger, loader } = enabled;
-  const configure = (selection: Awaited<ReturnType<typeof readPortableMcpSelection>>) =>
+  const configure = (selection: Parameters<typeof configuredPortableMcpRead>[0]) =>
     configuredPortableMcpRead(selection, ledger.database, server.database);
   expect(configure(await readPortableMcpSelection(undefined))).toBeUndefined();
   expect(
@@ -321,6 +321,12 @@ test("startup only offers an explicitly selected and pinned status read", async 
     value: { trust: "untrusted", data: { status: "fixture-ready" } },
   });
   expect(server.calls).toEqual([{ name: capability.tool, arguments: {} }]);
+
+  server.setStructuredContent({ status: "x".repeat(257) });
+  expect(await binding.invoke("portable_status", {}, { toolCallId: "oversized" })).toEqual({
+    kind: "unavailable",
+    reason: "The portable MCP read failed",
+  });
 
   const afterCall = server.requests;
   loader.disable(serverId);

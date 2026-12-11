@@ -6,16 +6,19 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { portableMcpRead } from "./portable-mcp-registry.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 
-const name = z.string().refine((value) => value.trim().length > 0);
+const capabilityName = z.string().refine((value) => value.trim().length > 0);
 const selectionSchema = z.strictObject({
-  plugin: name,
-  server: name,
-  tool: name,
+  plugin: capabilityName,
+  server: capabilityName,
+  tool: capabilityName,
   revision: z.string().regex(/^[a-f0-9]{64}$/),
   roots: z.array(z.string().refine(isAbsolute)).min(1).optional(),
 });
+type PortableMcpSelection = z.infer<typeof selectionSchema>;
 
-export async function readPortableMcpSelection(path: string | undefined) {
+export async function readPortableMcpSelection(
+  path: string | undefined,
+): Promise<PortableMcpSelection | undefined> {
   if (path === undefined) return;
   if (!isAbsolute(path)) throw new Error("OVERSEER_PORTABLE_READ_CONFIG must be an absolute path");
   try {
@@ -26,7 +29,7 @@ export async function readPortableMcpSelection(path: string | undefined) {
 }
 
 export function configuredPortableMcpRead(
-  selection: Awaited<ReturnType<typeof readPortableMcpSelection>>,
+  selection: PortableMcpSelection | undefined,
   database: Database,
   databasePath: string,
 ) {
