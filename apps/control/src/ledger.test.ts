@@ -1908,6 +1908,40 @@ describe("SQLite ledger", () => {
       payload: { summary: "done" },
     });
     expect(ledger.eligibleDelegation("session-1", "rtc-1")?.terminalEventSequence).toBe(2);
+    ledger.commitCommand(
+      command(epoch, { commandId: "command-2", eventId: "request-2", taskId: "task-2" }),
+      () => [{ ...accepted("accepted-second-delegation"), taskId: "task-2" }],
+      undefined,
+      {
+        ...delegation,
+        delegationId: "delegation-2",
+        taskId: "task-2",
+        commandId: "command-2",
+        providerCallId: "call-2",
+      },
+    );
+    ledger.appendTaskEvent("command-2", {
+      eventId: "completed-second-delegation",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      taskId: "task-2",
+      type: "TaskCompleted",
+      payload: { summary: "Also done" },
+    });
+    const snapshot = ledger.recoverEligibleDelegations({
+      sessionId: "session-1",
+      providerSessionId: "rtc-1",
+    });
+    expect(snapshot.map(({ delegationId }) => delegationId).toSorted()).toEqual([
+      "delegation-1",
+      "delegation-2",
+    ]);
+    expect(
+      ledger.recoverEligibleDelegations({ sessionId: "session-1", providerSessionId: "rtc-2" }),
+    ).toEqual([]);
+    expect(
+      ledger.recoverEligibleDelegations({ sessionId: "session-2", providerSessionId: "rtc-1" }),
+    ).toEqual([]);
     expect(
       ledger.claimDelegationCallback("delegation-1", "session-1", "rtc-1", "wrong"),
     ).toBeNull();

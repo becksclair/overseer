@@ -208,6 +208,7 @@ async function startDaemon(
     | Pick<
         Awaited<ReturnType<typeof createOperatorRuntime>>,
         | "handleOpenAiFunctionCall"
+        | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -228,6 +229,7 @@ async function startDaemon(
       if (!voice) throw new Error("Operator runtime is not ready");
       await voice.handleOpenAiFunctionCall(call);
     },
+    onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);

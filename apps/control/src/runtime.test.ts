@@ -7689,146 +7689,197 @@ function cancelTask(connectionEpoch: number) {
   };
 }
 
-test("a spoken watch lookup is read-only and its terminal result goes to the originating call once", async () => {
-  const bindings: (OperatorToolBinding | undefined)[] = [];
-  const firstLookup = Promise.withResolvers<unknown>();
-  class VoiceLookupOperator extends FakeOperator {
-    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
-      bindings.push(context?.tools);
-      if (bindings.length === 1)
-        firstLookup.resolve(
-          context?.tools?.invoke("list_watch_rules", {}, { toolCallId: "voice-read" }),
-        );
-      return super.dispatch(action);
+test.each(["connected", "sideband-timeout", "ambiguous-send"])(
+  "a spoken watch lookup is read-only and its terminal result goes to the originating call once (%s)",
+  async (scenario) => {
+    const bindings: (OperatorToolBinding | undefined)[] = [];
+    const firstLookup = Promise.withResolvers<unknown>();
+    class VoiceLookupOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        bindings.push(context?.tools);
+        if (bindings.length === 1)
+          firstLookup.resolve(
+            context?.tools?.invoke("list_watch_rules", {}, { toolCallId: "voice-read" }),
+          );
+        return super.dispatch(action);
+      }
     }
-  }
-  const operator = new VoiceLookupOperator();
-  let push: ((frame: Record<string, unknown>) => void) | undefined;
-  let nextEvent = 0;
-  const sent: Record<string, unknown>[] = [];
-  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
-    apiKey: "fixture",
-    fetch: async () =>
-      Response.json({ session: { id: "local-voice-lookup" }, transport: { sdp: "v=0\r\nanswer" } }),
-    socketFactory: async () => ({
-      on(event, handler) {
-        if (event === "open") queueMicrotask(handler);
-        if (event === "message")
-          push = (frame) =>
-            handler({ data: JSON.stringify({ event_id: `lookup-${++nextEvent}`, ...frame }) });
+    const operator = new VoiceLookupOperator();
+    let push: ((frame: Record<string, unknown>) => void) | undefined;
+    let disconnectSideband: (() => void) | undefined;
+    let openReattachedSideband: (() => void) | undefined;
+    let attachments = 0;
+    let reconnected = 0;
+    let timedOut = false;
+    let nextEvent = 0;
+    const sent: Record<string, unknown>[] = [];
+    const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+      apiKey: "fixture",
+      fetch: async () =>
+        Response.json({
+          session: { id: "local-voice-lookup" },
+          transport: { sdp: "v=0\r\nanswer" },
+        }),
+      socketFactory: async () => {
+        const attachment = ++attachments;
+        return {
+          on(event, handler) {
+            if (event === "open") {
+              if (attachment === 1) queueMicrotask(handler);
+              else openReattachedSideband = handler;
+            }
+            if (event === "close") disconnectSideband = handler;
+            if (event === "message")
+              push = (frame) =>
+                handler({ data: JSON.stringify({ event_id: `lookup-${++nextEvent}`, ...frame }) });
+          },
+          send(data) {
+            const frame = JSON.parse(data);
+            sent.push(frame);
+            if (scenario === "ambiguous-send" && frame.type === "session.commentary.append")
+              throw new Error("Fixture lost the outcome of the send");
+          },
+          close() {},
+        };
       },
-      send(data) {
-        sent.push(JSON.parse(data));
+      timing: { delegatedTurnGapMs: 5, ackWindowMs: 0, reconnectMinMs: 5 },
+      workingNudges: "off",
+      classify: async () => "delegate",
+      onTurn: (turn) => runtime.recordVoiceTurn(turn),
+      activeTask: (sessionId) => runtime.activeTaskInstruction(sessionId),
+      onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+      async onSidebandReconnected(recipient) {
+        await runtime.handleOpenAiSidebandReconnected(recipient);
+        reconnected++;
       },
-      close() {},
-    }),
-    timing: { delegatedTurnGapMs: 5, ackWindowMs: 0 },
-    workingNudges: "off",
-    classify: async () => "delegate",
-    onTurn: (turn) => runtime.recordVoiceTurn(turn),
-    activeTask: (sessionId) => runtime.activeTaskInstruction(sessionId),
-    onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
-  });
-  const runtime = await createOperatorRuntime({
-    operators: managerFor(operator),
-    openAiRealtime: gateway,
-    authenticate: (request) =>
-      request.headers.get("authorization") === "Bearer voice-lookup-fixture",
-  });
-  const authorization = "Bearer voice-lookup-fixture";
-  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
-  const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
-  const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
-  const sessionId = "watch-lookup-voice";
-  const session = { sessionId, provider: "openai", owner: "desktop" };
-  const ask = (text: string, startMs: number, id: string) => {
-    if (!push) throw new Error("Voice fixture did not open a sideband");
-    push({
-      type: "session.input_transcript.delta",
-      delta: text,
-      start_ms: startMs,
-      end_ms: startMs + 100,
     });
-    push({
-      type: "session.delegation.created",
-      delegation: { id, type: "delegation", target: "client" },
+    const waitUntilConnected = gateway.waitUntilConnected.bind(gateway);
+    gateway.waitUntilConnected = (recipient) => waitUntilConnected(recipient, 35);
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer voice-lookup-fixture",
+      onError: (error) => {
+        if (error instanceof Error && "code" in error && error.code === "unavailable-before-send")
+          timedOut = true;
+      },
     });
-  };
-  try {
-    const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
-    original.socket.send(JSON.stringify({ type: "start", ...session }));
-    const { connectionEpoch } = await original.type("session");
-    const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method: "POST",
-      headers: { authorization, "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
-    });
-    expect(offer.status).toBe(200);
-    ask("Which watch rules are active?", 0, "first-lookup");
-    expect(await firstLookup.promise).toEqual({ kind: "result", rules: [rule] });
-    const foreground = bindings[0]!;
-    const admitted = runtime.ledger.delegationForProviderCall(
-      sessionId,
-      "local-voice-lookup",
-      "first-lookup",
-    )!;
-    expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
-    expect(foreground.tools.map(({ name }) => name)).toEqual(["list_watch_rules"]);
-    expect(
-      await foreground.invoke(
-        "remove_watch_rule",
-        { ruleId: rule.id },
-        { toolCallId: "voice-remove" },
-      ),
-    ).toMatchObject({ kind: "denied" });
+    const authorization = "Bearer voice-lookup-fixture";
+    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+    const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
+    const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+    const sessionId = "watch-lookup-voice";
+    const session = { sessionId, provider: "openai", owner: "desktop" };
+    const reconnectSideband = async () => {
+      await until(() => !!openReattachedSideband);
+      const open = openReattachedSideband!;
+      openReattachedSideband = undefined;
+      open();
+    };
+    const ask = (text: string, startMs: number, id: string) => {
+      if (!push) throw new Error("Voice fixture did not open a sideband");
+      push({
+        type: "session.input_transcript.delta",
+        delta: text,
+        start_ms: startMs,
+        end_ms: startMs + 100,
+      });
+      push({
+        type: "session.delegation.created",
+        delegation: { id, type: "delegation", target: "client" },
+      });
+    };
+    try {
+      const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+      original.socket.send(JSON.stringify({ type: "start", ...session }));
+      const { connectionEpoch } = await original.type("session");
+      const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { authorization, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+      });
+      expect(offer.status).toBe(200);
+      ask("Which watch rules are active?", 0, "first-lookup");
+      expect(await firstLookup.promise).toEqual({ kind: "result", rules: [rule] });
+      const foreground = bindings[0]!;
+      const admitted = runtime.ledger.delegationForProviderCall(
+        sessionId,
+        "local-voice-lookup",
+        "first-lookup",
+      )!;
+      expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
+      expect(foreground.tools.map(({ name }) => name)).toEqual(["list_watch_rules"]);
+      expect(
+        await foreground.invoke(
+          "remove_watch_rule",
+          { ruleId: rule.id },
+          { toolCallId: "voice-remove" },
+        ),
+      ).toMatchObject({ kind: "denied" });
 
-    const closed = new Promise<void>((resolve) =>
-      original.socket.addEventListener("close", () => resolve(), { once: true }),
-    );
-    original.socket.close();
-    await closed;
-    expect(
-      await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
-    ).toMatchObject({ kind: "denied" });
-    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
-    const resumed = await replacement.type("session");
-    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    expect(
-      await foreground.invoke("list_watch_rules", {}, { toolCallId: "late-voice-read" }),
-    ).toMatchObject({ kind: "denied" });
+      const closed = new Promise<void>((resolve) =>
+        original.socket.addEventListener("close", () => resolve(), { once: true }),
+      );
+      original.socket.close();
+      await closed;
+      expect(
+        await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
+      ).toMatchObject({ kind: "denied" });
+      replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
+      const resumed = await replacement.type("session");
+      expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
+      expect(
+        await foreground.invoke("list_watch_rules", {}, { toolCallId: "late-voice-read" }),
+      ).toMatchObject({ kind: "denied" });
 
-    operatorReply(operator, "watch-result", "The fixture watch is active.");
-    operatorFinish(operator, "watch-completed");
-    operatorFinish(operator, "watch-completed");
-    await until(
-      () => runtime.ledger.delegationForTask(sessionId, admitted.taskId)?.callbackState === "sent",
-    );
-    expect(
-      runtime.ledger.delegationForProviderCall(sessionId, "local-voice-lookup", "first-lookup"),
-    ).toMatchObject({
-      delegationId: admitted.delegationId,
-      commandId: admitted.commandId,
-      callbackState: "sent",
-    });
-    expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([
-      expect.objectContaining({
-        delegation_id: "first-lookup",
-        content: "The fixture watch is active.",
-      }),
-    ]);
+      if (scenario === "sideband-timeout") disconnectSideband!();
+      operatorReply(operator, "watch-result", "The fixture watch is active.");
+      operatorFinish(operator, "watch-completed");
+      operatorFinish(operator, "watch-completed");
+      const callbackState = () =>
+        runtime.ledger.delegationForTask(sessionId, admitted.taskId)?.callbackState;
+      if (scenario === "sideband-timeout") {
+        await until(() => timedOut);
+        expect(callbackState()).toBe("eligible");
+        expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([]);
+        await reconnectSideband();
+      }
+      const expectedState = scenario === "ambiguous-send" ? "indeterminate" : "sent";
+      await until(() => callbackState() === expectedState);
+      if (scenario !== "connected") {
+        const expectedReconnections = scenario === "sideband-timeout" ? 2 : 1;
+        disconnectSideband!();
+        await reconnectSideband();
+        await until(() => reconnected === expectedReconnections);
+      }
+      expect(
+        runtime.ledger.delegationForProviderCall(sessionId, "local-voice-lookup", "first-lookup"),
+      ).toMatchObject({
+        delegationId: admitted.delegationId,
+        commandId: admitted.commandId,
+        callbackState: expectedState,
+      });
+      expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([
+        expect.objectContaining({
+          delegation_id: "first-lookup",
+          content: "The fixture watch is active.",
+        }),
+      ]);
 
-    ask("Check the watch rules again.", 1000, "second-lookup");
-    await until(() => bindings.length === 2);
-    expect(bindings[1]).toBeUndefined();
-    expect(
-      await foreground.invoke("list_watch_rules", {}, { toolCallId: "old-run" }),
-    ).toMatchObject({ kind: "denied" });
-  } finally {
-    original.socket.close();
-    replacement.socket.close();
-    await runtime.close();
-  }
-});
+      ask("Check the watch rules again.", 1000, "second-lookup");
+      await until(() => bindings.length === 2);
+      expect(bindings[1]).toBeUndefined();
+      expect(
+        await foreground.invoke("list_watch_rules", {}, { toolCallId: "old-run" }),
+      ).toMatchObject({ kind: "denied" });
+    } finally {
+      original.socket.close();
+      replacement.socket.close();
+      await runtime.close();
+    }
+  },
+);
 
 test.each([
   "provider-ended",

@@ -1086,6 +1086,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  const handleOpenAiSidebandReconnected = async ({
+    voiceSessionId,
+    providerSessionId,
+  }: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }): Promise<void> => {
+    const connection = openAiConnections.get(voiceSessionId);
+    if (closing || connection?.providerSessionId !== providerSessionId) return;
+    const pending = ledger.recoverEligibleDelegations({
+      sessionId: voiceSessionId,
+      providerSessionId,
+    });
+    for (const delegation of pending) {
+      if (closing || openAiConnections.get(voiceSessionId) !== connection) return;
+      if (!delegation.terminalEventSequence) continue;
+      const terminal = ledger
+        .replay(voiceSessionId, delegation.terminalEventSequence - 1)
+        .events.find((event) => event.sequence === delegation.terminalEventSequence);
+      if (terminal) await deliverTerminalCallback(terminal);
+    }
+  };
+
   const append = (
     task: ActiveTask,
     event: EventDraft,
@@ -4518,6 +4541,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         .find((report) => report.reportId === committed.report.reportId)!;
     },
     handleOpenAiFunctionCall,
+    handleOpenAiSidebandReconnected,
     async close() {
       closing = true;
       clearTimeout(recovery?.retry);
