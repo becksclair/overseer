@@ -1647,6 +1647,16 @@ ipcMain.handle("settings-defaults-patch", (_event, body) =>
     body: JSON.stringify(body),
   }),
 );
+ipcMain.handle("settings-operator-driver-get", () =>
+  controlHttpRequest("/v1/settings/operator-driver"),
+);
+ipcMain.handle("settings-operator-driver-put", (_event, body) =>
+  controlHttpRequest("/v1/settings/operator-driver", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }),
+);
 
 ipcMain.handle("devices-enrollment-qr", () =>
   controlHttpRequest("/v1/android/enrollment-qr", { method: "POST" }),

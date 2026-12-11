@@ -137,6 +137,16 @@
               <div class="settings-note">All defaults apply to newly created sessions only.</div>
               <button class="button button--primary" type="submit">Save defaults</button>
             </form>
+            <form id="operator-driver-form" class="settings-form" hidden>
+              <label
+                >Operator driver <span class="api-term">operator-driver</span
+                ><select id="settings-driver"></select
+              ></label>
+              <div class="settings-note" id="settings-driver-note">
+                New sessions and Reset use this driver; a session keeps the one it started on.
+              </div>
+              <button class="button" type="submit">Save driver</button>
+            </form>
             <div id="chat-preferences"></div>
             <button class="settings-link" data-open-devices type="button">
               <span>

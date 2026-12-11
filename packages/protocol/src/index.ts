@@ -696,6 +696,32 @@ export const defaultSettingsRecordSchema = z
     settings: voiceSettingsSchema,
   })
   .strict();
+/** The driver new operator generations are created on: T3 Code, or Overseer's own brain. */
+export const operatorDriverSchema = z.enum(["t3", "brain"]);
+export type OperatorDriver = z.infer<typeof operatorDriverSchema>;
+/**
+ * The driver setting, kept apart from the voice settings so their wire shapes stay as released
+ * clients parse them. `override` is null while the daemon's environment selector applies.
+ */
+export const operatorDriverSettingSchema = z
+  .object({
+    revision: z.number().int().positive(),
+    override: operatorDriverSchema.nullable(),
+    environment: operatorDriverSchema,
+    effective: operatorDriverSchema,
+    /** Whether a brain credential file is configured; it is not read or checked. */
+    brain_credentials_configured: z.boolean(),
+  })
+  .strict();
+export type OperatorDriverSetting = z.infer<typeof operatorDriverSettingSchema>;
+/** Sets the override, or clears it back to the environment with `driver: null`. */
+export const operatorDriverUpdateSchema = z
+  .object({
+    expectedRevision: z.number().int().positive(),
+    driver: operatorDriverSchema.nullable(),
+  })
+  .strict();
+export type OperatorDriverUpdate = z.infer<typeof operatorDriverUpdateSchema>;
 export const settingsApplyStateSchema = z.enum(["applied", "pending", "failed"]);
 export const sessionSettingsRecordSchema = z
   .object({

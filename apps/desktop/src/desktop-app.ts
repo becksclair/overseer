@@ -97,6 +97,7 @@ import {
   writeSessionCursor,
   type SessionSelection,
 } from "./session-library.ts";
+import { operatorDriverForm } from "./operator-driver-form.ts";
 import {
   appendSessionCatalogPage,
   beginSessionCatalogLookup,
@@ -215,6 +216,9 @@ const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
+const driverForm = element<HTMLFormElement>("#operator-driver-form");
+const driverSelect = element<HTMLSelectElement>("#settings-driver");
+const driverNote = element<HTMLElement>("#settings-driver-note");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
@@ -506,6 +510,27 @@ function option(select: HTMLSelectElement, value: string, label = pretty(value))
   item.textContent = label;
   select.append(item);
 }
+const operatorDriver = operatorDriverForm({
+  get: () => window.overseer.settings.operatorDriver(),
+  put: (body) => window.overseer.settings.updateOperatorDriver(body),
+  render: ({ choices, selected }) => {
+    driverSelect.replaceChildren(
+      ...choices.map((choice) =>
+        Object.assign(document.createElement("option"), {
+          value: choice.value,
+          textContent: choice.label,
+          disabled: choice.disabled,
+        }),
+      ),
+    );
+    driverSelect.value = selected;
+    refreshEnhancedSelect(driverSelect);
+    driverForm.hidden = false;
+  },
+  note: (text) => {
+    driverNote.textContent = text;
+  },
+});
 async function loadSettings() {
   const [capabilitiesResult, defaultsResult] = await Promise.all([
     window.overseer.settings.capabilities(),
@@ -2505,6 +2530,22 @@ defaultsForm.addEventListener("submit", (event) => {
       settingsStatus.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
       showError(error);
     });
+});
+driverForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void operatorDriver.save(driverSelect.value).catch((error) => {
+    driverNote.textContent = `Error: ${error instanceof Error ? error.message : "driver update failed"}`;
+    showError(error);
+  });
+});
+const refreshOperatorDriver = () =>
+  operatorDriver.load().catch((error) => {
+    driverNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "driver request failed"}`;
+  });
+void refreshOperatorDriver();
+// Reread on each opening, so a choice saved elsewhere or a failed first load is not kept.
+document.addEventListener("overseer-panel-change", (event) => {
+  if ((event as CustomEvent<string>).detail === "settings") void refreshOperatorDriver();
 });
 void loadSettings().catch((error) => {
   settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;
