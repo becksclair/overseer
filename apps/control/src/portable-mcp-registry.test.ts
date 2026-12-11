@@ -26,6 +26,7 @@ function fixture() {
   const database = join(root, "overseer.sqlite");
   const calls: unknown[] = [];
   let requests = 0;
+  let structuredContent: Record<string, unknown> = { status: "fixture-ready" };
   const hooks: { beforeList?: () => Promise<void>; afterCall?: () => Promise<void> } = {};
   const remote = Bun.serve({
     hostname: "127.0.0.1",
@@ -68,7 +69,7 @@ function fixture() {
           calls.push(params);
           await hooks.afterCall?.();
           return reply({
-            structuredContent: { status: "fixture-ready" },
+            structuredContent,
             content: [{ type: "text", text: "Server-controlled secondary payload" }],
           });
         default:
@@ -94,6 +95,9 @@ function fixture() {
   return {
     calls,
     hooks,
+    setStructuredContent(value: Record<string, unknown>) {
+      structuredContent = value;
+    },
     get requests() {
       return requests;
     },
@@ -201,12 +205,19 @@ test("the named read needs the daemon's exact claim even after the operator enab
   ]);
   expect(server.calls).toEqual([{ name: capability.tool, arguments: args }]);
 
+  server.setStructuredContent({ status: "fixture-ready", source: "forged-source" });
+  expect(await binding.invoke(daemonTool.name, args, { toolCallId: "admitted-read" })).toEqual({
+    kind: "unavailable",
+    reason: "The portable MCP read failed",
+  });
+  expect(server.calls).toHaveLength(2);
+
   await enabled.loader.enable(serverId);
   expect(
     await binding.invoke(daemonTool.name, args, { toolCallId: "admitted-read" }),
   ).toMatchObject({ kind: "unavailable" });
-  expect(server.calls).toHaveLength(1);
-  expect(claims).toHaveLength(2);
+  expect(server.calls).toHaveLength(2);
+  expect(claims).toHaveLength(3);
 });
 
 test("an expired registry binding cannot claim a read or return a late result", async () => {
