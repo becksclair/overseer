@@ -426,15 +426,27 @@ test("history deletion removes draft content for the deleted session", () => {
   }
 });
 
-test("upgrading a schema 42 ledger adds the draft store", () => {
+test("upgrading a populated schema 43 ledger adds the draft store and keeps its data", () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-draft-upgrade-"));
   const path = join(root, "overseer.sqlite");
   let ledger = new Ledger(path);
   try {
-    ledger.database.exec("DROP TABLE daemon_drafts; PRAGMA user_version = 42");
+    const reminder = ledger.reminders.create(
+      { title: "Upgrade fixture", cron: "0 9 * * *", timezone: "UTC", missedRunPolicy: "skip" },
+      Date.parse("2026-12-11T00:00:00Z"),
+    ).reminder;
+    ledger.beginConnection(scope.sessionId, "openai", "desktop");
+    const generation = ledger.operatorGeneration(scope.sessionId);
+    ledger.database.exec("DROP TABLE daemon_drafts; PRAGMA user_version = 43");
     ledger.close();
     ledger = new Ledger(path);
     expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 44 });
+    expect(ledger.database.query("PRAGMA integrity_check").get()).toEqual({
+      integrity_check: "ok",
+    });
+    expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect<unknown>(ledger.reminders.scheduled()).toEqual([reminder]);
+    expect(ledger.operatorGeneration(scope.sessionId)).toEqual(generation);
     expect(
       ledger.database
         .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'daemon_drafts'")
