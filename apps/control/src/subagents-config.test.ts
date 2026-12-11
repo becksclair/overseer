@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorCatalog } from "@overseer/operator-contract";
-import { parseSubagentsConfig, subagentsConfigFromEnvironment } from "./subagents-config.ts";
+import {
+  parseSubagentsConfig,
+  quietPrepCandidates,
+  subagentsConfigFromEnvironment,
+} from "./subagents-config.ts";
 
 const catalog: OperatorCatalog = {
   providers: [
@@ -114,5 +118,105 @@ describe("subagents config", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+const tandem = (model: string, effort: string) => ({
+  provider: "openai-codex",
+  model,
+  effort,
+  description: `${model} at ${effort}`,
+});
+
+describe("adaptive quietPrep candidates", () => {
+  const input = {
+    tandems: {
+      fast: tandem("fixture-reasoner", "low"),
+      deep: tandem("fixture-reasoner", "high"),
+    },
+    static: "fast",
+    candidates: ["fast", "deep"],
+  };
+
+  test("two catalog-checked candidates, one of them the static tandem", () => {
+    const set = quietPrepCandidates(input, catalog);
+    expect(set.static.name).toBe("fast");
+    expect(set.candidates.map((c) => [c.name, c.model])).toEqual([
+      [
+        "fast",
+        {
+          instanceId: "openai-codex",
+          model: "fixture-reasoner",
+          options: [{ id: "reasoningEffort", value: "low" }],
+        },
+      ],
+      [
+        "deep",
+        {
+          instanceId: "openai-codex",
+          model: "fixture-reasoner",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      ],
+    ]);
+  });
+
+  test.each<[string, unknown, string]>([
+    [
+      "one candidate",
+      { ...input, tandems: { fast: input.tandems.fast }, candidates: ["fast"] },
+      "invalid",
+    ],
+    [
+      "five candidates",
+      {
+        tandems: Object.fromEntries(
+          ["a", "b", "c", "d", "e"].map((n) => [n, tandem("fixture-reasoner", "low")]),
+        ),
+        static: "a",
+        candidates: ["a", "b", "c", "d", "e"],
+      },
+      "invalid",
+    ],
+    ["a repeated candidate", { ...input, candidates: ["fast", "fast"] }, "distinct"],
+    [
+      "a static tandem that is not a candidate",
+      { ...input, static: "slow" },
+      "static tandem must be a candidate",
+    ],
+    [
+      "a tandem that is not a candidate",
+      { ...input, tandems: { ...input.tandems, spare: tandem("gpt-nope", "low") } },
+      "exactly the candidate tandems",
+    ],
+    [
+      "another provider",
+      {
+        ...input,
+        tandems: { ...input.tandems, deep: { ...input.tandems.deep, provider: "ollama-cloud" } },
+      },
+      "invalid",
+    ],
+    ["an unknown key", { ...input, fallbackTandem: "fast" }, "invalid"],
+    [
+      "two names for one tandem",
+      {
+        ...input,
+        tandems: { fast: input.tandems.fast, deep: { ...input.tandems.fast, description: "Same" } },
+      },
+      "different tandem",
+    ],
+    [
+      "a model the brain does not offer",
+      { ...input, tandems: { ...input.tandems, deep: tandem("gpt-nope", "high") } },
+      "unknown model gpt-nope",
+    ],
+    [
+      "a model without that effort",
+      { ...input, tandems: { ...input.tandems, deep: tandem("fixture-plain", "high") } },
+      "does not take effort high",
+    ],
+  ])("refuses %s", (_case, value, message) => {
+    expect(() => quietPrepCandidates(value, catalog)).toThrow(message);
   });
 });

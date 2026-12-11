@@ -25,6 +25,9 @@ export type FixtureRequest = {
   instructions: string[];
   /** The bearer token the request carried. */
   authorization: string | null;
+  /** The model and reasoning effort the request asked for. */
+  model: string | undefined;
+  reasoningEffort: string | undefined;
 };
 
 export function startCodexSseFixture() {
@@ -51,13 +54,18 @@ export function startCodexSseFixture() {
         return new Response("not found", { status: 404 });
       }
       if (redirectTo) return Response.redirect(redirectTo, 307);
-      if (failure) return new Response(failure.body, { status: failure.status });
       const raw = new Uint8Array(await req.arrayBuffer());
       const body = JSON.parse(
         new TextDecoder().decode(
           req.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(raw) : raw,
         ),
-      ) as { input?: Item[]; prompt_cache_key?: string; tools?: Item[] };
+      ) as {
+        input?: Item[];
+        model?: string;
+        prompt_cache_key?: string;
+        reasoning?: { effort?: string };
+        tools?: Item[];
+      };
       const input = body.input ?? [];
       const lastUserText = lastUser(input);
       requests.push({
@@ -71,7 +79,17 @@ export function startCodexSseFixture() {
           .filter((i) => i.role === "developer" || i.role === "system")
           .map((i) => lastUser([{ ...i, role: "user" }])),
         authorization: req.headers.get("authorization"),
+        model: body.model,
+        // Pi sends the chosen effort as a trailing configuration item; `reasoning` is its default.
+        reasoningEffort:
+          (
+            input.findLast((i) => i.type === "configuration_update")?.reasoning as
+              | { effort?: string }
+              | undefined
+          )?.effort ?? body.reasoning?.effort,
       });
+      // Recorded first, so a request the provider refuses still shows what it asked for.
+      if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
