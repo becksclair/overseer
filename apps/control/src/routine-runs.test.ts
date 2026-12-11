@@ -44,18 +44,20 @@ class FixtureExecutor implements RoutineExecutor {
   onStart: "run" | "hang" | "fail" | "refuse" = "run";
   /** Runs inside `start`, before it answers, to interleave another daemon. */
   beforeStart?: () => void;
+  /** When set, `start` answers only once this resolves. */
+  gate?: Promise<void>;
 
-  start(claim: RoutineClaim) {
+  async start(claim: RoutineClaim) {
     this.starts.push(claim);
     this.beforeStart?.();
+    await this.gate;
     if (this.onStart === "hang") return new Promise<never>(() => {});
-    if (this.onStart === "fail") return Promise.reject(new Error("connection reset"));
-    if (this.onStart === "refuse")
-      return Promise.reject(new RoutineNotStartedError("workspace is not configured"));
+    if (this.onStart === "fail") throw new Error("connection reset");
+    if (this.onStart === "refuse") throw new RoutineNotStartedError("workspace is not configured");
     const { promise, resolve } = Promise.withResolvers<RoutineOutcome>();
     this.#finish.set(claim.runId, resolve);
     this.receipts.set(claim.runId, { status: "running" });
-    return Promise.resolve({ ref: `ref-${claim.runId}`, settled: promise });
+    return { ref: `ref-${claim.runId}`, settled: promise };
   }
 
   finish(runId: string, outcome: RoutineOutcome = { status: "completed" }) {
@@ -375,6 +377,69 @@ describe("routine runs", () => {
     );
     expect(byRoutine).toEqual({ [long]: "completed", [hung]: "indeterminate" });
     expect(executor.starts).toHaveLength(1);
+  });
+
+  test("a start that answers during the stop grace is still recorded", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const accepted = learning(ledger);
+    const refused = ledger.reminders.createRoutine(
+      { title: "Refused", cron: "0 9 * * *", timezone: MADRID, action: { executor: "refuse" } },
+      nineInMadrid(10) - HOUR,
+    );
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const { promise: answer, resolve } = Promise.withResolvers<void>();
+    const executor = new FixtureExecutor();
+    const refusing = new FixtureExecutor();
+    refusing.onStart = "refuse";
+    executor.gate = refusing.gate = answer;
+    const routines = ledger.reminders.routineRunner(
+      { fixture: executor, refuse: refusing },
+      { stopGraceMs: 1_000 },
+    );
+    routines.drain();
+    const stopped = routines.stop();
+    resolve();
+    await stopped;
+    const byRoutine = Object.fromEntries(
+      routines.executions().map(({ routineId, state, ref }) => [routineId, { state, ref }]),
+    );
+    expect(byRoutine).toEqual({
+      [accepted]: { state: "running", ref: `ref-${executor.starts[0]!.runId}` },
+      [refused]: { state: "failed", ref: undefined },
+    });
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
+  });
+
+  test("a start that answers after a peer marked it indeterminate keeps its ref", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    const second = new Ledger(path);
+    cleanups.push(() => {
+      first.close();
+      second.close();
+    });
+    learning(first);
+    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const { promise: answer, resolve } = Promise.withResolvers<void>();
+    const executor = new FixtureExecutor();
+    executor.gate = answer;
+    runner(first, executor).drain();
+    // A second daemon boots while the first is still waiting on the executor.
+    const peer = new FixtureExecutor();
+    const recovering = runner(second, peer);
+    recovering.recover();
+    await settle();
+    expect(recovering.executions()).toMatchObject([{ state: "indeterminate" }]);
+    resolve();
+    await settle();
+    const runId = executor.starts[0]!.runId;
+    expect(recovering.executions()).toMatchObject([
+      { runId, state: "running", ref: `ref-${runId}` },
+    ]);
+    expect(peer.starts).toEqual([]);
+    // The pause and its one item stay until the user acts.
+    expect(second.reminders.unacknowledged()).toHaveLength(1);
   });
 
   test("the reminder API cannot see or change a routine", () => {

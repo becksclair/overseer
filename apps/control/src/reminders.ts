@@ -980,7 +980,12 @@ export class ReminderClock {
     this.#nextDueAt = this.#store.nextDueAt();
     this.#hintReadAt = now;
     if (fired.length > 0) this.#onFired?.(fired);
-    this.#onSettled?.();
+    // A failed drain must not fail the edit that settled; the next settle drains again.
+    try {
+      this.#onSettled?.();
+    } catch (error) {
+      this.#onError?.(error);
+    }
   }
 
   #tick(readHint: boolean): void {

@@ -68,8 +68,8 @@ export function migrateRoutineExecutions(database: Database): void {
     `);
   database.exec(`
     CREATE TABLE IF NOT EXISTS routine_executions (
-      run_id TEXT PRIMARY KEY REFERENCES routine_runs(run_id) ON DELETE CASCADE,
-      routine_id TEXT NOT NULL REFERENCES routines(routine_id) ON DELETE CASCADE,
+      run_id TEXT PRIMARY KEY REFERENCES routine_runs(run_id),
+      routine_id TEXT NOT NULL REFERENCES routines(routine_id),
       title TEXT NOT NULL,
       executor TEXT NOT NULL,
       action_json TEXT NOT NULL CHECK (json_valid(action_json)),
@@ -187,7 +187,10 @@ export class RoutineRunner {
   /** Runs this process started and is still awaiting; others are reconciled instead. */
   readonly #watching = new Set<string>();
   #timer: ReturnType<typeof setInterval> | undefined;
+  /** No new starts or reconciles. */
   #stopped = false;
+  /** Past the stop grace: the ledger may be closing, so answers that arrive now are not written. */
+  #closed = false;
 
   constructor(
     database: Database,
@@ -231,7 +234,7 @@ export class RoutineRunner {
       if (!reserved) continue;
       const executor = this.#executors.get(row.executor);
       if (!executor) {
-        this.#settle(row.run_id, "starting", {
+        this.#settle(row.run_id, ["starting"], {
           status: "failed",
           error: `No executor named ${row.executor}`,
         });
@@ -242,9 +245,10 @@ export class RoutineRunner {
   }
 
   /**
-   * Stops starting runs, and waits a bounded time for starts already underway. It never waits for
-   * a run to finish: after a stop nothing more is written, and the next boot settles a running run
-   * from its receipt and treats a start that had not answered as indeterminate.
+   * Stops starting runs, and waits a bounded time for starts already underway, recording their
+   * answers. It never waits for a run to finish: after the grace nothing more is written, and the
+   * next boot settles a running run from its receipt and treats a start that had not answered as
+   * indeterminate.
    */
   async stop(): Promise<void> {
     this.#stopped = true;
@@ -253,6 +257,7 @@ export class RoutineRunner {
     const timer = setTimeout(resolve, this.#stopGraceMs);
     await Promise.race([Promise.allSettled(this.#inFlight), grace]);
     clearTimeout(timer);
+    this.#closed = true;
   }
 
   executions(): RoutineExecution[] {
@@ -270,17 +275,21 @@ export class RoutineRunner {
     try {
       started = await executor.start(claim);
     } catch (error) {
-      if (this.#stopped) return;
+      if (this.#closed) return;
+      // A peer's recovery may already have marked this start indeterminate; the answer still counts.
       if (error instanceof RoutineNotStartedError)
-        this.#settle(row.run_id, "starting", { status: "failed", error: error.message });
+        this.#settle(row.run_id, ["starting", "indeterminate"], {
+          status: "failed",
+          error: error.message,
+        });
       else this.#markIndeterminate(row, this.#now(), describe(error));
       return;
     }
-    if (this.#stopped) return;
+    if (this.#closed) return;
     const running = this.#database
       .query(
         `UPDATE routine_executions SET state = 'running', ref = ?
-          WHERE run_id = ? AND state = 'starting'`,
+          WHERE run_id = ? AND state IN ('starting', 'indeterminate')`,
       )
       .run(started.ref, row.run_id).changes;
     if (!running) return;
@@ -288,7 +297,7 @@ export class RoutineRunner {
     this.#watching.add(row.run_id);
     void started.settled
       .then((outcome) => {
-        if (!this.#stopped) this.#settle(row.run_id, "running", outcome);
+        if (!this.#closed) this.#settle(row.run_id, ["running"], outcome);
       })
       // The run began but its outcome was lost, or could not be recorded; its receipt decides later.
       .catch((error: unknown) => this.#onError?.(error))
@@ -306,9 +315,9 @@ export class RoutineRunner {
       if (!executor) continue;
       try {
         const result = await executor.reconcile(claimOf(row), row.ref);
-        if (this.#stopped) return;
+        if (this.#closed) return;
         if (result.status === "completed" || result.status === "failed")
-          this.#settle(row.run_id, row.state, result);
+          this.#settle(row.run_id, [row.state], result);
         else if (result.status === "running" && row.state === "indeterminate")
           this.#database
             .query(`UPDATE routine_executions SET state = 'running'
@@ -321,20 +330,20 @@ export class RoutineRunner {
   }
 
   /** Finishes a run from `from`; the routine's pause and any attention item stay as they are. */
-  #settle(runId: string, from: RoutineExecutionState, outcome: RoutineOutcome): void {
+  #settle(runId: string, from: RoutineExecutionState[], outcome: RoutineOutcome): void {
     const now = this.#now();
     this.#transaction(() => {
       const changed = this.#database
         .query(
           `UPDATE routine_executions SET state = ?, error = ?, settled_at = ?
-            WHERE run_id = ? AND state = ?`,
+            WHERE run_id = ? AND state IN (SELECT value FROM json_each(?))`,
         )
         .run(
           outcome.status,
           outcome.status === "failed" ? outcome.error.slice(0, 500) : null,
           now,
           runId,
-          from,
+          JSON.stringify(from),
         ).changes;
       if (changed)
         this.#database
