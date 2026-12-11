@@ -14,11 +14,16 @@ const reminderItemSchema = z.object({
   id: z.uuid(),
   reminderId: z.uuid(),
   title: z.string(),
-  /** The original due time, even when the daemon was stopped and delivered it late. */
+  /**
+   * The original due time, even when the daemon was stopped and delivered it late. For a manual
+   * run it is the time the run was requested.
+   */
   dueAt: z.iso.datetime({ offset: true }),
   timezone: z.string(),
   firedAt: z.iso.datetime({ offset: true }),
   overdue: z.boolean(),
+  /** Present when the item came from running the reminder now rather than from its schedule. */
+  manual: z.literal(true).optional(),
 });
 
 /** `GET /v1/reminders`. */

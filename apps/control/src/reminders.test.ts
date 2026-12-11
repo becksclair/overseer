@@ -816,3 +816,257 @@ describe("recurring reminders", () => {
     });
   });
 });
+
+describe("manual runs", () => {
+  test("a manual run of a one-shot leaves its scheduled firing and due time alone", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const { reminder } = ledger.reminders.create(
+      { title: "Call the vet", dueAt: new Date(T0 + HOUR).toISOString(), timezone: "Europe/Oslo" },
+      T0,
+    );
+    const first = ledger.reminders.runNow(reminder.id, "run-1", T0 + 1000);
+    expect(first).toEqual({
+      created: true,
+      item: {
+        id: expect.any(String),
+        reminderId: reminder.id,
+        title: "Call the vet",
+        dueAt: new Date(T0 + 1000).toISOString(),
+        timezone: "Europe/Oslo",
+        firedAt: new Date(T0 + 1000).toISOString(),
+        overdue: false,
+        missedSlots: 0,
+        manual: true,
+      },
+    });
+    expect(ledger.reminders.runNow(reminder.id, " run-1 ", T0 + 2000)).toEqual({
+      ...first,
+      created: false,
+    });
+    expect(ledger.reminders.scheduled()).toMatchObject([
+      { id: reminder.id, dueAt: new Date(T0 + HOUR).toISOString(), runCount: 1 },
+    ]);
+    ledger.close();
+
+    // After a restart the retry still finds its run, and the clock fires the original occurrence.
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.reminders.runNow(reminder.id, "run-1", T0 + 3000)).toEqual({
+      ...first,
+      created: false,
+    });
+    const clock = new ReminderClock(ledger.reminders, { now: () => T0 + HOUR });
+    clock.start();
+    clock.stop();
+    const items = clock.list().items;
+    expect(items).toEqual([
+      first.item,
+      {
+        id: expect.any(String),
+        reminderId: reminder.id,
+        title: "Call the vet",
+        dueAt: new Date(T0 + HOUR).toISOString(),
+        timezone: "Europe/Oslo",
+        firedAt: new Date(T0 + HOUR).toISOString(),
+        overdue: false,
+        missedSlots: 0,
+      },
+    ]);
+    // Spent: a new manual run has nothing to run, but the earlier request still answers.
+    expect(() => ledger.reminders.runNow(reminder.id, "run-2", T0 + HOUR + 1)).toThrow(
+      ReminderNotFoundError,
+    );
+    expect(ledger.reminders.runNow(reminder.id, "run-1", T0 + HOUR + 1).item).toEqual(first.item);
+    expect(() => ledger.reminders.runNow(reminder.id, " ", T0)).toThrow("clientRequestId");
+  });
+
+  test("a manual run of a recurring reminder is its own occurrence beside the clock's", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    const second = new Ledger(path);
+    cleanups.push(() => {
+      first.close();
+      second.close();
+    });
+    const { reminder } = first.reminders.create(
+      { title: "Stand up", cron: "0 9 * * *", timezone: MADRID, missedRunPolicy: "skip" },
+      nineInMadrid(10),
+    );
+    // Two daemons take the same retried request: one item between them.
+    const manual = first.reminders.runNow(reminder.id, "now", nineInMadrid(11) - HOUR);
+    expect(second.reminders.runNow(reminder.id, "now", nineInMadrid(11) - HOUR + 5)).toEqual({
+      ...manual,
+      created: false,
+    });
+    expect(second.reminders.scheduled()[0]).toMatchObject({
+      dueAt: new Date(nineInMadrid(11)).toISOString(),
+      runCount: 1,
+      lastFiredAt: new Date(nineInMadrid(11) - HOUR).toISOString(),
+    });
+    // The 09:00 slot is still on time and is not treated as already run.
+    const fired = second.reminders.fireDue(nineInMadrid(11), nineInMadrid(10));
+    expect(fired).toMatchObject([
+      { dueAt: new Date(nineInMadrid(11)).toISOString(), overdue: false, missedSlots: 0 },
+    ]);
+    expect(fired[0]).not.toHaveProperty("manual");
+    expect(first.reminders.unacknowledged().map(({ id }) => id)).toEqual([
+      manual.item.id,
+      fired[0]!.id,
+    ]);
+    expect(first.reminders.scheduled()[0]).toMatchObject({
+      dueAt: new Date(nineInMadrid(12)).toISOString(),
+      runCount: 2,
+    });
+  });
+
+  test("the daemon API runs a reminder now, and its item outlives cancellation", async () => {
+    const path = await ledgerPath();
+    const authenticate = (request: Request) =>
+      request.headers.get("authorization") === `Bearer ${DESKTOP}`
+        ? { kind: "admin" as const }
+        : false;
+    let service = createControlService({ ledgerPath: path, authenticate });
+    let base = `http://127.0.0.1:${service.server.port}`;
+    const run = (id: string, body: unknown) =>
+      call(base, DESKTOP, `/v1/reminders/${id}/run`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    const reminders: Record<"once" | "recurring", { id: string; dueAt: string }> = {
+      once: (
+        (await (
+          await call(base, DESKTOP, "/v1/reminders", {
+            method: "POST",
+            body: JSON.stringify({
+              title: "Once",
+              dueAt: new Date(Date.now() + HOUR).toISOString(),
+            }),
+          })
+        ).json()) as { reminder: { id: string; dueAt: string } }
+      ).reminder,
+      recurring: (
+        (await (
+          await call(base, DESKTOP, "/v1/reminders", {
+            method: "POST",
+            body: JSON.stringify({ title: "Daily", cron: "0 9 * * *", timezone: MADRID }),
+          })
+        ).json()) as { reminder: { id: string; dueAt: string } }
+      ).reminder,
+    };
+    const items: Record<string, unknown> = {};
+    for (const [kind, reminder] of Object.entries(reminders)) {
+      expect((await run(reminder.id, {})).status).toBe(400);
+      expect((await run(reminder.id, { clientRequestId: 7 })).status).toBe(400);
+      const created = await run(reminder.id, { clientRequestId: `${kind}-run` });
+      expect(created.status).toBe(201);
+      const { item } = (await created.json()) as { item: { id: string; manual: boolean } };
+      expect(item).toMatchObject({ reminderId: reminder.id, manual: true, overdue: false });
+      items[kind] = item;
+      const retry = await run(reminder.id, { clientRequestId: `${kind}-run` });
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toEqual({ item });
+      // The clients' parser keeps the marker on the first delivery and on the replayed one.
+      const parsed = reminderListResponseSchema.parse(
+        await (await call(base, DESKTOP, "/v1/reminders")).json(),
+      );
+      expect(parsed.items.find(({ id }) => id === item.id)?.manual).toBe(true);
+      const route = `/v1/reminders/${reminder.id}`;
+      expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(204);
+    }
+    expect((await run(crypto.randomUUID(), { clientRequestId: "x" })).status).toBe(404);
+    await service.close();
+
+    service = createControlService({ ledgerPath: path, authenticate });
+    cleanups.push(() => service.close());
+    base = `http://127.0.0.1:${service.server.port}`;
+    const listed = reminderListResponseSchema.parse(
+      await (await call(base, DESKTOP, "/v1/reminders")).json(),
+    );
+    expect(listed.reminders).toEqual([]);
+    expect(listed.items.map(({ manual }) => manual)).toEqual([true, true]);
+    expect(listed.items.map(({ id }) => id).toSorted()).toEqual(
+      Object.values(items)
+        .map((item) => (item as { id: string }).id)
+        .toSorted(),
+    );
+    for (const [kind, reminder] of Object.entries(reminders)) {
+      const replay = await run(reminder.id, { clientRequestId: `${kind}-run` });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual({ item: items[kind] });
+      expect((await run(reminder.id, { clientRequestId: `${kind}-new` })).status).toBe(404);
+      const { id } = items[kind] as { id: string };
+      expect(
+        (await call(base, DESKTOP, `/v1/reminder-items/${id}/ack`, { method: "POST" })).status,
+      ).toBe(204);
+    }
+    // Acknowledged and cancelled, the original request still answers with its item.
+    for (const [kind, reminder] of Object.entries(reminders)) {
+      const replay = await run(reminder.id, { clientRequestId: `${kind}-run` });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual({ item: items[kind] });
+    }
+    expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
+      reminders: [],
+      items: [],
+    });
+  });
+
+  test("request IDs SQLite cannot store exactly, and a busy store, are refused distinctly", async () => {
+    const path = await ledgerPath();
+    const ledger = new Ledger(path);
+    ledger.database.exec("PRAGMA busy_timeout = 50");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === `Bearer ${DESKTOP}` ? { kind: "admin" } : false,
+    });
+    cleanups.push(async () => {
+      await service.close();
+      ledger.close();
+    });
+    const base = `http://127.0.0.1:${service.server.port}`;
+    const post = (route: string, body: unknown) =>
+      call(base, DESKTOP, route, { method: "POST", body: JSON.stringify(body) });
+    const created = await post("/v1/reminders", {
+      title: "Daily",
+      cron: "0 9 * * *",
+      timezone: MADRID,
+    });
+    const { reminder } = (await created.json()) as { reminder: { id: string } };
+    const route = `/v1/reminders/${reminder.id}/run`;
+    // A lone surrogate would be stored as U+FFFD and swallow that later, distinct request.
+    expect((await post(route, { clientRequestId: "\ud800" })).status).toBe(400);
+    // U+FFFD itself and a well-formed surrogate pair are ordinary, distinct IDs.
+    expect((await post(route, { clientRequestId: "\ufffd" })).status).toBe(201);
+    expect((await post(route, { clientRequestId: "\ud83d\ude00" })).status).toBe(201);
+    const lone = { title: "Once", cron: "0 9 * * *", clientRequestId: "a\udfff" };
+    expect((await post("/v1/reminders", lone)).status).toBe(400);
+
+    const other = new Ledger(path);
+    other.database.exec("BEGIN IMMEDIATE");
+    try {
+      const locked = await post(route, { clientRequestId: "while-locked" });
+      expect(locked.status).toBe(503);
+      expect(await locked.json()).toMatchObject({ error: { code: "unavailable" } });
+      expect(
+        (await call(base, DESKTOP, `/v1/reminders/${reminder.id}`, { method: "DELETE" })).status,
+      ).toBe(503);
+    } finally {
+      other.database.exec("ROLLBACK");
+      other.close();
+    }
+    // Retrying with the same ID after the transient 503 delivers exactly one item.
+    const retried = await post(route, { clientRequestId: "while-locked" });
+    expect(retried.status).toBe(201);
+    const { item } = (await retried.json()) as { item: { id: string } };
+    const again = await post(route, { clientRequestId: "while-locked" });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { item: { id: string } }).item.id).toBe(item.id);
+    expect(
+      reminderListResponseSchema
+        .parse(await (await call(base, DESKTOP, "/v1/reminders")).json())
+        .items.map(({ manual }) => manual),
+    ).toEqual([true, true, true]);
+  });
+});

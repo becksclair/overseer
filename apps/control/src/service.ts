@@ -12,6 +12,7 @@ import type {
   SessionOwner,
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
+import { SQLiteError } from "bun:sqlite";
 import { PhoneActions } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import {
@@ -431,6 +432,23 @@ function bootstrap(input: unknown): SessionBootstrap {
     owner,
     afterSequence: afterSequence as number,
   };
+}
+
+const busy = (error: unknown) =>
+  error instanceof SQLiteError && /^SQLITE_(?:BUSY|LOCKED)/.test(error.code ?? "");
+
+/** Maps a reminder store error to its response; contention is retryable, not the caller's fault. */
+function reminderFailure(error: unknown): Response {
+  if (busy(error))
+    return errorResponse("unavailable", "The reminder store is busy; retry the request", 503);
+  if (error instanceof ReminderNotFoundError) return errorResponse("not_found", error.message, 404);
+  if (error instanceof ReminderConflictError) return errorResponse("conflict", error.message, 409);
+  if (error instanceof ReminderGoneError) return errorResponse("gone", error.message, 410);
+  return errorResponse(
+    "invalid_request",
+    safeMessage(error),
+    error instanceof RequestBodyTooLarge ? 413 : 400,
+  );
 }
 
 /** The named fields that are present, rejecting any that are not strings. */
@@ -1231,75 +1249,84 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       const reminderMatch = /^\/v1\/reminders(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+      const reminderRunMatch = /^\/v1\/reminders\/([a-f0-9-]{36})\/run$/.exec(url.pathname);
       const reminderAckMatch = /^\/v1\/reminder-items\/([a-f0-9-]{36})\/ack$/.exec(url.pathname);
-      if (reminderMatch || reminderAckMatch) {
-        if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
-          return errorResponse("forbidden", "Active Android device authorization required", 403);
-        if (reminderAckMatch && request.method === "POST")
-          return reminders.acknowledge(reminderAckMatch[1]!)
-            ? new Response(null, { status: 204 })
-            : errorResponse("not_found", "Reminder item unavailable", 404);
-        if (reminderMatch && !reminderMatch[1] && request.method === "GET")
-          return json(reminders.list());
-        if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
-          try {
-            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
-              string,
-              unknown
-            >;
-            if (typeof body.title !== "string") throw new Error("title is required");
-            const { reminder, created } = reminders.create({
-              title: body.title,
-              ...stringFields(body, [
-                "dueAt",
-                "cron",
-                "timezone",
-                "missedRunPolicy",
-                "clientRequestId",
-              ]),
-            });
-            return json({ reminder }, created ? 201 : 200);
-          } catch (error) {
-            if (error instanceof ReminderGoneError)
-              return errorResponse("gone", error.message, 410);
-            return errorResponse(
-              "invalid_request",
-              safeMessage(error),
-              error instanceof RequestBodyTooLarge ? 413 : 400,
-            );
+      if (reminderMatch || reminderRunMatch || reminderAckMatch) {
+        try {
+          if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
+            return errorResponse("forbidden", "Active Android device authorization required", 403);
+          if (reminderAckMatch && request.method === "POST")
+            return reminders.acknowledge(reminderAckMatch[1]!)
+              ? new Response(null, { status: 204 })
+              : errorResponse("not_found", "Reminder item unavailable", 404);
+          if (reminderRunMatch && request.method === "POST") {
+            try {
+              const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+                string,
+                unknown
+              >;
+              if (typeof body.clientRequestId !== "string")
+                throw new Error("clientRequestId is required");
+              const { item, created } = reminders.runNow(
+                reminderRunMatch[1]!,
+                body.clientRequestId,
+              );
+              return json({ item }, created ? 201 : 200);
+            } catch (error) {
+              return reminderFailure(error);
+            }
           }
-        }
-        if (reminderMatch?.[1] && request.method === "PATCH") {
-          try {
-            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
-              string,
-              unknown
-            >;
-            if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
-              throw new Error("revision is required");
-            return json({
-              reminder: reminders.update(reminderMatch[1], {
-                revision: body.revision,
-                ...stringFields(body, ["title", "cron", "timezone", "missedRunPolicy"]),
-              }),
-            });
-          } catch (error) {
-            if (error instanceof ReminderNotFoundError)
-              return errorResponse("not_found", error.message, 404);
-            if (error instanceof ReminderConflictError)
-              return errorResponse("conflict", error.message, 409);
-            return errorResponse(
-              "invalid_request",
-              safeMessage(error),
-              error instanceof RequestBodyTooLarge ? 413 : 400,
-            );
+          if (reminderMatch && !reminderMatch[1] && request.method === "GET")
+            return json(reminders.list());
+          if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
+            try {
+              const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+                string,
+                unknown
+              >;
+              if (typeof body.title !== "string") throw new Error("title is required");
+              const { reminder, created } = reminders.create({
+                title: body.title,
+                ...stringFields(body, [
+                  "dueAt",
+                  "cron",
+                  "timezone",
+                  "missedRunPolicy",
+                  "clientRequestId",
+                ]),
+              });
+              return json({ reminder }, created ? 201 : 200);
+            } catch (error) {
+              return reminderFailure(error);
+            }
           }
+          if (reminderMatch?.[1] && request.method === "PATCH") {
+            try {
+              const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+                string,
+                unknown
+              >;
+              if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
+                throw new Error("revision is required");
+              return json({
+                reminder: reminders.update(reminderMatch[1], {
+                  revision: body.revision,
+                  ...stringFields(body, ["title", "cron", "timezone", "missedRunPolicy"]),
+                }),
+              });
+            } catch (error) {
+              return reminderFailure(error);
+            }
+          }
+          if (reminderMatch?.[1] && request.method === "DELETE")
+            return reminders.cancel(reminderMatch[1])
+              ? new Response(null, { status: 204 })
+              : errorResponse("not_found", "No scheduled reminder with that ID", 404);
+          return errorResponse("method_not_allowed", "Unsupported reminder request", 405);
+        } catch (error) {
+          if (busy(error)) return reminderFailure(error);
+          throw error;
         }
-        if (reminderMatch?.[1] && request.method === "DELETE")
-          return reminders.cancel(reminderMatch[1])
-            ? new Response(null, { status: 204 })
-            : errorResponse("not_found", "No scheduled reminder with that ID", 404);
-        return errorResponse("method_not_allowed", "Unsupported reminder request", 405);
       }
       const bookmarkMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/bookmarks(?:\/([^/]+))?$/,
