@@ -307,6 +307,8 @@ test("installed tools learn from local evidence and acknowledge only a verified 
   expect(JSON.parse((await run("history.js", "next", "--local")).stdout)?.sourceRef).toBe(
     sourceRef,
   );
+  // An empty disposition, such as an unset shell variable, is not a plain acknowledgement.
+  expect((await run("history.js", "done", sourceRef, "")).exitCode).toBe(1);
   const done = await run("history.js", "done", sourceRef, "--wrote", `retry-playback@${sha256}`);
   expect(done).toMatchObject({ exitCode: 0, stderr: "" });
   expect(JSON.parse((await run("history.js", "next", "--local")).stdout)).toBeNull();

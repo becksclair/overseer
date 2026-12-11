@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSkill, writeSkill } from "./operator-learning-skill.ts";
+import { listSkills, readSkill, writeSkill } from "./operator-learning-skill.ts";
 
 const directories: string[] = [];
 
@@ -64,6 +65,11 @@ test("leaves bundled, hand-authored and linked skills to their owners", async ()
     writeSkill(root, "music-playback", skill("music-playback", "Replace"), "absent"),
   ).rejects.toMatchObject({ code: "protected" });
   expect(readFileSync(join(shared, "SKILL.md"), "utf8")).toBe(linked);
+  // Shared and bundled skills stay readable for matching.
+  expect(await listSkills(root)).toEqual([
+    { name: "kate-learn", description: "bundled", learned: false },
+    { name: "music-playback", description: "Use when testing.", learned: true },
+  ]);
 });
 
 test("accepts only a confined name whose content declares itself as that learned skill", async () => {
@@ -81,17 +87,44 @@ test("accepts only a confined name whose content declares itself as that learned
   expect(await readSkill(root, "queue-music")).toMatchObject({ sha256: null });
 });
 
-test("a writer that finds another write in progress changes nothing", async () => {
+test("a writer waits out another write, and a writer that died holding the lock blocks nothing", async () => {
   const root = workspace();
   const { sha256 } = await writeSkill(root, "queue-music", skill("queue-music", "Base"), "absent");
-  const lock = join(root, ".agents/skills/queue-music/.skill-write.lock");
-  writeFileSync(lock, "1");
+  const lockFile = join(root, ".overseer-learning/skill-writes.sqlite");
+  const holder = new Database(lockFile);
+  holder.exec("BEGIN IMMEDIATE");
   await expect(
-    writeSkill(root, "queue-music", skill("queue-music", "Blocked"), sha256),
+    writeSkill(root, "queue-music", skill("queue-music", "Blocked"), sha256, { waitMs: 100 }),
   ).rejects.toMatchObject({ code: "busy" });
-  expect(readFileSync(lock, "utf8")).toBe("1");
+  holder.exec("ROLLBACK");
+  holder.close();
+
+  // A writer process that is killed while it holds the lock.
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `const { Database } = require("bun:sqlite");
+       globalThis.lock = new Database(${JSON.stringify(lockFile)});
+       globalThis.lock.exec("BEGIN IMMEDIATE");
+       console.log("locked");
+       setInterval(() => globalThis.lock, 1000);`,
+    ],
+    { stdout: "pipe" },
+  );
+  try {
+    const reader = child.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("locked");
+    await expect(
+      writeSkill(root, "queue-music", skill("queue-music", "Blocked"), sha256, { waitMs: 100 }),
+    ).rejects.toMatchObject({ code: "busy" });
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+  }
+  await writeSkill(root, "queue-music", skill("queue-music", "After"), sha256);
   expect(readFileSync(join(root, ".agents/skills/queue-music/SKILL.md"), "utf8")).toBe(
-    skill("queue-music", "Base"),
+    skill("queue-music", "After"),
   );
 });
 
