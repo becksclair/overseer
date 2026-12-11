@@ -18,6 +18,51 @@ test("parses the daemon's reminder list with the original due time", () => {
   ).toThrow();
 });
 
+const oneShot = {
+  id: "1d2c3b4a-5e6f-4a1b-8c2d-3e4f5a6b7c8d",
+  title: "Call the vet",
+  dueAt: "2026-12-12T09:00:00.000Z",
+  timezone: "Europe/Oslo",
+  createdAt: "2026-12-11T07:00:00.000Z",
+};
+
+test("an older daemon's one-shot reminders and items still parse, as one-shots", () => {
+  expect(reminderListResponseSchema.parse({ reminders: [oneShot], items: [item] })).toEqual({
+    reminders: [{ ...oneShot, kind: "once" }],
+    items: [item],
+  });
+});
+
+test("keeps recurring definitions, run state and missed-slot counts", () => {
+  const recurring = {
+    ...oneShot,
+    kind: "recurring",
+    revision: 3,
+    runCount: 12,
+    lastFiredAt: "2026-12-11T08:00:00.000Z",
+    cron: "0 9 * * 1-5",
+    missedRunPolicy: "run_once",
+  };
+  const once = { ...oneShot, kind: "once", revision: 1, runCount: 0 };
+  const coalesced = { ...item, missedSlots: 1000, missedSlotsLowerBound: true, manual: true };
+  expect<unknown>(
+    reminderListResponseSchema.parse({
+      reminders: [recurring, once],
+      items: [coalesced, { ...item, missedSlots: 0 }],
+    }),
+  ).toEqual({ reminders: [recurring, once], items: [coalesced, { ...item, missedSlots: 0 }] });
+  for (const broken of [
+    { ...recurring, cron: undefined },
+    { ...recurring, missedRunPolicy: "sometimes" },
+    { ...recurring, kind: "weekly" },
+    { ...once, runCount: -1 },
+  ])
+    expect(() => reminderListResponseSchema.parse({ reminders: [broken], items: [] })).toThrow();
+  expect(() =>
+    reminderListResponseSchema.parse({ reminders: [], items: [{ ...item, missedSlots: 1.5 }] }),
+  ).toThrow();
+});
+
 test("acknowledges an item by its lowercase ID only", () => {
   expect(reminderAckPath(item.id.toUpperCase())).toBe(`/v1/reminder-items/${item.id}/ack`);
   expect(() => reminderAckPath("../v1/reminders")).toThrow();

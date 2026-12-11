@@ -1,13 +1,39 @@
 import { z } from "zod";
 
-/** A reminder that has not fired yet. */
-const scheduledReminderSchema = z.object({
+const scheduledFields = {
   id: z.uuid(),
   title: z.string(),
+  /** The next time it is due. */
   dueAt: z.iso.datetime({ offset: true }),
   timezone: z.string(),
   createdAt: z.iso.datetime({ offset: true }),
-});
+  /** Bumped by every edit; send it back with an edit so it cannot overwrite a newer one. */
+  revision: z.number().int().min(1).optional(),
+  /** Items it has delivered, on schedule or run manually. */
+  runCount: z.number().int().min(0).optional(),
+  lastFiredAt: z.iso.datetime({ offset: true }).optional(),
+};
+
+/**
+ * A reminder still scheduled to fire. Daemons from before recurring reminders send no `kind`; they
+ * only had one-shots, so those parse as `once`.
+ */
+const scheduledReminderSchema = z.preprocess(
+  (value) =>
+    value !== null && typeof value === "object" && !("kind" in value)
+      ? { ...value, kind: "once" }
+      : value,
+  z.discriminatedUnion("kind", [
+    z.object({ ...scheduledFields, kind: z.literal("once") }),
+    z.object({
+      ...scheduledFields,
+      kind: z.literal("recurring"),
+      /** Five-field cron, read in `timezone`. */
+      cron: z.string(),
+      missedRunPolicy: z.enum(["coalesce", "skip", "run_once"]),
+    }),
+  ]),
+);
 
 /** A fired reminder shared by every client until one of them acknowledges it. */
 const reminderItemSchema = z.object({
@@ -22,6 +48,13 @@ const reminderItemSchema = z.object({
   timezone: z.string(),
   firedAt: z.iso.datetime({ offset: true }),
   overdue: z.boolean(),
+  /**
+   * Missed slots this item stands for: 0 on time, 1 for one missed slot, more when coalesced.
+   * Absent from daemons that predate recurring reminders.
+   */
+  missedSlots: z.number().int().min(0).optional(),
+  /** Present when more slots were missed than one catch-up counts; `missedSlots` is a minimum. */
+  missedSlotsLowerBound: z.literal(true).optional(),
   /** Present when the item came from running the reminder now rather than from its schedule. */
   manual: z.literal(true).optional(),
 });
@@ -33,6 +66,7 @@ export const reminderListResponseSchema = z.object({
 });
 
 export type ReminderItem = z.infer<typeof reminderItemSchema>;
+export type ScheduledReminder = z.infer<typeof scheduledReminderSchema>;
 
 /** `POST /v1/reminder-items/:id/ack`; the daemon accepts only lowercase UUIDs in the path. */
 export const reminderAckPath = (itemId: string) =>

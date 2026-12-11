@@ -1070,3 +1070,49 @@ describe("manual runs", () => {
     ).toEqual([true, true, true]);
   });
 });
+
+describe("shared wire contract", () => {
+  test("the clients' parser keeps everything the daemon sends about both kinds", async () => {
+    const ledger = new Ledger(":memory:");
+    const long = Date.parse("2026-01-05T09:00:00.000Z");
+    const { reminder: daily } = ledger.reminders.create(
+      { title: "Every minute", cron: "* * * * *", timezone: "UTC", missedRunPolicy: "coalesce" },
+      long,
+    );
+    // An outage past the counting bound leaves a coalesced item with a lower-bound count.
+    ledger.reminders.fireDue(long + 2000 * 60_000, long + 2000 * 60_000);
+    ledger.reminders.runNow(daily.id, "manual-1", long + 2000 * 60_000 + 1);
+    ledger.reminders.create(
+      { title: "Once", dueAt: new Date(Date.now() + HOUR).toISOString(), timezone: MADRID },
+      Date.now(),
+    );
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === `Bearer ${DESKTOP}` ? { kind: "admin" } : false,
+    });
+    cleanups.push(async () => {
+      await service.close();
+      ledger.close();
+    });
+    const raw = (await (
+      await call(`http://127.0.0.1:${service.server.port}`, DESKTOP, "/v1/reminders")
+    ).json()) as {
+      reminders: Array<Record<string, unknown>>;
+      items: Array<Record<string, unknown>>;
+    };
+    expect<unknown>(reminderListResponseSchema.parse(raw)).toEqual(raw);
+    expect(raw.reminders.map(({ kind }) => kind).toSorted()).toEqual(["once", "recurring"]);
+    expect(raw.reminders.find(({ kind }) => kind === "recurring")).toMatchObject({
+      cron: "* * * * *",
+      missedRunPolicy: "coalesce",
+      revision: 1,
+      runCount: expect.any(Number),
+      lastFiredAt: expect.any(String),
+    });
+    expect(raw.items).toContainEqual(
+      expect.objectContaining({ missedSlots: MAX_COUNTED_SLOTS, missedSlotsLowerBound: true }),
+    );
+    expect(raw.items).toContainEqual(expect.objectContaining({ manual: true, missedSlots: 0 }));
+  });
+});
