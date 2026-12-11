@@ -8,7 +8,8 @@
  *
  * Control endpoints (POST, JSON): /control/fail-upgrades {count} refuses WebSocket upgrades,
  * /control/fail-requests {count} closes the socket on `response.create` before any event (a
- * transient blip on a pooled socket), /control/slow {ms} paces events.
+ * transient blip on a pooled socket), /control/slow {ms} paces events. GET /control/state returns
+ * the requests so far and the open socket count.
  */
 import type { Server, ServerWebSocket } from "bun";
 
@@ -124,14 +125,17 @@ export function startCodexMock(port = 0) {
         slowMs = ((await req.json()) as { ms: number }).ms;
         return Response.json({ ok: true });
       }
+      if (url.pathname === "/control/state") {
+        return Response.json({ requests, openSockets: open.size });
+      }
       if (url.pathname !== CODEX_PATH) return new Response("not found", { status: 404 });
 
       if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        betaHeaders.push(req.headers.get("openai-beta"));
         if (failUpgrades > 0) {
           failUpgrades--;
           return new Response("upgrade refused by mock", { status: 503 });
         }
-        betaHeaders.push(req.headers.get("openai-beta"));
         if (srv.upgrade(req, { data: undefined })) return undefined;
         return new Response("upgrade failed", { status: 400 });
       }

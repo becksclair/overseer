@@ -94,7 +94,8 @@ async function liveCredential(): Promise<Credential> {
   const problem =
     stored?.type !== "oauth"
       ? "missing"
-      : stored.expires <= Date.now() + 60_000
+      : // Pi refreshes OAuth credentials within five minutes of expiry, which would write.
+        stored.expires <= Date.now() + 5 * 60_000
         ? "expired"
         : undefined;
   if (problem) {
@@ -112,6 +113,25 @@ registerBunOAuthFlows();
 const timers = installTimerLedger();
 const control = (path: string, body: unknown) =>
   fetch(`${mockUrl}/control/${path}`, { method: "POST", body: JSON.stringify(body) });
+const mockState = async () =>
+  (await (await fetch(`${mockUrl}/control/state`)).json()) as {
+    requests: Array<{ transport: string }>;
+    openSockets: number;
+  };
+/** Transports the mock saw while `action` ran. */
+async function wire(action: () => Promise<unknown>) {
+  const before = (await mockState()).requests.length;
+  await action();
+  return [...new Set((await mockState()).requests.slice(before).map((r) => r.transport))];
+}
+async function openSocketsSettled(expected: number) {
+  for (let i = 0; i < 40; i++) {
+    const { openSockets } = await mockState();
+    if (openSockets === expected) return openSockets;
+    await Bun.sleep(25);
+  }
+  return (await mockState()).openSockets;
+}
 
 const models = createModels({
   credentials: new ReadOnlyStore(
@@ -156,7 +176,6 @@ async function turn(agent: Agent, prompt = "When does the pharmacy close? Check 
   return {
     stopReason: last?.role === "assistant" ? last.stopReason : undefined,
     answered: textOf(last).includes(PHARMACY_FACT) || saysPharmacyCloses(textOf(last)),
-    error: last?.role === "assistant" ? last.errorMessage?.slice(0, 160) : undefined,
   };
 }
 
@@ -199,29 +218,37 @@ async function wrapper() {
   const result: Record<string, unknown> = {};
   const session = sessions.open("preflight-wrapper");
   const agent = agentFor(session.sessionId, session);
+  const bystander = sessions.open("preflight-bystander");
+  const bystanderAgent = agentFor(bystander.sessionId, bystander);
 
   // Multi-turn reuse with delta continuation.
   result.turns = [await turn(agent), await turn(agent)];
   result.afterReuse = session.counters();
 
-  // Transient blip: one dropped request falls back to SSE and pins the session there.
+  // Transient blip on two sessions: each falls back to SSE and pins itself there.
+  await turn(bystanderAgent);
+  await control("fail-requests", { count: 1 });
+  await turn(bystanderAgent);
   await control("fail-requests", { count: 1 });
   const blip = await turn(agent);
-  const pinnedAfterBlip = session.onSse;
-  const beforeBackoff = await turn(agent); // backoff not elapsed: still SSE
-  const stillPinned = session.onSse;
+  const pinnedAfterBlip = session.onSse && bystander.onSse;
+  const beforeBackoffWire = await wire(() => turn(agent));
   clock += 1_000;
-  const recovered = await turn(agent); // backoff elapsed: back on WebSocket
+  let recovered;
+  const recoveredWire = await wire(async () => (recovered = await turn(agent)));
   result.recovery = {
     blip,
     pinnedAfterBlip,
-    beforeBackoff,
-    stillPinned,
+    beforeBackoffWire,
     recovered,
+    recoveredWire,
     onSseAfterRecovery: session.onSse,
+    // A reset of every session would unpin this one too.
+    bystanderStillPinned: bystander.onSse,
   };
 
-  // Bounded: an endpoint that keeps refusing upgrades exhausts the retries and stays on SSE.
+  // Bounded: an endpoint that keeps refusing upgrades exhausts the retries and stays on SSE,
+  // even after upgrades work again.
   await control("fail-requests", { count: 1 });
   await control("fail-upgrades", { count: 100 });
   const bounded = [];
@@ -230,19 +257,58 @@ async function wrapper() {
     bounded.push((await turn(agent)).stopReason);
   }
   await control("fail-upgrades", { count: 0 });
-  result.bounded = { stopReasons: bounded, counters: session.counters() };
+  clock += 10_000;
+  const exhaustedWire = await wire(() => turn(agent));
+  result.bounded = { stopReasons: bounded, exhaustedWire, counters: session.counters() };
+
+  // An aborted recovery probe is not a success, so the next pin waits for the second backoff.
+  const probe = sessions.open("preflight-probe");
+  const probeAgent = agentFor(probe.sessionId, probe);
+  await turn(probeAgent);
+  await control("fail-requests", { count: 1 });
+  await turn(probeAgent);
+  clock += 1_000;
+  await control("slow", { ms: 40 });
+  const probeAborted = await abortedTurn(probeAgent);
+  await control("slow", { ms: 0 });
+  await control("fail-requests", { count: 1 });
+  await turn(probeAgent);
+  clock += 1_000;
+  result.probe = {
+    aborted: probeAborted,
+    wireAfterFirstBackoff: await wire(() => turn(probeAgent)),
+  };
 
   await control("slow", { ms: 40 });
   const abortSession = sessions.open("preflight-abort");
   result.abort = await abortThenFollowUp(abortSession);
   await control("slow", { ms: 0 });
-  return { ...result, ...shutdown([session, abortSession]) };
+
+  // Close one idle session directly while another keeps its pooled socket.
+  const keeper = sessions.open("preflight-keeper");
+  const keeperAgent = agentFor(keeper.sessionId, keeper);
+  await turn(keeperAgent);
+  const beforeClose = { heldTimers: timers.held(), openSockets: await openSocketsSettled(2) };
+  abortSession.close();
+  const afterClose = {
+    heldTimers: timers.held(),
+    openSockets: await openSocketsSettled(1),
+    statsLeft: Boolean(getOpenAICodexWebSocketDebugStats(abortSession.sessionId)),
+  };
+  const reusedBefore = keeper.counters().connectionsReused;
+  const keeperTurn = await turn(keeperAgent);
+  result.close = {
+    beforeClose,
+    afterClose,
+    keeperTurn,
+    keeperReused: keeper.counters().connectionsReused > reusedBefore,
+  };
+
+  return { ...result, ...shutdown([session, bystander, probe, abortSession, keeper]) };
 }
 
-/** Abort mid-stream on a reused socket, then a follow-up on the same agent. */
-async function abortThenFollowUp(session: CodexTransportSession) {
-  const agent = agentFor(session.sessionId, session);
-  const first = await turn(agent);
+/** Aborts the turn at its first streamed delta. */
+async function abortedTurn(agent: Agent) {
   let fired = false;
   const unsubscribe = agent.subscribe((event: AgentEvent) => {
     if (
@@ -254,10 +320,18 @@ async function abortThenFollowUp(session: CodexTransportSession) {
       agent.abort();
     }
   });
-  const aborted = await turn(agent, "Check the notebook for the pharmacy again, slowly.");
+  const outcome = await turn(agent, "Check the notebook for the pharmacy again, slowly.");
   unsubscribe();
+  return { fired, ...outcome };
+}
+
+/** Abort mid-stream on a reused socket, then a follow-up on the same agent. */
+async function abortThenFollowUp(session: CodexTransportSession) {
+  const agent = agentFor(session.sessionId, session);
+  const first = await turn(agent);
+  const aborted = await abortedTurn(agent);
   const followUp = await turn(agent);
-  return { first, fired, aborted, followUp, counters: session.counters() };
+  return { first, fired: aborted.fired, aborted, followUp, counters: session.counters() };
 }
 
 /** Daemon shutdown with an idle pooled socket on each session. */

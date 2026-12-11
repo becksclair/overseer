@@ -62,12 +62,13 @@ function runClient(
     let stdout = "";
     let stderr = "";
     let settledAt: number | undefined;
-    let openSocketsAtSettled: number | undefined;
+    let exitedAt: number | undefined;
+    let socketCheck: Promise<number | undefined> = Promise.resolve(undefined);
     let killed = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const overall = setTimeout(() => child.kill("SIGKILL"), 180_000);
     child.stderr.on("data", (d) => (stderr += d));
-    child.stdout.on("data", async (d) => {
+    child.stdout.on("data", (d) => {
       stdout += d;
       if (settledAt === undefined && stdout.includes("SETTLED")) {
         settledAt = performance.now();
@@ -76,12 +77,17 @@ function runClient(
           child.kill("SIGKILL");
         }, EXIT_DEADLINE_MS);
         // Close frames are asynchronous; give them a moment to land on the server.
-        if (!mock) return;
-        for (let i = 0; i < 20 && mock.openSockets() > 0; i++) await Bun.sleep(25);
-        openSocketsAtSettled = mock.openSockets();
+        if (mock) {
+          socketCheck = (async () => {
+            for (let i = 0; i < 20 && mock.openSockets() > 0; i++) await Bun.sleep(25);
+            return mock.openSockets();
+          })();
+        }
       }
     });
-    child.on("exit", (status) => {
+    child.on("exit", () => (exitedAt = performance.now()));
+    // "close" fires after the process exited and its stdio drained.
+    child.on("close", async (status) => {
       clearTimeout(overall);
       clearTimeout(deadline);
       const line = stdout.split("\n").find((l) => l.startsWith("RESULT "));
@@ -89,8 +95,10 @@ function runClient(
         status,
         result: line ? JSON.parse(line.slice(7)) : undefined,
         exitAfterSettledMs:
-          settledAt === undefined || killed ? null : Math.round(performance.now() - settledAt),
-        openSocketsAtSettled,
+          settledAt === undefined || exitedAt === undefined || killed
+            ? null
+            : Math.round(exitedAt - settledAt),
+        openSocketsAtSettled: await socketCheck,
         stderr: stderr.trim().slice(0, 600),
       });
     });
@@ -99,13 +107,17 @@ function runClient(
 
 type GateResult = Promise<string[]>;
 
+const sameList = (actual: unknown, expected: string[]) =>
+  JSON.stringify(actual) === JSON.stringify(expected);
+
 /** Real Codex, opt-in. Returns the names of failed assertions. */
 async function liveGate(binary: string, work: string, compileMs: number): GateResult {
   const run = await runClient(binary, work, "live");
   if (run.status === 3) {
     // The client refused before any request; the live check stays unverified.
-    console.log(JSON.stringify({ gate: "0.5 transport live", unverified: run.stderr }));
-    return ["live credential unusable"];
+    const code = run.stderr.match(/^LIVE_AUTH_[A-Z]+/)?.[0] ?? "LIVE_AUTH_UNUSABLE";
+    console.log(JSON.stringify({ gate: "0.5 transport live", unverified: code }));
+    return [`live credential unusable (${code})`];
   }
   const r = run.result ?? {};
   const assertions: Record<string, boolean> = {
@@ -133,7 +145,8 @@ async function liveGate(binary: string, work: string, compileMs: number): GateRe
         abort: r.abort,
         exitAfterSettledMs: run.exitAfterSettledMs,
         assertions,
-        stderr: run.stderr || undefined,
+        // Provider error text stays out of the output; rerun locally to inspect a failure.
+        status: run.status,
       },
       null,
       2,
@@ -175,13 +188,29 @@ async function deterministicGate(binary: string, work: string, compileMs: number
       r.recovery?.blip.stopReason === "stop" &&
       r.recovery.blip.answered &&
       r.recovery.pinnedAfterBlip,
-    "stays on SSE until backoff elapses": r.recovery?.stillPinned === true,
+    "stays on SSE until backoff elapses": sameList(r.recovery?.beforeBackoffWire, ["sse"]),
     "recovers to WebSocket after backoff":
-      r.recovery?.recovered.stopReason === "stop" && r.recovery.onSseAfterRecovery === false,
+      r.recovery?.recovered.stopReason === "stop" &&
+      sameList(r.recovery.recoveredWire, ["websocket"]) &&
+      r.recovery.onSseAfterRecovery === false,
+    "recovery resets only its own session": r.recovery?.bystanderStillPinned === true,
     "recovery is bounded":
       r.bounded?.stopReasons.every((s: string) => s === "stop") &&
       r.bounded.counters.recoveries === 3 &&
-      r.bounded.counters.recoveryExhausted === 1,
+      r.bounded.counters.recoveryExhausted === 1 &&
+      sameList(r.bounded.exhaustedWire, ["sse"]),
+    "aborted probe does not refill retries":
+      r.probe?.aborted.fired &&
+      r.probe.aborted.stopReason === "aborted" &&
+      sameList(r.probe.wireAfterFirstBackoff, ["sse"]),
+    "close releases only its session":
+      r.close?.beforeClose.heldTimers === 2 &&
+      r.close.beforeClose.openSockets === 2 &&
+      r.close.afterClose.heldTimers === 1 &&
+      r.close.afterClose.openSockets === 1 &&
+      r.close.afterClose.statsLeft === false &&
+      r.close.keeperTurn.answered &&
+      r.close.keeperReused,
     "clean abort then follow-up":
       r.abort?.fired && r.abort.aborted.stopReason === "aborted" && r.abort.followUp.answered,
     "zero held ref timers after shutdown": r.heldTimersAfterShutdown === 0,
