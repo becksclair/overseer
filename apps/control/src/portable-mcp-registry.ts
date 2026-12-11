@@ -1,3 +1,4 @@
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { z } from "zod";
 import type { PortableMcp } from "./portable-mcp.ts";
 
@@ -33,7 +34,7 @@ export function portableMcpRead(
         async invoke(
           requestedName: string,
           args: unknown,
-          { toolCallId, signal }: { toolCallId: string; signal?: AbortSignal },
+          { toolCallId, signal }: Parameters<OperatorToolBinding["invoke"]>[2],
         ): Promise<ReadResult> {
           const current = () => !signal?.aborted && isCurrent() === true;
           if (!current()) return stale;
@@ -68,7 +69,7 @@ export function portableMcpRead(
               : unavailable;
           }
         },
-      };
+      } satisfies OperatorToolBinding;
     },
   };
 }
