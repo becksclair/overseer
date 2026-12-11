@@ -5,6 +5,7 @@ import {
   type OperatorContract,
   type OperatorEvent,
 } from "@overseer/operator-contract";
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "./index.ts";
 import {
   fakeCodexToken,
@@ -366,7 +367,12 @@ describe("brain operator", () => {
       kind: "failed",
       phase: "pre-delete",
     });
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
     manager.settleWhenIdle(foreign);
+    expect(cleaned).toEqual([]);
+    manager.settleWhenIdle(operator.target);
+    expect(cleaned).toEqual([operator.target.threadId]);
     expect(await manager.bind(operator.target)).toBe(operator);
     expect(await manager.deleteTarget(operator.target)).toEqual({
       kind: "verified-absent",
