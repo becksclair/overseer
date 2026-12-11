@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,58 @@ const originalScope: DaemonToolScope = {
   connectionEpoch: 1,
   ownerId: "owner",
 };
+
+test("reminder reads require a live enrolled owner at offer and invoke", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const deviceId = crypto.randomUUID();
+    const enrollment = ledger.createAndroidEnrollmentTicket({
+      origin: "https://overseer.example.test/",
+      displayName: "Reminder fixture",
+    });
+    ledger.enrollAndroidDevice({
+      ticket: JSON.parse(enrollment.payload).ticket,
+      deviceId,
+      credential: "a".repeat(43),
+      displayName: "Reminder fixture",
+    });
+    const epoch = ledger.startSessionConnection("voice", "openai", "android", undefined, deviceId);
+    ledger.appendEvent("voice", epoch, {
+      eventId: "reminder-owner-ready",
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "SessionReady",
+      payload: { owner: "android", resumed: false },
+    });
+    const scope = { ...originalScope, connectionEpoch: epoch };
+    const policy = new DaemonToolPolicy(ledger);
+    const reads = spyOn(ledger.reminders, "foregroundList");
+    const active = policy.bind("user", () => scope);
+    const restricted = policy.bind("read-only", () => scope);
+
+    expect(active.tools.map(({ name }) => name)).toContain("list_reminders");
+    expect(restricted.tools.map(({ name }) => name)).not.toContain("list_reminders");
+    expect(restricted.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
+    expect(active.invoke("list_reminders", { ownerId: "forged" })).toMatchObject({
+      kind: "denied",
+    });
+    expect(reads).not.toHaveBeenCalled();
+    expect(active.invoke("list_reminders", {})).toMatchObject({
+      kind: "untrusted",
+      source: "reminders",
+    });
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    ledger.revokeAndroidDevice(deviceId);
+    expect(active.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
+    const stale = policy.bind("user", () => scope);
+    expect(stale.tools.map(({ name }) => name)).not.toContain("list_reminders");
+    expect(stale.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
+    expect(reads).toHaveBeenCalledTimes(1);
+  } finally {
+    ledger.close();
+  }
+});
 
 function response(
   approvalId: string,

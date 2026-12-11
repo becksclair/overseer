@@ -17,6 +17,13 @@ const listWatchRules = {
   risk: "read-only",
   inputSchema: z.strictObject({}),
 } as const;
+const listReminders = {
+  name: "list_reminders",
+  description:
+    "List a bounded view of scheduled, paused, and unread reminders for the current owner.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+} as const;
 const removeWatchRule = {
   name: "remove_watch_rule",
   description: "Ask for approval to remove a watch rule by ID.",
@@ -25,11 +32,20 @@ const removeWatchRule = {
   inputSchema: z.strictObject({ ruleId: z.uuid() }),
 } as const;
 
-export const watchRuleToolNames: readonly string[] = [listWatchRules.name, removeWatchRule.name];
+export const daemonPolicyToolNames: readonly string[] = [
+  listWatchRules.name,
+  removeWatchRule.name,
+  listReminders.name,
+];
 
 export type DaemonToolTrigger = "user" | "read-only";
 export type DaemonToolResult =
   | { kind: "result"; rules: WatchRule[] }
+  | {
+      kind: "untrusted";
+      source: "reminders";
+      data: ReturnType<Ledger["reminders"]["foregroundList"]>;
+    }
   | { kind: "approval-required"; approval: WatchRemovalApproval }
   | { kind: "denied"; reason: string };
 
@@ -37,12 +53,20 @@ export class DaemonToolPolicy {
   private readonly watchRules: WatchRulesBroker;
   private readonly approvals: DaemonToolApprovals;
 
-  constructor(ledger: Ledger, options: { watchRules?: WatchRulesBroker; now?: () => number } = {}) {
+  constructor(
+    private readonly ledger: Ledger,
+    options: { watchRules?: WatchRulesBroker; now?: () => number } = {},
+  ) {
     this.watchRules =
       options.watchRules ?? new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     if (!this.watchRules.usesDatabase(ledger.database))
       throw new Error("Watch rules must share the ledger connection with daemon tool approvals");
     this.approvals = new DaemonToolApprovals(ledger, this.watchRules, options.now);
+  }
+
+  private isReminderOwner(scope: DaemonToolScope): boolean {
+    // actionSession checks the current Android enrollment as well as release and handoff.
+    return this.ledger.actionSession(scope.sessionId)?.epoch === scope.connectionEpoch;
   }
 
   bind(
@@ -52,7 +76,12 @@ export class DaemonToolPolicy {
   ) {
     if (!expectedScope) throw new Error("An active task and authenticated owner are required");
     const key = daemonToolScopeKey(expectedScope);
-    const tools = trigger === "user" ? [listWatchRules, removeWatchRule] : [listWatchRules];
+    const offerReminders = trigger === "user" && this.isReminderOwner(expectedScope);
+    const tools = [
+      listWatchRules,
+      ...(trigger === "user" ? [removeWatchRule] : []),
+      ...(offerReminders ? [listReminders] : []),
+    ];
     return {
       tools,
       invoke: (name: string, args: unknown): DaemonToolResult => {
@@ -63,6 +92,17 @@ export class DaemonToolPolicy {
           if (!listWatchRules.inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid watch rule lookup arguments" };
           return { kind: "result", rules: this.watchRules.listRules() };
+        }
+        if (name === listReminders.name) {
+          if (!offerReminders || !this.isReminderOwner(current))
+            return { kind: "denied", reason: "Tool is unavailable for this trigger or owner" };
+          if (!listReminders.inputSchema.safeParse(args).success)
+            return { kind: "denied", reason: "Invalid reminder lookup arguments" };
+          return {
+            kind: "untrusted",
+            source: "reminders",
+            data: this.ledger.reminders.foregroundList(),
+          };
         }
         if (name !== removeWatchRule.name || trigger !== "user")
           return { kind: "denied", reason: "Tool is unavailable for this trigger" };
