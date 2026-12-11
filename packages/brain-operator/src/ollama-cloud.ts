@@ -77,11 +77,41 @@ const storedKeyOnly: ApiKeyAuth = {
   },
 };
 
-/** A bearer token: printable ASCII with no spaces, so it is sent exactly as stored. */
-const API_KEY = /^[\x21-\x7e]{1,4096}$/u;
+/** A bearer token (RFC 6750 `b64token`), so it is sent exactly as stored. */
+const API_KEY = /^(?=.{1,4096}$)[A-Za-z0-9\-._~+/]+=*$/u;
 
 /** The only request headers that reach Ollama Cloud, besides the authorization set here. */
 const FORWARDED_HEADERS = ["accept", "content-type"];
+
+/** The only body fields that reach Ollama Cloud: what Pi sends for a toolless child. */
+const FORWARDED_FIELDS = new Set([
+  "model",
+  "messages",
+  "stream",
+  "stream_options",
+  "max_tokens",
+  "reasoning_effort",
+]);
+
+/**
+ * Process settings the OpenAI SDK, Pi or Bun read on their own and that would change what this
+ * route sends or log the excerpt or key: added or replaced headers, another account, request and
+ * response bodies in the log, prompt caching, curl tracing. While any is set the route refuses to
+ * run, so none of them can apply to a request.
+ */
+const AMBIENT_SETTINGS = [
+  "OPENAI_CUSTOM_HEADERS",
+  "OPENAI_ORG_ID",
+  "OPENAI_PROJECT_ID",
+  "OPENAI_LOG",
+  "PI_CACHE_RETENTION",
+  "BUN_CONFIG_VERBOSE_FETCH",
+];
+
+/** The names, never the values, of the ambient settings that are set. */
+export function ollamaCloudAmbientSettings(environment: NodeJS.ProcessEnv = process.env): string[] {
+  return AMBIENT_SETTINGS.filter((name) => environment[name]);
+}
 
 /**
  * The models and efforts the route offers, for validating a configured tandem. Built from the
@@ -123,7 +153,7 @@ export function ollamaCloudProvider(): Provider {
  */
 export function pinnedCompletionsFetch(
   baseUrl: string,
-  apiKey: () => Promise<string | undefined>,
+  apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>,
 ): typeof fetch {
   const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/chat/completions`);
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -132,21 +162,43 @@ export function pinnedCompletionsFetch(
     const url = new URL(String(input));
     if (url.origin !== endpoint.origin || url.pathname !== endpoint.pathname || url.search)
       throw new Error("request outside the pinned Ollama Cloud endpoint");
-    const key = await apiKey();
-    if (!key || !API_KEY.test(key)) throw new Error("no usable Ollama Cloud key");
     const given = new Headers(init?.headers);
+    // The runtime alone owns retries: the SDK's own resend of the excerpt is refused.
+    if ((given.get("x-stainless-retry-count") ?? "0") !== "0")
+      throw new Error("Ollama Cloud requests are not retried");
+    if (typeof init?.body !== "string") throw new Error("Ollama Cloud request body is not JSON");
+    const sent = JSON.parse(init.body) as Record<string, unknown>;
+    const body = JSON.stringify(
+      Object.fromEntries(Object.entries(sent).filter(([field]) => FORWARDED_FIELDS.has(field))),
+    );
+    const signal = init.signal ?? undefined;
+    const key = await apiKey(signal);
+    if (!key || !API_KEY.test(key)) throw new Error("no usable Ollama Cloud key");
     const headers = new Headers({ authorization: `Bearer ${key}` });
     for (const name of FORWARDED_HEADERS) {
       const value = given.get(name);
       if (value !== null) headers.set(name, value);
     }
-    return fetch(url, {
-      method: init?.method ?? "POST",
+    const response = await fetch(url, {
+      method: "POST",
       headers,
-      body: init?.body ?? null,
-      signal: init?.signal ?? null,
+      body,
+      signal: signal ?? null,
       redirect: "error",
-    });
+      // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
+      proxy: false,
+      verbose: false,
+      tls: { rejectUnauthorized: true },
+    } as RequestInit);
+    // An error body can echo the request; the SDK logs it, so only the status passes through.
+    if (!response.ok) {
+      await response.body?.cancel();
+      return Response.json(
+        { error: { message: "Ollama Cloud request failed" } },
+        { status: response.status },
+      );
+    }
+    return response;
   }) as typeof fetch;
 }
 

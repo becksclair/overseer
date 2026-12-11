@@ -208,6 +208,14 @@ describe("the Ollama Cloud quietPrep route", () => {
       await expect(unset.probe()).rejects.toMatchObject({ reason: "credential-missing" });
       await unset.close();
 
+      // A setting the SDK or Bun would apply to the request stops startup, naming only the setting.
+      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).toThrow(
+        /cannot run while OPENAI_LOG is set/,
+      );
+      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).not.toThrow(
+        /debug-secret/,
+      );
+
       const symlinked = join(dir, "symlinked.json");
       await symlink(brainFile, symlinked);
       const hardLinked = join(dir, "hard-linked.json");

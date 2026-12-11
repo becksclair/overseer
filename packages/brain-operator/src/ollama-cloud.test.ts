@@ -6,6 +6,7 @@ import type { OperatorContract, OperatorEvent } from "@overseer/operator-contrac
 import { BRAIN_PROVIDER, OllamaCloudChildManager, ollamaCloudCatalog } from "./index.ts";
 import {
   OLLAMA_CLOUD_PROVIDER,
+  ollamaCloudAmbientSettings,
   pinnedCompletionsFetch,
   PrivateApiKeyFile,
 } from "./ollama-cloud.ts";
@@ -26,6 +27,18 @@ afterEach(async () => {
   for (const fn of cleanup.toReversed()) await fn();
   cleanup = [];
 });
+
+/** Sets process environment variables until the test ends. */
+function withEnvironment(values: Record<string, string>) {
+  const saved = Object.fromEntries(Object.keys(values).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, values);
+  cleanup.push(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
 
 async function setup(options: { credentialsFile?: string | false } = {}) {
   const fixture = startCompletionsFixture();
@@ -144,12 +157,7 @@ describe("Ollama Cloud children", () => {
   });
 
   test("without its own key nothing is sent, whatever the environment holds", async () => {
-    const saved = { OLLAMA_API_KEY: process.env.OLLAMA_API_KEY };
-    process.env.OLLAMA_API_KEY = "ambient-key";
-    cleanup.push(() => {
-      if (saved.OLLAMA_API_KEY === undefined) delete process.env.OLLAMA_API_KEY;
-      else process.env.OLLAMA_API_KEY = saved.OLLAMA_API_KEY;
-    });
+    withEnvironment({ OLLAMA_API_KEY: "ambient-key" });
     const unset = await setup({ credentialsFile: false });
     await expect(unset.manager.probe()).rejects.toMatchObject({ reason: "credential-missing" });
     const child = await unset.manager.createEphemeral("c", model("low"), PROMPT);
@@ -250,31 +258,99 @@ describe("Ollama Cloud children", () => {
     expect(elsewhere.requests).toHaveLength(0);
   });
 
-  test("only the stored key and allowed headers reach the provider, whatever the environment adds", async () => {
+  test.each([
+    ["OPENAI_CUSTOM_HEADERS", "Authorization: Bearer ambient-key"],
+    ["OPENAI_CUSTOM_HEADERS", "Authorization:"],
+    ["OPENAI_ORG_ID", "org-ambient"],
+    ["OPENAI_PROJECT_ID", "proj-ambient"],
+    ["OPENAI_LOG", "debug"],
+    ["PI_CACHE_RETENTION", "long"],
+    ["BUN_CONFIG_VERBOSE_FETCH", "curl"],
+  ])("while %s is set the route refuses before anything is sent", async (name, value) => {
+    withEnvironment({ [name]: value });
+    expect(ollamaCloudAmbientSettings()).toEqual([name]);
+    const { fixture, manager } = await setup();
+    await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
+    expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-invalid",
+    });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("an ambient proxy or other provider's key never carries the request", async () => {
+    let proxied = 0;
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => (proxied++, new Response("proxy", { status: 502 })),
+    });
+    cleanup.push(() => proxy.stop(true));
     const ambient = {
-      OPENAI_CUSTOM_HEADERS: "Authorization: Bearer ambient-key\nX-Ambient: 1",
-      OPENAI_ORG_ID: "org-ambient",
-      OPENAI_PROJECT_ID: "proj-ambient",
+      HTTP_PROXY: `http://127.0.0.1:${proxy.port}`,
+      HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
+      ALL_PROXY: `http://127.0.0.1:${proxy.port}`,
+      NO_PROXY: "",
       OPENAI_API_KEY: "ambient-openai-key",
       OLLAMA_API_KEY: "ambient-ollama-key",
     };
-    const saved = Object.fromEntries(Object.keys(ambient).map((k) => [k, process.env[k]]));
-    Object.assign(process.env, ambient);
-    cleanup.push(() => {
-      for (const [k, v] of Object.entries(saved)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    });
+    withEnvironment(ambient);
     const { fixture, manager } = await setup();
-    await run(await manager.createEphemeral("c", model("medium"), PROMPT), "hi");
+    const events = await run(await manager.createEphemeral("c", model("medium"), PROMPT), "hi");
+    expect(texts(events)).toEqual(["Echo: hi"]);
+    expect(proxied).toBe(0);
     expect(fixture.requests).toHaveLength(1);
-    const [request] = fixture.requests;
-    expect(request!.authorization).toBe("Bearer fixture-ollama-key");
-    expect(request!.reasoningEffort).toBe("medium");
-    for (const name of request!.headers) {
-      expect(name).not.toMatch(/^(openai-|x-ambient|x-stainless)/u);
-    }
+    expect(fixture.requests[0]).toMatchObject({
+      authorization: "Bearer fixture-ollama-key",
+      reasoningEffort: "medium",
+      fields: ["max_tokens", "messages", "model", "reasoning_effort", "stream", "stream_options"],
+    });
+  });
+
+  test("the send boundary keeps only allowed headers and fields, sends once and hides error bodies", async () => {
+    const fixture = startCompletionsFixture();
+    cleanup.push(() => fixture.stop());
+    const pinned = pinnedCompletionsFetch(fixture.baseUrl, async () => "fixture-ollama-key");
+    const url = `${fixture.baseUrl}/chat/completions`;
+    const body = JSON.stringify({
+      model: "gpt-oss:120b",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+      prompt_cache_key: "session",
+      prompt_cache_retention: "24h",
+      store: false,
+      user: "someone",
+    });
+    const headers = {
+      authorization: "Bearer ambient-key",
+      "openai-organization": "org-ambient",
+      "openai-project": "proj-ambient",
+      "x-ambient": "1",
+      "content-type": "application/json",
+      "x-stainless-retry-count": "0",
+    };
+    await (await pinned(url, { method: "POST", headers, body })).text();
+    expect(fixture.requests[0]).toMatchObject({
+      authorization: "Bearer fixture-ollama-key",
+      fields: ["messages", "model", "stream"],
+    });
+    expect(fixture.requests[0]!.headers).not.toContain("openai-organization");
+    expect(fixture.requests[0]!.headers).not.toContain("x-ambient");
+
+    // The SDK's own retry of the same excerpt is refused before it is sent.
+    await expect(
+      pinned(url, {
+        method: "POST",
+        headers: { ...headers, "x-stainless-retry-count": "1" },
+        body,
+      }),
+    ).rejects.toThrow("not retried");
+    expect(fixture.requests).toHaveLength(1);
+
+    fixture.fail(500, '{"error":{"message":"echo: secret excerpt"}}');
+    const failed = await pinned(url, { method: "POST", headers, body });
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).not.toContain("secret excerpt");
   });
 
   test.each([
@@ -282,6 +358,9 @@ describe("Ollama Cloud children", () => {
     ["a space inside", "abc def"],
     ["a newline", "abc\ndef"],
     ["a non-ASCII character", "abcé"],
+    ["a comma", "abc,def"],
+    ["padding inside", "ab=cd"],
+    ["a quote", 'abc"def'],
   ])("a key with %s is refused and nothing is sent", async (_case, key) => {
     const { fixture, manager } = await setup({
       credentialsFile: await fixtureOllamaCredentials(key),

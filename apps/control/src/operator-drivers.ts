@@ -5,6 +5,7 @@ import {
   BrainOperatorManager,
   type BrainTranscripts,
   OllamaCloudChildManager,
+  ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import {
@@ -82,6 +83,12 @@ export function brainFromEnvironment(
 export function ollamaCloudFromEnvironment(
   environment: NodeJS.ProcessEnv,
 ): OllamaCloudChildManager {
+  const ambient = ollamaCloudAmbientSettings(environment);
+  if (ambient.length > 0) {
+    throw new Error(
+      `The Ollama Cloud quietPrep route cannot run while ${ambient.join(", ")} is set, since it would change or log what is sent`,
+    );
+  }
   const credentialsFile = environment.OVERSEER_OLLAMA_CREDENTIALS || undefined;
   const brainFile = environment.OVERSEER_BRAIN_CREDENTIALS || undefined;
   if (credentialsFile && brainFile && sameFile(credentialsFile, brainFile)) {

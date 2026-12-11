@@ -482,10 +482,13 @@ async function startDaemon(
     } finally {
       try {
         await runtime.close();
-        // The quiet lane only starts discarding its child; wait for it to settle.
-        await ollama?.close();
       } finally {
-        ledger.close();
+        try {
+          // The quiet lane only starts discarding its child; wait for it to settle.
+          await ollama?.close();
+        } finally {
+          ledger.close();
+        }
       }
     }
   };

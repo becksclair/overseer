@@ -41,12 +41,17 @@ import {
   OLLAMA_CLOUD_BASE_URL,
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudEfforts,
+  ollamaCloudAmbientSettings,
   ollamaCloudProvider,
   pinnedCompletionsFetch,
   PrivateApiKeyFile,
 } from "./ollama-cloud.ts";
 
-export { OLLAMA_CLOUD_PROVIDER, ollamaCloudCatalog } from "./ollama-cloud.ts";
+export {
+  OLLAMA_CLOUD_PROVIDER,
+  ollamaCloudAmbientSettings,
+  ollamaCloudCatalog,
+} from "./ollama-cloud.ts";
 
 /** The provider instance id a model selection must name. */
 export const BRAIN_PROVIDER = "openai-codex";
@@ -406,7 +411,8 @@ export class OllamaCloudChildManager {
     // The key is resolved again at send time, from the same store, for the rebuilt headers.
     this.#fetch = pinnedCompletionsFetch(
       this.#baseUrl,
-      async () => (await this.#models.getAuth(OLLAMA_CLOUD_PROVIDER))?.auth.apiKey,
+      async (signal) =>
+        (await this.#models.getAuth(OLLAMA_CLOUD_PROVIDER, signal && { signal }))?.auth.apiKey,
     );
     this.#models.setProvider(ollamaCloudProvider());
   }
@@ -438,7 +444,7 @@ export class OllamaCloudChildManager {
         thinkingLevel: level,
         systemPrompt,
         toolless: true,
-        checkAuth: () => checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER),
+        checkAuth: () => this.#checkAuth(),
         fetch: this.#fetch,
         transcripts: undefined,
         onClose: (closed) => {
@@ -459,8 +465,14 @@ export class OllamaCloudChildManager {
 
   /** The same credential check a child's prompt passes before it is sent. */
   async probe(): Promise<void> {
-    const unavailable = await checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER);
+    const unavailable = await this.#checkAuth();
     if (unavailable) throw new OperatorUnavailableError(unavailable);
+  }
+
+  /** Unusable while a process setting could change the request (`ollamaCloudAmbientSettings`). */
+  async #checkAuth(): Promise<OperatorUnavailableReason | undefined> {
+    if (ollamaCloudAmbientSettings().length > 0) return "credential-invalid";
+    return checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER);
   }
 
   async close(): Promise<void> {
