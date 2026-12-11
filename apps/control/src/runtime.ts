@@ -53,6 +53,7 @@ import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
 import {
   QUIET_PREP_BACKGROUND_LEAD,
+  type QuietPrepAdaptive,
   type QuietPrepBrain,
   runQuietPrepChild,
 } from "./quiet-prep.ts";
@@ -373,7 +374,11 @@ export type OperatorRuntimeOptions = Omit<
    * fresh toolless brain child that quotes the supplied conversation instead of a T3 look-up, and
    * depends on the brain alone. Weather and unread checks are unchanged.
    */
-  quietPrep?: { brain: QuietPrepBrain; model: OperatorModelSelection };
+  quietPrep?: {
+    brain: QuietPrepBrain;
+    model: OperatorModelSelection;
+    adaptive?: QuietPrepAdaptive;
+  };
   fetchLocalWeather?: typeof fetchLocalWeather;
 };
 
@@ -3814,7 +3819,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     prompt: string,
     kind: QuietWorkKind,
     /** Runs this look-up as a brain child instead of on the T3 background thread. */
-    child?: (signal: AbortSignal) => Promise<{ completed: boolean; brief?: string }>,
+    child?: (
+      signal: AbortSignal,
+      current: () => boolean,
+    ) => Promise<{ completed: boolean; brief?: string }>,
   ): Promise<{ completed: boolean; brief?: string }> => {
     // T3 look-ups wait for T3 Code: while it is down they neither connect nor report errors. A
     // child depends only on the brain, whose pre-turn check refuses it without a credential.
@@ -3879,7 +3887,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let running = false;
     try {
       if (child) {
-        const result = await child(abort.signal);
+        const result = await child(abort.signal, current);
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
         return result;
@@ -3960,12 +3968,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       quietPrepPrompt(conversation),
       "context",
       quietPrep &&
-        ((signal) =>
+        ((signal, current) =>
           runQuietPrepChild({
             ...quietPrep,
             conversation,
             earlierBriefs: quietLanes.get(call.voiceSessionId)?.briefs ?? [],
             signal,
+            current,
           })),
     );
     if (!result.brief) return;

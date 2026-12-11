@@ -68,26 +68,87 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   const name = subagents.quietPrep.tandem;
   const tandem = tandems[name];
   if (!tandem) throw new Error(`OVERSEER_SUBAGENTS_CONFIG: quietPrep names unknown tandem ${name}`);
-  const model = catalog.providers
-    .find((provider) => provider.instanceId === tandem.provider)
-    ?.models.find((candidate) => candidate.id === tandem.model);
-  if (!model)
-    throw new Error(
-      `OVERSEER_SUBAGENTS_CONFIG: tandem ${name} names unknown model ${tandem.model}`,
-    );
-  const efforts = model.options.find((option) => option.id === "reasoningEffort")?.values ?? [];
-  if (!efforts.includes(tandem.effort))
-    throw new Error(
-      `OVERSEER_SUBAGENTS_CONFIG: ${tandem.model} does not take effort ${tandem.effort}`,
-    );
   return {
     quietPrep: {
       tandem: name,
-      model: {
-        instanceId: tandem.provider,
-        model: tandem.model,
-        options: [{ id: "reasoningEffort", value: tandem.effort }],
-      },
+      model: resolveTandem("OVERSEER_SUBAGENTS_CONFIG", name, tandem, catalog).model,
     },
+  };
+}
+
+/** A tandem resolved against the brain catalog: its model and effort as one selection. */
+export type ResolvedTandem = { name: string; description: string; model: OperatorModelSelection };
+
+function resolveTandem(
+  source: string,
+  name: string,
+  tandem: z.infer<typeof tandemSchema>,
+  catalog: OperatorCatalog,
+): ResolvedTandem {
+  const model = catalog.providers
+    .find((provider) => provider.instanceId === tandem.provider)
+    ?.models.find((candidate) => candidate.id === tandem.model);
+  if (!model) throw new Error(`${source}: tandem ${name} names unknown model ${tandem.model}`);
+  const efforts = model.options.find((option) => option.id === "reasoningEffort")?.values ?? [];
+  if (!efforts.includes(tandem.effort))
+    throw new Error(`${source}: ${tandem.model} does not take effort ${tandem.effort}`);
+  return {
+    name,
+    description: tandem.description,
+    model: {
+      instanceId: tandem.provider,
+      model: tandem.model,
+      options: [{ id: "reasoningEffort", value: tandem.effort }],
+    },
+  };
+}
+
+/** A validated static tandem and the candidates a picker may choose between for `quietPrep`. */
+export type QuietPrepCandidates = {
+  readonly static: ResolvedTandem;
+  readonly candidates: readonly ResolvedTandem[];
+};
+
+const candidatesSchema = z
+  .strictObject({
+    tandems: z.record(tandemName, tandemSchema),
+    static: tandemName,
+    candidates: z.array(tandemName).min(2).max(4),
+  })
+  .refine(({ candidates }) => new Set(candidates).size === candidates.length, {
+    message: "Candidates must be distinct",
+    path: ["candidates"],
+  })
+  .refine(({ candidates, static: name }) => candidates.includes(name), {
+    message: "The static tandem must be a candidate",
+    path: ["static"],
+  })
+  .refine(
+    ({ tandems, candidates }) =>
+      Object.keys(tandems).length === candidates.length &&
+      candidates.every((name) => Object.hasOwn(tandems, name)),
+    { message: "Define exactly the candidate tandems", path: ["tandems"] },
+  )
+  .refine(
+    ({ tandems }) =>
+      new Set(Object.values(tandems).map((t) => `${t.provider}/${t.model}/${t.effort}`)).size ===
+      Object.keys(tandems).length,
+    { message: "Each candidate must be a different tandem", path: ["tandems"] },
+  );
+
+/**
+ * Validates an adaptive `quietPrep` selection against the brain catalog: two to four distinct
+ * candidates, each defined once and runnable, including the static tandem used whenever the
+ * picker gives no usable answer. Internal for now: no public configuration version carries it.
+ */
+export function quietPrepCandidates(input: unknown, catalog: OperatorCatalog): QuietPrepCandidates {
+  const source = "quietPrep adaptive selection";
+  const parsed = candidatesSchema.safeParse(input);
+  if (!parsed.success) throw new Error(`${source} is invalid: ${z.prettifyError(parsed.error)}`);
+  const { tandems, candidates } = parsed.data;
+  const resolved = candidates.map((name) => resolveTandem(source, name, tandems[name]!, catalog));
+  return {
+    static: resolved.find((tandem) => tandem.name === parsed.data.static)!,
+    candidates: resolved,
   };
 }

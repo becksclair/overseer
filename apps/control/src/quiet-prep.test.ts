@@ -1,10 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
 import type { OperatorContract, OperatorResult } from "@overseer/operator-contract";
+import { BrainOperatorManager } from "@overseer/brain-operator";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import { quietPrepCandidates } from "./subagents-config.ts";
 import {
   boundedExcerpt,
   groundedBrief,
   MAX_EXCERPT_BYTES,
   quietPrepChildPrompt,
+  type QuietPrepBrain,
+  type QuietPrepPicker,
   runQuietPrepChild,
 } from "./quiet-prep.ts";
 
@@ -104,11 +110,13 @@ describe("quiet prep child", () => {
         discard: async () => {
           log.push("discard");
         },
+        probe: async () => {},
       },
       model: { instanceId: "openai-codex", model: "fixture", options: [] },
       conversation: "Her: Inma's birthday is on Saturday the 29th.",
       earlierBriefs: [],
       signal: abort.signal,
+      current: () => true,
     });
     await Bun.sleep(0);
     expect(log).toEqual(["dispatch"]);
@@ -117,5 +125,234 @@ describe("quiet prep child", () => {
     expect(log).toEqual(["dispatch", "discard"]);
     admitted.resolve({ kind: "rejected", commandId: "", reason: "brain thread is closed" });
     expect(await run).toEqual({ completed: false });
+  });
+});
+
+const TANDEMS = {
+  "quiet-fast": {
+    provider: "openai-codex",
+    model: "gpt-6.1-terra",
+    effort: "low",
+    description: "Quick quotes",
+  },
+  "quiet-deep": {
+    provider: "openai-codex",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    description: "Careful quotes",
+  },
+};
+const CONVERSATION = "Her: Inma's birthday is on Saturday the 29th.\nKate: Anything planned?";
+
+describe("adaptive quietPrep selection", () => {
+  const cleanup: Array<() => unknown> = [];
+  afterEach(async () => {
+    for (const step of cleanup.splice(0).toReversed()) await step();
+  });
+
+  async function child(
+    pick: QuietPrepPicker,
+    options: { withCredential?: boolean; timeoutMs?: number } = {},
+  ) {
+    const fixture = startCodexSseFixture();
+    fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
+    const manager = new BrainOperatorManager({
+      credentialsFile,
+      systemPrompt: "Foreground.",
+      baseUrl: fixture.baseUrl,
+    });
+    cleanup.push(
+      () => manager.close(),
+      () => fixture.stop(),
+    );
+    const selection = quietPrepCandidates(
+      { tandems: TANDEMS, static: "quiet-fast", candidates: ["quiet-fast", "quiet-deep"] },
+      await manager.catalog(),
+    );
+    const picks: Array<Parameters<QuietPrepPicker>[0]> = [];
+    const created: string[] = [];
+    const brain: QuietPrepBrain = {
+      createEphemeral: (id, model, prompt) => {
+        created.push(`${model.model}/${model.options[0]?.value}`);
+        return manager.createEphemeral(id, model, prompt);
+      },
+      discard: (operator) => manager.discard(operator),
+      probe: () => manager.probe(),
+    };
+    const run = (signal = new AbortController().signal, current = () => true) =>
+      runQuietPrepChild({
+        brain,
+        model: selection.static.model,
+        conversation: CONVERSATION,
+        earlierBriefs: [],
+        signal,
+        current,
+        adaptive: {
+          selection,
+          timeoutMs: options.timeoutMs ?? 50,
+          pick: (request) => {
+            picks.push(request);
+            return pick(request);
+          },
+        },
+      });
+    return { fixture, credentialsFile, picks, created, run };
+  }
+
+  test("the picker sees only the excerpt and candidates, once, and its tandem runs the child", async () => {
+    const prep = await child(async () => "quiet-deep");
+    expect(await prep.run()).toEqual({
+      completed: true,
+      brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+    });
+    expect(prep.picks).toHaveLength(1);
+    const { signal: _signal, ...seen } = prep.picks[0]!;
+    expect(seen).toEqual({
+      excerpt: CONVERSATION,
+      candidates: [
+        { name: "quiet-fast", description: "Quick quotes" },
+        { name: "quiet-deep", description: "Careful quotes" },
+      ],
+    });
+    expect(prep.created).toEqual(["gpt-6.2-sol/high"]);
+    expect(prep.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
+      ["gpt-6.2-sol", "high"],
+    ]);
+  });
+
+  test.each<[string, QuietPrepPicker]>([
+    ["no answer", async () => undefined],
+    ["an unknown label", async () => "quiet-max"],
+    ["a rejected pick", async () => Promise.reject(new Error("classifier down"))],
+    [
+      "a picker that throws",
+      () => {
+        throw new Error("boom");
+      },
+    ],
+    ["a picker that never answers or stops", () => new Promise<never>(() => {})],
+  ])("%s selects the static tandem before one brain request", async (_case, pick) => {
+    const prep = await child(pick);
+    expect((await prep.run()).completed).toBeTrue();
+    expect(prep.picks).toHaveLength(1);
+    expect(prep.created).toEqual(["gpt-6.1-terra/low"]);
+    expect(prep.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
+      ["gpt-6.1-terra", "low"],
+    ]);
+  });
+
+  test("without a usable brain credential the picker is not asked and nothing is sent", async () => {
+    const prep = await child(async () => "quiet-deep", { withCredential: false });
+    expect(await prep.run()).toEqual({ completed: false });
+    expect(prep.picks).toEqual([]);
+    expect(prep.created).toEqual([]);
+    expect(prep.fixture.requests).toEqual([]);
+  });
+
+  test("a lane that ends or a call that changes during the pick starts no child, whatever it answers late", async () => {
+    for (const end of ["abort", "current"] as const) {
+      const answer = Promise.withResolvers<string>();
+      const prep = await child(() => answer.promise);
+      const abort = new AbortController();
+      let live = true;
+      const run = prep.run(abort.signal, () => live);
+      await Bun.sleep(10);
+      expect(prep.picks).toHaveLength(1);
+      if (end === "abort") abort.abort();
+      else live = false;
+      answer.resolve("quiet-deep");
+      expect(await run).toEqual({ completed: false });
+      await Bun.sleep(60);
+      expect(prep.created).toEqual([]);
+      expect(prep.fixture.requests).toEqual([]);
+    }
+  });
+
+  test("a call that changed while the credential was checked is never picked for", async () => {
+    const prep = await child(async () => "quiet-deep");
+    expect(await prep.run(undefined, () => false)).toEqual({ completed: false });
+    expect(prep.picks).toEqual([]);
+    expect(prep.created).toEqual([]);
+  });
+
+  test("a call that changes as selection returns starts no child", async () => {
+    const prep = await child(async () => "quiet-deep");
+    // Current before the pick and as it answers; changed by the time the child would start.
+    let checks = 0;
+    expect(await prep.run(undefined, () => ++checks <= 2)).toEqual({ completed: false });
+    expect(prep.picks).toHaveLength(1);
+    expect(prep.created).toEqual([]);
+    expect(prep.fixture.requests).toEqual([]);
+  });
+
+  test("a picker that misses its deadline is told to stop as the child falls back", async () => {
+    const prep = await child(() => new Promise<never>(() => {}));
+    expect((await prep.run()).completed).toBeTrue();
+    expect(prep.picks[0]!.signal.aborted).toBeTrue();
+    expect(prep.created).toEqual(["gpt-6.1-terra/low"]);
+  });
+
+  test("a call that changes once the child is ready sends nothing; one that changes after sending is the lane's to drop", async () => {
+    // Current through selection, creation and the subscription; changed just before the send.
+    const before = await child(async () => "quiet-deep");
+    let checks = 0;
+    expect(await before.run(undefined, () => ++checks <= 3)).toEqual({ completed: false });
+    expect(before.created).toEqual(["gpt-6.2-sol/high"]);
+    expect(before.fixture.requests).toEqual([]);
+
+    // Changed only after the request began: it was sent, and the child's answer comes back for
+    // the lane's own check to drop.
+    const after = await child(async () => "quiet-deep");
+    let live = true;
+    const started = after.fixture.nextRequest();
+    const run = after.run(undefined, () => live);
+    await started;
+    live = false;
+    expect((await run).completed).toBeTrue();
+    expect(after.fixture.requests).toHaveLength(1);
+  });
+
+  test("each child checks the credential afresh, so a revoked one stops the next pick", async () => {
+    const prep = await child(async () => "quiet-deep");
+    expect((await prep.run()).completed).toBeTrue();
+    await writeFile(prep.credentialsFile, "{}");
+    expect(await prep.run()).toEqual({ completed: false });
+    expect(prep.picks).toHaveLength(1);
+    expect(prep.created).toHaveLength(1);
+    expect(prep.fixture.requests).toHaveLength(1);
+  });
+
+  test("an abort ends a pick that never answers at once, not at its deadline", async () => {
+    const prep = await child(() => new Promise<never>(() => {}), { timeoutMs: 10_000 });
+    const abort = new AbortController();
+    const run = prep.run(abort.signal);
+    await Bun.sleep(10);
+    const aborted = Date.now();
+    abort.abort();
+    expect(await run).toEqual({ completed: false });
+    expect(Date.now() - aborted).toBeLessThan(1_000);
+    expect(prep.created).toEqual([]);
+  });
+
+  test("a credential revoked during the pick sends nothing", async () => {
+    const prep = await child(async () => {
+      await writeFile(prep.credentialsFile, "{}");
+      return "quiet-deep";
+    });
+    expect(await prep.run()).toEqual({ completed: false });
+    expect(prep.fixture.requests).toEqual([]);
+  });
+
+  test("a provider failure on the chosen tandem is not retried on another", async () => {
+    const prep = await child(async () => "quiet-deep");
+    prep.fixture.fail(500, "provider down");
+    expect(await prep.run()).toEqual({ completed: false });
+    // One child on the chosen tandem; the failure ends it rather than moving to the static one.
+    expect(prep.picks).toHaveLength(1);
+    expect(prep.created).toEqual(["gpt-6.2-sol/high"]);
+    expect(new Set(prep.fixture.requests.map((r) => `${r.model}/${r.reasoningEffort}`))).toEqual(
+      new Set(["gpt-6.2-sol/high"]),
+    );
   });
 });

@@ -3,6 +3,7 @@ import type {
   OperatorModelSelection,
   OperatorEvent,
 } from "@overseer/operator-contract";
+import type { QuietPrepCandidates, ResolvedTandem } from "./subagents-config.ts";
 
 /**
  * The opt-in `quietPrep` child (ADR 0001 §4): a fresh, toolless brain thread that picks exact
@@ -39,7 +40,75 @@ export type QuietPrepBrain = {
     systemPrompt: string,
   ): Promise<OperatorContract>;
   discard(operator: OperatorContract): Promise<void>;
+  /** The same credential check a prompt passes before it is sent; throws when it cannot run. */
+  probe(): Promise<void>;
 };
+
+/**
+ * Chooses one candidate's name for a child, from the excerpt that child will see and the
+ * candidates' descriptions. Its answer is untrusted: anything but a candidate's name, or no answer
+ * in time, selects the static tandem.
+ */
+export type QuietPrepPicker = (request: {
+  excerpt: string;
+  candidates: readonly { name: string; description: string }[];
+  signal: AbortSignal;
+}) => Promise<string | undefined>;
+
+/** Adaptive selection for the child: a validated candidate set and the picker that chooses. */
+export type QuietPrepAdaptive = {
+  selection: QuietPrepCandidates;
+  pick: QuietPrepPicker;
+  /** How long a child waits for the picker before it takes the static tandem. */
+  timeoutMs?: number;
+};
+
+export const QUIET_PREP_PICK_TIMEOUT_MS = 1_500;
+
+/**
+ * The tandem for one child: the picker's choice, or the static tandem when the picker fails, is
+ * unsure or is late. Undefined when the lane ended or the call changed meanwhile, so no child
+ * starts, whatever the picker says afterwards.
+ */
+async function selectTandem(
+  adaptive: QuietPrepAdaptive,
+  excerpt: string,
+  signal: AbortSignal,
+  current: () => boolean,
+): Promise<ResolvedTandem | undefined> {
+  const { selection } = adaptive;
+  // Checked with nothing awaited before the call, so an ended lane never reaches the picker.
+  if (signal.aborted || !current()) return undefined;
+  // The picker's signal ends with the lane or at the deadline, so a picker that honours it stops
+  // when the child stops waiting; the wait ends then too, even for a picker that ignores it.
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(),
+    adaptive.timeoutMs ?? QUIET_PREP_PICK_TIMEOUT_MS,
+  );
+  const pickSignal = AbortSignal.any([signal, deadline.signal]);
+  const stop = Promise.withResolvers<undefined>();
+  const stopped = () => stop.resolve(undefined);
+  pickSignal.addEventListener("abort", stopped, { once: true });
+  let label: string | undefined;
+  try {
+    const candidates = selection.candidates.map(({ name, description }) => ({ name, description }));
+    let picked: Promise<string | undefined>;
+    try {
+      picked = Promise.resolve(adaptive.pick({ excerpt, candidates, signal: pickSignal })).catch(
+        () => undefined,
+      );
+    } catch {
+      picked = Promise.resolve(undefined);
+    }
+    label = await Promise.race([picked, stop.promise]);
+  } finally {
+    clearTimeout(timer);
+    pickSignal.removeEventListener("abort", stopped);
+  }
+  if (signal.aborted || !current()) return undefined;
+  return selection.candidates.find((tandem) => tandem.name === label) ?? selection.static;
+}
 
 const utf8Bytes = (codePoint: number) =>
   codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
@@ -115,19 +184,41 @@ export async function runQuietPrepChild(options: {
   conversation: string;
   earlierBriefs: readonly string[];
   signal: AbortSignal;
+  /** Whether the call, its owner and the lane are still the ones this child was started for. */
+  current: () => boolean;
+  /** With it, the child's tandem is picked once before it starts; its static tandem replaces `model`. */
+  adaptive?: QuietPrepAdaptive;
 }): Promise<{ completed: boolean; brief?: string }> {
-  const { brain, signal } = options;
+  const { brain, signal, adaptive } = options;
   const excerpt = boundedExcerpt(options.conversation);
   if (!excerpt || signal.aborted) return { completed: false };
+  let model = options.model;
+  if (adaptive) {
+    // A fresh credential check, not the manager's last known state: no pick for a child that
+    // could not run.
+    try {
+      await brain.probe();
+    } catch {
+      return { completed: false };
+    }
+    const tandem = await selectTandem(adaptive, excerpt, signal, options.current);
+    if (!tandem) return { completed: false };
+    model = tandem.model;
+    // Again with nothing awaited before creation: the call may have changed as selection returned.
+    if (signal.aborted || !options.current()) return { completed: false };
+  }
   const childId = crypto.randomUUID();
-  const operator = await brain.createEphemeral(childId, options.model, QUIET_PREP_SYSTEM_PROMPT);
+  // The selection is fixed for this child: it is never picked again, or tried on another tandem.
+  const operator = await brain.createEphemeral(childId, model, QUIET_PREP_SYSTEM_PROMPT);
   // Closed as soon as the lane aborts, so a prompt still waiting on a shared credential refresh is
   // refused at admission instead of sending the excerpt after the call ended.
   const close = () => void brain.discard(operator);
   signal.addEventListener("abort", close, { once: true });
   try {
     const events = await operator.events(signal);
-    if (signal.aborted) return { completed: false };
+    // The call or its owner can change without ending the lane: checked again before anything is
+    // sent, with nothing awaited in between.
+    if (signal.aborted || !options.current()) return { completed: false };
     const nonce = crypto.randomUUID().replaceAll("-", "");
     const sent = await operator.dispatch({
       kind: "prompt",
