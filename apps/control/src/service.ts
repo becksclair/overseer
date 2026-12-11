@@ -31,6 +31,12 @@ import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
+import {
+  isDaemonApprovalId,
+  type DaemonToolOwner,
+  type DaemonToolScope,
+} from "./daemon-tool-approvals.ts";
+import { DaemonToolPolicy, type DaemonToolTrigger } from "./daemon-tool-policy.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -172,6 +178,7 @@ export type ControlServiceOptions = {
   ) => void;
   t3Watcher?: T3ThreadWatcher;
   watchRules?: WatchRulesBroker;
+  activeToolDispatch?: (sessionId: string) => { taskId: string; dispatchId: string } | undefined;
   bookmarks?: PlaceBookmarkStore;
   handoffSnapshotToT3?: (input: {
     sessionId: string;
@@ -484,6 +491,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const watchRules =
+    options.watchRules ??
+    new WatchRulesBroker({ store: new WatchRuleStore(ledger.database), deliverNudge: () => false });
+  let daemonTools: DaemonToolPolicy;
+  try {
+    daemonTools = new DaemonToolPolicy(ledger, { watchRules });
+  } catch (error) {
+    if (ownsLedger) ledger.close();
+    throw error;
+  }
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
@@ -508,9 +525,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshotFence.set(sessionId, fresh);
     return fresh;
   };
-  const watchRules =
-    options.watchRules ??
-    new WatchRulesBroker({ store: new WatchRuleStore(ledger.database), deliverNudge: () => false });
   const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
@@ -524,7 +538,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function sessionActionTarget(sessionId: string) {
     return targetFor(ledger.actionSession(sessionId));
   }
-  function targetFor(session: ReturnType<Ledger["actionSession"]>) {
+  function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
     if (!session) return;
     for (const [socket, data] of clients) {
       if (
@@ -532,7 +546,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         data.sessionId === session.sessionId &&
         data.epoch === session.epoch &&
         data.owner === session.owner &&
-        data.actionProvider === session.provider &&
+        (!requireActionProvider || data.actionProvider === session.provider) &&
         (data.principal.kind === "device"
           ? data.principal.deviceId === session.deviceId
           : session.owner === "desktop")
@@ -540,6 +554,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return { session, socket };
     }
     return { session, socket: undefined };
+  }
+  function daemonToolOwner(
+    sessionId: string,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+  ): DaemonToolOwner | undefined {
+    const target = targetFor(ledger.actionSession(sessionId), false);
+    if (
+      !target?.socket ||
+      target.session.owner !== "desktop" ||
+      target.socket.data.principal.kind !== "admin" ||
+      (confirmingSocket && confirmingSocket !== target.socket)
+    )
+      return;
+    return {
+      sessionId,
+      connectionEpoch: target.session.epoch,
+      ownerId: target.socket.data.clientId,
+    };
+  }
+  function daemonToolScope(
+    sessionId: string,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+  ): DaemonToolScope | undefined {
+    const owner = daemonToolOwner(sessionId, confirmingSocket);
+    if (!owner) return;
+    const task = options.activeToolDispatch?.(sessionId);
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!task || !generation) return;
+    return {
+      ...owner,
+      ...task,
+      threadGeneration: generation.threadGeneration,
+      contextEpoch: generation.contextEpoch,
+    };
   }
   function conversationDeviceContext(sessionId: string): string {
     const owner = latestSessionOwner(ledger.database, sessionId);
@@ -2183,6 +2231,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
+          if (
+            command.type === "ApprovalRespond" &&
+            isDaemonApprovalId(command.payload.approvalId)
+          ) {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Tool approval is outside the current owner");
+            const result = lookup
+              ? daemonTools.lookup(command, owner)
+              : daemonTools.respond(command, () => daemonToolScope(command.sessionId, socket));
+            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            return;
+          }
           if (lookup) {
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(data.sessionId, command.provider, data.epoch);
@@ -2293,6 +2355,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshots,
     watchRules,
     bookmarks,
+    bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
+      return daemonTools.bind(trigger, () => {
+        const scope = daemonToolScope(sessionId);
+        return scope?.dispatchId === dispatchId ? scope : undefined;
+      });
+    },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);
       if (!current || current.owner !== "desktop") return false;

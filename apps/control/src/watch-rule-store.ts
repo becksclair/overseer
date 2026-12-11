@@ -34,6 +34,10 @@ export function migrateWatchRules(database: Database): void {
 export class WatchRuleStore {
   constructor(private readonly database: Database) {}
 
+  usesDatabase(database: Database): boolean {
+    return this.database === database;
+  }
+
   static ephemeral(): WatchRuleStore {
     const database = new Database(":memory:", { strict: true });
     migrateWatchRules(database);
@@ -48,6 +52,13 @@ export class WatchRuleStore {
 
   removeRule(id: string): boolean {
     return this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id).changes > 0;
+  }
+
+  findRule(id: string): WatchRule | undefined {
+    const row = this.database
+      .query<{ rule_json: string }, [string]>("SELECT rule_json FROM watch_rules WHERE id = ?")
+      .get(id);
+    return row ? (JSON.parse(row.rule_json) as WatchRule) : undefined;
   }
 
   listRules(): WatchRule[] {

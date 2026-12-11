@@ -2505,6 +2505,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       snapshots,
       watchRules,
       bookmarks,
+      activeToolDispatch(sessionId) {
+        const task = slot.task;
+        if (task?.state !== "active" || task.cancelledBy || task.sessionId !== sessionId) return;
+        const saved = ledger.taskDispatchForCommand(task.commandId);
+        if (saved?.state !== "active") return;
+        return { taskId: task.taskId, dispatchId: task.commandId };
+      },
       ...(t3Watcher ? { t3Watcher } : {}),
       handoffSnapshotToT3,
       onSnapshotTurnBound: (sessionId, turnId, generation) =>
@@ -4148,6 +4155,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return ledger.voiceUpdateProjection(input);
     },
     /** The instruction of the task running for a voice session, if one is. */
+    bindDaemonTools: service.bindDaemonTools,
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;

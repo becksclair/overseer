@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Database } from "bun:sqlite";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 
 export type WatchEventSource = "t3" | "build" | "connector";
@@ -125,6 +126,14 @@ export class WatchRulesBroker {
 
   removeRule(id: string): boolean {
     return this.store.removeRule(id.trim());
+  }
+
+  findRule(id: string): WatchRule | undefined {
+    return this.store.findRule(id);
+  }
+
+  usesDatabase(database: Database): boolean {
+    return this.store.usesDatabase(database);
   }
 
   listRules(): WatchRule[] {
