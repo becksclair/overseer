@@ -11310,32 +11310,39 @@ function legacyRetryTask() {
   return ledger;
 }
 
-/** Submits a status report from a fresh coordinator worker task under `reportId`. */
+/**
+ * Submits a status report from a fresh coordinator worker task under `reportId`. A `legacy`
+ * report is first committed as a daemon from before the reservation could, then submitted again.
+ */
 async function submitReport(
   runtime: Awaited<ReturnType<typeof createOperatorRuntime>>,
   reportId: string,
+  legacy = false,
 ) {
   const { task, reportCapability } = runtime.issueCoordinatorWorkerTask({
     workerTaskId: "child-task",
     workerPrincipalId: "child-worker",
   });
-  return runtime.submitCoordinatorWorkerReport(
-    {
-      voiceSessionId: task.voiceSessionId,
-      delegationId: task.delegationId,
-      taskId: task.taskId,
-      coordinatorOpenCodeSessionId: task.coordinatorOpenCodeSessionId,
-      expectedThreadGeneration: task.expectedThreadGeneration,
-      expectedContextEpoch: task.expectedContextEpoch,
-      workerTaskId: task.workerTaskId,
-      reportId,
-      sequence: 1,
-      kind: "status",
-      summary: "Worker started",
-      provenance: { verificationState: "passed", artifactRefs: [] },
-    },
-    { workerPrincipalId: task.workerPrincipalId, reportCapability },
-  );
+  const input = {
+    voiceSessionId: task.voiceSessionId,
+    delegationId: task.delegationId,
+    taskId: task.taskId,
+    coordinatorOpenCodeSessionId: task.coordinatorOpenCodeSessionId,
+    expectedThreadGeneration: task.expectedThreadGeneration,
+    expectedContextEpoch: task.expectedContextEpoch,
+    workerTaskId: task.workerTaskId,
+    reportId,
+    sequence: 1,
+    kind: "status",
+    summary: "Worker started",
+    provenance: { verificationState: "passed", artifactRefs: [] },
+  };
+  const authentication = { workerPrincipalId: task.workerPrincipalId, reportCapability };
+  if (legacy)
+    runtime.ledger.commitCoordinatorWorkerReport(
+      encodeCoordinatorWorkerReport(input, authentication),
+    );
+  return runtime.submitCoordinatorWorkerReport(input, authentication);
 }
 
 describe("operator command IDs", () => {
@@ -11390,11 +11397,15 @@ describe("operator command IDs", () => {
       const { runtime, session, types, close } = await voiceTask(operator);
       try {
         const original = operator.actions[0]!.commandId;
+        const legacy = `${original}${suffix}`;
         commitLegacy(runtime.ledger, {
           ...cancelTask(session.connectionEpoch),
-          commandId: `${original}${suffix}`,
+          commandId: legacy,
           eventId: "event-legacy",
         });
+        // Sent by that daemon, so T3 holds its receipt.
+        runtime.ledger.claimOperatorAction(legacy);
+        runtime.ledger.transitionOperatorAction(legacy, "dispatching", "completed");
         operatorFail(operator, "run-1:failed");
         // The operator would answer that command's receipt for the retry, so none is sent.
         await until(() => types().includes("TaskFailed"));
@@ -11405,7 +11416,10 @@ describe("operator command IDs", () => {
     },
   );
 
-  test("a local-only legacy receipt in a task's retry slot leaves the retry to be sent", async () => {
+  test.each([
+    ["a local-only command", { type: "ClientAck", payload: { throughSequence: 0 } }],
+    ["a Cancel never sent", { type: "TaskCancel", payload: { reason: "Stop" } }],
+  ] as const)("%s in a task's retry slot leaves the retry to be sent", async (_case, legacy) => {
     const operator = new FakeOperator();
     const { runtime, session, close } = await voiceTask(operator);
     try {
@@ -11413,8 +11427,7 @@ describe("operator command IDs", () => {
       // A receipt the operator never saw cannot answer for the retry.
       commitLegacy(runtime.ledger, {
         ...taskCommand("voice-1", session.connectionEpoch, `${original}:retry`),
-        type: "ClientAck",
-        payload: { throughSequence: 0 },
+        ...legacy,
       });
       operatorFail(operator, "run-1:failed");
       await until(() => operator.actions.length === 2);
@@ -11474,12 +11487,138 @@ describe("operator command IDs", () => {
     }
   });
 
+  test("a queued legacy task in a task's retry slot leaves the retry to be sent", async () => {
+    const operator = new FakeOperator();
+    const { runtime, session, close } = await voiceTask(operator);
+    try {
+      const original = operator.actions[0]!.commandId;
+      // Held until T3 answers, so it has not reached the operator.
+      const reserved = runtime.ledger.isReservedCommandId;
+      runtime.ledger.isReservedCommandId = () => false;
+      runtime.ledger.commitCommand(
+        {
+          ...taskCommand("voice-1", session.connectionEpoch, `${original}:retry`),
+          taskId: "task-held",
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { queued: true },
+      );
+      runtime.ledger.isReservedCommandId = reserved;
+      operatorFail(operator, "run-1:failed");
+      await until(() => operator.actions.length === 2);
+      expect(operator.actions[1]!.commandId).toBe(`${original}:retry`);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a pending legacy Cancel holding an earlier task's retry ID fails unsent after a restart", async () => {
+    const ledger = legacyRetryTask();
+    // Instead of the pending `c1:retry` task, an active task and a Cancel under `c1:retry`.
+    ledger.transitionTaskDispatch("c1:retry", "pending", "cancelled");
+    const epoch = ledger.taskDispatchForCommand("c1:retry")!.connectionEpoch;
+    ledger.commitCommand({ ...taskCommand("voice-1", epoch, "t1"), taskId: "task-2" });
+    ledger.claimTaskDispatch("t1");
+    ledger.transitionTaskDispatch("t1", "dispatching", "active");
+    commitLegacy(ledger, {
+      ...cancelTask(epoch),
+      commandId: "c1:retry:abort",
+      eventId: "event-legacy",
+      taskId: "task-2",
+    });
+    const operator = new SwitchableOperator();
+    const runtime = await createOperatorRuntime({
+      operators: new SwitchableManager(operator),
+      ledger,
+    });
+    try {
+      const { inbox } = await resumeRecovered(runtime.port);
+      const state = () =>
+        ledger.database
+          .query<{ state: string }, []>(
+            "SELECT state FROM operator_actions WHERE command_id = 'c1:retry:abort'",
+          )
+          .get()?.state;
+      await until(() => state() === "failed");
+      expect(operator.actions).toEqual([]);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("an interrupt restored from a legacy Cancel under an earlier task's retry ID stays unanswered", async () => {
+    const ledger = new Ledger(":memory:");
+    const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
+    commitLegacy(ledger, { ...taskCommand("voice-legacy", legacyEpoch, "c1"), taskId: "task-0" });
+    ledger.transitionTaskDispatch("c1", "pending", "completed");
+    const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
+    ledger.commitCommand(taskCommand("voice-1", epoch, "t1"));
+    ledger.claimTaskDispatch("t1");
+    ledger.transitionTaskDispatch("t1", "dispatching", "completed");
+    // The Cancel's interrupt went unanswered before the daemon stopped.
+    commitLegacy(ledger, { ...cancelTask(epoch), commandId: "c1:retry", eventId: "event-legacy" });
+    ledger.claimOperatorAction("c1:retry");
+    ledger.transitionOperatorAction("c1:retry", "dispatching", "indeterminate");
+    const target = { projectId: "/project", threadId: "operator-session", model: OPERATOR_MODEL };
+    ledger.recordInterrupt("t1", "c1:retry", target, false);
+    const operator = new FakeOperator();
+    // T3 answers with `c1`'s retry, which says nothing of the interrupt.
+    operator.reconciliations.set("c1:retry", { kind: "accepted", commandId: "c1:retry" });
+    const runtime = await createOperatorRuntime({
+      operators: managerFor(operator),
+      ledger,
+      recoveryRetryMs: 10,
+    });
+    try {
+      await Bun.sleep(100);
+      expect(ledger.unresolvedInterrupts().map(({ commandId }) => commandId)).toEqual(["c1:retry"]);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test.each([
-    ["holds the report's ID", "child-report-1", "coordinator-report:child-report-1"],
-    ["owns the base of the report's ID", "r:retry", "coordinator-report:r"],
+    ["coordinator-report:r\nx", "r\nx:retry", false],
+    ["coordinator-report:r", "r:rest:retry", true],
+  ])(
+    "a report's base is read by exact suffix: legacy task %j, report %j, sent %p",
+    async (legacyId, reportId, sent) => {
+      const ledger = new Ledger(":memory:");
+      const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
+      commitLegacy(ledger, taskCommand("voice-legacy", legacyEpoch, legacyId));
+      ledger.transitionTaskDispatch(legacyId, "pending", "completed");
+      const operator = new FakeOperator();
+      const { runtime, close } = await voiceTask(operator, { ledger });
+      try {
+        const submitted = submitReport(runtime, reportId);
+        if (sent) {
+          await submitted;
+          await until(() =>
+            operator.actions.some(
+              ({ commandId }) => commandId === `coordinator-report:${reportId}`,
+            ),
+          );
+        } else await expect(submitted).rejects.toThrow("report_id_shared");
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test.each([
+    ["holds a new report's ID", "child-report-1", "coordinator-report:child-report-1", false],
+    ["owns the base of a new report's ID", "r:retry", "coordinator-report:r", false],
+    ["holds a legacy report's ID", "child-report-1", "coordinator-report:child-report-1", true],
+    ["owns the base of a legacy report's ID", "r:retry", "coordinator-report:r", true],
   ] as const)(
-    "a report whose receipt earlier operator work %s stays pending and unsent",
-    async (_case, reportId, legacyId) => {
+    "a report is never sent when earlier operator work %s",
+    async (_case, reportId, legacyId, legacyReport) => {
       // A finished legacy task, committed before the runtime starts its own active one.
       const ledger = new Ledger(":memory:");
       const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
@@ -11492,15 +11631,25 @@ describe("operator command IDs", () => {
         onError: (error) => errors.push(error),
       });
       try {
-        const report = await submitReport(runtime, reportId);
-        await until(() => errors.length > 0);
-        expect(String(errors[0])).toContain("shares its command ID with earlier work");
+        if (!legacyReport) {
+          // Refused before it is committed, so its worker can send it again under another ID.
+          await expect(submitReport(runtime, reportId)).rejects.toThrow(
+            `report_id_shared: ${reportId}`,
+          );
+          expect(runtime.ledger.coordinatorWorkerReports("child-task")).toEqual([]);
+          await Bun.sleep(20);
+        } else {
+          // Committed before the reservation, it stays pending: a fence would let the parent
+          // settle as if the coordinator had read it.
+          const report = await submitReport(runtime, reportId, true);
+          await until(() => errors.length > 0);
+          expect(String(errors[0])).toContain("shares its command ID with earlier work");
+          expect(report.deliveryState).not.toBe("consumed");
+          expect(runtime.ledger.coordinatorWorkerReportDisposition(reportId)).toBeUndefined();
+        }
         expect(operator.actions.map((action) => action.commandId)).not.toContain(
           `coordinator-report:${reportId}`,
         );
-        expect(report.deliveryState).not.toBe("consumed");
-        // Not fenced either: a fence would let the parent settle as if the report were read.
-        expect(runtime.ledger.coordinatorWorkerReportDisposition(reportId)).toBeUndefined();
       } finally {
         await close();
       }

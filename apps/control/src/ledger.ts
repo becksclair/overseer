@@ -3255,9 +3255,10 @@ export class Ledger {
     return /:(?:retry|rest|abort)$/u.test(commandId) || commandId.startsWith("coordinator-report:");
   }
 
-  /** Whether a Cancel, approval or answer for the operator was recorded under `commandId`. */
-  operatorActionExists(commandId: string): boolean {
-    return this.operatorAction(commandId) !== null;
+  /** Whether a Cancel, approval or answer under `commandId` may have been sent to the operator. */
+  operatorActionClaimed(commandId: string): boolean {
+    const state = this.operatorAction(commandId)?.state;
+    return state !== undefined && state !== "pending";
   }
 
   commandResult(input: unknown): CommitResult | null {
@@ -4859,9 +4860,13 @@ export class Ledger {
   /**
    * Internal persistence seam for an already authenticated, sanitized report.
    * The strict schema rejects extra raw-payload fields and bounds retained text,
-   * but semantic sanitization belongs to the future worker transport/encoder.
+   * but semantic sanitization belongs to the future worker transport/encoder. `refuse` names a
+   * new report's ID that other work could own, so it is not committed.
    */
-  commitCoordinatorWorkerReport(input: unknown): CoordinatorWorkerReportCommit {
+  commitCoordinatorWorkerReport(
+    input: unknown,
+    refuse?: (reportId: string) => boolean,
+  ): CoordinatorWorkerReportCommit {
     const submission = workerReportSubmissionSchema.parse(input);
     const identity = this.coordinatorWorkerIdentity(submission);
     return this.transaction(() => {
@@ -4892,6 +4897,8 @@ export class Ledger {
         if (!same) throw new Error(`report_id_reuse: ${submission.reportId}`);
         return { duplicate: true, report: existing };
       }
+      if (refuse?.(submission.reportId))
+        throw new Error(`report_id_shared: ${submission.reportId}`);
       if (taskRow.state !== "active")
         throw new Error(`Coordinator worker task ${submission.workerTaskId} is completed`);
       if (submission.sequence <= taskRow.highest_report_sequence)
