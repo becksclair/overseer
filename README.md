@@ -543,6 +543,23 @@ An interrupted import can leave a hidden `.overseer-import-*` staging directory.
 It is safe to retry the import. When listing across multiple roots, the first
 valid plugin with a given name still wins.
 
+### Read an exact Obsidian note
+
+Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or
+subdirectory you want the daemon to read. The option is off by default. It offers
+`obsidian_read_note` during an admitted request from the owning admin desktop
+session on the brain driver. Ask for the exact root-relative `.md` path.
+
+The read returns one regular UTF-8 note of at most 16 KiB from a visible path
+inside the configured directory. Links and embeds stay literal text.
+If the directory is unavailable or replaced, restore the configuration and
+restart the daemon to use the reader again.
+
+Enabling this option allows returned note text to reach the configured model and
+the durable brain transcript. With Hindsight capture enabled, an eligible
+assistant reply that quotes or summarizes the note may also be retained. Choose
+a directory whose contents you are willing to expose this way.
+
 ### Enable a portable MCP server
 
 Use the local operator command with the plugin and server names from `plugins list`.

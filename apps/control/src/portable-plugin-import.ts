@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
-import { ImportDirectory, ImportError } from "./portable-plugin-import-files.ts";
+import { ContainedDirectory, ContainedFileError as ImportError } from "./contained-directory.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
 import {
   portablePluginImportPaths,
@@ -55,7 +55,7 @@ async function checkCollision(root: string, name: string) {
 
 export async function planPortablePluginImport(source: string, destinationRoot: string) {
   const root = await realpath(source);
-  using directory = new ImportDirectory(root);
+  using directory = new ContainedDirectory(root);
   const selected = await readPortablePluginManifest(root, ignoreDiagnostic, async (path) => {
     await using file = await directory.openFile(relative(root, path));
     return await file.readFile("utf8");
@@ -111,7 +111,7 @@ export async function installPortablePlugin(
   plan: Awaited<ReturnType<typeof planPortablePluginImport>>,
 ) {
   const { destinationRoot, source, sourceIdentity, format, manifest, documents } = plan;
-  using input = new ImportDirectory(source);
+  using input = new ContainedDirectory(source);
   const { dev, ino } = input.identity();
   if (dev !== sourceIdentity.dev || ino !== sourceIdentity.ino)
     throw new ImportError("The source package changed before import.");
@@ -119,7 +119,7 @@ export async function installPortablePlugin(
   await mkdir(destinationRoot, { recursive: true, mode: 0o700 });
   await checkCollision(destinationRoot, manifest.name);
   const root = await realpath(destinationRoot);
-  using output = new ImportDirectory(root);
+  using output = new ContainedDirectory(root);
   const staging = await mkdtemp(join(root, ".overseer-import-"));
 
   try {

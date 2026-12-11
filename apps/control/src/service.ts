@@ -4,6 +4,7 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -172,6 +173,7 @@ export type ControlServiceOptions = {
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind">;
+  obsidianRead?: () => ObsidianReadBinding | undefined;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2740,12 +2742,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
               inputSchema: draftMessageSchema,
             }
           : undefined;
+      const obsidianReader = trigger === "user" ? options.obsidianRead?.() : undefined;
+      const hasObsidianOwner = () => {
+        const target = targetFor(ledger.actionSession(sessionId), false);
+        return (
+          target?.session.owner === "desktop" &&
+          target.socket?.data.principal.kind === "admin" &&
+          ledger.operatorGeneration(sessionId)?.driver === "brain"
+        );
+      };
+      const obsidianCurrent = () => isCurrent() && hasObsidianOwner();
+      const obsidian =
+        obsidianReader && hasObsidianOwner() ? obsidianReader.bind(obsidianCurrent) : undefined;
       const offered = options.portableRead?.bind({ isCurrent });
       const portable = offered?.tools.some(
         ({ name }) =>
           watchRuleToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
-          name === draftTool?.name,
+          name === draftTool?.name ||
+          name === obsidianReadNoteToolName,
       )
         ? undefined
         : offered;
@@ -2758,6 +2773,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
           ...(memory?.tools ?? []),
+          ...(obsidian?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -2790,6 +2806,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 data: { results: result.value.results },
               };
             return result.kind === "retain" ? denied : result;
+          }
+          if (obsidian && name === obsidianReadNoteToolName) {
+            if (!obsidianCurrent()) return denied;
+            const result = await obsidian.invoke(name, args, call);
+            return call.signal?.aborted || !obsidianCurrent() ? denied : result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;

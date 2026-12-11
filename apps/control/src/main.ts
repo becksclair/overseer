@@ -18,6 +18,7 @@ import { LEARNING_EXECUTOR, learningExecutor } from "./learning-executor.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
+import { configureObsidianRead } from "./obsidian-read.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createVisionLane } from "./vision-lane.ts";
@@ -187,6 +188,7 @@ async function startDaemon(
     .catch((error: unknown) => {
       throw new StartupError(errorMessage(error), { cause: error });
     });
+  let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
@@ -369,6 +371,7 @@ async function startDaemon(
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
+    obsidianRead: () => obsidian,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
       ledger.database,
@@ -419,6 +422,13 @@ async function startDaemon(
 
   await publishControlToken();
   await phoneAccess.publish();
+  let closing = false;
+  void configureObsidianRead(process.env.OVERSEER_OBSIDIAN_VAULT_ROOT, () =>
+    console.error("Obsidian note reading is unavailable"),
+  ).then((read) => {
+    if (closing) read?.[Symbol.dispose]();
+    else obsidian = read;
+  });
   const stopHindsight = hindsight?.captureEnabled
     ? startHindsightCapture({
         database: ledger.database,
@@ -433,6 +443,8 @@ async function startDaemon(
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {
+    closing = true;
+    obsidian?.[Symbol.dispose]();
     try {
       await stopHindsight();
     } finally {
