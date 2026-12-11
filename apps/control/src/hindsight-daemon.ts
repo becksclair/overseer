@@ -9,6 +9,7 @@ type CaptureFeed = {
   readPage(scope: CaptureScope, afterSequence: number, limit: number): HindsightCaptureRow[];
   onCommitted(listener: (scope: CaptureScope) => void): () => void;
 };
+const captureRetryDelayMs = 1_000;
 
 export function configureHindsight(
   database: Database,
@@ -65,17 +66,26 @@ export function startHindsightCapture({
   const queue = new Map<string, HindsightScope>();
   let stopped = false;
   let draining: Promise<void> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
 
   async function drain() {
     for (const [key, scope] of queue) {
       queue.delete(key);
       try {
-        await hindsight.capture(
+        const result = await hindsight.capture(
           scope,
           ({ sessionId, threadGeneration }, after, limit) =>
             feed.readPage({ voiceSessionId: sessionId, threadGeneration }, after, limit),
           () => !stopped && hindsight.captureEnabled && isCurrent(scope) === true,
         );
+        if (result === "retry" && !stopped) {
+          queue.set(key, scope);
+          retry = setTimeout(() => {
+            retry = undefined;
+            startDrain();
+          }, captureRetryDelayMs).unref();
+          return;
+        }
       } catch {
         onError();
       }
@@ -83,7 +93,7 @@ export function startHindsightCapture({
   }
 
   function startDrain() {
-    if (draining || stopped) return;
+    if (draining || retry || stopped) return;
     draining = Promise.resolve()
       .then(drain)
       .finally(() => {
@@ -106,6 +116,7 @@ export function startHindsightCapture({
 
   return async () => {
     stopped = true;
+    clearTimeout(retry);
     unsubscribe();
     queue.clear();
     await Promise.all([hindsight.close(), draining]);

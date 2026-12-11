@@ -54,7 +54,7 @@ function denied(reason: string): HindsightToolResult {
 const stale = () => denied("Memory tool binding is no longer active");
 
 export class HindsightIntegration {
-  readonly #pendingRetains = new Set<Promise<RetainResult>>();
+  readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
   #closing: Promise<void> | undefined;
 
   constructor(
@@ -93,10 +93,20 @@ export class HindsightIntegration {
             )
           : undefined;
 
-        if (!this.receipts.accountCapture(source, after, sequence, request)) break;
+        if (request && content && capture) {
+          const retained = await this.retain(request, content, current, {
+            role: capture.role,
+            reserve: () => this.receipts.accountCapture(source, after, sequence, request),
+          });
+          if (!retained) {
+            if (!current()) return;
+            if (this.receipts.cursor(source) === after) return "retry";
+            break;
+          }
+        } else if (!this.receipts.accountCapture(source, after, sequence)) {
+          break;
+        }
         after = sequence;
-        if (request && content && capture)
-          await this.retain(request, content, current, capture.role);
       }
     }
   }
@@ -148,7 +158,7 @@ export class HindsightIntegration {
         if (!this.receipts.reserve(request)) return this.replay(request) ?? stale();
 
         const result = await this.retain(request, input.content, current);
-        return current() ? result : stale();
+        return current() && result ? result : stale();
       },
     };
   }
@@ -180,10 +190,22 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    role?: CaptureText["role"],
-  ): Promise<RetainResult> {
+    capture?: { role: CaptureText["role"]; reserve: () => boolean },
+  ): Promise<RetainResult | undefined> {
+    let reserved = capture === undefined;
     const pending = this.memory
-      .retain(request.id, { content }, { captureRole: role, canDispatch })
+      .retain(
+        request.id,
+        { content },
+        {
+          captureRole: capture?.role,
+          canDispatch() {
+            if (!canDispatch()) return false;
+            if (capture) reserved = capture.reserve();
+            return reserved;
+          },
+        },
+      )
       .then<RetainOutcome, RetainOutcome>(
         () => "completed",
         (error: unknown) =>
@@ -191,7 +213,8 @@ export class HindsightIntegration {
             ? "unavailable"
             : "retain-unconfirmed",
       )
-      .then((status): RetainResult => {
+      .then((status): RetainResult | undefined => {
+        if (!reserved) return;
         this.receipts.settle(request.id, status);
         return { kind: "retain", documentId: request.documentId, status };
       });

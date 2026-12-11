@@ -24,7 +24,7 @@ function memoryFixture(
     loseWrite?: boolean;
     expireRecall?: boolean;
     redirect?: boolean;
-    initialize?: () => Promise<void>;
+    initialize?: () => Promise<Response | void>;
     onRetain?: (content: string) => Promise<void>;
     onRecall?: () => Promise<void>;
   } = {},
@@ -59,7 +59,8 @@ function memoryFixture(
         params: ToolCall;
       };
       if (method === "initialize") {
-        await options.initialize?.();
+        const unavailable = await options.initialize?.();
+        if (unavailable) return unavailable;
         const session = `fixture-${++initialized}`;
         sessions.set(session, false);
         return Response.json(
@@ -808,6 +809,68 @@ test("startup capture performs only opted-in work and preserves the old bank's r
     });
     await stop();
     expect(second.requests).toBe(requestsBeforeReenable);
+  } finally {
+    await stop?.();
+    ledger.close();
+  }
+});
+
+test("startup retries opted-in backlog after an unavailable handshake without reserving it early", async () => {
+  let accepting = false;
+  let handshakes = 0;
+  const restartedUnavailable = Promise.withResolvers<void>();
+  using fixture = memoryFixture({
+    async initialize() {
+      handshakes++;
+      if (accepting) return;
+      if (handshakes === 2) restartedUnavailable.resolve();
+      return new Response(null, { status: 503 });
+    },
+  });
+  const path = join(fixture.directory, "daemon-capture.sqlite");
+  const ledger = new Ledger(path);
+  const environment = { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" };
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const feed = daemonCaptureFixture(ledger);
+    const initial = configureHindsight(ledger.database, environment, captureError)!;
+    const receipts = new HindsightReceipts(ledger.database);
+    feed.commit("First opted-in message");
+    feed.commit("Second opted-in message");
+
+    try {
+      await initial.capture(
+        scope,
+        (_, after, limit) =>
+          feed.readPage({ voiceSessionId: scope.sessionId, threadGeneration: 1 }, after, limit),
+        alwaysCurrent,
+      );
+      expect(receipts.cursor(scope)).toBe(0);
+      expect(ledger.database.query("SELECT * FROM hindsight_retain_receipts").all()).toEqual([]);
+      expect(fixture.calls).toEqual([]);
+    } finally {
+      await initial.close();
+    }
+
+    const restarted = configureHindsight(ledger.database, environment, captureError)!;
+    stop = startHindsightCapture({
+      database: ledger.database,
+      feed,
+      hindsight: restarted,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    await restartedUnavailable.promise;
+    expect(receipts.cursor(scope)).toBe(0);
+    expect(fixture.calls).toEqual([]);
+    accepting = true;
+    await feed.drained;
+    expect(handshakes).toBe(3);
+    expect(receipts.cursor(scope)).toBe(2);
+    expect([...fixture.documents.values()]).toEqual([
+      "First opted-in message",
+      "Second opted-in message",
+    ]);
   } finally {
     await stop?.();
     ledger.close();
