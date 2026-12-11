@@ -241,6 +241,12 @@ test("an expired registry binding cannot claim a read or return a late result", 
   expect(claims).toBe(0);
   expect(server.calls).toEqual([]);
 
+  const requests = server.requests;
+  expect(await old.invoke(daemonTool.name, args, { toolCallId: "already-stale" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(server.requests).toBe(requests);
+
   delete server.hooks.beforeList;
   const accepted = Promise.withResolvers<void>();
   const deliver = Promise.withResolvers<void>();
