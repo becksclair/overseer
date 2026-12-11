@@ -9,6 +9,7 @@ import {
   t3AccessToken,
 } from "../packages/t3-operator/src/credential.ts";
 import { T3McpClient, T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
+import { readSkill } from "./operator-learning-skill.ts";
 
 type Task = {
   sourceRef: string;
@@ -305,12 +306,20 @@ async function main() {
   // --local reads actions from the ledger alone, with no T3 credential or connection.
   const local = args.includes("--local");
   const [command, value, ...rest] = args.filter((arg) => arg !== "--local");
-  if (
-    rest.length ||
-    (command !== "next" && command !== "done") ||
-    (command === "done" && (!value || local))
-  )
-    throw new Error("Usage: history next [threadId] [--local] | done <sourceRef>");
+  // done may name its disposition: a skill write to verify, or a deliberate skip.
+  const disposition = rest.join(" ");
+  const wrote = disposition.match(/^--wrote ([^@\s]+)@([0-9a-f]{64})$/);
+  const valid =
+    command === "next"
+      ? !rest.length
+      : command === "done" &&
+        !!value &&
+        !local &&
+        (!disposition || disposition === "--skipped" || !!wrote);
+  if (!valid)
+    throw new Error(
+      "Usage: history next [threadId] [--local] | done <sourceRef> [--wrote <skill>@<sha256> | --skipped]",
+    );
   const root = process.env.OVERSEER_PROJECT_DIR || join(homedir(), "projects", "overseer");
   const ledgerPath = process.env.OVERSEER_DATABASE ?? join(root, ".overseer", "overseer.sqlite");
   const workspace = process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
@@ -320,6 +329,12 @@ async function main() {
   const db = openHistory(ledgerPath, statePath);
   try {
     if (command === "done") {
+      if (wrote) {
+        // Acknowledge a write only once the saved learned skill is the one that was written.
+        const skill = await readSkill(workspace, wrote[1]!);
+        if (!skill.learned || skill.sha256 !== wrote[2])
+          throw new Error(`${wrote[1]} does not hold the learned skill that was written`);
+      }
       markReviewed(db, value!);
       return;
     }
