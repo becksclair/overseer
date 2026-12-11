@@ -1099,6 +1099,45 @@ describe("T3Operator.events", () => {
     expect(detail?.detail?.text.endsWith("…")).toBe(true);
   });
 
+  test("records each work item's type and settled status, including a failed step in a successful run", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-typed");
+    const command = t3.item("run-typed", "command_execution", "running", "$ make");
+    const tool = t3.item(
+      "run-typed",
+      "dynamic_tool",
+      "running",
+      JSON.stringify({ toolName: "lookup_weather", input: { city: "private" } }),
+    );
+    await collect(events, (rows) => rows.filter((row) => row.kind === "progress").length >= 2);
+    command.text = "$ make\nerror";
+    command.status = "failed";
+    tool.status = "completed";
+    t3.item("run-typed", "assistant_message", "completed", "Fixed and done.");
+    t3.finishRun();
+    const settled = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    const progress = settled.filter((row) => row.kind === "progress");
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${command.itemId}:detail`,
+        item: { type: "command_execution", status: "failed" },
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${tool.itemId}:settled`,
+        itemId: tool.itemId,
+        item: { type: "dynamic_tool", status: "completed", tool: "lookup_weather" },
+      }),
+    );
+    expect(JSON.stringify(progress)).not.toContain("private");
+    expect(settled.at(-1)).toMatchObject({ kind: "completed" });
+  });
+
   test("publishes a native subagent and its terminal snapshot without exposing command output", async () => {
     const t3 = setup();
     const abort = new AbortController();

@@ -143,6 +143,8 @@ test("attributes actions on either side of an operator send-back using only its 
   // sendBack records the first run's terminal ID as TaskProgress on the original command.
   progress(5, "t3:first-run:failed:failed");
   progress(6, "t3:unattributed-item:detail:progress");
+  // Typed work first seen after it settled is recorded under a settled ID.
+  progress(6, "t3:settled-item:settled:progress");
   progress(7, "t3:excluded-run:completed:completed", "exclude");
   progress(8, "t3:foreign-run:completed:completed", "eligible", "other-command");
   const packet = await nextEvidence(db, async () => ({
@@ -155,6 +157,7 @@ test("attributes actions on either side of an operator send-back using only its 
       { ...item, runId: "foreign-run" },
       { ...item, runId: null, itemId: "other-item" },
       { ...item, runId: null, itemId: "unattributed-item", type: "file_change" },
+      { ...item, runId: null, itemId: "settled-item", type: "web_search" },
       { ...item, runId: "run-9" },
     ],
   }));
@@ -162,6 +165,7 @@ test("attributes actions on either side of an operator send-back using only its 
   expect(packet?.actions).toEqual([
     { kind: "command_execution", status: "failed" },
     { kind: "file_change", status: "completed" },
+    { kind: "web_search", status: "completed" },
     { kind: "dynamic_tool", status: "completed", tool: "music.get_player_status" },
   ]);
 });
@@ -329,4 +333,98 @@ test("skips work acknowledged by another reviewer during pagination but can use 
   });
   expect(packet?.sourceRef).toBe(second);
   expect(packet?.previous?.sourceRef).toBe(first);
+});
+
+function recordStep(
+  ledger: Database,
+  sequence: number,
+  eventId: string,
+  payload: Record<string, unknown>,
+  options: { command?: string; type?: string; policy?: string } = {},
+) {
+  const command = options.command ?? "command-9";
+  ledger.query("INSERT INTO session_events VALUES (?, 'session', ?, ?, ?, ?, ?)").run(
+    eventId,
+    options.type ?? "TaskProgress",
+    new Date().toISOString(),
+    sequence,
+    command,
+    JSON.stringify({
+      source: "operator",
+      ingestionPolicy: options.policy ?? "eligible",
+      taskId: command,
+      payload: { message: "step", ...payload },
+    }),
+  );
+}
+
+test("local mode reads typed steps and their real status from the ledger without T3", async () => {
+  const { db, add, ledger } = fixture();
+  const ref = add(9);
+  recordStep(ledger, 1, "t3:first-run:failed:failed", {});
+  recordStep(ledger, 2, "t3:cmd:progress:progress", {
+    itemId: "cmd",
+    item: { type: "command_execution" },
+  });
+  recordStep(ledger, 3, "t3:cmd:detail:progress", {
+    itemId: "cmd",
+    detail: { kind: "command", text: "private command output" },
+    item: { type: "command_execution", status: "failed" },
+  });
+  recordStep(ledger, 4, "t3:tool:progress:progress", {
+    itemId: "tool",
+    item: { type: "dynamic_tool" },
+  });
+  recordStep(ledger, 5, "t3:tool:settled:progress", {
+    itemId: "tool",
+    item: { type: "dynamic_tool", status: "completed", tool: "music.play" },
+  });
+  recordStep(ledger, 6, "t3:think:progress:progress", { item: { type: "reasoning" } });
+  recordStep(ledger, 7, "t3:plan:detail:progress", {
+    itemId: "plan",
+    detail: { kind: "plan", text: "private plan" },
+    item: { type: "todo_list", status: "completed" },
+  });
+  recordStep(ledger, 8, "t3:agent:subagent:2026:abc:progress", {
+    itemId: "agent",
+    subagent: { id: "agent", title: "helper", status: "completed" },
+  });
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(ref);
+  expect(packet?.status).toBe("completed");
+  expect(packet?.actions).toEqual([
+    { kind: "command_execution", status: "failed" },
+    { kind: "dynamic_tool", status: "completed", tool: "music.play" },
+  ]);
+  expect(JSON.stringify(packet)).not.toContain("private");
+});
+
+test("local mode leaves work pending when only T3 can describe a step", async () => {
+  for (const [eventId, payload, options] of [
+    // An older record names the step only by its title.
+    ["t3:old:progress:progress", {}, {}],
+    // A tool that never recorded a settled status.
+    ["t3:tool:progress:progress", { itemId: "tool", item: { type: "web_search" } }, {}],
+    // A display row is excluded from ingestion.
+    ["t3:shown:display:display", {}, { type: "TaskDisplay", policy: "exclude" }],
+  ] as const) {
+    const { db, add, ledger } = fixture();
+    const pending = add(9);
+    recordStep(ledger, 1, eventId, payload, options);
+    expect(await nextEvidence(db, "local")).toBeNull();
+    // The same task is still offered to a T3 read; nothing was acknowledged.
+    expect((await nextEvidence(db, empty))?.sourceRef).toBe(pending);
+  }
+});
+
+test("local mode skips to a describable task and marks an undescribable earlier attempt", async () => {
+  const { db, add, ledger } = fixture();
+  add(1);
+  recordStep(ledger, 0, "t3:old:progress:progress", {}, { command: "command-1" });
+  const second = add(2);
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(second);
+  expect(packet?.actions).toEqual([]);
+  expect(packet?.previous).toBeUndefined();
+  expect(packet?.previousPending).toBe(true);
 });

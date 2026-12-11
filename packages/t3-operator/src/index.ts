@@ -10,6 +10,7 @@ import {
   type OperatorDeletionResult,
   type OperatorDisplay,
   type OperatorEvent,
+  type OperatorItemStatus,
   type OperatorManagerContract,
   type OperatorModelSelection,
   type OperatorOptionValue,
@@ -267,6 +268,14 @@ const SETTLED_THREAD_STATUSES = new Set([
 ]);
 const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const IGNORED_ITEM_TYPES = new Set(["user_message", "checkpoint"]);
+/** T3 work that counts as an operator action for learning, recorded with its settled status. */
+const ACTION_ITEM_TYPES = new Set([
+  "dynamic_tool",
+  "command_execution",
+  "file_change",
+  "file_search",
+  "web_search",
+]);
 const READ_PAGE_LIMIT = 100;
 const MAX_TEXT_CHARS = 20_000;
 const DISPLAY_PROBE_PAGES = 4;
@@ -829,10 +838,22 @@ export class T3Operator implements OperatorContract {
                     : item.text,
               }
             : undefined;
+        // Typed work is recorded again once it settles, so the ledger keeps its real status.
+        const typed = workKind !== undefined || ACTION_ITEM_TYPES.has(item.type);
+        // Only the tool's name: its input and output stay out of the ledger record.
+        const tool =
+          item.type === "dynamic_tool"
+            ? item.text?.match(/^\s*\{\s*"toolName"\s*:\s*"([a-zA-Z0-9_.:-]{1,160})"\s*[,}]/)?.[1]
+            : undefined;
         yield* once(state, {
           kind: "progress",
-          eventId: `${item.itemId}:${detail ? "detail" : "progress"}`,
-          ...(workKind ? { itemId: item.itemId } : {}),
+          eventId: `${item.itemId}:${detail ? "detail" : typed && finished ? "settled" : "progress"}`,
+          ...(typed ? { itemId: item.itemId } : {}),
+          item: {
+            type: item.type,
+            ...(typed && finished ? { status: item.status as OperatorItemStatus } : {}),
+            ...(tool ? { tool } : {}),
+          },
           ...(detail ? { detail } : {}),
           threadId,
           ...(item.messageId ? { messageID: item.messageId } : {}),

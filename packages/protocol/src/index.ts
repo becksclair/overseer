@@ -1121,6 +1121,17 @@ const eventPayloadSchemas = {
         text: z.string().min(1).max(8192),
       })
       .optional(),
+    /** The operator item's type, settled status and dynamic tool name, for learning evidence. */
+    item: z
+      .object({
+        type: z.string().min(1).max(64),
+        status: z.enum(["completed", "failed", "cancelled", "interrupted"]).optional(),
+        tool: z
+          .string()
+          .regex(/^[a-zA-Z0-9_.:-]{1,160}$/)
+          .optional(),
+      })
+      .optional(),
   }),
   TaskQuestion: z.object({
     questionId: z.string().min(1),

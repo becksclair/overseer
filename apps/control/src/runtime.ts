@@ -3229,6 +3229,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             message: event.text,
             ...(event.itemId ? { itemId: event.itemId } : {}),
             ...(event.detail ? { detail: event.detail } : {}),
+            ...(event.item ? { item: event.item } : {}),
             ...(event.subagent ? { subagent: event.subagent } : {}),
           },
         });

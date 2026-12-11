@@ -87,6 +87,15 @@ type Read = (threadId: string, afterPosition: number) => Promise<Page>;
 
 type Action = { kind: string; status: string; tool?: string };
 
+const ACTION_TYPES = new Set([
+  "dynamic_tool",
+  "command_execution",
+  "file_change",
+  "file_search",
+  "web_search",
+]);
+const SETTLED = new Set(["completed", "failed", "interrupted", "cancelled"]);
+
 async function actionsFor(db: Database, tasks: Task[], read: Read) {
   const { threadId, projectId } = tasks[0]!;
   const actions = new Map(tasks.map((item) => [item.sourceRef, [] as Action[]]));
@@ -113,17 +122,11 @@ async function actionsFor(db: Database, tasks: Task[], read: Read) {
       const owner =
         owners.get(`t3:${item.itemId}:detail:progress`) ??
         owners.get(`t3:${item.itemId}:progress:progress`) ??
+        owners.get(`t3:${item.itemId}:settled:progress`) ??
         (item.runId &&
           (owners.get(`t3:${item.runId}:completed:completed`) ??
             owners.get(`t3:${item.runId}:failed:failed`)));
-      if (!owner || !["completed", "failed", "interrupted", "cancelled"].includes(item.status))
-        continue;
-      if (
-        !["dynamic_tool", "command_execution", "file_change", "file_search", "web_search"].includes(
-          item.type,
-        )
-      )
-        continue;
+      if (!owner || !SETTLED.has(item.status) || !ACTION_TYPES.has(item.type)) continue;
       // Only tool names are needed. Raw inputs, command output, diffs, reasoning,
       // attachments and forwarded messages never enter the evidence packet.
       // T3 serializes dynamic_tool as {toolName, input, output}; its display
@@ -145,6 +148,81 @@ async function actionsFor(db: Database, tasks: Task[], read: Read) {
   }
 }
 
+type Recorded = {
+  eventId: string;
+  type: string;
+  policy: string | null;
+  payload: string | null;
+};
+
+/**
+ * Actions from the ledger alone. Each step must carry its recorded type and settled status.
+ * A step known only by its title, or recorded as excluded, can be described only by T3:
+ * its task stays pending here rather than being presented with an incomplete action list.
+ */
+function localActionsFor(db: Database, tasks: Task[]) {
+  const recorded = db.query<Recorded, [string]>(`
+    SELECT p.event_id AS eventId, p.event_type AS type,
+      p.envelope_json ->> '$.ingestionPolicy' AS policy, p.envelope_json ->> '$.payload' AS payload
+    FROM ledger.session_events t
+    JOIN ledger.session_events p ON p.session_id = t.session_id AND p.command_id = t.command_id
+    WHERE t.event_id = ? AND p.sequence < t.sequence AND p.event_id LIKE 't3:%'
+      AND p.event_type IN ('TaskProgress', 'TaskDisplay')
+      AND p.envelope_json ->> '$.source' = 'operator'
+      AND p.envelope_json ->> '$.taskId' = t.envelope_json ->> '$.taskId'
+      AND p.sequence > COALESCE((SELECT MAX(x.sequence) FROM ledger.session_events x
+        WHERE x.session_id = t.session_id AND x.command_id = t.command_id
+          AND x.event_type IN ('TaskCompleted', 'TaskFailed') AND x.sequence < t.sequence), -1)
+    ORDER BY p.sequence
+  `);
+  const actions = new Map<string, Action[]>();
+  for (const task of tasks) {
+    const items = new Map<
+      string,
+      { type?: string; status?: string; tool?: string; plan?: boolean }
+    >();
+    let unknown = false;
+    for (const event of recorded.all(task.sourceRef)) {
+      // Display rows are excluded from ingestion; their step cannot be described from here.
+      if (event.policy !== "eligible" || event.type === "TaskDisplay") {
+        unknown = true;
+        continue;
+      }
+      // Other operator rows are subagent cards, run markers (a send-back's earlier terminal) or notices.
+      const itemId = event.eventId.match(/^t3:(.+):(?:progress|detail|settled):progress$/)?.[1];
+      if (!itemId) continue;
+      const payload = JSON.parse(event.payload ?? "{}") as {
+        detail?: { kind?: string };
+        item?: { type?: string; status?: string; tool?: string };
+      };
+      const step = items.get(itemId) ?? {};
+      if (payload.item?.type) step.type = payload.item.type;
+      if (payload.item?.status && SETTLED.has(payload.item.status))
+        step.status = payload.item.status;
+      if (payload.item?.tool) step.tool = payload.item.tool;
+      if (payload.detail?.kind === "plan") step.plan = true;
+      items.set(itemId, step);
+    }
+    const list: Action[] = [];
+    for (const step of items.values()) {
+      if (step.type === undefined) {
+        // Older records name only plans reliably; plans are not actions.
+        if (!step.plan) unknown = true;
+      } else if (ACTION_TYPES.has(step.type)) {
+        if (!step.status) unknown = true;
+        else
+          list.push({
+            kind: step.type,
+            status: step.status,
+            ...(step.tool ? { tool: step.tool } : {}),
+          });
+      }
+    }
+    if (!unknown) actions.set(task.sourceRef, list);
+  }
+  return actions;
+}
+
 function evidence(task: Task, actions: Action[]) {
   return {
     sourceRef: task.sourceRef,
@@ -157,7 +235,12 @@ function evidence(task: Task, actions: Action[]) {
   };
 }
 
-export async function nextEvidence(db: Database, read: Read, threadId: string | null = null) {
+/** Reads actions from T3 activity, or from the ledger alone with `"local"`. */
+export async function nextEvidence(
+  db: Database,
+  read: Read | "local",
+  threadId: string | null = null,
+) {
   // Only bootstrap/review the last week. Reopened threads have independent terminal refs.
   const candidates = db
     .query<Task, [string | null, string | null]>(`
@@ -178,25 +261,34 @@ export async function nextEvidence(db: Database, read: Read, threadId: string | 
         "SELECT * FROM recentTasks WHERE threadId = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
       )
       .get(task.threadId, task.sequence);
-    const actions = await actionsFor(db, previous ? [task, previous] : [task], read).catch(
-      (error: unknown) => {
-        if (error instanceof T3McpError && error.code === "thread_not_found") return null;
-        throw error;
-      },
-    );
+    const tasks = previous ? [task, previous] : [task];
+    const actions =
+      read === "local"
+        ? localActionsFor(db, tasks)
+        : await actionsFor(db, tasks, read).catch((error: unknown) => {
+            if (error instanceof T3McpError && error.code === "thread_not_found") return null;
+            throw error;
+          });
     if (!actions) {
       unavailableThreads.add(task.threadId);
       continue;
     }
+    // Locally, a task whose steps only T3 can describe stays pending for a T3 read.
+    if (!actions.has(task.sourceRef)) continue;
     // Bindings, deletion, and steer delivery can change while T3 pages are being read.
     const eligible = recheck.get(previous?.sourceRef ?? null, task.sourceRef);
     if (!eligible) continue;
-    return {
-      ...evidence(task, actions.get(task.sourceRef)!),
-      ...(previous && eligible.hasPrevious
-        ? { previous: evidence(previous, actions.get(previous.sourceRef)!) }
-        : {}),
-    };
+    const packet: ReturnType<typeof evidence> & {
+      previous?: ReturnType<typeof evidence>;
+      previousPending?: true;
+    } = evidence(task, actions.get(task.sourceRef)!);
+    if (previous && eligible.hasPrevious) {
+      const earlier = actions.get(previous.sourceRef);
+      // The earlier attempt exists, but locally only T3 can describe its steps.
+      if (earlier) packet.previous = evidence(previous, earlier);
+      else packet.previousPending = true;
+    }
+    return packet;
   }
   return null;
 }
@@ -212,9 +304,16 @@ export function markReviewed(db: Database, sourceRef: string) {
 }
 
 async function main() {
-  const [command, value, ...rest] = process.argv.slice(2);
-  if (rest.length || (command !== "next" && command !== "done") || (command === "done" && !value))
-    throw new Error("Usage: history next [threadId] | done <sourceRef>");
+  const args = process.argv.slice(2);
+  // --local reads actions from the ledger alone, with no T3 credential or connection.
+  const local = args.includes("--local");
+  const [command, value, ...rest] = args.filter((arg) => arg !== "--local");
+  if (
+    rest.length ||
+    (command !== "next" && command !== "done") ||
+    (command === "done" && (!value || local))
+  )
+    throw new Error("Usage: history next [threadId] [--local] | done <sourceRef>");
   const root = process.env.OVERSEER_PROJECT_DIR || join(homedir(), "projects", "overseer");
   const ledgerPath = process.env.OVERSEER_DATABASE ?? join(root, ".overseer", "overseer.sqlite");
   const workspace = process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
@@ -225,6 +324,10 @@ async function main() {
   try {
     if (command === "done") {
       markReviewed(db, value!);
+      return;
+    }
+    if (local) {
+      console.log(JSON.stringify(await nextEvidence(db, "local", value ?? null)));
       return;
     }
     const path = process.env.OVERSEER_T3_CREDENTIAL ?? defaultT3CredentialPath();
