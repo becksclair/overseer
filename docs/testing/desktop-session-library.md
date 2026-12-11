@@ -32,3 +32,5 @@ The former KDE gate (removed with the KDE client) resolved and validated only th
 7. Electron, sockets, temporary database, and temporary directory are removed before success.
 
 The harness is provider-free: it uses no OpenAI/Gemini credential, media device, OpenCode server, notification, deployment, or system-policy mutation.
+
+On macOS, `mise run desktop:qa` launches Electron and a loopback control service in the worktree’s sky-box guest. The fixture seeds a temporary SQLite session with that run’s ID. The smoke opens history, selects the matching card with the keyboard, and saves the focused view, a WebM recording and the selection receipt. For a manual take, `sky-box up` leaves the same fixture open for the guest specialist.

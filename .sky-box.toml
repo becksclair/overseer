@@ -1,0 +1,13 @@
+build = ["sh", "-ec", "bun install --frozen-lockfile && bun run scripts/desktop-qa/build.ts"]
+stage = [
+  "apps/desktop/dist",
+  "apps/desktop/package.json",
+  "apps/desktop/renderer.html",
+  "apps/desktop/bubble.html",
+  "dist/desktop-qa",
+  "scripts/desktop-qa/run.mjs",
+]
+test = ["node", "scripts/desktop-qa/run.mjs"]
+launch = ["node", "scripts/desktop-qa/run.mjs", "--interactive"]
+ready_signal = true
+artifacts = ["test-results"]

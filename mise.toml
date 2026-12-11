@@ -210,3 +210,9 @@ rm -rf -- \
   "$MISE_PROJECT_ROOT/packages/opencode-operator/dist" \
   "$MISE_PROJECT_ROOT/packages/session-core/dist"
 '''
+
+[tasks."desktop:qa"]
+description = "Verify the desktop session library in this worktree's macOS guest"
+run = '''
+exec "${SKY_BOX_CLI:-$HOME/.agents/skills/sky-box/scripts/sky-box}" test
+'''
