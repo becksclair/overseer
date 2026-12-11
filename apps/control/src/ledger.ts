@@ -107,13 +107,14 @@ import {
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
+import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   isDaemonApprovalId,
   migrateDaemonToolApprovals,
   purgeDaemonToolApprovals,
 } from "./daemon-tool-approvals.ts";
 
-const SCHEMA_VERSION = 37;
+const SCHEMA_VERSION = 38;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1028,6 +1029,11 @@ export class Ledger {
       this.transaction(() => {
         migrateDaemonToolApprovals(this.database);
         this.database.exec("PRAGMA user_version = 37");
+      });
+    if (version < 38)
+      this.transaction(() => {
+        migratePortableMcpGrants(this.database);
+        this.database.exec("PRAGMA user_version = 38");
       });
   }
 

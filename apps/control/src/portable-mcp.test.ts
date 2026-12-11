@@ -124,6 +124,57 @@ function httpFixture() {
   };
 }
 
+test("the operator CLI persists transport grants across fresh processes", async () => {
+  using files = fixture();
+  using remote = httpFixture();
+  files.configure(remote.declaration);
+  const entrypoint = join(import.meta.dir, "main.ts");
+  async function cli(action: string) {
+    const process = Bun.spawn(
+      [
+        Bun.which("bun") ?? Bun.argv[0]!,
+        "--no-env-file",
+        entrypoint,
+        "plugins",
+        "mcp",
+        action,
+        serverId.plugin,
+        serverId.server,
+        "--root",
+        files.root,
+      ],
+      {
+        cwd: files.root,
+        env: {
+          HOME: files.root,
+          OVERSEER_PROJECT_DIR: files.root,
+          OVERSEER_DATABASE: join(files.root, "overseer.sqlite"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    const [exit, stdout, stderr] = await Promise.all([
+      process.exited,
+      new Response(process.stdout).text(),
+      new Response(process.stderr).text(),
+    ]);
+    return { exit, stdout, stderr };
+  }
+
+  expect((await cli("enable")).exit).toBe(0);
+  expect(remote.requests).toBe(0);
+  const inspected = await cli("tools");
+  expect(inspected.exit).toBe(0);
+  expect(JSON.parse(inspected.stdout)[0].capability).toEqual(capability);
+  expect((await cli("disable")).exit).toBe(0);
+  const before = remote.requests;
+  expect(await cli("tools")).toMatchObject({ exit: 1, stderr: expect.stringContaining("Enable") });
+  expect(remote.requests).toBe(before);
+  expect(remote.calls).toEqual([]);
+});
+
 test("HTTP discovery and enablement are inert, and invocation requires current policy and schema", async () => {
   using files = fixture();
   using remote = httpFixture();

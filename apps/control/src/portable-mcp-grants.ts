@@ -11,7 +11,7 @@ type Grant = {
 
 export function migratePortableMcpGrants(database: Database) {
   database.exec(`
-    CREATE TABLE portable_mcp_grants (
+    CREATE TABLE IF NOT EXISTS portable_mcp_grants (
       plugin TEXT NOT NULL,
       server TEXT NOT NULL,
       id TEXT NOT NULL,
