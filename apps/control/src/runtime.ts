@@ -40,6 +40,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { localMediaLinks } from "@overseer/operator-contract/display";
+import { driverOf } from "./operator-drivers.ts";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
@@ -369,7 +370,7 @@ export type OperatorRuntimeOptions = Omit<
  */
 function targetFromBinding(binding: OperatorBinding): OperatorTarget {
   try {
-    return operatorTargetSchema.parse({
+    const target = operatorTargetSchema.parse({
       projectId: binding.directory,
       threadId: binding.opencodeSessionId,
       model: {
@@ -378,6 +379,11 @@ function targetFromBinding(binding: OperatorBinding): OperatorTarget {
         options: JSON.parse(binding.variant),
       },
     });
+    // Only a binding recorded as the brain's may resume on the brain, and it must. Every other
+    // agent, including older values, is T3.
+    if ((binding.agent === "brain") !== (driverOf(target) === "brain"))
+      throw new Error(`driver ${binding.agent} does not match project ${target.projectId}`);
+    return target;
   } catch (cause) {
     throw new Error(
       `Voice session ${binding.voiceSessionId} has an invalid saved operator target`,
@@ -395,7 +401,7 @@ function bindingFromOperator(
     ...generation,
     opencodeSessionId: target.threadId,
     directory: target.projectId,
-    agent: "t3",
+    agent: driverOf(target),
     providerId: target.model.instanceId,
     modelId: target.model.model,
     variant: JSON.stringify(target.model.options),
@@ -2612,12 +2618,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (choice && slot.task?.sessionId === sessionId)
           throw new Error("Wait for the operator to finish before changing models");
         const binding = ledger.operatorBinding(sessionId);
+        // A brain generation keeps the model it was created with until the next Reset.
+        if (choice && ledger.operatorGeneration(sessionId)?.driver === "brain")
+          throw new Error("Reset the session to change the brain's model");
         // Opening a session reads its model, so only a change creates the thread.
         if (!binding && !choice)
           return modelChoice(operatorModel(ledger.sessionSettings(sessionId).desired));
-        const threadId =
-          binding?.opencodeSessionId ?? (await createThread(sessionId)).target.threadId;
-        return options.operators.threadModel(threadId, choice);
+        const target = binding
+          ? targetFromBinding(binding)
+          : (await createThread(sessionId)).target;
+        if (driverOf(target) === "brain") return modelChoice(target.model);
+        return options.operators.threadModel(target.threadId, choice);
       },
       operatorCatalog: async (search) =>
         (await options.operators.catalog(search)).providers.map((provider) => ({
@@ -4474,6 +4485,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (slot.task) clearTimeout(slot.task.partialTimer);
       await coordinatorReportDelivery;
       await stopEventLoop();
+      // Before the ledger closes: a stopping run may still commit what it finished.
+      await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
       openAiConnections.clear();

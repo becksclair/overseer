@@ -725,7 +725,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1483,7 +1483,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1864,7 +1864,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2606,14 +2606,15 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     expect(
       ledger.database
         .query(
           "SELECT * FROM operator_thread_bindings ORDER BY voice_session_id, thread_generation",
         )
         .all(),
-    ).toEqual(before);
+      // Schema 39 records that every generation from before it ran on T3.
+    ).toEqual(before.map((row) => Object.assign({}, row, { driver: "t3" })));
     expect(
       ledger.database
         .query<{ name: string }, []>(
@@ -2718,7 +2719,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     for (const row of before) row.queued_at = null;
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
@@ -2780,10 +2781,17 @@ describe("SQLite ledger", () => {
       voiceSessionId: "voice-1",
       threadGeneration: 2,
       contextEpoch: 2,
+      driver: "t3",
     });
     expect(ledger.operatorBindingHistory("voice-1")).toEqual([
       { ...operatorBinding("voice-1", "opencode-1"), status: "superseded" },
-      { voiceSessionId: "voice-1", threadGeneration: 2, contextEpoch: 2, status: "active" },
+      {
+        voiceSessionId: "voice-1",
+        threadGeneration: 2,
+        contextEpoch: 2,
+        driver: "t3",
+        status: "active",
+      },
     ]);
     expect(ledger.bindOperatorThread(operatorBinding("voice-1", "stale", 1, 1))).toBe(false);
     expect(ledger.bindOperatorThread(operatorBinding("voice-1", "opencode-2", 2, 2))).toBe(true);
@@ -3358,7 +3366,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(38);
+    ).toBe(39);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")

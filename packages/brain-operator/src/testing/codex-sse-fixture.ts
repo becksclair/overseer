@@ -1,6 +1,7 @@
 /**
  * Loopback stand-in for ChatGPT's Codex Responses endpoint, SSE only. Each request is answered
- * with `Echo: <last user text>` streamed in small deltas (`(no reply)` gets an empty answer). Test-only; never exported by the package.
+ * with `Echo: <last user text>` streamed in small deltas (`(no reply)` gets an empty answer).
+ * Exported as `@overseer/brain-operator/testing` for tests only; the daemon never imports it.
  */
 import { chmod, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,6 +23,7 @@ export function startCodexSseFixture() {
   let responses = 0;
   let cancelled = 0;
   let redirectTo: string | undefined;
+  let failure: { status: number; body: string } | undefined;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -36,6 +38,7 @@ export function startCodexSseFixture() {
         return new Response("not found", { status: 404 });
       }
       if (redirectTo) return Response.redirect(redirectTo, 307);
+      if (failure) return new Response(failure.body, { status: failure.status });
       const raw = new Uint8Array(await req.arrayBuffer());
       const body = JSON.parse(
         new TextDecoder().decode(
@@ -88,6 +91,10 @@ export function startCodexSseFixture() {
     /** Answers every request with a 307 to `url`. */
     redirect(url: string) {
       redirectTo = url;
+    },
+    /** Answers every request with `status` and `body`, as a provider error would. */
+    fail(status: number, body: string) {
+      failure = { status, body };
     },
     /** Milliseconds between streamed events. */
     pace(ms: number) {

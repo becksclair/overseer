@@ -168,7 +168,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 38 });
+    ).toEqual({ user_version: 39 });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {

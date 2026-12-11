@@ -38,6 +38,7 @@
       "dependencies": {
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "1.32.2",
+        "@overseer/brain-operator": "workspace:*",
         "@overseer/operator-contract": "workspace:*",
         "@overseer/personas": "workspace:*",
         "@overseer/protocol": "workspace:*",

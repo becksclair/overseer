@@ -1,0 +1,188 @@
+import { describe, expect, test } from "bun:test";
+import { BrainOperatorManager } from "@overseer/brain-operator";
+import {
+  type OperatorContract,
+  type OperatorManagerContract,
+  type OperatorTarget,
+  OperatorUnavailableError,
+} from "@overseer/operator-contract";
+import { fixtureCredentials } from "@overseer/brain-operator/testing";
+import {
+  BRAIN_PROJECT_ID,
+  brainFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
+  driverOf,
+  type GenerationDriver,
+  OperatorDrivers,
+  operatorDriverFromEnvironment,
+} from "./operator-drivers.ts";
+
+const T3_MODEL = {
+  instanceId: "codex",
+  model: "gpt-5.6-terra",
+  options: [
+    { id: "reasoningEffort", value: "low" },
+    { id: "fastMode", value: true },
+  ],
+};
+const BRAIN_MODEL = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+const T3_TARGET: OperatorTarget = {
+  projectId: "t3-project",
+  threadId: "t3-thread",
+  model: T3_MODEL,
+};
+const BRAIN_TARGET: OperatorTarget = {
+  projectId: BRAIN_PROJECT_ID,
+  threadId: "voice-1/1",
+  model: BRAIN_MODEL,
+};
+
+/** Records which calls reached T3. */
+function fakeT3(overrides: Partial<OperatorManagerContract> = {}) {
+  const calls: string[] = [];
+  const operator = { target: T3_TARGET } as OperatorContract;
+  const manager: OperatorManagerContract = {
+    async create() {
+      calls.push("create");
+      return operator;
+    },
+    async bind() {
+      calls.push("bind");
+      return operator;
+    },
+    async deleteTarget(target) {
+      calls.push("delete");
+      return { kind: "verified-absent", target };
+    },
+    async discard() {
+      calls.push("discard");
+    },
+    settleWhenIdle() {
+      calls.push("settle");
+    },
+    async catalog() {
+      return {
+        providers: [{ instanceId: "codex", displayName: "Codex", driverKind: "codex", models: [] }],
+      };
+    },
+    availability: () => ({ status: "available" }),
+    async probe() {},
+    async close() {
+      calls.push("close");
+    },
+    ...overrides,
+  };
+  return { manager, calls };
+}
+
+const NO_TRANSCRIPTS = { load: () => [], commit: () => {} };
+
+/** voice-1's generation 2 was pinned to the brain; every other generation to T3. */
+const pinned: GenerationDriver = (voiceSessionId, threadGeneration) =>
+  voiceSessionId === "voice-1" && threadGeneration === 2 ? "brain" : "t3";
+
+async function brain() {
+  return brainFromEnvironment(
+    { OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials() },
+    { load: () => [], commit: () => {} },
+  )!;
+}
+
+describe("operator drivers", () => {
+  test("generations go to the driver they were pinned to, and targets to their project's", async () => {
+    const t3 = fakeT3();
+    const drivers = new OperatorDrivers(t3.manager, await brain(), pinned);
+    expect(driverOf(T3_TARGET)).toBe("t3");
+    expect(driverOf(BRAIN_TARGET)).toBe("brain");
+    await drivers.create("voice-1", 1, T3_MODEL, "full-access");
+    // The background lane and other threads outside a session generation stay on T3.
+    await drivers.create("voice-1:background", 2, T3_MODEL, "full-access");
+    const created = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
+    // The brain keeps only the session's effort; its model comes from the daemon.
+    expect(created.target).toEqual({
+      projectId: BRAIN_PROJECT_ID,
+      threadId: "voice-1/2",
+      model: {
+        instanceId: "openai-codex",
+        model: DEFAULT_BRAIN_MODEL,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      },
+    });
+    await drivers.bind(T3_TARGET);
+    drivers.settleWhenIdle(BRAIN_TARGET);
+    await drivers.deleteTarget(BRAIN_TARGET);
+    expect(t3.calls).toEqual(["create", "create", "bind"]);
+    await drivers.close();
+    expect(t3.calls).toEqual(["create", "create", "bind", "close"]);
+  });
+
+  test("without a credential a brain generation opens, and its prompts are refused unsent", async () => {
+    const t3 = fakeT3();
+    const drivers = new OperatorDrivers(
+      t3.manager,
+      brainFromEnvironment({}, NO_TRANSCRIPTS),
+      pinned,
+    );
+    const operator = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
+    expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-missing",
+    });
+    expect(await drivers.deleteTarget(operator.target)).toEqual({
+      kind: "verified-absent",
+      target: operator.target,
+    });
+    expect(t3.calls).toEqual([]);
+    await drivers.close();
+  });
+
+  test("the catalog is T3's: settings choose T3 models", async () => {
+    const t3 = fakeT3();
+    const drivers = new OperatorDrivers(t3.manager, await brain(), pinned);
+    expect((await drivers.catalog()).providers.map((p) => p.instanceId)).toEqual(["codex"]);
+  });
+
+  test("probe passes while either enabled driver answers", async () => {
+    const down = fakeT3({
+      probe: () => Promise.reject(new OperatorUnavailableError("unreachable")),
+      availability: () => ({ status: "unavailable", reason: "unreachable" }),
+    });
+    expect(
+      new OperatorDrivers(down.manager, brainFromEnvironment({}, NO_TRANSCRIPTS), pinned).probe(),
+    ).rejects.toThrow("unreachable");
+    const drivers = new OperatorDrivers(down.manager, await brain(), pinned);
+    await drivers.probe();
+    expect(drivers.availability()).toEqual({ status: "available" });
+  });
+
+  test("the brain must use the reserved project", async () => {
+    const credentialsFile = await fixtureCredentials();
+    const other = new BrainOperatorManager({ credentialsFile, systemPrompt: "" });
+    expect(
+      () => new OperatorDrivers(fakeT3().manager, { manager: other, model: "m" }, pinned),
+    ).toThrow(BRAIN_PROJECT_ID);
+  });
+
+  test("the endpoint override must be loopback", () => {
+    expect(() =>
+      brainFromEnvironment(
+        {
+          OVERSEER_BRAIN_CREDENTIALS: "/nonexistent",
+          OVERSEER_BRAIN_BASE_URL: "https://example.com",
+        },
+        NO_TRANSCRIPTS,
+      ),
+    ).toThrow("loopback");
+  });
+
+  test("the selector is t3 by default, brain on request, and nothing else", () => {
+    expect(operatorDriverFromEnvironment({})).toBe("t3");
+    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "" })).toBe("t3");
+    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "t3" })).toBe("t3");
+    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "brain" })).toBe("brain");
+    for (const value of ["Brain", "pi", " t3"])
+      expect(() => operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: value })).toThrow(
+        "OVERSEER_OPERATOR_DRIVER must be t3 or brain",
+      );
+  });
+});

@@ -38,14 +38,41 @@ import { FileCredentialStore } from "./credential-store.ts";
 export const BRAIN_PROVIDER = "openai-codex";
 
 export type BrainOperatorOptions = {
-  /** Owner-only credential file. Never `~/.codex/auth.json`. */
-  credentialsFile: string;
+  /**
+   * Owner-only credential file. Never `~/.codex/auth.json`. Without one, threads still resume from
+   * their transcripts, and every prompt is rejected as unavailable.
+   */
+  credentialsFile?: string;
   systemPrompt: string;
   /** Project id that marks brain targets. */
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
   baseUrl?: string;
+  /**
+   * Durable transcript. With it, every admission, message and reported event is committed before
+   * it takes effect, and `bind` resumes a thread from an earlier daemon.
+   */
+  transcripts?: BrainTranscripts;
 };
+
+/**
+ * One committed record. `kind` and `payload` belong to this package: store them unchanged and
+ * return them in order. `capture` is set only on finalized user and assistant text that memory may
+ * keep: a prompt whose receipt is `eligible`, and answers from runs that took only such prompts.
+ */
+export type BrainTranscriptRecord = {
+  kind: string;
+  payload: string;
+  capture?: { role: "user" | "assistant"; text: string };
+};
+
+/** Synchronous, so a record is durable before the step that follows it. */
+export interface BrainTranscripts {
+  /** Every committed record of the thread, oldest first. */
+  load(threadId: string): BrainTranscriptRecord[];
+  /** Commits one record after the previous ones; throws if it could not be made durable. */
+  commit(threadId: string, record: BrainTranscriptRecord): void;
+}
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
   "off",
@@ -96,7 +123,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
     this.#options = options;
     this.projectId = options.projectId ?? "brain";
     // OAuth only: the codex provider has no environment API-key path to fall back to.
-    this.#models = createModels({ credentials: new FileCredentialStore(options.credentialsFile) });
+    this.#models = createModels(
+      options.credentialsFile
+        ? { credentials: new FileCredentialStore(options.credentialsFile) }
+        : {},
+    );
     this.#models.setProvider(openaiCodexProvider());
   }
 
@@ -107,8 +138,24 @@ export class BrainOperatorManager implements OperatorManagerContract {
     // The brain has no tools yet, so every runtime mode behaves the same.
     _runtimeMode?: OperatorThreadMode,
   ): Promise<OperatorContract> {
+    return this.#open(`${voiceSessionId}/${threadGeneration}`, model);
+  }
+
+  async bind(target: OperatorTarget): Promise<OperatorContract> {
     this.#assertOpen();
-    const threadId = `${voiceSessionId}/${threadGeneration}`;
+    const live = this.#own(target);
+    if (live) return live;
+    // Without a durable transcript, a thread from an earlier daemon cannot be resumed.
+    if (target.projectId !== this.projectId || !this.#options.transcripts) {
+      throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
+    }
+    return this.#open(target.threadId, target.model);
+  }
+
+  /** The live operator for `threadId`, or a new one resumed from its committed transcript. */
+  async #open(threadId: string, model: OperatorModelSelection): Promise<BrainOperator> {
+    this.#assertOpen();
+    const piModel = this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
     while (existing?.closing) {
@@ -117,17 +164,18 @@ export class BrainOperatorManager implements OperatorManagerContract {
       existing = this.#operators.get(threadId);
     }
     if (existing) return existing;
-    // From here to the insert nothing awaits, so concurrent creates share one operator.
+    // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
         models: this.#models,
-        model: this.#model(model),
+        model: piModel,
         thinkingLevel: thinkingLevel(model),
         systemPrompt: this.#options.systemPrompt,
         checkAuth: () => this.#checkAuth(),
         // A loopback override must not be redirected elsewhere with the prompt and token.
         fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
+        transcripts: this.#options.transcripts,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -137,14 +185,6 @@ export class BrainOperatorManager implements OperatorManagerContract {
     );
     this.#operators.set(threadId, operator);
     this.#created.add(operator);
-    return operator;
-  }
-
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
-    this.#assertOpen();
-    const operator = this.#own(target);
-    // Transcripts are not durable yet, so a thread from an earlier daemon cannot be resumed.
-    if (!operator) throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
     return operator;
   }
 
@@ -257,6 +297,7 @@ type OperatorDeps = {
   systemPrompt: string;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   fetch: typeof globalThis.fetch | undefined;
+  transcripts: BrainTranscripts | undefined;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -266,6 +307,11 @@ class BrainOperator implements OperatorContract {
    * manager or a replacement instance that reuses the same logical thread ID.
    */
   readonly #sessionId = crypto.randomUUID();
+  /**
+   * Run counters restart with each daemon, so event IDs carry this instance's tag: a resumed
+   * thread's events never repeat IDs the daemon already recorded from an earlier instance.
+   */
+  readonly #eventPrefix: string;
   readonly target: OperatorTarget;
   readonly #agent: Agent;
   readonly #deps: OperatorDeps;
@@ -291,6 +337,12 @@ class BrainOperator implements OperatorContract {
   #ended = false;
   /** Whether the current run produced any assistant text. */
   #sawText = false;
+  /**
+   * Set when a record of the current run could not be committed. Nothing uncommitted is reported
+   * except the run's failure, and Pi's context is rebuilt from the committed records before the
+   * next run.
+   */
+  #storageLost = false;
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: AgentMessage[][] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
@@ -298,14 +350,39 @@ class BrainOperator implements OperatorContract {
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
+  /** The command that admitted each user message, so the transcript records what it consumed. */
+  readonly #commands = new WeakMap<AgentMessage, string>();
+  /** Commands whose receipt allows memory capture; any other policy keeps them out of it. */
+  readonly #eligible = new Set<string>();
+  /**
+   * Whether the context holds, or a run in progress took, a prompt memory must not keep. Every
+   * later answer can draw on it, so from then on this generation offers no answers to memory.
+   */
+  #excluded = false;
+  /** Interrupted failures already reported, so a later recovery records them without reporting again. */
+  readonly #reported = new Set<string>();
+  /** Retries recovery while the records cannot be read or written; no prompt has to arrive for it. */
+  #recovery: ReturnType<typeof setTimeout> | undefined;
+  #recoveryDelay = 0;
 
   constructor(target: OperatorTarget, deps: OperatorDeps) {
     this.target = target;
+    this.#eventPrefix = `${target.threadId}:${this.#sessionId.slice(0, 8)}`;
     this.#deps = deps;
+    const restored = deps.transcripts ? restore(deps.transcripts.load(target.threadId)) : undefined;
+    for (const commandId of restored?.admitted ?? []) {
+      // An admitted command is answered from its record and never sent again.
+      this.#results.set(commandId, Promise.resolve({ kind: "accepted", commandId }));
+    }
+    this.#runs = restored?.runs ?? 0;
+    this.#run = restored?.run ?? [];
+    this.#excluded = restored?.excluded ?? false;
     this.#agent = new Agent({
       initialState: {
+        messages: restored?.messages ?? [],
         model: deps.model,
-        systemPrompt: deps.systemPrompt,
+        // A restored transcript already leads with its system message; never add a second one.
+        ...(!restored?.messages.length && { systemPrompt: deps.systemPrompt }),
         tools: [],
         ...(deps.thinkingLevel && { thinkingLevel: deps.thinkingLevel }),
       },
@@ -320,9 +397,23 @@ class BrainOperator implements OperatorContract {
         } as typeof options),
     });
     this.#agent.subscribe((event) => this.#onAgentEvent(event));
+    if (restored && !restored.messages.length) {
+      // The generation's system context is recorded once, as the first message.
+      const system = this.#agent.state.messages[0];
+      if (system) this.#record("message", { message: system });
+    }
+    if (restored) this.#recover(restored);
   }
 
   dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (!action.commandId) {
+      // Every record names its command; an unnamed prompt could not be told apart after a restart.
+      return Promise.resolve({
+        kind: "rejected",
+        commandId: "",
+        reason: "a command ID is required",
+      });
+    }
     const cached = this.#results.get(action.commandId);
     if (cached) return cached;
     let result: Promise<OperatorResult>;
@@ -344,8 +435,15 @@ class BrainOperator implements OperatorContract {
     return result;
   }
 
-  async reconcile(commandId: string): Promise<OperatorResult | undefined> {
-    return this.#results.get(commandId);
+  /**
+   * The recorded answer for `commandId`. An abort with no answer is sent now: stopping work is safe
+   * to repeat, and a thread resumed after a restart has no run left for it to stop. Prompts are
+   * never sent from here.
+   */
+  async reconcile(commandId: string, action?: OperatorAction): Promise<OperatorResult | undefined> {
+    const known = this.#results.get(commandId);
+    if (known || action?.kind !== "abort" || action.commandId !== commandId) return known;
+    return this.dispatch(action);
   }
 
   async events(
@@ -423,6 +521,8 @@ class BrainOperator implements OperatorContract {
 
   async #close(): Promise<void> {
     this.#closed = true;
+    clearTimeout(this.#recovery);
+    this.#recovery = undefined;
     this.#queued = [];
     this.#steered = [];
     this.#agent.clearAllQueues();
@@ -455,32 +555,66 @@ class BrainOperator implements OperatorContract {
         if (unavailable) {
           return { kind: "rejected", commandId, reason: "no usable brain credential", unavailable };
         }
+        // A run that lost a record settles first: until Pi is idle its outcome is still forming.
+        if (this.#storageLost && this.#running) {
+          await new Promise<void>((resolve) => this.#idle.push(resolve));
+        }
         // The thread may have closed while the credential was checked.
         if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
         // An abort dispatched after this prompt cancels it, even before it was admitted.
         if (epoch !== this.#aborts) {
           return { kind: "rejected", commandId, reason: "cancelled by a later abort" };
         }
-        if (!this.#running) this.#start([message]);
+        // After a failed write, the committed records decide the state before anything new.
+        if (this.#storageLost && !this.#reload()) {
+          return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
+        }
+        const eligible = action.ingestionPolicy === "eligible";
+        const idle = !this.#running;
+        try {
+          // Admitted durably before anything is accepted or sent, with whether memory may keep it.
+          // An idle thread starts the run in the same record, so the receipt and the run agree.
+          this.#record("admission", {
+            commandId,
+            eligible,
+            message,
+            ...(idle && { run: this.#runs + 1 }),
+          });
+        } catch {
+          return { kind: "rejected", commandId, reason: "the brain could not record the turn" };
+        }
+        this.#commands.set(message, commandId);
+        if (eligible) this.#eligible.add(commandId);
+        if (idle) this.#begin([message]);
         else if (action.delivery === "steer" && this.#piRun) {
+          // From here on the run's answers may draw on this prompt.
+          if (!eligible) this.#excluded = true;
           this.#agent.steer(message);
           this.#steered.push(message);
         } else this.#queued.push([message]);
         return { kind: "accepted", commandId };
       }
       case "abort": {
+        // An idle thread has no run to report the abort, so its cancellation is the abort's own.
+        const cancelled: OperatorEvent | undefined = this.#piRun
+          ? undefined
+          : {
+              kind: "cancelled",
+              eventId: idleAbortEventId(commandId),
+              threadId: this.target.threadId,
+            };
+        try {
+          // Recorded first, with any cancellation it reports, so both survive a restart together.
+          this.#record("abort", { commandId, ...(cancelled && { event: cancelled }) });
+        } catch {
+          return { kind: "rejected", commandId, reason: "the brain could not record the abort" };
+        }
         this.#aborts++;
         this.#queued = [];
         this.#steered = [];
         this.#agent.clearAllQueues();
-        if (this.#piRun) this.#agent.abort();
-        else {
-          this.#emit({
-            kind: "cancelled",
-            eventId: idleAbortEventId(commandId),
-            threadId: this.target.threadId,
-          });
-        }
+        if (cancelled) this.#publish(cancelled, { boundary: true });
+        else this.#agent.abort();
         return { kind: "accepted", commandId };
       }
       case "permission":
@@ -491,16 +625,33 @@ class BrainOperator implements OperatorContract {
     }
   }
 
-  #start(messages: AgentMessage[]) {
+  /** Starts a queued batch's run; false if it could not be recorded, so nothing was sent. */
+  #start(messages: AgentMessage[]): boolean {
+    try {
+      this.#record("run", {
+        run: this.#runs + 1,
+        commandIds: messages.flatMap((m) => this.#commands.get(m) ?? []),
+      });
+    } catch {
+      return false;
+    }
+    this.#begin(messages);
+    return true;
+  }
+
+  /** Hands a recorded run to Pi. */
+  #begin(messages: AgentMessage[]) {
     this.#running = true;
     this.#piRun = true;
+    if (messages.some((m) => !this.#isEligible(m))) this.#excluded = true;
     this.#sawText = false;
     this.#steered = [];
     this.#terminal = undefined;
     void this.#agent.prompt(messages).then(
       () => this.#finish(),
-      (error: unknown) => {
-        this.#terminal = { kind: "failed", ...this.#ids(), message: String(error) };
+      () => {
+        // Provider and transport errors can echo the request, so none of their text is reported.
+        this.#terminal = { kind: "failed", ...this.#ids(), message: "The brain run failed" };
         return this.#finish();
       },
     );
@@ -509,22 +660,36 @@ class BrainOperator implements OperatorContract {
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
     this.#piRun = false;
-    const transcript = new Set(this.#agent.state.messages);
-    const missed = this.#steered.filter((m) => !transcript.has(m));
-    this.#steered = [];
-    this.#agent.clearAllQueues();
-    // Steers that missed the last turn go first; queued prompts follow one run at a time.
-    if (missed.length) this.#queued.unshift(missed);
-    if (this.#terminal) this.#emit(this.#terminal);
+    if (!this.#storageLost) {
+      const transcript = new Set(this.#agent.state.messages);
+      const missed = this.#steered.filter((m) => !transcript.has(m));
+      this.#steered = [];
+      this.#agent.clearAllQueues();
+      // Steers that missed the last turn go first; queued prompts follow one run at a time.
+      if (missed.length) this.#queued.unshift(missed);
+      if (this.#terminal) this.#emit(this.#terminal);
+    }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
-    while (this.#queued.length && !this.#closed) {
+    while (this.#queued.length && !this.#closed && !this.#storageLost) {
       const unavailable = await this.#deps.checkAuth();
       // Taken only now: an abort or close during the check has already emptied the queue.
       const next = this.#queued.shift();
       if (!next || this.#closed) break;
-      if (!unavailable) return this.#start(next);
+      if (!unavailable && this.#start(next)) return;
       // Each accepted batch gets its own outcome; later ones check the credential again.
-      this.#emit({ kind: "failed", ...this.#ids(), message: `brain unavailable (${unavailable})` });
+      const reason = unavailable ? `brain unavailable (${unavailable})` : "brain transcript failed";
+      // Its commands are resolved by this failure, so a restart does not close them again.
+      this.#emit(
+        { kind: "failed", ...this.#ids(), message: reason },
+        { commandIds: next.flatMap((m) => this.#commands.get(m) ?? []) },
+      );
+    }
+    if (this.#storageLost) {
+      // As after a restart: the committed records decide what happened and what is reported.
+      this.#queued = [];
+      this.#steered = [];
+      this.#agent.clearAllQueues();
+      if (!this.#reload()) this.#retryRecovery();
     }
     this.#running = false;
     this.#idle.splice(0).forEach((settle) => settle());
@@ -546,14 +711,38 @@ class BrainOperator implements OperatorContract {
         return;
       case "message_end": {
         const message = event.message;
-        if (message.role !== "assistant") return;
-        // Text cut short by an abort or error is not a finalized answer.
-        if (message.stopReason === "aborted" || message.stopReason === "error") return;
-        const text = textOf(message);
-        if (!text) return;
+        // Every message is kept, aborted ones included; only finalized text is offered for capture.
+        // Pi awaits this before it sends a user turn, and a throw fails the run before anything is
+        // sent, so a turn reaches the provider only once it is durable.
+        const final =
+          message.role === "assistant" &&
+          message.stopReason !== "aborted" &&
+          message.stopReason !== "error";
+        const text = message.role === "user" ? userText(message) : final ? textOf(message) : "";
+        const commandId = this.#commands.get(message);
+        // Memory sees an eligible prompt, and an answer only from a run that took no other kind.
+        const capturable =
+          message.role === "user"
+            ? this.#isEligible(message)
+            : message.role === "assistant" && !this.#excluded;
+        try {
+          this.#record(
+            "message",
+            { message, ...(commandId !== undefined && { commandId }) },
+            // Whitespace stays in the message itself, but blank text is nothing to remember.
+            text.trim() && capturable && (message.role === "user" || message.role === "assistant")
+              ? { role: message.role, text }
+              : undefined,
+          );
+        } catch (error) {
+          // Pi fails the run on this throw, so an unrecorded user turn is never sent.
+          this.#lose();
+          throw error;
+        }
+        if (message.role === "user" && !this.#isEligible(message)) this.#excluded = true;
+        if (message.role !== "assistant" || !final || !text) return;
         this.#sawText = true;
-        const messageID =
-          message.responseId ?? `${this.target.threadId}:r${this.#runs}:${this.#seq}`;
+        const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
         this.#emit({ kind: "assistant-text", ...this.#ids(), messageID, text, finalized: true });
         return;
       }
@@ -564,10 +753,11 @@ class BrainOperator implements OperatorContract {
         if (last?.role === "assistant" && last.stopReason === "aborted") {
           this.#terminal = { kind: "cancelled", ...this.#ids(), ...(messageID && { messageID }) };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
+          // The provider's own error text can echo the request, so it stays in the transcript.
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
-            message: last.errorMessage ?? "brain run failed",
+            message: "The brain's provider returned an error",
           };
         } else if (!this.#sawText) {
           this.#terminal = {
@@ -583,16 +773,134 @@ class BrainOperator implements OperatorContract {
     }
   }
 
+  #isEligible(message: AgentMessage): boolean {
+    const commandId = this.#commands.get(message);
+    return commandId !== undefined && this.#eligible.has(commandId);
+  }
+
+  /** Commits one record when the thread has a durable transcript. */
+  #record(kind: RecordKind, payload: unknown, capture?: BrainTranscriptRecord["capture"]) {
+    this.#deps.transcripts?.commit(this.target.threadId, {
+      kind,
+      payload: JSON.stringify(payload),
+      ...(capture && { capture }),
+    });
+  }
+
   #ids() {
     return {
-      eventId: `${this.target.threadId}:r${this.#runs}:e${++this.#seq}`,
+      eventId: `${this.#eventPrefix}:r${this.#runs}:e${++this.#seq}`,
       threadId: this.target.threadId,
     };
   }
 
-  #emit(event: OperatorEvent) {
-    this.#run.push(event);
+  /**
+   * Commits an event, then reports it. An event that cannot be committed is never reported: the
+   * run is stopped and, once Pi is idle, the committed records decide its outcome as a restart
+   * would, under the same stable ID.
+   */
+  #emit(event: OperatorEvent, options: { commandIds?: string[] } = {}) {
+    try {
+      this.#record("event", {
+        event,
+        ...(options.commandIds && { commandIds: options.commandIds }),
+      });
+    } catch {
+      this.#lose();
+      return;
+    }
+    this.#publish(event, { boundary: options.commandIds !== undefined });
+  }
+
+  /**
+   * Reports an event; a boundary starts what `events({ resume: true })` replays. A silent event is
+   * only kept for that replay.
+   */
+  #publish(event: OperatorEvent, options: { boundary?: boolean; silent?: boolean } = {}) {
+    if (options.boundary) this.#run = [event];
+    else this.#run.push(event);
+    if (options.silent) return;
     for (const listener of this.#listeners) listener(event);
+  }
+
+  /** A record could not be committed: stop the run; it is settled from the records afterwards. */
+  #lose() {
+    this.#storageLost = true;
+    if (this.#piRun) this.#agent.abort();
+  }
+
+  /** Resets this thread to its committed records, as a restart would; false if unreadable. */
+  #reload(): boolean {
+    let restored: ReturnType<typeof restore>;
+    try {
+      restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+    } catch {
+      return false;
+    }
+    this.#agent.state.messages = restored.messages;
+    this.#runs = restored.runs;
+    this.#run = restored.run;
+    this.#excluded = restored.excluded;
+    for (const commandId of restored.admitted) {
+      if (!this.#results.has(commandId)) {
+        this.#results.set(commandId, Promise.resolve({ kind: "accepted", commandId }));
+      }
+    }
+    this.#storageLost = false;
+    this.#recover(restored);
+    return !this.#storageLost;
+  }
+
+  /** Tries recovery again later, backing off, until it succeeds or the thread closes. */
+  #retryRecovery() {
+    if (this.#closed || this.#recovery) return;
+    this.#recoveryDelay = Math.min(this.#recoveryDelay * 2 || RECOVERY_RETRY_MS, 30_000);
+    this.#recovery = setTimeout(() => {
+      this.#recovery = undefined;
+      // A run that is settling recovers when it finishes.
+      if (this.#closed || !this.#storageLost || this.#running) return;
+      if (this.#reload()) this.#recoveryDelay = 0;
+      else this.#retryRecovery();
+    }, this.#recoveryDelay);
+    // Recovery never keeps the daemon alive by itself.
+    (this.#recovery as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
+   * took up. It fails, durably and with a stable ID, and nothing is sent again. Prompts accepted
+   * but never in the context join it in the same record, so a later retry sees them.
+   */
+  #recover(restored: ReturnType<typeof restore>) {
+    if (!restored.open) return;
+    const failed: OperatorEvent = {
+      kind: "failed",
+      eventId: `${this.target.threadId}:interrupted:${restored.open}`,
+      threadId: this.target.threadId,
+      message: "The brain run was interrupted before it answered",
+    };
+    try {
+      this.#record("interrupted", {
+        commandIds: restored.unstarted,
+        runOpen: restored.runOpen,
+        event: failed,
+        messages: restored.undelivered,
+      });
+      const added = restored.undelivered.map(({ message }) => message);
+      this.#agent.state.messages = [...this.#agent.state.messages, ...added];
+      if (restored.undelivered.some(({ commandId }) => !restored.eligible.has(commandId))) {
+        this.#excluded = true;
+      }
+    } catch {
+      // Not durable: reported anyway so nobody waits, and recorded under this ID once it can be.
+      this.#storageLost = true;
+      this.#retryRecovery();
+    }
+    // Reported once: whoever waited for this work already has it, and a later recovery that
+    // records it must not hand it to whatever work holds the thread by then.
+    const silent = this.#reported.has(failed.eventId);
+    this.#reported.add(failed.eventId);
+    this.#publish(failed, { boundary: !restored.runOpen, silent });
   }
 }
 
@@ -605,4 +913,138 @@ function userMessage(text: string, deviceContext?: string): AgentMessage {
 function textOf(message: AgentMessage): string {
   if (message.role !== "assistant") return "";
   return message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+}
+
+/** What the user said: the first text block, without the device context that follows it. */
+function userText(message: AgentMessage): string {
+  if (message.role !== "user") return "";
+  if (typeof message.content === "string") return message.content;
+  return message.content.find((b) => b.type === "text")?.text ?? "";
+}
+
+type RecordKind = "message" | "admission" | "abort" | "run" | "event" | "interrupted";
+
+/** First wait before recovery is tried again after the records could not be read or written. */
+const RECOVERY_RETRY_MS = 250;
+
+const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
+
+/** Rebuilds a thread's state from its records. */
+function restore(records: BrainTranscriptRecord[]) {
+  const messages: AgentMessage[] = [];
+  /** Admitted prompts by command, with their record number. */
+  const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
+  const eligible = new Set<string>();
+  /** Commands whose prompt is in the context. */
+  const delivered = new Set<string>();
+  /** Commands a run took up, or that an outcome already closed. */
+  const consumed = new Set<string>();
+  const aborts: string[] = [];
+  let excluded = false;
+  let runs = 0;
+  let run: OperatorEvent[] = [];
+  /** Record number of the latest run while it has no terminal event, and what it took up. */
+  let openRun = 0;
+  let openRunTook: string[] = [];
+  const deliver = (message: AgentMessage, commandId: unknown) => {
+    messages.push(message);
+    if (typeof commandId !== "string") {
+      // A user turn with no receipt has no policy that lets memory keep it.
+      if (message.role === "user") excluded = true;
+      return;
+    }
+    consumed.add(commandId);
+    delivered.add(commandId);
+    // Once in the context, a prompt memory must not keep shapes every later answer.
+    if (!eligible.has(commandId)) excluded = true;
+  };
+  const startRun = (at: number, number: number, commandIds: string[]) => {
+    runs = number;
+    run = [];
+    openRun = at;
+    openRunTook = commandIds;
+    for (const id of commandIds) consumed.add(id);
+  };
+  records.forEach((record, index) => {
+    const payload = JSON.parse(record.payload) as Record<string, unknown>;
+    switch (record.kind as RecordKind) {
+      case "message":
+        deliver(payload.message as AgentMessage, payload.commandId);
+        return;
+      case "admission": {
+        const commandId = payload.commandId as string;
+        admitted.set(commandId, {
+          at: index + 1,
+          message: payload.message as AgentMessage | undefined,
+        });
+        if (payload.eligible === true) eligible.add(commandId);
+        // An idle thread's admission also starts its run.
+        if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
+        return;
+      }
+      case "abort":
+        aborts.push(payload.commandId as string);
+        // An abort clears everything still waiting; the run it stops reports its own end.
+        for (const id of admitted.keys()) consumed.add(id);
+        if (payload.event) run = [payload.event as OperatorEvent];
+        return;
+      case "run":
+        startRun(index + 1, payload.run as number, payload.commandIds as string[]);
+        return;
+      case "event": {
+        const event = payload.event as OperatorEvent;
+        if (payload.commandIds) {
+          // A failure that closed queued work is that work's own outcome, and replays alone.
+          for (const id of payload.commandIds as string[]) consumed.add(id);
+          run = [];
+          openRun = 0;
+        }
+        run.push(event);
+        if (TERMINAL_KINDS.has(event.kind)) openRun = 0;
+        return;
+      }
+      case "interrupted":
+        // An earlier recovery closed this work with the failure it records, and added to the
+        // context the prompts that had not reached it.
+        for (const item of (payload.messages as Array<{
+          commandId: string;
+          message: AgentMessage;
+        }>) ?? []) {
+          deliver(item.message, item.commandId);
+        }
+        for (const id of (payload.commandIds as string[] | undefined) ?? []) consumed.add(id);
+        if (!payload.runOpen) run = [];
+        if (payload.event) run.push(payload.event as OperatorEvent);
+        openRun = 0;
+        return;
+    }
+  });
+  // Unfinished: a run with no terminal event, or work admitted that no run ever took up.
+  const unstarted = [...admitted].filter(([id]) => !consumed.has(id));
+  const open = Math.min(openRun || Infinity, ...unstarted.map(([, { at }]) => at));
+  const closing = Number.isFinite(open);
+  return {
+    messages,
+    admitted: [...admitted.keys(), ...aborts],
+    eligible,
+    excluded,
+    runs,
+    run,
+    open: closing ? open : 0,
+    runOpen: openRun > 0,
+    unstarted: unstarted.map(([id]) => id),
+    /**
+     * Prompts accepted but never in the context: the open run's own, whose turn the daemon had
+     * not recorded yet, and work still waiting for a run. None of them reached the provider.
+     */
+    undelivered: closing
+      ? [...admitted].flatMap(([commandId, { message }]) =>
+          message &&
+          !delivered.has(commandId) &&
+          (!consumed.has(commandId) || (openRun > 0 && openRunTook.includes(commandId)))
+            ? [{ commandId, message }]
+            : [],
+        )
+      : [],
+  };
 }

@@ -1,0 +1,195 @@
+import type { Database } from "bun:sqlite";
+import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+
+type Transaction = <T>(operation: () => T) => T;
+
+/** A brain generation's transcript, as memory capture addresses it. */
+export type BrainCaptureScope = { voiceSessionId: string; threadGeneration: number };
+
+/**
+ * One committed transcript row as memory capture sees it. `capture` is the finalized text memory
+ * may keep, or null for everything else, so a reader's cursor still moves past it.
+ */
+export type BrainCaptureRow = {
+  /** Order within the generation, from 1, without gaps. */
+  sequence: number;
+  capture: { role: "user" | "assistant"; text: string } | null;
+};
+
+/** A committed turn that memory may keep, announced once its row commits. */
+export type BrainTurn = {
+  voiceSessionId: string;
+  threadGeneration: number;
+  /** Order within the generation, from 1. */
+  sequence: number;
+  role: "user" | "assistant";
+  text: string;
+};
+
+type Row = {
+  thread_generation: number;
+  sequence: number;
+  kind: string;
+  payload: string;
+  capture_role: "user" | "assistant" | null;
+  capture_text: string | null;
+};
+
+/**
+ * Schema 39: the generation's pinned driver, and the brain's canonical transcript. Rows hold the
+ * operator's opaque records in commit order; only rows with capture fields are finalized
+ * user/assistant turns that memory may read.
+ */
+export function migrateBrainSchema(database: Database): void {
+  const hasDriver = database
+    .query<{ name: string }, []>("PRAGMA table_info(operator_thread_bindings)")
+    .all()
+    .some(({ name }) => name === "driver");
+  // Generations from before schema 39 all ran on T3, which the default records.
+  if (!hasDriver)
+    database.exec(`
+      ALTER TABLE operator_thread_bindings
+        ADD COLUMN driver TEXT NOT NULL DEFAULT 't3' CHECK (driver IN ('t3', 'brain'));
+    `);
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS brain_transcript_entries (
+      voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+      sequence INTEGER NOT NULL CHECK (sequence > 0),
+      kind TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      capture_role TEXT CHECK (capture_role IN ('user', 'assistant')),
+      capture_text TEXT,
+      committed_at TEXT NOT NULL,
+      PRIMARY KEY (voice_session_id, thread_generation, sequence),
+      CHECK ((capture_role IS NULL) = (capture_text IS NULL))
+    ) STRICT;
+  `);
+}
+
+/** Brain thread IDs are `${voiceSessionId}/${threadGeneration}`. */
+export function brainThreadId(voiceSessionId: string, threadGeneration: number): string {
+  return `${voiceSessionId}/${threadGeneration}`;
+}
+
+function parseThreadId(threadId: string): { voiceSessionId: string; threadGeneration: number } {
+  const slash = threadId.lastIndexOf("/");
+  const threadGeneration = Number(threadId.slice(slash + 1));
+  if (slash < 1 || !Number.isSafeInteger(threadGeneration) || threadGeneration < 1)
+    throw new Error(`Invalid brain thread ${threadId}`);
+  return { voiceSessionId: threadId.slice(0, slash), threadGeneration };
+}
+
+export class BrainTranscriptStore {
+  readonly #database: Database;
+  readonly #transaction: Transaction;
+  readonly #listeners = new Set<(turn: BrainTurn) => void>();
+
+  constructor(database: Database, transaction: Transaction) {
+    this.#database = database;
+    this.#transaction = transaction;
+  }
+
+  /** The brain operator's view: entries keyed by its thread ID. */
+  readonly transcripts: BrainTranscripts = {
+    load: (threadId) => this.#load(threadId),
+    commit: (threadId, record) => this.#commit(threadId, record),
+  };
+
+  /**
+   * Calls `listener` with each capturable turn after its SQLite commit, in commit order. It is a
+   * wake-up: rows committed while nobody listened are read with `readPage`.
+   */
+  onCommitted(listener: (turn: BrainTurn) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Up to `limit` rows of one generation after `afterSequence`, in sequence order. */
+  readPage(scope: BrainCaptureScope, afterSequence: number, limit: number): BrainCaptureRow[] {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`Invalid page limit ${limit}`);
+    return this.#database
+      .query<
+        Pick<Row, "sequence" | "capture_role" | "capture_text">,
+        [string, number, number, number]
+      >(`
+        SELECT sequence, capture_role, capture_text FROM brain_transcript_entries
+        WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ?
+        ORDER BY sequence
+        LIMIT ?
+      `)
+      .all(scope.voiceSessionId, scope.threadGeneration, afterSequence, limit)
+      .map((row) => ({
+        sequence: row.sequence,
+        capture:
+          row.capture_role === null || row.capture_text === null
+            ? null
+            : { role: row.capture_role, text: row.capture_text },
+      }));
+  }
+
+  #load(threadId: string): BrainTranscriptRecord[] {
+    const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
+    return this.#database
+      .query<Row, [string, number]>(`
+        SELECT thread_generation, sequence, kind, payload, capture_role, capture_text
+        FROM brain_transcript_entries
+        WHERE voice_session_id = ? AND thread_generation = ?
+        ORDER BY sequence
+      `)
+      .all(voiceSessionId, threadGeneration)
+      .map((row) => {
+        const record: BrainTranscriptRecord = { kind: row.kind, payload: row.payload };
+        if (row.capture_role !== null && row.capture_text !== null)
+          record.capture = { role: row.capture_role, text: row.capture_text };
+        return record;
+      });
+  }
+
+  #commit(threadId: string, record: BrainTranscriptRecord): void {
+    const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
+    const sequence = this.#transaction(() => {
+      const next =
+        (this.#database
+          .query<{ last: number | null }, [string, number]>(`
+            SELECT MAX(sequence) AS last FROM brain_transcript_entries
+            WHERE voice_session_id = ? AND thread_generation = ?
+          `)
+          .get(voiceSessionId, threadGeneration)?.last ?? 0) + 1;
+      // A deleted session fails its foreign key, so nothing is recorded for it.
+      this.#database
+        .query(`
+          INSERT INTO brain_transcript_entries (
+            voice_session_id, thread_generation, sequence, kind, payload, capture_role,
+            capture_text, committed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          voiceSessionId,
+          threadGeneration,
+          next,
+          record.kind,
+          record.payload,
+          record.capture?.role ?? null,
+          record.capture?.text ?? null,
+          new Date().toISOString(),
+        );
+      return next;
+    });
+    if (record.capture === undefined) return;
+    const turn: BrainTurn = {
+      voiceSessionId,
+      threadGeneration,
+      sequence,
+      role: record.capture.role,
+      text: record.capture.text,
+    };
+    for (const listener of this.#listeners) {
+      try {
+        listener(turn);
+      } catch {
+        // A consumer's failure must not undo or fail a committed turn; it re-reads with readPage.
+      }
+    }
+  }
+}

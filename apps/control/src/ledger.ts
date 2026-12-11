@@ -113,8 +113,9 @@ import {
   migrateDaemonToolApprovals,
   purgeDaemonToolApprovals,
 } from "./daemon-tool-approvals.ts";
+import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 
-const SCHEMA_VERSION = 38;
+const SCHEMA_VERSION = 39;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -325,11 +326,16 @@ type SessionCatalogDeletionRow = {
   indeterminate_count: number;
 };
 
+/** The backend a generation runs on, pinned when the generation is created. */
+export type OperatorDriverName = "t3" | "brain";
+
 /** A voice session's operator context. Reset advances it; its T3 thread is created on first use. */
 export type OperatorGeneration = {
   voiceSessionId: string;
   threadGeneration: number;
   contextEpoch: number;
+  /** Set on every generation read back; schema 39 backfilled older ones to T3. */
+  driver?: OperatorDriverName;
 };
 
 /** A generation whose T3 thread exists. */
@@ -357,12 +363,13 @@ type OperatorBindingRow = {
   model_id: string;
   variant: string;
   status: "active" | "superseded";
+  driver: OperatorDriverName;
 };
 
 /** A binding row; the thread columns are null until the generation's thread is created. */
 type OperatorGenerationRow = Pick<
   OperatorBindingRow,
-  "voice_session_id" | "thread_generation" | "context_epoch" | "status"
+  "voice_session_id" | "thread_generation" | "context_epoch" | "status" | "driver"
 > & {
   opencode_session_id: string | null;
   directory: string | null;
@@ -817,6 +824,9 @@ export class Ledger {
   readonly #personas: PersonaRegistry;
   readonly #androidEnrollment: AndroidEnrollmentLedger;
   readonly reminders: ReminderStore;
+  readonly brainTranscripts: BrainTranscriptStore;
+  /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
+  operatorDriver: OperatorDriverName = "t3";
 
   constructor(
     path: string,
@@ -832,6 +842,9 @@ export class Ledger {
       this.transaction(operation),
     );
     this.reminders = new ReminderStore(this.database, (operation) => this.transaction(operation));
+    this.brainTranscripts = new BrainTranscriptStore(this.database, (operation) =>
+      this.transaction(operation),
+    );
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -1034,6 +1047,11 @@ export class Ledger {
       this.transaction(() => {
         migratePortableMcpGrants(this.database);
         this.database.exec("PRAGMA user_version = 38");
+      });
+    if (version < 39)
+      this.transaction(() => {
+        migrateBrainSchema(this.database);
+        this.database.exec("PRAGMA user_version = 39");
       });
   }
 
@@ -2404,8 +2422,11 @@ export class Ledger {
   /** The session's current generation, whether or not its thread exists yet. */
   operatorGeneration(voiceSessionId: string): OperatorGeneration | undefined {
     const row = this.database
-      .query<{ thread_generation: number; context_epoch: number }, [string]>(`
-        SELECT thread_generation, context_epoch FROM operator_thread_bindings
+      .query<
+        { thread_generation: number; context_epoch: number; driver: OperatorDriverName },
+        [string]
+      >(`
+        SELECT thread_generation, context_epoch, driver FROM operator_thread_bindings
         WHERE voice_session_id = ? AND status = 'active'
       `)
       .get(voiceSessionId);
@@ -2414,15 +2435,31 @@ export class Ledger {
       voiceSessionId,
       threadGeneration: row.thread_generation,
       contextEpoch: row.context_epoch,
+      driver: row.driver,
     };
   }
 
   /** The current generation's thread; undefined until its first use creates one. */
+  /** The driver a generation was pinned to when it was created, if the generation exists. */
+  operatorGenerationDriver(
+    voiceSessionId: string,
+    threadGeneration: number,
+  ): OperatorDriverName | undefined {
+    return (
+      this.database
+        .query<{ driver: OperatorDriverName }, [string, number]>(`
+          SELECT driver FROM operator_thread_bindings
+          WHERE voice_session_id = ? AND thread_generation = ?
+        `)
+        .get(voiceSessionId, threadGeneration)?.driver ?? undefined
+    );
+  }
+
   operatorBinding(voiceSessionId: string): OperatorBinding | undefined {
     const row = this.database
       .query<OperatorBindingRow, [string]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
-               directory, agent, provider_id, model_id, variant, status
+               directory, agent, provider_id, model_id, variant, status, driver
         FROM operator_thread_bindings
         WHERE voice_session_id = ? AND status = 'active' AND opencode_session_id IS NOT NULL
     `)
@@ -2445,6 +2482,7 @@ export class Ledger {
                 model_id = ?, variant = ?, updated_at = ?
             WHERE voice_session_id = ? AND thread_generation = ? AND context_epoch = ?
               AND status = 'active' AND opencode_session_id IS NULL
+              AND (driver = 'brain') = (? = 'brain')
               AND NOT EXISTS (
                 SELECT 1 FROM deletion_operation_sessions s
                 JOIN deletion_operations o ON o.deletion_operation_id = s.deletion_operation_id
@@ -2462,6 +2500,7 @@ export class Ledger {
             binding.voiceSessionId,
             binding.threadGeneration,
             binding.contextEpoch,
+            binding.agent,
             binding.voiceSessionId,
           ).changes === 1,
     );
@@ -2471,7 +2510,7 @@ export class Ledger {
     return this.database
       .query<OperatorGenerationRow, [string]>(`
         SELECT voice_session_id, thread_generation, context_epoch, opencode_session_id,
-               directory, agent, provider_id, model_id, variant, status
+               directory, agent, provider_id, model_id, variant, status, driver
         FROM operator_thread_bindings
         WHERE voice_session_id = ?
         ORDER BY thread_generation
@@ -2484,6 +2523,7 @@ export class Ledger {
                 voiceSessionId: row.voice_session_id,
                 threadGeneration: row.thread_generation,
                 contextEpoch: row.context_epoch,
+                driver: row.driver,
               }
             : this.mapOperatorBinding(row as OperatorBindingRow),
           { status: row.status },
@@ -3369,8 +3409,8 @@ export class Ledger {
       .query(`
         INSERT INTO operator_thread_bindings (
           voice_session_id, thread_generation, context_epoch, status, context_start_sequence,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?)
+          created_at, updated_at, driver
+        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
       `)
       .run(
         generation.voiceSessionId,
@@ -3379,6 +3419,9 @@ export class Ledger {
         contextStartSequence,
         now,
         now,
+        // Pinned here, in the transaction that creates the generation: later selector changes
+        // apply only to generations created after them.
+        this.operatorDriver,
       );
   }
 

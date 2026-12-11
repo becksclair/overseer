@@ -21,6 +21,11 @@ import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
+import {
+  brainFromEnvironment,
+  OperatorDrivers,
+  operatorDriverFromEnvironment,
+} from "./operator-drivers.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
@@ -165,7 +170,9 @@ async function startDaemon(
   macAppOwned: boolean,
 ) {
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
-  const operators = new LazyT3OperatorManager({
+  // A malformed selector stops startup before anything is created on the wrong driver.
+  const operatorDriver = operatorDriverFromEnvironment(process.env);
+  const t3Operators = new LazyT3OperatorManager({
     credentialPath: process.env.OVERSEER_T3_CREDENTIAL,
     origin: process.env.OVERSEER_T3_ORIGIN,
     projectId: process.env.OVERSEER_T3_PROJECT_ID,
@@ -174,7 +181,7 @@ async function startDaemon(
       console.error("T3 operator background operation failed", errorMessage(error)),
   });
   // Voice and control serve without T3 Code; the operator connects on first use once it returns.
-  operators
+  t3Operators
     .connect()
     .catch((error: unknown) =>
       error instanceof OperatorUnavailableError
@@ -185,6 +192,13 @@ async function startDaemon(
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  // T3 stays the default. New generations are pinned to the selected driver; the brain runs only
+  // when the daemon also has its credential.
+  ledger.operatorDriver = operatorDriver;
+  const brain = brainFromEnvironment(process.env, ledger.brainTranscripts.transcripts);
+  const operators = new OperatorDrivers(t3Operators, brain, (voiceSessionId, threadGeneration) =>
+    ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+  );
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:
     | Pick<
@@ -301,7 +315,7 @@ async function startDaemon(
   });
   const runtime = await createOperatorRuntime({
     operators,
-    t3Inspector: operators.readOnlyInspector(),
+    t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
     visionLane,
     judgeReply: createReplyJudge(decisions),

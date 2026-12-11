@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmod, stat, writeFile } from "node:fs/promises";
 import {
   idleAbortEventId,
@@ -6,7 +6,13 @@ import {
   type OperatorEvent,
 } from "@overseer/operator-contract";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "./index.ts";
+import {
+  BRAIN_PROVIDER,
+  BrainOperatorManager,
+  type BrainTranscriptRecord,
+  type BrainTranscripts,
+} from "./index.ts";
+import { FileCredentialStore } from "./credential-store.ts";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -16,19 +22,76 @@ import {
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
+type Fixture = ReturnType<typeof startCodexSseFixture>;
+
+/** In-memory transcript that records how many provider requests had arrived at each commit. */
+function memoryTranscripts(fixture?: Fixture) {
+  const threads = new Map<string, BrainTranscriptRecord[]>();
+  const commits: Array<{
+    threadId: string;
+    record: BrainTranscriptRecord;
+    requestsBefore: number;
+  }> = [];
+  let failNext: { kind: string; skip: number; onFail?: () => void } | undefined;
+  let failLoads = 0;
+  const store: BrainTranscripts = {
+    load(threadId) {
+      if (failLoads > 0) {
+        failLoads--;
+        throw new Error("disk unreadable");
+      }
+      return structuredClone(threads.get(threadId) ?? []);
+    },
+    commit(threadId, record) {
+      if (failNext?.kind === record.kind && failNext.skip-- === 0) {
+        const { onFail } = failNext;
+        failNext = undefined;
+        onFail?.();
+        throw new Error("disk full");
+      }
+      const copy = structuredClone(record);
+      threads.set(threadId, [...(threads.get(threadId) ?? []), copy]);
+      commits.push({ threadId, record: copy, requestsBefore: fixture?.requests.length ?? 0 });
+    },
+  };
+  /** Kind plus a short label: the message role or the event kind. */
+  const summary = () =>
+    commits.map(({ record }) => {
+      const payload = JSON.parse(record.payload);
+      const detail =
+        record.kind === "admission"
+          ? payload.commandId
+          : (payload.message?.role ?? payload.event?.kind ?? payload.commandId ?? "");
+      return `${record.kind}:${detail}`;
+    });
+  return {
+    store,
+    threads,
+    commits,
+    summary,
+    /** Fails the commit of the `skip + 1`th next record of `kind`, calling `onFail` as it fails. */
+    failNextCommit: (kind: string, options: { skip?: number; onFail?: () => void } = {}) =>
+      (failNext = { kind, skip: options.skip ?? 0, onFail: options.onFail }),
+    failNextLoad: () => failLoads++,
+  };
+}
+
 let cleanup: Array<() => void> = [];
 afterEach(() => {
   cleanup.forEach((fn) => fn());
   cleanup = [];
 });
 
-async function setup(options: { withCredential?: boolean } = {}) {
-  const fixture = startCodexSseFixture();
+async function setup(
+  options: { withCredential?: boolean; transcripts?: BrainTranscripts; fixture?: Fixture } = {},
+) {
+  const fixture = options.fixture ?? startCodexSseFixture();
   const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
   const manager = new BrainOperatorManager({
     credentialsFile,
     systemPrompt: "You are a test brain.",
     baseUrl: fixture.baseUrl,
+    ...(options.transcripts && { transcripts: options.transcripts }),
   });
   cleanup.push(
     () => void manager.close(),
@@ -62,10 +125,672 @@ async function subscribe(operator: OperatorContract, options?: { resume?: boolea
   return events[Symbol.asyncIterator]();
 }
 
+/** Runs one prompt to its end and returns its event IDs. */
+async function runOnce(operator: OperatorContract, commandId: string) {
+  const events = await subscribe(operator);
+  await operator.dispatch({ kind: "prompt", text: commandId, commandId });
+  return (await untilTerminal(events)).map((event) => event.eventId);
+}
+
 const texts = (events: OperatorEvent[]) =>
   events.flatMap((e) => (e.kind === "assistant-text" ? [e.text] : []));
 
 describe("brain operator", () => {
+  test("admission, turns and reported events are committed before they take effect", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(operator);
+    let committedAtAnswer = 0;
+    const result = await operator.dispatch({
+      kind: "prompt",
+      text: "hello",
+      commandId: "c1",
+      ingestionPolicy: "eligible",
+    });
+    expect(result.kind).toBe("accepted");
+    // Read each event as it arrives, to see what was durable at that moment.
+    for (;;) {
+      const { value } = await events.next();
+      if (value?.kind === "assistant-text") committedAtAnswer = transcripts.commits.length;
+      if (!value || TERMINAL.has(value.kind)) break;
+    }
+    expect(transcripts.summary()).toEqual([
+      "message:system",
+      "admission:c1",
+      "message:user",
+      "message:assistant",
+      "event:assistant-text",
+      "event:completed",
+    ]);
+    // The user turn was durable before the provider saw it; the answer before it was reported.
+    expect(transcripts.commits[2]?.requestsBefore).toBe(0);
+    expect(committedAtAnswer).toBe(5);
+    expect(transcripts.commits.map((c) => c.record.capture)).toEqual([
+      undefined,
+      undefined,
+      { role: "user", text: "hello" },
+      { role: "assistant", text: "Echo: hello" },
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test("memory sees only eligible prompts, and no answers once excluded text is in the context", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const run = async (
+      commandId: string,
+      text: string,
+      ingestionPolicy?: "eligible" | "exclude",
+    ) => {
+      const events = await subscribe(operator);
+      await operator.dispatch({
+        kind: "prompt",
+        text,
+        commandId,
+        ...(ingestionPolicy && { ingestionPolicy }),
+      });
+      await untilTerminal(events);
+    };
+    await run("c1", "PRIVATE-ALPHA", "exclude");
+    // A receipt without a policy is not known to be eligible, so it is kept out too.
+    await run("c2", "PRIVATE-BRAVO");
+    await run("c3", "public question", "eligible");
+    // Blank text is kept in the context but offered to nobody; later turns still are.
+    await run("c4", "  \n ", "eligible");
+    await run("c5", "after blank", "eligible");
+    // Every later answer may repeat what the excluded prompts said, so none is offered.
+    expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
+      { role: "user", text: "public question" },
+      { role: "user", text: "after blank" },
+    ]);
+    // The brain itself still remembers everything it was told.
+    expect(fixture.requests[2]!.userTexts).toEqual([
+      "PRIVATE-ALPHA",
+      "PRIVATE-BRAVO",
+      "public question",
+    ]);
+  });
+
+  test("excluded text in the context keeps answers out of memory after a restart", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(before.operator);
+    await before.operator.dispatch({
+      kind: "prompt",
+      text: "PRIVATE-MARKER",
+      commandId: "c1",
+      ingestionPolicy: "exclude",
+    });
+    await untilTerminal(events);
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    const after = await subscribe(operator);
+    await operator.dispatch({
+      kind: "prompt",
+      text: "public",
+      commandId: "c2",
+      ingestionPolicy: "eligible",
+    });
+    await untilTerminal(after);
+    expect(fixture.requests[1]!.userTexts).toEqual(["PRIVATE-MARKER", "public"]);
+    // The eligible request is kept; its answer could repeat the excluded turn still in context.
+    expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
+      { role: "user", text: "public" },
+    ]);
+
+    // A Reset's new generation starts clean, so its eligible answers are kept again.
+    const fresh = await manager.create("voice-1", 2, MODEL, "full-access");
+    const freshEvents = await subscribe(fresh);
+    await fresh.dispatch({
+      kind: "prompt",
+      text: "clean",
+      commandId: "c3",
+      ingestionPolicy: "eligible",
+    });
+    await untilTerminal(freshEvents);
+    expect(fixture.requests[2]!.userTexts).toEqual(["clean"]);
+    expect(
+      transcripts.commits.flatMap((c) =>
+        c.threadId === "voice-1/2" ? (c.record.capture ?? []) : [],
+      ),
+    ).toEqual([
+      { role: "user", text: "clean" },
+      { role: "assistant", text: "Echo: clean" },
+    ]);
+  });
+
+  test("an idle abort's cancellation is part of its record, and replays after a restart", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(before.operator);
+    expect(await before.operator.dispatch({ kind: "abort", commandId: "a1" })).toEqual({
+      kind: "accepted",
+      commandId: "a1",
+    });
+    const live = await untilTerminal(events);
+    expect(live.map((e) => e.kind)).toEqual(["cancelled"]);
+    expect(transcripts.summary().filter((s) => s.startsWith("event:"))).toEqual([]);
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    expect(await untilTerminal(await subscribe(operator, { resume: true }))).toEqual(live);
+  });
+
+  test("an idle prompt's receipt and its run are one record", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    // There is no separate run record for an idle start to lose.
+    transcripts.failNextCommit("run");
+    const events = await subscribe(operator);
+    expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toEqual({
+      kind: "accepted",
+      commandId: "c1",
+    });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(transcripts.summary().filter((s) => s.startsWith("run:"))).toEqual([]);
+  });
+
+  test("an excluded steer keeps the rest of its run's answers out of memory", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(operator);
+    fixture.pace(50);
+    const started = fixture.nextRequest();
+    await operator.dispatch({
+      kind: "prompt",
+      text: "public start",
+      commandId: "c1",
+      ingestionPolicy: "eligible",
+    });
+    await started;
+    await operator.dispatch({
+      kind: "prompt",
+      text: "PRIVATE-STEER",
+      commandId: "c2",
+      ingestionPolicy: "exclude",
+      delivery: "steer",
+    });
+    await untilTerminal(events);
+    expect(fixture.requests.at(-1)!.userTexts).toEqual(["public start", "PRIVATE-STEER"]);
+    expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
+      { role: "user", text: "public start" },
+    ]);
+  });
+
+  test("a turn whose admission cannot be committed is rejected and never sent", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    transcripts.failNextCommit("admission");
+    expect(
+      await operator.dispatch({ kind: "prompt", text: "lost", commandId: "c1" }),
+    ).toMatchObject({ kind: "rejected", reason: "the brain could not record the turn" });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("an aborted partial answer is kept, but not offered for capture", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(40);
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({
+      kind: "prompt",
+      text: "a long answer, streamed slowly",
+      commandId: "c1",
+    });
+    await started;
+    await Bun.sleep(150);
+    await operator.dispatch({ kind: "abort", commandId: "a1" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    const aborted = transcripts.commits.find(
+      (c) =>
+        c.record.kind === "message" && JSON.parse(c.record.payload).message.role === "assistant",
+    );
+    expect(JSON.parse(aborted!.record.payload).message).toMatchObject({ stopReason: "aborted" });
+    expect(aborted!.record.capture).toBeUndefined();
+  });
+
+  test("a new daemon resumes a thread from its committed transcript", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(before.operator);
+    await before.operator.dispatch({ kind: "prompt", text: "remember blue", commandId: "c1" });
+    const firstRun = await untilTerminal(events);
+    await before.manager.close();
+
+    const after = await setup({ fixture, transcripts: transcripts.store });
+    const resumed = await after.manager.bind(before.operator.target);
+    expect(resumed.target).toEqual(before.operator.target);
+    // Completed work replays its durable result; its command is answered and never sent again.
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(firstRun);
+    expect(await resumed.reconcile("c1")).toEqual({ kind: "accepted", commandId: "c1" });
+    expect(
+      await resumed.dispatch({ kind: "prompt", text: "remember blue", commandId: "c1" }),
+    ).toEqual({ kind: "accepted", commandId: "c1" });
+    expect(fixture.requests).toHaveLength(1);
+
+    const next = await subscribe(resumed);
+    await resumed.dispatch({ kind: "prompt", text: "what colour?", commandId: "c2" });
+    expect(texts(await untilTerminal(next))).toEqual(["Echo: what colour?"]);
+    expect(fixture.requests.at(-1)?.userTexts).toEqual(["remember blue", "what colour?"]);
+    // The system context is recorded once, not again on rehydration.
+    expect(transcripts.summary().filter((s) => s === "message:system")).toHaveLength(1);
+  });
+
+  test("a resumed thread never repeats event IDs from an earlier daemon", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const first = await runOnce(before.operator, "c1");
+    await before.manager.close();
+    const after = await setup({ fixture, transcripts: transcripts.store });
+    const second = await runOnce(await after.manager.bind(before.operator.target), "c2");
+    expect(second.filter((id) => first.includes(id))).toEqual([]);
+  });
+
+  test("a run interrupted before its answer is closed as failed once, and never sent again", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(200);
+    const started = fixture.nextRequest();
+    await before.operator.dispatch({ kind: "prompt", text: "half way", commandId: "c1" });
+    await started;
+    // The daemon dies mid-run: nothing after this point is recorded.
+    const target = before.operator.target;
+    const records = structuredClone(transcripts.threads.get(target.threadId)!);
+    await before.manager.close();
+    transcripts.threads.set(target.threadId, records);
+
+    const expected = [
+      {
+        kind: "failed" as const,
+        eventId: `${target.threadId}:interrupted:2`,
+        threadId: target.threadId,
+        message: "The brain run was interrupted before it answered",
+      },
+    ];
+    for (let restart = 0; restart < 2; restart++) {
+      const { manager } = await setup({ fixture, transcripts: transcripts.store });
+      const operator = await manager.bind(target);
+      const replay = await untilTerminal(await subscribe(operator, { resume: true }));
+      expect(replay.filter((e) => e.kind === "failed")).toEqual(expected);
+      expect(await operator.reconcile("c1")).toEqual({ kind: "accepted", commandId: "c1" });
+      await manager.close();
+    }
+    expect(transcripts.summary().filter((s) => s === "interrupted:failed")).toHaveLength(1);
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("work admitted but never started is closed as failed after a restart", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    await runOnce(before.operator, "c1");
+    const target = before.operator.target;
+    await before.manager.close();
+    // A follow-up was admitted, and the daemon stopped before its run was recorded.
+    transcripts.store.commit(target.threadId, {
+      kind: "admission",
+      payload: JSON.stringify({ commandId: "c2" }),
+    });
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    expect(await untilTerminal(await subscribe(operator, { resume: true }))).toEqual([
+      {
+        kind: "failed",
+        eventId: `${target.threadId}:interrupted:7`,
+        threadId: target.threadId,
+        message: "The brain run was interrupted before it answered",
+      },
+    ]);
+    expect(await operator.reconcile("c2")).toEqual({ kind: "accepted", commandId: "c2" });
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("a first admission with no run record is closed once, never sent", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const target = before.operator.target;
+    await before.manager.close();
+    // The admission committed, and the daemon stopped before the run record.
+    transcripts.store.commit(target.threadId, {
+      kind: "admission",
+      payload: JSON.stringify({ commandId: "c1" }),
+    });
+
+    for (let restart = 0; restart < 2; restart++) {
+      const { manager } = await setup({ fixture, transcripts: transcripts.store });
+      const operator = await manager.bind(target);
+      expect(await untilTerminal(await subscribe(operator, { resume: true }))).toEqual([
+        {
+          kind: "failed",
+          eventId: `${target.threadId}:interrupted:2`,
+          threadId: target.threadId,
+          message: "The brain run was interrupted before it answered",
+        },
+      ]);
+      expect(await operator.reconcile("c1")).toEqual({ kind: "accepted", commandId: "c1" });
+      await manager.close();
+    }
+    expect(transcripts.summary().filter((s) => s === "interrupted:failed")).toHaveLength(1);
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("a command steered into a run that dies is closed with that run, never sent again", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(200);
+    const started = fixture.nextRequest();
+    await before.operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+    await started;
+    expect(
+      await before.operator.dispatch({ kind: "prompt", text: "and also", commandId: "c2" }),
+    ).toEqual({ kind: "accepted", commandId: "c2" });
+    const target = before.operator.target;
+    const records = structuredClone(transcripts.threads.get(target.threadId)!);
+    await before.manager.close();
+    transcripts.threads.set(target.threadId, records);
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    const replay = await untilTerminal(await subscribe(operator, { resume: true }));
+    expect(replay.filter((e) => e.kind === "failed")).toEqual([
+      {
+        kind: "failed",
+        eventId: `${target.threadId}:interrupted:2`,
+        threadId: target.threadId,
+        message: "The brain run was interrupted before it answered",
+      },
+    ]);
+    expect(await operator.reconcile("c1")).toEqual({ kind: "accepted", commandId: "c1" });
+    expect(await operator.reconcile("c2")).toEqual({ kind: "accepted", commandId: "c2" });
+    await manager.close();
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("a prompt accepted but not yet in the context joins it on restart, unsent until then", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const target = before.operator.target;
+    await before.manager.close();
+    // Accepted and started, and the daemon stopped before Pi recorded the user turn.
+    const message = { role: "user", content: [{ type: "text", text: "original" }], timestamp: 1 };
+    transcripts.store.commit(target.threadId, {
+      kind: "admission",
+      payload: JSON.stringify({ commandId: "c1", eligible: true, message }),
+    });
+    transcripts.store.commit(target.threadId, {
+      kind: "run",
+      payload: JSON.stringify({ run: 1, commandIds: ["c1"] }),
+    });
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    expect(
+      (await untilTerminal(await subscribe(operator, { resume: true }))).map((e) => e.kind),
+    ).toEqual(["failed"]);
+    expect(fixture.requests).toHaveLength(0);
+    // The runtime's retry asks the brain to finish; the original request is in its context.
+    await runOnce(operator, "check and finish");
+    expect(fixture.requests[0]!.userTexts).toEqual(["original", "check and finish"]);
+    await manager.close();
+    // Recorded once: a second restart neither adds it again nor reopens the run.
+    const again = await setup({ fixture, transcripts: transcripts.store });
+    await (
+      await again.manager.bind(target)
+    ).dispatch({
+      kind: "prompt",
+      text: "later",
+      commandId: "c3",
+    });
+    await fixture.nextRequest();
+    expect(fixture.requests[1]!.userTexts).toEqual(["original", "check and finish", "later"]);
+  });
+
+  test("an abort's answer survives a restart, and an unanswered one is sent then", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(100);
+    const events = await subscribe(before.operator);
+    const started = fixture.nextRequest();
+    await before.operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
+    await started;
+    expect(await before.operator.dispatch({ kind: "abort", commandId: "a1" })).toEqual({
+      kind: "accepted",
+      commandId: "a1",
+    });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    expect(await operator.reconcile("a1")).toEqual({ kind: "accepted", commandId: "a1" });
+    // An abort the old daemon never sent: without the action it stays unknown; with it, it is sent.
+    expect(await operator.reconcile("a2")).toBeUndefined();
+    expect(await operator.reconcile("a2", { kind: "abort", commandId: "a2" })).toEqual({
+      kind: "accepted",
+      commandId: "a2",
+    });
+    // A prompt is never sent from reconcile.
+    expect(
+      await operator.reconcile("c9", { kind: "prompt", text: "no", commandId: "c9" }),
+    ).toBeUndefined();
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("an answer that cannot be saved is not reported, and the run fails", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(operator);
+    transcripts.failNextCommit("event");
+    await operator.dispatch({ kind: "prompt", text: "hello", commandId: "c1" });
+    const reported = await untilTerminal(events);
+    // Settled from the records, as a restart would, under the same stable ID.
+    expect(reported).toEqual([
+      {
+        kind: "failed",
+        eventId: `${operator.target.threadId}:interrupted:2`,
+        threadId: operator.target.threadId,
+        message: "The brain run was interrupted before it answered",
+      },
+    ]);
+  });
+
+  test("a user turn that cannot be saved is not sent, and is settled as a restart would", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(operator);
+    transcripts.failNextCommit("message");
+    await operator.dispatch({ kind: "prompt", text: "UNSAVED", commandId: "c1" });
+    expect((await untilTerminal(events)).at(-1)).toMatchObject({ kind: "failed" });
+    expect(fixture.requests).toHaveLength(0);
+    await operator.dispatch({ kind: "prompt", text: "next", commandId: "c2" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    // Accepted but never sent: it joins the context, as it would after a restart.
+    expect(fixture.requests.map((r) => r.userTexts)).toEqual([["UNSAVED", "next"]]);
+  });
+
+  test("a steer whose answer cannot be saved is not sent again by a prompt racing the failure", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator, credentialsFile } = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(30);
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+    await started;
+    // The racing prompt's credential check answers from memory, before Pi can settle the run.
+    const credential = await new FileCredentialStore(credentialsFile).read(BRAIN_PROVIDER);
+    const read = spyOn(FileCredentialStore.prototype, "read").mockImplementation(
+      async () => credential,
+    );
+    cleanup.push(() => read.mockRestore());
+    let racing: Promise<unknown> | undefined;
+    // The steer's answer is the run's second event; a new prompt arrives the moment it fails.
+    transcripts.failNextCommit("event", {
+      skip: 1,
+      onFail: () =>
+        (racing = operator.dispatch({ kind: "prompt", text: "third", commandId: "c3" })),
+    });
+    await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2", delivery: "steer" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+    expect(await racing).toEqual({ kind: "accepted", commandId: "c3" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const steers = transcripts.commits.filter(
+      ({ record }) => record.kind === "message" && JSON.parse(record.payload).commandId === "c2",
+    );
+    expect(steers).toHaveLength(1);
+    expect(fixture.requests.at(-1)!.userTexts).toEqual(["first", "second", "third"]);
+  });
+
+  test("a recovery reported before it was saved is saved later, never reported again", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const target = before.operator.target;
+    await before.manager.close();
+    transcripts.store.commit(target.threadId, {
+      kind: "admission",
+      payload: JSON.stringify({ commandId: "c1" }),
+    });
+
+    // The recovery's own record fails as the thread is resumed.
+    transcripts.failNextCommit("interrupted");
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    const replay = await untilTerminal(await subscribe(operator, { resume: true }));
+    expect(replay.map((e) => e.eventId)).toEqual([`${target.threadId}:interrupted:2`]);
+
+    // The next task's dispatch saves the old failure, and its own events are only its own.
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "next", commandId: "c2" });
+    const run = await untilTerminal(events);
+    expect(run.map((e) => e.kind)).toEqual(["assistant-text", "completed"]);
+    expect(transcripts.summary().filter((s) => s === "interrupted:failed")).toHaveLength(1);
+  });
+
+  test("a failed read after a lost turn is retried until the task settles", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const events = await subscribe(operator);
+    transcripts.failNextCommit("message", { onFail: () => transcripts.failNextLoad() });
+    await operator.dispatch({ kind: "prompt", text: "hello", commandId: "c1" });
+    // No other prompt arrives; the operator settles the task on its own once storage reads again.
+    expect(await untilTerminal(events)).toEqual([
+      {
+        kind: "failed",
+        eventId: `${operator.target.threadId}:interrupted:2`,
+        threadId: operator.target.threadId,
+        message: "The brain run was interrupted before it answered",
+      },
+    ]);
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("an unnamed prompt is rejected, and an unnamed turn in the records keeps answers out of memory", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    expect(
+      await before.operator.dispatch({ kind: "prompt", text: "PRIVATE", commandId: "" }),
+    ).toMatchObject({ kind: "rejected" });
+    await runOnce(before.operator, "c1");
+    const target = before.operator.target;
+    await before.manager.close();
+    // A turn with no receipt, as an older writer could have left it.
+    transcripts.store.commit(target.threadId, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: { role: "user", content: [{ type: "text", text: "PRIVATE" }], timestamp: 0 },
+      }),
+    });
+    const capturedBefore = transcripts.commits.flatMap((c) => c.record.capture ?? []).length;
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    const events = await subscribe(operator);
+    await operator.dispatch({
+      kind: "prompt",
+      text: "public",
+      commandId: "c2",
+      ingestionPolicy: "eligible",
+    });
+    await untilTerminal(events);
+    expect(fixture.requests.at(-1)!.userTexts).toEqual(["c1", "PRIVATE", "public"]);
+    expect(
+      transcripts.commits.flatMap((c) => c.record.capture ?? []).slice(capturedBefore),
+    ).toEqual([{ role: "user", text: "public" }]);
+  });
+
+  test("a queued prompt's own failure replays as its outcome after a restart", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    fixture.pace(20);
+    const events = await subscribe(before.operator);
+    const started = fixture.nextRequest();
+    await before.operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+    await started;
+    await before.operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
+    await writeFile(before.credentialsFile, "{}");
+    await untilTerminal(events);
+    const failure = (await untilTerminal(events)).at(-1)!;
+    expect(failure).toMatchObject({
+      kind: "failed",
+      message: "brain unavailable (credential-missing)",
+    });
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    expect(await untilTerminal(await subscribe(operator, { resume: true }))).toEqual([failure]);
+    expect(transcripts.summary()).not.toContain("interrupted:failed");
+  });
+
+  test("provider error text never reaches the reported failure", async () => {
+    const { fixture, operator } = await setup();
+    const events = await subscribe(operator);
+    fixture.fail(400, "bad request: SECRET-PROMPT-TEXT");
+    await operator.dispatch({ kind: "prompt", text: "SECRET-PROMPT-TEXT", commandId: "c1" });
+    const failure = (await untilTerminal(events)).at(-1);
+    expect(failure?.kind).toBe("failed");
+    expect(JSON.stringify(failure)).not.toContain("SECRET");
+  });
+
+  test("bind resumes only this manager's own targets", async () => {
+    const transcripts = memoryTranscripts();
+    const { manager } = await setup({ transcripts: transcripts.store });
+    expect(
+      manager.bind({ projectId: "t3-project", threadId: "voice-1/1", model: MODEL }),
+    ).rejects.toThrow("not active");
+  });
+
   test("a text turn streams its finalized answer, then completes", async () => {
     const { fixture, operator } = await setup();
     const events = await subscribe(operator);
