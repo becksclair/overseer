@@ -2234,6 +2234,12 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** The exact media call still exists, including during a sideband reconnect. */
+  isCallActive(input: { voiceSessionId: string; providerSessionId: string }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    return !!call && !call.closed && call.providerSessionId === input.providerSessionId;
+  }
+
   async waitUntilConnected(
     input: { voiceSessionId: string; providerSessionId: string },
     timeoutMs = 5_000,

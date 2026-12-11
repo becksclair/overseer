@@ -50,6 +50,7 @@ import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
 import {
   fetchLocalWeather,
   isCurrentObservation,
@@ -68,6 +69,7 @@ import {
 import {
   createControlService,
   type ControlServiceOptions,
+  type OpenAiCallRequest,
   type PreparedSession,
   type SessionBootstrap,
 } from "./service.ts";
@@ -273,6 +275,7 @@ export type OperatorRuntimeOptions = Omit<
       input: { voiceSessionId: string; providerSessionId: string },
       timeoutMs?: number,
     ): Promise<void>;
+    isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -832,6 +835,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   type OpenAiConnection = {
     connectionEpoch: number;
     providerSessionId: string;
+    toolContext?: OpenAiCallRequest["toolContext"];
     owner: "desktop" | "android";
     state: "ready" | "closed";
     pendingMediaReplacement?: boolean;
@@ -1026,6 +1030,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
     } catch (error) {
       options.onError?.(error);
+      return;
+    }
+    if (closing) return;
+    if (openAiConnections.get(event.sessionId) !== openAi || openAi.state !== "ready") {
+      materializeExpiredTerminal(event);
       return;
     }
     const claimed = ledger.claimDelegationCallback(
@@ -1539,8 +1548,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pending: TaskDispatch,
     {
       promptText,
-      foregroundToolScope,
-    }: { promptText?: string; foregroundToolScope?: DaemonToolScope } = {},
+      foregroundTools,
+    }: {
+      promptText?: string;
+      foregroundTools?: {
+        scope: DaemonToolScope;
+        trigger: DaemonToolTrigger;
+        isCurrent?: () => boolean;
+      };
+    } = {},
   ) => {
     const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
@@ -1570,7 +1586,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     let answered: (() => void) | undefined;
     let accepted = false;
-    const admission = foregroundToolScope && Promise.withResolvers<boolean>();
+    const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
       if (operator) {
         if (!canStillSend(claimed, operator))
@@ -1587,16 +1603,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           try {
             const tools =
               admission &&
-              foregroundToolScope &&
+              foregroundTools &&
               service.bindOperatorTools(
-                foregroundToolScope,
-                attachments!.length ? "read-only" : "user",
+                foregroundTools.scope,
+                attachments!.length ? "read-only" : foregroundTools.trigger,
                 admission.promise,
                 () =>
                   !closing &&
                   slot.task === claimed &&
                   !claimed.cancelledBy &&
-                  !claimed.foregroundToolsClosed,
+                  !claimed.foregroundToolsClosed &&
+                  (foregroundTools.isCurrent?.() ?? true),
               );
             result = tools
               ? await operator.dispatch(action, { tools })
@@ -2642,7 +2659,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       createOpenAiCall: options.openAiRealtime
-        ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId }) => {
+        ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
               const intent = androidCallIntents.get(sessionId);
@@ -2732,6 +2749,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const connection: OpenAiConnection = {
                 connectionEpoch: owner.connectionEpoch,
                 providerSessionId: call.providerSessionId,
+                toolContext,
                 voiceCallId,
                 owner: ledger.sessionOwner(sessionId),
                 state: "ready",
@@ -2918,7 +2936,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (command.type === "TaskSteer") {
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
-          await dispatchPending(pending, { foregroundToolScope });
+          await dispatchPending(pending, {
+            foregroundTools: foregroundToolScope && { scope: foregroundToolScope, trigger: "user" },
+          });
           return;
         }
         const action = controlAction(command);
@@ -4162,6 +4182,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!call.instruction) throw new Error("Delegation instruction is missing");
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
+    const voiceSessionId = call.voiceSessionId;
+    const providerSessionId = connection.providerSessionId;
+    const toolContext = connection.toolContext;
+    const isCurrentCall = () =>
+      openAiConnections.get(voiceSessionId) === connection &&
+      connection.state === "ready" &&
+      connection.connectionEpoch === toolContext?.connectionEpoch &&
+      options.openAiRealtime?.isCallActive?.({ voiceSessionId, providerSessionId }) === true;
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
@@ -4194,6 +4222,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // reply judges and the task title read.
     await dispatchPending(pending, {
       promptText: withBackground(call.voiceSessionId, call.instruction),
+      foregroundTools:
+        toolContext && isCurrentCall()
+          ? {
+              scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
+              trigger: "read-only",
+              isCurrent: isCurrentCall,
+            }
+          : undefined,
     });
   };
 

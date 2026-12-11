@@ -524,6 +524,12 @@ class FakeOpenAiRealtime {
     this.#wake = undefined;
   }
 
+  isCallActive(input: { voiceSessionId: string; providerSessionId: string }): boolean {
+    return (
+      input.providerSessionId === "rtc_voice_1" && this.activeSessions.has(input.voiceSessionId)
+    );
+  }
+
   async sendFunctionOutput(input: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -7682,6 +7688,215 @@ function cancelTask(connectionEpoch: number) {
     payload: { reason: "Stop" },
   };
 }
+
+test("a spoken watch lookup is read-only and its terminal result goes to the originating call once", async () => {
+  const bindings: (OperatorToolBinding | undefined)[] = [];
+  const firstLookup = Promise.withResolvers<unknown>();
+  class VoiceLookupOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      bindings.push(context?.tools);
+      if (bindings.length === 1)
+        firstLookup.resolve(
+          context?.tools?.invoke("list_watch_rules", {}, { toolCallId: "voice-read" }),
+        );
+      return super.dispatch(action);
+    }
+  }
+  const operator = new VoiceLookupOperator();
+  let push: ((frame: Record<string, unknown>) => void) | undefined;
+  let nextEvent = 0;
+  const sent: Record<string, unknown>[] = [];
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    fetch: async () =>
+      Response.json({ session: { id: "local-voice-lookup" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => ({
+      on(event, handler) {
+        if (event === "open") queueMicrotask(handler);
+        if (event === "message")
+          push = (frame) =>
+            handler({ data: JSON.stringify({ event_id: `lookup-${++nextEvent}`, ...frame }) });
+      },
+      send(data) {
+        sent.push(JSON.parse(data));
+      },
+      close() {},
+    }),
+    timing: { delegatedTurnGapMs: 5, ackWindowMs: 0 },
+    workingNudges: "off",
+    classify: async () => "delegate",
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    activeTask: (sessionId) => runtime.activeTaskInstruction(sessionId),
+    onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+  });
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(operator),
+    openAiRealtime: gateway,
+    authenticate: (request) =>
+      request.headers.get("authorization") === "Bearer voice-lookup-fixture",
+  });
+  const authorization = "Bearer voice-lookup-fixture";
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
+  const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+  const sessionId = "watch-lookup-voice";
+  const session = { sessionId, provider: "openai", owner: "desktop" };
+  const ask = (text: string, startMs: number, id: string) => {
+    if (!push) throw new Error("Voice fixture did not open a sideband");
+    push({
+      type: "session.input_transcript.delta",
+      delta: text,
+      start_ms: startMs,
+      end_ms: startMs + 100,
+    });
+    push({
+      type: "session.delegation.created",
+      delegation: { id, type: "delegation", target: "client" },
+    });
+  };
+  try {
+    const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+    original.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await original.type("session");
+    const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { authorization, "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+    });
+    expect(offer.status).toBe(200);
+    ask("Which watch rules are active?", 0, "first-lookup");
+    expect(await firstLookup.promise).toEqual({ kind: "result", rules: [rule] });
+    const foreground = bindings[0]!;
+    const admitted = runtime.ledger.delegationForProviderCall(
+      sessionId,
+      "local-voice-lookup",
+      "first-lookup",
+    )!;
+    expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
+    expect(foreground.tools.map(({ name }) => name)).toEqual(["list_watch_rules"]);
+    expect(
+      await foreground.invoke(
+        "remove_watch_rule",
+        { ruleId: rule.id },
+        { toolCallId: "voice-remove" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+
+    const closed = new Promise<void>((resolve) =>
+      original.socket.addEventListener("close", () => resolve(), { once: true }),
+    );
+    original.socket.close();
+    await closed;
+    expect(
+      await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
+    ).toMatchObject({ kind: "denied" });
+    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const resumed = await replacement.type("session");
+    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
+    expect(
+      await foreground.invoke("list_watch_rules", {}, { toolCallId: "late-voice-read" }),
+    ).toMatchObject({ kind: "denied" });
+
+    operatorReply(operator, "watch-result", "The fixture watch is active.");
+    operatorFinish(operator, "watch-completed");
+    operatorFinish(operator, "watch-completed");
+    await until(
+      () => runtime.ledger.delegationForTask(sessionId, admitted.taskId)?.callbackState === "sent",
+    );
+    expect(
+      runtime.ledger.delegationForProviderCall(sessionId, "local-voice-lookup", "first-lookup"),
+    ).toMatchObject({
+      delegationId: admitted.delegationId,
+      commandId: admitted.commandId,
+      callbackState: "sent",
+    });
+    expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([
+      expect.objectContaining({
+        delegation_id: "first-lookup",
+        content: "The fixture watch is active.",
+      }),
+    ]);
+
+    ask("Check the watch rules again.", 1000, "second-lookup");
+    await until(() => bindings.length === 2);
+    expect(bindings[1]).toBeUndefined();
+    expect(
+      await foreground.invoke("list_watch_rules", {}, { toolCallId: "old-run" }),
+    ).toMatchObject({ kind: "denied" });
+  } finally {
+    original.socket.close();
+    replacement.socket.close();
+    await runtime.close();
+  }
+});
+
+test.each(["provider-ended", "replacement-during-delivery"])(
+  "voice call expiry fences tools and terminal delivery (%s)",
+  async (scenario) => {
+    const toolBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
+    class CapturingOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        toolBinding.resolve(context?.tools);
+        return super.dispatch(action);
+      }
+    }
+    const operator = new CapturingOperator();
+    const { runtime, openAiRealtime, voiceCall, close, session } = await voiceTask(operator);
+    const waiting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    openAiRealtime.waitUntilConnected = async () => {
+      waiting.resolve();
+      await release.promise;
+      released.resolve();
+    };
+    const replaceMedia = () =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: voiceCall.voiceSessionId,
+          connectionEpoch: session.connectionEpoch,
+          sdp: "v=0\r\n",
+        }),
+      });
+    try {
+      const tools = await toolBinding.promise;
+      if (!tools) throw new Error("Voice tool binding was not supplied");
+      expect(
+        await tools.invoke("list_watch_rules", {}, { toolCallId: "before-replacement" }),
+      ).toMatchObject({ kind: "result" });
+      if (scenario === "provider-ended") {
+        openAiRealtime.closeCall(voiceCall.voiceSessionId);
+        expect(
+          await tools.invoke("list_watch_rules", {}, { toolCallId: "after-provider-close" }),
+        ).toMatchObject({ kind: "denied" });
+        return;
+      }
+      operatorReply(operator, "old-call-result", "The old lookup finished.");
+      operatorFinish(operator, "old-call-completed");
+      await waiting.promise;
+      // The provider ended the call without a control DELETE, as on a session.closed frame.
+      openAiRealtime.closeCall(voiceCall.voiceSessionId);
+      const create = openAiRealtime.createCall.bind(openAiRealtime);
+      openAiRealtime.createCall = async (input) => ({
+        ...(await create(input)),
+        providerSessionId: "rtc_voice_2",
+      });
+      expect((await replaceMedia()).status).toBe(200);
+      release.resolve();
+      await released.promise;
+      await Bun.sleep(0);
+      expect(openAiRealtime.outputs).toEqual([]);
+      expect(
+        await tools.invoke("list_watch_rules", {}, { toolCallId: "after-replacement" }),
+      ).toMatchObject({ kind: "denied" });
+    } finally {
+      release.resolve();
+      await close();
+    }
+  },
+);
 
 test.each(["fixture_read_status", "list_watch_rules"])(
   "the foreground registry scopes and labels portable reads offered as %s",

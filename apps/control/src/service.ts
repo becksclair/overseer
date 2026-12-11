@@ -114,6 +114,8 @@ export type OpenAiCallRequest = {
   sessionId: string;
   connectionEpoch: number;
   owner?: Extract<SessionOwner, "desktop" | "android">;
+  /** The authenticated control owner and generation at signaling. */
+  toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
   dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
 };
@@ -589,22 +591,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ownerId: target.socket.data.clientId,
     };
   }
-  function daemonToolScopeForDispatch(
+  function daemonToolContext(
     sessionId: string,
-    task: Pick<DaemonToolScope, "taskId" | "dispatchId">,
     confirmingSocket?: ServerWebSocket<SocketData>,
-  ): DaemonToolScope | undefined {
+  ): OpenAiCallRequest["toolContext"] {
     const owner = daemonToolOwner(sessionId, confirmingSocket);
     if (!owner) return;
     const generation = ledger.operatorGeneration(sessionId);
     if (!generation) return;
     return {
       ...owner,
-      taskId: task.taskId,
-      dispatchId: task.dispatchId,
       threadGeneration: generation.threadGeneration,
       contextEpoch: generation.contextEpoch,
     };
+  }
+  function daemonToolScopeForDispatch(
+    sessionId: string,
+    task: Pick<DaemonToolScope, "taskId" | "dispatchId">,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+  ): DaemonToolScope | undefined {
+    const context = daemonToolContext(sessionId, confirmingSocket);
+    return context && { ...context, taskId: task.taskId, dispatchId: task.dispatchId };
   }
   function daemonToolScope(
     sessionId: string,
@@ -1916,6 +1923,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Test doubles may not persist a session timeline; the runtime still rejects
             // any call that cannot resolve an authenticated client owner.
           }
+          const toolContext = daemonToolContext(body.sessionId);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
@@ -1924,6 +1932,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(voiceCallId ? { voiceCallId } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
+              ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
             }),
           );
         } catch (error) {
