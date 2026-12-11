@@ -511,6 +511,10 @@ test("a run that died after its skill write is acknowledged once, unless the ski
     );
     if (changed)
       await writeSkill(workspace, "retry-playback", learnedSkill("Edited."), written.sha256);
+    // A refused retry of the same create leaves the earlier run's intent in place.
+    await expect(
+      writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent"),
+    ).rejects.toMatchObject({ code: "conflict" });
     const packet = await nextEvidence(db, "local");
     expect(packet?.sourceRef).toBe(changed ? ref : undefined);
     expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });

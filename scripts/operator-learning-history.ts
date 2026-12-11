@@ -360,13 +360,20 @@ export async function writeLearnedSkill(
     throw new SkillWriteError(`${name} already holds this content; skip instead`, "invalid");
   // The intent is recorded under the write lock only once the write passed its checks, so a
   // refused or still-waiting write never leaves an intent that recovery could acknowledge.
+  let recorded = false;
   const written = await writeSkill(workspace, name, content, expected, {
-    onValidated: () =>
-      db
-        .query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)")
-        .run(sourceRef, workspace, name, sha256(content)),
+    onValidated: () => {
+      db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
+        sourceRef,
+        workspace,
+        name,
+        sha256(content),
+      );
+      recorded = true;
+    },
   }).catch((error: unknown) => {
-    db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+    // Only this write's own intent: an earlier run's published write stays recoverable.
+    if (recorded) db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
     throw error;
   });
   await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
