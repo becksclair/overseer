@@ -1,5 +1,5 @@
 import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
-import { AcknowledgementFailed } from "@overseer/provider-openai";
+import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
 import type {
   AndroidScreenOffer,
   AnswerPicker,
@@ -4169,7 +4169,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         service.publish,
       );
       // The offer to hold a request is answered in her next turns, or not at all.
-      if (turn.role === "user" && connection.offer && ++connection.offer.userTurns > 2)
+      if (
+        turn.role === "user" &&
+        connection.offer &&
+        !isOfferBackchannel(turn.text) &&
+        ++connection.offer.userTurns > 2
+      )
         endOffer(connection);
     },
     /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
