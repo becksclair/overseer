@@ -322,7 +322,7 @@ test("concurrent consumers account for each eligible row once and skip excluded 
     const read = readCapture(
       { sequence: 1, capture: null },
       { sequence: 2, capture: { role: "user", text: "First user turn" } },
-      { sequence: 3, capture: null },
+      { sequence: 3, capture: { role: "assistant", text: " \n " } },
       { sequence: 4, capture: { role: "assistant", text: "Next assistant turn" } },
     );
     const first = capture.capture(scope, read, alwaysCurrent);
@@ -633,10 +633,11 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
   }
 });
 
-function daemonCaptureFixture(ledger: Ledger) {
-  migrateHindsightReceipts(ledger.database);
-  ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
-  ledger.database.exec(`
+function daemonCaptureFixture(ledger: Ledger, initialize = true) {
+  if (initialize) {
+    migrateHindsightReceipts(ledger.database);
+    ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+    ledger.database.exec(`
     ALTER TABLE operator_thread_bindings ADD COLUMN driver TEXT NOT NULL DEFAULT 't3';
     UPDATE operator_thread_bindings SET driver = 'brain';
     CREATE TABLE brain_transcript_entries (
@@ -648,10 +649,16 @@ function daemonCaptureFixture(ledger: Ledger) {
       PRIMARY KEY (voice_session_id, thread_generation, sequence)
     ) STRICT;
   `);
+  }
   const source = { voiceSessionId: scope.sessionId, threadGeneration: scope.threadGeneration };
   const listeners = new Set<(scope: typeof source) => void>();
   const drained = Promise.withResolvers<void>();
-  let lastSequence = 0;
+  let lastSequence =
+    ledger.database
+      .query<{ last: number | null }, []>(
+        "SELECT MAX(sequence) AS last FROM brain_transcript_entries",
+      )
+      .get()?.last ?? 0;
   return {
     commit(text: string) {
       ledger.database
@@ -697,11 +704,12 @@ function captureError() {
 test("startup capture performs only opted-in work and preserves the old bank's receipts", async () => {
   using first = memoryFixture();
   using second = memoryFixture({ bank: "new-capture-bank" });
-  const ledger = new Ledger(":memory:");
+  const path = join(first.directory, "daemon-capture.sqlite");
+  let ledger = new Ledger(path);
   let stop: (() => Promise<void>) | undefined;
   try {
-    const feed = daemonCaptureFixture(ledger);
-    const receipts = new HindsightReceipts(ledger.database);
+    let feed = daemonCaptureFixture(ledger);
+    let receipts = new HindsightReceipts(ledger.database);
     const configure = (env: NodeJS.ProcessEnv, capture: boolean) =>
       configureHindsight(
         ledger.database,
@@ -719,7 +727,11 @@ test("startup capture performs only opted-in work and preserves the old bank's r
     expect(receipts.cursor(scope)).toBe(1);
     feed.commit("Opted-in backlog");
     await enabled.close();
+    ledger.close();
 
+    ledger = new Ledger(path);
+    feed = daemonCaptureFixture(ledger, false);
+    receipts = new HindsightReceipts(ledger.database);
     const restarted = configure(first.memoryEnv, true);
     expect(receipts.cursor(scope)).toBe(1);
     stop = startHindsightCapture({
@@ -774,6 +786,21 @@ test("startup capture performs only opted-in work and preserves the old bank's r
       destination: firstDestination,
       status: "completed",
     });
+
+    await configure(second.memoryEnv, false).close();
+    feed.commit("While capture was disabled again");
+    const requestsBeforeReenable = second.requests;
+    const reenabled = configure(second.memoryEnv, true);
+    expect(receipts.cursor(scope)).toBe(5);
+    stop = startHindsightCapture({
+      database: ledger.database,
+      feed,
+      hindsight: reenabled,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    await stop();
+    expect(second.requests).toBe(requestsBeforeReenable);
   } finally {
     await stop?.();
     ledger.close();

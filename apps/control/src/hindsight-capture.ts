@@ -83,7 +83,6 @@ export class HindsightIntegration {
           .trim()
           .slice(0, MAX_MEMORY_CONTENT)
           .replace(/[\uD800-\uDBFF]$/u, "");
-        if (capture && !content) throw new Error("Hindsight capture feed contains empty text");
         const request = content
           ? hindsightRetainRequest(
               source,

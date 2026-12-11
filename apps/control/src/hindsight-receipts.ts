@@ -52,15 +52,15 @@ export function migrateHindsightReceipts(database: Database) {
 
     CREATE TABLE IF NOT EXISTS hindsight_capture_cursors (
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      thread_generation INTEGER NOT NULL,
-      sequence INTEGER NOT NULL,
+      thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
+      sequence INTEGER NOT NULL CHECK (sequence > 0),
       PRIMARY KEY (session_id, thread_generation)
     ) STRICT;
 
     CREATE TABLE IF NOT EXISTS hindsight_retain_receipts (
       request_id TEXT PRIMARY KEY NOT NULL,
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      thread_generation INTEGER NOT NULL,
+      thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
       origin TEXT NOT NULL CHECK (origin IN ('capture', 'tool')),
       document_id TEXT NOT NULL,
       destination TEXT NOT NULL,
