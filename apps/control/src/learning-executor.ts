@@ -22,8 +22,7 @@ import {
   type RoutineTranscriptStore,
 } from "./routine-transcripts.ts";
 
-/** The executor name a learning routine's action carries. */
-export const LEARNING_EXECUTOR = "learning";
+export { LEARNING_EXECUTOR } from "./learning-routine.ts";
 
 /**
  * The scheduled review, as `scripts/operator-learning-review.md` gives it to the T3 job, with its

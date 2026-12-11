@@ -25,6 +25,12 @@ import {
   ReminderGoneError,
   ReminderNotFoundError,
 } from "./reminders.ts";
+import {
+  LEARNING_CUTOVER_RUNBOOK,
+  LEARNING_EXECUTOR,
+  LEARNING_ROUTINE_TITLE,
+  learningRoutineAction,
+} from "./learning-routine.ts";
 import type { RoutineExecutor } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
@@ -1438,6 +1444,63 @@ export function createControlService(options: ControlServiceOptions = {}) {
             message,
             message.includes("fail closed") ? 403 : 400,
           );
+        }
+      }
+      const learningRoutineMatch = /^\/v1\/routines\/learning(?:\/(preview|activate|pause))?$/.exec(
+        url.pathname,
+      );
+      if (learningRoutineMatch) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Administrator authorization required", 403);
+        const step = learningRoutineMatch[1];
+        try {
+          if (!step && request.method === "GET")
+            return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
+          if (request.method !== (step ? "POST" : "PUT"))
+            return errorResponse("method_not_allowed", "Method not allowed", 405);
+          const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+            string,
+            unknown
+          >;
+          const routine = reminders.executorRoutine(LEARNING_EXECUTOR);
+          if (!step || step === "preview") {
+            const { cron, timezone } = stringFields(body, ["cron", "timezone"]);
+            if (cron === undefined || timezone === undefined)
+              throw new Error("cron and timezone are required");
+            const action = learningRoutineAction(body.limit);
+            if (step === "preview")
+              return json({
+                preview: {
+                  routine,
+                  action,
+                  slots: reminders.upcomingSlots(cron, timezone, 3),
+                  runbook: LEARNING_CUTOVER_RUNBOOK,
+                },
+              });
+            const { clientRequestId } = stringFields(body, ["clientRequestId"]);
+            if (clientRequestId === undefined) throw new Error("clientRequestId is required");
+            const staged = reminders.stageRoutine({
+              title: LEARNING_ROUTINE_TITLE,
+              cron,
+              timezone,
+              action,
+              clientRequestId,
+            });
+            return json(staged, staged.created ? 201 : 200);
+          }
+          if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
+            throw new Error("revision is required");
+          if (!routine) throw new ReminderNotFoundError("No learning routine has been provisioned");
+          if (step === "pause")
+            return json({ routine: reminders.pauseRoutine(routine.id, body.revision) });
+          if (body.quiesced !== true)
+            throw new Error(
+              "quiesced must be true: disable the old learning schedule and confirm no review is queued or running first",
+            );
+          reminders.enableRoutine(routine.id, body.revision, undefined, true);
+          return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
+        } catch (error) {
+          return reminderFailure(error);
         }
       }
       const reminderMatch = /^\/v1\/reminders(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
