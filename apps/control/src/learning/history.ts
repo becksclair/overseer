@@ -335,6 +335,8 @@ export async function writeLearnedSkill(
   name: string,
   content: string,
   expected: string | "absent",
+  /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
+  beforeWrite?: () => void,
 ) {
   if (
     !db
@@ -349,6 +351,7 @@ export async function writeLearnedSkill(
   let recorded = false;
   const written = await writeSkill(workspace, name, content, expected, {
     onValidated: () => {
+      beforeWrite?.();
       db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
         sourceRef,
         workspace,
