@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import {
   HindsightIntegration,
   type HindsightCaptureRow,
@@ -9,11 +10,7 @@ import {
 } from "./hindsight-capture.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
-import {
-  HindsightReceipts,
-  hindsightRetainRequest,
-  migrateHindsightReceipts,
-} from "./hindsight-receipts.ts";
+import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -313,7 +310,6 @@ test("concurrent consumers account for each eligible row once and skip excluded 
   const ledger = new Ledger(path);
   const reopened = new Ledger(path);
   try {
-    migrateHindsightReceipts(ledger.database);
     ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
     ledger.startSessionConnection(otherSession.sessionId, "openai", "desktop");
     const receipts = new HindsightReceipts(ledger.database);
@@ -378,7 +374,6 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
   const path = join(firstBank.directory, "capture.sqlite");
   const before = new Ledger(path);
   try {
-    migrateHindsightReceipts(before.database);
     before.startSessionConnection(scope.sessionId, "openai", "desktop");
   } finally {
     before.close();
@@ -487,7 +482,6 @@ test("Reset fences a delayed recall and keeps a sent retain receipt in the old g
   const memory = new HindsightMemory(fixture.memoryEnv);
   const ledger = new Ledger(":memory:");
   try {
-    migrateHindsightReceipts(ledger.database);
     const epoch = ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
     const receipts = new HindsightReceipts(ledger.database);
     const integration = new HindsightIntegration(memory, receipts);
@@ -552,7 +546,6 @@ test("a retain awaiting its MCP handshake cannot dispatch after Reset", async ()
   const memory = new HindsightMemory(fixture.memoryEnv);
   const ledger = new Ledger(":memory:");
   try {
-    migrateHindsightReceipts(ledger.database);
     const epoch = ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
     const receipts = new HindsightReceipts(ledger.database);
     const binding = new HindsightIntegration(memory, receipts).bind({
@@ -590,7 +583,6 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
   const secondBank = new HindsightMemory(second.memoryEnv);
   const ledger = new Ledger(":memory:");
   try {
-    migrateHindsightReceipts(ledger.database);
     ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
     ledger.startSessionConnection(otherSession.sessionId, "openai", "desktop");
     const receipts = new HindsightReceipts(ledger.database);
@@ -635,62 +627,35 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
 
 function daemonCaptureFixture(ledger: Ledger, initialize = true) {
   if (initialize) {
-    migrateHindsightReceipts(ledger.database);
+    ledger.operatorDriver = "brain";
     ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
-    ledger.database.exec(`
-    ALTER TABLE operator_thread_bindings ADD COLUMN driver TEXT NOT NULL DEFAULT 't3';
-    UPDATE operator_thread_bindings SET driver = 'brain';
-    CREATE TABLE brain_transcript_entries (
-      voice_session_id TEXT NOT NULL,
-      thread_generation INTEGER NOT NULL,
-      sequence INTEGER NOT NULL,
-      capture_role TEXT,
-      capture_text TEXT,
-      PRIMARY KEY (voice_session_id, thread_generation, sequence)
-    ) STRICT;
-  `);
   }
-  const source = { voiceSessionId: scope.sessionId, threadGeneration: scope.threadGeneration };
-  const listeners = new Set<(scope: typeof source) => void>();
+  const feed = ledger.brainTranscripts;
+  const thread = brainThreadId(scope.sessionId, scope.threadGeneration);
   const drained = Promise.withResolvers<void>();
-  let lastSequence =
-    ledger.database
-      .query<{ last: number | null }, []>(
-        "SELECT MAX(sequence) AS last FROM brain_transcript_entries",
-      )
-      .get()?.last ?? 0;
+  let listening = 0;
   return {
     commit(text: string) {
-      ledger.database
-        .query("INSERT INTO brain_transcript_entries VALUES (?, ?, ?, 'user', ?)")
-        .run(scope.sessionId, scope.threadGeneration, ++lastSequence, text);
-      for (const listener of listeners) listener(source);
+      feed.transcripts.commit(thread, {
+        kind: "message",
+        payload: text,
+        capture: { role: "user", text },
+      });
     },
     get listening() {
-      return listeners.size;
+      return listening;
     },
-    readPage(
-      { voiceSessionId, threadGeneration }: typeof source,
-      after: number,
-      limit: number,
-    ): HindsightCaptureRow[] {
-      const rows = ledger.database
-        .query<{ sequence: number; capture_text: string }, [string, number, number, number]>(`
-        SELECT sequence, capture_text FROM brain_transcript_entries
-        WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ?
-        ORDER BY sequence LIMIT ?
-      `)
-        .all(voiceSessionId, threadGeneration, after, limit);
+    readPage(...args: Parameters<typeof feed.readPage>) {
+      const rows = feed.readPage(...args);
       if (rows.length === 0) drained.resolve();
-      return rows.map(({ sequence, capture_text }) => ({
-        sequence,
-        capture: { role: "user", text: capture_text },
-      }));
+      return rows;
     },
-    onCommitted(listener: (scope: typeof source) => void) {
-      listeners.add(listener);
+    onCommitted(listener: Parameters<typeof feed.onCommitted>[0]) {
+      const unsubscribe = feed.onCommitted(listener);
+      listening++;
       return () => {
-        listeners.delete(listener);
+        unsubscribe();
+        listening--;
       };
     },
     drained: drained.promise,
@@ -700,6 +665,48 @@ function daemonCaptureFixture(ledger: Ledger, initialize = true) {
 function captureError() {
   throw new Error("Unexpected Hindsight daemon error");
 }
+
+test("schema 41 preserves the current brain transcript and starts with capture off", () => {
+  using fixture = memoryFixture();
+  const path = join(fixture.directory, "before-hindsight.sqlite");
+  const source = { voiceSessionId: scope.sessionId, threadGeneration: scope.threadGeneration };
+  const previous = new Ledger(path);
+  try {
+    daemonCaptureFixture(previous).commit("Already in the brain before migration");
+    previous.database.exec(`
+      DROP TABLE hindsight_retain_receipts;
+      DROP TABLE hindsight_capture_cursors;
+      DROP TABLE hindsight_capture_policy;
+      PRAGMA user_version = 40;
+    `);
+  } finally {
+    previous.close();
+  }
+
+  const ledger = new Ledger(path);
+  try {
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 41 });
+    expect(ledger.operatorGeneration(scope.sessionId)).toMatchObject({
+      driver: "brain",
+      ...source,
+    });
+    expect(ledger.brainTranscripts.readPage(source, 0, 10)).toEqual([
+      { sequence: 1, capture: { role: "user", text: "Already in the brain before migration" } },
+    ]);
+    const receipts = new HindsightReceipts(ledger.database);
+    expect(receipts.captureDestination()).toBeNull();
+    expect(receipts.cursor(scope)).toBe(0);
+    expect(
+      ledger.database.query("SELECT COUNT(*) AS count FROM hindsight_retain_receipts").get(),
+    ).toEqual({ count: 0 });
+    expect(ledger.database.query("PRAGMA integrity_check").get()).toEqual({
+      integrity_check: "ok",
+    });
+    expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
 
 test("startup capture performs only opted-in work and preserves the old bank's receipts", async () => {
   using first = memoryFixture();

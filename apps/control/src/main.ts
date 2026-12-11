@@ -14,6 +14,7 @@ import {
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
+import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createVisionLane } from "./vision-lane.ts";
@@ -192,6 +193,9 @@ async function startDaemon(
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  const hindsight = configureHindsight(ledger.database, process.env, (message) =>
+    console.error("Hindsight configuration", message),
+  );
   // T3 stays the default. New generations are pinned to the selected driver; the brain runs only
   // when the daemon also has its credential.
   ledger.operatorDriver = operatorDriver;
@@ -364,10 +368,29 @@ async function startDaemon(
 
   await publishControlToken();
   await phoneAccess.publish();
+  const stopHindsight = hindsight?.captureEnabled
+    ? startHindsightCapture({
+        database: ledger.database,
+        feed: ledger.brainTranscripts,
+        hindsight,
+        isCurrent: ({ sessionId, threadGeneration }) => {
+          const generation = ledger.operatorGeneration(sessionId);
+          return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
+        },
+        onError: () => console.error("Hindsight capture failed"),
+      })
+    : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {
-    await runtime.close();
-    ledger.close();
+    try {
+      await stopHindsight();
+    } finally {
+      try {
+        await runtime.close();
+      } finally {
+        ledger.close();
+      }
+    }
   };
 }
 
