@@ -1,0 +1,315 @@
+import type { Database } from "bun:sqlite";
+import type { CommandEnvelope } from "@overseer/protocol";
+import { randomUUID } from "node:crypto";
+import type { CommandOutcome, Ledger } from "./ledger.ts";
+import type { WatchRulesBroker } from "./watch-rules.ts";
+
+const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
+
+export type DaemonApprovalCommand = Extract<CommandEnvelope, { type: "ApprovalRespond" }>;
+
+export interface DaemonToolOwner {
+  sessionId: string;
+  connectionEpoch: number;
+  ownerId: string;
+}
+
+export interface DaemonToolScope extends DaemonToolOwner {
+  taskId: string;
+  dispatchId: string;
+  threadGeneration: number;
+  contextEpoch: number;
+}
+
+export interface WatchRemovalApproval {
+  approvalId: string;
+  tool: "remove_watch_rule";
+  args: { ruleId: string };
+  ruleName: string;
+  expiresAt: number;
+}
+
+type ApprovalStatus =
+  | "pending"
+  | "claimed"
+  | "superseded"
+  | "removed"
+  | "absent"
+  | "denied"
+  | "failed"
+  | "indeterminate";
+type ReceiptStatus = Exclude<ApprovalStatus, "pending" | "superseded" | "claimed">;
+type ApprovalReceipt = { duplicate: boolean; outcome: CommandOutcome };
+
+type ApprovalRow = {
+  approval_id: string;
+  session_id: string;
+  owner_id: string;
+  scope_key: string;
+  rule_id: string;
+  expires_at: number;
+  status: ApprovalStatus;
+  response_command_id: string | null;
+};
+
+export function isDaemonApprovalId(id: string): boolean {
+  return id.startsWith("daemon:");
+}
+
+export function daemonToolScopeKey(scope: DaemonToolScope): string {
+  return JSON.stringify([
+    scope.sessionId,
+    scope.taskId,
+    scope.dispatchId,
+    scope.threadGeneration,
+    scope.contextEpoch,
+    scope.connectionEpoch,
+    scope.ownerId,
+  ]);
+}
+
+export function migrateDaemonToolApprovals(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS daemon_tool_approvals (
+      seq INTEGER PRIMARY KEY,
+      approval_id TEXT NOT NULL UNIQUE,
+      dispatch_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      rule_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      status TEXT NOT NULL
+        CHECK (status IN ('pending', 'superseded', 'claimed', 'removed', 'absent', 'denied', 'failed', 'indeterminate')),
+      response_command_id TEXT UNIQUE
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS daemon_tool_approvals_dispatch
+      ON daemon_tool_approvals (dispatch_id, seq);
+    CREATE INDEX IF NOT EXISTS daemon_tool_approvals_session
+      ON daemon_tool_approvals (session_id);
+  `);
+}
+
+export function purgeDaemonToolApprovals(database: Database, sessionId: string): void {
+  database.query("DELETE FROM daemon_tool_approvals WHERE session_id = ?").run(sessionId);
+}
+
+function indeterminate(duplicate: boolean): ApprovalReceipt {
+  return { duplicate, outcome: { status: "indeterminate", eventRefs: [] } };
+}
+
+function challenge(row: ApprovalRow, ruleName: string): WatchRemovalApproval {
+  return {
+    approvalId: row.approval_id,
+    tool: "remove_watch_rule",
+    args: { ruleId: row.rule_id },
+    ruleName,
+    expiresAt: row.expires_at,
+  };
+}
+
+export class DaemonToolApprovals {
+  private readonly database: Database;
+
+  constructor(
+    private readonly ledger: Ledger,
+    private readonly watchRules: WatchRulesBroker,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.database = ledger.database;
+  }
+
+  propose(scope: DaemonToolScope, ruleId: string): WatchRemovalApproval | "missing" | "uncertain" {
+    return this.database
+      .transaction((): WatchRemovalApproval | "missing" | "uncertain" => {
+        const key = daemonToolScopeKey(scope);
+        const last = this.database
+          .query<ApprovalRow, [string]>(`
+            SELECT * FROM daemon_tool_approvals WHERE dispatch_id = ? ORDER BY seq DESC LIMIT 1
+          `)
+          .get(scope.dispatchId);
+        if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
+        const now = this.now();
+        const rule = this.watchRules.findRule(ruleId);
+        if (last?.status === "pending") {
+          if (rule && last.scope_key === key && last.rule_id === ruleId && last.expires_at > now)
+            return challenge(last, rule.name);
+          this.database
+            .query("UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ?")
+            .run(last.approval_id);
+        }
+        if (!rule) return "missing";
+
+        const approvalId = `daemon:watch:${randomUUID()}`;
+        const expiresAt = now + APPROVAL_LIFETIME_MS;
+        this.database
+          .query(`
+            INSERT INTO daemon_tool_approvals
+              (approval_id, dispatch_id, session_id, owner_id, scope_key, rule_id, expires_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+          `)
+          .run(
+            approvalId,
+            scope.dispatchId,
+            scope.sessionId,
+            scope.ownerId,
+            key,
+            ruleId,
+            expiresAt,
+          );
+        return {
+          approvalId,
+          tool: "remove_watch_rule",
+          args: { ruleId },
+          ruleName: rule.name,
+          expiresAt,
+        };
+      })
+      .immediate();
+  }
+
+  respond(
+    command: DaemonApprovalCommand,
+    currentScope: () => DaemonToolScope | undefined,
+  ): ApprovalReceipt {
+    if (this.database.inTransaction)
+      throw new Error("Tool approval requires its own claim transaction");
+    const authenticatedScope = () => {
+      const scope = currentScope();
+      if (
+        !scope ||
+        command.sessionId !== scope.sessionId ||
+        command.taskId !== scope.taskId ||
+        command.connectionEpoch !== scope.connectionEpoch
+      )
+        throw new Error("Tool approval is outside the current task or owner");
+      return daemonToolScopeKey(scope);
+    };
+    const admitted = this.database
+      .transaction((): ApprovalRow | ApprovalReceipt => {
+        const key = authenticatedScope();
+        const row = this.approval(command.payload.approvalId);
+        if (!row || row.scope_key !== key || row.status === "superseded")
+          throw new Error("Tool approval is stale or unavailable");
+        if (row.status !== "pending") return this.receiptFor(command, row);
+        if (row.expires_at <= this.now()) throw new Error("Tool approval expired");
+
+        if (this.ledger.commandResult(command))
+          throw new Error("Tool approval command ID was already used");
+        const claim = this.database
+          .query(`
+          UPDATE daemon_tool_approvals
+          SET status = 'claimed', response_command_id = ?
+          WHERE approval_id = ? AND status = 'pending'
+        `)
+          .run(command.commandId, row.approval_id);
+        if (claim.changes !== 1) throw new Error("Tool approval claim changed");
+        this.ledger.reserveDaemonApprovalReceipt(command);
+        return row;
+      })
+      .immediate();
+    if ("outcome" in admitted) return admitted;
+
+    // The claim is already durable. A crash or failed receipt can't make this approval reusable.
+    let ruleWasPresent: boolean | undefined;
+    const execute = this.database.transaction((): ApprovalReceipt => {
+      const finish = (status: ReceiptStatus) => this.finish(command, status);
+      if (authenticatedScope() !== admitted.scope_key) return finish("failed");
+      if (command.payload.decision === "deny") return finish("denied");
+      ruleWasPresent = this.watchRules.findRule(admitted.rule_id) !== undefined;
+      try {
+        return this.database.transaction(() =>
+          finish(this.watchRules.removeRule(admitted.rule_id) ? "removed" : "absent"),
+        )();
+      } catch {
+        // A rolled-back savepoint leaves the rule intact and allows a terminal failure receipt.
+        return finish("failed");
+      }
+    });
+    try {
+      return execute.immediate();
+    } catch {
+      return this.reconcile(command, ruleWasPresent);
+    }
+  }
+
+  lookup(command: DaemonApprovalCommand, owner: DaemonToolOwner): ApprovalReceipt {
+    const row = this.approval(command.payload.approvalId);
+    if (
+      !row ||
+      row.status === "superseded" ||
+      row.session_id !== owner.sessionId ||
+      row.session_id !== command.sessionId ||
+      row.owner_id !== owner.ownerId
+    )
+      throw new Error("Tool approval is stale or unavailable");
+    return this.receiptFor(command, row);
+  }
+
+  private receiptFor(command: DaemonApprovalCommand, row: ApprovalRow): ApprovalReceipt {
+    if (row.status === "pending") throw new Error("Tool approval has no committed receipt");
+    if (row.response_command_id !== command.commandId)
+      throw new Error("Tool approval was already consumed");
+    const receipt = this.ledger.commandResult(command);
+    if (!receipt) throw new Error("Tool approval has no committed receipt");
+    return { duplicate: true, outcome: receipt.outcome };
+  }
+
+  private approval(approvalId: string): ApprovalRow | null {
+    return this.database
+      .query<ApprovalRow, [string]>("SELECT * FROM daemon_tool_approvals WHERE approval_id = ?")
+      .get(approvalId);
+  }
+
+  private finish(command: DaemonApprovalCommand, status: ReceiptStatus): ApprovalReceipt {
+    const result = this.database
+      .query(`
+        UPDATE daemon_tool_approvals
+        SET status = ?
+        WHERE approval_id = ? AND status = 'claimed' AND response_command_id = ?
+      `)
+      .run(status, command.payload.approvalId, command.commandId);
+    if (result.changes !== 1) throw new Error("Tool approval claim changed");
+    const outcome: CommandOutcome = {
+      status:
+        status === "indeterminate"
+          ? "indeterminate"
+          : status === "absent" || status === "failed"
+            ? "failed"
+            : "succeeded",
+      eventRefs: [],
+    };
+    this.ledger.completeDaemonApprovalReceipt(command, outcome);
+    return { duplicate: false, outcome };
+  }
+
+  private reconcile(
+    command: DaemonApprovalCommand,
+    ruleWasPresent: boolean | undefined,
+  ): ApprovalReceipt {
+    const uncertain = indeterminate(false);
+    try {
+      if (this.database.inTransaction) return uncertain;
+      return this.database
+        .transaction((): ApprovalReceipt => {
+          const row = this.approval(command.payload.approvalId);
+          if (!row || row.response_command_id !== command.commandId) return uncertain;
+          const rulePresent = this.watchRules.findRule(row.rule_id) !== undefined;
+          if (row.status !== "claimed") {
+            if ((row.status === "removed" || row.status === "absent") && rulePresent)
+              return uncertain;
+            return { ...this.receiptFor(command, row), duplicate: false };
+          }
+          return this.finish(
+            command,
+            ruleWasPresent === undefined || rulePresent === ruleWasPresent
+              ? "failed"
+              : "indeterminate",
+          );
+        })
+        .immediate();
+    } catch {
+      return uncertain;
+    }
+  }
+}

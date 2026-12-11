@@ -38,6 +38,8 @@ import {
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
 
 const GEMINI = geminiEnabled(process.env);
 const runtimeTemporaryDirectories: string[] = [];
@@ -7676,6 +7678,120 @@ function cancelTask(connectionEpoch: number) {
     payload: { reason: "Stop" },
   };
 }
+
+test("authenticated native watch approvals never dispatch as T3 permissions", async () => {
+  const operator = new FakeOperator();
+  const authorization = "Bearer test-daemon-tool-token";
+  const ledger = new Ledger(":memory:");
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: new FakeOperatorManager(operator),
+    watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
+    authenticate: (request) => request.headers.get("authorization") === authorization,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+    authorization,
+    "x-client-id": "daemon-tool-owner",
+  });
+  let resumed: Inbox | undefined;
+  try {
+    const sessionId = "watch-tool-session";
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    const dispatch = taskCommand(sessionId, connectionEpoch, "watch-tool-dispatch");
+    inbox.socket.send(JSON.stringify(dispatch));
+    await inbox.type("command");
+    await until(
+      () => runtime.ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active",
+    );
+
+    const rulesUrl = `http://127.0.0.1:${runtime.port}/v1/watch-rules`;
+    const addRule = await fetch(rulesUrl, {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Synthetic alert", action: "badge" }),
+    });
+    expect(addRule.status).toBe(201);
+    const { rule } = await addRule.json();
+    const bound = runtime.bindDaemonTools(sessionId, dispatch.commandId, "user");
+    expect(bound.invoke("list_watch_rules", {})).toMatchObject({ kind: "result", rules: [rule] });
+    const proposal = bound.invoke("remove_watch_rule", { ruleId: rule.id });
+    if (proposal.kind !== "approval-required") throw new Error("Missing native approval");
+    const confirm = {
+      ...dispatch,
+      commandId: "native-confirm",
+      eventId: "event-native-confirm",
+      type: "ApprovalRespond",
+      payload: { approvalId: proposal.approval.approvalId, decision: "approve" },
+    } as const;
+    expect(() => runtime.ledger.commitCommand(confirm)).toThrow(/authenticated control/);
+
+    const stale = {
+      ...confirm,
+      commandId: "stale-read",
+      payload: { ...confirm.payload, approvalId: "daemon:unknown" },
+    };
+    inbox.socket.send(JSON.stringify(stale));
+    expect(await inbox.type("error")).toMatchObject({
+      commandId: stale.commandId,
+      error: { message: expect.stringContaining("stale") },
+    });
+    inbox.socket.send(JSON.stringify({ ...confirm, commandId: dispatch.commandId }));
+    expect(await inbox.type("error")).toMatchObject({
+      commandId: dispatch.commandId,
+      error: { message: expect.stringContaining("command_id_reuse") },
+    });
+    inbox.socket.send(JSON.stringify(confirm));
+    inbox.socket.send(JSON.stringify({ ...confirm, commandId: "second-confirm" }));
+    expect(await inbox.type("command")).toMatchObject({
+      commandId: confirm.commandId,
+      duplicate: false,
+      outcome: { status: "succeeded" },
+    });
+    expect(await inbox.type("error")).toMatchObject({
+      commandId: "second-confirm",
+      error: { message: expect.stringContaining("consumed") },
+    });
+
+    inbox.socket.close();
+    resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      authorization,
+      "x-client-id": "daemon-tool-owner",
+    });
+    resumed.socket.send(
+      JSON.stringify({
+        type: "resume",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+        afterSequence: 0,
+      }),
+    );
+    expect((await resumed.type("session")).connectionEpoch).toBeGreaterThan(connectionEpoch);
+    resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: confirm }));
+    expect(await resumed.type("command")).toMatchObject({
+      commandId: confirm.commandId,
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    resumed.socket.send(JSON.stringify(confirm));
+    expect(await resumed.type("error")).toMatchObject({
+      commandId: confirm.commandId,
+      error: { message: expect.stringContaining("outside the current task") },
+    });
+    expect(await (await fetch(rulesUrl, { headers: { authorization } })).json()).toMatchObject({
+      rules: [],
+    });
+    expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt"]);
+  } finally {
+    inbox.socket.close();
+    resumed?.socket.close();
+    await runtime.close();
+    ledger.close();
+  }
+});
 
 describe("operator unavailable", () => {
   test("a delegation while T3 is down fails as retryable without being sent", async () => {

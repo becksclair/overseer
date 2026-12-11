@@ -107,8 +107,13 @@ import {
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
+import {
+  isDaemonApprovalId,
+  migrateDaemonToolApprovals,
+  purgeDaemonToolApprovals,
+} from "./daemon-tool-approvals.ts";
 
-const SCHEMA_VERSION = 36;
+const SCHEMA_VERSION = 37;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1019,6 +1024,11 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 35");
       });
     if (version < 36) this.reminders.migrateRecurring();
+    if (version < 37)
+      this.transaction(() => {
+        migrateDaemonToolApprovals(this.database);
+        this.database.exec("PRAGMA user_version = 37");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -2947,6 +2957,7 @@ export class Ledger {
         if (row.actor_id !== actorId) throw new Error("Deletion confirmation actor changed");
         return { duplicate: true, operation: existing };
       }
+      if (this.commandResult(command)) throw new Error(`command_id_reuse: ${command.commandId}`);
 
       const anchor = this.session(command.sessionId);
       this.assertSessionAuthorized(command.sessionId, androidDeviceId);
@@ -3182,6 +3193,78 @@ export class Ledger {
       outcome: JSON.parse(existing.outcome_json) as CommandOutcome,
       events: [],
     };
+  }
+
+  reserveDaemonApprovalReceipt(input: CommandEnvelope): void {
+    const command = this.daemonApprovalReceiptCommand(input);
+    if (this.deletionOperationRowByCommandInside(command.commandId))
+      throw new Error(`command_id_reuse: ${command.commandId}`);
+    const outcome: CommandOutcome = { status: "indeterminate", eventRefs: [] };
+    this.insertCommandReceipt(command, commandHash(command), outcome, new Date().toISOString());
+  }
+
+  completeDaemonApprovalReceipt(input: CommandEnvelope, outcome: CommandOutcome): void {
+    const command = this.daemonApprovalReceiptCommand(input);
+    const result = this.database
+      .query(`
+        UPDATE command_receipts
+        SET state = ?, outcome_json = ?, completed_at = ?
+        WHERE command_id = ? AND request_hash = ? AND state = 'indeterminate'
+      `)
+      .run(
+        outcome.status,
+        JSON.stringify(outcome),
+        new Date().toISOString(),
+        command.commandId,
+        commandHash(command),
+      );
+    if (result.changes !== 1) throw new Error("Missing reserved daemon approval receipt");
+  }
+
+  private daemonApprovalReceiptCommand(input: CommandEnvelope) {
+    const command = parseCommandEnvelope(input);
+    if (
+      !this.database.inTransaction ||
+      command.type !== "ApprovalRespond" ||
+      !isDaemonApprovalId(command.payload.approvalId)
+    )
+      throw new Error("A daemon approval receipt requires its effect transaction");
+    return command;
+  }
+
+  private insertCommandReceipt(
+    command: CommandEnvelope,
+    hash: string,
+    outcome: CommandOutcome,
+    completedAt: string,
+  ): void {
+    const generation = this.database
+      .query<{ history_generation: number }, []>(
+        "SELECT history_generation FROM authority_state WHERE singleton = 1",
+      )
+      .get()?.history_generation;
+    if (generation === undefined) throw new Error("Missing authority state");
+    const receiptState = outcome.status === "accepted" ? "succeeded" : outcome.status;
+    this.database
+      .query(`
+        INSERT INTO command_receipts (
+          command_id, history_generation, session_id, protocol_version, command_type,
+          request_hash, envelope_json, state, outcome_json, received_at, completed_at, content_erased_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      `)
+      .run(
+        command.commandId,
+        generation,
+        command.sessionId,
+        command.protocolVersion,
+        command.type,
+        hash,
+        JSON.stringify(command),
+        receiptState,
+        JSON.stringify(outcome),
+        command.createdAt,
+        completedAt,
+      );
   }
 
   assertSessionResetAllowed(input: unknown): OperatorGeneration {
@@ -3522,6 +3605,8 @@ export class Ledger {
     }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
+    if (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId))
+      throw new Error("Daemon approvals require an authenticated control response");
     if (queued && command.type !== "TaskSteer") throw new Error("Only a task can be queued");
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
     const hash = commandHash(command);
@@ -3610,33 +3695,8 @@ export class Ledger {
           eventId: event.eventId,
         })),
       };
-      const generation = this.database
-        .query<{ history_generation: number }, []>(
-          "SELECT history_generation FROM authority_state WHERE singleton = 1",
-        )
-        .get()?.history_generation;
-      if (generation === undefined) throw new Error("Missing authority state");
       const completedAt = new Date().toISOString();
-      this.database
-        .query(`
-        INSERT INTO command_receipts (
-          command_id, history_generation, session_id, protocol_version, command_type,
-          request_hash, envelope_json, state, outcome_json, received_at, completed_at, content_erased_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)
-      `)
-        .run(
-          command.commandId,
-          generation,
-          command.sessionId,
-          command.protocolVersion,
-          command.type,
-          hash,
-          JSON.stringify(command),
-          JSON.stringify(outcome),
-          command.createdAt,
-          completedAt,
-          null,
-        );
+      this.insertCommandReceipt(command, hash, outcome, completedAt);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
         this.database
@@ -7443,6 +7503,7 @@ export class Ledger {
           WHERE session_id = ?
         `)
         .run(now, expected.session_id);
+      purgeDaemonToolApprovals(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

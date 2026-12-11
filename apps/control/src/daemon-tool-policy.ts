@@ -1,0 +1,83 @@
+import { z } from "zod";
+import {
+  DaemonToolApprovals,
+  daemonToolScopeKey,
+  type DaemonApprovalCommand,
+  type DaemonToolOwner,
+  type DaemonToolScope,
+  type WatchRemovalApproval,
+} from "./daemon-tool-approvals.ts";
+import type { Ledger } from "./ledger.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRulesBroker, type WatchRule } from "./watch-rules.ts";
+
+const listWatchRules = {
+  name: "list_watch_rules",
+  description: "List the daemon's configured watch rules.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+} as const;
+const removeWatchRule = {
+  name: "remove_watch_rule",
+  description: "Ask for approval to remove a watch rule by ID.",
+  risk: "local-state",
+  requiresApproval: true,
+  inputSchema: z.strictObject({ ruleId: z.uuid() }),
+} as const;
+
+export type DaemonToolTrigger = "user" | "read-only";
+export type DaemonToolResult =
+  | { kind: "result"; rules: WatchRule[] }
+  | { kind: "approval-required"; approval: WatchRemovalApproval }
+  | { kind: "denied"; reason: string };
+
+export class DaemonToolPolicy {
+  private readonly watchRules: WatchRulesBroker;
+  private readonly approvals: DaemonToolApprovals;
+
+  constructor(ledger: Ledger, options: { watchRules?: WatchRulesBroker; now?: () => number } = {}) {
+    this.watchRules =
+      options.watchRules ?? new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    if (!this.watchRules.usesDatabase(ledger.database))
+      throw new Error("Watch rules must share the ledger connection with daemon tool approvals");
+    this.approvals = new DaemonToolApprovals(ledger, this.watchRules, options.now);
+  }
+
+  bind(trigger: DaemonToolTrigger, currentScope: () => DaemonToolScope | undefined) {
+    const scope = currentScope();
+    if (!scope) throw new Error("An active task and desktop owner are required");
+    const key = daemonToolScopeKey(scope);
+    const tools = trigger === "user" ? [listWatchRules, removeWatchRule] : [listWatchRules];
+    return {
+      tools,
+      invoke: (name: string, args: unknown): DaemonToolResult => {
+        const current = currentScope();
+        if (!current || daemonToolScopeKey(current) !== key)
+          return { kind: "denied", reason: "Tool binding is no longer active" };
+        if (name === listWatchRules.name) {
+          if (!listWatchRules.inputSchema.safeParse(args).success)
+            return { kind: "denied", reason: "Invalid watch rule lookup arguments" };
+          return { kind: "result", rules: this.watchRules.listRules() };
+        }
+        if (name !== removeWatchRule.name || trigger !== "user")
+          return { kind: "denied", reason: "Tool is unavailable for this trigger" };
+        const parsed = removeWatchRule.inputSchema.safeParse(args);
+        if (!parsed.success)
+          return { kind: "denied", reason: "Invalid watch rule removal arguments" };
+        const approval = this.approvals.propose(current, parsed.data.ruleId);
+        if (approval === "missing") return { kind: "denied", reason: "Watch rule was not found" };
+        if (approval === "uncertain")
+          return { kind: "denied", reason: "The previous tool effect needs reconciliation" };
+        return { kind: "approval-required", approval };
+      },
+    };
+  }
+
+  respond(command: DaemonApprovalCommand, currentScope: () => DaemonToolScope | undefined) {
+    return this.approvals.respond(command, currentScope);
+  }
+
+  lookup(command: DaemonApprovalCommand, owner: DaemonToolOwner) {
+    return this.approvals.lookup(command, owner);
+  }
+}
