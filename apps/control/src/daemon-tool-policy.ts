@@ -86,6 +86,10 @@ export class DaemonToolPolicy {
     return this.approvals.currentCard(owner, scope);
   }
 
+  awaitDecision(approvalId: string, wait: { signal?: AbortSignal; isCurrent: () => boolean }) {
+    return this.approvals.awaitDecision(approvalId, wait);
+  }
+
   lookup(command: DaemonApprovalCommand, owner: DaemonToolOwner) {
     return this.approvals.lookup(command, owner);
   }

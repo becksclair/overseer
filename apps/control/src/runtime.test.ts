@@ -8254,6 +8254,37 @@ test("the first operator tool call waits for its own foreground admission", asyn
       rules: [rule],
     });
 
+    // A removal keeps the model's call open until the owner decides, then reports the outcome.
+    let decided = false;
+    const removal = current
+      .invoke("remove_watch_rule", { ruleId: rule.id }, toolCall)
+      .finally(() => (decided = true));
+    const pending = () =>
+      runtime.ledger.database
+        .query<{ approval_id: string }, []>(
+          "SELECT approval_id FROM daemon_tool_approvals WHERE status = 'pending'",
+        )
+        .get();
+    await until(() => !!pending());
+    const proposal = pending()!;
+    await Bun.sleep(150);
+    expect(decided).toBe(false);
+    replacement.socket.send(
+      JSON.stringify({
+        ...next,
+        commandId: "approve-removal",
+        eventId: "event-approve-removal",
+        type: "ApprovalRespond",
+        payload: { approvalId: proposal.approval_id, decision: "approve" },
+      }),
+    );
+    expect(await replacement.type("command")).toMatchObject({ commandId: "approve-removal" });
+    expect(await removal).toEqual({
+      kind: "approval",
+      approvalId: proposal.approval_id,
+      outcome: "removed",
+    });
+
     replacement.socket.send(JSON.stringify(next));
     expect(await replacement.type("command")).toMatchObject({ duplicate: true });
     expect(operator.actions.map(({ commandId }) => commandId)).toEqual([

@@ -2593,7 +2593,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
               : result;
           }
-          return binding.invoke(name, args);
+          const result = binding.invoke(name, args);
+          if (result.kind !== "approval-required") return result;
+          // The call stays open until the owner decides, so the model reports the actual outcome.
+          try {
+            return await daemonTools.awaitDecision(result.approval.approvalId, {
+              signal: call.signal,
+              isCurrent,
+            });
+          } finally {
+            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+            if (socket) sendActionApproval(socket);
+          }
         },
       };
     },
