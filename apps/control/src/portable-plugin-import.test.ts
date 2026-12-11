@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installPortablePlugin, planPortablePluginImport } from "./portable-plugin-import.ts";
-import { ImportDirectory } from "./portable-plugin-import-files.ts";
+import { ContainedDirectory } from "./contained-directory.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
 import type { discoverPortablePlugins } from "./portable-plugins.ts";
 
@@ -198,7 +198,7 @@ test("excludes escaping paths and aborts on a selected linked file", async () =>
 test("document opens stay bound to the selected directory and publication preserves an empty destination", async () => {
   using local = fixture();
   local.put("selected/commands/status.md", "Original package");
-  using source = new ImportDirectory(join(local.home, "selected"));
+  using source = new ContainedDirectory(join(local.home, "selected"));
   renameSync(join(local.home, "selected"), join(local.home, "moved"));
   local.put("selected/commands/status.md", "Different package");
   await using document = await source.openFile("commands/status.md");
@@ -211,7 +211,7 @@ test("document opens stay bound to the selected directory and publication preser
   local.put("plugins/.staging/plugin.json", { name: "fixture" });
   const reserved = join(local.home, "plugins/fixture");
   mkdirSync(reserved);
-  using root = new ImportDirectory(join(local.home, "plugins"));
+  using root = new ContainedDirectory(join(local.home, "plugins"));
   expect(() => root.publish(".staging", "fixture")).toThrow("without replacing");
   expect(readdirSync(reserved)).toEqual([]);
   expect(existsSync(join(local.home, "plugins/.staging/plugin.json"))).toBe(true);
