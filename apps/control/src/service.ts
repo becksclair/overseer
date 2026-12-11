@@ -2612,8 +2612,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isCurrent,
         claimRetain: () => false,
       });
+      // A draft must be shown to be approved, so only an owner client that renders cards gets it.
+      const ownerShowsDrafts = () =>
+        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.draftCards === true;
       const draftTool =
-        trigger === "user" && drafts.available
+        trigger === "user" && drafts.available && ownerShowsDrafts()
           ? {
               name: "draft_message",
               description:
@@ -2646,7 +2649,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
           if (draftTool && name === draftTool.name) {
-            const scope = isCurrent() && daemonToolScope(sessionId);
+            const scope = isCurrent() && ownerShowsDrafts() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };

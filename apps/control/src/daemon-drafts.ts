@@ -10,6 +10,8 @@ import type { CommandOutcome, Ledger } from "./ledger.ts";
 
 const DRAFT_LIFETIME_MS = 10 * 60 * 1_000;
 const DECISION_POLL_MS = 100;
+/** How long the model waits on a send still in flight before hearing that it's unknown. */
+const SEND_WAIT_MS = 30 * 1_000;
 
 export type DraftRespondCommand = Extract<CommandEnvelope, { type: "DraftRespond" }>;
 export type DraftEditCommand = Extract<CommandEnvelope, { type: "DraftEdit" }>;
@@ -138,8 +140,8 @@ function revisionOf(row: DraftRow): DraftRevision {
 
 export class DaemonDrafts {
   private readonly database: Database;
-  /** Claims whose transport call is still running in this process. */
-  private readonly sending = new Set<string>();
+  /** Claims whose transport call is still running in this process, with when each began. */
+  private readonly sending = new Map<string, number>();
 
   constructor(
     private readonly ledger: Ledger,
@@ -329,7 +331,7 @@ export class DaemonDrafts {
     if (!this.transport || this.transport.channel !== admitted.channel) return settle("failed");
 
     const claimKey = `${draftId}:${revision}`;
-    this.sending.add(claimKey);
+    this.sending.set(claimKey, this.now());
     try {
       const result = await this.transport.send(
         { channel: admitted.channel, draftId, revision, ...messageOf(admitted) },
@@ -375,7 +377,10 @@ export class DaemonDrafts {
         outcome,
       });
       if (row.status === "claimed") {
-        if (!this.sending.has(`${draftId}:${row.revision}`)) return decided("indeterminate");
+        // The claim is never reopened; a late transport result still settles the owner's receipt.
+        const started = this.sending.get(`${draftId}:${row.revision}`);
+        if (started === undefined || this.now() - started >= SEND_WAIT_MS)
+          return decided("indeterminate");
       } else if (row.status !== "pending") return decided(row.status);
       else if (row.expires_at <= this.now()) return decided("expired");
       await new Promise<void>((resolve) => {

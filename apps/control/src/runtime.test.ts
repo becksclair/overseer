@@ -455,6 +455,10 @@ class Inbox {
     }
   }
 
+  drain(): Array<Record<string, any>> {
+    return this.#messages.splice(0);
+  }
+
   async next(): Promise<Record<string, any>> {
     const deadline = Date.now() + 2_000;
     for (;;) {
@@ -8473,6 +8477,59 @@ test("a draft card sends only the owner's exact revision through the configured 
   } finally {
     owner.socket.close();
     other.socket.close();
+    await runtime.close();
+  }
+});
+
+test("an owner client that can't show draft cards is never offered the draft tool", async () => {
+  const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class DraftingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "legacy-draft-task") offered.resolve(context?.tools);
+      return super.dispatch(action);
+    }
+  }
+  let delivered = 0;
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new DraftingOperator()),
+    authenticate: () => true,
+    draftTransport: {
+      channel: "fixture",
+      async send() {
+        delivered += 1;
+        return { status: "sent", messageRef: "fixture:legacy" };
+      },
+    },
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const sessionId = "legacy-draft-session";
+  try {
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    const task = taskCommand(sessionId, connectionEpoch, "legacy-draft-task");
+    inbox.socket.send(JSON.stringify(task));
+    await inbox.type("command");
+    const tools = await offered.promise;
+    if (!tools) throw new Error("Missing operator tool binding");
+    await until(() => runtime.ledger.taskDispatchForCommand(task.commandId)?.state === "active");
+    expect(tools.tools.map(({ name }) => name)).not.toContain("draft_message");
+    expect(
+      await tools.invoke(
+        "draft_message",
+        { recipient: { name: "Fixture", address: "fixture@example.invalid" }, body: "Hello." },
+        { toolCallId: "legacy-call" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(
+      runtime.ledger.database.query("SELECT COUNT(*) AS count FROM daemon_drafts").get(),
+    ).toEqual({ count: 0 });
+    await Bun.sleep(50);
+    expect(inbox.drain().some(({ type }) => type === "draft.card")).toBe(false);
+    expect(delivered).toBe(0);
+  } finally {
+    inbox.socket.close();
     await runtime.close();
   }
 });

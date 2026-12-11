@@ -295,6 +295,40 @@ test("a draft whose model call ended is withdrawn, but a claimed send still sett
   }
 });
 
+test("a send that never settles stops the model's wait, and its later result still lands", async () => {
+  const held = Promise.withResolvers<void>();
+  const { transport, calls } = fixtureTransport(async () => {
+    await held.promise;
+    return { status: "sent", messageRef: "fixture:late" };
+  });
+  let now = 1_000;
+  const { ledger, drafts } = open(transport, () => now);
+  try {
+    const draft = proposed(drafts);
+    const confirm = send(draft, "slow-send");
+    const sending = drafts.respond(confirm, current);
+    const waiting = decision(drafts, draft);
+    now += 60 * 1_000;
+    expect(await waiting).toEqual({
+      kind: "draft",
+      draftId: draft.draftId,
+      revision: 1,
+      outcome: "indeterminate",
+    });
+    expect(drafts.lookup(confirm, scope)).toMatchObject({ outcome: { status: "indeterminate" } });
+    await expect(drafts.respond(send(draft, "resend"), current)).rejects.toThrow(/stale/);
+
+    held.resolve();
+    expect(await sending).toMatchObject({ outcome: { status: "succeeded" } });
+    expect(drafts.lookup(confirm, scope)).toMatchObject({ outcome: { status: "succeeded" } });
+    expect(await decision(drafts, draft)).toMatchObject({ outcome: "sent" });
+    expect(calls).toHaveLength(1);
+  } finally {
+    held.resolve();
+    ledger.close();
+  }
+});
+
 test("a rejected send fails and an unknown one stays indeterminate without a retry", async () => {
   let reply: "reject" | "throw" = "reject";
   const { transport, calls } = fixtureTransport(async () => {
