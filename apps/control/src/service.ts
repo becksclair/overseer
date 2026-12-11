@@ -2,6 +2,7 @@ import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import type {
   CommandEnvelope,
@@ -9,6 +10,8 @@ import type {
   EventEnvelope,
   GeminiControlClientMessage,
   GeminiControlServerMessage,
+  OperatorDriverSetting,
+  OperatorDriverUpdate,
   Provider,
   SessionOwner,
 } from "@overseer/protocol";
@@ -75,6 +78,7 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
+  operatorDriverUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -197,6 +201,8 @@ export type ControlServiceOptions = {
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
+  /** Whether the daemon was given a brain credential file; it is not read or checked here. */
+  brainCredentialsConfigured?: boolean;
   onSession?: (session: {
     voiceCallId?: string | null;
     sessionId: string;
@@ -1896,6 +1902,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
             code === "revision_conflict" ? 409 : 400,
             code === "revision_conflict" ? ledger.defaultSettings() : undefined,
           );
+        }
+      }
+      if (url.pathname === "/v1/settings/operator-driver") {
+        const setting = (override: OperatorDriverOverride): OperatorDriverSetting => ({
+          revision: override.revision,
+          override: override.driver,
+          environment: ledger.operatorDriver,
+          effective: override.driver ?? ledger.operatorDriver,
+          brain_credentials_configured: options.brainCredentialsConfigured === true,
+        });
+        if (request.method === "GET")
+          try {
+            return json(setting(ledger.operatorDriverOverride()));
+          } catch (error) {
+            return requestFailure(error, "unavailable", 503);
+          }
+        if (request.method === "PUT") {
+          let update: OperatorDriverUpdate;
+          try {
+            update = operatorDriverUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            );
+          } catch {
+            return settingsErrorResponse("invalid_request", "Invalid driver setting", 400);
+          }
+          // A brain generation without a credential would reject every prompt as unavailable.
+          if (update.driver === "brain" && !options.brainCredentialsConfigured)
+            return settingsErrorResponse(
+              "brain_credentials_missing",
+              "The daemon has no brain credential configured",
+              400,
+              setting(ledger.operatorDriverOverride()),
+            );
+          try {
+            return json(
+              setting(ledger.setOperatorDriverOverride(update.expectedRevision, update.driver)),
+            );
+          } catch (error) {
+            if (busy(error)) return ledgerBusy();
+            const conflict = errorCode(error) === "revision_conflict";
+            return settingsErrorResponse(
+              conflict ? "revision_conflict" : "invalid_request",
+              safeMessage(error),
+              conflict ? 409 : 400,
+              conflict ? setting(ledger.operatorDriverOverride()) : undefined,
+            );
+          }
         }
       }
       if (url.pathname === "/v1/problem-reports/default-model" && request.method === "GET") {

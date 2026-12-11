@@ -10,7 +10,9 @@ import { Ledger } from "./ledger.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
+  defaultSettingsRecordSchema,
   geminiEnabled,
+  sessionSettingsRecordSchema,
   settingsCapabilitiesSchema,
 } from "@overseer/protocol";
 
@@ -490,6 +492,110 @@ describe("control service", () => {
       ledger.close();
     }
   });
+
+  test.each([true, false])(
+    "serves the operator driver apart from the settings contract (brain credential: %p)",
+    async (brainCredentialsConfigured) => {
+      const ledger = new Ledger(":memory:");
+      startBoundSession(ledger, "driver-session", "openai", "desktop", {
+        voiceSessionId: "driver-session",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "opencode-driver",
+        directory: "/project",
+        agent: "overseer",
+        providerId: "openai",
+        modelId: "gpt-5.6-terra",
+        variant: "low",
+      });
+      const service = createControlService({
+        ledger,
+        brainCredentialsConfigured,
+        authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+      });
+      const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
+      const base = `http://127.0.0.1:${service.port}/v1`;
+      const put = (body: unknown) =>
+        fetch(`${base}/settings/operator-driver`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(body),
+        });
+      try {
+        const unauthorized = await fetch(`${base}/settings/operator-driver`);
+        expect(unauthorized.status).toBe(401);
+        const initial = await fetch(`${base}/settings/operator-driver`, { headers });
+        expect(await initial.json()).toEqual({
+          revision: 1,
+          override: null,
+          environment: "t3",
+          effective: "t3",
+          brain_credentials_configured: brainCredentialsConfigured,
+        });
+
+        // Brain needs a configured credential; nothing is saved without one.
+        const brain = await put({ expectedRevision: 1, driver: "brain" });
+        if (brainCredentialsConfigured) {
+          expect(await brain.json()).toMatchObject({ revision: 2, override: "brain" });
+        } else {
+          expect(brain.status).toBe(400);
+          expect(await brain.json()).toMatchObject({
+            error: { code: "brain_credentials_missing" },
+            current: { revision: 1, override: null },
+          });
+          expect(await (await put({ expectedRevision: 1, driver: "t3" })).json()).toMatchObject({
+            revision: 2,
+            override: "t3",
+            effective: "t3",
+          });
+        }
+        // A stale revision is refused with the current setting, and is not saved.
+        const stale = await put({ expectedRevision: 1, driver: null });
+        expect(stale.status).toBe(409);
+        expect(await stale.json()).toMatchObject({
+          error: { code: "revision_conflict" },
+          current: { revision: 2 },
+        });
+        expect((await put({ expectedRevision: 2, driver: "auto" })).status).toBe(400);
+        expect(ledger.operatorDriverOverride().revision).toBe(2);
+
+        // A released client still parses each settings response, and a full defaults save
+        // leaves the override and its revision alone.
+        settingsCapabilitiesSchema.parse(
+          await (await fetch(`${base}/settings/capabilities`, { headers })).json(),
+        );
+        const defaults = defaultSettingsRecordSchema.parse(
+          await (await fetch(`${base}/settings/defaults`, { headers })).json(),
+        );
+        sessionSettingsRecordSchema.parse(
+          await (await fetch(`${base}/sessions/driver-session/settings`, { headers })).json(),
+        );
+        const saved = await fetch(`${base}/settings/defaults`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({
+            expectedRevision: defaults.revision,
+            settings: defaults.settings,
+          }),
+        });
+        expect(defaultSettingsRecordSchema.parse(await saved.json()).revision).toBe(2);
+        expect(ledger.operatorDriverOverride()).toEqual({
+          revision: 2,
+          driver: brainCredentialsConfigured ? "brain" : "t3",
+        });
+
+        // Clearing returns new generations to the environment's selector.
+        expect(await (await put({ expectedRevision: 2, driver: null })).json()).toMatchObject({
+          revision: 3,
+          override: null,
+          effective: "t3",
+        });
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
 
   test.each([
     ["openai", undefined, undefined],

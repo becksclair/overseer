@@ -108,6 +108,12 @@ import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateRoutineExecutions } from "./routine-runs.ts";
 import { migrateRoutineTranscripts, RoutineTranscriptStore } from "./routine-transcripts.ts";
+import {
+  migrateOperatorDriverOverride,
+  type OperatorDriverOverride,
+  readOperatorDriverOverride,
+  writeOperatorDriverOverride,
+} from "./operator-driver-override.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -119,7 +125,7 @@ import { migrateDaemonDrafts, purgeDaemonDrafts } from "./daemon-drafts.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 44;
+const SCHEMA_VERSION = 45;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1089,6 +1095,11 @@ export class Ledger {
       this.transaction(() => {
         migrateDaemonDrafts(this.database);
         this.database.exec("PRAGMA user_version = 44");
+      });
+    if (version < 45)
+      this.transaction(() => {
+        migrateOperatorDriverOverride(this.database);
+        this.database.exec("PRAGMA user_version = 45");
       });
   }
 
@@ -2372,6 +2383,21 @@ export class Ledger {
     };
   }
 
+  /** The driver override for new generations; null while the environment selector applies. */
+  operatorDriverOverride(): OperatorDriverOverride {
+    return readOperatorDriverOverride(this.database);
+  }
+
+  setOperatorDriverOverride(
+    expectedRevision: number,
+    driver: OperatorDriverName | null,
+  ): OperatorDriverOverride {
+    return this.transaction(() => {
+      this.assertNoGlobalDeletionFreezeInside();
+      return writeOperatorDriverOverride(this.database, expectedRevision, driver);
+    });
+  }
+
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
     this.#personas.get(settings.persona_id);
@@ -3472,9 +3498,9 @@ export class Ledger {
         contextStartSequence,
         now,
         now,
-        // Pinned here, in the transaction that creates the generation: later selector changes
-        // apply only to generations created after them.
-        this.operatorDriver,
+        // Pinned here, in the transaction that creates the generation: later changes to the
+        // override or the selector apply only to generations created after them.
+        readOperatorDriverOverride(this.database).driver ?? this.operatorDriver,
       );
   }
 

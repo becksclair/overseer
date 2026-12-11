@@ -158,6 +158,7 @@ async function daemonParts() {
         ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
       ),
       ledger,
+      brainCredentialsConfigured: brainEnabled,
       ...(judgeReply && { judgeReply }),
     });
     return { runtime, t3 };
@@ -387,6 +388,65 @@ describe("brain driver", () => {
       expect(t3.created).toEqual(["voice-1"]);
       expect(fixture.requests).toHaveLength(1);
     } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("the driver setting pins new generations; a later change waits for Reset", async () => {
+    const { fixture, openLedger, start } = await daemonParts();
+    // The environment selects T3, so only the setting moves work onto the brain.
+    let ledger = openLedger("t3");
+    let { runtime, t3 } = await start(ledger);
+    const setDriver = async (expectedRevision: number, driver: string | null) =>
+      (
+        await fetch(`http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedRevision, driver }),
+        })
+      ).json();
+    let control: Awaited<ReturnType<typeof connect>> | undefined;
+    try {
+      expect(await setDriver(1, "brain")).toMatchObject({ effective: "brain" });
+      ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      expect(ledger.operatorGeneration("voice-1")?.driver).toBe("brain");
+      control = await connect(runtime.port!, "voice-1");
+      control.send(task("voice-1", control.epoch, "c1", "On the brain"));
+      await until(() => outcomes(ledger, "voice-1").length === 1);
+      expect(fixture.requests).toHaveLength(1);
+
+      // Cleared back to the environment: the session's generation keeps the brain.
+      expect(await setDriver(2, null)).toMatchObject({ override: null, effective: "t3" });
+      control.send(task("voice-1", control.epoch, "c2", "Still the brain"));
+      await until(() => outcomes(ledger, "voice-1").length === 2);
+      expect(fixture.requests).toHaveLength(2);
+      expect(t3.created).toEqual([]);
+    } finally {
+      control?.close();
+      await runtime.close();
+      ledger.close();
+    }
+
+    // A restart resumes the generation on the driver it was pinned to.
+    ledger = openLedger("t3");
+    ({ runtime, t3 } = await start(ledger));
+    control = await connect(runtime.port!, "voice-1");
+    try {
+      control.send(task("voice-1", control.epoch, "c3", "Brain after restart"));
+      await until(() => outcomes(ledger, "voice-1").length === 3);
+      expect(fixture.requests).toHaveLength(3);
+
+      // Reset pins the next generation to what is in force now: the environment's T3.
+      control.send(reset("voice-1", control.epoch, "r1", 1));
+      await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      expect(ledger.operatorGeneration("voice-1")?.driver).toBe("t3");
+      control.send(task("voice-1", control.epoch, "c4", "Now T3"));
+      await until(() => outcomes(ledger, "voice-1").length === 4);
+      expect(t3.created).toEqual(["voice-1"]);
+      expect(fixture.requests).toHaveLength(3);
+    } finally {
+      control.close();
       await runtime.close();
       ledger.close();
     }

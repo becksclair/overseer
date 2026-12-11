@@ -397,6 +397,7 @@ async function startDaemon(
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
+    brainCredentialsConfigured: Boolean(process.env.OVERSEER_BRAIN_CREDENTIALS),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE

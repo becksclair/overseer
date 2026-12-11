@@ -2792,6 +2792,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       handleGeminiMessage: handleGeminiControl,
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
+      brainCredentialsConfigured: options.brainCredentialsConfigured,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
             const assertOwner = () => {

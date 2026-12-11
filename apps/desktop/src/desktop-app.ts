@@ -8,6 +8,7 @@ import "./ambient-app.css";
 import "@overseer/ui/voice-orb.css";
 import type {
   EventEnvelope,
+  OperatorDriverSetting,
   SessionCatalogStatus,
   SessionCatalogItem,
   VoiceSettings,
@@ -25,6 +26,7 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  operatorDriverSettingSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
   SpokenFarewell,
@@ -215,6 +217,9 @@ const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
+const driverForm = element<HTMLFormElement>("#operator-driver-form");
+const driverSelect = element<HTMLSelectElement>("#settings-driver");
+const driverNote = element<HTMLElement>("#settings-driver-note");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
 const sessionLibraryStatus = element<HTMLElement>("#session-library-status");
@@ -505,6 +510,30 @@ function option(select: HTMLSelectElement, value: string, label = pretty(value))
   item.value = value;
   item.textContent = label;
   select.append(item);
+}
+const DRIVER_LABELS = { t3: "T3 Code", brain: "Brain" } as const;
+let driverRevision: number | undefined;
+function renderOperatorDriver(setting: OperatorDriverSetting) {
+  driverRevision = setting.revision;
+  driverSelect.replaceChildren();
+  option(driverSelect, "", `Environment (${DRIVER_LABELS[setting.environment]})`);
+  option(driverSelect, "t3", DRIVER_LABELS.t3);
+  option(
+    driverSelect,
+    "brain",
+    setting.brain_credentials_configured ? DRIVER_LABELS.brain : "Brain (no credential configured)",
+  );
+  // The daemon refuses the brain without a credential; a saved choice stays visible.
+  const brain = driverSelect.querySelector<HTMLOptionElement>('option[value="brain"]')!;
+  brain.disabled = !setting.brain_credentials_configured && setting.override !== "brain";
+  driverSelect.value = setting.override ?? "";
+  refreshEnhancedSelect(driverSelect);
+  driverForm.hidden = false;
+}
+async function loadOperatorDriver() {
+  const result = await window.overseer.settings.operatorDriver();
+  if (!result.available) throw new Error(result.reason);
+  renderOperatorDriver(operatorDriverSettingSchema.parse(result.body));
 }
 async function loadSettings() {
   const [capabilitiesResult, defaultsResult] = await Promise.all([
@@ -2505,6 +2534,32 @@ defaultsForm.addEventListener("submit", (event) => {
       settingsStatus.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
       showError(error);
     });
+});
+driverForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (driverRevision === undefined) return;
+  driverNote.textContent = "Saving…";
+  void window.overseer.settings
+    .updateOperatorDriver({ expectedRevision: driverRevision, driver: driverSelect.value || null })
+    .then((result) => {
+      if (!result.available) {
+        driverNote.textContent =
+          result.code === "revision_conflict"
+            ? "Changed elsewhere: reopen settings"
+            : result.reason;
+        return;
+      }
+      const setting = operatorDriverSettingSchema.parse(result.body);
+      renderOperatorDriver(setting);
+      driverNote.textContent = `Saved · new sessions and Reset use ${DRIVER_LABELS[setting.effective]}`;
+    })
+    .catch((error) => {
+      driverNote.textContent = `Error: ${error instanceof Error ? error.message : "driver update failed"}`;
+      showError(error);
+    });
+});
+void loadOperatorDriver().catch((error) => {
+  driverNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "driver request failed"}`;
 });
 void loadSettings().catch((error) => {
   settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;

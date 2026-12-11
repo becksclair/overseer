@@ -97,6 +97,8 @@ interface Window {
       capabilities(search?: string, includeFavorites?: boolean): Promise<SettingsResponse>;
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
+      operatorDriver(): Promise<SettingsResponse>;
+      updateOperatorDriver(body: unknown): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;
