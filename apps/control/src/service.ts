@@ -2,6 +2,7 @@ import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -153,6 +154,7 @@ export type ControlServiceOptions = {
   authenticate?: AuthPredicate;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
+  hindsight?: Pick<HindsightIntegration, "bind">;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2525,15 +2527,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const current = isCurrentRun() && daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
+      const memory = options.hindsight?.bind({
+        scope: { sessionId, threadGeneration: expected.threadGeneration },
+        trigger: "read-only",
+        isCurrent,
+        claimRetain: () => false,
+      });
       const offered = options.portableRead?.bind({ isCurrent });
-      const portable = offered?.tools.some(({ name }) => watchRuleToolNames.includes(name))
+      const portable = offered?.tools.some(
+        ({ name }) => watchRuleToolNames.includes(name) || hindsightToolNames.includes(name),
+      )
         ? undefined
         : offered;
       return {
-        tools: [...binding.tools, ...(portable?.tools ?? [])],
+        tools: [...binding.tools, ...(memory?.tools ?? []), ...(portable?.tools ?? [])],
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (memory?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await memory.invoke(name, args, call.toolCallId, call.signal);
+            if (call.signal?.aborted || !isCurrent()) return denied;
+            if (result.kind === "recall")
+              return {
+                kind: "untrusted",
+                source: "hindsight",
+                data: { results: result.value.results },
+              };
+            return result.kind === "retain" ? denied : result;
+          }
           if (portable?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await portable.invoke(name, args, call);

@@ -34,6 +34,8 @@ const retainTool = {
   inputSchema: memoryRetainInput,
 } as const;
 
+export const hindsightToolNames: readonly string[] = [recallTool.name, retainTool.name];
+
 type Binding = {
   scope: HindsightScope;
   trigger: "user" | "read-only";
@@ -113,14 +115,15 @@ export class HindsightIntegration {
 
   bind({ scope, trigger, isCurrent, claimRetain }: Binding) {
     const source = { ...scope };
-    const current = () => !this.#closing && isCurrent() === true;
     return {
       tools: trigger === "user" ? [recallTool, retainTool] : [recallTool],
       invoke: async (
         name: string,
         args: unknown,
         trustedCallId?: string,
+        signal?: AbortSignal,
       ): Promise<HindsightToolResult> => {
+        const current = () => !this.#closing && !signal?.aborted && isCurrent() === true;
         if (!current()) return stale();
         if (name === recallTool.name) {
           const input = memoryRecallInput.safeParse(args).data;

@@ -328,6 +328,7 @@ async function startDaemon(
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
+    hindsight,
     ledger,
     listener,
     hostname,
