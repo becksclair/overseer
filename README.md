@@ -534,6 +534,10 @@ payload. Hindsight replaces the existing document if you reuse its ID with diffe
 content. A completed receipt means Hindsight finished storing the memory. Recall returns
 untrusted text with any associated source context.
 
+The foreground tool registry offers `memory_recall` against the configured bank when
+the operator supports daemon tools. It requires an admitted foreground task and works
+with automatic capture off.
+
 Set `OVERSEER_HINDSIGHT_CAPTURE=1` in the daemon environment to retain eligible finalized
 text from brain sessions automatically. A bank URL by itself configures explicit memory
 access. First enable, re-enable, and switching banks start capture at the current

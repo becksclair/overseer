@@ -34,6 +34,8 @@ const retainTool = {
   inputSchema: memoryRetainInput,
 } as const;
 
+export const hindsightToolNames: readonly string[] = [recallTool.name, retainTool.name];
+
 type Binding = {
   scope: HindsightScope;
   trigger: "user" | "read-only";
