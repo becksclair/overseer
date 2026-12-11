@@ -4746,11 +4746,15 @@ export class Ledger {
     return row ? this.mapDelegation(row) : null;
   }
 
-  recoverEligibleDelegations(): DurableDelegation[] {
+  recoverEligibleDelegations(call?: {
+    sessionId: string;
+    providerSessionId: string;
+  }): DurableDelegation[] {
     return this.database
-      .query<DelegationRow, []>(`
+      .query<DelegationRow, [] | [string, string]>(`
         SELECT * FROM delegations
         WHERE callback_state = 'eligible' AND terminal_event_sequence IS NOT NULL
+          ${call ? "AND session_id = ? AND provider_session_id = ?" : ""}
           AND NOT EXISTS (
             SELECT 1 FROM late_outcome_candidates c
             WHERE c.session_id = delegations.session_id
@@ -4759,7 +4763,7 @@ export class Ledger {
           )
         ORDER BY updated_at
       `)
-      .all()
+      .all(...(call ? ([call.sessionId, call.providerSessionId] as const) : []))
       .map((row) => this.mapDelegation(row));
   }
 

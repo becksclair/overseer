@@ -200,6 +200,10 @@ const DEFAULT_TIMING = {
 export type LiveGatewayOptions = {
   apiKey: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
+  onSidebandReconnected?: (call: {
+    voiceSessionId: string;
+    providerSessionId: string;
+  }) => void | Promise<void>;
   /** Exclusive tool-free visual inspection route for armed or deictic screen turns. */
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
   /** Per-session check for whether voice-triggered screen capture is available on this call. */
@@ -943,7 +947,18 @@ export class OpenAiLiveGateway {
           call.reconnectAbort.signal,
           AbortSignal.timeout(this.timing.startupMs),
         ]);
-        void this.attach(call, signal).catch(() => this.scheduleReconnect(call));
+        void this.attach(call, signal)
+          .then(
+            () => {
+              if (!call.closed && call.connected && this.calls.get(call.voiceSessionId) === call)
+                return this.opts.onSidebandReconnected?.({
+                  voiceSessionId: call.voiceSessionId,
+                  providerSessionId: call.providerSessionId,
+                });
+            },
+            () => this.scheduleReconnect(call),
+          )
+          .catch((error: unknown) => this.opts.onError?.(error));
       }
     }, delay);
   }
@@ -2232,6 +2247,12 @@ export class OpenAiLiveGateway {
         }: ${trimmed(output.prompt)}${choices.length > 0 ? ` (Choices: ${choices.join("; ")}.)` : ""}`,
       );
     }
+  }
+
+  /** The exact media call still exists, including during a sideband reconnect. */
+  isCallActive(input: { voiceSessionId: string; providerSessionId: string }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    return !!call && !call.closed && call.providerSessionId === input.providerSessionId;
   }
 
   async waitUntilConnected(

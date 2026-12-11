@@ -114,6 +114,8 @@ export type OpenAiCallRequest = {
   sessionId: string;
   connectionEpoch: number;
   owner?: Extract<SessionOwner, "desktop" | "android">;
+  /** The authenticated control owner and generation at signaling. */
+  toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
   dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
 };
@@ -580,13 +582,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function daemonToolOwner(
     sessionId: string,
     confirmingSocket?: ServerWebSocket<SocketData>,
+    signalingPrincipal?: AuthPrincipal,
   ): DaemonToolOwner | undefined {
     const target = targetFor(ledger.actionSession(sessionId), false);
     if (!target?.socket || (confirmingSocket && confirmingSocket !== target.socket)) return;
+    const ownerPrincipal = target.socket.data.principal;
+    if (signalingPrincipal && ownerPrincipal.kind !== signalingPrincipal.kind) return;
+    if (
+      ownerPrincipal.kind === "device" &&
+      signalingPrincipal?.kind === "device" &&
+      ownerPrincipal.deviceId !== signalingPrincipal.deviceId
+    )
+      return;
     return {
       sessionId,
       connectionEpoch: target.session.epoch,
       ownerId: target.socket.data.clientId,
+    };
+  }
+  function daemonToolContext(
+    sessionId: string,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+    signalingPrincipal?: AuthPrincipal,
+  ): OpenAiCallRequest["toolContext"] {
+    const owner = daemonToolOwner(sessionId, confirmingSocket, signalingPrincipal);
+    if (!owner) return;
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!generation) return;
+    return {
+      ...owner,
+      threadGeneration: generation.threadGeneration,
+      contextEpoch: generation.contextEpoch,
     };
   }
   function daemonToolScopeForDispatch(
@@ -594,17 +620,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     task: Pick<DaemonToolScope, "taskId" | "dispatchId">,
     confirmingSocket?: ServerWebSocket<SocketData>,
   ): DaemonToolScope | undefined {
-    const owner = daemonToolOwner(sessionId, confirmingSocket);
-    if (!owner) return;
-    const generation = ledger.operatorGeneration(sessionId);
-    if (!generation) return;
-    return {
-      ...owner,
-      taskId: task.taskId,
-      dispatchId: task.dispatchId,
-      threadGeneration: generation.threadGeneration,
-      contextEpoch: generation.contextEpoch,
-    };
+    const context = daemonToolContext(sessionId, confirmingSocket);
+    return context && { ...context, taskId: task.taskId, dispatchId: task.dispatchId };
   }
   function daemonToolScope(
     sessionId: string,
@@ -1916,6 +1933,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Test doubles may not persist a session timeline; the runtime still rejects
             // any call that cannot resolve an authenticated client owner.
           }
+          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
@@ -1924,6 +1942,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(voiceCallId ? { voiceCallId } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
+              ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
             }),
           );
         } catch (error) {
