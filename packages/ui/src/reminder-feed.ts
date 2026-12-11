@@ -1,0 +1,127 @@
+import { reminderListResponseSchema, type ReminderItem } from "@overseer/protocol";
+
+export type ReminderTransport = {
+  /** Resolves with the body of `GET /v1/reminders`. */
+  load(): Promise<unknown>;
+  /** Resolves once the daemon has cleared the item for every client, including an unknown ID. */
+  acknowledge(itemId: string): Promise<void>;
+};
+
+export type ReminderFeedState = {
+  items: readonly ReminderItem[];
+  acknowledging: ReadonlySet<string>;
+  error?: { itemId: string; message: string };
+};
+
+/**
+ * Fired reminders shared with the daemon's other clients.
+ *
+ * At most one list request is in flight and at most one more waits behind it, so polls cannot
+ * pile up behind a slow daemon, yet every refresh (for example after reconnecting) is answered by
+ * a read that started after it was requested. A list request that was in flight while an
+ * acknowledgement completed is discarded, so a slow read cannot bring back an item this client
+ * has just cleared.
+ */
+export class ReminderFeed {
+  #state: ReminderFeedState = { items: [], acknowledging: new Set() };
+  readonly #listeners = new Set<(state: ReminderFeedState) => void>();
+  readonly #transport: ReminderTransport;
+  #loading?: Promise<void>;
+  #queued?: Promise<void>;
+  #acknowledgements = 0;
+
+  constructor(transport: ReminderTransport) {
+    this.#transport = transport;
+  }
+
+  get state(): ReminderFeedState {
+    return this.#state;
+  }
+
+  subscribe(listener: (state: ReminderFeedState) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Reconcile with the daemon. Failures keep the last known items; the next refresh retries. */
+  refresh(): Promise<void> {
+    if (this.#loading)
+      return (this.#queued ??= this.#loading.then(() => {
+        this.#queued = undefined;
+        return this.refresh();
+      }));
+    this.#loading = this.#load().finally(() => (this.#loading = undefined));
+    return this.#loading;
+  }
+
+  async #load() {
+    const acknowledgements = this.#acknowledgements;
+    let items: ReminderItem[];
+    try {
+      items = reminderListResponseSchema.parse(await this.#transport.load()).items;
+    } catch {
+      return;
+    }
+    if (acknowledgements !== this.#acknowledgements) return;
+    const ids = new Set(items.map(({ id }) => id));
+    this.#set({
+      ...this.#state,
+      items,
+      error: this.#state.error && ids.has(this.#state.error.itemId) ? this.#state.error : undefined,
+    });
+  }
+
+  async acknowledge(itemId: string): Promise<void> {
+    if (this.#state.acknowledging.has(itemId)) return;
+    this.#set({
+      ...this.#state,
+      acknowledging: new Set([...this.#state.acknowledging, itemId]),
+      error: undefined,
+    });
+    try {
+      await this.#transport.acknowledge(itemId);
+      this.#acknowledgements++;
+      this.#set({
+        ...this.#state,
+        items: this.#state.items.filter(({ id }) => id !== itemId),
+        acknowledging: without(this.#state.acknowledging, itemId),
+      });
+    } catch (error) {
+      this.#set({
+        ...this.#state,
+        acknowledging: without(this.#state.acknowledging, itemId),
+        error: {
+          itemId,
+          message: error instanceof Error ? error.message : "Couldn't clear the reminder.",
+        },
+      });
+      return;
+    }
+    await this.refresh();
+  }
+
+  #set(state: ReminderFeedState) {
+    this.#state = state;
+    for (const listener of this.#listeners) listener(state);
+  }
+}
+
+function without(ids: ReadonlySet<string>, id: string) {
+  const next = new Set(ids);
+  next.delete(id);
+  return next;
+}
+
+/** The original due time, in the zone the reminder was created for. */
+export function reminderDueLabel(item: Pick<ReminderItem, "dueAt" | "timezone" | "overdue">) {
+  const options: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
+  let due: string;
+  try {
+    due = new Intl.DateTimeFormat([], { ...options, timeZone: item.timezone }).format(
+      new Date(item.dueAt),
+    );
+  } catch {
+    due = new Intl.DateTimeFormat([], options).format(new Date(item.dueAt));
+  }
+  return item.overdue ? `Overdue · due ${due}` : `Due ${due}`;
+}

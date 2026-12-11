@@ -2,6 +2,7 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -21,6 +22,16 @@ public class SecureCredentialPluginTest {
     @Test
     public void encodesSessionPathAndCursorComponents() {
         assertEquals("session%2Fid%20with%20space", SecureCredentialPlugin.encodePathComponent("session/id with space"));
+    }
+
+    @Test
+    public void acknowledgesOnlyUuidReminderItems() {
+        assertEquals(
+            "/v1/reminder-items/0b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d/ack",
+            SecureCredentialPlugin.reminderAckPath("0B6C3C56-2F7F-4D3C-9D0F-1F1C2A3B4C5D")
+        );
+        assertNull(SecureCredentialPlugin.reminderAckPath("../v1/reminders"));
+        assertNull(SecureCredentialPlugin.reminderAckPath(null));
     }
 
     @Test

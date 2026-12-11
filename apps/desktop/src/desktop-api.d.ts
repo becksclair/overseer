@@ -133,6 +133,10 @@ interface Window {
       add(input: { threadId: string; label?: string }): Promise<SettingsResponse>;
       remove(threadId: string): Promise<SettingsResponse>;
     };
+    reminders: {
+      list(): Promise<SettingsResponse>;
+      ack(itemId: string): Promise<SettingsResponse>;
+    };
     watchRules: {
       list(): Promise<SettingsResponse>;
       add(input: {
