@@ -60,6 +60,9 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
 
 let oauthFlowsRegistered = false;
 
+const noRedirectFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+  fetch(input, { ...init, redirect: "error" })) as typeof fetch;
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** The endpoint override exists for loopback test fixtures only; anything else could leak the credential. */
@@ -106,11 +109,15 @@ export class BrainOperatorManager implements OperatorManagerContract {
   ): Promise<OperatorContract> {
     this.#assertOpen();
     const threadId = `${voiceSessionId}/${threadGeneration}`;
-    const existing = this.#operators.get(threadId);
-    if (existing && !existing.closing) return existing;
+    let existing = this.#operators.get(threadId);
     // A thread that is still closing releases its Pi session id before it is reused.
-    await existing?.closing;
-    this.#assertOpen();
+    while (existing?.closing) {
+      await existing.closing;
+      this.#assertOpen();
+      existing = this.#operators.get(threadId);
+    }
+    if (existing) return existing;
+    // From here to the insert nothing awaits, so concurrent creates share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
@@ -119,6 +126,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
         thinkingLevel: thinkingLevel(model),
         systemPrompt: this.#options.systemPrompt,
         checkAuth: () => this.#checkAuth(),
+        // A loopback override must not be redirected elsewhere with the prompt and token.
+        fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -235,6 +244,7 @@ type OperatorDeps = {
   thinkingLevel: ThinkingLevel | undefined;
   systemPrompt: string;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
+  fetch: typeof globalThis.fetch | undefined;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -258,6 +268,10 @@ class BrainOperator implements OperatorContract {
   #running = false;
   /** True while a Pi prompt is in flight, so an abort can reach it. */
   #piRun = false;
+  /** Aborts dispatched so far; prompts dispatched before the latest one are not admitted. */
+  #aborts = 0;
+  /** Set once close has settled the run and published its terminal event. */
+  #ended = false;
   /** Whether the current run produced any assistant text. */
   #sawText = false;
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
@@ -282,7 +296,11 @@ class BrainOperator implements OperatorContract {
       identity: { attribution: null },
       // SSE until the live WebSocket gate passes.
       streamFn: (m, ctx, options) =>
-        deps.models.streamSimple(m, ctx, { ...options, transport: "sse" } as typeof options),
+        deps.models.streamSimple(m, ctx, {
+          ...options,
+          transport: "sse",
+          ...(deps.fetch && { fetch: deps.fetch }),
+        } as typeof options),
     });
     this.#agent.subscribe((event) => this.#onAgentEvent(event));
   }
@@ -290,9 +308,16 @@ class BrainOperator implements OperatorContract {
   dispatch(action: OperatorAction): Promise<OperatorResult> {
     const cached = this.#results.get(action.commandId);
     if (cached) return cached;
-    // One action at a time, so two prompts cannot both find the agent idle.
-    const result = this.#dispatching.then(() => this.#attempt(action));
-    this.#dispatching = result.catch(() => undefined);
+    let result: Promise<OperatorResult>;
+    if (action.kind === "abort") {
+      // Abort skips the line: a prompt waiting on its credential check must not delay it.
+      result = this.#attempt(action, this.#aborts);
+    } else {
+      // One action at a time, so two prompts cannot both find the agent idle.
+      const epoch = this.#aborts;
+      result = this.#dispatching.then(() => this.#attempt(action, epoch));
+      this.#dispatching = result.catch(() => undefined);
+    }
     this.#results.set(action.commandId, result);
     // An unavailable backend received nothing, so the same command may be retried.
     void result.then(
@@ -329,15 +354,15 @@ class BrainOperator implements OperatorContract {
       this.#listeners.add(listener);
       signal?.addEventListener("abort", onAbort, { once: true });
     }
-    const closed = () => this.#closed;
-    return (async function* () {
+    const ended = () => this.#ended;
+    const stream = (async function* () {
       try {
         while (true) {
           if (queue.length) {
             yield queue.shift()!;
             continue;
           }
-          if (signal?.aborted || closed()) return;
+          if (signal?.aborted || ended()) return;
           await new Promise<void>((resolve) => (wake = resolve));
           wake = undefined;
         }
@@ -345,6 +370,13 @@ class BrainOperator implements OperatorContract {
         detach();
       }
     })();
+    // A generator's finally never runs if it is returned before its first pull.
+    const finish = stream.return.bind(stream);
+    stream.return = (value) => {
+      detach();
+      return finish(value);
+    };
+    return stream;
   }
 
   /**
@@ -385,12 +417,14 @@ class BrainOperator implements OperatorContract {
       }
       cleanupSessionResources(this.target.threadId);
     } finally {
+      this.#ended = true;
       for (const wake of this.#listeners) wake();
       this.#deps.onClose(this);
     }
   }
 
-  async #attempt(action: OperatorAction): Promise<OperatorResult> {
+  /** `epoch` is the abort count when the action was dispatched. */
+  async #attempt(action: OperatorAction, epoch: number): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
     switch (action.kind) {
@@ -406,6 +440,10 @@ class BrainOperator implements OperatorContract {
         }
         // The thread may have closed while the credential was checked.
         if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
+        // An abort dispatched after this prompt cancels it, even before it was admitted.
+        if (epoch !== this.#aborts) {
+          return { kind: "rejected", commandId, reason: "cancelled by a later abort" };
+        }
         if (!this.#running) this.#start([message]);
         else if (action.delivery === "steer" && this.#piRun) {
           this.#agent.steer(message);
@@ -414,6 +452,7 @@ class BrainOperator implements OperatorContract {
         return { kind: "accepted", commandId };
       }
       case "abort": {
+        this.#aborts++;
         this.#queued = [];
         this.#steered = [];
         this.#agent.clearAllQueues();
@@ -467,7 +506,7 @@ class BrainOperator implements OperatorContract {
       const next = this.#queued.shift();
       if (!next || this.#closed) break;
       if (!unavailable) return this.#start(next);
-      this.#queued = [];
+      // Each accepted batch gets its own outcome; later ones check the credential again.
       this.#emit({ kind: "failed", ...this.#ids(), message: `brain unavailable (${unavailable})` });
     }
     this.#running = false;

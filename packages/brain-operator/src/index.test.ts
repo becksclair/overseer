@@ -271,6 +271,82 @@ describe("brain operator", () => {
     }
   });
 
+  test("concurrent creates while a thread closes share one new operator", async () => {
+    const { manager, operator } = await setup();
+    const closing = manager.discard(operator);
+    const [a, b] = await Promise.all([
+      manager.create("voice-1", 1, MODEL, "full-access"),
+      manager.create("voice-1", 1, MODEL, "full-access"),
+    ]);
+    await closing;
+    expect(a).toBe(b);
+    expect(a).not.toBe(operator);
+    expect(await manager.bind(a.target)).toBe(a);
+  });
+
+  test("an abort cancels prompts dispatched before it that are still being admitted", async () => {
+    const { fixture, operator } = await setup();
+    fixture.pace(30);
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "running", commandId: "c1" });
+    await started;
+    const pending = operator.dispatch({ kind: "prompt", text: "pending", commandId: "c2" });
+    const abort = operator.dispatch({ kind: "abort", commandId: "a1" });
+    expect(await abort).toEqual({ kind: "accepted", commandId: "a1" });
+    expect(await pending).toMatchObject({ kind: "rejected", reason: "cancelled by a later abort" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    expect(fixture.requests.map((r) => r.lastUserText)).toEqual(["running"]);
+  });
+
+  test("each queued prompt fails on its own when the credential disappears", async () => {
+    const { fixture, credentialsFile, operator } = await setup();
+    fixture.pace(20);
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+    await started;
+    await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
+    await operator.dispatch({ kind: "prompt", text: "third", commandId: "c3" });
+    await writeFile(credentialsFile, "{}");
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect((await untilTerminal(events)).at(-1)).toMatchObject({ kind: "failed" });
+    expect((await untilTerminal(events)).at(-1)).toMatchObject({ kind: "failed" });
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("a stream read while its thread closes still delivers the cancellation", async () => {
+    const { fixture, manager, operator } = await setup();
+    fixture.pace(30);
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
+    await started;
+    const closing = manager.discard(operator);
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    await closing;
+    expect(await events.next()).toEqual({ done: true, value: undefined });
+  });
+
+  test("the loopback override does not follow redirects", async () => {
+    const { fixture, operator } = await setup();
+    let hits = 0;
+    const elsewhere = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => {
+        hits++;
+        return new Response("no");
+      },
+    });
+    cleanup.push(() => elsewhere.stop(true));
+    fixture.redirect(`http://127.0.0.1:${elsewhere.port}/backend-api/codex/responses`);
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+    expect(hits).toBe(0);
+  });
+
   test("closing a thread ends its event streams and rejects later actions", async () => {
     const { manager, operator } = await setup();
     const events = await subscribe(operator);

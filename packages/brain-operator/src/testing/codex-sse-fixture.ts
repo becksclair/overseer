@@ -15,6 +15,7 @@ export function startCodexSseFixture() {
   let delayMs = 0;
   let responses = 0;
   let cancelled = 0;
+  let redirectTo: string | undefined;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -28,6 +29,7 @@ export function startCodexSseFixture() {
       if (new URL(req.url).pathname !== "/backend-api/codex/responses" || req.method !== "POST") {
         return new Response("not found", { status: 404 });
       }
+      if (redirectTo) return Response.redirect(redirectTo, 307);
       const raw = new Uint8Array(await req.arrayBuffer());
       const body = JSON.parse(
         new TextDecoder().decode(
@@ -41,7 +43,7 @@ export function startCodexSseFixture() {
         inputItems: input.length,
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
       });
-      started.splice(0).forEach((resolve) => resolve());
+      started.shift()?.();
       // "(no reply)" ends the response without any output text.
       const reply = lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`;
       const events = script(`${++responses}`, reply);
@@ -76,11 +78,15 @@ export function startCodexSseFixture() {
     get cancelled() {
       return cancelled;
     },
+    /** Answers every request with a 307 to `url`. */
+    redirect(url: string) {
+      redirectTo = url;
+    },
     /** Milliseconds between streamed events. */
     pace(ms: number) {
       delayMs = ms;
     },
-    /** Resolves when the next request arrives. */
+    /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),
   };
