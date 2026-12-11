@@ -304,6 +304,50 @@ describe("brain driver", () => {
     }
   });
 
+  test("a brain task calls a daemon tool through its dispatch's binding", async () => {
+    const { fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const { runtime } = await start(ledger);
+    const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+    const socket = new WebSocket(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+    const messages: Array<Record<string, any>> = [];
+    socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+    try {
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      // The typed task comes from the session's owner, so its dispatch carries foreground tools.
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      const { connectionEpoch } = messages.find((m) => m.type === "session")!;
+      socket.send(
+        JSON.stringify(task("voice-1", connectionEpoch, "c1", "call:list_watch_rules {}")),
+      );
+      await until(() => outcomes(ledger, "voice-1").length === 1);
+      expect(fixture.requests[0]!.tools).toContain("list_watch_rules");
+      // Daemon results are fenced like any other payload; the rule name is user-editable.
+      const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
+        fixture.requests[0]!.instructions.join("\n"),
+      )?.[1];
+      expect(fixture.requests[1]!.toolOutputs).toEqual([
+        `<untrusted_data_${nonce} source="daemon">${JSON.stringify({ kind: "result", rules: [rule] })}</untrusted_data_${nonce}>`,
+      ]);
+      expect(outcomes(ledger, "voice-1")[0]).toMatchObject({
+        type: "TaskCompleted",
+        payload: { summary: expect.stringContaining("Fixture watch") },
+      });
+    } finally {
+      socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("an unbound generation keeps its driver across a restart that changes the selector", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     // Created under the brain selector; the daemon stops before its first task.

@@ -1,6 +1,8 @@
 /**
  * Loopback stand-in for ChatGPT's Codex Responses endpoint, SSE only. Each request is answered
  * with `Echo: <last user text>` streamed in small deltas (`(no reply)` gets an empty answer).
+ * A user turn `call:<tool> <json arguments>` is answered with that function call instead, and the
+ * request carrying its output with `Echo: <output>`.
  * Exported as `@overseer/brain-operator/testing` for tests only; the daemon never imports it.
  */
 import { chmod, mkdtemp, writeFile } from "node:fs/promises";
@@ -15,6 +17,12 @@ export type FixtureRequest = {
   userTexts: string[];
   /** Pi's per-session key, as sent on the wire. */
   promptCacheKey: string | undefined;
+  /** Tools the model may call at the end of the input: declared, and not announced as removed. */
+  tools: string[];
+  /** Function call outputs in the input, oldest first. */
+  toolOutputs: string[];
+  /** Developer and system text in the input: the system prompt and any later declarations. */
+  instructions: string[];
 };
 
 export function startCodexSseFixture() {
@@ -44,7 +52,7 @@ export function startCodexSseFixture() {
         new TextDecoder().decode(
           req.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(raw) : raw,
         ),
-      ) as { input?: Item[]; prompt_cache_key?: string };
+      ) as { input?: Item[]; prompt_cache_key?: string; tools?: Item[] };
       const input = body.input ?? [];
       const lastUserText = lastUser(input);
       requests.push({
@@ -52,11 +60,24 @@ export function startCodexSseFixture() {
         inputItems: input.length,
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
         promptCacheKey: body.prompt_cache_key,
+        tools: offeredTools(body.tools ?? [], input),
+        toolOutputs: input.filter((i) => i.type === "function_call_output").map(outputText),
+        instructions: input
+          .filter((i) => i.role === "developer" || i.role === "system")
+          .map((i) => lastUser([{ ...i, role: "user" }])),
       });
       started.shift()?.();
+      const id = `${++responses}`;
+      // Pi ends the input with its reasoning settings; the turn is the item before them.
+      const last = input.findLast((i) => i.type !== "configuration_update");
+      const call = /^call:(\S+) (.*)$/s.exec(lastUserText);
       // "(no reply)" ends the response without any output text.
-      const reply = lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`;
-      const events = script(`${++responses}`, reply);
+      const events =
+        last?.type === "function_call_output"
+          ? script(id, `Echo: ${outputText(last)}`)
+          : call && last?.role === "user"
+            ? callScript(id, call[1]!, call[2]!)
+            : script(id, lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`);
       const pace = delayMs;
       let sent = 0;
       const stream = new ReadableStream({
@@ -113,6 +134,44 @@ function lastUser(input: Item[]): string {
   if (!Array.isArray(content)) return "";
   const first = content.find((c: Item) => typeof c.text === "string") as Item | undefined;
   return String(first?.text ?? "");
+}
+
+function offeredTools(top: Item[], input: Item[]): string[] {
+  const offered = new Set(top.map((t) => String(t.name)));
+  for (const item of input) {
+    if (item.type === "additional_tools" && Array.isArray(item.tools)) {
+      for (const tool of item.tools as Item[]) offered.add(String(tool.name));
+    } else if (typeof item.content === "string" && item.content.includes("no longer available")) {
+      for (const [, name] of item.content.matchAll(/^- (\S+)$/gm)) offered.delete(name!);
+    }
+  }
+  return [...offered];
+}
+
+function outputText(item: Item): string {
+  const output = item.output;
+  if (typeof output === "string") return output;
+  if (!Array.isArray(output)) return "";
+  return output.map((c: Item) => (typeof c.text === "string" ? c.text : "")).join("");
+}
+
+function callScript(id: string, name: string, args: string): Item[] {
+  const item = { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name };
+  return [
+    { type: "response.created", response: { id: `resp_${id}` } },
+    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+    { type: "response.function_call_arguments.delta", output_index: 0, delta: args },
+    { type: "response.function_call_arguments.done", output_index: 0, arguments: args },
+    { type: "response.output_item.done", output_index: 0, item: { ...item, arguments: args } },
+    {
+      type: "response.completed",
+      response: {
+        id: `resp_${id}`,
+        status: "completed",
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      },
+    },
+  ];
 }
 
 function script(id: string, text: string): Item[] {
