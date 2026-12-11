@@ -372,7 +372,7 @@ describe("brain operator", () => {
     manager.settleWhenIdle(foreign);
     expect(cleaned).toEqual([]);
     manager.settleWhenIdle(operator.target);
-    expect(cleaned).toEqual([operator.target.threadId]);
+    expect(cleaned).toHaveLength(1);
     expect(await manager.bind(operator.target)).toBe(operator);
     expect(await manager.deleteTarget(operator.target)).toEqual({
       kind: "verified-absent",
@@ -401,6 +401,18 @@ describe("brain operator", () => {
     const run = await untilTerminal(events);
     expect(texts(run)).toEqual(["Echo: survives"]);
     expect(run.at(-1)?.kind).toBe("completed");
+  });
+
+  test("managers reusing a thread ID clean up only their own Pi session", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(second.operator.target).toEqual(first.operator.target);
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+    await first.manager.discard(first.operator);
+    await second.manager.discard(second.operator);
+    expect(cleaned).toHaveLength(2);
+    expect(cleaned[0]).not.toBe(cleaned[1]);
   });
 
   test("closing a thread ends its event streams and rejects later actions", async () => {

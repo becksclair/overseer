@@ -110,7 +110,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     this.#assertOpen();
     const threadId = `${voiceSessionId}/${threadGeneration}`;
     let existing = this.#operators.get(threadId);
-    // A thread that is still closing releases its Pi session id before it is reused.
+    // Wait for a closing thread, so one thread ID never has two live operators.
     while (existing?.closing) {
       await existing.closing;
       this.#assertOpen();
@@ -261,6 +261,11 @@ type OperatorDeps = {
 };
 
 class BrainOperator implements OperatorContract {
+  /**
+   * Pi's session key for this instance. Unique, so per-session cleanup never reaches another
+   * manager or a replacement instance that reuses the same logical thread ID.
+   */
+  readonly #sessionId = crypto.randomUUID();
   readonly target: OperatorTarget;
   readonly #agent: Agent;
   readonly #deps: OperatorDeps;
@@ -304,7 +309,7 @@ class BrainOperator implements OperatorContract {
         tools: [],
         ...(deps.thinkingLevel && { thinkingLevel: deps.thinkingLevel }),
       },
-      sessionId: target.threadId,
+      sessionId: this.#sessionId,
       identity: { attribution: null },
       // SSE until the live WebSocket gate passes.
       streamFn: (m, ctx, options) =>
@@ -397,7 +402,7 @@ class BrainOperator implements OperatorContract {
    */
   settleWhenIdle(): void {
     const release = () => {
-      if (!this.#closed && !this.#running) cleanupSessionResources(this.target.threadId);
+      if (!this.#closed && !this.#running) cleanupSessionResources(this.#sessionId);
     };
     if (this.#running) this.#idle.push(release);
     else release();
@@ -427,7 +432,7 @@ class BrainOperator implements OperatorContract {
         this.#agent.abort();
         await settled;
       }
-      cleanupSessionResources(this.target.threadId);
+      cleanupSessionResources(this.#sessionId);
     } finally {
       this.#ended = true;
       for (const wake of this.#listeners) wake();
