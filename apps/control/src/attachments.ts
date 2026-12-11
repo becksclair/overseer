@@ -17,7 +17,7 @@ const READY_TTL_MS = 60 * 60 * 1_000;
 
 export class AttachmentStore {
   readonly root: string;
-  private readonly ready: Promise<void>;
+  private initialized: Promise<void>;
 
   constructor(
     root: string,
@@ -25,7 +25,15 @@ export class AttachmentStore {
     private readonly displayRoots: DisplayAssetRoots = localDisplayAssetRoots(),
   ) {
     this.root = root;
-    this.ready = this.initialize();
+    this.initialized = this.initialize();
+    // Observed so a failed first attempt is not an unhandled rejection; `ready()` retries it.
+    this.initialized.catch(() => {});
+  }
+
+  /** Startup work; if it failed (for example on a busy ledger), the next caller retries it. */
+  private ready(): Promise<void> {
+    this.initialized = this.initialized.catch(() => this.initialize());
+    return this.initialized;
   }
 
   private async initialize(): Promise<void> {
@@ -41,7 +49,7 @@ export class AttachmentStore {
     filename: string;
     assertLive?: () => void;
   }): Promise<AttachmentMetadata> {
-    await this.ready;
+    await this.ready();
     if (!input.body) throw new Error("Attachment body is required");
     const id = randomUUID();
     const temporaryPath = join(this.root, `.tmp-${id}`);
@@ -126,18 +134,18 @@ export class AttachmentStore {
   }
 
   async assetResponse(sessionId: string, id: string, range: string | null) {
-    await this.ready;
+    await this.ready();
     return sessionAssetResponse(this.ledger, this.root, sessionId, id, range);
   }
 
   async remove(id: string, sessionId: string, ownerId: string, epoch: number): Promise<void> {
-    await this.ready;
+    await this.ready();
     this.ledger.removeReadyAttachment(id, sessionId, ownerId, epoch);
     await rm(join(this.root, id), { force: true });
   }
 
   async resolve(commandId: string): Promise<Array<AttachmentMetadata & { dataBase64: string }>> {
-    await this.ready;
+    await this.ready();
     const records = this.ledger.taskAttachmentRecords(commandId);
     const resolved = [] as Array<AttachmentMetadata & { dataBase64: string }>;
     for (const record of records) {
@@ -173,7 +181,7 @@ export class AttachmentStore {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await this.ready;
+    await this.ready();
     const ids = this.ledger
       .attachmentIds()
       .filter((id) => this.ledger.attachmentRecord(id)?.sessionId === sessionId);
@@ -181,6 +189,6 @@ export class AttachmentStore {
   }
 
   async close(): Promise<void> {
-    await this.ready;
+    await this.ready();
   }
 }
