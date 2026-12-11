@@ -141,6 +141,25 @@ The daemon and the T3 adapter share the dispatch, event, display, and recovery t
 
 Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](docs/spikes/t3-operator-2026-11-25.md).
 
+### Brain driver (opt-in)
+
+T3 Code stays the default operator. `overseerd` can instead run new operator contexts on its own brain (`@overseer/brain-operator`, on Pi). Each session generation is pinned to a driver when it is created, at session start or Reset. Changing the selector affects only generations created afterwards: an existing session keeps running on the driver it started with.
+
+| Variable                     | Effect                                                                                                                                                                                              |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_OPERATOR_DRIVER`   | `t3` (default when unset) or `brain`, for new generations. Any other value stops startup.                                                                                                           |
+| `OVERSEER_BRAIN_CREDENTIALS` | An owner-only credential file. The brain sends nothing without it; with it missing, expired or invalid, each brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
+| `OVERSEER_BRAIN_MODEL`       | The brain's model (default `gpt-6.1-terra`). The session's reasoning effort carries over.                                                                                                           |
+
+The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet. A per-session driver setting is a planned follow-up.
+
+What the brain offers to memory capture (Hindsight) is narrower than its transcript:
+
+- A request is offered only if its task was eligible for ingestion. Excluded tasks, and tasks with no policy, are never offered.
+- Answers are offered only until an excluded request enters the brain's context. From then on, the brain still remembers that request and answers with it in mind, so none of its later answers in that session are offered, even after a restart. Eligible requests are still offered.
+- Reset starts a clean context, and its eligible answers are offered again.
+- Blank text is never offered.
+
 ## Voice configuration
 
 OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:

@@ -274,6 +274,8 @@ export interface OperatorManagerContract {
   availability?(): OperatorAvailability;
   /** Checks whether the backend answers now. Rejects with OperatorUnavailableError when it does not. */
   probe?(): Promise<void>;
+  /** Daemon shutdown: stops runs this manager owns and releases their resources. */
+  close?(): Promise<void>;
 }
 
 export function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {

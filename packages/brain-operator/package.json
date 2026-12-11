@@ -2,7 +2,10 @@
   "name": "@overseer/brain-operator",
   "private": true,
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing/codex-sse-fixture.ts"
+  },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b"

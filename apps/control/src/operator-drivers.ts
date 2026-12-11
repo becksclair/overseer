@@ -1,0 +1,182 @@
+import {
+  BRAIN_PROVIDER,
+  BrainOperatorManager,
+  type BrainTranscripts,
+} from "@overseer/brain-operator";
+import type { OperatorModelChoice } from "@overseer/protocol";
+import {
+  type OperatorAvailability,
+  OperatorBackendError,
+  type OperatorCatalog,
+  type OperatorContract,
+  type OperatorDeletionResult,
+  type OperatorManagerContract,
+  type OperatorModelSelection,
+  type OperatorTarget,
+  type OperatorThreadMode,
+  type ProblemReportLaunch,
+} from "@overseer/operator-contract";
+
+/** The driver a generation was created on, recorded as its binding's `agent`. */
+export type OperatorDriver = "t3" | "brain";
+
+/** The brain model new brain generations use unless `OVERSEER_BRAIN_MODEL` names another. */
+export const DEFAULT_BRAIN_MODEL = "gpt-6.1-terra";
+
+/** Project id that marks brain targets. T3 project ids never contain a colon. */
+export const BRAIN_PROJECT_ID = "overseer:brain";
+
+const BRAIN_SYSTEM_PROMPT = [
+  "You are Overseer's operator brain. You receive tasks relayed from a voice conversation.",
+  "Answer plainly and concisely; your reply is read back to the user.",
+].join(" ");
+
+/**
+ * `OVERSEER_OPERATOR_DRIVER` chooses the driver for generations created from now on: `t3` (the
+ * default when unset) or `brain`. Existing generations keep the driver they were created on.
+ */
+export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): OperatorDriver {
+  const value = environment.OVERSEER_OPERATOR_DRIVER;
+  if (value === undefined || value === "" || value === "t3") return "t3";
+  if (value === "brain") return "brain";
+  throw new Error(`OVERSEER_OPERATOR_DRIVER must be t3 or brain, not ${JSON.stringify(value)}`);
+}
+
+export type BrainDriver = { manager: BrainOperatorManager; model: string };
+
+/**
+ * The brain sends work only with the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
+ * Without it, its threads still resume from their transcripts, so recovered work ends and frees
+ * the operator, and every prompt is rejected as unavailable. `OVERSEER_BRAIN_MODEL` names its
+ * model. `OVERSEER_BRAIN_BASE_URL` replaces the provider endpoint for loopback tests; the brain
+ * package rejects any other host.
+ */
+export function brainFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+  transcripts: BrainTranscripts,
+): BrainDriver {
+  const manager = new BrainOperatorManager({
+    ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
+      credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
+    }),
+    systemPrompt: BRAIN_SYSTEM_PROMPT,
+    projectId: BRAIN_PROJECT_ID,
+    transcripts,
+    ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
+  });
+  return { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
+}
+
+export function driverOf(target: Pick<OperatorTarget, "projectId">): OperatorDriver {
+  return target.projectId === BRAIN_PROJECT_ID ? "brain" : "t3";
+}
+
+/** Reads the driver a generation was pinned to when it was created, if it is a session's. */
+export type GenerationDriver = (
+  voiceSessionId: string,
+  threadGeneration: number,
+) => OperatorDriver | undefined;
+
+/**
+ * Routes each generation to the driver it was pinned to when it was created; threads that belong
+ * to no session generation, such as the background lane, run on T3. Once bound, a target's project
+ * says which driver it is on. T3 remains the default: the brain is opt-in, and it sends nothing
+ * unless the daemon was given a brain credential.
+ */
+export class OperatorDrivers implements OperatorManagerContract {
+  readonly #t3: OperatorManagerContract;
+  readonly #brain: BrainOperatorManager;
+  readonly #brainModel: string;
+  readonly #generationDriver: GenerationDriver;
+
+  constructor(t3: OperatorManagerContract, brain: BrainDriver, generationDriver: GenerationDriver) {
+    if (brain.manager.projectId !== BRAIN_PROJECT_ID)
+      throw new Error(`The brain manager must use project ${BRAIN_PROJECT_ID}`);
+    this.#t3 = t3;
+    this.#brain = brain.manager;
+    this.#brainModel = brain.model;
+    this.#generationDriver = generationDriver;
+  }
+
+  create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    model: OperatorModelSelection,
+    runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract> {
+    if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
+      return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
+    // The session's T3 model names a T3 provider's model; the brain keeps only its effort.
+    const brainModel: OperatorModelSelection = {
+      instanceId: BRAIN_PROVIDER,
+      model: this.#brainModel,
+      options: model.options.filter((option) => option.id === "reasoningEffort"),
+    };
+    // Without a credential the thread still opens; each prompt is then rejected as unavailable.
+    return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode);
+  }
+
+  bind(target: OperatorTarget): Promise<OperatorContract> {
+    return this.#for(target).bind(target);
+  }
+
+  deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
+    return this.#for(target).deleteTarget(target);
+  }
+
+  discard(operator: OperatorContract): Promise<void> {
+    return this.#for(operator.target).discard(operator);
+  }
+
+  settleWhenIdle(target: OperatorTarget): void {
+    this.#for(target).settleWhenIdle(target);
+  }
+
+  /** Settings choose T3 models; the brain's model comes from the daemon's environment. */
+  catalog(search?: string): Promise<OperatorCatalog> {
+    return this.#t3.catalog(search);
+  }
+
+  threadModel(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice> {
+    if (!this.#t3.threadModel)
+      return Promise.reject(new OperatorBackendError("No configurable operator thread"));
+    return this.#t3.threadModel(threadId, choice);
+  }
+
+  reportDefaultModel(): Promise<OperatorModelChoice> {
+    if (!this.#t3.reportDefaultModel)
+      return Promise.reject(new OperatorBackendError("No default operator model"));
+    return this.#t3.reportDefaultModel();
+  }
+
+  launchProblemReport(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }> {
+    if (!this.#t3.launchProblemReport)
+      return Promise.reject(new OperatorBackendError("Problem reports need T3 Code"));
+    return this.#t3.launchProblemReport(input);
+  }
+
+  /** Available while either driver is, so brain work is not held for T3. */
+  availability(): OperatorAvailability {
+    const t3 = this.#t3.availability?.() ?? { status: "available" };
+    if (t3.status === "available") return t3;
+    const brain = this.#brain.availability();
+    return brain.status === "available" ? brain : t3;
+  }
+
+  async probe(): Promise<void> {
+    try {
+      await this.#t3.probe?.();
+    } catch (error) {
+      // T3 is down; queued work may still be for the brain.
+      await this.#brain.probe().catch(() => Promise.reject(error));
+    }
+  }
+
+  async close(): Promise<void> {
+    await Promise.all([this.#t3.close?.(), this.#brain.close()]);
+  }
+
+  #for(target: Pick<OperatorTarget, "projectId">): OperatorManagerContract {
+    return driverOf(target) === "brain" ? this.#brain : this.#t3;
+  }
+}
