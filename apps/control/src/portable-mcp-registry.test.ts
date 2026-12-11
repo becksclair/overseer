@@ -6,6 +6,7 @@ import { z } from "zod";
 import { Ledger } from "./ledger.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { portableMcpRead } from "./portable-mcp-registry.ts";
+import { configuredPortableMcpRead, readPortableMcpSelection } from "./portable-mcp-startup.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 
 const serverId = { plugin: "fixture-status", server: "local" };
@@ -21,7 +22,7 @@ const daemonTool = {
   outputSchema,
 };
 
-function fixture() {
+function fixture(acceptsArguments = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-mcp-registry-")));
   const database = join(root, "overseer.sqlite");
   const calls: unknown[] = [];
@@ -59,8 +60,10 @@ function fixture() {
                 annotations: { readOnlyHint: true },
                 inputSchema: {
                   type: "object",
-                  properties: { key: { type: "string" } },
-                  required: ["key"],
+                  ...(acceptsArguments && {
+                    properties: { key: { type: "string" } },
+                    required: ["key"],
+                  }),
                 },
               },
             ],
@@ -93,6 +96,8 @@ function fixture() {
   );
 
   return {
+    root,
+    database,
     calls,
     hooks,
     setStructuredContent(value: Record<string, unknown>) {
@@ -135,6 +140,7 @@ function fixture() {
       });
       const ledger = new Ledger(database);
       return {
+        ledger,
         loader: new PortableMcp(
           new PortableMcpGrants(ledger.database),
           join(root, "plugin-state"),
@@ -280,4 +286,85 @@ test("an expired registry binding cannot claim a read or return a late result", 
   expect(await late).toMatchObject({ kind: "denied" });
   expect(claims).toBe(1);
   expect(server.calls).toEqual([{ name: capability.tool, arguments: args }]);
+});
+
+test("startup only offers an explicitly selected and pinned status read", async () => {
+  using server = fixture(false);
+  using enabled = await server.enable();
+  const { ledger, loader } = enabled;
+  const configure = (selection: Parameters<typeof configuredPortableMcpRead>[0]) =>
+    configuredPortableMcpRead(selection, ledger.database, server.database);
+  expect(configure(await readPortableMcpSelection(undefined))).toBeUndefined();
+  expect(
+    configure({ ...capability, revision: "0".repeat(64), roots: [server.root] }),
+  ).toBeUndefined();
+  expect(server.requests).toBe(0);
+
+  const [selected] = await loader.tools(serverId);
+  const path = join(server.root, "portable-read.json");
+  writeFileSync(
+    path,
+    JSON.stringify({ ...capability, revision: selected!.revision, roots: [server.root] }),
+  );
+  const selection = await readPortableMcpSelection(path);
+  const requests = server.requests;
+  const configured = configure(selection)!;
+  const binding = configured.bind({ isCurrent: () => true });
+  expect(binding.tools.map(({ name }) => name)).toEqual(["portable_status"]);
+  expect(await binding.invoke("portable_status", args, { toolCallId: "extra" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(server.requests).toBe(requests);
+
+  expect(await binding.invoke("portable_status", {}, { toolCallId: "admitted" })).toEqual({
+    kind: "result",
+    value: { trust: "untrusted", data: { status: "fixture-ready" } },
+  });
+  expect(server.calls).toEqual([{ name: capability.tool, arguments: {} }]);
+
+  server.setStructuredContent({ status: "x".repeat(257) });
+  expect(await binding.invoke("portable_status", {}, { toolCallId: "oversized" })).toEqual({
+    kind: "unavailable",
+    reason: "The portable MCP read failed",
+  });
+
+  const afterCall = server.requests;
+  loader.disable(serverId);
+  expect(configure(selection)).toBeUndefined();
+  expect(configured.bind({ isCurrent: () => true }).tools).toEqual([]);
+  expect(
+    await binding.invoke("portable_status", {}, { toolCallId: "after-disable" }),
+  ).toMatchObject({
+    kind: "denied",
+  });
+  await loader.enable(serverId);
+  expect(
+    await binding.invoke("portable_status", {}, { toolCallId: "after-reenable" }),
+  ).toMatchObject({
+    kind: "denied",
+  });
+  expect(server.requests).toBe(afterCall);
+
+  const [repinned] = await loader.tools(serverId);
+  expect(repinned!.revision).not.toBe(selected!.revision);
+  const afterRepin = server.requests;
+  expect(configure(selection)).toBeUndefined();
+  expect(await binding.invoke("portable_status", {}, { toolCallId: "after-repin" })).toMatchObject({
+    kind: "denied",
+  });
+  expect(server.requests).toBe(afterRepin);
+});
+
+test("startup configuration accepts only an explicit path and the fixed read selection fields", async () => {
+  using server = fixture(false);
+  await expect(readPortableMcpSelection("portable-read.json")).rejects.toThrow("an absolute path");
+  const path = join(server.root, "portable-read.json");
+  const selection = { ...capability, revision: "a".repeat(64) };
+  writeFileSync(path, JSON.stringify(selection));
+  expect(await readPortableMcpSelection(path)).toEqual(selection);
+  for (const extra of [{ outputSchema: {} }, { roots: ["relative"] }, { revision: "invalid" }]) {
+    writeFileSync(path, JSON.stringify({ ...selection, ...extra }));
+    await expect(readPortableMcpSelection(path)).rejects.toThrow("valid portable read JSON file");
+  }
+  expect(server.requests).toBe(0);
 });

@@ -170,6 +170,14 @@ async function startDaemon(
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
 ) {
+  const portableReadConfig = process.env.OVERSEER_PORTABLE_READ_CONFIG;
+  const portableMcp =
+    portableReadConfig === undefined ? undefined : await import("./portable-mcp-startup.ts");
+  const portableSelection = await portableMcp
+    ?.readPortableMcpSelection(portableReadConfig)
+    .catch((error: unknown) => {
+      throw new StartupError(errorMessage(error), { cause: error });
+    });
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
@@ -329,6 +337,11 @@ async function startDaemon(
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
+    portableRead: portableMcp?.configuredPortableMcpRead(
+      portableSelection,
+      ledger.database,
+      ledgerPath,
+    ),
     ledger,
     listener,
     hostname,
