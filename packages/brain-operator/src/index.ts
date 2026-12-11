@@ -12,7 +12,6 @@ import {
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { createModels, type Model, type MutableModels } from "@earendil-works/pi-ai";
-import { closeOpenAICodexWebSocketSessions } from "@earendil-works/pi-ai/api/openai-codex-responses";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
@@ -83,6 +82,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly #models: MutableModels;
   readonly #options: BrainOperatorOptions;
   readonly #operators = new Map<string, BrainOperator>();
+  readonly #created = new WeakSet<BrainOperator>();
   #availability: OperatorAvailability = { status: "connecting" };
   #closed = false;
 
@@ -136,28 +136,38 @@ export class BrainOperatorManager implements OperatorManagerContract {
       },
     );
     this.#operators.set(threadId, operator);
+    this.#created.add(operator);
     return operator;
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
     this.#assertOpen();
-    const operator = target.projectId === this.projectId && this.#operators.get(target.threadId);
+    const operator = this.#own(target);
     // Transcripts are not durable yet, so a thread from an earlier daemon cannot be resumed.
     if (!operator) throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
     return operator;
   }
 
   async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
-    await this.#operators.get(target.threadId)?.close();
+    // Another backend's thread is not this manager's to delete or to vouch for.
+    if (target.projectId !== this.projectId) {
+      return { kind: "failed", target, phase: "pre-delete", reason: "not a brain thread" };
+    }
+    await this.#own(target)?.close();
     return { kind: "verified-absent", target };
   }
 
   async discard(operator: OperatorContract): Promise<void> {
-    await this.#operators.get(operator.target.threadId)?.close();
+    // Only the exact instance: a late discard of an old one leaves its replacement alone.
+    if (operator instanceof BrainOperator && this.#created.has(operator)) await operator.close();
   }
 
   settleWhenIdle(target: OperatorTarget): void {
-    this.#operators.get(target.threadId)?.settleWhenIdle();
+    this.#own(target)?.settleWhenIdle();
+  }
+
+  #own(target: OperatorTarget): BrainOperator | undefined {
+    return target.projectId === this.projectId ? this.#operators.get(target.threadId) : undefined;
   }
 
   async catalog(search?: string): Promise<OperatorCatalog> {
@@ -195,11 +205,13 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (unavailable) throw new OperatorUnavailableError(unavailable);
   }
 
-  /** Daemon shutdown: stop every run and release Pi's per-session resources. */
+  /**
+   * Stops every run this manager owns and releases their Pi session resources. Process-wide
+   * transport teardown belongs to final daemon shutdown, not to this reusable manager.
+   */
   async close(): Promise<void> {
     this.#closed = true;
     await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
-    closeOpenAICodexWebSocketSessions();
   }
 
   #assertOpen() {
@@ -393,7 +405,7 @@ class BrainOperator implements OperatorContract {
 
   /**
    * Aborts and settles this thread's run before releasing its Pi session resources.
-   * Only this session is cleaned up; the process-wide socket sweep belongs to manager shutdown.
+   * Only this session is cleaned up; process-wide transport teardown is final daemon shutdown.
    */
   close(): Promise<void> {
     this.#closing ??= this.#close();

@@ -347,6 +347,56 @@ describe("brain operator", () => {
     expect(hits).toBe(0);
   });
 
+  test("a late discard of an old instance leaves its replacement bound and usable", async () => {
+    const { manager, operator: old } = await setup();
+    await manager.discard(old);
+    const replacement = await manager.create("voice-1", 1, MODEL, "full-access");
+    expect(replacement).not.toBe(old);
+    await manager.discard(old);
+    expect(await manager.bind(replacement.target)).toBe(replacement);
+    const events = await subscribe(replacement);
+    await replacement.dispatch({ kind: "prompt", text: "still here", commandId: "c1" });
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: still here"]);
+  });
+
+  test("delete and settle ignore targets from another backend", async () => {
+    const { manager, operator } = await setup();
+    const foreign = { ...operator.target, projectId: "t3-project" };
+    expect(await manager.deleteTarget(foreign)).toMatchObject({
+      kind: "failed",
+      phase: "pre-delete",
+    });
+    manager.settleWhenIdle(foreign);
+    expect(await manager.bind(operator.target)).toBe(operator);
+    expect(await manager.deleteTarget(operator.target)).toEqual({
+      kind: "verified-absent",
+      target: operator.target,
+    });
+    expect(manager.bind(operator.target)).rejects.toThrow("not active");
+  });
+
+  test("discard ignores an operator this manager did not create", async () => {
+    const { manager, operator } = await setup();
+    const other = await setup();
+    await manager.discard(other.operator);
+    expect(await other.manager.bind(other.operator.target)).toBe(other.operator);
+    expect(await manager.bind(operator.target)).toBe(operator);
+  });
+
+  test("closing a manager leaves another manager's turn running", async () => {
+    const first = await setup();
+    const second = await setup();
+    second.fixture.pace(20);
+    const events = await subscribe(second.operator);
+    const started = second.fixture.nextRequest();
+    await second.operator.dispatch({ kind: "prompt", text: "survives", commandId: "c1" });
+    await started;
+    await first.manager.close();
+    const run = await untilTerminal(events);
+    expect(texts(run)).toEqual(["Echo: survives"]);
+    expect(run.at(-1)?.kind).toBe("completed");
+  });
+
   test("closing a thread ends its event streams and rejects later actions", async () => {
     const { manager, operator } = await setup();
     const events = await subscribe(operator);
