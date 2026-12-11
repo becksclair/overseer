@@ -146,6 +146,17 @@ function reminderItem(row: ItemRow): ReminderItem {
   };
 }
 
+/** With the `u` flag a valid surrogate pair is one code point, so this matches only lone halves. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/** A request ID SQLite stores exactly: a lone surrogate would be bound as U+FFFD and collide. */
+function validRequestId(value: string): string {
+  const id = value.trim();
+  if (!id || id.length > MAX_CLIENT_REQUEST_ID_LENGTH || LONE_SURROGATE.test(id))
+    throw new Error("clientRequestId must be well-formed text of 1 to 200 characters");
+  return id;
+}
+
 function validTitle(value: string): string {
   const title = value.trim();
   if (!title || title.length > MAX_TITLE_LENGTH)
@@ -419,9 +430,9 @@ export class ReminderStore {
     const timezone = validTimezone(
       input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
-    const clientRequestId = input.clientRequestId?.trim() || null;
-    if (clientRequestId && clientRequestId.length > MAX_CLIENT_REQUEST_ID_LENGTH)
-      throw new Error("clientRequestId is too long");
+    const clientRequestId = input.clientRequestId?.trim()
+      ? validRequestId(input.clientRequestId)
+      : null;
     return this.#transaction(() => {
       if (clientRequestId) {
         const existing = this.#database
@@ -548,10 +559,7 @@ export class ReminderStore {
     clientRequestId: string,
     now: number,
   ): { item: ReminderItem; created: boolean } {
-    const requestId = clientRequestId.trim();
-    if (!requestId || requestId.length > MAX_CLIENT_REQUEST_ID_LENGTH)
-      throw new Error("clientRequestId is required and at most 200 characters");
-    const key = MANUAL_KEY + requestId;
+    const key = MANUAL_KEY + validRequestId(clientRequestId);
     return this.#transaction(() => {
       const previous = this.#database
         .query<ItemRow, [string, string]>(

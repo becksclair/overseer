@@ -979,6 +979,7 @@ describe("manual runs", () => {
       await (await call(base, DESKTOP, "/v1/reminders")).json(),
     );
     expect(listed.reminders).toEqual([]);
+    expect(listed.items.map(({ manual }) => manual)).toEqual([true, true]);
     expect(listed.items.map(({ id }) => id).toSorted()).toEqual(
       Object.values(items)
         .map((item) => (item as { id: string }).id)
@@ -994,9 +995,60 @@ describe("manual runs", () => {
         (await call(base, DESKTOP, `/v1/reminder-items/${id}/ack`, { method: "POST" })).status,
       ).toBe(204);
     }
+    // Acknowledged and cancelled, the original request still answers with its item.
+    for (const [kind, reminder] of Object.entries(reminders)) {
+      const replay = await run(reminder.id, { clientRequestId: `${kind}-run` });
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual({ item: items[kind] });
+    }
     expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
       reminders: [],
       items: [],
     });
+  });
+
+  test("request IDs SQLite cannot store exactly, and a busy store, are refused distinctly", async () => {
+    const path = await ledgerPath();
+    const ledger = new Ledger(path);
+    ledger.database.exec("PRAGMA busy_timeout = 50");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === `Bearer ${DESKTOP}` ? { kind: "admin" } : false,
+    });
+    cleanups.push(async () => {
+      await service.close();
+      ledger.close();
+    });
+    const base = `http://127.0.0.1:${service.server.port}`;
+    const post = (route: string, body: unknown) =>
+      call(base, DESKTOP, route, { method: "POST", body: JSON.stringify(body) });
+    const created = await post("/v1/reminders", {
+      title: "Daily",
+      cron: "0 9 * * *",
+      timezone: MADRID,
+    });
+    const { reminder } = (await created.json()) as { reminder: { id: string } };
+    const route = `/v1/reminders/${reminder.id}/run`;
+    // A lone surrogate would be stored as U+FFFD and swallow that later, distinct request.
+    expect((await post(route, { clientRequestId: "\ud800" })).status).toBe(400);
+    expect((await post(route, { clientRequestId: "\ufffd" })).status).toBe(201);
+    const lone = { title: "Once", cron: "0 9 * * *", clientRequestId: "a\udfff" };
+    expect((await post("/v1/reminders", lone)).status).toBe(400);
+
+    const other = new Ledger(path);
+    other.database.exec("BEGIN IMMEDIATE");
+    try {
+      const locked = await post(route, { clientRequestId: "while-locked" });
+      expect(locked.status).toBe(503);
+      expect(await locked.json()).toMatchObject({ error: { code: "unavailable" } });
+      expect(
+        (await call(base, DESKTOP, `/v1/reminders/${reminder.id}`, { method: "DELETE" })).status,
+      ).toBe(503);
+    } finally {
+      other.database.exec("ROLLBACK");
+      other.close();
+    }
+    expect((await post(route, { clientRequestId: "while-locked" })).status).toBe(201);
   });
 });
