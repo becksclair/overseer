@@ -54,6 +54,8 @@ Spike 0 proved `@earendil-works/pi-agent-core@1.6.0` and `@earendil-works/pi-ai@
    - Stand up `.github/workflows/ci.yml` at the start of Stage 1 (pinned to Bun `1.4.5`) running on every PR and push to `main`: `bun run check` (`format:check`, `lint`, `typecheck`, full deterministic test suite), `bun run verify:task-dispatch`, and a macOS compiled-binary (`bun build --compile`) packaging & offline-startup smoke job.
    - Expand CI with each stage: Stage 2 adds deterministic scheduler/missed-wake and `WatchRulesBroker` persistence tests; Stage 3 adds the compiled-binary OAuth/WebSocket/brain smoke gate (mocked/local transport in CI, live smoke on release) and the ~15-attack sandboxed prompt-injection test suite.
 
+**Stage 1 implementation update (2026-12-11).** The compiled offline-startup smoke runs on Linux in GitHub Actions. macOS packaging is verified locally. See the [CI workflow](../../.github/workflows/ci.yml) and [Stage 1 exit checks](../architecture/harness-migration-roadmap.md#stage-1--pure-decoupling-zero-pi-dependency).
+
 ## Consequences
 
 - **Positive:** Complete ownership of persona, prompt purity, subagent isolation, memory injection, compaction, and multi-model routing inside one compiled binary (`Helpers/overseerd`). Zero coding-harness prompt bleed. Strict Zod-validated boundaries with minimal external dependency sprawl beyond Pi and Zod.
