@@ -115,10 +115,11 @@ import {
   migrateDaemonToolApprovals,
   purgeDaemonToolApprovals,
 } from "./daemon-tool-approvals.ts";
+import { migrateDaemonDrafts, purgeDaemonDrafts } from "./daemon-drafts.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 43;
+const SCHEMA_VERSION = 44;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1083,6 +1084,11 @@ export class Ledger {
       this.transaction(() => {
         migrateRoutineTranscripts(this.database);
         this.database.exec("PRAGMA user_version = 43");
+      });
+    if (version < 44)
+      this.transaction(() => {
+        migrateDaemonDrafts(this.database);
+        this.database.exec("PRAGMA user_version = 44");
       });
   }
 
@@ -3316,11 +3322,11 @@ export class Ledger {
 
   private daemonApprovalReceiptCommand(input: CommandEnvelope) {
     const command = parseCommandEnvelope(input);
-    if (
-      !this.database.inTransaction ||
-      command.type !== "ApprovalRespond" ||
-      !isDaemonApprovalId(command.payload.approvalId)
-    )
+    const daemonOwned =
+      command.type === "DraftRespond" ||
+      command.type === "DraftEdit" ||
+      (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId));
+    if (!this.database.inTransaction || !daemonOwned)
       throw new Error("A daemon approval receipt requires its effect transaction");
     return command;
   }
@@ -3701,7 +3707,11 @@ export class Ledger {
     }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
-    if (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId))
+    if (
+      (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId)) ||
+      command.type === "DraftRespond" ||
+      command.type === "DraftEdit"
+    )
       throw new Error("Daemon approvals require an authenticated control response");
     if (queued && command.type !== "TaskSteer") throw new Error("Only a task can be queued");
     if (command.source === "consult") throw new Error("Consult commands are not persisted");
@@ -7613,6 +7623,7 @@ export class Ledger {
         `)
         .run(now, expected.session_id);
       purgeDaemonToolApprovals(this.database, expected.session_id);
+      purgeDaemonDrafts(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

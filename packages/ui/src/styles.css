@@ -1013,3 +1013,40 @@
 .reminder-row__copy [role="alert"] {
   color: var(--t3-danger-foreground);
 }
+
+.draft-card__body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 14rem;
+  overflow: auto;
+}
+
+.draft-card__edit {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.draft-card__edit label {
+  color: var(--t3-foreground-secondary);
+}
+
+.draft-card__edit input,
+.draft-card__edit textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 0.6rem;
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+}
+
+.draft-card__edit textarea {
+  resize: vertical;
+}
+
+.draft-card__edit :is(input, textarea):focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}

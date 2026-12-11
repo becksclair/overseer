@@ -171,7 +171,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 43 });
+    ).toEqual({ user_version: 44 });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {
@@ -1438,7 +1438,7 @@ describe("pausing and enabling", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 43 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 44 });
     expect(ledger.reminders.scheduled()).toMatchObject([
       { id: reminder.id, dueAt: new Date(nineInMadrid(12)).toISOString(), runCount: 1 },
     ]);

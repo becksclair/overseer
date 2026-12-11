@@ -26,6 +26,7 @@ import {
 import {
   actionApprovalControlMessageSchema,
   DEFAULT_VOICE_SETTINGS,
+  draftCardControlMessageSchema,
   geminiEnabled,
   type ContextSnapshot,
   type OperatorModelChoice,
@@ -452,6 +453,10 @@ class Inbox {
         Bun.sleep(10),
       ]);
     }
+  }
+
+  drain(): Array<Record<string, any>> {
+    return this.#messages.splice(0);
   }
 
   async next(): Promise<Record<string, any>> {
@@ -8180,6 +8185,7 @@ test("the first operator tool call waits for its own foreground admission", asyn
     const old = await firstBinding.promise;
     if (!old || !firstResult) throw new Error("Foreground tool binding was not supplied");
     expect(old.tools.map(({ name }) => name)).toContain("list_watch_rules");
+    expect(old.tools.map(({ name }) => name)).not.toContain("draft_message");
     expect(runtime.ledger.taskDispatchForCommand(first.commandId)?.state).toBe("dispatching");
     expect(firstSettled).toBe(false);
 
@@ -8298,6 +8304,321 @@ test("the first operator tool call waits for its own foreground admission", asyn
     nextAdmission.resolve();
     original.socket.close();
     replacement.socket.close();
+    await runtime.close();
+  }
+});
+
+test("a draft card sends only the owner's exact revision through the configured transport", async () => {
+  const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class DraftingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "draft-task") offered.resolve(context?.tools);
+      return super.dispatch(action);
+    }
+  }
+  const deliveries: unknown[] = [];
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new DraftingOperator()),
+    authenticate: () => true,
+    draftTransport: {
+      channel: "fixture",
+      async send(delivery, key) {
+        deliveries.push({ delivery, key });
+        return { status: "sent", messageRef: `fixture:${deliveries.length}` };
+      },
+    },
+  });
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const owner = await Inbox.open(url, { "x-client-id": "draft-owner" });
+  const other = await Inbox.open(url, { "x-client-id": "draft-other-client" });
+  const sessionId = "draft-card-session";
+  const session = { sessionId, provider: "openai", owner: "desktop", draftCards: 1 };
+  const toolCall = { toolCallId: "draft-call" };
+  const message = {
+    recipient: { name: "Fixture Contact", address: "fixture@example.invalid" },
+    subject: "Fixture subject",
+    body: "Fixture body.",
+  };
+  const readCard = async (inbox: Inbox) =>
+    draftCardControlMessageSchema.parse(await inbox.type("draft.card")).draft;
+  try {
+    owner.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await owner.type("session");
+    expect(await readCard(owner)).toBeNull();
+    const task = taskCommand(sessionId, connectionEpoch, "draft-task");
+    owner.socket.send(JSON.stringify(task));
+    await owner.type("command");
+    const tools = await offered.promise;
+    if (!tools) throw new Error("Missing operator tool binding");
+    await until(() => runtime.ledger.taskDispatchForCommand(task.commandId)?.state === "active");
+    expect(tools.tools.map(({ name }) => name)).toContain("draft_message");
+    expect(
+      await tools.invoke("draft_message", { ...message, approved: true }, toolCall),
+    ).toMatchObject({ kind: "denied", reason: "Invalid draft arguments" });
+
+    const respond = (commandId: string, payload: Record<string, unknown>, type = "DraftRespond") =>
+      ({ ...task, commandId, eventId: `event-${commandId}`, type, payload }) as const;
+    const sent = tools.invoke("draft_message", message, toolCall);
+    const first = await readCard(owner);
+    if (first?.state !== "pending") throw new Error("Missing pending draft card");
+    expect(first).toMatchObject({ revision: 1, channel: "fixture", taskId: "task-1", ...message });
+
+    const edit = respond(
+      "edit-draft",
+      {
+        draftId: first.draftId,
+        baseRevision: 1,
+        revisionHash: first.revisionHash,
+        subject: message.subject,
+        body: "Edited body.",
+      },
+      "DraftEdit",
+    );
+    owner.socket.send(JSON.stringify(edit));
+    expect(await answerTo(owner, "edit-draft")).toMatchObject({
+      type: "command",
+      duplicate: false,
+    });
+    const edited = await readCard(owner);
+    if (edited?.state !== "pending") throw new Error("Missing edited draft card");
+    expect(edited).toMatchObject({
+      revision: 2,
+      recipient: message.recipient,
+      body: "Edited body.",
+    });
+
+    const stale = respond("send-stale", {
+      draftId: first.draftId,
+      revision: 1,
+      revisionHash: first.revisionHash,
+      action: "send",
+    });
+    owner.socket.send(JSON.stringify(stale));
+    expect(await answerTo(owner, "send-stale")).toMatchObject({
+      type: "error",
+      error: { message: expect.stringContaining("stale") },
+    });
+    expect(() => runtime.ledger.commitCommand(stale)).toThrow(/authenticated control/);
+    expect(deliveries).toEqual([]);
+
+    const confirm = respond("send-edited", {
+      draftId: edited.draftId,
+      revision: 2,
+      revisionHash: edited.revisionHash,
+      action: "send",
+    });
+    owner.socket.send(JSON.stringify(confirm));
+    expect(await answerTo(owner, "send-edited")).toMatchObject({
+      type: "command",
+      duplicate: false,
+      outcome: { status: "succeeded" },
+    });
+    expect(await sent).toEqual({
+      kind: "draft",
+      draftId: first.draftId,
+      revision: 2,
+      outcome: "sent",
+    });
+    expect(deliveries).toEqual([
+      {
+        delivery: {
+          channel: "fixture",
+          draftId: first.draftId,
+          revision: 2,
+          ...message,
+          body: "Edited body.",
+        },
+        key: `${first.draftId}:2`,
+      },
+    ]);
+    owner.socket.send(JSON.stringify(confirm));
+    expect(await answerTo(owner, "send-edited")).toMatchObject({ duplicate: true });
+    owner.socket.send(JSON.stringify({ type: "client.command.lookup", command: confirm }));
+    expect(await answerTo(owner, "send-edited")).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    let card = await readCard(owner);
+    while (card?.state !== "resolved") card = await readCard(owner);
+    expect(card).toEqual({
+      state: "resolved",
+      draftId: first.draftId,
+      revision: 2,
+      outcome: "sent",
+    });
+
+    // Another client taking the session revokes the open draft for everyone.
+    const revoked = tools.invoke("draft_message", { ...message, body: "Second draft." }, toolCall);
+    let second = await readCard(owner);
+    while (second?.state !== "pending") second = await readCard(owner);
+    other.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const resumed = await other.type("session");
+    expect(await readCard(other)).toBeNull();
+    expect(await revoked).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
+    const secondSend = {
+      draftId: second.draftId,
+      revision: 1,
+      revisionHash: second.revisionHash,
+      action: "send",
+    };
+    owner.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
+    expect(await answerTo(owner, "send-after-handoff")).toMatchObject({ type: "error" });
+    other.socket.send(
+      JSON.stringify({
+        ...respond("send-from-other", secondSend),
+        connectionEpoch: resumed.connectionEpoch,
+      }),
+    );
+    expect(await answerTo(other, "send-from-other")).toMatchObject({
+      type: "error",
+      error: { message: expect.stringContaining("stale") },
+    });
+    expect(deliveries).toHaveLength(1);
+  } finally {
+    owner.socket.close();
+    other.socket.close();
+    await runtime.close();
+  }
+});
+
+test("an owner client that can't show draft cards is never offered the draft tool", async () => {
+  const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class DraftingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "legacy-draft-task") offered.resolve(context?.tools);
+      return super.dispatch(action);
+    }
+  }
+  let delivered = 0;
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new DraftingOperator()),
+    authenticate: () => true,
+    draftTransport: {
+      channel: "fixture",
+      async send() {
+        delivered += 1;
+        return { status: "sent", messageRef: "fixture:legacy" };
+      },
+    },
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const sessionId = "legacy-draft-session";
+  try {
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    const task = taskCommand(sessionId, connectionEpoch, "legacy-draft-task");
+    inbox.socket.send(JSON.stringify(task));
+    await inbox.type("command");
+    const tools = await offered.promise;
+    if (!tools) throw new Error("Missing operator tool binding");
+    await until(() => runtime.ledger.taskDispatchForCommand(task.commandId)?.state === "active");
+    expect(tools.tools.map(({ name }) => name)).not.toContain("draft_message");
+    expect(
+      await tools.invoke(
+        "draft_message",
+        { recipient: { name: "Fixture", address: "fixture@example.invalid" }, body: "Hello." },
+        { toolCallId: "legacy-call" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(
+      runtime.ledger.database.query("SELECT COUNT(*) AS count FROM daemon_drafts").get(),
+    ).toEqual({ count: 0 });
+    await Bun.sleep(50);
+    expect(inbox.drain().some(({ type }) => type === "draft.card")).toBe(false);
+    expect(delivered).toBe(0);
+  } finally {
+    inbox.socket.close();
+    await runtime.close();
+  }
+});
+
+test("a client that reconnects during Send sees the settled draft outcome", async () => {
+  const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class DraftingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "draft-reconnect-task") offered.resolve(context?.tools);
+      return super.dispatch(action);
+    }
+  }
+  const held = Promise.withResolvers<void>();
+  let delivered = 0;
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new DraftingOperator()),
+    authenticate: () => true,
+    draftTransport: {
+      channel: "fixture",
+      async send() {
+        await held.promise;
+        delivered += 1;
+        return { status: "sent", messageRef: "fixture:reconnect" };
+      },
+    },
+  });
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const headers = { "x-client-id": "draft-reconnecting-owner" };
+  const first = await Inbox.open(url, headers);
+  let second: Inbox | undefined;
+  const sessionId = "draft-reconnect-session";
+  const session = { sessionId, provider: "openai", owner: "desktop", draftCards: 1 };
+  const readCard = async (inbox: Inbox) =>
+    draftCardControlMessageSchema.parse(await inbox.type("draft.card")).draft;
+  try {
+    first.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await first.type("session");
+    const task = taskCommand(sessionId, connectionEpoch, "draft-reconnect-task");
+    first.socket.send(JSON.stringify(task));
+    await first.type("command");
+    const tools = await offered.promise;
+    if (!tools) throw new Error("Missing operator tool binding");
+    await until(() => runtime.ledger.taskDispatchForCommand(task.commandId)?.state === "active");
+    const waiting = tools.invoke(
+      "draft_message",
+      { recipient: { name: "Fixture", address: "fixture@example.invalid" }, body: "Hello." },
+      { toolCallId: "reconnect-call" },
+    );
+    let card = await readCard(first);
+    while (card?.state !== "pending") card = await readCard(first);
+    first.socket.send(
+      JSON.stringify({
+        ...task,
+        commandId: "send-during-reconnect",
+        eventId: "event-send-during-reconnect",
+        type: "DraftRespond",
+        payload: {
+          draftId: card.draftId,
+          revision: card.revision,
+          revisionHash: card.revisionHash,
+          action: "send",
+        },
+      }),
+    );
+    await until(
+      () =>
+        runtime.ledger.database
+          .query<{ status: string }, []>("SELECT status FROM daemon_drafts")
+          .get()?.status === "claimed",
+    );
+    second = await Inbox.open(url, headers);
+    second.socket.send(JSON.stringify({ type: "resume", ...session }));
+    await second.type("session");
+    // The model's call ends with the old connection; only the send's settlement can update the card.
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    held.resolve();
+    let seen = await readCard(second);
+    while (seen?.state !== "resolved" || seen.outcome !== "sent") seen = await readCard(second);
+    expect(seen).toEqual({
+      state: "resolved",
+      draftId: card.draftId,
+      revision: 1,
+      outcome: "sent",
+    });
+    expect(delivered).toBe(1);
+  } finally {
+    held.resolve();
+    first.socket.close();
+    second?.socket.close();
     await runtime.close();
   }
 });

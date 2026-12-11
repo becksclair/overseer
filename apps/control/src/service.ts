@@ -44,6 +44,7 @@ import {
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
+import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
 import {
   DaemonToolPolicy,
   watchRuleToolNames,
@@ -76,7 +77,9 @@ import {
   operatorModelChoiceSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  draftMessageSchema,
   type ActionApprovalControlMessage,
+  type DraftCardControlMessage,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -91,6 +94,7 @@ type SocketData = {
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
+  draftCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -210,6 +214,8 @@ export type ControlServiceOptions = {
   ) => void;
   t3Watcher?: T3ThreadWatcher;
   watchRules?: WatchRulesBroker;
+  /** Delivers owner-approved drafts. Without one, no draft tool is offered. */
+  draftTransport?: DraftTransport;
   activeToolDispatch?: (sessionId: string) => { taskId: string; dispatchId: string } | undefined;
   bookmarks?: PlaceBookmarkStore;
   handoffSnapshotToT3?: (input: {
@@ -540,6 +546,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (ownsLedger) ledger.close();
     throw error;
   }
+  const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
@@ -653,21 +660,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const task = options.activeToolDispatch?.(sessionId);
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
-  function sendActionApproval(socket: ServerWebSocket<SocketData>): void {
-    const { sessionId, epoch, actionApprovalCards } = socket.data;
-    if (!actionApprovalCards || !sessionId || !epoch || socket.readyState !== 1) return;
+  function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
+    const { sessionId, epoch, actionApprovalCards, draftCards } = socket.data;
+    if ((!actionApprovalCards && !draftCards) || !sessionId || !epoch || socket.readyState !== 1)
+      return;
     try {
       const owner = daemonToolOwner(sessionId, socket);
-      const approval = owner
-        ? daemonTools.currentCard(owner, daemonToolScope(sessionId, socket))
-        : null;
-      const message: ActionApprovalControlMessage = {
-        type: "action.approval",
-        sessionId,
-        connectionEpoch: epoch,
-        approval,
-      };
-      socket.send(JSON.stringify(message));
+      const scope = owner && daemonToolScope(sessionId, socket);
+      if (actionApprovalCards) {
+        const message: ActionApprovalControlMessage = {
+          type: "action.approval",
+          sessionId,
+          connectionEpoch: epoch,
+          approval: owner ? daemonTools.currentCard(owner, scope) : null,
+        };
+        socket.send(JSON.stringify(message));
+      }
+      if (draftCards) {
+        const message: DraftCardControlMessage = {
+          type: "draft.card",
+          sessionId,
+          connectionEpoch: epoch,
+          draft: owner ? drafts.currentCard(owner, scope) : null,
+        };
+        socket.send(JSON.stringify(message));
+      }
     } catch (error) {
       try {
         options.onError?.(error);
@@ -696,7 +713,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const result = binding.invoke(name, args);
         if (name === "remove_watch_rule") {
           const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-          if (socket) sendActionApproval(socket);
+          if (socket) sendApprovalCards(socket);
         }
         return result;
       },
@@ -811,7 +828,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ) {
         try {
           (socket as any).send(JSON.stringify({ type: "event", event }));
-          if (event.type === "SessionOwnerChanged") sendActionApproval(socket);
+          if (event.type === "SessionOwnerChanged") sendApprovalCards(socket);
         } catch {
           /* closed concurrently */
         }
@@ -2192,6 +2209,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.epoch = epoch;
             data.owner = init.owner;
             data.actionApprovalCards = value.actionApprovalCards === 1;
+            data.draftCards = value.draftCards === 1;
             if (
               (data.principal.kind === "device" &&
                 init.owner === "android" &&
@@ -2219,7 +2237,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ) {
                 prior.androidScreen?.finish();
                 phoneActions.disconnect(previous);
-                sendActionApproval(previous);
+                sendApprovalCards(previous);
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             const persona = ledger.personaSnapshot(init.sessionId);
@@ -2312,7 +2330,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
             mark("session-ready-sent");
-            sendActionApproval(socket);
+            sendApprovalCards(socket);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
@@ -2394,6 +2412,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
+          if (command.type === "DraftRespond" || command.type === "DraftEdit") {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Draft is outside the current owner");
+            const scope = () => daemonToolScope(command.sessionId, socket);
+            try {
+              const result = lookup
+                ? drafts.lookup(command, owner)
+                : command.type === "DraftEdit"
+                  ? drafts.edit(command, scope)
+                  : await drafts.respond(command, scope);
+              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            } finally {
+              // A send can settle after the owner reconnects, so refresh whoever owns it now.
+              const current = targetFor(ledger.actionSession(command.sessionId), false)?.socket;
+              sendApprovalCards(socket);
+              if (current && current !== socket) sendApprovalCards(current);
+            }
+            return;
+          }
           if (
             command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
@@ -2408,7 +2447,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : daemonTools.respond(command, () => daemonToolScope(command.sessionId, socket));
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
-              sendActionApproval(socket);
+              sendApprovalCards(socket);
             }
             return;
           }
@@ -2458,7 +2497,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 outcome: result.outcome,
               }),
             );
-            sendActionApproval(socket);
+            sendApprovalCards(socket);
             return;
           }
           if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
@@ -2573,17 +2612,58 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isCurrent,
         claimRetain: () => false,
       });
+      // A draft must be shown to be approved, so only an owner client that renders cards gets it.
+      const ownerShowsDrafts = () =>
+        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.draftCards === true;
+      const draftTool =
+        trigger === "user" && drafts.available && ownerShowsDrafts()
+          ? {
+              name: "draft_message",
+              description:
+                "Propose a message for the owner to review. Nothing is sent until the owner " +
+                "presses Send on the exact draft shown; the result reports what happened.",
+              inputSchema: draftMessageSchema,
+            }
+          : undefined;
       const offered = options.portableRead?.bind({ isCurrent });
       const portable = offered?.tools.some(
-        ({ name }) => watchRuleToolNames.includes(name) || hindsightToolNames.includes(name),
+        ({ name }) =>
+          watchRuleToolNames.includes(name) ||
+          hindsightToolNames.includes(name) ||
+          name === draftTool?.name,
       )
         ? undefined
         : offered;
+      const refreshCards = () => {
+        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+        if (socket) sendApprovalCards(socket);
+      };
       return {
-        tools: [...binding.tools, ...(memory?.tools ?? []), ...(portable?.tools ?? [])],
+        tools: [
+          ...binding.tools,
+          ...(draftTool ? [draftTool] : []),
+          ...(memory?.tools ?? []),
+          ...(portable?.tools ?? []),
+        ],
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (draftTool && name === draftTool.name) {
+            const scope = isCurrent() && ownerShowsDrafts() && daemonToolScope(sessionId);
+            if (!scope) return denied;
+            const parsed = draftMessageSchema.safeParse(args);
+            if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
+            const draft = drafts.propose(scope, parsed.data);
+            if (draft === "uncertain")
+              return { kind: "denied", reason: "The previous draft's outcome is unknown" };
+            refreshCards();
+            // The model can't approve its own draft; it hears the owner's outcome.
+            try {
+              return await drafts.awaitDecision(draft.draftId, { signal: call.signal, isCurrent });
+            } finally {
+              refreshCards();
+            }
+          }
           if (memory?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await memory.invoke(name, args, call.toolCallId, call.signal);
@@ -2613,8 +2693,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               isCurrent,
             });
           } finally {
-            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-            if (socket) sendActionApproval(socket);
+            refreshCards();
           }
         },
       };

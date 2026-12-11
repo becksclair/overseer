@@ -14,6 +14,7 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  draftCardControlMessageSchema,
   isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -39,6 +40,7 @@ import {
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
+  DraftCardControlMessage,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -51,6 +53,7 @@ import {
   Plus,
   X,
   mountActionApprovalCard,
+  mountDraftCard,
   mountProblemReporter,
   mountReminderStrip,
 } from "@overseer/ui";
@@ -164,6 +167,42 @@ const actionApprovalCard = mountActionApprovalCard(
     }
   },
 );
+const draftCard = mountDraftCard(element("#draft-card-root"), {
+  async respond(pending, action) {
+    try {
+      await sendCommand(
+        "DraftRespond",
+        {
+          draftId: pending.draftId,
+          revision: pending.revision,
+          revisionHash: pending.revisionHash,
+          action,
+        },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+  async edit(pending, change) {
+    try {
+      await sendCommand(
+        "DraftEdit",
+        {
+          draftId: pending.draftId,
+          baseRevision: pending.revision,
+          revisionHash: pending.revisionHash,
+          ...change,
+        },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+});
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
 orbHost.addEventListener("pointermove", (event) => {
   orbHost.style.cursor = isPointInsideOrb(orbHost, event) ? "pointer" : "";
@@ -194,6 +233,7 @@ const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-con
 
 let identity: OwningClientSession | undefined;
 let stagedActionApproval: ActionApprovalControlMessage | undefined;
+let stagedDraftCard: DraftCardControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
@@ -925,6 +965,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   pendingApproval = undefined;
   pendingQuestion = undefined;
   actionApprovalCard.show(null);
+  draftCard.show(null);
   approval.dataset.visible = "false";
   renderQuestion();
   updateComposerAvailability();
@@ -1303,6 +1344,21 @@ async function sendCommandNow(
         : "Could not verify the approval decision. Check the watch rule before trying again.",
     );
   }
+  if (command.type === "DraftRespond" || command.type === "DraftEdit") {
+    // A draft is never resent blindly: recover the committed answer or report it unknown.
+    const owner = await reconnectControlForCommand();
+    if (owner.sessionId !== command.sessionId) throw new Error("Selected conversation changed");
+    const receipt = await window.overseer.control.send({
+      type: "client.command.lookup",
+      command,
+    });
+    if (receipt.sent) return receipt;
+    throw new Error(
+      receipt.reason === "Draft has no committed receipt"
+        ? "Nothing was recorded for this draft. Review it again before sending."
+        : "Could not verify the draft. Check the conversation before sending again.",
+    );
+  }
   const reconnectedIdentity = await reconnectControlForCommand();
   result = await window.overseer.control.send(command);
   if (result.sent) return result;
@@ -1358,6 +1414,7 @@ async function delegate(instruction: string, attachmentIds: string[]) {
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
   actionApprovalCard.clearPending(taskId);
+  draftCard.clearPending(taskId);
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -1456,6 +1513,17 @@ function receiveActionApproval(message: ActionApprovalControlMessage) {
   if (card) setChatDrawer(true);
 }
 
+function receiveDraftCard(message: DraftCardControlMessage) {
+  if (!identity) {
+    stagedDraftCard = message;
+    return;
+  }
+  const { sessionId, connectionEpoch, draft } = message;
+  if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
+  draftCard.show(draft);
+  if (draft) setChatDrawer(true);
+}
+
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
@@ -1464,6 +1532,10 @@ window.overseer.control.onMessage((raw) => {
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
+      }
+      if (stagedDraftCard) {
+        receiveDraftCard(stagedDraftCard);
+        stagedDraftCard = undefined;
       }
       clearVoiceNative();
       clearWorkStatus();
@@ -1482,6 +1554,8 @@ window.overseer.control.onMessage((raw) => {
       deliveryMessageTask = operation.catch(showError);
     } else if (message.type === "action.approval")
       receiveActionApproval(actionApprovalControlMessageSchema.parse(message));
+    else if (message.type === "draft.card")
+      receiveDraftCard(draftCardControlMessageSchema.parse(message));
     else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
@@ -1502,7 +1576,9 @@ window.overseer.control.onMessage((raw) => {
 
 window.overseer.control.onStatus(() => {
   stagedActionApproval = undefined;
+  stagedDraftCard = undefined;
   actionApprovalCard.show(null);
+  draftCard.show(null);
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
@@ -1657,7 +1733,9 @@ async function waitForControl() {
 async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
   identity = undefined;
   stagedActionApproval = undefined;
+  stagedDraftCard = undefined;
   actionApprovalCard.show(null);
+  draftCard.show(null);
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");

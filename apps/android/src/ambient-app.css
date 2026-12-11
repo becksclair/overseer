@@ -600,10 +600,11 @@ button:active:not(:disabled) {
 .chat-drawer[data-open="false"] .task-form textarea {
   max-height: 2.5rem;
 }
-.chat-drawer[data-open="false"] #action-approval-root {
+.chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root) {
   display: none;
 }
-#action-approval-root {
+#action-approval-root,
+#draft-card-root {
   grid-column: 1 / -1;
   margin: 0.25rem;
 }
