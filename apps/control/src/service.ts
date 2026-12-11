@@ -248,9 +248,13 @@ const safeMessage = (error: unknown) => {
   const message = error instanceof Error ? error.message : "Request rejected";
   return message.length > 200 ? message.slice(0, 200) : message;
 };
-/** Another connection holds the ledger's lock: retryable, and not the caller's fault. */
+/**
+ * Another connection holds the ledger's lock: retryable, and not the caller's fault. Other
+ * SQLITE_LOCKED codes are conflicts within one connection, which a retry would not fix.
+ */
 const busy = (error: unknown) =>
-  error instanceof SQLiteError && /^SQLITE_(?:BUSY|LOCKED)/.test(error.code ?? "");
+  error instanceof SQLiteError &&
+  /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "");
 const ledgerBusy = () => errorResponse("unavailable", "The ledger is busy; retry the request", 503);
 /** A request that failed: ledger contention is a 503, anything else the given client error. */
 const requestFailure = (error: unknown, code: string, status = 400) =>
@@ -903,7 +907,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             assetMatch[2]!,
             request.headers.get("range"),
           );
-        } catch {
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
           return errorResponse("not_found", "Asset not found", 404);
         }
       }
@@ -1266,7 +1271,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ),
           });
         } catch (error) {
-          return requestFailure(error, "invalid_request", 400);
+          return errorResponse("invalid_request", safeMessage(error), 400);
         }
       }
       const t3WatchMatch = url.pathname.match(/^\/v1\/t3\/watches(?:\/([^/]+))?$/);
@@ -1300,7 +1305,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json({ ok: true, removed });
           }
         } catch (error) {
-          return requestFailure(error, "invalid_request", 400);
+          return errorResponse("invalid_request", safeMessage(error), 400);
         }
       }
       if (url.pathname === "/v1/watch-rules/unread" && request.method === "DELETE") {
@@ -1846,6 +1851,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return errorResponse("invalid_request", "Invalid JSON.");
           if (error instanceof ReportRequestError)
             return errorResponse("invalid_report", error.message, error.status);
+          if (busy(error)) return ledgerBusy();
           return errorResponse("report_failed", safeMessage(error), 502);
         }
       }
@@ -1857,7 +1863,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             sessionId,
             authenticated.kind === "device" ? authenticated.deviceId : undefined,
           );
-        } catch {
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
           return errorResponse("forbidden", "This session is unavailable", 403);
         }
         if (!options.threadModel)

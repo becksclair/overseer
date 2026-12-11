@@ -1130,6 +1130,9 @@ describe("ledger contention", () => {
         [DESKTOP, "/v1/reminders", {}],
         [PHONE, "/v1/reminders", {}],
         [DESKTOP, "/v1/watch-rules", { method: "POST", body: rule }],
+        // Session-scoped routes whose own checks used to answer 404 and 403.
+        [DESKTOP, "/v1/sessions/voice-1/assets/asset-1", {}],
+        [DESKTOP, "/v1/sessions/voice-1/operator-model", {}],
       ] as const) {
         const response = await call(base, token, route, init);
         expect(response.status).toBe(503);
@@ -1162,6 +1165,31 @@ describe("ledger contention", () => {
       ((await (await call(base, PHONE, "/v1/reminders")).json()) as { reminders: [] }).reminders,
     ).toHaveLength(1);
   });
+});
+
+test("attachments recover when the ledger was busy during their startup sweep", async () => {
+  const path = await ledgerPath();
+  const ledger = new Ledger(path);
+  ledger.database.exec("PRAGMA busy_timeout = 50");
+  const service = createControlService({
+    ledger,
+    authenticate: (request) =>
+      request.headers.get("authorization") === `Bearer ${DESKTOP}` ? { kind: "admin" } : false,
+  });
+  // Taken before the attachment store's sweep runs, after its directory is created.
+  const peer = new Database(path);
+  peer.exec("BEGIN EXCLUSIVE");
+  cleanups.push(async () => {
+    await service.close();
+    ledger.close();
+  });
+  const base = `http://127.0.0.1:${service.server.port}`;
+  const asset = "/v1/sessions/voice-1/assets/asset-1";
+  expect((await call(base, DESKTOP, asset)).status).toBe(503);
+  peer.exec("ROLLBACK");
+  peer.close();
+  // The sweep is retried rather than its failure cached: an unknown asset is simply not found.
+  expect((await call(base, DESKTOP, asset)).status).toBe(404);
 });
 
 describe("shared wire contract", () => {
