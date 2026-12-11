@@ -66,6 +66,8 @@ export type BrainOperatorOptions = {
 
 /** A routine run's thread: no session thread has this shape, since those end in `/<generation>`. */
 const ROUTINE_THREAD = /^routine:[^/]+$/;
+/** An ephemeral child's thread. Like a routine run's, it is never bound or resumed. */
+const EPHEMERAL_THREAD = /^ephemeral:[^/]+$/;
 
 /**
  * One committed record. `kind` and `payload` belong to this package: store them unchanged and
@@ -169,11 +171,32 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return this.#open(threadId, model, transcripts);
   }
 
+  /**
+   * A fresh, toolless thread for one short child run, with its own system prompt and no
+   * transcript. It shares this manager's credential store, so its turns and the foreground's
+   * refresh the credential through one owner. It is never bound or resumed, and it rejects any
+   * dispatch that brings tools.
+   */
+  async createEphemeral(
+    childId: string,
+    model: OperatorModelSelection,
+    systemPrompt: string,
+  ): Promise<OperatorContract> {
+    const threadId = `ephemeral:${childId}`;
+    if (!EPHEMERAL_THREAD.test(threadId))
+      throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
+    if (this.#operators.has(threadId))
+      throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
+    return this.#open(threadId, model, undefined, { systemPrompt, toolless: true });
+  }
+
   async bind(target: OperatorTarget): Promise<OperatorContract> {
     this.#assertOpen();
     // Before the live cache: resuming a routine run here would be a second live agent for it.
     if (ROUTINE_THREAD.test(target.threadId))
       throw new OperatorBackendError(`brain routine thread ${target.threadId} is not bindable`);
+    if (EPHEMERAL_THREAD.test(target.threadId))
+      throw new OperatorBackendError(`brain ephemeral thread ${target.threadId} is not bindable`);
     const live = this.#own(target);
     if (live) return live;
     // Without a durable transcript, a thread from an earlier daemon cannot be resumed.
@@ -188,6 +211,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     threadId: string,
     model: OperatorModelSelection,
     transcripts: BrainTranscripts | undefined,
+    child?: { systemPrompt: string; toolless: true },
   ): Promise<BrainOperator> {
     this.#assertOpen();
     const piModel = this.#model(model);
@@ -206,7 +230,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
         models: this.#models,
         model: piModel,
         thinkingLevel: thinkingLevel(model),
-        systemPrompt: this.#options.systemPrompt,
+        systemPrompt: child?.systemPrompt ?? this.#options.systemPrompt,
+        toolless: child?.toolless,
         checkAuth: () => this.#checkAuth(),
         // A loopback override must not be redirected elsewhere with the prompt and token.
         fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
@@ -330,6 +355,8 @@ type OperatorDeps = {
   model: Model<any>;
   thinkingLevel: ThinkingLevel | undefined;
   systemPrompt: string;
+  /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
+  toolless?: boolean;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   fetch: typeof globalThis.fetch | undefined;
   transcripts: BrainTranscripts | undefined;
@@ -605,6 +632,9 @@ class BrainOperator implements OperatorContract {
       case "prompt": {
         if (action.attachments?.length) {
           return { kind: "rejected", commandId, reason: "the brain does not take attachments yet" };
+        }
+        if (tools && this.#deps.toolless) {
+          return { kind: "rejected", commandId, reason: "this brain thread takes no tools" };
         }
         const message = userMessage(action.text, action.deviceContext);
         // Every prompt is admitted against a usable credential, including steers and queued ones.

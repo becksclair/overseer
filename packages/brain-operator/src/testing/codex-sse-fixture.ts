@@ -23,6 +23,8 @@ export type FixtureRequest = {
   toolOutputs: string[];
   /** Developer and system text in the input: the system prompt and any later declarations. */
   instructions: string[];
+  /** The bearer token the request carried. */
+  authorization: string | null;
 };
 
 export function startCodexSseFixture() {
@@ -30,9 +32,11 @@ export function startCodexSseFixture() {
   let delayMs = 0;
   let responses = 0;
   let cancelled = 0;
+  let completed = 0;
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let held: string | undefined;
+  let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -66,6 +70,7 @@ export function startCodexSseFixture() {
         instructions: input
           .filter((i) => i.role === "developer" || i.role === "system")
           .map((i) => lastUser([{ ...i, role: "user" }])),
+        authorization: req.headers.get("authorization"),
       });
       started.shift()?.();
       const id = `${++responses}`;
@@ -78,7 +83,11 @@ export function startCodexSseFixture() {
           ? script(id, `Echo: ${outputText(last)}`)
           : call && last?.role === "user"
             ? callScript(id, call[1]!, call[2]!)
-            : script(id, lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`);
+            : script(
+                id,
+                answerWith?.(lastUserText) ??
+                  (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
+              );
       const pace = delayMs;
       const hold = held === lastUserText;
       const disconnected = Promise.withResolvers<void>();
@@ -89,6 +98,7 @@ export function startCodexSseFixture() {
             for (const event of events) {
               sent++;
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+              if (sent === events.length) completed++;
               // Bounded, so a client that never disconnects still gets its whole answer.
               if (hold && sent === 1) await Promise.race([disconnected.promise, Bun.sleep(10_000)]);
               if (pace) await Bun.sleep(pace);
@@ -115,9 +125,17 @@ export function startCodexSseFixture() {
     get cancelled() {
       return cancelled;
     },
+    /** Responses streamed through their final event. */
+    get completed() {
+      return completed;
+    },
     /** Answers every request with a 307 to `url`. */
     redirect(url: string) {
       redirectTo = url;
+    },
+    /** Answers a user turn with the text `answer` returns for it; undefined keeps the echo. */
+    answer(answer: (lastUserText: string) => string | undefined) {
+      answerWith = answer;
     },
     /** Answers every request with `status` and `body`, as a provider error would. */
     fail(status: number, body: string) {
@@ -224,11 +242,11 @@ function script(id: string, text: string): Item[] {
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
 /** A JWT-shaped token carrying a fake ChatGPT account id; Pi reads the claim, nobody verifies it. */
-export function fakeCodexToken(): string {
+export function fakeCodexToken(signature = "fixture"): string {
   return [
     encode({ alg: "none" }),
     encode({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-fixture" } }),
-    "fixture",
+    signature,
   ].join(".");
 }
 

@@ -49,6 +49,11 @@ function latestEvent(
   return latest ? parseEventEnvelope(JSON.parse(latest.envelope_json)) : null;
 }
 
+/** The event that set the current owner, so a handoff away and back is told apart. */
+export function latestSessionOwnerEventId(database: Database, sessionId: string): string | null {
+  return latestEvent(database, sessionId, OWNER_EVENT_TYPES)?.eventId ?? null;
+}
+
 export function latestSessionOwner(database: Database, sessionId: string): SessionOwner | null {
   const event = latestEvent(database, sessionId, OWNER_EVENT_TYPES);
   if (!event || (event.type !== "SessionReady" && event.type !== "SessionOwnerChanged"))
