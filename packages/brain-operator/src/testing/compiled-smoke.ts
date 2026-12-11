@@ -1,0 +1,52 @@
+/**
+ * Entry point compiled by `compiled.test.ts` with overseerd's `bun build --compile` flags. Runs a
+ * turn, a steer and an abort through the operator contract against the loopback fixture, shuts
+ * the manager down, then prints `RESULT {json}` and `SETTLED` and returns without
+ * `process.exit()`, so the test can time the natural exit.
+ */
+import type { OperatorEvent } from "@overseer/operator-contract";
+import { BRAIN_PROVIDER, BrainOperatorManager } from "../index.ts";
+
+const manager = new BrainOperatorManager({
+  credentialsFile: process.env.BRAIN_CREDENTIALS!,
+  systemPrompt: "You are a compiled test brain.",
+  baseUrl: process.env.BRAIN_BASE_URL!,
+});
+const operator = await manager.create(
+  "compiled",
+  1,
+  { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] },
+  "full-access",
+);
+const controller = new AbortController();
+const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
+
+async function run(): Promise<OperatorEvent[]> {
+  const seen: OperatorEvent[] = [];
+  while (true) {
+    const next = await events.next();
+    if (next.done) return seen;
+    seen.push(next.value);
+    if (["completed", "failed", "cancelled"].includes(next.value.kind)) return seen;
+  }
+}
+const summary = (seen: OperatorEvent[]) => ({
+  texts: seen.flatMap((e) => (e.kind === "assistant-text" ? [e.text] : [])),
+  terminal: seen.at(-1)?.kind,
+});
+
+await operator.dispatch({ kind: "prompt", text: "compiled hello", commandId: "c1" });
+const turn = summary(await run());
+
+await operator.dispatch({ kind: "prompt", text: "slow", commandId: "c2" });
+await operator.dispatch({ kind: "prompt", text: "steered", commandId: "c3", delivery: "steer" });
+const steer = summary(await run());
+
+await operator.dispatch({ kind: "prompt", text: "to abort", commandId: "c4" });
+await operator.dispatch({ kind: "abort", commandId: "a1" });
+const abort = summary(await run());
+
+controller.abort();
+manager.close();
+console.log(`RESULT ${JSON.stringify({ turn, steer, abort })}`);
+console.log("SETTLED");
