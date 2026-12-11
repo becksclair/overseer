@@ -405,6 +405,11 @@ class BrainOperator implements OperatorContract {
     if (restored) this.#recover(restored);
   }
 
+  /** Every admission is committed before it is accepted, so its receipt outlives the daemon. */
+  get durableReceipts(): boolean {
+    return this.#deps.transcripts !== undefined;
+  }
+
   dispatch(action: OperatorAction): Promise<OperatorResult> {
     if (!action.commandId) {
       // Every record names its command; an unnamed prompt could not be told apart after a restart.

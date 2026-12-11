@@ -758,12 +758,63 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined) ?? (settlingAtStartup ? ledger.operatorSettlingSessionId() : undefined);
   // Only work already handed to T3 (or a cancellation still settling) is replayed; a task that
   // was never dispatched must not inherit the previous run's events.
-  const resume = recoveredTask?.state === "active" || settlingAtStartup;
-  /** Bind the recovered session's thread and subscribe to it. */
+  let resume = recoveredTask?.state === "active" || settlingAtStartup;
+  /**
+   * An operator with durable receipts can confirm sends whose answer the daemon never recorded.
+   * When every send the recovered task is unsure of was accepted, it is active again and its
+   * outcome is read from the run, rather than waiting for a Cancel. A send-back it accepted is
+   * not sent twice. Only receipts are read: no action is passed, so nothing is sent.
+   */
+  const confirmRecovered = async (operator: OperatorContract, sessionId: string) => {
+    const task = recoveredActive;
+    // A Cancel left outstanding settles the task itself, reading the same receipts first.
+    if (!task || task.sessionId !== sessionId || task.cancelledBy || !operator.durableReceipts)
+      return;
+    // Task IDs come from clients and send-back IDs are derived from them, so one receipt can
+    // answer for another task's command. A receipt whose ID another task could own confirms
+    // nothing.
+    const ambiguous = (id: string) => {
+      if (id !== task.commandId && ledger.taskDispatchForCommand(id)) return true;
+      const derived = /^(.*):(?:retry|rest|abort)$/.exec(id)?.[1];
+      return (
+        derived !== undefined &&
+        derived !== task.commandId &&
+        ledger.taskDispatchForCommand(derived) !== null
+      );
+    };
+    const accepted = (id: string) =>
+      ambiguous(id)
+        ? Promise.resolve(false)
+        : operator.reconcile(id).then(
+            (receipt) => receipt?.commandId === id && receipt.kind === "accepted",
+            () => false,
+          );
+    if (task.state === "indeterminate") {
+      const unsure = [
+        task.commandId,
+        ...ledger.followupSends(task.commandId),
+        ...ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId),
+      ];
+      for (const id of unsure) if (!(await accepted(id))) return;
+      // A Cancel may have settled it while the receipts were read.
+      if (ledger.taskDispatchForCommand(task.commandId)?.state !== "indeterminate") return;
+      Object.assign(task, ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"));
+      resume = true;
+    }
+    if (task.state !== "active") return;
+    // As the send-back's own progress event would have recorded, had it been written. Its reply
+    // is kept: a Cancel can withhold that event, and the retry's answer may already be saved.
+    if (!task.retried && (await accepted(`${task.commandId}:retry`)))
+      Object.assign(task, { retried: true, accumulate: true });
+    if (!task.askedForRest && (await accepted(`${task.commandId}:rest`)))
+      Object.assign(task, { askedForRest: true, accumulate: true });
+  };
+  /** Bind the recovered session's thread, confirm what it can, and subscribe to it. */
   const subscribeRecovered = async (sessionId: string) => {
     const binding = ledger.operatorBinding(sessionId);
     if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
     const operator = await options.operators.bind(targetFromBinding(binding));
+    await confirmRecovered(operator, sessionId);
     const abort = new AbortController();
     // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
     const events = await operator.events(abort.signal, { resume });
