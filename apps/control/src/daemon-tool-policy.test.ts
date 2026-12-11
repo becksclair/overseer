@@ -67,9 +67,9 @@ test("upgrading a populated schema 36 ledger preserves the reminder and watch da
     ledger.close();
 
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 39 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 40 });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    expect(ledger.reminders.scheduled()).toEqual([reminder]);
+    expect<unknown>(ledger.reminders.scheduled()).toEqual([reminder]);
     const reopened = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     expect(reopened.listRules()).toEqual([rule]);
     expect(reopened.unreadBadges()).toEqual([delivered]);

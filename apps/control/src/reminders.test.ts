@@ -8,6 +8,7 @@ import {
   MAX_COUNTED_SLOTS,
   ReminderClock,
   ReminderConflictError,
+  ReminderGoneError,
   ReminderNotFoundError,
   type ReminderItem,
 } from "./reminders.ts";
@@ -87,7 +88,7 @@ describe("one-shot reminders", () => {
         missedSlots: 1,
       },
     ]);
-    expect(clock.list()).toEqual({ reminders: [], items: fired });
+    expect(clock.list()).toEqual({ reminders: [], pausedReminders: [], items: fired });
     ledger.close();
 
     // A later restart finds the same item and does not fire the occurrence again.
@@ -168,7 +169,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 39 });
+    ).toEqual({ user_version: 40 });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {
@@ -271,7 +272,7 @@ describe("one-shot reminders", () => {
     clock.create({ title: "Tea", dueAt: new Date(Date.now() + 100).toISOString() });
     const [item] = await fired.promise;
     expect(item).toMatchObject({ title: "Tea", overdue: false });
-    expect(clock.list()).toEqual({ reminders: [], items: [item!] });
+    expect(clock.list()).toEqual({ reminders: [], pausedReminders: [], items: [item!] });
   });
 
   test("the daemon API shares one item across clients and a restart, and ack clears it", async () => {
@@ -368,7 +369,7 @@ describe("one-shot reminders", () => {
 
     const ack = `/v1/reminder-items/${desktop.items[0]!.id}/ack`;
     expect((await call(base, PHONE, ack, { method: "POST" })).status).toBe(204);
-    const cleared = { reminders: [], items: [] };
+    const cleared = { reminders: [], pausedReminders: [], items: [] };
     expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual(cleared);
     expect(await (await call(base, PHONE, "/v1/reminders")).json()).toEqual(cleared);
     expect((await call(base, DESKTOP, ack, { method: "POST" })).status).toBe(204);
@@ -761,6 +762,7 @@ describe("recurring reminders", () => {
     }
     expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
       reminders: [],
+      pausedReminders: [],
       items: [],
     });
     const fresh = await call(base, DESKTOP, "/v1/reminders", {
@@ -812,6 +814,7 @@ describe("recurring reminders", () => {
     expect((await patch({ revision: 2, title: "Gone" })).status).toBe(404);
     expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
       reminders: [],
+      pausedReminders: [],
       items: [],
     });
   });
@@ -1008,6 +1011,7 @@ describe("manual runs", () => {
     }
     expect(await (await call(base, DESKTOP, "/v1/reminders")).json()).toEqual({
       reminders: [],
+      pausedReminders: [],
       items: [],
     });
   });
@@ -1114,5 +1118,311 @@ describe("shared wire contract", () => {
       expect.objectContaining({ missedSlots: MAX_COUNTED_SLOTS, missedSlotsLowerBound: true }),
     );
     expect(raw.items).toContainEqual(expect.objectContaining({ manual: true, missedSlots: 0 }));
+  });
+});
+
+describe("pausing and enabling", () => {
+  test("a paused recurring reminder skips its slots, survives a restart, and resumes in its zone", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    // Paused across Madrid's spring change (29 March 2026): 09:00 moves from 08:00Z to 07:00Z.
+    const { reminder } = ledger.reminders.create(
+      { title: "Stand up", cron: "0 9 * * *", timezone: MADRID, missedRunPolicy: "coalesce" },
+      Date.parse("2026-03-20T12:00:00Z"),
+    );
+    const paused = ledger.reminders.update(
+      reminder.id,
+      { revision: 1, enabled: false },
+      Date.parse("2026-03-21T12:00:00Z"),
+    );
+    expect(paused).toEqual({
+      id: reminder.id,
+      kind: "recurring",
+      title: "Stand up",
+      timezone: MADRID,
+      createdAt: "2026-03-20T12:00:00.000Z",
+      revision: 2,
+      runCount: 0,
+      cron: "0 9 * * *",
+      missedRunPolicy: "coalesce",
+      pausedAt: "2026-03-21T12:00:00.000Z",
+    });
+    expect(ledger.reminders.scheduled()).toEqual([]);
+    expect(ledger.reminders.nextDueAt()).toBeUndefined();
+    // Pausing again keeps the original pause time.
+    expect(
+      ledger.reminders.update(
+        reminder.id,
+        { revision: 2, enabled: false },
+        Date.parse("2026-03-22T12:00:00Z"),
+      ),
+    ).toMatchObject({ revision: 3, pausedAt: "2026-03-21T12:00:00.000Z" });
+    ledger.close();
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    // A week of slots passes while paused, with the daemon running throughout: none fire.
+    expect(
+      ledger.reminders.fireDue(
+        Date.parse("2026-03-28T12:00:00Z"),
+        Date.parse("2026-03-20T12:00:00Z"),
+      ),
+    ).toEqual([]);
+    expect(ledger.reminders.paused()).toMatchObject([{ id: reminder.id, revision: 3 }]);
+    const enabled = ledger.reminders.update(
+      reminder.id,
+      { revision: 3, enabled: true },
+      Date.parse("2026-03-28T12:00:00Z"),
+    );
+    expect(enabled).toMatchObject({ dueAt: "2026-03-29T07:00:00.000Z", revision: 4 });
+    expect(enabled).not.toHaveProperty("pausedAt");
+    expect(ledger.reminders.paused()).toEqual([]);
+    expect(
+      ledger.reminders.fireDue(
+        Date.parse("2026-03-29T07:00:00Z"),
+        Date.parse("2026-03-20T12:00:00Z"),
+      ),
+    ).toMatchObject([{ dueAt: "2026-03-29T07:00:00.000Z", overdue: false, missedSlots: 0 }]);
+  });
+
+  test("a paused one-shot keeps its due time, and cannot be enabled once it has passed", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const create = (title: string) =>
+      ledger.reminders.create({ title, dueAt: new Date(T0 + 2 * HOUR).toISOString() }, T0).reminder;
+    const early = create("Early");
+    const late = create("Late");
+    for (const { id } of [early, late])
+      expect(ledger.reminders.update(id, { revision: 1, enabled: false }, T0)).toMatchObject({
+        dueAt: new Date(T0 + 2 * HOUR).toISOString(),
+        pausedAt: new Date(T0).toISOString(),
+      });
+    expect(
+      ledger.reminders.update(early.id, { revision: 2, enabled: true }, T0 + HOUR),
+    ).toMatchObject({ dueAt: new Date(T0 + 2 * HOUR).toISOString(), revision: 3 });
+    expect(ledger.reminders.fireDue(T0 + 2 * HOUR, T0)).toMatchObject([
+      { reminderId: early.id, overdue: false },
+    ]);
+    expect(() =>
+      ledger.reminders.update(late.id, { revision: 2, enabled: true }, T0 + 3 * HOUR),
+    ).toThrow("dueAt has passed");
+    expect(ledger.reminders.paused()).toMatchObject([{ id: late.id, revision: 2 }]);
+  });
+
+  test("a paused reminder can be edited, run now, cancelled, and replayed without waking", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const { reminder } = ledger.reminders.create(
+      { title: "Water plants", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "plants" },
+      nineInMadrid(10),
+    );
+    ledger.reminders.update(reminder.id, { revision: 1, enabled: false }, nineInMadrid(10) + 1);
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 1, enabled: true }, nineInMadrid(11)),
+    ).toThrow(ReminderConflictError);
+    // Edits leave it paused, including a new schedule.
+    expect(
+      ledger.reminders.update(
+        reminder.id,
+        { revision: 2, title: "Water the plants", cron: "0 18 * * *" },
+        nineInMadrid(11),
+      ),
+    ).toMatchObject({
+      title: "Water the plants",
+      cron: "0 18 * * *",
+      revision: 3,
+      pausedAt: expect.any(String),
+    });
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 3, cron: "0 0 30 2 *" }, nineInMadrid(11)),
+    ).toThrow("cron never fires");
+    // A manual run delivers once, and adds no automatic occurrence.
+    const { item } = ledger.reminders.runNow(reminder.id, "now", nineInMadrid(11) + 5);
+    expect(item).toMatchObject({ manual: true, title: "Water the plants" });
+    expect(ledger.reminders.paused()).toMatchObject([{ id: reminder.id, runCount: 1 }]);
+    expect(ledger.reminders.nextDueAt()).toBeUndefined();
+    expect(ledger.reminders.fireDue(nineInMadrid(13), nineInMadrid(10))).toEqual([]);
+    // A replayed create returns it as it is, still paused.
+    expect(
+      ledger.reminders.create(
+        { title: "Water plants", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "plants" },
+        nineInMadrid(12),
+      ),
+    ).toMatchObject({
+      created: false,
+      reminder: { id: reminder.id, pausedAt: expect.any(String) },
+    });
+    expect(ledger.reminders.cancel(reminder.id, nineInMadrid(12))).toBe(true);
+    expect(ledger.reminders.paused()).toEqual([]);
+    expect(ledger.reminders.cancel(reminder.id, nineInMadrid(12))).toBe(false);
+    expect(() =>
+      ledger.reminders.update(reminder.id, { revision: 3, enabled: true }, nineInMadrid(12)),
+    ).toThrow(ReminderNotFoundError);
+    expect(() =>
+      ledger.reminders.create(
+        { title: "Water plants", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "plants" },
+        nineInMadrid(12),
+      ),
+    ).toThrow(ReminderGoneError);
+    expect(ledger.reminders.unacknowledged()).toEqual([item]);
+    expect(ledger.reminders.runNow(reminder.id, "now", nineInMadrid(12)).item).toEqual(item);
+  });
+
+  test("pausing when a slot is due but the timer has not run yet settles that slot first", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    let now = T0 - 10_000;
+    const fired: ReminderItem[] = [];
+    const clock = new ReminderClock(ledger.reminders, {
+      now: () => now,
+      onFired: (items) => fired.push(...items),
+    });
+    const { reminder: minute } = ledger.reminders.create(
+      { title: "Every minute", cron: "* * * * *", timezone: "UTC" },
+      T0 - 30_000,
+    );
+    const { reminder: once } = ledger.reminders.create(
+      { title: "Once", dueAt: new Date(T0).toISOString() },
+      T0 - HOUR,
+    );
+    clock.start();
+    cleanups.push(() => clock.stop());
+    expect(fired).toEqual([]);
+    // Woken late: both are due, and the timer has not fired yet when the pause arrives.
+    now = T0 + 20_000;
+    expect(clock.update(minute.id, { revision: 1, enabled: false })).toMatchObject({
+      pausedAt: new Date(T0 + 20_000).toISOString(),
+      runCount: 1,
+    });
+    expect(fired.map(({ reminderId, dueAt }) => [reminderId, dueAt])).toEqual(
+      expect.arrayContaining([
+        [minute.id, new Date(T0).toISOString()],
+        [once.id, new Date(T0).toISOString()],
+      ]),
+    );
+    // The one-shot was delivered, so there is nothing left to pause.
+    expect(() => clock.update(once.id, { revision: 1, enabled: false })).toThrow(
+      ReminderNotFoundError,
+    );
+    expect(clock.list().items).toHaveLength(2);
+  });
+
+  test("a populated schema 37 ledger upgrades to pausable reminders", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const { reminder } = ledger.reminders.create(
+      { title: "Daily", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "daily" },
+      nineInMadrid(10),
+    );
+    const [fired] = ledger.reminders.fireDue(nineInMadrid(11), nineInMadrid(10));
+    ledger.database.exec("ALTER TABLE routines DROP COLUMN paused_at; PRAGMA user_version = 37;");
+    ledger.close();
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 40 });
+    expect(ledger.reminders.scheduled()).toMatchObject([
+      { id: reminder.id, dueAt: new Date(nineInMadrid(12)).toISOString(), runCount: 1 },
+    ]);
+    expect(ledger.reminders.paused()).toEqual([]);
+    expect(ledger.reminders.unacknowledged()).toEqual([fired!]);
+    expect(
+      ledger.reminders.create({ title: "x", cron: "0 9 * * *", clientRequestId: "daily" }, 0),
+    ).toMatchObject({ created: false, reminder: { id: reminder.id } });
+    expect(
+      ledger.reminders.update(reminder.id, { revision: 1, enabled: false }, nineInMadrid(11)),
+    ).toMatchObject({ pausedAt: new Date(nineInMadrid(11)).toISOString() });
+  });
+
+  test("the daemon API pauses and enables a reminder across a restart", async () => {
+    const path = await ledgerPath();
+    const authenticate = (request: Request) =>
+      request.headers.get("authorization") === `Bearer ${DESKTOP}`
+        ? { kind: "admin" as const }
+        : false;
+    let service = createControlService({ ledgerPath: path, authenticate });
+    let base = `http://127.0.0.1:${service.server.port}`;
+    const created = await call(base, DESKTOP, "/v1/reminders", {
+      method: "POST",
+      body: JSON.stringify({ title: "Daily", cron: "0 9 * * *", timezone: MADRID }),
+    });
+    const { reminder } = (await created.json()) as { reminder: { id: string; dueAt: string } };
+    const once = (await (
+      await call(base, DESKTOP, "/v1/reminders", {
+        method: "POST",
+        body: JSON.stringify({ title: "Once", dueAt: new Date(Date.now() + HOUR).toISOString() }),
+      })
+    ).json()) as { reminder: { id: string } };
+    const patch = (id: string, body: unknown) =>
+      call(base, DESKTOP, `/v1/reminders/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    expect((await patch(reminder.id, { revision: 1, enabled: "no" })).status).toBe(400);
+    const paused = await patch(reminder.id, { revision: 1, enabled: false });
+    expect(paused.status).toBe(200);
+    expect(await paused.json()).toMatchObject({
+      reminder: { id: reminder.id, pausedAt: expect.any(String), revision: 2 },
+    });
+    expect((await patch(reminder.id, { revision: 1, enabled: true })).status).toBe(409);
+    await call(base, DESKTOP, `/v1/reminders/${reminder.id}/run`, {
+      method: "POST",
+      body: JSON.stringify({ clientRequestId: "now" }),
+    });
+    await service.close();
+
+    service = createControlService({ ledgerPath: path, authenticate });
+    cleanups.push(() => service.close());
+    base = `http://127.0.0.1:${service.server.port}`;
+    const raw = (await (await call(base, DESKTOP, "/v1/reminders")).json()) as {
+      reminders: Array<{ id: string; dueAt: string }>;
+      pausedReminders: Array<Record<string, unknown>>;
+      items: unknown[];
+    };
+    // Every active entry still has a due time, so clients that require one keep working.
+    expect(raw.reminders.map(({ id }) => id)).toEqual([once.reminder.id]);
+    expect(raw.pausedReminders).toEqual([
+      expect.objectContaining({ id: reminder.id, kind: "recurring", runCount: 1 }),
+    ]);
+    expect(raw.pausedReminders[0]).not.toHaveProperty("dueAt");
+    expect<unknown>(reminderListResponseSchema.parse(raw)).toEqual(raw);
+    const enabled = await patch(reminder.id, { revision: 2, enabled: true });
+    expect(enabled.status).toBe(200);
+    expect(await enabled.json()).toEqual({
+      reminder: expect.objectContaining({
+        id: reminder.id,
+        dueAt: expect.any(String),
+        revision: 3,
+      }),
+    });
+    const after = (await (await call(base, DESKTOP, "/v1/reminders")).json()) as {
+      reminders: Array<{ id: string }>;
+      pausedReminders: unknown[];
+    };
+    expect(after.reminders.map(({ id }) => id).toSorted()).toEqual(
+      [reminder.id, once.reminder.id].toSorted(),
+    );
+    expect(after.pausedReminders).toEqual([]);
+
+    // A paused one-shot whose time passes cannot be enabled; a replayed create shows it paused,
+    // and deleting it stops it once.
+    const soonBody = JSON.stringify({
+      title: "Soon",
+      dueAt: new Date(Date.now() + 1500).toISOString(),
+      clientRequestId: "soon",
+    });
+    const soon = (await (
+      await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: soonBody })
+    ).json()) as { reminder: { id: string } };
+    expect((await patch(soon.reminder.id, { revision: 1, enabled: false })).status).toBe(200);
+    const replay = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: soonBody });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({
+      reminder: { id: soon.reminder.id, pausedAt: expect.any(String) },
+    });
+    await Bun.sleep(1600);
+    const late = await patch(soon.reminder.id, { revision: 2, enabled: true });
+    expect(late.status).toBe(400);
+    expect(await late.json()).toMatchObject({ error: { code: "invalid_request" } });
+    const route = `/v1/reminders/${soon.reminder.id}`;
+    expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(204);
+    expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(404);
   });
 });

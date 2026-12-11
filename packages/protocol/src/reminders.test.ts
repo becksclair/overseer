@@ -27,8 +27,11 @@ const oneShot = {
 };
 
 test("an older daemon's one-shot reminders and items still parse, as one-shots", () => {
-  expect(reminderListResponseSchema.parse({ reminders: [oneShot], items: [item] })).toEqual({
+  expect<unknown>(
+    reminderListResponseSchema.parse({ reminders: [oneShot], items: [item] }),
+  ).toEqual({
     reminders: [{ ...oneShot, kind: "once" }],
+    pausedReminders: [],
     items: [item],
   });
 });
@@ -50,7 +53,11 @@ test("keeps recurring definitions, run state and missed-slot counts", () => {
       reminders: [recurring, once],
       items: [coalesced, { ...item, missedSlots: 0 }],
     }),
-  ).toEqual({ reminders: [recurring, once], items: [coalesced, { ...item, missedSlots: 0 }] });
+  ).toEqual({
+    reminders: [recurring, once],
+    pausedReminders: [],
+    items: [coalesced, { ...item, missedSlots: 0 }],
+  });
   // A reminder this client cannot read (malformed, or a kind or policy from a newer daemon) is
   // left out, and the items alongside it still parse.
   for (const unreadable of [
@@ -62,10 +69,33 @@ test("keeps recurring definitions, run state and missed-slot counts", () => {
   ])
     expect<unknown>(
       reminderListResponseSchema.parse({ reminders: [unreadable, once], items: [item] }),
-    ).toEqual({ reminders: [once], items: [item] });
+    ).toEqual({ reminders: [once], pausedReminders: [], items: [item] });
   expect(() =>
     reminderListResponseSchema.parse({ reminders: [], items: [{ ...item, missedSlots: 1.5 }] }),
   ).toThrow();
+});
+
+test("keeps paused reminders apart, with a due time only on one-shots", () => {
+  const pausedAt = "2026-12-11T08:00:00.000Z";
+  const pausedOnce = { ...oneShot, kind: "once", revision: 2, runCount: 0, pausedAt };
+  const pausedDaily = {
+    ...oneShot,
+    dueAt: undefined,
+    kind: "recurring",
+    revision: 2,
+    runCount: 4,
+    cron: "0 9 * * *",
+    missedRunPolicy: "coalesce",
+    pausedAt,
+  };
+  delete pausedDaily.dueAt;
+  expect<unknown>(
+    reminderListResponseSchema.parse({
+      reminders: [],
+      pausedReminders: [pausedOnce, pausedDaily, { ...pausedOnce, dueAt: undefined }],
+      items: [item],
+    }),
+  ).toEqual({ reminders: [], pausedReminders: [pausedOnce, pausedDaily], items: [item] });
 });
 
 test("acknowledges an item by its lowercase ID only", () => {

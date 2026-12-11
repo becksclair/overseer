@@ -1430,9 +1430,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               >;
               if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
                 throw new Error("revision is required");
+              if (body.enabled !== undefined && typeof body.enabled !== "boolean")
+                throw new Error("enabled must be a boolean");
               return json({
                 reminder: reminders.update(reminderMatch[1], {
                   revision: body.revision,
+                  ...(body.enabled === undefined ? {} : { enabled: body.enabled }),
                   ...stringFields(body, ["title", "cron", "timezone", "missedRunPolicy"]),
                 }),
               });
