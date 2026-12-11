@@ -40,6 +40,11 @@ type ApprovalStatus =
   | "indeterminate";
 type ReceiptStatus = Exclude<ApprovalStatus, "pending" | "superseded" | "claimed">;
 type ApprovalReceipt = { duplicate: boolean; outcome: CommandOutcome };
+export type WatchRemovalDecision =
+  | { kind: "approval"; approvalId: string; outcome: ReceiptStatus | "expired" }
+  | { kind: "denied"; reason: string };
+
+const DECISION_POLL_MS = 100;
 
 type ApprovalRow = {
   approval_id: string;
@@ -277,6 +282,46 @@ export class DaemonToolApprovals {
       return execute.immediate();
     } catch {
       return this.reconcile(command, ruleWasPresent);
+    }
+  }
+
+  /**
+   * Wait for the owner's durable answer to a proposal. A decision recorded before the wait starts
+   * is reported at once; a run that ends or loses its owner stops waiting, and the scope checks in
+   * respond() keep anyone from answering for it afterwards.
+   */
+  async awaitDecision(
+    approvalId: string,
+    { signal, isCurrent }: { signal?: AbortSignal; isCurrent: () => boolean },
+  ): Promise<WatchRemovalDecision> {
+    const inactive = { kind: "denied", reason: "Tool binding is no longer active" } as const;
+    for (;;) {
+      // A run that ended or lost its owner gets no result; the owner's receipt stays on lookup.
+      if (signal?.aborted || !isCurrent()) return inactive;
+      const row = this.approval(approvalId);
+      if (!row || row.status === "superseded")
+        return { kind: "denied", reason: "Tool approval is stale or unavailable" };
+      if (row.status !== "pending" && row.status !== "claimed")
+        return { kind: "approval", approvalId, outcome: row.status };
+      const remaining = row.expires_at - this.now();
+      // respond() settles its claim synchronously, so a claim still held at expiry was left
+      // unsettled by a failed reconciliation. It is reported, never retried.
+      if (remaining <= 0)
+        return {
+          kind: "approval",
+          approvalId,
+          outcome: row.status === "pending" ? "expired" : "indeterminate",
+        };
+      const delay = Math.min(DECISION_POLL_MS, remaining);
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        signal?.addEventListener("abort", done, { once: true });
+      });
     }
   }
 

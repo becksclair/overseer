@@ -140,6 +140,81 @@ test("the read capability is real and the effect is denied, reviewed or revised 
   }
 });
 
+test("a proposed removal waits for the owner's durable decision and reports it", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    let now = Date.now();
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const add = (name: string) => broker.addRule({ name, action: "badge" });
+    const fast = add("Fast");
+    const slow = add("Slow");
+    const expiring = add("Expiring");
+    const cancelled = add("Cancelled");
+    const policy = new DaemonToolPolicy(ledger, { now: () => now });
+    const user = policy.bind("user", () => originalScope);
+    const propose = (rule: { id: string }) =>
+      approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id })).approvalId;
+    const live = { isCurrent: () => true };
+
+    // A decision recorded before anyone waits is still reported.
+    const first = propose(fast);
+    policy.respond(response(first, "fast-approve"), () => originalScope);
+    expect(await policy.awaitDecision(first, live)).toEqual({
+      kind: "approval",
+      approvalId: first,
+      outcome: "removed",
+    });
+
+    const second = propose(slow);
+    const waiting = policy.awaitDecision(second, live);
+    await Bun.sleep(30);
+    policy.respond(response(second, "slow-deny", "deny"), () => originalScope);
+    expect(await waiting).toEqual({ kind: "approval", approvalId: second, outcome: "denied" });
+
+    // Expiry ends the wait, and the owner can no longer approve.
+    const third = propose(expiring);
+    const expiry = policy.awaitDecision(third, live);
+    await Bun.sleep(30);
+    now += 3 * 60 * 1_000;
+    expect(await expiry).toEqual({ kind: "approval", approvalId: third, outcome: "expired" });
+    expect(() => policy.respond(response(third, "late-approve"), () => originalScope)).toThrow(
+      /expired/,
+    );
+
+    // A cancelled or replaced run stops waiting without an outcome.
+    now = Date.now();
+    const fourth = propose(cancelled);
+    const controller = new AbortController();
+    const aborted = policy.awaitDecision(fourth, { ...live, signal: controller.signal });
+    controller.abort();
+    expect(await aborted).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("no longer active"),
+    });
+    expect(await policy.awaitDecision(fourth, { isCurrent: () => false })).toMatchObject({
+      kind: "denied",
+    });
+    expect(broker.listRules()).toEqual([slow, expiring, cancelled]);
+
+    // A decided approval reaches only a run that is still current.
+    expect(await policy.awaitDecision(second, { isCurrent: () => false })).toMatchObject({
+      kind: "denied",
+    });
+
+    // A claim left unsettled ends the wait at expiry as uncertain, without retrying the effect.
+    ledger.database
+      .query("UPDATE daemon_tool_approvals SET status = 'claimed' WHERE approval_id = ?")
+      .run(fourth);
+    const stuck = policy.awaitDecision(fourth, live);
+    await Bun.sleep(30);
+    now += 3 * 60 * 1_000;
+    expect(await stuck).toEqual({ kind: "approval", approvalId: fourth, outcome: "indeterminate" });
+    expect(broker.listRules()).toEqual([slow, expiring, cancelled]);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("an approval is limited to the exact active owner, task, generation, connection and expiry", () => {
   const ledger = new Ledger(":memory:");
   try {
