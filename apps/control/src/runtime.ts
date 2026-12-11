@@ -1346,7 +1346,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * while its thread was resolved leaves the subscription with the task after it, and
    * canStillSend refuses to send for it.
    */
-  const operatorForSession = async (task: TaskDispatch): Promise<OperatorContract> => {
+  const subscribeForTask = async (task: TaskDispatch): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
     if (recovery?.sessionId === task.sessionId) await recoverOperator();
     const operator = await sessionThread(task.sessionId);
@@ -1356,6 +1356,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const events = await operator.events(abort.signal);
     await moveSubscription(operator, events, abort, () => isActive(task));
     return operator;
+  };
+
+  // A control reply can arrive while the initial prompt is still opening its event stream.
+  const subscriptionsOpening = new Map<string, Promise<OperatorContract>>();
+  const operatorForSession = (task: TaskDispatch): Promise<OperatorContract> => {
+    const opening = subscriptionsOpening.get(task.commandId);
+    if (opening) return opening;
+    const ready = subscribeForTask(task).finally(() => subscriptionsOpening.delete(task.commandId));
+    subscriptionsOpening.set(task.commandId, ready);
+    return ready;
   };
 
   /**
