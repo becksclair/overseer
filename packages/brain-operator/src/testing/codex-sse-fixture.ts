@@ -32,6 +32,7 @@ export function startCodexSseFixture() {
   let cancelled = 0;
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
+  let held: string | undefined;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -79,6 +80,8 @@ export function startCodexSseFixture() {
             ? callScript(id, call[1]!, call[2]!)
             : script(id, lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`);
       const pace = delayMs;
+      const hold = held === lastUserText;
+      const disconnected = Promise.withResolvers<void>();
       let sent = 0;
       const stream = new ReadableStream({
         async start(controller) {
@@ -86,6 +89,8 @@ export function startCodexSseFixture() {
             for (const event of events) {
               sent++;
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+              // Bounded, so a client that never disconnects still gets its whole answer.
+              if (hold && sent === 1) await Promise.race([disconnected.promise, Bun.sleep(10_000)]);
               if (pace) await Bun.sleep(pace);
             }
             controller.close();
@@ -96,6 +101,7 @@ export function startCodexSseFixture() {
         cancel() {
           // A client may drop the connection after the final event; only earlier is a cancel.
           if (sent < events.length) cancelled++;
+          disconnected.resolve();
         },
       });
       return new Response(stream, { headers: { "content-type": "text/event-stream" } });
@@ -116,6 +122,13 @@ export function startCodexSseFixture() {
     /** Answers every request with `status` and `body`, as a provider error would. */
     fail(status: number, body: string) {
       failure = { status, body };
+    },
+    /**
+     * Streams the first event of the answer to `text`, then holds the rest until the client
+     * disconnects, so an abort always lands before the final event.
+     */
+    holdUntilDisconnect(text: string) {
+      held = text;
     },
     /** Milliseconds between streamed events. */
     pace(ms: number) {
