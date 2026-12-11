@@ -2,7 +2,10 @@ import type { Database } from "bun:sqlite";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
 
-/** A reminder delivered this long after its due time while the daemon was running is overdue. */
+/**
+ * A slot delivered at least this late while the daemon was running is missed and overdue. Cron
+ * slots are at least a minute apart, so at most one slot is ever on time.
+ */
 export const REMINDER_OVERDUE_GRACE_MS = 60_000;
 const MAX_TITLE_LENGTH = 500;
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
@@ -18,6 +21,8 @@ export type MissedRunPolicy = (typeof MISSED_RUN_POLICIES)[number];
 
 export class ReminderNotFoundError extends Error {}
 export class ReminderConflictError extends Error {}
+/** The request ID created a reminder that was later cancelled; replaying it creates nothing. */
+export class ReminderGoneError extends Error {}
 
 export type ScheduledReminder = {
   id: string;
@@ -79,10 +84,11 @@ type RoutineRow = {
   revision: number;
   run_count: number;
   last_fired_at: number | null;
+  client_request_id: string | null;
 };
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
-  timezone, created_at, revision, run_count, last_fired_at`;
+  timezone, created_at, revision, run_count, last_fired_at, client_request_id`;
 
 type ItemRow = {
   run_id: string;
@@ -136,6 +142,13 @@ function validTitle(value: string): string {
   return title;
 }
 
+function validCron(value: string): string {
+  const cron = value.trim();
+  if (cron.split(/\s+/).length !== 5)
+    throw new Error("cron must have five fields: minute hour day month weekday");
+  return cron;
+}
+
 function validPolicy(value: string): MissedRunPolicy {
   if (!(MISSED_RUN_POLICIES as readonly string[]).includes(value))
     throw new Error(`missedRunPolicy must be one of ${MISSED_RUN_POLICIES.join(", ")}`);
@@ -180,31 +193,34 @@ function dueSlots(cron: string, timezone: string, first: number, now: number): D
   }
   if (next === undefined || next > now)
     return { first, last, previous, count, lowerBound: false, next };
-  // Too many to count: find the latest two slots by searching back from now in widening windows.
-  for (let window = 60_000; ; window *= 2) {
-    const from = Math.max(now - window, last);
-    let tail = nextSlot(cron, from, timezone)!;
-    let before: number | undefined;
-    for (
-      let steps = 0, after = nextSlot(cron, tail, timezone);
-      steps < MAX_COUNTED_SLOTS;
-      steps += 1
-    ) {
-      if (after === undefined || after > now) break;
-      before = tail;
-      tail = after;
-      after = nextSlot(cron, tail, timezone);
-    }
-    if (tail <= now && (before !== undefined || from === last))
-      return {
-        first,
-        last: tail,
-        previous: before ?? last,
-        count: MAX_COUNTED_SLOTS,
-        lowerBound: true,
-        next: nextSlot(cron, now, timezone),
-      };
+  // Too many to count: find the latest slot through `now` and the one before it by bisection.
+  const latest = latestSlotBefore(cron, timezone, last, now + 1);
+  return {
+    first,
+    last: latest,
+    previous: latestSlotBefore(cron, timezone, last, latest),
+    count: MAX_COUNTED_SLOTS,
+    lowerBound: true,
+    next: nextSlot(cron, now, timezone),
+  };
+}
+
+/**
+ * The latest slot after `floor` (itself a slot) and strictly before `bound`, or `floor` when there
+ * is none. The next slot after a time only moves forward as the time does, so the latest time
+ * whose next slot is still before `bound` is found by bisection.
+ */
+function latestSlotBefore(cron: string, timezone: string, floor: number, bound: number): number {
+  const before = (time: number) => (nextSlot(cron, time, timezone) ?? Infinity) < bound;
+  if (!before(floor)) return floor;
+  let low = floor;
+  let high = bound;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (before(middle)) low = middle;
+    else high = middle;
   }
+  return nextSlot(cron, low, timezone)!;
 }
 
 function validTimezone(timezone: string): string {
@@ -351,6 +367,11 @@ export class ReminderStore {
           ALTER TABLE routine_runs_v36 RENAME TO routine_runs;
           ALTER TABLE reminder_items_v36 RENAME TO reminder_items;
           CREATE INDEX routines_next_due ON routines(next_due_at) WHERE next_due_at IS NOT NULL;
+          CREATE TABLE IF NOT EXISTS reminder_request_tombstones (
+            client_request_id TEXT PRIMARY KEY,
+            routine_id TEXT NOT NULL,
+            cancelled_at INTEGER NOT NULL
+          ) STRICT;
           PRAGMA user_version = 36;
         `);
         if (this.#database.query("PRAGMA foreign_key_check").all().length > 0)
@@ -382,7 +403,7 @@ export class ReminderStore {
           : NaN;
     if (runAt !== undefined && !Number.isFinite(runAt))
       throw new Error("dueAt must be an ISO 8601 time with Z or a UTC offset");
-    const cron = input.cron?.trim();
+    const cron = input.cron === undefined ? undefined : validCron(input.cron);
     const policy = cron === undefined ? null : validPolicy(input.missedRunPolicy ?? "coalesce");
     const timezone = validTimezone(
       input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -398,6 +419,12 @@ export class ReminderStore {
           )
           .get(clientRequestId);
         if (existing) return { reminder: scheduledReminder(existing), created: false };
+        if (
+          this.#database
+            .query("SELECT 1 FROM reminder_request_tombstones WHERE client_request_id = ?")
+            .get(clientRequestId)
+        )
+          throw new ReminderGoneError("The reminder this request created was cancelled");
       }
       let nextDueAt: number;
       if (runAt !== undefined) {
@@ -446,7 +473,7 @@ export class ReminderStore {
         throw new Error("cron and missedRunPolicy apply only to recurring reminders");
       const title = patch.title === undefined ? row.title : validTitle(patch.title);
       const timezone = patch.timezone === undefined ? row.timezone : validTimezone(patch.timezone);
-      const cron = patch.cron?.trim() ?? row.cron;
+      const cron = patch.cron === undefined ? row.cron : validCron(patch.cron);
       const policy =
         patch.missedRunPolicy === undefined
           ? row.missed_run_policy
@@ -470,24 +497,27 @@ export class ReminderStore {
 
   /**
    * Cancels a one-shot reminder that has not fired, or stops a recurring one. Items a recurring
-   * reminder already delivered stay readable and acknowledgeable; its request ID is released.
+   * reminder already delivered stay readable and acknowledgeable. A cancelled reminder's request
+   * ID is remembered so a replay of its create cannot bring it back.
    */
-  cancel(id: string): boolean {
-    return this.#transaction(
-      () =>
+  cancel(id: string, now: number): boolean {
+    return this.#transaction(() => {
+      const row = this.#routine(id);
+      if (!row || row.next_due_at === null) return false;
+      if (row.client_request_id !== null)
+        this.#database
+          .query("INSERT INTO reminder_request_tombstones VALUES (?, ?, ?)")
+          .run(row.client_request_id, id, now);
+      if (row.kind === "once")
+        this.#database.query("DELETE FROM routines WHERE routine_id = ?").run(id);
+      else
         this.#database
           .query(
-            "DELETE FROM routines WHERE routine_id = ? AND kind = 'once' AND next_due_at IS NOT NULL",
+            "UPDATE routines SET next_due_at = NULL, client_request_id = NULL WHERE routine_id = ?",
           )
-          .run(id).changes +
-          this.#database
-            .query(
-              `UPDATE routines SET next_due_at = NULL, client_request_id = NULL
-                WHERE routine_id = ? AND kind = 'recurring' AND next_due_at IS NOT NULL`,
-            )
-            .run(id).changes >
-        0,
-    );
+          .run(id);
+      return true;
+    });
   }
 
   scheduled(): ScheduledReminder[] {
@@ -540,7 +570,7 @@ export class ReminderStore {
    * the reminder's missed-run policy; a slot that is on time always fires once.
    */
   fireDue(now: number, runningSince: number): ReminderItem[] {
-    const missed = (slot: number) => slot < runningSince || now - slot > REMINDER_OVERDUE_GRACE_MS;
+    const missed = (slot: number) => slot < runningSince || now - slot >= REMINDER_OVERDUE_GRACE_MS;
     return this.#transaction(() => {
       const due = this.#database
         .query<RoutineRow, [number]>(
@@ -613,14 +643,9 @@ export class ReminderStore {
           continue;
         }
         const slots = dueSlots(row.cron!, row.timezone, row.next_due_at!, now);
-        // A spent schedule releases its request ID so a retry can create a new reminder.
         this.#database
-          .query(
-            `UPDATE routines SET next_due_at = ?,
-               client_request_id = CASE WHEN ? IS NULL THEN NULL ELSE client_request_id END
-             WHERE routine_id = ?`,
-          )
-          .run(slots.next ?? null, slots.next ?? null, row.routine_id);
+          .query("UPDATE routines SET next_due_at = ? WHERE routine_id = ?")
+          .run(slots.next ?? null, row.routine_id);
         const onTime = missed(slots.last) ? undefined : slots.last;
         const missedCount = slots.count - (onTime === undefined ? 0 : 1);
         if (missedCount > 0) {
@@ -701,7 +726,7 @@ export class ReminderClock {
   }
 
   cancel(id: string): boolean {
-    const cancelled = this.#store.cancel(id);
+    const cancelled = this.#store.cancel(id, this.#now());
     this.#tick(true);
     return cancelled;
   }
