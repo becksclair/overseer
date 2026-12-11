@@ -330,7 +330,6 @@ export class ReminderStore {
     });
   }
 
-  /** Schema 36: recurring routines, ranged runs, and items that keep what they showed. */
   /** Schema 40: a paused reminder keeps its definition and history but has no next due time. */
   migratePause(): void {
     this.#transaction(() => {
@@ -343,6 +342,7 @@ export class ReminderStore {
     });
   }
 
+  /** Schema 36: recurring routines, ranged runs, and items that keep what they showed. */
   migrateRecurring(): void {
     const applied = this.#database
       .query<{ name: string }, []>("PRAGMA table_info(routines)")
@@ -858,8 +858,15 @@ export class ReminderClock {
     return result;
   }
 
+  /**
+   * Settles anything already due first, so a pause or a new schedule cannot swallow a slot the
+   * timer has not reached yet (up to a wake check late after sleep). A one-shot that fires here is
+   * spent, and the edit then finds nothing to change.
+   */
   update(id: string, patch: ReminderUpdate): ReminderDefinition {
-    const reminder = this.#store.update(id, patch, this.#now());
+    const now = this.#now();
+    if (this.#running) this.#settle(now);
+    const reminder = this.#store.update(id, patch, now);
     this.#tick(true);
     return reminder;
   }
@@ -888,6 +895,13 @@ export class ReminderClock {
     };
   }
 
+  #settle(now: number): void {
+    const fired = this.#store.fireDue(now, this.#startedAt);
+    this.#nextDueAt = this.#store.nextDueAt();
+    this.#hintReadAt = now;
+    if (fired.length > 0) this.#onFired?.(fired);
+  }
+
   #tick(readHint: boolean): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
@@ -899,10 +913,7 @@ export class ReminderClock {
         now - this.#hintReadAt >= DUE_HINT_BACKSTOP_MS ||
         (this.#nextDueAt !== undefined && this.#nextDueAt <= now)
       ) {
-        const fired = this.#store.fireDue(now, this.#startedAt);
-        this.#nextDueAt = this.#store.nextDueAt();
-        this.#hintReadAt = now;
-        if (fired.length > 0) this.#onFired?.(fired);
+        this.#settle(now);
       }
     } catch (error) {
       this.#onError?.(error);
