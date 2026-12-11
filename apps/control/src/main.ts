@@ -21,6 +21,7 @@ import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import type { QuietPrepBrain } from "./quiet-prep.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
@@ -31,11 +32,17 @@ import {
   brainFromEnvironment,
   OperatorDrivers,
   operatorDriverFromEnvironment,
+  ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
-import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import {
+  BRAIN_PROVIDER,
+  OLLAMA_CLOUD_PROVIDER,
+  type OllamaCloudChildManager,
+  ollamaCloudCatalog,
+} from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
@@ -227,11 +234,22 @@ async function startDaemon(
     ledger.routineTranscripts.transcripts,
   );
   // Unset keeps every lane as it was; a file that names what the brain cannot run stops startup.
-  const subagents = await subagentsConfigFromEnvironment(process.env, () =>
-    brain.manager.catalog(),
-  ).catch((error: unknown) => {
+  const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
+    providers: [...(await brain.manager.catalog()).providers, ...ollamaCloudCatalog().providers],
+  })).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
+  // An Ollama Cloud tandem gets its own manager and key; any other keeps the brain's.
+  let quietPrepBrain: QuietPrepBrain = brain.manager;
+  let ollama: OllamaCloudChildManager | undefined;
+  if (subagents?.quietPrep.model.instanceId === OLLAMA_CLOUD_PROVIDER) {
+    try {
+      quietPrepBrain = ollama = ollamaCloudFromEnvironment(process.env);
+    } catch (error) {
+      throw new StartupError(errorMessage(error), { cause: error });
+    }
+    console.log("quietPrep sends conversation excerpts to Ollama Cloud (ollama.com)");
+  }
   // Scheduled learning reviews run on the brain, but only for a routine created with the learning
   // executor; none is created here.
   const routineOwner = currentOwner();
@@ -410,7 +428,7 @@ async function startDaemon(
     brainCredentialsConfigured: Boolean(process.env.OVERSEER_BRAIN_CREDENTIALS),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    ...(subagents && { quietPrep: { brain: brain.manager, model: subagents.quietPrep.model } }),
+    ...(subagents && { quietPrep: { brain: quietPrepBrain, model: subagents.quietPrep.model } }),
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE
       ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }
@@ -465,7 +483,12 @@ async function startDaemon(
       try {
         await runtime.close();
       } finally {
-        ledger.close();
+        try {
+          // The quiet lane only starts discarding its child; wait for it to settle.
+          await ollama?.close();
+        } finally {
+          ledger.close();
+        }
       }
     }
   };

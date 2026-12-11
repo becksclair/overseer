@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ollamaCloudCatalog } from "@overseer/brain-operator";
 import type { OperatorCatalog } from "@overseer/operator-contract";
 import {
   parseSubagentsConfig,
@@ -63,7 +64,12 @@ describe("subagents config", () => {
       valid.replace('effort = "low"', 'effort = "low"\nfallbackTandem = "other"'),
       "invalid",
     ],
-    ["another provider", valid.replace('"openai-codex"', '"ollama-cloud"'), "invalid"],
+    ["an unknown provider", valid.replace('"openai-codex"', '"anthropic"'), "invalid"],
+    [
+      "Ollama Cloud when the route is not offered",
+      valid.replace('"openai-codex"', '"ollama-cloud"'),
+      "unknown model",
+    ],
     ["another subagent type", `${valid}\n[subagents.executor]\ntandem = "quiet-fast"\n`, "invalid"],
     [
       "a second tandem, even one never selected",
@@ -90,6 +96,25 @@ describe("subagents config", () => {
     ["text that is not TOML", "version = = 1", "not valid TOML"],
   ])("refuses %s", (_case, text, message) => {
     expect(() => parseSubagentsConfig(text, catalog)).toThrow(message);
+  });
+
+  test("the static tandem may run on Ollama Cloud, on a model and effort it offers", () => {
+    const withOllama = { providers: [...catalog.providers, ...ollamaCloudCatalog().providers] };
+    const ollama = valid
+      .replace('"openai-codex"', '"ollama-cloud"')
+      .replace("fixture-reasoner", "gpt-oss:120b");
+    expect(parseSubagentsConfig(ollama, withOllama).quietPrep.model).toEqual({
+      instanceId: "ollama-cloud",
+      model: "gpt-oss:120b",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    });
+    // Only the model this route runs; a brain model does not carry over to it.
+    expect(() =>
+      parseSubagentsConfig(ollama.replace("gpt-oss:120b", "glm-5.3"), withOllama),
+    ).toThrow("unknown model glm-5.3");
+    expect(() =>
+      parseSubagentsConfig(ollama.replace("gpt-oss:120b", "fixture-reasoner"), withOllama),
+    ).toThrow("unknown model fixture-reasoner");
   });
 
   test("unset configures nothing, and an unreadable path stops startup", async () => {

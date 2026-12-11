@@ -4,6 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
+import {
+  fixtureOllamaCredentials,
+  startCompletionsFixture,
+} from "./testing/completions-fixture.ts";
 
 // The flags scripts/build-mac-app.ts compiles overseerd with.
 const COMPILE_FLAGS = [
@@ -80,6 +84,78 @@ test(
         await Bun.sleep(10);
       expect(fixture.cancelled).toBe(1);
       expect(exitedAt! - settledAt!).toBeLessThan(EXIT_DEADLINE_MS);
+    } finally {
+      fixture.stop();
+    }
+  },
+  { timeout: 60_000 },
+);
+
+test(
+  "the compiled Ollama Cloud child sends its model, effort and own key, and nothing without it",
+  async () => {
+    const binary = join(work, "ollama-smoke");
+    const compiled = Bun.spawnSync([
+      process.execPath,
+      ...COMPILE_FLAGS,
+      "--outfile",
+      binary,
+      join(import.meta.dir, "testing/ollama-compiled-smoke.ts"),
+    ]);
+    expect(compiled.stderr.toString()).not.toContain("error:");
+    expect(compiled.exitCode).toBe(0);
+
+    const fixture = startCompletionsFixture();
+    const runBinary = async (env: Record<string, string>) => {
+      const child = Bun.spawn([binary], {
+        cwd: work,
+        env: { PATH: "/usr/bin:/bin", HOME: work, OLLAMA_BASE_URL: fixture.baseUrl, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      const [stdout, stderr, status] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      clearTimeout(killer);
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+      return JSON.parse(
+        stdout
+          .split("\n")
+          .find((l) => l.startsWith("RESULT "))!
+          .slice(7),
+      );
+    };
+    try {
+      // An ambient key is never used: without its own file the child is refused unsent.
+      expect(await runBinary({ OLLAMA_API_KEY: "ambient", OLLAMA_EFFORT: "low" })).toEqual({
+        probe: "credential-missing",
+        dispatched: "rejected",
+        texts: [],
+      });
+      expect(fixture.requests).toHaveLength(0);
+
+      const credentials = await fixtureOllamaCredentials();
+      for (const effort of ["low", "high"]) {
+        expect(await runBinary({ OLLAMA_CREDENTIALS: credentials, OLLAMA_EFFORT: effort })).toEqual(
+          {
+            probe: "available",
+            dispatched: "accepted",
+            texts: ["Echo: compiled hello"],
+            terminal: "completed",
+          },
+        );
+        expect(fixture.requests.at(-1)).toMatchObject({
+          model: "gpt-oss:120b",
+          reasoningEffort: effort,
+          authorization: "Bearer fixture-ollama-key",
+          tools: 0,
+        });
+      }
+      expect(fixture.requests).toHaveLength(2);
     } finally {
       fixture.stop();
     }

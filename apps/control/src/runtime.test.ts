@@ -48,7 +48,16 @@ import {
   type QuietPrepPicker,
 } from "./quiet-prep.ts";
 import { quietPrepCandidates } from "./subagents-config.ts";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import {
+  BRAIN_PROVIDER,
+  BrainOperatorManager,
+  OLLAMA_CLOUD_PROVIDER,
+  OllamaCloudChildManager,
+} from "@overseer/brain-operator";
+import {
+  fixtureOllamaCredentials,
+  startCompletionsFixture,
+} from "@overseer/brain-operator/testing/completions";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -12165,6 +12174,12 @@ const CONVERSATION = [
   "Her: Dinner at Casa Lumbre at 8.",
 ].join("\n");
 
+const OLLAMA_QUIET_MODEL = {
+  instanceId: OLLAMA_CLOUD_PROVIDER,
+  model: "gpt-oss:120b",
+  options: [{ id: "reasoningEffort", value: "low" }],
+};
+
 /** An OpenAI call whose prepare_context runs the opt-in quietPrep child on a fixture brain. */
 async function quietPrepCall(
   options: {
@@ -12173,9 +12188,18 @@ async function quietPrepCall(
     expiring?: boolean;
     /** Adaptive selection between quiet-fast (the static tandem) and quiet-deep. */
     pick?: QuietPrepPicker;
+    /** Runs the child on Ollama Cloud, with or without its own key; the brain keeps its own. */
+    ollama?: { withKey: boolean };
   } = {},
 ) {
   const fixture = startCodexSseFixture();
+  const completions = startCompletionsFixture();
+  const ollama =
+    options.ollama &&
+    new OllamaCloudChildManager({
+      ...(options.ollama.withKey && { credentialsFile: await fixtureOllamaCredentials() }),
+      baseUrl: completions.baseUrl,
+    });
   const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
   if (options.expiring) {
     const stored = JSON.parse(await Bun.file(credentialsFile).text());
@@ -12233,7 +12257,9 @@ async function quietPrepCall(
           },
         },
       }
-    : { brain, model: QUIET_MODEL };
+    : ollama
+      ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
+      : { brain, model: QUIET_MODEL };
   const runtime = await createOperatorRuntime({
     operators: manager,
     openAiRealtime,
@@ -12284,10 +12310,13 @@ async function quietPrepCall(
     inbox.socket.close();
     await runtime.close();
     await brain.close();
+    await ollama?.close();
     fixture.stop();
+    completions.stop();
   };
   return {
     fixture,
+    completions,
     picks,
     children,
     manager,
@@ -12511,6 +12540,73 @@ describe("the opt-in quietPrep child", () => {
       await Bun.sleep(100);
       expect(call.fixture.requests).toEqual([]);
       expect(call.manager.created).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+describe("a quietPrep child on Ollama Cloud", () => {
+  test("prepare_context sends only the fenced excerpt to Ollama Cloud, with its own key and the chosen effort", async () => {
+    const call = await quietPrepCall({ ollama: { withKey: true } });
+    call.completions.answer((text) =>
+      text.includes("<conversation_excerpt_")
+        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        : undefined,
+    );
+    try {
+      await call.prepare();
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      );
+      expect(call.completions.requests).toHaveLength(1);
+      const [request] = call.completions.requests;
+      expect(request).toMatchObject({
+        model: "gpt-oss:120b",
+        reasoningEffort: "low",
+        authorization: "Bearer fixture-ollama-key",
+        tools: 0,
+        roles: ["system", "user"],
+      });
+      expect(request!.systemText).toContain(QUIET_PREP_SYSTEM_PROMPT.split("\n")[0]!);
+      expect(request!.systemText).not.toContain("Foreground brain prompt.");
+      expect(request!.lastUserText).toContain(CONVERSATION);
+      // Neither the brain's provider nor T3 was asked.
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.manager.created).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("without its own key nothing is sent to any provider, even with the brain's credential", async () => {
+    const call = await quietPrepCall({ ollama: { withKey: false } });
+    try {
+      await call.prepare();
+      await Bun.sleep(100);
+      expect(call.completions.requests).toEqual([]);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.manager.created).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a hang-up while the child streams aborts it and adds nothing", async () => {
+    const call = await quietPrepCall({ ollama: { withKey: true } });
+    call.completions.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.completions.pace(100);
+    try {
+      const started = call.completions.nextRequest();
+      await call.prepare();
+      await started;
+      call.release();
+      await until(() => call.completions.cancelled === 1);
+      await Bun.sleep(100);
+      expect(call.completions.completed).toBe(0);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
     } finally {
       await call.close();

@@ -1,7 +1,11 @@
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   BRAIN_PROVIDER,
   BrainOperatorManager,
   type BrainTranscripts,
+  OllamaCloudChildManager,
+  ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import {
@@ -68,6 +72,40 @@ export function brainFromEnvironment(
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
+}
+
+/**
+ * The Ollama Cloud manager for a `quietPrep` tandem that names it. Built only then: an unset or
+ * Codex tandem constructs no Ollama provider. Its key comes only from `OVERSEER_OLLAMA_CREDENTIALS`,
+ * which must not be the brain's credential file under any name; without it every child is refused
+ * as unavailable and nothing is sent. It has no endpoint override.
+ */
+export function ollamaCloudFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+): OllamaCloudChildManager {
+  const ambient = ollamaCloudAmbientSettings(environment);
+  if (ambient.length > 0) {
+    throw new Error(
+      `The Ollama Cloud quietPrep route cannot run while ${ambient.join(", ")} is set, since it would change or log what is sent`,
+    );
+  }
+  const credentialsFile = environment.OVERSEER_OLLAMA_CREDENTIALS || undefined;
+  const brainFile = environment.OVERSEER_BRAIN_CREDENTIALS || undefined;
+  if (credentialsFile && brainFile && sameFile(credentialsFile, brainFile)) {
+    throw new Error("OVERSEER_OLLAMA_CREDENTIALS must not be the brain's credential file");
+  }
+  return new OllamaCloudChildManager(
+    credentialsFile
+      ? { credentialsFile, ...(brainFile && { excludedCredentialFiles: [brainFile] }) }
+      : {},
+  );
+}
+
+/** The same path, or two names for one file. */
+function sameFile(a: string, b: string): boolean {
+  if (resolve(a) === resolve(b)) return true;
+  const [left, right] = [a, b].map((path) => statSync(path, { throwIfNoEntry: false }));
+  return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
 }
 
 export function driverOf(target: Pick<OperatorTarget, "projectId">): OperatorDriver {

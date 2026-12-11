@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { link, mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import {
   type OperatorContract,
@@ -7,12 +10,14 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
+import { fixtureOllamaCredentials } from "@overseer/brain-operator/testing/completions";
 import {
   BRAIN_PROJECT_ID,
   brainFromEnvironment,
   DEFAULT_BRAIN_MODEL,
   driverOf,
   type GenerationDriver,
+  ollamaCloudFromEnvironment,
   OperatorDrivers,
   operatorDriverFromEnvironment,
 } from "./operator-drivers.ts";
@@ -184,5 +189,49 @@ describe("operator drivers", () => {
       expect(() => operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: value })).toThrow(
         "OVERSEER_OPERATOR_DRIVER must be t3 or brain",
       );
+  });
+});
+
+describe("the Ollama Cloud quietPrep route", () => {
+  test("uses only its own key file, and refuses the brain's under any name", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "overseer-ollama-env-"));
+    try {
+      const brainFile = await fixtureCredentials();
+      const ollama = await fixtureOllamaCredentials();
+      const both = { OVERSEER_BRAIN_CREDENTIALS: brainFile, OVERSEER_OLLAMA_CREDENTIALS: ollama };
+      const manager = ollamaCloudFromEnvironment(both);
+      await manager.probe();
+      await manager.close();
+
+      // Unset: a manager that refuses every child, never the brain's credential.
+      const unset = ollamaCloudFromEnvironment({ OVERSEER_BRAIN_CREDENTIALS: brainFile });
+      await expect(unset.probe()).rejects.toMatchObject({ reason: "credential-missing" });
+      await unset.close();
+
+      // A setting the SDK or Bun would apply to the request stops startup, naming only the setting.
+      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).toThrow(
+        /cannot run while OPENAI_LOG is set/,
+      );
+      expect(() => ollamaCloudFromEnvironment({ ...both, OPENAI_LOG: "debug-secret" })).not.toThrow(
+        /debug-secret/,
+      );
+
+      const symlinked = join(dir, "symlinked.json");
+      await symlink(brainFile, symlinked);
+      const hardLinked = join(dir, "hard-linked.json");
+      await link(brainFile, hardLinked);
+      for (const alias of [
+        brainFile,
+        `${brainFile}/../${brainFile.split("/").at(-1)}`,
+        symlinked,
+        hardLinked,
+      ]) {
+        expect(() =>
+          ollamaCloudFromEnvironment({ ...both, OVERSEER_OLLAMA_CREDENTIALS: alias }),
+        ).toThrow("must not be the brain's credential file");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
