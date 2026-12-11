@@ -1,4 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
@@ -23,34 +23,48 @@ const noteInput = z.strictObject({
 const stale = { kind: "denied", reason: "Tool binding is no longer active" } as const;
 const unavailable = { kind: "unavailable", reason: "The Obsidian note could not be read" } as const;
 
-type DirectoryIdentity = ReturnType<ContainedDirectory["identity"]>;
-
 class ObsidianRead {
-  #available = true;
+  #directory: ContainedDirectory | undefined;
 
   constructor(
+    private readonly configuredRoot: string,
     private readonly root: string,
-    private readonly identity: DirectoryIdentity,
+    directory: ContainedDirectory,
     private readonly onUnavailable: () => void,
-  ) {}
+  ) {
+    this.#directory = directory;
+  }
 
-  #openRoot() {
-    if (!this.#available) return;
-    let directory: ContainedDirectory | undefined;
+  async #rootIsCurrent() {
+    const pinned = this.#directory;
+    if (!pinned) return false;
     try {
-      directory = new ContainedDirectory(this.root);
-      const { dev, ino } = directory.identity();
-      if (dev === this.identity.dev && ino === this.identity.ino) return directory;
+      const currentPath = await realpath(this.configuredRoot);
+      if (this.#directory !== pinned) return false;
+      if (currentPath === this.root) {
+        using current = new ContainedDirectory(currentPath);
+        const { dev, ino } = current.identity();
+        const original = pinned.identity();
+        if (dev === original.dev && ino === original.ino) return true;
+      }
     } catch {
       // The configured capability stays disabled until restart if the root changes.
     }
+    if (this.#directory === pinned) {
+      this[Symbol.dispose]();
+      this.onUnavailable();
+    }
+    return false;
+  }
+
+  [Symbol.dispose]() {
+    const directory = this.#directory;
+    this.#directory = undefined;
     directory?.[Symbol.dispose]();
-    this.#available = false;
-    this.onUnavailable();
   }
 
   bind(isCurrent: () => boolean): OperatorToolBinding | undefined {
-    if (!this.#available) return;
+    if (!this.#directory) return;
     return {
       tools: [
         {
@@ -68,11 +82,11 @@ class ObsidianRead {
           return { kind: "denied", reason: "Invalid Obsidian read request" };
 
         try {
-          using directory = this.#openRoot();
-          if (!directory) return unavailable;
-          await using file = await directory.openFile(input.data.path);
+          if (!(await this.#rootIsCurrent()) || !this.#directory) return unavailable;
+          if (!current()) return stale;
+          await using file = await this.#directory.openFile(input.data.path);
           const before = await file.stat();
-          if (before.size > MAX_NOTE_BYTES) return unavailable;
+          if (before.nlink !== 1 || before.size > MAX_NOTE_BYTES) return unavailable;
 
           const bytes = Buffer.alloc(before.size);
           let offset = 0;
@@ -84,14 +98,15 @@ class ObsidianRead {
           }
           const after = await file.stat();
           if (
+            after.nlink !== 1 ||
             after.size !== before.size ||
             after.mtimeMs !== before.mtimeMs ||
             after.ctimeMs !== before.ctimeMs
           )
             return unavailable;
           if (!current()) return stale;
-          using verified = this.#openRoot();
-          if (!verified) return unavailable;
+          if (!(await this.#rootIsCurrent()) || !this.#directory) return unavailable;
+          if (!current()) return stale;
 
           const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
           return { kind: "untrusted", source: "obsidian", data: { path: input.data.path, text } };
@@ -108,10 +123,8 @@ export async function configureObsidianRead(root: string | undefined, onUnavaila
   try {
     if (!isAbsolute(root)) throw new Error("An absolute directory is required");
     const resolved = await realpath(root);
-    const identity = await stat(resolved, { bigint: true });
-    if (!identity.isDirectory()) throw new Error("An Obsidian directory is required");
-    const { dev, ino } = identity;
-    return new ObsidianRead(resolved, { dev, ino }, onUnavailable);
+    const directory = new ContainedDirectory(resolved);
+    return new ObsidianRead(root, resolved, directory, onUnavailable);
   } catch {
     onUnavailable();
   }

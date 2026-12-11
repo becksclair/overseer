@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   linkSync,
   mkdirSync,
@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { ContainedDirectory } from "./contained-directory.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -52,7 +53,7 @@ test("the Obsidian read is explicitly configured and returns an exact note as un
   expect(await configureObsidianRead(join(local.root, notePath), onUnavailable)).toBeUndefined();
   expect(diagnostics).toBe(3);
 
-  const obsidian = await configureObsidianRead(local.root, onUnavailable);
+  using obsidian = await configureObsidianRead(local.root, onUnavailable);
   const binding = obsidian!.bind(() => true)!;
   expect(binding.tools.map(({ name }) => name)).toEqual([obsidianReadNoteToolName]);
   expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toEqual({
@@ -82,7 +83,8 @@ test("rejects path expansions, links, non-regular files and invalid or oversized
   symlinkSync(local.home, join(local.root, "Linked folder"));
   linkSync(outside, join(local.root, "Hard link.md"));
 
-  const binding = (await configureObsidianRead(local.root, () => {}))!.bind(() => true)!;
+  using obsidian = await configureObsidianRead(local.root, () => {});
+  const binding = obsidian!.bind(() => true)!;
   for (const path of [
     outside,
     "../Outside.md",
@@ -128,8 +130,8 @@ test("a revoked read returns no note and a changed vault directory disables the 
   using local = fixture();
   local.put(notePath, noteText);
   let diagnostics = 0;
-  const obsidian = (await configureObsidianRead(local.root, () => diagnostics++))!;
-  const binding = obsidian.bind(() => true)!;
+  using obsidian = await configureObsidianRead(local.root, () => diagnostics++);
+  const binding = obsidian!.bind(() => true)!;
   const controller = new AbortController();
   const cancelled = binding.invoke(
     obsidianReadNoteToolName,
@@ -140,11 +142,11 @@ test("a revoked read returns no note and a changed vault directory disables the 
   expect(await cancelled).toMatchObject({ kind: "denied" });
 
   let checks = 0;
-  const revoked = obsidian.bind(() => ++checks < 3)!;
+  const revoked = obsidian!.bind(() => ++checks < 5)!;
   expect(await revoked.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
     kind: "denied",
   });
-  expect(checks).toBe(3);
+  expect(checks).toBe(5);
 
   const moved = join(local.home, "moved");
   renameSync(local.root, moved);
@@ -152,17 +154,60 @@ test("a revoked read returns no note and a changed vault directory disables the 
   expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
     kind: "unavailable",
   });
-  expect(obsidian.bind(() => true)).toBeUndefined();
+  expect(obsidian!.bind(() => true)).toBeUndefined();
   rmSync(local.root, { recursive: true });
   renameSync(moved, local.root);
-  expect(obsidian.bind(() => true)).toBeUndefined();
+  expect(obsidian!.bind(() => true)).toBeUndefined();
   expect(diagnostics).toBe(1);
+});
+
+test("a retargeted vault alias disables the reader even if the original directory still exists", async () => {
+  using local = fixture();
+  local.put(notePath, noteText);
+  const alias = join(local.home, "selected");
+  const unrelated = join(local.home, "other");
+  mkdirSync(unrelated);
+  symlinkSync(local.root, alias);
+  let diagnostics = 0;
+  using obsidian = await configureObsidianRead(alias, () => diagnostics++);
+  const binding = obsidian!.bind(() => true)!;
+  rmSync(alias);
+  symlinkSync(unrelated, alias);
+  expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
+    kind: "unavailable",
+  });
+  expect(obsidian!.bind(() => true)).toBeUndefined();
+  expect(diagnostics).toBe(1);
+});
+
+test("a note that gains a second link after descriptor verification is withheld", async () => {
+  using local = fixture();
+  const original = local.put(notePath, noteText);
+  using obsidian = await configureObsidianRead(local.root, () => {});
+  const binding = obsidian!.bind(() => true)!;
+  const openFile = ContainedDirectory.prototype.openFile;
+  const opened = spyOn(ContainedDirectory.prototype, "openFile").mockImplementation(async function (
+    this: ContainedDirectory,
+    path,
+  ) {
+    const file = await openFile.call(this, path);
+    linkSync(original, join(local.home, "duplicate.md"));
+    return file;
+  });
+  try {
+    expect(await binding.invoke(obsidianReadNoteToolName, { path: notePath }, call)).toMatchObject({
+      kind: "unavailable",
+    });
+    expect(opened).toHaveBeenCalledTimes(1);
+  } finally {
+    opened.mockRestore();
+  }
 });
 
 test("Control offers note reads only to the admitted admin desktop brain run", async () => {
   using local = fixture();
   local.put(notePath, noteText);
-  const reader = (await configureObsidianRead(local.root, () => {}))!;
+  using reader = await configureObsidianRead(local.root, () => {});
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const deviceId = crypto.randomUUID();
@@ -197,7 +242,7 @@ test("Control offers note reads only to the admitted admin desktop brain run", a
       enabled
         ? {
             bind(isCurrent) {
-              const binding = reader.bind(isCurrent);
+              const binding = reader!.bind(isCurrent);
               if (!binding) return;
               return {
                 ...binding,
