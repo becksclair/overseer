@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { createControlService } from "./service.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -183,24 +188,29 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
     expect(onCallEvent.status).toBe(201);
     expect(nudges).toHaveLength(1);
     expect(nudges[0]?.content).toContain("Swift compile error");
+    const afterNudge = await fetch(`${base}/v1/watch-rules`);
+    expect(await afterNudge.json()).toMatchObject({ unread: [] });
 
     // 4. Default unmatched event flows silently to the call, keyed by what it is about.
-    const t3Res = await fetch(`${base}/v1/watch-events`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        eventId: "t3-done-1",
-        source: "t3",
-        subjectId: "thread-9",
-        kind: "completed",
-        title: "Release build",
-        summary: "Completed cleanly",
-      }),
-    });
-    expect(t3Res.status).toBe(201);
-    expect(watches).toHaveLength(1);
-    expect(watches[0]?.key).toBe("t3:thread-9");
-    expect(watches[0]?.brief).toContain("Completed cleanly");
+    const postQuietWatch = (eventId: string, kind: string, summary: string) =>
+      fetch(`${base}/v1/watch-events`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          eventId,
+          source: "t3",
+          subjectId: "thread-9",
+          kind,
+          title: "Release build",
+          summary,
+        }),
+      });
+    expect((await postQuietWatch("t3-running-1", "running", "Build started")).status).toBe(201);
+    expect((await postQuietWatch("t3-done-1", "completed", "Completed cleanly")).status).toBe(201);
+    const replay = await postQuietWatch("t3-running-1", "running", "Build started");
+    expect(await replay.json()).toEqual({ duplicate: true });
+    expect(watches.map(({ key }) => key)).toEqual(["t3:thread-9", "t3:thread-9"]);
+    expect(watches.at(-1)?.brief).toContain("Completed cleanly");
 
     // An untitled event about nothing named is keyed by its kind, not by an empty title.
     const untitled = await fetch(`${base}/v1/watch-events`, {
@@ -216,6 +226,81 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
     });
     expect(untitled.status).toBe(201);
     expect(watches.at(-1)?.key).toBe("build:cache_warmed");
+  });
+
+  test("upgrades the prior ledger and shares watch state across runtime and standalone restarts", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-watch-api-"));
+    cleanups.push(() => rmSync(root, { force: true, recursive: true }));
+    const ledgerPath = join(root, "overseer.sqlite");
+    const prior = new Ledger(ledgerPath);
+    const defaults = prior.defaultSettings();
+    const saved = prior.updateDefaultSettings(defaults.revision, defaults.settings);
+    prior.database.exec(
+      "DROP TABLE watch_events; DROP TABLE watch_rules; PRAGMA user_version = 34",
+    );
+    prior.close();
+
+    const authorization = "Bearer watch-test-token";
+    const options = {
+      ledgerPath,
+      port: 0,
+      authenticate: (req: Request) => req.headers.get("authorization") === authorization,
+    };
+    const event = {
+      eventId: "desktop-build-17",
+      source: "build",
+      subjectId: "desktop",
+      kind: "failed",
+      title: "Test build",
+      summary: "Typecheck failed",
+    };
+    function request(port: number | undefined, route: string, method = "GET", body?: object) {
+      if (port === undefined) throw new Error("Watch test server has no listening port");
+      return fetch(`http://127.0.0.1:${port}/v1/${route}`, {
+        method,
+        headers: { authorization, "content-type": "application/json" },
+        body: body && JSON.stringify(body),
+      });
+    }
+
+    const standalone = createControlService(options);
+    cleanups.push(() => standalone.close());
+    const ruleResponse = await request(standalone.port, "watch-rules", "POST", {
+      name: "Build failures",
+      source: "build",
+      kinds: ["failed"],
+      action: "nudge",
+    });
+    expect(ruleResponse.status).toBe(201);
+    const { rule } = await ruleResponse.json();
+    const eventResponse = await request(standalone.port, "watch-events", "POST", event);
+    expect(eventResponse.status).toBe(201);
+    const { event: delivered } = await eventResponse.json();
+    expect(delivered).toMatchObject({ eventId: event.eventId, matchedRuleId: rule.id });
+    await standalone.close();
+
+    const runtime = await createOperatorRuntime({ ...options, operators: createFakeOperators() });
+    cleanups.push(() => runtime.close());
+    expect(await (await request(runtime.port, "watch-rules")).json()).toEqual({
+      rules: [rule],
+      unread: [delivered],
+    });
+    const duplicate = await request(runtime.port, "watch-events", "POST", event);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toEqual({ duplicate: true });
+    expect((await request(runtime.port, "watch-rules/unread", "DELETE")).status).toBe(200);
+    await cleanups.pop()?.();
+
+    const restarted = createControlService(options);
+    cleanups.push(() => restarted.close());
+    expect(await (await request(restarted.port, "watch-rules")).json()).toEqual({
+      rules: [rule],
+      unread: [],
+    });
+    expect(await (await request(restarted.port, "watch-events", "POST", event)).json()).toEqual({
+      duplicate: true,
+    });
+    expect(restarted.ledger.defaultSettings()).toEqual(saved);
   });
 
   test("place bookmarks auto-inherit active snapshot window text metadata (never pixels) and clear on Reset", async () => {

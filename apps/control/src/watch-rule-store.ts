@@ -1,0 +1,162 @@
+import { Database } from "bun:sqlite";
+import type { WatchEventRecord, WatchRule } from "./watch-rules.ts";
+
+const RETAINED_ALERTS = 1_000;
+const RETAINED_OTHER_EVENTS = 1_000;
+
+export function migrateWatchRules(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS watch_rules (
+      seq INTEGER PRIMARY KEY,
+      id TEXT NOT NULL UNIQUE,
+      rule_json TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS watch_events (
+      seq INTEGER PRIMARY KEY,
+      event_id TEXT NOT NULL UNIQUE,
+      source TEXT NOT NULL,
+      subject_id TEXT,
+      received_at INTEGER NOT NULL,
+      alert INTEGER NOT NULL,
+      coalesced INTEGER NOT NULL,
+      unread INTEGER,
+      event_json TEXT
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS watch_events_retention ON watch_events (alert, seq);
+    CREATE INDEX IF NOT EXISTS watch_events_coalescing
+      ON watch_events (source, subject_id, received_at)
+      WHERE alert = 1 AND subject_id IS NOT NULL;
+  `);
+}
+
+export class WatchRuleStore {
+  constructor(private readonly database: Database) {}
+
+  static ephemeral(): WatchRuleStore {
+    const database = new Database(":memory:", { strict: true });
+    migrateWatchRules(database);
+    return new WatchRuleStore(database);
+  }
+
+  addRule(rule: WatchRule): void {
+    this.database
+      .query("INSERT INTO watch_rules (id, rule_json) VALUES (?, ?)")
+      .run(rule.id, JSON.stringify(rule));
+  }
+
+  removeRule(id: string): boolean {
+    return this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id).changes > 0;
+  }
+
+  listRules(): WatchRule[] {
+    return this.database
+      .query<{ rule_json: string }, []>("SELECT rule_json FROM watch_rules ORDER BY seq")
+      .all()
+      .map(({ rule_json }) => JSON.parse(rule_json) as WatchRule);
+  }
+
+  hasSeen(eventId: string): boolean {
+    return Boolean(
+      this.database.query("SELECT 1 FROM watch_events WHERE event_id = ?").get(eventId),
+    );
+  }
+
+  /** Commits the delivery decision and any unread fallback before notifying a client. */
+  recordEvent(
+    event: WatchEventRecord,
+    receivedAt: number,
+    windowMs: number,
+    unread: boolean,
+    maxUnread: number,
+  ): boolean {
+    return this.database
+      .transaction(() => {
+        if (this.hasSeen(event.eventId)) return false;
+        // Quiet updates refresh the current fact in the voice gateway. Only alerts coalesce here.
+        const alert = event.delivery !== "silent";
+        const coalesced =
+          alert &&
+          windowMs > 0 &&
+          !!event.subjectId &&
+          !!this.database
+            .query(`
+            SELECT 1 FROM watch_events
+            WHERE source = ? AND subject_id = ? AND alert = 1
+              AND received_at > ? AND received_at <= ?
+            LIMIT 1
+          `)
+            .get(event.source, event.subjectId, receivedAt - windowMs, receivedAt);
+        const retainedAlert = alert && !coalesced;
+        this.database
+          .query(`
+          INSERT INTO watch_events
+            (event_id, source, subject_id, received_at, alert, coalesced, unread, event_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+          .run(
+            event.eventId,
+            event.source,
+            event.subjectId ?? null,
+            receivedAt,
+            Number(retainedAlert),
+            Number(coalesced),
+            !coalesced && unread ? 1 : null,
+            retainedAlert ? JSON.stringify(event) : null,
+          );
+        this.trimEvents(retainedAlert, maxUnread);
+        return !coalesced;
+      })
+      .immediate();
+  }
+
+  recordUnread(event: WatchEventRecord, maxUnread: number): void {
+    this.database
+      .transaction(() => {
+        this.database
+          .query(`
+          INSERT INTO watch_events
+            (event_id, source, received_at, alert, coalesced, unread, event_json)
+          VALUES (?, ?, 0, 1, 0, 1, ?)
+          ON CONFLICT(event_id) DO UPDATE SET
+            alert = 1, unread = 1, event_json = excluded.event_json
+          WHERE watch_events.coalesced = 0 AND watch_events.unread IS NULL
+        `)
+          .run(event.eventId, event.source, JSON.stringify(event));
+        this.trimEvents(true, maxUnread);
+      })
+      .immediate();
+  }
+
+  unreadBadges(maxUnread: number): WatchEventRecord[] {
+    return this.database
+      .query<{ event_json: string }, [number]>(`
+        SELECT event_json FROM watch_events WHERE unread = 1 ORDER BY seq DESC LIMIT ?
+      `)
+      .all(maxUnread)
+      .toReversed()
+      .map(({ event_json }) => JSON.parse(event_json) as WatchEventRecord);
+  }
+
+  acknowledgeUnread(eventId: string): void {
+    this.database
+      .query("UPDATE watch_events SET unread = 0 WHERE event_id = ? AND unread = 1")
+      .run(eventId);
+  }
+
+  clearUnread(): void {
+    this.database.query("UPDATE watch_events SET unread = 0 WHERE unread = 1").run();
+  }
+
+  private trimEvents(alert: boolean, maxUnread: number): void {
+    const cap = alert ? Math.max(RETAINED_ALERTS, maxUnread) : RETAINED_OTHER_EVENTS;
+    this.database
+      .query(`
+        DELETE FROM watch_events WHERE alert = ? AND seq <= (
+          SELECT seq FROM watch_events WHERE alert = ? ORDER BY seq DESC LIMIT 1 OFFSET ?
+        )
+      `)
+      .run(Number(alert), Number(alert), cap);
+  }
+}

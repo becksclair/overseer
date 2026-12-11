@@ -24,6 +24,7 @@ import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -469,7 +470,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     snapshotFence.set(sessionId, fresh);
     return fresh;
   };
-  const watchRules = options.watchRules ?? new WatchRulesBroker();
+  const watchRules =
+    options.watchRules ??
+    new WatchRulesBroker({ store: new WatchRuleStore(ledger.database), deliverNudge: () => false });
   const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
