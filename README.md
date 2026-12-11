@@ -128,6 +128,37 @@ stores that correction without an ingestion policy. The review checkpoint lives 
 `.overseer-learning/reviewed.sqlite`. A failed review resumes from the last acknowledged
 record within the review window. The schedule reports changes in its own T3 thread.
 
+#### Moving the schedule into the daemon
+
+The daemon can run the same review as its own routine on the brain driver. Only one scheduler
+may run the review at a time. The daemon cannot see the T3 task, so this handoff is manual. Every
+step uses the control token (administrator only). The routes are under `/v1/routines/learning`.
+
+1. `POST /v1/routines/learning/preview {cron, timezone, limit?}` validates the schedule, shows
+   the next three slots and the current routine, and writes nothing.
+2. `PUT /v1/routines/learning {clientRequestId, cron, timezone, limit?}` creates the one learning
+   routine, paused. Retrying with the same `clientRequestId` returns it.
+3. Disable the T3 learning task, and confirm that no learning review is queued or running in T3.
+4. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
+   its next future slot. Slots that passed while it was paused are never run.
+
+To hand the review back to T3, call `POST /v1/routines/learning/pause {revision}`. This is
+refused while a run is still open. Re-enable the T3 task only after the pause succeeds.
+
+A stopped daemon is not a paused routine. When the daemon restarts, an active routine runs one
+catch-up review for the slots it missed.
+
+If an interrupted run paused the routine, the pause is refused until you acknowledge that run.
+Acknowledge it with `acknowledgeRun` on `POST /v1/routines/:id/enable`. This reactivates the
+routine, so pause it again before its next slot. Any other open run must settle first.
+
+To move the review to the daemon again later, activate the same routine. The review checkpoint
+and learned skills are kept, so neither scheduler repeats a reviewed record. Pausing never
+replays or resumes a run.
+
+`GET /v1/routines/learning` shows the routine's state. The device-facing
+`/v1/routines/:id/enable` cannot resume a routine its administrator paused.
+
 Optional environment overrides:
 
 | Variable                 | Default                                                  |

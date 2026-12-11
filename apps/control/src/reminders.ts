@@ -40,7 +40,7 @@ export class ReminderGoneError extends Error {}
 /** A paused routine's last run has no known outcome yet, so it stays paused. */
 export class RoutineUnresolvedError extends ReminderConflictError {}
 
-/** A routine that runs something, paused by its operator or by a run with an unknown outcome. */
+/** A routine that runs something, paused by a run with an unknown outcome. */
 export type PausedRoutine = {
   id: string;
   title: string;
@@ -53,6 +53,24 @@ export type PausedRoutine = {
    * cannot be enabled.
    */
   pausedBy: RoutineRunStatus | null;
+};
+
+/**
+ * The one routine that runs a given executor, as its administrator manages it. It is created
+ * paused and runs only once activated; `pausedBy` is null while staged or paused by the
+ * administrator, otherwise the run that paused it.
+ */
+export type ExecutorRoutine = {
+  id: string;
+  title: string;
+  cron: string;
+  timezone: string;
+  revision: number;
+  action: RoutineAction;
+  state: "active" | "paused";
+  nextDueAt?: string;
+  pausedAt?: string;
+  pausedBy?: RoutineRunStatus | null;
 };
 
 export type ScheduledReminder = {
@@ -242,6 +260,26 @@ function validPolicy(value: string): MissedRunPolicy {
   if (!(MISSED_RUN_POLICIES as readonly string[]).includes(value))
     throw new Error(`missedRunPolicy must be one of ${MISSED_RUN_POLICIES.join(", ")}`);
   return value as MissedRunPolicy;
+}
+
+/** The next `count` slots after `after` for a valid cron and time zone, for a preview. */
+export function upcomingSlots(
+  cron: string,
+  timezone: string,
+  after: number,
+  count: number,
+): string[] {
+  const expression = validCron(cron);
+  const zone = validTimezone(timezone);
+  const slots: string[] = [];
+  for (let at = after; slots.length < count;) {
+    const next = nextSlot(expression, at, zone);
+    if (next === undefined) break;
+    slots.push(iso(next));
+    at = next;
+  }
+  if (!slots.length) throw new Error("cron never fires");
+  return slots;
 }
 
 /** The first slot strictly after `after`, or undefined when the expression never fires again. */
@@ -519,7 +557,12 @@ export class ReminderStore {
             `SELECT ${ROUTINE_COLUMNS} FROM routines WHERE client_request_id = ?`,
           )
           .get(clientRequestId);
-        if (existing) return { reminder: reminderDefinition(existing), created: false };
+        if (existing) {
+          // A routine's request ID is never answered with, or reused for, a reminder.
+          if (existing.action !== null)
+            throw new ReminderConflictError("That request ID is already in use");
+          return { reminder: reminderDefinition(existing), created: false };
+        }
         if (
           this.#database
             .query("SELECT 1 FROM reminder_request_tombstones WHERE client_request_id = ?")
@@ -564,7 +607,7 @@ export class ReminderStore {
     return this.#database
       .query<RoutineRow, []>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
-          WHERE paused_at IS NOT NULL AND action IS NOT NULL
+          WHERE paused_at IS NOT NULL AND action IS NOT NULL AND paused_by_run IS NOT NULL
           ORDER BY paused_at DESC, routine_id ASC`,
       )
       .all()
@@ -584,13 +627,15 @@ export class ReminderStore {
    * Resumes a paused routine at `revision` from its next slot after now; occurrences that passed
    * while paused are never run. Refused while its last run's outcome is unknown, since enabling
    * could then run it a second time, unless that run certainly stopped and `acknowledgeRun` names
-   * it: it is then closed as failed, its explanation kept, and never run again.
+   * it: it is then closed as failed, its explanation kept, and never run again. A routine staged
+   * or paused by its administrator, with no pausing run, resumes only through `administrator`.
    */
   enableRoutine(
     id: string,
     revision: number,
     now: number,
     acknowledgeRun?: string,
+    administrator = false,
   ): { id: string; revision: number; nextDueAt: string } {
     return this.#transaction(() => {
       const row = this.#routine(id);
@@ -599,6 +644,8 @@ export class ReminderStore {
       if (row.revision !== revision)
         throw new ReminderConflictError(`Routine is at revision ${row.revision}`);
       if (row.paused_at === null) throw new ReminderConflictError("Routine is not paused");
+      if (row.paused_by_run === null && !administrator)
+        throw new ReminderConflictError("Routine was paused by its administrator");
       if (acknowledgeRun !== undefined) {
         if (row.paused_by_run !== acknowledgeRun)
           throw new ReminderConflictError("The routine was not paused by that run");
@@ -624,6 +671,130 @@ export class ReminderStore {
     });
   }
 
+  #executorRoutineRow(executor: string): RoutineRow | null {
+    return this.#database
+      .query<RoutineRow, [string]>(
+        `SELECT ${ROUTINE_COLUMNS} FROM routines
+          WHERE action IS NOT NULL AND json_extract(action, '$.executor') = ?
+            AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+          ORDER BY created_at, routine_id`,
+      )
+      .get(executor);
+  }
+
+  #executorRoutine(row: RoutineRow): ExecutorRoutine {
+    return {
+      id: row.routine_id,
+      title: row.title,
+      cron: row.cron!,
+      timezone: row.timezone,
+      revision: row.revision,
+      action: JSON.parse(row.action!) as RoutineAction,
+      ...(row.paused_at === null
+        ? { state: "active" as const, nextDueAt: iso(row.next_due_at!) }
+        : {
+            state: "paused" as const,
+            pausedAt: iso(row.paused_at),
+            pausedBy:
+              row.paused_by_run === null
+                ? null
+                : executionStatus(this.#database, row.paused_by_run),
+          }),
+    };
+  }
+
+  /** The routine that runs `executor`, active or paused, or null when there is none. */
+  executorRoutine(executor: string): ExecutorRoutine | null {
+    const row = this.#executorRoutineRow(executor);
+    return row && this.#executorRoutine(row);
+  }
+
+  /**
+   * Creates the one routine that runs `action.executor`, paused until its administrator activates
+   * it. A retry with the same request ID returns the routine it created; any other request is
+   * refused while that executor has a routine.
+   */
+  stageRoutine(
+    input: {
+      title: string;
+      cron: string;
+      timezone: string;
+      action: RoutineAction;
+      clientRequestId: string;
+    },
+    now: number,
+  ): { routine: ExecutorRoutine; created: boolean } {
+    const title = validTitle(input.title);
+    const cron = validCron(input.cron);
+    const timezone = validTimezone(input.timezone);
+    const action = validAction(input.action);
+    const { executor } = input.action;
+    // Prefixed to keep apart from reminder request IDs; a reminder that holds it anyway is refused.
+    const requestId = `routine:${validRequestId(input.clientRequestId)}`;
+    if (nextSlot(cron, now, timezone) === undefined) throw new Error("cron never fires");
+    return this.#transaction(() => {
+      const previous = this.#database
+        .query<RoutineRow, [string]>(
+          `SELECT ${ROUTINE_COLUMNS} FROM routines WHERE client_request_id = ?`,
+        )
+        .get(requestId);
+      if (
+        previous?.action === null ||
+        this.#database
+          .query("SELECT 1 FROM reminder_request_tombstones WHERE client_request_id = ?")
+          .get(requestId)
+      )
+        throw new ReminderConflictError("That request ID is in use by a reminder");
+      if (previous) {
+        if (
+          previous.action !== action ||
+          previous.cron !== cron ||
+          previous.timezone !== timezone ||
+          previous.title !== title
+        )
+          throw new ReminderConflictError("That request ID created a different routine");
+        return { routine: this.#executorRoutine(previous), created: false };
+      }
+      if (this.#executorRoutineRow(executor))
+        throw new ReminderConflictError(`A routine already runs ${executor}`);
+      const id = crypto.randomUUID();
+      this.#database
+        .query(
+          `INSERT INTO routines (routine_id, kind, title, timezone, cron, missed_run_policy,
+             paused_at, client_request_id, created_at, action)
+           VALUES (?, 'recurring', ?, ?, ?, 'coalesce', ?, ?, ?, ?)`,
+        )
+        .run(id, title, timezone, cron, now, requestId, now, action);
+      return { routine: this.#executorRoutine(this.#routine(id)!), created: true };
+    });
+  }
+
+  /**
+   * Pauses a routine at `revision` as its administrator, so nothing it schedules runs until it is
+   * activated again. Refused while any run is open, so a paused routine has nothing in flight.
+   */
+  pauseRoutine(id: string, revision: number, now: number): ExecutorRoutine {
+    return this.#transaction(() => {
+      const row = this.#routine(id);
+      if (!row || row.action === null || (row.paused_at === null && row.next_due_at === null))
+        throw new ReminderNotFoundError("No routine with that ID");
+      if (row.revision !== revision)
+        throw new ReminderConflictError(`Routine is at revision ${row.revision}`);
+      if (hasOpenExecution(this.#database, id))
+        throw new RoutineUnresolvedError(
+          "A run of this routine is still open; pause it once that run settles",
+        );
+      this.#database
+        .query(
+          `UPDATE routines SET paused_at = coalesce(paused_at, ?), paused_by_run = NULL,
+             next_due_at = NULL, revision = revision + 1
+            WHERE routine_id = ?`,
+        )
+        .run(now, id);
+      return this.#executorRoutine(this.#routine(id)!);
+    });
+  }
+
   /** The runner that starts and settles this store's claimed routine runs. */
   routineRunner(
     executors: Readonly<Record<string, RoutineExecutor>>,
@@ -634,7 +805,8 @@ export class ReminderStore {
 
   /**
    * Creates a recurring routine that runs `action` instead of delivering an item. Internal: the
-   * public reminder API never creates or shows these.
+   * public reminder API never creates or shows these. It does not check that `action.executor` has
+   * no other routine; `stageRoutine` is the operator's way to create one.
    */
   createRoutine(
     input: {
@@ -1058,10 +1230,35 @@ export class ReminderClock {
     return this.#store.pausedRoutines();
   }
 
-  enableRoutine(id: string, revision: number, acknowledgeRun?: string) {
-    const enabled = this.#store.enableRoutine(id, revision, this.#now(), acknowledgeRun);
+  enableRoutine(id: string, revision: number, acknowledgeRun?: string, administrator = false) {
+    const enabled = this.#store.enableRoutine(
+      id,
+      revision,
+      this.#now(),
+      acknowledgeRun,
+      administrator,
+    );
     this.#tick(true);
     return enabled;
+  }
+
+  executorRoutine(executor: string) {
+    return this.#store.executorRoutine(executor);
+  }
+
+  /** The next `count` slots after now on this clock, for a preview. */
+  upcomingSlots(cron: string, timezone: string, count: number) {
+    return upcomingSlots(cron, timezone, this.#now(), count);
+  }
+
+  stageRoutine(input: Parameters<ReminderStore["stageRoutine"]>[0]) {
+    return this.#store.stageRoutine(input, this.#now());
+  }
+
+  pauseRoutine(id: string, revision: number) {
+    const routine = this.#store.pauseRoutine(id, revision, this.#now());
+    this.#tick(true);
+    return routine;
   }
 
   list() {

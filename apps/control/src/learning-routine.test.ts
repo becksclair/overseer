@@ -1,0 +1,325 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Ledger } from "./ledger.ts";
+import { LEARNING_CUTOVER_RUNBOOK } from "./learning-routine.ts";
+import { claimExecution } from "./routine-runs.ts";
+import { createControlService } from "./service.ts";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+const ADMIN = "admin-token";
+const DEVICE = "device-token";
+const DAY = 24 * 60 * 60_000;
+const SCHEDULE = { cron: "0 9 * * *", timezone: "Europe/Madrid" };
+
+type Routine = {
+  id: string;
+  revision: number;
+  cron: string;
+  timezone: string;
+  action: { executor: string; input: unknown };
+  state: "active" | "paused";
+  nextDueAt?: string;
+  pausedBy?: unknown;
+};
+
+async function harness() {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-learning-routine-"));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  const ledger = new Ledger(join(directory, "ledger.sqlite"));
+  cleanups.push(() => ledger.close());
+  const service = createControlService({
+    ledger,
+    authenticate: (request) => {
+      const bearer = request.headers.get("authorization");
+      if (bearer === `Bearer ${ADMIN}`) return { kind: "admin" };
+      if (bearer === `Bearer ${DEVICE}`) return { kind: "device", deviceId: "phone" };
+      return false;
+    },
+  });
+  cleanups.push(() => service.close());
+  const call = (route: string, method = "GET", body?: object, token = ADMIN) =>
+    fetch(`http://127.0.0.1:${service.server.port}${route}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const routine = async () =>
+    ((await (await call("/v1/routines/learning")).json()) as { routine: Routine | null }).routine;
+  const routineRows = () =>
+    ledger.database.query("SELECT count(*) AS count FROM routines").get() as { count: number };
+  return { ledger, call, routine, routineRows };
+}
+
+const errorOf = async (response: Response) =>
+  ((await response.json()) as { error: { code: string; message: string } }).error;
+
+describe("learning routine provisioning", () => {
+  test("only the administrator can see, preview, provision, activate or pause it", async () => {
+    const { call, routineRows } = await harness();
+    for (const [route, method] of [
+      ["/v1/routines/learning", "GET"],
+      ["/v1/routines/learning", "PUT"],
+      ["/v1/routines/learning/preview", "POST"],
+      ["/v1/routines/learning/activate", "POST"],
+      ["/v1/routines/learning/pause", "POST"],
+    ] as const) {
+      const response = await call(
+        route,
+        method,
+        method === "GET" ? undefined : { ...SCHEDULE, clientRequestId: "x", revision: 0 },
+        DEVICE,
+      );
+      expect(response.status).toBe(403);
+    }
+    expect(routineRows()).toEqual({ count: 0 });
+  });
+
+  test("a preview validates the schedule and shows the runbook without writing anything", async () => {
+    const { call, routine, routineRows } = await harness();
+    const before = Date.now();
+    const response = await call("/v1/routines/learning/preview", "POST", { ...SCHEDULE, limit: 4 });
+    expect(response.status).toBe(200);
+    const { preview } = (await response.json()) as {
+      preview: { routine: null; action: unknown; slots: string[]; runbook: unknown };
+    };
+    expect(preview).toMatchObject({
+      routine: null,
+      action: { executor: "learning", input: { limit: 4 } },
+      runbook: LEARNING_CUTOVER_RUNBOOK,
+    });
+    const slots = preview.slots.map(Date.parse);
+    expect(slots).toHaveLength(3);
+    expect(slots[0]).toBeGreaterThan(before);
+    expect(slots[1]! - slots[0]!).toBeLessThanOrEqual(DAY + 60 * 60_000);
+    expect(routineRows()).toEqual({ count: 0 });
+    expect(await routine()).toBeNull();
+
+    for (const body of [
+      { cron: "not a cron", timezone: SCHEDULE.timezone },
+      { cron: SCHEDULE.cron, timezone: "Mars/Olympus" },
+      { ...SCHEDULE, limit: 13 },
+      { ...SCHEDULE, limit: 0 },
+      { cron: SCHEDULE.cron },
+    ])
+      expect((await call("/v1/routines/learning/preview", "POST", body)).status).toBe(400);
+  });
+
+  test("provisioning creates one disabled routine, and a retry returns it", async () => {
+    const { call, routine, routineRows } = await harness();
+    const provision = (body: object) => call("/v1/routines/learning", "PUT", body);
+    const created = await provision({ ...SCHEDULE, clientRequestId: "cutover-1" });
+    expect(created.status).toBe(201);
+    const { routine: staged } = (await created.json()) as { routine: Routine };
+    expect(staged).toMatchObject({
+      ...SCHEDULE,
+      revision: 1,
+      state: "paused",
+      pausedBy: null,
+      action: { executor: "learning", input: null },
+    });
+    expect(staged.nextDueAt).toBeUndefined();
+
+    const retried = await provision({ ...SCHEDULE, clientRequestId: "cutover-1" });
+    expect(retried.status).toBe(200);
+    expect(((await retried.json()) as { routine: Routine }).routine.id).toBe(staged.id);
+    // The same request ID with another schedule, or a second routine, is refused.
+    expect(
+      (await provision({ ...SCHEDULE, cron: "0 10 * * *", clientRequestId: "cutover-1" })).status,
+    ).toBe(409);
+    const second = await provision({ ...SCHEDULE, clientRequestId: "cutover-2" });
+    expect(second.status).toBe(409);
+    expect((await errorOf(second)).message).toBe("A routine already runs learning");
+    expect(routineRows()).toEqual({ count: 1 });
+    expect(await routine()).toMatchObject({ id: staged.id, state: "paused" });
+  });
+
+  test("a routine and a reminder never answer for each other's request ID", async () => {
+    const { ledger, call, routine } = await harness();
+    const reminder = (clientRequestId: string) =>
+      call("/v1/reminders", "POST", {
+        title: "Stretch",
+        dueAt: new Date(Date.now() + DAY).toISOString(),
+        clientRequestId,
+      });
+    // A reminder holding a routine's stored request ID keeps the administrator's provision out.
+    expect((await reminder("routine:held")).status).toBe(201);
+    const held = await call("/v1/routines/learning", "PUT", {
+      ...SCHEDULE,
+      clientRequestId: "held",
+    });
+    expect(held.status).toBe(409);
+    expect((await errorOf(held)).message).toBe("That request ID is in use by a reminder");
+    expect(await routine()).toBeNull();
+    // So does a cancelled reminder's, whose replay still reports it gone.
+    const cancelled = (await (await reminder("routine:gone")).json()) as {
+      reminder: { id: string };
+    };
+    expect((await call(`/v1/reminders/${cancelled.reminder.id}`, "DELETE")).status).toBe(204);
+    const gone = await call("/v1/routines/learning", "PUT", {
+      ...SCHEDULE,
+      clientRequestId: "gone",
+    });
+    expect(gone.status).toBe(409);
+    expect((await errorOf(gone)).message).toBe("That request ID is in use by a reminder");
+    expect((await reminder("routine:gone")).status).toBe(410);
+    expect(await routine()).toBeNull();
+
+    // A provisioned routine's stored request ID is never answered as a reminder.
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    const replay = await reminder("routine:cutover");
+    expect(replay.status).toBe(409);
+    expect((await errorOf(replay)).message).toBe("That request ID is already in use");
+    expect(
+      ledger.database.query("SELECT count(*) AS count FROM routines WHERE action IS NULL").get(),
+    ).toEqual({ count: 2 });
+  });
+
+  test("a staged or paused routine resumes only through its administrator", async () => {
+    const { call, routine } = await harness();
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    const staged = (await routine())!;
+
+    // The generic paused list never offers it, and its enable cannot bypass activation.
+    expect(await (await call("/v1/routines/paused")).json()).toEqual({ routines: [] });
+    const bypass = await call(`/v1/routines/${staged.id}/enable`, "POST", { revision: 1 });
+    expect(bypass.status).toBe(409);
+    expect((await errorOf(bypass)).message).toBe("Routine was paused by its administrator");
+
+    const activate = (body: object) => call("/v1/routines/learning/activate", "POST", body);
+    expect((await activate({ revision: 1 })).status).toBe(400);
+    expect((await activate({ revision: 1, quiesced: "yes" })).status).toBe(400);
+    expect((await activate({ revision: 0, quiesced: true })).status).toBe(409);
+    const before = Date.now();
+    const activated = await activate({ revision: 1, quiesced: true });
+    expect(activated.status).toBe(200);
+    const { routine: active } = (await activated.json()) as { routine: Routine };
+    expect(active).toMatchObject({ id: staged.id, revision: 2, state: "active" });
+    const next = Date.parse(active.nextDueAt!);
+    expect(next).toBeGreaterThan(before);
+    expect(next - before).toBeLessThanOrEqual(DAY);
+    expect((await activate({ revision: 2, quiesced: true })).status).toBe(409);
+
+    // Paused again by its administrator, the generic enable is still refused.
+    const paused = await call("/v1/routines/learning/pause", "POST", { revision: 2 });
+    expect(paused.status).toBe(200);
+    expect(((await paused.json()) as { routine: Routine }).routine).toMatchObject({
+      revision: 3,
+      state: "paused",
+      pausedBy: null,
+    });
+    expect((await call(`/v1/routines/${staged.id}/enable`, "POST", { revision: 3 })).status).toBe(
+      409,
+    );
+    expect(await (await call("/v1/routines/paused")).json()).toEqual({ routines: [] });
+    // The same routine is reactivated later, not provisioned again.
+    expect((await activate({ revision: 3, quiesced: true })).status).toBe(200);
+    expect(await routine()).toMatchObject({ id: staged.id, revision: 4, state: "active" });
+  });
+
+  test("a device still resumes it after acknowledging a run-caused interruption", async () => {
+    const { ledger, call, routine } = await harness();
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    const { id } = (await routine())!;
+    ledger.database
+      .query(
+        `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+         VALUES ('phone', 'Phone', 'fixture-hash', 'active', ?)`,
+      )
+      .run(new Date().toISOString());
+    // A run whose owner certainly stopped paused the routine, as the runner records it.
+    const runId = crypto.randomUUID();
+    const now = Date.now();
+    ledger.database
+      .query(
+        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+         VALUES (?, ?, ?, ?, 'claimed', ?)`,
+      )
+      .run(runId, id, `slot:${now}`, now, now);
+    claimExecution(ledger.database, {
+      runId,
+      routineId: id,
+      title: "Learning review",
+      action: JSON.stringify({ executor: "learning", input: null }),
+      dueAt: now,
+      now,
+    });
+    ledger.database
+      .query(
+        `UPDATE routine_executions SET state = 'indeterminate', interrupted_at = ?,
+           error = 'The learning run stopped before it finished' WHERE run_id = ?`,
+      )
+      .run(now, runId);
+    ledger.database
+      .query(
+        `UPDATE routines SET paused_at = ?, paused_by_run = ?, next_due_at = NULL
+          WHERE routine_id = ?`,
+      )
+      .run(now, runId, id);
+
+    const listed = (await (await call("/v1/routines/paused", "GET", undefined, DEVICE)).json()) as {
+      routines: Array<{ id: string; revision: number; pausedBy: { interruptedAt?: string } }>;
+    };
+    expect(listed.routines).toMatchObject([
+      { id, revision: 2, pausedBy: { interruptedAt: expect.any(String) } },
+    ]);
+    // The administrator cannot pause over it while that run is open.
+    expect((await call("/v1/routines/learning/pause", "POST", { revision: 2 })).status).toBe(409);
+    const resumed = await call(
+      `/v1/routines/${id}/enable`,
+      "POST",
+      { revision: 2, acknowledgeRun: runId },
+      DEVICE,
+    );
+    expect(resumed.status).toBe(200);
+    expect(await routine()).toMatchObject({ id, revision: 3, state: "active" });
+  });
+
+  test("pausing is refused while a run is open, and nothing is scheduled while paused", async () => {
+    const { ledger, call, routine } = await harness();
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    const { id } = (await routine())!;
+    const runId = crypto.randomUUID();
+    const now = Date.now();
+    ledger.database
+      .query(
+        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+         VALUES (?, ?, ?, ?, 'claimed', ?)`,
+      )
+      .run(runId, id, `slot:${now}`, now, now);
+    claimExecution(ledger.database, {
+      runId,
+      routineId: id,
+      title: "Learning review",
+      action: JSON.stringify({ executor: "learning", input: null }),
+      dueAt: now,
+      now,
+    });
+    for (const state of ["claimed", "starting", "running", "indeterminate"]) {
+      ledger.database
+        .query("UPDATE routine_executions SET state = ? WHERE run_id = ?")
+        .run(state, runId);
+      const refused = await call("/v1/routines/learning/pause", "POST", { revision: 2 });
+      expect(refused.status).toBe(409);
+      expect((await errorOf(refused)).message).toBe(
+        "A run of this routine is still open; pause it once that run settles",
+      );
+    }
+    expect(await routine()).toMatchObject({ revision: 2, state: "active" });
+
+    ledger.database
+      .query("UPDATE routine_executions SET state = 'completed', settled_at = ? WHERE run_id = ?")
+      .run(now, runId);
+    expect((await call("/v1/routines/learning/pause", "POST", { revision: 2 })).status).toBe(200);
+    expect(
+      ledger.database.query("SELECT next_due_at FROM routines WHERE routine_id = ?").get(id),
+    ).toEqual({ next_due_at: null });
+  });
+});
