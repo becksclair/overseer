@@ -53,6 +53,8 @@ export type ReminderItem = {
   missedSlots: number;
   /** Present when more slots were missed than one catch-up counts; `missedSlots` is a minimum. */
   missedSlotsLowerBound?: true;
+  /** Present when the item came from a manual run, not the schedule; `dueAt` is the request time. */
+  manual?: true;
 };
 
 /** Exactly one of `dueAt` (one-shot) or `cron` (recurring). */
@@ -94,6 +96,7 @@ const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, mis
 
 type ItemRow = {
   run_id: string;
+  occurrence_key: string;
   routine_id: string;
   title: string;
   due_at: number;
@@ -103,6 +106,11 @@ type ItemRow = {
   missed_slots: number;
   missed_slots_lower_bound: number;
 };
+
+const ITEM_COLUMNS = `i.run_id, u.occurrence_key, u.routine_id, i.title, u.due_at, i.timezone,
+  i.fired_at, i.overdue, i.missed_slots, i.missed_slots_lower_bound`;
+/** Occurrence-key prefix of a manual run; the client's request ID follows it. */
+const MANUAL_KEY = "manual:";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -134,6 +142,7 @@ function reminderItem(row: ItemRow): ReminderItem {
     overdue: row.overdue === 1,
     missedSlots: row.missed_slots,
     ...(row.missed_slots_lower_bound === 1 ? { missedSlotsLowerBound: true as const } : {}),
+    ...(row.occurrence_key.startsWith(MANUAL_KEY) ? { manual: true as const } : {}),
   };
 }
 
@@ -498,9 +507,9 @@ export class ReminderStore {
   }
 
   /**
-   * Cancels a one-shot reminder that has not fired, or stops a recurring one. Items a recurring
-   * reminder already delivered stay readable and acknowledgeable. A cancelled reminder's request
-   * ID is remembered so a replay of its create cannot bring it back.
+   * Cancels a one-shot reminder that has not fired, or stops a recurring one. Items it already
+   * delivered, including manual runs, stay readable and acknowledgeable. A cancelled reminder's
+   * request ID is remembered so a replay of its create cannot bring it back.
    */
   cancel(id: string, now: number): boolean {
     return this.#transaction(() => {
@@ -510,14 +519,11 @@ export class ReminderStore {
         this.#database
           .query("INSERT INTO reminder_request_tombstones VALUES (?, ?, ?)")
           .run(row.client_request_id, id, now);
-      if (row.kind === "once")
-        this.#database.query("DELETE FROM routines WHERE routine_id = ?").run(id);
-      else
-        this.#database
-          .query(
-            "UPDATE routines SET next_due_at = NULL, client_request_id = NULL WHERE routine_id = ?",
-          )
-          .run(id);
+      this.#database
+        .query(
+          "UPDATE routines SET next_due_at = NULL, client_request_id = NULL WHERE routine_id = ?",
+        )
+        .run(id);
       return true;
     });
   }
@@ -532,12 +538,65 @@ export class ReminderStore {
       .map(scheduledReminder);
   }
 
+  /**
+   * Delivers one item for a scheduled reminder now, without touching its next due time, so a
+   * one-shot still fires at its original time. `clientRequestId` names the run: a retry with the
+   * same ID returns the first item, even once acknowledged or after the reminder was cancelled.
+   */
+  runNow(
+    id: string,
+    clientRequestId: string,
+    now: number,
+  ): { item: ReminderItem; created: boolean } {
+    const requestId = clientRequestId.trim();
+    if (!requestId || requestId.length > MAX_CLIENT_REQUEST_ID_LENGTH)
+      throw new Error("clientRequestId is required and at most 200 characters");
+    const key = MANUAL_KEY + requestId;
+    return this.#transaction(() => {
+      const previous = this.#database
+        .query<ItemRow, [string, string]>(
+          `SELECT ${ITEM_COLUMNS} FROM routine_runs u JOIN reminder_items i ON i.run_id = u.run_id
+            WHERE u.routine_id = ? AND u.occurrence_key = ?`,
+        )
+        .get(id, key);
+      if (previous) return { item: reminderItem(previous), created: false };
+      const row = this.#routine(id);
+      if (!row || row.next_due_at === null)
+        throw new ReminderNotFoundError("No scheduled reminder with that ID");
+      const runId = crypto.randomUUID();
+      this.#database
+        .query(
+          `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at,
+             completed_at)
+           VALUES (?, ?, ?, ?, 'completed', ?, ?)`,
+        )
+        .run(runId, id, key, now, now, now);
+      this.#database
+        .query(
+          `INSERT INTO reminder_items (run_id, title, timezone, fired_at, overdue, missed_slots)
+           VALUES (?, ?, ?, ?, 0, 0)`,
+        )
+        .run(runId, row.title, row.timezone, now);
+      this.#database
+        .query(
+          "UPDATE routines SET run_count = run_count + 1, last_fired_at = ? WHERE routine_id = ?",
+        )
+        .run(now, id);
+      const item = this.#database
+        .query<ItemRow, [string]>(
+          `SELECT ${ITEM_COLUMNS} FROM reminder_items i JOIN routine_runs u ON u.run_id = i.run_id
+            WHERE i.run_id = ?`,
+        )
+        .get(runId)!;
+      return { item: reminderItem(item), created: true };
+    });
+  }
+
   /** Items every client shows until one of them acknowledges it. */
   unacknowledged(): ReminderItem[] {
     return this.#database
       .query<ItemRow, []>(
-        `SELECT i.run_id, u.routine_id, i.title, u.due_at, i.timezone, i.fired_at, i.overdue,
-                i.missed_slots, i.missed_slots_lower_bound
+        `SELECT ${ITEM_COLUMNS}
            FROM reminder_items i
            JOIN routine_runs u ON u.run_id = i.run_id
           WHERE i.acknowledged_at IS NULL
@@ -734,6 +793,12 @@ export class ReminderClock {
     const cancelled = this.#store.cancel(id, this.#now());
     this.#tick(true);
     return cancelled;
+  }
+
+  runNow(id: string, clientRequestId: string) {
+    const result = this.#store.runNow(id, clientRequestId, this.#now());
+    if (result.created) this.#onFired?.([result.item]);
+    return result;
   }
 
   acknowledge(id: string): boolean {

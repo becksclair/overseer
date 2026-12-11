@@ -1231,14 +1231,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       const reminderMatch = /^\/v1\/reminders(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+      const reminderRunMatch = /^\/v1\/reminders\/([a-f0-9-]{36})\/run$/.exec(url.pathname);
       const reminderAckMatch = /^\/v1\/reminder-items\/([a-f0-9-]{36})\/ack$/.exec(url.pathname);
-      if (reminderMatch || reminderAckMatch) {
+      if (reminderMatch || reminderRunMatch || reminderAckMatch) {
         if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
           return errorResponse("forbidden", "Active Android device authorization required", 403);
         if (reminderAckMatch && request.method === "POST")
           return reminders.acknowledge(reminderAckMatch[1]!)
             ? new Response(null, { status: 204 })
             : errorResponse("not_found", "Reminder item unavailable", 404);
+        if (reminderRunMatch && request.method === "POST") {
+          try {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            if (typeof body.clientRequestId !== "string")
+              throw new Error("clientRequestId is required");
+            const { item, created } = reminders.runNow(reminderRunMatch[1]!, body.clientRequestId);
+            return json({ item }, created ? 201 : 200);
+          } catch (error) {
+            if (error instanceof ReminderNotFoundError)
+              return errorResponse("not_found", error.message, 404);
+            return errorResponse(
+              "invalid_request",
+              safeMessage(error),
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+        }
         if (reminderMatch && !reminderMatch[1] && request.method === "GET")
           return json(reminders.list());
         if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
