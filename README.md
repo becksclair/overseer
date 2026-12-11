@@ -514,8 +514,8 @@ and validated arguments.
 ### Offer a portable status read
 
 `OVERSEER_PORTABLE_READ_CONFIG` can point to an absolute path to a JSON file that
-selects one enabled tool for admitted foreground operator requests. The daemon
-offers it as `portable_status` with empty arguments. Choose a trusted tool whose
+selects one enabled tool for admitted foreground requests on the brain driver. The
+daemon offers it as `portable_status` with empty arguments. Choose a trusted tool whose
 call with `{}` only reads status and returns structured content with one `status`
 string of 1–256 characters. The operator makes this determination from the tool's
 actual behavior. A plugin's `readOnlyHint` does not grant permission.

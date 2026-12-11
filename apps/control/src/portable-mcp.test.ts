@@ -234,6 +234,30 @@ test("HTTP discovery and enablement are inert, and invocation requires current p
   expect(newRemote.requests).toBe(0);
 });
 
+test("an invocation does not open a replacement grant after the caller checked the old pin", async () => {
+  using files = fixture();
+  using remote = httpFixture();
+  using replacement = httpFixture();
+  const { loader } = files;
+  files.configure(remote.declaration);
+  await loader.enable(serverId);
+  const [selected] = await loader.tools(serverId);
+  const revision = selected!.revision;
+  expect(loader.hasPinnedCapability(capability, revision)).toBe(true);
+
+  // The operator re-enables after the caller's pin check but before the loader reads the grant.
+  files.configure(replacement.declaration);
+  await loader.enable(serverId);
+  await expect(loader.invoke(capability, revision, input, () => true)).rejects.toThrow(
+    "revision has changed",
+  );
+  expect(replacement.requests).toBe(0);
+
+  const [repinned] = await loader.tools(serverId);
+  expect(replacement.requests).toBeGreaterThan(0);
+  expect(repinned!.revision).not.toBe(revision);
+});
+
 test("only a synchronous true authorization claim can invoke a tool", async () => {
   using files = fixture();
   using remote = httpFixture();

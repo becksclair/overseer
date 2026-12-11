@@ -24,6 +24,12 @@ function capabilityRevision(grant: Grant, tool: string) {
   return fingerprint([grant.id, grant.transportRevision, grant.toolsRevision, tool]);
 }
 
+function matchesCapabilityRevision(grant: Grant | null, tool: string, revision: string) {
+  return (
+    !!grant?.toolsRevision && !grant.invalidated && capabilityRevision(grant, tool) === revision
+  );
+}
+
 function descriptor(id: PortableMcpServerId, grant: Grant, tool: Tool) {
   return {
     capability: { plugin: id.plugin, server: id.server, tool: tool.name },
@@ -102,16 +108,11 @@ export class PortableMcp {
 
   /** Checks the stored pin without resolving or connecting to the plugin transport. */
   hasPinnedCapability(id: CapabilityId, revision: string) {
-    const grant = this.grants.get(id);
-    return (
-      !!grant?.toolsRevision &&
-      !grant.invalidated &&
-      capabilityRevision(grant, id.tool) === revision
-    );
+    return matchesCapabilityRevision(this.grants.get(id), id.tool, revision);
   }
 
   async tools(id: PortableMcpServerId) {
-    return this.#withCatalog(id, (_client, grant, tools) =>
+    return this.#withCatalog(id, this.#enabledGrant(id), (_client, grant, tools) =>
       tools.map((tool) => descriptor(id, grant, tool)),
     );
   }
@@ -128,7 +129,10 @@ export class PortableMcp {
   ) {
     const args = argsSchema.safeParse(input).data;
     if (!args) throw new PortableMcpError("MCP arguments must be a JSON object.");
-    return this.#withCatalog(id, async (client, grant, tools) => {
+    const initial = this.#enabledGrant(id);
+    if (!matchesCapabilityRevision(initial, id.tool, expectedRevision))
+      throw new PortableMcpError("The MCP capability revision has changed.");
+    return this.#withCatalog(id, initial, async (client, grant, tools) => {
       const tool = tools.find(({ name }) => name === id.tool);
       if (!tool) throw new PortableMcpError("The MCP tool was not found.");
       if (tool.execution?.taskSupport === "required")
@@ -182,13 +186,18 @@ export class PortableMcp {
     return resolved.target;
   }
 
+  #enabledGrant(id: PortableMcpServerId) {
+    const grant = this.grants.get(id);
+    if (!grant || grant.invalidated)
+      throw new PortableMcpError("Enable this plugin MCP server before using it.");
+    return grant;
+  }
+
   async #withCatalog<T>(
     id: PortableMcpServerId,
+    initial: Grant,
     operation: (client: Client, grant: Grant, tools: Tool[]) => T | Promise<T>,
   ) {
-    const initial = this.grants.get(id);
-    if (!initial || initial.invalidated)
-      throw new PortableMcpError("Enable this plugin MCP server before using it.");
     const target = await this.#verifyTarget(id, initial);
     const staged =
       target.type === "stdio"
