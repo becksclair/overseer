@@ -966,6 +966,11 @@ describe("manual runs", () => {
       const retry = await run(reminder.id, { clientRequestId: `${kind}-run` });
       expect(retry.status).toBe(200);
       expect(await retry.json()).toEqual({ item });
+      // The clients' parser keeps the marker on the first delivery and on the replayed one.
+      const parsed = reminderListResponseSchema.parse(
+        await (await call(base, DESKTOP, "/v1/reminders")).json(),
+      );
+      expect(parsed.items.find(({ id }) => id === item.id)?.manual).toBe(true);
       const route = `/v1/reminders/${reminder.id}`;
       expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(204);
     }
@@ -1032,7 +1037,9 @@ describe("manual runs", () => {
     const route = `/v1/reminders/${reminder.id}/run`;
     // A lone surrogate would be stored as U+FFFD and swallow that later, distinct request.
     expect((await post(route, { clientRequestId: "\ud800" })).status).toBe(400);
+    // U+FFFD itself and a well-formed surrogate pair are ordinary, distinct IDs.
     expect((await post(route, { clientRequestId: "\ufffd" })).status).toBe(201);
+    expect((await post(route, { clientRequestId: "\ud83d\ude00" })).status).toBe(201);
     const lone = { title: "Once", cron: "0 9 * * *", clientRequestId: "a\udfff" };
     expect((await post("/v1/reminders", lone)).status).toBe(400);
 
@@ -1049,6 +1056,17 @@ describe("manual runs", () => {
       other.database.exec("ROLLBACK");
       other.close();
     }
-    expect((await post(route, { clientRequestId: "while-locked" })).status).toBe(201);
+    // Retrying with the same ID after the transient 503 delivers exactly one item.
+    const retried = await post(route, { clientRequestId: "while-locked" });
+    expect(retried.status).toBe(201);
+    const { item } = (await retried.json()) as { item: { id: string } };
+    const again = await post(route, { clientRequestId: "while-locked" });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { item: { id: string } }).item.id).toBe(item.id);
+    expect(
+      reminderListResponseSchema
+        .parse(await (await call(base, DESKTOP, "/v1/reminders")).json())
+        .items.map(({ manual }) => manual),
+    ).toEqual([true, true, true]);
   });
 });
