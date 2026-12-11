@@ -203,6 +203,10 @@ async function deterministicGate(binary: string, work: string, compileMs: number
       r.probe?.aborted.fired &&
       r.probe.aborted.stopReason === "aborted" &&
       sameList(r.probe.wireAfterFirstBackoff, ["sse"]),
+    "completed probe refills retries":
+      r.refill?.dropAfterProbe.stopReason === "stop" &&
+      r.refill.pinnedAfterDrop === true &&
+      sameList(r.refill.wireAfterFirstBackoff, ["websocket"]),
     "close releases only its session":
       r.close?.beforeClose.heldTimers === 2 &&
       r.close.beforeClose.openSockets === 2 &&

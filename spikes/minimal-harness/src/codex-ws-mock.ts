@@ -7,8 +7,8 @@
  * continuation. It never reads the bearer token.
  *
  * Control endpoints (POST, JSON): /control/fail-upgrades {count} refuses WebSocket upgrades,
- * /control/fail-requests {count} closes the socket on `response.create` before any event (a
- * transient blip on a pooled socket), /control/slow {ms} paces events. GET /control/state returns
+ * /control/fail-requests {count, after?} lets `after` WebSocket requests through, then closes the
+ * socket on `response.create` before any event (a transient blip on a pooled socket), /control/slow {ms} paces events. GET /control/state returns
  * the requests so far and the open socket count.
  */
 import type { Server, ServerWebSocket } from "bun";
@@ -48,6 +48,7 @@ export function startCodexMock(port = 0) {
   let responses = 0;
   let failUpgrades = 0;
   let failRequests = 0;
+  let failAfter = 0;
   let slowMs = 0;
   const open = new Set<Socket>();
 
@@ -118,7 +119,9 @@ export function startCodexMock(port = 0) {
         return Response.json({ ok: true });
       }
       if (url.pathname === "/control/fail-requests") {
-        failRequests = ((await req.json()) as { count: number }).count;
+        const control = (await req.json()) as { count: number; after?: number };
+        failRequests = control.count;
+        failAfter = control.after ?? 0;
         return Response.json({ ok: true });
       }
       if (url.pathname === "/control/slow") {
@@ -170,7 +173,8 @@ export function startCodexMock(port = 0) {
         const body = JSON.parse(String(message)) as Item;
         if (body.type !== "response.create") return;
         const input = record("websocket", body);
-        if (failRequests > 0) {
+        if (failRequests > 0 && failAfter > 0) failAfter--;
+        else if (failRequests > 0) {
           failRequests--;
           ws.close(1011, "mock transient failure");
           return;

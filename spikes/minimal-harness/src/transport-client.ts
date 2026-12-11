@@ -279,6 +279,25 @@ async function wrapper() {
     wireAfterFirstBackoff: await wire(() => turn(probeAgent)),
   };
 
+  // A probe that completes refills the retries even when the next request, reusing the probe's
+  // socket, drops at once. The next retry then waits for the first backoff, not the second.
+  const refill = sessions.open("preflight-refill");
+  const refillAgent = agentFor(refill.sessionId, refill);
+  await turn(refillAgent);
+  await control("fail-requests", { count: 1 });
+  await turn(refillAgent);
+  clock += 1_000;
+  await control("fail-requests", { count: 1, after: 1 });
+  const dropAfterProbe = await turn(refillAgent);
+  await turn(refillAgent);
+  clock += 1_000;
+  result.refill = {
+    dropAfterProbe,
+    pinnedAfterDrop: refill.onSse,
+    wireAfterFirstBackoff: await wire(() => turn(refillAgent)),
+  };
+  refill.close();
+
   await control("slow", { ms: 40 });
   const abortSession = sessions.open("preflight-abort");
   result.abort = await abortThenFollowUp(abortSession);
@@ -304,7 +323,7 @@ async function wrapper() {
     keeperReused: keeper.counters().connectionsReused > reusedBefore,
   };
 
-  return { ...result, ...shutdown([session, bystander, probe, abortSession, keeper]) };
+  return { ...result, ...shutdown([session, bystander, probe, refill, abortSession, keeper]) };
 }
 
 /** Aborts the turn at its first streamed delta. */

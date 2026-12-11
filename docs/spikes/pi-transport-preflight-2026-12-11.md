@@ -40,28 +40,29 @@ The compiled build also confirmed ADR 0001's bundled-OAuth invariant again. With
 
 `CodexTransportSessions` and `CodexTransportSession` carry the logic that `@overseer/brain-operator` will adopt:
 
-- **`beforeRequest()`** runs before each model request, inside the agent's `streamFn`. It sets no timers. When Pi has pinned the session to SSE, the first call records a retry time from the backoff list. The first request after that time folds the counters and calls `resetOpenAICodexWebSocketDebugStats(sessionId)`, always for that session only, so the next request tries WebSocket again. Reusing a pooled socket clears the retry count, because Pi pools a socket again only after a request on it completed. Pi's `requests` counter cannot prove success: it counts a request before it finishes and does not count an abort as a failure. Once every retry has been used, the session stays on SSE until it closes. The default backoff is 30 s, 2 min and 10 min.
+- **`beforeRequest()`** runs before each model request, inside the agent's `streamFn`. It sets no timers. When Pi has pinned the session to SSE, the first call records a retry time from the backoff list. The first request after that time folds the counters and calls `resetOpenAICodexWebSocketDebugStats(sessionId)`, always for that session only, so the next request tries WebSocket again. Reusing a pooled socket clears the retry count, even when the request that reused it then fails, because Pi pools a socket again only after a request on it completed. Pi's `requests` counter cannot prove success: it counts a request before it finishes and does not count an abort as a failure. Once every retry has been used, the session stays on SSE until it closes. The default backoff is 30 s, 2 min and 10 min.
 - **`close()`** folds the counters, then calls `cleanupSessionResources(sessionId)` to close the pooled sockets and clear their idle timers, then resets that session's stats. Abort the in-flight turn first. Closing a socket under a request that has not started streaming makes Pi retry that request over SSE.
 - **`shutdown()`** closes every open session, then calls `closeOpenAICodexWebSocketSessions()` for sockets left by any session the wrapper never opened.
 - **`counters()`** returns cumulative numeric counters only. Pi's `lastWebSocketError` and response ids are left out.
 
 ## Gate result (compiled, local mock)
 
-Every assertion passed five times in a row. Each wrapper assertion below was also checked against the bug it guards: reintroducing a reset of every session, dropping `cleanupSessionResources` from `close()`, or letting an aborted probe clear the retry count each turned its row red. Excerpt from the `wrapper` run:
+Every assertion passed five times in a row. Each wrapper assertion below was also checked against the bug it guards: reintroducing a reset of every session, dropping `cleanupSessionResources` from `close()`, letting an aborted probe clear the retry count, or ignoring reuse once the session pinned again each turned its row red. Excerpt from the `wrapper` run:
 
-| Check                                           | Result                                                                                                                      |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `openai-beta` value on every handshake          | `responses_websockets=2026-02-06`                                                                                           |
-| Multi-turn reuse                                | `connectionsReused` 3, `deltaRequests` 3 after two tool turns                                                               |
-| Transient blip (socket closed before any event) | That request completed over SSE and the session pinned to SSE                                                               |
-| Before backoff elapses                          | Still SSE on the wire                                                                                                       |
-| After backoff                                   | Back on WebSocket, starting a new socket with full context, then deltas. A second pinned session stayed pinned              |
-| Aborted recovery probe, then another blip       | The next retry waited for the second backoff. SSE on the wire after the first one                                           |
-| Endpoint keeps refusing upgrades                | Every turn still answered over SSE. 3 recoveries in total, then `recoveryExhausted`, and still SSE once upgrades work again |
-| Abort mid-stream on a reused socket             | `aborted`. The follow-up on the same agent answered over a new socket                                                       |
-| `close()` on one idle session                   | Held timers 2 to 1, open sockets 2 to 1, its stats gone. The other session reused its socket                                |
-| Shutdown                                        | 0 held ref timers, no Pi stats left, 0 open sockets on the server                                                           |
-| Natural exit after the work settled             | 1–3 ms (deadline 3 s)                                                                                                       |
+| Check                                                          | Result                                                                                                                      |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `openai-beta` value on every handshake                         | `responses_websockets=2026-02-06`                                                                                           |
+| Multi-turn reuse                                               | `connectionsReused` 3, `deltaRequests` 3 after two tool turns                                                               |
+| Transient blip (socket closed before any event)                | That request completed over SSE and the session pinned to SSE                                                               |
+| Before backoff elapses                                         | Still SSE on the wire                                                                                                       |
+| After backoff                                                  | Back on WebSocket, starting a new socket with full context, then deltas. A second pinned session stayed pinned              |
+| Aborted recovery probe, then another blip                      | The next retry waited for the second backoff. SSE on the wire after the first one                                           |
+| Recovery probe completes, the next request on its socket drops | The retries refilled. The next retry waited only for the first backoff                                                      |
+| Endpoint keeps refusing upgrades                               | Every turn still answered over SSE. 3 recoveries in total, then `recoveryExhausted`, and still SSE once upgrades work again |
+| Abort mid-stream on a reused socket                            | `aborted`. The follow-up on the same agent answered over a new socket                                                       |
+| `close()` on one idle session                                  | Held timers 2 to 1, open sockets 2 to 1, its stats gone. The other session reused its socket                                |
+| Shutdown                                                       | 0 held ref timers, no Pi stats left, 0 open sockets on the server                                                           |
+| Natural exit after the work settled                            | 1–3 ms (deadline 3 s)                                                                                                       |
 
 Compile time was about 150 ms.
 

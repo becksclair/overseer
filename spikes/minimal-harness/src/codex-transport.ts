@@ -73,11 +73,12 @@ export class CodexTransportSession {
   beforeRequest(): void {
     if (this.closed) throw new Error(`codex transport session ${this.sessionId} is closed`);
     const stats = getOpenAICodexWebSocketDebugStats(this.sessionId);
+    // Pi counts a request before it finishes and does not count an abort as a failure, so
+    // `requests` cannot prove success. A pooled socket is reused only after a request on it
+    // completed, so reuse since the last reset means WebSocket worked again, even if the request
+    // that reused it then failed and pinned the session.
+    if (stats && stats.connectionsReused > 0) this.retries = 0;
     if (!stats?.websocketFallbackActive) {
-      // Pi counts a request before it finishes and does not count an abort as a failure, so
-      // `requests` cannot prove success. A pooled socket is reused only after a request on it
-      // completed, so reuse since the last reset means the link is healthy again.
-      if (stats && stats.connectionsReused > 0) this.retries = 0;
       this.retryAt = undefined;
       return;
     }
