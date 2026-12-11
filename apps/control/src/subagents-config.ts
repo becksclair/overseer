@@ -4,7 +4,8 @@ import { z } from "zod";
 /**
  * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1): named `(provider, model, effort)`
  * tandems and the subagent types that use them. This first version supports one static tandem
- * for `quietPrep` on the brain's provider; anything else is refused rather than ignored.
+ * for `quietPrep`, on the brain's provider or on Ollama Cloud; anything else is refused rather
+ * than ignored.
  */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
@@ -15,11 +16,16 @@ const tandemSchema = z.strictObject({
   description: z.string().min(1).max(500),
 });
 
+/** The static `quietPrep` tandem may also run on Ollama Cloud (ADR 0002 §3), with its own key. */
+const staticTandemSchema = tandemSchema.extend({
+  provider: z.enum(["openai-codex", "ollama-cloud"]),
+});
+
 const subagentsConfigSchema = z.strictObject({
   version: z.literal(1),
   // Version 1 supports exactly one static tandem, so no unvalidated entry can sit beside it.
   tandems: z
-    .record(tandemName, tandemSchema)
+    .record(tandemName, staticTandemSchema)
     .refine((tandems) => Object.keys(tandems).length === 1, "Define exactly one tandem"),
   subagents: z.strictObject({
     quietPrep: z.strictObject({ tandem: tandemName }),
@@ -82,7 +88,7 @@ export type ResolvedTandem = { name: string; description: string; model: Operato
 function resolveTandem(
   source: string,
   name: string,
-  tandem: z.infer<typeof tandemSchema>,
+  tandem: z.infer<typeof staticTandemSchema>,
   catalog: OperatorCatalog,
 ): ResolvedTandem {
   const model = catalog.providers

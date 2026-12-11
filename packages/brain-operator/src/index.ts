@@ -37,6 +37,15 @@ import {
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import { FileCredentialStore } from "./credential-store.ts";
+import {
+  OLLAMA_CLOUD_BASE_URL,
+  OLLAMA_CLOUD_PROVIDER,
+  ollamaCloudEfforts,
+  ollamaCloudProvider,
+  PrivateApiKeyFile,
+} from "./ollama-cloud.ts";
+
+export { OLLAMA_CLOUD_PROVIDER, ollamaCloudCatalog } from "./ollama-cloud.ts";
 
 /** The provider instance id a model selection must name. */
 export const BRAIN_PROVIDER = "openai-codex";
@@ -329,20 +338,133 @@ export class BrainOperatorManager implements OperatorManagerContract {
 
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */
   async #checkAuth(): Promise<OperatorUnavailableReason | undefined> {
-    let reason: OperatorUnavailableReason | undefined;
-    try {
-      const resolved = await this.#models.getAuth(BRAIN_PROVIDER);
-      if (!resolved) reason = "credential-missing";
-      // Pi resolves a stored OAuth record even when its access token is empty.
-      else if (!resolved.auth.apiKey) reason = "credential-invalid";
-    } catch (error) {
-      reason = /fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|timed? ?out/i.test(String(error))
-        ? "unreachable"
-        : "credential-invalid";
-    }
+    const reason = await checkProviderAuth(this.#models, BRAIN_PROVIDER);
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
     return reason;
   }
+}
+
+/** Why `providerId` cannot send now, if it cannot: its credential is missing, invalid or unreachable. */
+async function checkProviderAuth(
+  models: MutableModels,
+  providerId: string,
+): Promise<OperatorUnavailableReason | undefined> {
+  try {
+    const resolved = await models.getAuth(providerId);
+    if (!resolved) return "credential-missing";
+    // Pi resolves a stored OAuth record even when its access token is empty.
+    if (!resolved.auth.apiKey) return "credential-invalid";
+    return undefined;
+  } catch (error) {
+    return /fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|timed? ?out/i.test(String(error))
+      ? "unreachable"
+      : "credential-invalid";
+  }
+}
+
+export type OllamaCloudChildOptions = {
+  /**
+   * The Ollama Cloud key file (see `PrivateApiKeyFile`). Never the brain's credential file.
+   * Without one, every child is refused as unavailable before anything is sent.
+   */
+  credentialsFile?: string;
+  /** Replaces the endpoint, for loopback tests only. */
+  baseUrl?: string;
+};
+
+/**
+ * Toolless ephemeral children on Ollama Cloud (ADR 0002 §3), and nothing else: it has no
+ * foreground, routine or bind path, so no session thread can ever run here. It owns its own
+ * provider registry and credential file, apart from the brain's, and no other provider or
+ * credential can answer for it. Every request must go to the pinned endpoint without redirects.
+ */
+export class OllamaCloudChildManager {
+  readonly #models: MutableModels;
+  readonly #baseUrl: string;
+  readonly #fetch: typeof fetch;
+  readonly #operators = new Map<string, BrainOperator>();
+  readonly #created = new WeakSet<BrainOperator>();
+  #closed = false;
+
+  constructor(options: OllamaCloudChildOptions = {}) {
+    if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
+    this.#baseUrl = options.baseUrl ?? OLLAMA_CLOUD_BASE_URL;
+    this.#fetch = pinnedFetch(this.#baseUrl);
+    this.#models = createModels(
+      options.credentialsFile
+        ? { credentials: new PrivateApiKeyFile(options.credentialsFile, OLLAMA_CLOUD_PROVIDER) }
+        : {},
+    );
+    this.#models.setProvider(ollamaCloudProvider());
+  }
+
+  /** A fresh toolless thread for one child run, with its own system prompt and no transcript. */
+  async createEphemeral(
+    childId: string,
+    selection: OperatorModelSelection,
+    systemPrompt: string,
+  ): Promise<OperatorContract> {
+    if (this.#closed) throw new OperatorBackendError("Ollama Cloud child manager is closed");
+    const threadId = `ephemeral:${childId}`;
+    if (!EPHEMERAL_THREAD.test(threadId))
+      throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
+    if (this.#operators.has(threadId))
+      throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
+    if (selection.instanceId !== OLLAMA_CLOUD_PROVIDER)
+      throw new OperatorBackendError(`Ollama Cloud cannot run ${selection.instanceId} models`);
+    const model = this.#models.getModel(OLLAMA_CLOUD_PROVIDER, selection.model);
+    if (!model) throw new OperatorBackendError(`unknown Ollama Cloud model ${selection.model}`);
+    const level = thinkingLevel(selection);
+    if (!level || !ollamaCloudEfforts(model).includes(level))
+      throw new OperatorBackendError(`${selection.model} needs a supported effort`);
+    const operator = new BrainOperator(
+      { projectId: OLLAMA_CLOUD_PROVIDER, threadId, model: selection },
+      {
+        models: this.#models,
+        model: { ...model, baseUrl: this.#baseUrl },
+        thinkingLevel: level,
+        systemPrompt,
+        toolless: true,
+        checkAuth: () => checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER),
+        fetch: this.#fetch,
+        transcripts: undefined,
+        onClose: (closed) => {
+          if (this.#operators.get(closed.target.threadId) === closed) {
+            this.#operators.delete(closed.target.threadId);
+          }
+        },
+      },
+    );
+    this.#operators.set(threadId, operator);
+    this.#created.add(operator);
+    return operator;
+  }
+
+  async discard(operator: OperatorContract): Promise<void> {
+    if (operator instanceof BrainOperator && this.#created.has(operator)) await operator.close();
+  }
+
+  /** The same credential check a child's prompt passes before it is sent. */
+  async probe(): Promise<void> {
+    const unavailable = await checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER);
+    if (unavailable) throw new OperatorUnavailableError(unavailable);
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
+  }
+}
+
+/** A fetch that only reaches `baseUrl`'s origin and never follows a redirect elsewhere. */
+function pinnedFetch(baseUrl: string): typeof fetch {
+  const origin = new URL(baseUrl).origin;
+  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== origin)
+      return Promise.reject(new Error("request outside the pinned Ollama Cloud endpoint"));
+    return fetch(input, { ...init, redirect: "error" });
+  }) as typeof fetch;
 }
 
 function thinkingLevel(selection: OperatorModelSelection): ThinkingLevel | undefined {

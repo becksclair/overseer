@@ -1,0 +1,161 @@
+/**
+ * Loopback stand-in for an OpenAI-compatible chat completions endpoint (Ollama Cloud's
+ * `/v1/chat/completions`), SSE only. Each request is answered with `Echo: <last user text>`, or the
+ * text `answer` returns for it, streamed in small deltas. It records what each request asked for,
+ * including refused ones. Exported as `@overseer/brain-operator/testing/completions` for tests only;
+ * the daemon never imports it.
+ */
+import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type Message = { role?: string; content?: unknown };
+
+export type CompletionsRequest = {
+  model: string | undefined;
+  /** The wire value Pi mapped the chosen effort to. */
+  reasoningEffort: string | undefined;
+  authorization: string | null;
+  /** Every top-level field the request sent, so an unexpected one shows up. */
+  fields: string[];
+  roles: string[];
+  systemText: string;
+  lastUserText: string;
+  tools: number;
+};
+
+export function startCompletionsFixture() {
+  const requests: CompletionsRequest[] = [];
+  let completed = 0;
+  let cancelled = 0;
+  let redirectTo: string | undefined;
+  let failure: { status: number; body: string } | undefined;
+  let answerWith: ((lastUserText: string) => string | undefined) | undefined;
+  let delayMs = 0;
+  const started: Array<() => void> = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname === "/v1/__state") {
+        return Response.json({ requests: requests.length, completed });
+      }
+      if (new URL(req.url).pathname !== "/v1/chat/completions" || req.method !== "POST") {
+        return new Response("not found", { status: 404 });
+      }
+      if (redirectTo) return Response.redirect(redirectTo, 307);
+      const body = (await req.json()) as Record<string, unknown> & {
+        model?: string;
+        reasoning_effort?: string;
+        messages?: Message[];
+        tools?: unknown[];
+      };
+      const messages = body.messages ?? [];
+      const lastUserText = text(messages.findLast((m) => m.role === "user"));
+      requests.push({
+        model: body.model,
+        reasoningEffort: body.reasoning_effort,
+        authorization: req.headers.get("authorization"),
+        fields: Object.keys(body).toSorted(),
+        roles: messages.map((m) => String(m.role)),
+        systemText: messages
+          .filter((m) => m.role === "system" || m.role === "developer")
+          .map(text)
+          .join("\n"),
+        lastUserText,
+        tools: body.tools?.length ?? 0,
+      });
+      // Recorded first, so a refused request still shows what it asked for.
+      if (failure) return new Response(failure.body, { status: failure.status });
+      started.shift()?.();
+      const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
+      const chunks = [
+        ...(answer.match(/.{1,6}/gs) ?? []).map((content) => chunk({ content }, null)),
+        chunk({}, "stop"),
+        { ...chunk({}, null), choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } },
+      ];
+      const pace = delayMs;
+      let done = false;
+      const stream = new ReadableStream({
+        async start(controller) {
+          try {
+            for (const event of chunks) {
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+              if (pace) await Bun.sleep(pace);
+            }
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            completed++;
+            done = true;
+            controller.close();
+          } catch {
+            // The client went away (abort); nothing left to send.
+          }
+        },
+        cancel() {
+          if (!done) cancelled++;
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    /** Responses streamed through `[DONE]`. */
+    get completed() {
+      return completed;
+    },
+    /** Responses the client closed before `[DONE]`. */
+    get cancelled() {
+      return cancelled;
+    },
+    redirect(url: string) {
+      redirectTo = url;
+    },
+    answer(answer: (lastUserText: string) => string | undefined) {
+      answerWith = answer;
+    },
+    fail(status: number, body: string) {
+      failure = { status, body };
+    },
+    /** Milliseconds between streamed chunks. */
+    pace(ms: number) {
+      delayMs = ms;
+    },
+    /** Resolves when a request arrives; each request resolves one waiter, in order. */
+    nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
+    stop: () => server.stop(true),
+  };
+}
+
+/** A disposable, private Ollama Cloud key file in a fresh temp directory. */
+export async function fixtureOllamaCredentials(key = "fixture-ollama-key"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-ollama-"));
+  const path = join(dir, "ollama.json");
+  await writeFile(path, JSON.stringify({ "ollama-cloud": { type: "api_key", key } }), {
+    mode: 0o600,
+  });
+  await chmod(path, 0o600);
+  return path;
+}
+
+function chunk(delta: Record<string, unknown>, finishReason: string | null) {
+  return {
+    id: "chatcmpl-fixture",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: "fixture",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+}
+
+function text(message: Message | undefined): string {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part: { text?: unknown }) => (typeof part.text === "string" ? part.text : ""))
+    .join("");
+}

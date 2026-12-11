@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/testing/codex-sse-fixture.ts"
+    "./testing": "./src/testing/codex-sse-fixture.ts",
+    "./testing/completions": "./src/testing/completions-fixture.ts"
   },
   "scripts": {
     "build": "tsc -b",
