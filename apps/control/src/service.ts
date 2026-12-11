@@ -582,9 +582,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function daemonToolOwner(
     sessionId: string,
     confirmingSocket?: ServerWebSocket<SocketData>,
+    signalingPrincipal?: AuthPrincipal,
   ): DaemonToolOwner | undefined {
     const target = targetFor(ledger.actionSession(sessionId), false);
     if (!target?.socket || (confirmingSocket && confirmingSocket !== target.socket)) return;
+    const ownerPrincipal = target.socket.data.principal;
+    if (signalingPrincipal && ownerPrincipal.kind !== signalingPrincipal.kind) return;
+    if (
+      ownerPrincipal.kind === "device" &&
+      signalingPrincipal?.kind === "device" &&
+      ownerPrincipal.deviceId !== signalingPrincipal.deviceId
+    )
+      return;
     return {
       sessionId,
       connectionEpoch: target.session.epoch,
@@ -594,8 +603,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function daemonToolContext(
     sessionId: string,
     confirmingSocket?: ServerWebSocket<SocketData>,
+    signalingPrincipal?: AuthPrincipal,
   ): OpenAiCallRequest["toolContext"] {
-    const owner = daemonToolOwner(sessionId, confirmingSocket);
+    const owner = daemonToolOwner(sessionId, confirmingSocket, signalingPrincipal);
     if (!owner) return;
     const generation = ledger.operatorGeneration(sessionId);
     if (!generation) return;
@@ -1923,7 +1933,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // Test doubles may not persist a session timeline; the runtime still rejects
             // any call that cannot resolve an authenticated client owner.
           }
-          const toolContext = daemonToolContext(body.sessionId);
+          const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,

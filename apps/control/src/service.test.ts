@@ -617,6 +617,57 @@ describe("control service", () => {
     }
   });
 
+  test("signaling receives voice tool authority only from its own control principal", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID();
+    const deviceToken = "a".repeat(43);
+    enrollTestDevice(ledger, deviceId, deviceToken, "Fixture phone");
+    const contexts: unknown[] = [];
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === `Bearer ${deviceToken}`) return { kind: "device", deviceId };
+        return token === "Bearer fixture-admin";
+      },
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+      createOpenAiCall: async ({ toolContext }) => {
+        contexts.push(toolContext);
+        return { answerSdp: "v=0\r\nanswer" };
+      },
+    });
+    const base = `127.0.0.1:${service.port}`;
+    const inbox = await SocketInbox.open(`ws://${base}/v1/control`, {
+      authorization: `Bearer ${deviceToken}`,
+    });
+    try {
+      const sessionId = "android-tool-owner";
+      inbox.socket.send(
+        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "android" }),
+      );
+      const { connectionEpoch } = await inbox.next("session");
+      const signal = (token: string) =>
+        fetch(`http://${base}/v1/openai/calls`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+        });
+      expect((await signal("fixture-admin")).status).toBe(200);
+      expect(contexts).toEqual([undefined]);
+      expect((await signal(deviceToken)).status).toBe(200);
+      expect(contexts[1]).toMatchObject({
+        sessionId,
+        connectionEpoch,
+        threadGeneration: 1,
+        contextEpoch: 1,
+      });
+    } finally {
+      inbox.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("serves health and commits authenticated websocket commands idempotently", async () => {
     const service = createControlService({
       authenticate: (request) => new URL(request.url).searchParams.get("token") === "test",

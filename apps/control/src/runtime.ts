@@ -1013,27 +1013,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (closedOpenAiCalls.has(delegation.providerSessionId) && openAi.state !== "closed") {
+    const realtime = options.openAiRealtime;
+    const recipient = {
+      voiceSessionId: delegation.sessionId,
+      providerSessionId: delegation.providerSessionId,
+    };
+    const callExpired = () =>
+      openAiConnections.get(event.sessionId) !== openAi ||
+      openAi.state === "closed" ||
+      closedOpenAiCalls.has(delegation.providerSessionId) ||
+      realtime?.isCallActive?.(recipient) === false;
+    if (callExpired()) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (openAi.state === "closed") {
-      materializeExpiredTerminal(event);
-      return;
-    }
-    if (!options.openAiRealtime) return;
+    if (!realtime) return;
     const offerRevision = openAi.offerRevision;
     try {
-      await options.openAiRealtime.waitUntilConnected({
-        voiceSessionId: delegation.sessionId,
-        providerSessionId: delegation.providerSessionId,
-      });
+      await realtime.waitUntilConnected(recipient);
     } catch (error) {
-      options.onError?.(error);
+      if (closing) return;
+      if (callExpired()) materializeExpiredTerminal(event);
+      else options.onError?.(error);
       return;
     }
     if (closing) return;
-    if (openAiConnections.get(event.sessionId) !== openAi || openAi.state !== "ready") {
+    if (callExpired()) {
       materializeExpiredTerminal(event);
       return;
     }
@@ -1050,7 +1055,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? ledger.taskDispatchForCommand(delegation.commandId)?.instruction
         : undefined;
     try {
-      await options.openAiRealtime.sendFunctionOutput({
+      await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,

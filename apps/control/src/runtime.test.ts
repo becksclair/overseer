@@ -7830,73 +7830,101 @@ test("a spoken watch lookup is read-only and its terminal result goes to the ori
   }
 });
 
-test.each(["provider-ended", "replacement-during-delivery"])(
-  "voice call expiry fences tools and terminal delivery (%s)",
-  async (scenario) => {
-    const toolBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
-    class CapturingOperator extends FakeOperator {
-      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
-        toolBinding.resolve(context?.tools);
-        return super.dispatch(action);
-      }
+test.each([
+  "provider-ended",
+  "ended-during-wait",
+  "ended-before-claim",
+  "replacement-during-delivery",
+  "sideband-only",
+])("voice call expiry fences tools and terminal delivery (%s)", async (scenario) => {
+  const toolBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class CapturingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      toolBinding.resolve(context?.tools);
+      return super.dispatch(action);
     }
-    const operator = new CapturingOperator();
-    const { runtime, openAiRealtime, voiceCall, close, session } = await voiceTask(operator);
-    const waiting = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const released = Promise.withResolvers<void>();
-    openAiRealtime.waitUntilConnected = async () => {
-      waiting.resolve();
-      await release.promise;
-      released.resolve();
-    };
-    const replaceMedia = () =>
-      fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId: voiceCall.voiceSessionId,
-          connectionEpoch: session.connectionEpoch,
-          sdp: "v=0\r\n",
-        }),
-      });
-    try {
-      const tools = await toolBinding.promise;
-      if (!tools) throw new Error("Voice tool binding was not supplied");
-      expect(
-        await tools.invoke("list_watch_rules", {}, { toolCallId: "before-replacement" }),
-      ).toMatchObject({ kind: "result" });
-      if (scenario === "provider-ended") {
-        openAiRealtime.closeCall(voiceCall.voiceSessionId);
-        expect(
-          await tools.invoke("list_watch_rules", {}, { toolCallId: "after-provider-close" }),
-        ).toMatchObject({ kind: "denied" });
-        return;
-      }
-      operatorReply(operator, "old-call-result", "The old lookup finished.");
-      operatorFinish(operator, "old-call-completed");
-      await waiting.promise;
-      // The provider ended the call without a control DELETE, as on a session.closed frame.
+  }
+  const operator = new CapturingOperator();
+  const errors: unknown[] = [];
+  const { runtime, openAiRealtime, voiceCall, close, session } = await voiceTask(operator, {
+    onError: (error) => errors.push(error),
+  });
+  const waiting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<Error | undefined>();
+  openAiRealtime.waitUntilConnected = async () => {
+    waiting.resolve();
+    const error = await release.promise;
+    if (error) throw error;
+  };
+  const replaceMedia = () =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sessionId: voiceCall.voiceSessionId,
+        connectionEpoch: session.connectionEpoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+  try {
+    const tools = await toolBinding.promise;
+    if (!tools) throw new Error("Voice tool binding was not supplied");
+    expect(
+      await tools.invoke("list_watch_rules", {}, { toolCallId: "before-replacement" }),
+    ).toMatchObject({ kind: "result" });
+    if (scenario === "provider-ended") {
       openAiRealtime.closeCall(voiceCall.voiceSessionId);
-      const create = openAiRealtime.createCall.bind(openAiRealtime);
-      openAiRealtime.createCall = async (input) => ({
-        ...(await create(input)),
-        providerSessionId: "rtc_voice_2",
-      });
-      expect((await replaceMedia()).status).toBe(200);
-      release.resolve();
-      await released.promise;
-      await Bun.sleep(0);
-      expect(openAiRealtime.outputs).toEqual([]);
       expect(
-        await tools.invoke("list_watch_rules", {}, { toolCallId: "after-replacement" }),
+        await tools.invoke("list_watch_rules", {}, { toolCallId: "after-provider-close" }),
       ).toMatchObject({ kind: "denied" });
-    } finally {
-      release.resolve();
-      await close();
     }
-  },
-);
+    operatorReply(operator, "old-call-result", "The old lookup finished.");
+    operatorFinish(operator, "old-call-completed");
+    if (scenario !== "provider-ended") {
+      await waiting.promise;
+      // A provider close is independent of Control's media teardown.
+      if (scenario !== "sideband-only") openAiRealtime.closeCall(voiceCall.voiceSessionId);
+      if (scenario === "replacement-during-delivery") {
+        const create = openAiRealtime.createCall.bind(openAiRealtime);
+        openAiRealtime.createCall = async (input) => ({
+          ...(await create(input)),
+          providerSessionId: "rtc_voice_2",
+        });
+        expect((await replaceMedia()).status).toBe(200);
+      }
+      release.resolve(
+        scenario === "ended-during-wait" || scenario === "sideband-only"
+          ? new Error("Sideband disconnected")
+          : undefined,
+      );
+    }
+    const admitted = runtime.ledger.delegationForProviderCall(
+      voiceCall.voiceSessionId,
+      voiceCall.providerSessionId,
+      voiceCall.providerCallId,
+    )!;
+    const lateOutcome = () =>
+      runtime.ledger.database
+        .query("SELECT 1 FROM late_outcome_candidates WHERE delegation_id = ?")
+        .get(admitted.delegationId);
+    if (scenario === "sideband-only") {
+      await until(() => errors.length > 0);
+      expect(lateOutcome()).toBeNull();
+    } else {
+      await until(() => !!lateOutcome());
+    }
+    expect(
+      runtime.ledger.delegationForTask(voiceCall.voiceSessionId, admitted.taskId)?.callbackState,
+    ).toBe("eligible");
+    expect(openAiRealtime.outputs).toEqual([]);
+    expect(
+      await tools.invoke("list_watch_rules", {}, { toolCallId: "after-replacement" }),
+    ).toMatchObject({ kind: "denied" });
+  } finally {
+    release.resolve(undefined);
+    await close();
+  }
+});
 
 test.each(["fixture_read_status", "list_watch_rules"])(
   "the foreground registry scopes and labels portable reads offered as %s",
