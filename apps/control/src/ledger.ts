@@ -107,6 +107,7 @@ import {
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateRoutineExecutions } from "./routine-runs.ts";
+import { migrateRoutineTranscripts, RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -117,7 +118,7 @@ import {
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 42;
+const SCHEMA_VERSION = 43;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -820,6 +821,14 @@ function truncateUtf8(value: string, maximum: number): string {
 
 export class SessionAuthorizationError extends Error {}
 
+/** Client commands the runtime hands to the operator under their own command ID. */
+const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
+  "TaskSteer",
+  "TaskCancel",
+  "ApprovalRespond",
+  "QuestionRespond",
+]);
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -827,6 +836,7 @@ export class Ledger {
   readonly #androidEnrollment: AndroidEnrollmentLedger;
   readonly reminders: ReminderStore;
   readonly brainTranscripts: BrainTranscriptStore;
+  readonly routineTranscripts: RoutineTranscriptStore;
   /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
   operatorDriver: OperatorDriverName = "t3";
 
@@ -845,6 +855,9 @@ export class Ledger {
     );
     this.reminders = new ReminderStore(this.database, (operation) => this.transaction(operation));
     this.brainTranscripts = new BrainTranscriptStore(this.database, (operation) =>
+      this.transaction(operation),
+    );
+    this.routineTranscripts = new RoutineTranscriptStore(this.database, (operation) =>
       this.transaction(operation),
     );
     this.configure();
@@ -1065,6 +1078,11 @@ export class Ledger {
       this.transaction(() => {
         migrateRoutineExecutions(this.database);
         this.database.exec("PRAGMA user_version = 42");
+      });
+    if (version < 43)
+      this.transaction(() => {
+        migrateRoutineTranscripts(this.database);
+        this.database.exec("PRAGMA user_version = 43");
       });
   }
 
@@ -3237,6 +3255,22 @@ export class Ledger {
       .map(({ session_id }) => session_id);
   }
 
+  /**
+   * Whether a new operator-bound client command may not use `commandId`: the runtime derives a
+   * task's send-backs (`<id>:retry`, `<id>:rest`), their aborts (`…:abort`) and coordinator reports
+   * for its own operator commands. A client command in one of these slots could be answered with
+   * the runtime's receipt, or answer for it.
+   */
+  isReservedCommandId(commandId: string): boolean {
+    return /:(?:retry|rest|abort)$/u.test(commandId) || commandId.startsWith("coordinator-report:");
+  }
+
+  /** Whether a Cancel, approval or answer under `commandId` may have been sent to the operator. */
+  operatorActionClaimed(commandId: string): boolean {
+    const state = this.operatorAction(commandId)?.state;
+    return state !== undefined && state !== "pending";
+  }
+
   commandResult(input: unknown): CommitResult | null {
     const command = parseCommandEnvelope(input);
     const existing = this.database
@@ -3687,6 +3721,9 @@ export class Ledger {
           events: [],
         };
       }
+      // Checked only for new work, so a command committed before the reservation still replays.
+      if (OPERATOR_BOUND_COMMANDS.has(command.type) && this.isReservedCommandId(command.commandId))
+        throw new Error(`reserved_command_id: ${command.commandId}`);
 
       if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll")
         throw new Error("History deletion requires a prepared confirmation token");
@@ -4833,9 +4870,13 @@ export class Ledger {
   /**
    * Internal persistence seam for an already authenticated, sanitized report.
    * The strict schema rejects extra raw-payload fields and bounds retained text,
-   * but semantic sanitization belongs to the future worker transport/encoder.
+   * but semantic sanitization belongs to the future worker transport/encoder. `refuse` names a
+   * new report's ID that other work could own, so it is not committed.
    */
-  commitCoordinatorWorkerReport(input: unknown): CoordinatorWorkerReportCommit {
+  commitCoordinatorWorkerReport(
+    input: unknown,
+    refuse?: (reportId: string) => boolean,
+  ): CoordinatorWorkerReportCommit {
     const submission = workerReportSubmissionSchema.parse(input);
     const identity = this.coordinatorWorkerIdentity(submission);
     return this.transaction(() => {
@@ -4866,6 +4907,8 @@ export class Ledger {
         if (!same) throw new Error(`report_id_reuse: ${submission.reportId}`);
         return { duplicate: true, report: existing };
       }
+      if (refuse?.(submission.reportId))
+        throw new Error(`report_id_shared: ${submission.reportId}`);
       if (taskRow.state !== "active")
         throw new Error(`Coordinator worker task ${submission.workerTaskId} is completed`);
       if (submission.sequence <= taskRow.highest_report_sequence)

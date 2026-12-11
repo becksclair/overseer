@@ -23,6 +23,7 @@ import {
   ReminderNotFoundError,
 } from "./reminders.ts";
 import type { RoutineExecutor } from "./routine-runs.ts";
+import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -151,6 +152,8 @@ export type ControlServiceOptions = {
   ledgerPath?: string;
   /** Executors for scheduled routines, by name. None by default: routines then fail to start. */
   routineExecutors?: Readonly<Record<string, RoutineExecutor>>;
+  /** This process, as its executors know it; recorded with each routine start it reserves. */
+  routineOwner?: RoutineOwner;
   authenticate?: AuthPredicate;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
@@ -568,6 +571,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const phoneActions = new PhoneActions();
   const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
   const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
+    ...(options.routineOwner && { owner: options.routineOwner }),
+    onReconcile: (now) => ledger.routineTranscripts.prune(now),
     onError: options.onError,
   });
   const reminders = new ReminderClock(ledger.reminders, {
@@ -1437,8 +1442,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
               >;
               if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
                 throw new Error("revision is required");
+              if (body.acknowledgeRun !== undefined && typeof body.acknowledgeRun !== "string")
+                throw new Error("acknowledgeRun must be a run ID");
               return json({
-                routine: reminders.enableRoutine(routineEnableMatch[1]!, body.revision),
+                routine: reminders.enableRoutine(
+                  routineEnableMatch[1]!,
+                  body.revision,
+                  body.acknowledgeRun,
+                ),
               });
             } catch (error) {
               return reminderFailure(error);
@@ -2593,7 +2604,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
               : result;
           }
-          return binding.invoke(name, args);
+          const result = binding.invoke(name, args);
+          if (result.kind !== "approval-required") return result;
+          // The call stays open until the owner decides, so the model reports the actual outcome.
+          try {
+            return await daemonTools.awaitDecision(result.approval.approvalId, {
+              signal: call.signal,
+              isCurrent,
+            });
+          } finally {
+            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+            if (socket) sendActionApproval(socket);
+          }
         },
       };
     },

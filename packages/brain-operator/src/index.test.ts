@@ -11,6 +11,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-re
 import {
   BRAIN_PROVIDER,
   BrainOperatorManager,
+  brainRunReceipt,
   type BrainTranscriptRecord,
   type BrainTranscripts,
 } from "./index.ts";
@@ -1558,3 +1559,89 @@ const toolResults = (transcripts: ReturnType<typeof memoryTranscripts>) =>
     const { message } = record.kind === "message" ? JSON.parse(record.payload) : {};
     return message?.role === "toolResult" ? [message] : [];
   });
+
+async function routineSetup(fixture = startCodexSseFixture()) {
+  const sessions = memoryTranscripts(fixture);
+  const routines = memoryTranscripts(fixture);
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: "You are a test brain.",
+    baseUrl: fixture.baseUrl,
+    transcripts: sessions.store,
+    routineTranscripts: routines.store,
+  });
+  cleanup.push(
+    () => void manager.close(),
+    () => fixture.stop(),
+  );
+  return { fixture, manager, sessions, routines };
+}
+
+describe("routine runs", () => {
+  test("a routine run records only to the routine transcript, and is never bound", async () => {
+    const { manager, sessions, routines } = await routineSetup();
+    const operator = await manager.createRoutine("run-1", MODEL);
+    expect(operator.target.threadId).toBe("routine:run-1");
+    await runOnce(operator, "run-1");
+    expect([...routines.threads.keys()]).toEqual(["routine:run-1"]);
+    expect([...sessions.threads.keys()]).toEqual([]);
+    // Not even the live operator: recovery reads its records instead.
+    await expect(manager.bind(operator.target)).rejects.toThrow("is not bindable");
+    // A foreground session whose name looks like a routine still binds normally.
+    const session = await manager.create("routine:x", 1, MODEL, "full-access");
+    expect(session.target.threadId).toBe("routine:x/1");
+    expect(await manager.bind(session.target)).toBe(session);
+    await runOnce(session, "c-session");
+    expect([...sessions.threads.keys()]).toEqual(["routine:x/1"]);
+  });
+
+  test("a routine run needs its own transcript and a well-formed run ID", async () => {
+    const fixture = startCodexSseFixture();
+    cleanup.push(() => fixture.stop());
+    const manager = new BrainOperatorManager({
+      credentialsFile: await fixtureCredentials(),
+      systemPrompt: "You are a test brain.",
+      baseUrl: fixture.baseUrl,
+      transcripts: memoryTranscripts().store,
+    });
+    cleanup.push(() => void manager.close());
+    await expect(manager.createRoutine("run-1", MODEL)).rejects.toThrow("routine transcript");
+    const { manager: withRoutines } = await routineSetup(fixture);
+    await expect(withRoutines.createRoutine("a/1", MODEL)).rejects.toThrow("Invalid routine run");
+    await expect(withRoutines.createRoutine("", MODEL)).rejects.toThrow("Invalid routine run");
+    // A run is fresh once: a second start would answer from its records without sending anything.
+    const started = await withRoutines.createRoutine("run-1", MODEL);
+    await runOnce(started, "run-1");
+    await withRoutines.discard(started);
+    await expect(withRoutines.createRoutine("run-1", MODEL)).rejects.toThrow("already started");
+  });
+
+  test("a run's receipt is read from its records without opening or sending anything", async () => {
+    const { fixture, manager, routines } = await routineSetup();
+    const completed = await manager.createRoutine("run-done", MODEL);
+    await runOnce(completed, "run-done");
+    expect(brainRunReceipt(routines.threads.get("routine:run-done")!)).toEqual({
+      admitted: ["run-done"],
+      terminal: { kind: "completed" },
+      open: false,
+    });
+
+    // A run whose daemon died mid-answer: admitted, no terminal event.
+    fixture.pace(200);
+    const started = fixture.nextRequest();
+    const interrupted = await manager.createRoutine("run-cut", MODEL);
+    await interrupted.dispatch({ kind: "prompt", text: "half way", commandId: "run-cut" });
+    await started;
+    const records = structuredClone(routines.threads.get("routine:run-cut")!);
+    const requests = fixture.requests.length;
+    const commits = routines.commits.length;
+    expect(brainRunReceipt(records)).toEqual({ admitted: ["run-cut"], open: true });
+    // Reading it opened nothing and sent nothing.
+    expect(fixture.requests).toHaveLength(requests);
+    expect(routines.commits).toHaveLength(commits);
+
+    // Nothing admitted at all.
+    expect(brainRunReceipt([])).toEqual({ admitted: [], open: false });
+    expect(() => brainRunReceipt([{ kind: "admission", payload: "{" }])).toThrow();
+  });
+});

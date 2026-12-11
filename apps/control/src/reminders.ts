@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   claimExecution,
+  closeInterruptedRun,
   hasOpenExecution,
   executionStatus,
   RoutineRunner,
@@ -582,12 +583,14 @@ export class ReminderStore {
   /**
    * Resumes a paused routine at `revision` from its next slot after now; occurrences that passed
    * while paused are never run. Refused while its last run's outcome is unknown, since enabling
-   * could then run it a second time.
+   * could then run it a second time, unless that run certainly stopped and `acknowledgeRun` names
+   * it: it is then closed as failed, its explanation kept, and never run again.
    */
   enableRoutine(
     id: string,
     revision: number,
     now: number,
+    acknowledgeRun?: string,
   ): { id: string; revision: number; nextDueAt: string } {
     return this.#transaction(() => {
       const row = this.#routine(id);
@@ -596,6 +599,14 @@ export class ReminderStore {
       if (row.revision !== revision)
         throw new ReminderConflictError(`Routine is at revision ${row.revision}`);
       if (row.paused_at === null) throw new ReminderConflictError("Routine is not paused");
+      if (acknowledgeRun !== undefined) {
+        if (row.paused_by_run !== acknowledgeRun)
+          throw new ReminderConflictError("The routine was not paused by that run");
+        if (!closeInterruptedRun(this.#database, id, acknowledgeRun, now))
+          throw new RoutineUnresolvedError(
+            "That run is not known to have stopped; it stays open until it settles",
+          );
+      }
       if (hasOpenExecution(this.#database, id))
         throw new RoutineUnresolvedError(
           "The routine's last run has no known outcome yet; it stays paused until it settles",
@@ -1047,8 +1058,8 @@ export class ReminderClock {
     return this.#store.pausedRoutines();
   }
 
-  enableRoutine(id: string, revision: number) {
-    const enabled = this.#store.enableRoutine(id, revision, this.#now());
+  enableRoutine(id: string, revision: number, acknowledgeRun?: string) {
+    const enabled = this.#store.enableRoutine(id, revision, this.#now(), acknowledgeRun);
     this.#tick(true);
     return enabled;
   }

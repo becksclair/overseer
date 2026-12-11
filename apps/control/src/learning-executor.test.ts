@@ -1,0 +1,485 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { brainRunReceipt } from "@overseer/brain-operator";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { readSkill, sha256 } from "./learning/skill.ts";
+import { learnedSkill } from "./learning/test-fixture.ts";
+import {
+  learningParts,
+  scheduleLearning,
+  seedEvidence,
+  type LearningPaths,
+} from "./learning-executor-fixture.ts";
+import { ownerLost } from "./learning-executor.ts";
+import { Ledger } from "./ledger.ts";
+import { createControlService } from "./service.ts";
+import type { RoutineClaim, RoutineExecutor } from "./routine-runs.ts";
+import { currentOwner, type RoutineOwner, routineThreadId } from "./routine-transcripts.ts";
+
+let cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.toReversed()) await cleanup();
+  cleanups = [];
+});
+
+const NEXT = "call:learning_next_evidence {}";
+
+async function harness() {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-learning-run-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const fixture = startCodexSseFixture();
+  cleanups.push(() => fixture.stop());
+  const workspace = join(directory, "project");
+  mkdirSync(join(workspace, ".agents", "skills"), { recursive: true });
+  const paths: LearningPaths = {
+    ledger: join(directory, "ledger.sqlite"),
+    state: join(directory, "learning", "reviewed.sqlite"),
+    workspace,
+    credentials: await fixtureCredentials(),
+    baseUrl: fixture.baseUrl,
+  };
+  const ledger = new Ledger(paths.ledger);
+  cleanups.push(() => ledger.close());
+  const sourceRef = seedEvidence(ledger);
+  const runId = scheduleLearning(ledger);
+  const execution = () =>
+    ledger.database
+      .query<{ state: string; ref: string | null; error: string | null }, []>(
+        "SELECT state, ref, error FROM routine_executions",
+      )
+      .get()!;
+  const pausedBy = () =>
+    ledger.database
+      .query<{ by: string | null }, []>("SELECT paused_by_run AS by FROM routines")
+      .get()!.by;
+  return { directory, fixture, paths, ledger, sourceRef, runId, execution, pausedBy };
+}
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** The daemon's learning executor in this process, and the tools its run is offered. */
+function inProcess(h: Harness, prompt: string) {
+  const offered: OperatorToolBinding[] = [];
+  const parts = learningParts(h.ledger, h.paths, currentOwner(), {
+    prompt,
+    onOperator(operator) {
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = (action, options) => {
+        if (options?.tools) offered.push(options.tools);
+        return dispatch(action, options);
+      };
+    },
+  });
+  cleanups.push(() => parts.manager.close());
+  return { ...parts, offered };
+}
+
+/** Answers each start only once `gate` resolves, as a slow start would. */
+function slowStart(executor: RoutineExecutor, gate: Promise<void>): RoutineExecutor {
+  return {
+    async start(claim, run) {
+      const started = await executor.start(claim, run);
+      await gate;
+      return started;
+    },
+    reconcile: (claim, ref, owner) => executor.reconcile(claim, ref, owner),
+  };
+}
+
+const unreadable = (): never => {
+  throw new Error("database is locked");
+};
+
+/** A process on this host that has exited. */
+async function goneOwner(self: RoutineOwner): Promise<RoutineOwner> {
+  const exited = Bun.spawn([process.execPath, "--eval", ""]);
+  await exited.exited;
+  return { ...self, instance: "gone", pid: exited.pid, started: "Thu Jan  1 00:00:00 2026" };
+}
+
+async function until(done: () => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error("condition timeout");
+    await Bun.sleep(5);
+  }
+}
+
+const reviewed = (paths: LearningPaths) => {
+  const state = new Database(paths.state, { readonly: true });
+  try {
+    return {
+      reviewed: state.query("SELECT source_ref FROM reviewed").values().flat(),
+      intents: state.query("SELECT source_ref, skill FROM skill_writes ORDER BY 1").values(),
+    };
+  } finally {
+    state.close();
+  }
+};
+
+/** A separate daemon process; each stdout line is one JSON report. */
+function daemon(
+  h: Harness,
+  mode: "run" | "recover" | "reconcile",
+  env: Record<string, string> = {},
+) {
+  const child = Bun.spawn(
+    [process.execPath, join(import.meta.dir, "learning-executor-process.ts"), mode],
+    {
+      cwd: import.meta.dir,
+      env: { PATH: process.env.PATH, LEARNING_PATHS: JSON.stringify(h.paths), ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  cleanups.push(() => child.kill("SIGKILL"));
+  const lines = (async function* () {
+    let buffer = "";
+    for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        yield JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
+        buffer = buffer.slice(newline + 1);
+      }
+    }
+  })();
+  return {
+    child,
+    async next() {
+      const line = await lines.next();
+      if (line.done)
+        throw new Error(`The daemon exited: ${await new Response(child.stderr).text()}`);
+      return line.value;
+    },
+  };
+}
+
+describe("scheduled learning runs", () => {
+  test("a run reads real evidence only once it is recorded running, and its tools end with it", async () => {
+    const h = await harness();
+    const { executor, offered } = inProcess(h, NEXT);
+    const gate = Promise.withResolvers<void>();
+    const runner = h.ledger.reminders.routineRunner({
+      learning: slowStart(executor, gate.promise),
+    });
+    cleanups.push(() => runner.stop());
+    runner.drain();
+
+    // The model asks for evidence while the start is still unanswered: nothing is read.
+    await until(() => h.fixture.requests.length === 1);
+    await Bun.sleep(150);
+    expect(h.execution()).toMatchObject({ state: "starting", ref: null });
+    expect(h.fixture.requests).toHaveLength(1);
+    expect(h.fixture.requests[0]!.tools).toContain("learning_next_evidence");
+
+    gate.resolve();
+    await until(() => h.execution().state === "completed");
+    expect(h.execution()).toMatchObject({ ref: routineThreadId(h.runId) });
+    const [output] = h.fixture.requests[1]!.toolOutputs;
+    expect(output).toContain('source="learning"');
+    expect(output).toContain(h.sourceRef);
+    expect(output).toContain("Resume playback on the kitchen speaker");
+
+    // The run's transcript is its own; no session transcript was written.
+    expect(h.ledger.routineTranscripts.records(h.runId).length).toBeGreaterThan(0);
+    expect(
+      h.ledger.database.query("SELECT count(*) AS n FROM brain_transcript_entries").get(),
+    ).toEqual({ n: 0 });
+
+    // Once the run has ended, its tools answer nothing.
+    expect(await offered[0]!.invoke("learning_next_evidence", {}, { toolCallId: "late" })).toEqual({
+      kind: "denied",
+      reason: "The learning run is not active",
+    });
+    expect(h.fixture.requests).toHaveLength(2);
+  });
+
+  test("a start the runner never records as running is denied every tool", async () => {
+    const h = await harness();
+    const { executor } = inProcess(h, NEXT);
+    const gate = Promise.withResolvers<void>();
+    const runner = h.ledger.reminders.routineRunner(
+      { learning: slowStart(executor, gate.promise) },
+      { stopGraceMs: 0 },
+    );
+    runner.drain();
+    await until(() => h.fixture.requests.length === 1);
+    // Stopping past its grace, the runner records nothing more for this start.
+    await runner.stop();
+    gate.resolve();
+
+    await until(() => h.fixture.requests.length === 2);
+    const [output] = h.fixture.requests[1]!.toolOutputs;
+    expect(output).toContain("The learning run is not active");
+    expect(output).not.toContain(h.sourceRef);
+    expect(h.execution()).toMatchObject({ state: "starting", ref: null });
+    // The review state was never even opened.
+    expect(existsSync(h.paths.state)).toBe(false);
+  });
+
+  test("a live run whose record no longer says it is running is denied its tools", async () => {
+    const h = await harness();
+    // A long answer keeps the run going while its tools are called.
+    const { executor, offered } = inProcess(h, "x".repeat(400));
+    h.fixture.pace(20);
+    const routines = h.ledger.reminders.routineRunner({ learning: executor });
+    cleanups.push(() => routines.stop());
+    routines.drain();
+    await until(() => h.execution().state === "running");
+    const [tools] = offered;
+    const call = { toolCallId: "direct" };
+    expect(await tools!.invoke("learning_next_evidence", {}, call)).toMatchObject({
+      kind: "untrusted",
+      data: { sourceRef: h.sourceRef },
+    });
+    // A peer settled it meanwhile: the run may still be going, but nothing more is read.
+    h.ledger.database.exec("UPDATE routine_executions SET state = 'indeterminate'");
+    expect(await tools!.invoke("learning_list_skills", {}, call)).toEqual({
+      kind: "denied",
+      reason: "The learning run is no longer active",
+    });
+  });
+
+  test("recovery settles only from a terminal receipt or an owner known to be gone", async () => {
+    const h = await harness();
+    const self = currentOwner();
+    const { executor } = learningParts(h.ledger, h.paths, self);
+    const gone = await goneOwner(self);
+    const claim = { runId: h.runId } as Parameters<RoutineExecutor["reconcile"]>[0];
+
+    // Owners whose death cannot be verified here: none, another host's, a live peer, a process
+    // this user cannot signal, and a live process with no recorded start.
+    expect(ownerLost(null, self)).toBe(false);
+    expect(ownerLost({ ...gone, host: "another-host" }, self)).toBe(false);
+    expect(ownerLost({ ...self, instance: "peer" }, self)).toBe(false);
+    // Unless this runs as root, which may signal any process.
+    if (process.getuid?.() !== 0)
+      expect(ownerLost({ ...self, instance: "peer", pid: 1, started: "x" }, self)).toBe(false);
+    expect(ownerLost({ ...self, instance: "peer", started: "" }, self)).toBe(false);
+    // Owners certainly gone: an exited process, this process's own instance, or a reused pid.
+    expect(ownerLost(gone, self)).toBe(true);
+    expect(ownerLost(self, self)).toBe(true);
+    expect(ownerLost({ ...self, instance: "peer", started: gone.started }, self)).toBe(true);
+
+    expect(await executor.reconcile(claim, null, { ...gone, host: "another-host" })).toEqual({
+      status: "unknown",
+    });
+    expect(await executor.reconcile(claim, null, gone)).toEqual({
+      status: "failed",
+      error: "The learning run stopped before it was admitted",
+    });
+  });
+
+  test("a gone owner's records are read again before its run is classified", async () => {
+    const h = await harness();
+    const self = currentOwner();
+    const { executor, manager } = learningParts(h.ledger, h.paths, self, {
+      prompt: "Nothing to review today",
+    });
+    cleanups.push(() => manager.close());
+    const claim = { runId: h.runId, action: {} } as RoutineClaim;
+    const { settled } = await executor.start(claim, { admitted: Promise.resolve(false) });
+    expect(await settled).toEqual({ status: "completed" });
+    const records = h.ledger.routineTranscripts.records(h.runId);
+    const end = records.findIndex(
+      (_, index) => brainRunReceipt(records.slice(0, index + 1)).terminal !== undefined,
+    );
+    const unfinished = records.slice(0, end);
+    expect(brainRunReceipt(unfinished)).toEqual({ admitted: [h.runId], open: true });
+    const gone = await goneOwner(self);
+
+    // The owner recorded the rest between the first read and its exit.
+    let reads = 0;
+    const recovering = (later: () => typeof records, first: () => typeof records = () => []) => {
+      reads = 0;
+      const parts = learningParts(h.ledger, h.paths, self, {
+        transcripts: { records: () => (reads++ === 0 ? first() : later()) },
+      });
+      cleanups.push(() => parts.manager.close());
+      return parts.executor;
+    };
+    expect(await recovering(() => records).reconcile(claim, null, gone)).toEqual({
+      status: "completed",
+    });
+    expect(await recovering(() => unfinished).reconcile(claim, null, gone)).toEqual({
+      status: "interrupted",
+      reason: "The learning run stopped before it finished; a skill write may be incomplete",
+    });
+    expect(await recovering(unreadable).reconcile(claim, null, gone)).toEqual({
+      status: "unknown",
+    });
+    expect(await recovering(() => records, unreadable).reconcile(claim, null, gone)).toEqual({
+      status: "unknown",
+    });
+    expect(reads).toBe(1);
+    // A possibly live owner can still be adding records: nothing is concluded from them.
+    const live = { ...self, instance: "peer" };
+    expect(await recovering(() => records).reconcile(claim, null, live)).toEqual({
+      status: "unknown",
+    });
+    expect(reads).toBe(1);
+  });
+});
+
+describe("scheduled learning runs across processes", () => {
+  test("a peer daemon leaves a live owner's run alone", async () => {
+    const h = await harness();
+    h.fixture.pace(40);
+    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT });
+    expect(await owner.next()).toMatchObject({ event: "starting" });
+    expect(await owner.next()).toMatchObject({ event: "running", state: "running" });
+
+    const peer = daemon(h, "reconcile");
+    expect(await peer.next()).toMatchObject({
+      event: "reconciled",
+      state: "running",
+      pausedBy: null,
+    });
+    expect(await peer.child.exited).toBe(0);
+    // The owner was still running its brain run when the peer looked.
+    expect(owner.child.exitCode).toBeNull();
+
+    expect(await owner.next()).toMatchObject({ event: "settled", state: "completed" });
+    expect(await owner.child.exited).toBe(0);
+    expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
+  }, 30_000);
+
+  test("a peer booting while a live owner is still starting leaves its run alone", async () => {
+    const h = await harness();
+    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT, LEARNING_HOLD_START_MS: "3000" });
+    expect(await owner.next()).toMatchObject({ event: "starting", state: "starting" });
+
+    const peer = daemon(h, "recover");
+    // Still starting when the peer recovered: neither paused nor reported as interrupted.
+    expect(await peer.next()).toMatchObject({
+      event: "recovered",
+      state: "starting",
+      pausedBy: null,
+      notices: 0,
+    });
+    expect(await peer.child.exited).toBe(0);
+
+    expect(await owner.next()).toMatchObject({ event: "running", state: "running" });
+    expect(await owner.next()).toMatchObject({
+      event: "settled",
+      state: "completed",
+      pausedBy: null,
+      notices: 0,
+    });
+    expect(await owner.child.exited).toBe(0);
+    expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
+  }, 30_000);
+
+  test("a run killed between a skill write and its receipt pauses, and nothing is sent again", async () => {
+    const h = await harness();
+    const content = learnedSkill("Reselect the speaker before resuming playback.");
+    const write = `call:learning_write_skill ${JSON.stringify({ name: "retry-playback", content, expected: "absent" })}`;
+    const owner = daemon(h, "run", { LEARNING_PROMPT: write, LEARNING_CRASH_BEFORE_RECEIPT: "1" });
+    expect(await owner.child.exited).not.toBe(0);
+    expect(owner.child.signalCode).toBe("SIGKILL");
+
+    // The skill was published and its intent recorded; the record was never acknowledged.
+    expect(await readSkill(h.paths.workspace, "retry-playback")).toMatchObject({
+      learned: true,
+      sha256: sha256(content),
+    });
+    expect(reviewed(h.paths)).toEqual({
+      reviewed: [],
+      intents: [[h.sourceRef, "retry-playback"]],
+    });
+    expect(h.execution()).toMatchObject({ state: "running", ref: routineThreadId(h.runId) });
+    const sent = h.fixture.requests.length;
+    expect(sent).toBe(1);
+
+    // An unrelated write still waiting for its own run.
+    const state = new Database(h.paths.state);
+    state
+      .query("INSERT INTO skill_writes VALUES ('t3:other', ?, 'other-skill', ?)")
+      .run(h.paths.workspace, "0".repeat(64));
+    state.close();
+
+    // One owner for the restarted daemon's runner and executor, as the daemon shares it.
+    const restartedOwner = currentOwner();
+    const restarted = learningParts(h.ledger, h.paths, restartedOwner, { prompt: NEXT });
+    cleanups.push(() => restarted.manager.close());
+    const runner = h.ledger.reminders.routineRunner(
+      { learning: restarted.executor },
+      { owner: restartedOwner },
+    );
+    cleanups.push(() => runner.stop());
+    await runner.reconcile();
+    await runner.reconcile();
+    expect(h.execution()).toMatchObject({
+      state: "indeterminate",
+      error: "The learning run stopped before it finished; a skill write may be incomplete",
+    });
+    expect(h.pausedBy()).toBe(h.runId);
+    expect(h.ledger.reminders.unacknowledged()).toHaveLength(1);
+    expect(
+      h.ledger.database
+        .query("SELECT interrupted_at IS NOT NULL AS marked FROM routine_executions")
+        .get(),
+    ).toEqual({ marked: 1 });
+    // Nothing was re-prompted, rewritten or acknowledged.
+    expect(h.fixture.requests).toHaveLength(sent);
+    expect(reviewed(h.paths)).toEqual({
+      reviewed: [],
+      intents: [
+        ["t3:other", "other-skill"],
+        [h.sourceRef, "retry-playback"],
+      ],
+    });
+    expect((await readSkill(h.paths.workspace, "retry-playback")).sha256).toBe(sha256(content));
+
+    // The user can resume the routine only by acknowledging this exact run; it is closed, not rerun.
+    await runner.stop();
+    const service = createControlService({ ledger: h.ledger, authenticate: () => true });
+    cleanups.push(() => service.close());
+    const call = (route: string, body?: object) =>
+      fetch(`http://127.0.0.1:${service.server.port}${route}`, {
+        ...(body && { method: "POST", body: JSON.stringify(body) }),
+        headers: { "content-type": "application/json" },
+      });
+    const [paused] = (
+      (await (await call("/v1/routines/paused")).json()) as {
+        routines: Array<{ id: string; revision: number; pausedBy: Record<string, unknown> }>;
+      }
+    ).routines;
+    expect(paused!.pausedBy).toMatchObject({
+      runId: h.runId,
+      state: "indeterminate",
+      error: "The learning run stopped before it finished; a skill write may be incomplete",
+      interruptedAt: expect.any(String),
+    });
+    const enable = `/v1/routines/${paused!.id}/enable`;
+    const { revision } = paused!;
+    expect((await call(enable, { revision })).status).toBe(409);
+    const wrongRun = await call(enable, { revision, acknowledgeRun: crypto.randomUUID() });
+    expect(wrongRun.status).toBe(409);
+    expect(await wrongRun.json()).toMatchObject({
+      error: { message: "The routine was not paused by that run" },
+    });
+    expect((await call(enable, { revision: revision + 1, acknowledgeRun: h.runId })).status).toBe(
+      409,
+    );
+    expect(h.execution().state).toBe("indeterminate");
+    const enabled = await call(enable, { revision, acknowledgeRun: h.runId });
+    expect(enabled.status).toBe(200);
+    const { routine } = (await enabled.json()) as { routine: { nextDueAt: string } };
+    expect(Date.parse(routine.nextDueAt)).toBeGreaterThan(Date.now());
+    expect(h.execution()).toMatchObject({
+      state: "failed",
+      error: "The learning run stopped before it finished; a skill write may be incomplete",
+    });
+    expect(h.pausedBy()).toBeNull();
+    // Closing it sent nothing and touched no skill or write intent.
+    expect(h.fixture.requests).toHaveLength(sent);
+    expect(reviewed(h.paths).intents).toHaveLength(2);
+    expect((await readSkill(h.paths.workspace, "retry-playback")).sha256).toBe(sha256(content));
+  }, 30_000);
+});

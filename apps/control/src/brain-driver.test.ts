@@ -628,6 +628,37 @@ describe("brain driver", () => {
     }
   });
 
+  test("a legacy command in a brain task's retry slot keeps the retry unsent", async () => {
+    const { fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    // Committed by a daemon from before the runtime's operator IDs were reserved.
+    const reserved = ledger.isReservedCommandId;
+    ledger.isReservedCommandId = () => false;
+    ledger.commitCommand({
+      ...command("voice-1", epoch, "c1:retry"),
+      taskId: "task-earlier",
+      type: "TaskCancel",
+      payload: { reason: "Stop" },
+    });
+    ledger.isReservedCommandId = reserved;
+    // Today's daemon refuses that ID for new work.
+    expect(() => ledger.commitCommand(task("voice-1", epoch, "c2:retry", "New"))).toThrow(
+      "reserved_command_id",
+    );
+    // "(no reply)" fails the first attempt, which would be retried as "c1:retry".
+    ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
+    const { runtime } = await start(ledger);
+    try {
+      await until(() => outcomes(ledger, "voice-1").length === 1);
+      expect(outcomes(ledger, "voice-1")[0]?.type).toBe("TaskFailed");
+      expect(fixture.requests).toHaveLength(1);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("a task whose ID looks like an earlier task's retry is not confirmed by that retry", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");
@@ -656,7 +687,9 @@ describe("brain driver", () => {
         () =>
           ledger.taskDispatchForCommand("c1")?.state === "cancelled" && !ledger.operatorSettling(),
       );
-      // A client's next task uses that ID, and the daemon dies right after claiming it.
+      // A client's next task uses that ID, as a daemon from before the reservation allowed, and the
+      // daemon dies right after claiming it.
+      ledger.isReservedCommandId = () => false;
       ledger.commitCommand(task("voice-1", control.epoch, "c1:retry", "Unsent task"));
       expect(ledger.claimTaskDispatch("c1:retry")?.state).toBe("dispatching");
       ledger.database.exec(`VACUUM INTO '${join(directory, "claimed.sqlite")}'`);

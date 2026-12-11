@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { ReminderTransaction } from "./reminders.ts";
+import type { RoutineOwner } from "./routine-transcripts.ts";
 
 /**
  * Durable execution of scheduled routines (ADR 0004). The clock claims an occurrence and pins what
@@ -21,17 +22,41 @@ export type RoutineClaim = {
 
 export type RoutineOutcome = { status: "completed" } | { status: "failed"; error: string };
 
+/** What the runner tells a start about its own bookkeeping. */
+export type RoutineStart = {
+  /**
+   * True once this run is durably recorded as running under the ref `start` returned; false if
+   * that never happens (a peer settled or superseded it, or the daemon stopped first). Authority the
+   * run hands out, such as its tools, should wait for this; `start` itself must not.
+   */
+  admitted: Promise<boolean>;
+};
+
 export type RoutineExecutor = {
   /**
    * Starts the run identified by `claim.runId`. Throw `RoutineNotStartedError` only when nothing
    * can have happened; any other failure is treated as an uncertain effect.
    */
-  start(claim: RoutineClaim): Promise<{ ref: string; settled: Promise<RoutineOutcome> }>;
-  /** Reports what became of a run, from its receipt. Must never start work. */
+  start(
+    claim: RoutineClaim,
+    run: RoutineStart,
+  ): Promise<{ ref: string; settled: Promise<RoutineOutcome> }>;
+  /**
+   * Reports what became of a run, from its receipt and `owner`, the process that reserved its
+   * start. Must never start work. `unknown` leaves the run alone (its owner may still be live);
+   * `interrupted` means the run certainly stopped without an outcome its receipts can settle, so
+   * it stays open and its routine pauses.
+   */
   reconcile(
     claim: RoutineClaim,
     ref: string | null,
-  ): Promise<RoutineOutcome | { status: "running" } | { status: "unknown" }>;
+    owner: RoutineOwner | null,
+  ): Promise<
+    | RoutineOutcome
+    | { status: "running" }
+    | { status: "unknown" }
+    | { status: "interrupted"; reason: string }
+  >;
 };
 
 /** Thrown by `RoutineExecutor.start` when it is certain the run did not begin. */
@@ -113,6 +138,8 @@ export type RoutineRunStatus = {
   state: RoutineExecutionState;
   error?: string;
   settledAt?: string;
+  /** When its owner was found to have stopped without an outcome; only then may it be acknowledged. */
+  interruptedAt?: string;
 };
 
 /** One run's status, as an operator sees it while deciding whether to resume its routine. */
@@ -125,9 +152,13 @@ export function executionStatus(database: Database, runId: string): RoutineRunSt
         state: RoutineExecutionState;
         error: string | null;
         settled_at: number | null;
+        interrupted_at: number | null;
       },
       [string]
-    >("SELECT run_id, due_at, state, error, settled_at FROM routine_executions WHERE run_id = ?")
+    >(
+      `SELECT run_id, due_at, state, error, settled_at, interrupted_at FROM routine_executions
+        WHERE run_id = ?`,
+    )
     .get(runId);
   if (!row) return null;
   return {
@@ -136,7 +167,35 @@ export function executionStatus(database: Database, runId: string): RoutineRunSt
     state: row.state,
     ...(row.error === null ? {} : { error: row.error }),
     ...(row.settled_at === null ? {} : { settledAt: new Date(row.settled_at).toISOString() }),
+    ...(row.interrupted_at === null
+      ? {}
+      : { interruptedAt: new Date(row.interrupted_at).toISOString() }),
   };
+}
+
+/**
+ * Closes `runId`, open since its owner certainly stopped without an outcome, as failed: the user
+ * has acknowledged it, and its explanation stays. Anything else, including a run whose owner may
+ * still be live, is left open. Call inside the transaction that resumes its routine.
+ */
+export function closeInterruptedRun(
+  database: Database,
+  routineId: string,
+  runId: string,
+  now: number,
+): boolean {
+  const closed = database
+    .query(
+      `UPDATE routine_executions SET state = 'failed', settled_at = ?
+        WHERE run_id = ? AND routine_id = ? AND state = 'indeterminate'
+          AND interrupted_at IS NOT NULL`,
+    )
+    .run(now, runId, routineId).changes;
+  if (closed)
+    database
+      .query("UPDATE routine_runs SET state = 'completed', completed_at = ? WHERE run_id = ?")
+      .run(now, runId);
+  return closed > 0;
 }
 
 export function hasOpenExecution(database: Database, routineId: string): boolean {
@@ -178,10 +237,11 @@ type ExecutionRow = {
   ref: string | null;
   error: string | null;
   claimed_at: number;
+  owner: string | null;
 };
 
 const EXECUTION_COLUMNS = `run_id, routine_id, title, executor, action_json, due_at, state, ref,
-  error, claimed_at`;
+  error, claimed_at, owner`;
 
 function claimOf(row: ExecutionRow): RoutineClaim {
   const { input } = JSON.parse(row.action_json) as RoutineAction;
@@ -207,6 +267,10 @@ function execution(row: ExecutionRow): RoutineExecution {
 
 export type RoutineRunnerOptions = {
   now?: () => number;
+  /** This process, recorded with each start it reserves. */
+  owner?: RoutineOwner;
+  /** Runs on each reconcile tick, for housekeeping such as transcript retention. */
+  onReconcile?: (now: number) => void;
   onError?: (error: unknown) => void;
   /** How long `stop()` waits for starts already underway. */
   stopGraceMs?: number;
@@ -220,9 +284,13 @@ export class RoutineRunner {
   readonly #now: () => number;
   readonly #onError?: (error: unknown) => void;
   readonly #stopGraceMs: number;
+  readonly #owner: string | null;
+  readonly #onReconcile?: (now: number) => void;
   readonly #inFlight = new Set<Promise<void>>();
   /** Runs this process started and is still awaiting; others are reconciled instead. */
   readonly #watching = new Set<string>();
+  /** Runs this runner is starting: their executor has not yet answered. */
+  readonly #starting = new Set<string>();
   #timer: ReturnType<typeof setInterval> | undefined;
   /** No new starts or reconciles. */
   #stopped = false;
@@ -241,6 +309,8 @@ export class RoutineRunner {
     this.#now = options.now ?? Date.now;
     this.#onError = options.onError;
     this.#stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+    this.#owner = options.owner ? JSON.stringify(options.owner) : null;
+    this.#onReconcile = options.onReconcile;
   }
 
   /**
@@ -250,8 +320,12 @@ export class RoutineRunner {
    */
   recover(): void {
     const now = this.#now();
+    // A start recorded without its owner may have reached its executor; one with an owner is
+    // left to its executor's receipt, since that owner may still be starting it. With no executor
+    // to ask, it is treated as interrupted.
     for (const row of this.#rows("starting"))
-      this.#markIndeterminate(row, now, "Interrupted while starting");
+      if (row.owner === null || !this.#executors.has(row.executor))
+        this.#markIndeterminate(row, now, "Interrupted while starting");
     this.#track(this.reconcile());
     this.#timer = setInterval(() => this.#track(this.reconcile()), RECONCILE_MS);
     this.#timer.unref?.();
@@ -264,10 +338,10 @@ export class RoutineRunner {
       const now = this.#now();
       const reserved = this.#database
         .query(
-          `UPDATE routine_executions SET state = 'starting', started_at = ?
+          `UPDATE routine_executions SET state = 'starting', started_at = ?, owner = ?
             WHERE run_id = ? AND state = 'claimed'`,
         )
-        .run(now, row.run_id).changes;
+        .run(now, this.#owner, row.run_id).changes;
       if (!reserved) continue;
       const executor = this.#executors.get(row.executor);
       if (!executor) {
@@ -307,10 +381,27 @@ export class RoutineRunner {
   }
 
   async #start(executor: RoutineExecutor, row: ExecutionRow): Promise<void> {
+    const { promise: admitted, resolve: admit } = Promise.withResolvers<boolean>();
+    this.#starting.add(row.run_id);
+    try {
+      await this.#startOnce(executor, row, admitted, admit);
+    } finally {
+      this.#starting.delete(row.run_id);
+      // Every path that did not record this run as running denies its admission.
+      admit(false);
+    }
+  }
+
+  async #startOnce(
+    executor: RoutineExecutor,
+    row: ExecutionRow,
+    admitted: Promise<boolean>,
+    admit: (value: boolean) => void,
+  ): Promise<void> {
     const claim = claimOf(row);
     let started: Awaited<ReturnType<RoutineExecutor["start"]>>;
     try {
-      started = await executor.start(claim);
+      started = await executor.start(claim, { admitted });
     } catch (error) {
       if (this.#closed) return;
       // A peer's recovery may already have marked this start indeterminate; the answer still counts.
@@ -322,7 +413,9 @@ export class RoutineRunner {
       else this.#markIndeterminate(row, this.#now(), describe(error));
       return;
     }
-    if (this.#closed) return;
+    // Unrecorded, the run's outcome is left to its receipt; nothing here awaits it.
+    const unwatched = () => void started.settled.catch(() => {});
+    if (this.#closed) return unwatched();
     // A peer's recovery may already have marked this run indeterminate, or recorded it running
     // from a receipt without knowing its ref. A settled outcome that won the race stands.
     const running = this.#database
@@ -332,7 +425,8 @@ export class RoutineRunner {
             OR (state = 'running' AND ref IS NULL))`,
       )
       .run(started.ref, row.run_id).changes;
-    if (!running) return;
+    if (!running) return unwatched();
+    admit(true);
     // Awaited outside the start, so a long run does not hold up `stop()`.
     this.#watching.add(row.run_id);
     void started.settled
@@ -347,17 +441,27 @@ export class RoutineRunner {
   /** Settles outstanding runs this process is not already awaiting, from their receipts. */
   async reconcile(): Promise<void> {
     if (this.#stopped) return;
-    const rows = [...this.#rows("indeterminate"), ...this.#rows("running")].filter(
-      ({ run_id }) => !this.#watching.has(run_id),
-    );
+    try {
+      this.#onReconcile?.(this.#now());
+    } catch (error) {
+      this.#onError?.(error);
+    }
+    const rows = [
+      ...this.#rows("indeterminate"),
+      ...this.#rows("running"),
+      ...this.#rows("starting").filter((row) => row.owner !== null),
+    ].filter(({ run_id }) => !this.#watching.has(run_id) && !this.#starting.has(run_id));
     for (const row of rows) {
       const executor = this.#executors.get(row.executor);
       if (!executor) continue;
       try {
-        const result = await executor.reconcile(claimOf(row), row.ref);
+        const result = await executor.reconcile(claimOf(row), row.ref, ownerOf(row));
         if (this.#closed) return;
         if (result.status === "completed" || result.status === "failed")
           this.#settle(row.run_id, [row.state], result);
+        // Stopped without an outcome its receipts can settle: keep it open and pause its routine.
+        else if (result.status === "interrupted")
+          this.#markIndeterminate(row, this.#now(), result.reason, true);
         else if (result.status === "running" && row.state === "indeterminate")
           this.#database
             .query(`UPDATE routine_executions SET state = 'running'
@@ -396,15 +500,30 @@ export class RoutineRunner {
    * The run may or may not have happened. Pause its routine and leave one item for the user; the
    * run is reconciled from its receipt, never started again.
    */
-  #markIndeterminate(row: ExecutionRow, now: number, reason: string): void {
+  /**
+   * Keeps a run open and pauses its routine, telling the user once. `interrupted` records that its
+   * owner certainly stopped, which only an explicit acknowledgement may close.
+   */
+  #markIndeterminate(row: ExecutionRow, now: number, reason: string, interrupted = false): void {
     this.#transaction(() => {
+      const error = reason.slice(0, 500);
       const changed = this.#database
         .query(
-          `UPDATE routine_executions SET state = 'indeterminate', error = ?
+          `UPDATE routine_executions SET state = 'indeterminate', error = ?, interrupted_at = ?
             WHERE run_id = ? AND state IN ('starting', 'running')`,
         )
-        .run(reason.slice(0, 500), row.run_id).changes;
-      if (!changed) return;
+        .run(error, interrupted ? now : null, row.run_id).changes;
+      if (!changed) {
+        // Already open and paused: only the interruption is new.
+        if (interrupted)
+          this.#database
+            .query(
+              `UPDATE routine_executions SET error = ?, interrupted_at = ?
+                WHERE run_id = ? AND state = 'indeterminate' AND interrupted_at IS NULL`,
+            )
+            .run(error, now, row.run_id);
+        return;
+      }
       this.#database
         .query(
           `UPDATE routines SET paused_at = coalesce(paused_at, ?),
@@ -441,6 +560,18 @@ export class RoutineRunner {
     this.#inFlight.add(tracked);
     void tracked.finally(() => this.#inFlight.delete(tracked));
   }
+}
+
+/** The recorded owner, or null when absent or not in the expected shape. */
+function ownerOf(row: ExecutionRow): RoutineOwner | null {
+  if (row.owner === null) return null;
+  const owner = JSON.parse(row.owner) as Partial<RoutineOwner>;
+  return typeof owner.host === "string" &&
+    Number.isSafeInteger(owner.pid) &&
+    typeof owner.started === "string" &&
+    typeof owner.instance === "string"
+    ? (owner as RoutineOwner)
+    : null;
 }
 
 function describe(error: unknown): string {

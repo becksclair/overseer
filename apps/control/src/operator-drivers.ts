@@ -54,6 +54,8 @@ export type BrainDriver = { manager: BrainOperatorManager; model: string };
 export function brainFromEnvironment(
   environment: NodeJS.ProcessEnv,
   transcripts: BrainTranscripts,
+  /** Where scheduled routine runs record their brain threads; without it they cannot run. */
+  routineTranscripts?: BrainTranscripts,
 ): BrainDriver {
   const manager = new BrainOperatorManager({
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
@@ -62,6 +64,7 @@ export function brainFromEnvironment(
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     projectId: BRAIN_PROJECT_ID,
     transcripts,
+    ...(routineTranscripts && { routineTranscripts }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
