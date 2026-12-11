@@ -3255,15 +3255,9 @@ export class Ledger {
     return /:(?:retry|rest|abort)$/u.test(commandId) || commandId.startsWith("coordinator-report:");
   }
 
-  /** Whether a committed command already owns `commandId`. Reads only. */
-  commandReceiptExists(commandId: string): boolean {
-    return (
-      this.database
-        .query<{ found: number }, [string]>(
-          "SELECT 1 AS found FROM command_receipts WHERE command_id = ?",
-        )
-        .get(commandId) !== null
-    );
+  /** Whether a Cancel, approval or answer for the operator was recorded under `commandId`. */
+  operatorActionExists(commandId: string): boolean {
+    return this.operatorAction(commandId) !== null;
   }
 
   commandResult(input: unknown): CommitResult | null {

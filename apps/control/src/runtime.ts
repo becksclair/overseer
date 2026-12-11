@@ -558,6 +558,10 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+const SHARED_ID = "The command ID is shared with earlier operator work";
+const REPORT_COMMAND_PREFIX = "coordinator-report:";
+/** An ID the runtime derived from another: a task's send-back, or the abort of one. */
+const DERIVED_ID = /^(.*):(?:retry|rest|abort)$/u;
 
 /** What a caller waiting on T3 gets once overseerd is closing: it sends nothing, as in an outage. */
 const closingError = () =>
@@ -760,11 +764,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   // was never dispatched must not inherit the previous run's events.
   let resume = recoveredTask?.state === "active" || settlingAtStartup;
   /**
-   * Whether a committed client command owns `id`. Commands committed before the runtime's derived
-   * IDs were reserved can sit in those slots, and the operator would answer for them instead.
+   * Whether the operator's receipt for `id` could belong to other work than `own`'s, a task, a
+   * control action or a coordinator report sending under its own ID. The runtime derives IDs from
+   * a task's (`<id>:retry`, `<id>:rest`, `…:abort`) and from report IDs, and commands committed
+   * before those slots were reserved can sit in them. Only work that may have reached the operator
+   * counts: a task, a control action, or a report with a delivery attempt.
    */
-  const ownedElsewhere = (id: string) =>
-    ledger.commandReceiptExists(id) || ledger.taskDispatchForCommand(id) !== null;
+  const sharedReceipt = (id: string, own: string, kind: "task" | "action" | "report") => {
+    if ((kind !== "task" || id !== own) && ledger.taskDispatchForCommand(id)) return true;
+    if ((kind !== "action" || id !== own) && ledger.operatorActionExists(id)) return true;
+    if (
+      (kind !== "report" || id !== own) &&
+      id.startsWith(REPORT_COMMAND_PREFIX) &&
+      ledger.coordinatorWorkerReportDeliveryAttempt(id.slice(REPORT_COMMAND_PREFIX.length))
+    )
+      return true;
+    // Only a task derives further IDs from its own.
+    for (let base = DERIVED_ID.exec(id)?.[1]; base !== undefined; base = DERIVED_ID.exec(base)?.[1])
+      if (base !== own && ledger.taskDispatchForCommand(base)) return true;
+    return false;
+  };
+  /** `sharedReceipt` for an ID a task's recovery or Cancel reads: its own, a send-back or a report. */
+  const sharedForTask = (task: ActiveTask, id: string) =>
+    ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId).includes(id)
+      ? sharedReceipt(id, id, "report")
+      : sharedReceipt(id, task.commandId, "task");
   /**
    * An operator with durable receipts can confirm sends whose answer the daemon never recorded.
    * When every send the recovered task is unsure of was accepted, it is active again and its
@@ -776,16 +800,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A Cancel left outstanding settles the task itself, reading the same receipts first.
     if (!task || task.sessionId !== sessionId || task.cancelledBy || !operator.durableReceipts)
       return;
-    // Task IDs come from clients and send-back IDs are derived from them, so one receipt can
-    // answer for another task's command. A receipt whose ID another task could own confirms
-    // nothing.
-    const ambiguous = (id: string) => {
-      if (id !== task.commandId && ownedElsewhere(id)) return true;
-      const derived = /^(.*):(?:retry|rest|abort)$/.exec(id)?.[1];
-      return derived !== undefined && derived !== task.commandId && ownedElsewhere(derived);
-    };
+    // A receipt whose ID other work could own confirms nothing.
     const accepted = (id: string) =>
-      ambiguous(id)
+      sharedForTask(task, id)
         ? Promise.resolve(false)
         : operator.reconcile(id).then(
             (receipt) => receipt?.commandId === id && receipt.kind === "accepted",
@@ -1570,11 +1587,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       replayDeferredCoordinatorCompletion();
       return;
     }
-    const commandId = `coordinator-report:${report.reportId}`;
-    // A client command committed under this ID would answer for the report, so it is not sent.
-    if (ownedElsewhere(commandId)) {
-      ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "delivery_indeterminate");
-      replayDeferredCoordinatorCompletion();
+    const commandId = `${REPORT_COMMAND_PREFIX}${report.reportId}`;
+    // Earlier work's receipt could answer for it, so it is neither sent nor reconciled. It stays
+    // pending, so the parent cannot settle as if the coordinator had read it; a Cancel fences it.
+    if (sharedReceipt(commandId, commandId, "report")) {
+      options.onError?.(
+        new Error(`Coordinator report ${report.reportId} shares its command ID with earlier work`),
+      );
       return;
     }
     const action: OperatorAction = {
@@ -1661,6 +1680,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     let operator: OperatorContract | undefined;
     let unavailable = false;
+    // A task committed before the runtime's IDs were reserved can share one with earlier work,
+    // whose receipt the operator would answer with. It fails unsent; its own receipt stays.
+    if (!result && sharedReceipt(claimed.commandId, claimed.commandId, "task"))
+      result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -1920,6 +1943,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ];
       let confirmed = true;
       for (const id of followups.length ? followups : [task.commandId]) {
+        // A receipt other work could own does not show this task's admission.
+        if (sharedForTask(task, id)) {
+          confirmed = false;
+          break;
+        }
         const receipt = await operator?.reconcile(id).catch(() => undefined);
         if (!isActive(task)) return;
         if (
@@ -1956,6 +1984,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     if (!operator || !canStillReach(task, operator))
       result = { ...NOT_SENT, commandId: claimed.commandId };
+    // Committed before the runtime's IDs were reserved, it could be answered with other work's
+    // receipt, so it is refused unsent.
+    else if (sharedReceipt(claimed.commandId, claimed.commandId, "action"))
+      result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
     else if (claimed.kind === "abort")
       result = await interrupt(operator, task.commandId, actionFromDurable(claimed));
     else
@@ -3175,7 +3207,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     // A command committed before these IDs were reserved may own this one or its abort. The operator
     // would answer with that command's receipt, so nothing is sent, as for a refused follow-up.
-    if (ownedElsewhere(commandId) || ownedElsewhere(`${commandId}:abort`))
+    if (
+      sharedReceipt(commandId, task.commandId, "task") ||
+      sharedReceipt(`${commandId}:abort`, task.commandId, "task")
+    )
       return otherWorkRemains();
     task.accumulate = true;
     task.round = (task.round ?? 0) + 1;
