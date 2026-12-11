@@ -62,6 +62,11 @@ export async function main(): Promise<void> {
     console.log(`overseerd ${projectPackage.version}`);
     return;
   }
+  if (args[0] === "memory") {
+    const { hindsightMemoryCommand } = await import("./hindsight-memory-cli.ts");
+    await hindsightMemoryCommand(args.slice(1));
+    return;
+  }
   if (args[0] === "plugins") {
     const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
     if (args[1] !== "list") throw new StartupError(usage);

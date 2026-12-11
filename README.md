@@ -458,6 +458,29 @@ Cursor component declarations override defaults, and skill, command, and rule pa
 Codex declarations supplement defaults and may include multiple hook sources.
 Plugin content stays inert, and marketplace and vendor app configuration are ignored.
 
+### Using Hindsight memory
+
+Set `OVERSEER_HINDSIGHT_MCP_URL` to a single-bank Hindsight URL such as
+`http://127.0.0.1:8888/mcp/test-bank/`. Set `OVERSEER_HINDSIGHT_TOKEN` in the
+environment if that endpoint requires a bearer token. Remote endpoints require HTTPS.
+
+```sh
+bun run apps/control/src/main.ts memory retain <<'JSON'
+{"requestId":"memory-example-1","content":"The synthetic field notebook is violet."}
+JSON
+bun run apps/control/src/main.ts memory recall <<'JSON'
+{"query":"What color is the synthetic field notebook?"}
+JSON
+```
+
+The bundled `overseerd` accepts the same `memory` commands. Each command reads one
+JSON request from standard input and runs independently of T3 Code. A retain request ID
+determines its Hindsight document ID. Use a fresh `requestId` for new content. If the
+reply is lost, check the document before retrying and reuse the ID only with the same
+payload. Hindsight replaces the existing document if you reuse its ID with different
+content. A completed receipt means Hindsight finished storing the memory. Recall returns
+untrusted text with any associated source context.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:

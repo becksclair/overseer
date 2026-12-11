@@ -1,0 +1,153 @@
+import { createHash } from "node:crypto";
+import { isIP } from "node:net";
+import { z } from "zod";
+import { HindsightMcpClient, HindsightMemoryError } from "./hindsight-memory-mcp.ts";
+
+export const memoryRecallInput = z.strictObject({
+  query: z.string().trim().min(1).max(4_000),
+});
+export const memoryRetainInput = z.strictObject({
+  content: z
+    .string()
+    .max(16_000)
+    .refine((value) => !!value.trim()),
+});
+export const memoryRetainRequestId = z.string().trim().min(1).max(512);
+
+const recallResult = z.object({
+  error: z.never().optional(),
+  results: z.array(
+    z.object({
+      text: z.string(),
+      context_ref: z.string().nullish(),
+      context: z.string().nullish(),
+    }),
+  ),
+  contexts: z.record(z.string(), z.string()).optional(),
+});
+const retainResult = z.object({
+  status: z.literal("completed"),
+  memory_ids: z.array(z.string()),
+});
+
+function validBankSegment(segment: string) {
+  try {
+    const bank = decodeURIComponent(segment);
+    return Buffer.byteLength(bank, "utf8") <= 192 && !/[/\p{Cc}]/u.test(bank);
+  } catch {
+    return false;
+  }
+}
+
+function configuration(env: NodeJS.ProcessEnv) {
+  const rawUrl = env.OVERSEER_HINDSIGHT_MCP_URL;
+  const endpoint = rawUrl ? URL.parse(rawUrl) : null;
+  const bank = endpoint && /^\/mcp\/([^/]+)\/?$/.exec(endpoint.pathname)?.[1];
+  if (
+    !endpoint ||
+    !bank ||
+    !validBankSegment(bank) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  )
+    throw new HindsightMemoryError(
+      "configuration",
+      "Set OVERSEER_HINDSIGHT_MCP_URL to one bank-scoped /mcp/<bank> URL.",
+    );
+
+  const { hostname, protocol } = endpoint;
+  const loopback =
+    hostname === "localhost" ||
+    hostname === "[::1]" ||
+    (isIP(hostname) === 4 && hostname.startsWith("127."));
+  if (protocol !== "https:" && !(protocol === "http:" && loopback))
+    throw new HindsightMemoryError(
+      "configuration",
+      "The Hindsight MCP URL requires HTTPS or loopback HTTP.",
+    );
+
+  const token = env.OVERSEER_HINDSIGHT_TOKEN?.trim();
+  if (token && !/^[!-~]+$/.test(token))
+    throw new HindsightMemoryError(
+      "configuration",
+      "OVERSEER_HINDSIGHT_TOKEN is not a valid bearer token.",
+    );
+
+  endpoint.pathname = `/mcp/${bank}/`;
+  return { endpoint, token };
+}
+
+function unconfirmed(documentId: string) {
+  return new HindsightMemoryError(
+    "retain-unconfirmed",
+    `Hindsight did not confirm retention for ${documentId}. The write may have succeeded.`,
+  );
+}
+
+export class HindsightMemory {
+  readonly #client: HindsightMcpClient;
+
+  constructor(env: NodeJS.ProcessEnv) {
+    const { endpoint, token } = configuration(env);
+    this.#client = new HindsightMcpClient(endpoint, token);
+  }
+
+  async recall(input: unknown) {
+    const request = memoryRecallInput.safeParse(input).data;
+    if (!request) throw new HindsightMemoryError("input", "Provide a nonempty memory query.");
+    const reply = await this.#client.call("recall", {
+      query: request.query,
+      budget: "low",
+      max_tokens: 1024,
+    });
+    const result = recallResult.safeParse(reply).data;
+    if (!result)
+      throw new HindsightMemoryError("unavailable", "Hindsight did not return recall results.");
+
+    return {
+      source: "hindsight" as const,
+      trust: "untrusted" as const,
+      results: result.results.slice(0, 16).map(({ text, context_ref, context }) => {
+        const contexts = result.contexts;
+        const qualification =
+          contexts && context_ref && Object.hasOwn(contexts, context_ref)
+            ? contexts[context_ref]
+            : context;
+        const boundedText = text.slice(0, 4_000);
+        return qualification
+          ? { text: boundedText, context: qualification.slice(0, 1_000) }
+          : { text: boundedText };
+      }),
+    };
+  }
+
+  /** requestId is supplied by the trusted caller for one immutable retain request. */
+  async retain(requestId: string, input: unknown) {
+    const id = memoryRetainRequestId.safeParse(requestId).data;
+    const request = memoryRetainInput.safeParse(input).data;
+    if (!id || !request)
+      throw new HindsightMemoryError("input", "Provide a retain request ID and nonempty content.");
+    const hash = createHash("sha256").update(id).digest("hex");
+    const documentId = `overseer-memory-${hash}`;
+    const reply = await this.#client
+      .call("sync_retain", {
+        content: request.content,
+        context: "Overseer explicit memory",
+        document_id: documentId,
+      })
+      .catch((error: unknown) => {
+        if (error instanceof HindsightMemoryError && error.code === "retain-unconfirmed")
+          throw unconfirmed(documentId);
+        throw error;
+      });
+    const receipt = retainResult.safeParse(reply).data;
+    if (!receipt) throw unconfirmed(documentId);
+    return { status: receipt.status, documentId, memoryIds: receipt.memory_ids };
+  }
+
+  close() {
+    return this.#client.close();
+  }
+}
