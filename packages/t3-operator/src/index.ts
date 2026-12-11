@@ -855,7 +855,7 @@ export class T3Operator implements OperatorContract {
           ...(typed || workKind ? { itemId: item.itemId } : {}),
           item: {
             type: item.type,
-            ...(local ? {} : { inherited: true as const }),
+            local,
             ...(typed && finished ? { status: item.status as OperatorItemStatus } : {}),
             ...(tool ? { tool } : {}),
           },

@@ -1138,20 +1138,20 @@ describe("T3Operator.events", () => {
     expect(progress).toContainEqual(
       expect.objectContaining({
         eventId: `${command.itemId}:detail`,
-        item: { type: "command_execution", status: "failed" },
+        item: { type: "command_execution", local: true, status: "failed" },
       }),
     );
     expect(progress).toContainEqual(
       expect.objectContaining({
         eventId: `${tool.itemId}:settled`,
         itemId: tool.itemId,
-        item: { type: "dynamic_tool", status: "completed", tool: "lookup_weather" },
+        item: { type: "dynamic_tool", local: true, status: "completed", tool: "lookup_weather" },
       }),
     );
     expect(progress).toContainEqual(
       expect.objectContaining({
         eventId: `${search.itemId}:settled`,
-        item: { type: "web_search", status: "completed" },
+        item: { type: "web_search", local: true, status: "completed" },
       }),
     );
     expect(JSON.stringify(progress)).not.toContain("private");
@@ -1186,14 +1186,14 @@ describe("T3Operator.events", () => {
         eventId: `${copied.itemId}:detail`,
         itemId: copied.itemId,
         detail: { kind: "command", text: "$ make" },
-        item: { type: "command_execution", inherited: true },
+        item: { type: "command_execution", local: false },
       }),
     );
     expect(progress).toContainEqual(
       expect.objectContaining({
         eventId: `${forwarded.itemId}:progress`,
         text: "dynamic tool",
-        item: { type: "dynamic_tool", inherited: true },
+        item: { type: "dynamic_tool", local: false },
       }),
     );
     expect(
@@ -1202,7 +1202,7 @@ describe("T3Operator.events", () => {
     expect(progress).toContainEqual(
       expect.objectContaining({
         eventId: `${own.itemId}:settled`,
-        item: { type: "web_search", status: "completed" },
+        item: { type: "web_search", local: true, status: "completed" },
       }),
     );
   });

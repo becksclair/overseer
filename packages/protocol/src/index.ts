@@ -1130,7 +1130,7 @@ const eventPayloadSchemas = {
           .string()
           .regex(/^[a-zA-Z0-9_.:-]{1,160}$/)
           .optional(),
-        inherited: z.literal(true).optional(),
+        local: z.boolean().optional(),
       })
       .optional(),
   }),

@@ -105,10 +105,10 @@ export type OperatorEvent =
       itemId?: string;
       detail?: { kind: "command" | "diff" | "plan"; text: string };
       /**
-       * The backend's item type, its settled status, and a dynamic tool's name. `inherited` marks
-       * work this thread did not do itself, such as a fork's copied history.
+       * The backend's item type, its settled status, and a dynamic tool's name. `local` is false
+       * for work this thread did not do itself, such as a fork's copied history.
        */
-      item?: { type: string; status?: OperatorItemStatus; tool?: string; inherited?: true };
+      item?: { type: string; local?: boolean; status?: OperatorItemStatus; tool?: string };
       subagent?: OperatorSubagent;
       /** The run is stopped until someone approves or denies a permission request in the backend. */
       approval?: true;
