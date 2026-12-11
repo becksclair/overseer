@@ -2391,10 +2391,11 @@ export class Ledger {
   setOperatorDriverOverride(
     expectedRevision: number,
     driver: OperatorDriverName | null,
+    brainAllowed = true,
   ): OperatorDriverOverride {
     return this.transaction(() => {
       this.assertNoGlobalDeletionFreezeInside();
-      return writeOperatorDriverOverride(this.database, expectedRevision, driver);
+      return writeOperatorDriverOverride(this.database, expectedRevision, driver, brainAllowed);
     });
   }
 

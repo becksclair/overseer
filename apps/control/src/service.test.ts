@@ -511,7 +511,11 @@ describe("control service", () => {
       const service = createControlService({
         ledger,
         brainCredentialsConfigured,
-        authenticate: (request) => request.headers.get("authorization") === "Bearer test",
+        authenticate: (request) => {
+          const value = request.headers.get("authorization");
+          if (value === "Bearer device") return { kind: "device", deviceId: "android-driver" };
+          return value === "Bearer test";
+        },
       });
       const headers = { Authorization: "Bearer test", "Content-Type": "application/json" };
       const base = `http://127.0.0.1:${service.port}/v1`;
@@ -524,6 +528,10 @@ describe("control service", () => {
       try {
         const unauthorized = await fetch(`${base}/settings/operator-driver`);
         expect(unauthorized.status).toBe(401);
+        // A paired Android device reads it as it reads the defaults.
+        const device = { Authorization: "Bearer device" };
+        for (const path of ["operator-driver", "defaults"])
+          expect((await fetch(`${base}/settings/${path}`, { headers: device })).status).toBe(200);
         const initial = await fetch(`${base}/settings/operator-driver`, { headers });
         expect(await initial.json()).toEqual({
           revision: 1,
@@ -550,7 +558,9 @@ describe("control service", () => {
           });
         }
         // A stale revision is refused with the current setting, and is not saved.
-        const stale = await put({ expectedRevision: 1, driver: null });
+        // The revision is checked first, so a stale brain choice is a conflict even without a
+        // credential.
+        const stale = await put({ expectedRevision: 1, driver: "brain" });
         expect(stale.status).toBe(409);
         expect(await stale.json()).toMatchObject({
           error: { code: "revision_conflict" },

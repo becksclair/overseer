@@ -1927,26 +1927,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
           } catch {
             return settingsErrorResponse("invalid_request", "Invalid driver setting", 400);
           }
-          // A brain generation without a credential would reject every prompt as unavailable.
-          if (update.driver === "brain" && !options.brainCredentialsConfigured)
-            return settingsErrorResponse(
-              "brain_credentials_missing",
-              "The daemon has no brain credential configured",
-              400,
-              setting(ledger.operatorDriverOverride()),
-            );
           try {
             return json(
-              setting(ledger.setOperatorDriverOverride(update.expectedRevision, update.driver)),
+              setting(
+                ledger.setOperatorDriverOverride(
+                  update.expectedRevision,
+                  update.driver,
+                  options.brainCredentialsConfigured === true,
+                ),
+              ),
             );
           } catch (error) {
             if (busy(error)) return ledgerBusy();
-            const conflict = errorCode(error) === "revision_conflict";
+            const code = errorCode(error);
+            const known = code === "revision_conflict" || code === "brain_credentials_missing";
             return settingsErrorResponse(
-              conflict ? "revision_conflict" : "invalid_request",
+              known ? code : "invalid_request",
               safeMessage(error),
-              conflict ? 409 : 400,
-              conflict ? setting(ledger.operatorDriverOverride()) : undefined,
+              code === "revision_conflict" ? 409 : 400,
+              known ? setting(ledger.operatorDriverOverride()) : undefined,
             );
           }
         }
