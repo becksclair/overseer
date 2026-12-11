@@ -14,6 +14,7 @@ import type {
 import type { ServerWebSocket } from "bun";
 import { PhoneActions } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
+import { ReminderClock } from "./reminders.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -475,6 +476,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
   const phoneActions = new PhoneActions();
   const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
+  const reminders = new ReminderClock(ledger.reminders, { onError: options.onError });
   function actionTarget(threadId: string) {
     return targetFor(ledger.operatorActionSession(threadId));
   }
@@ -1204,6 +1206,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
             message.includes("fail closed") ? 403 : 400,
           );
         }
+      }
+      const reminderMatch = /^\/v1\/reminders(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+      const reminderAckMatch = /^\/v1\/reminder-items\/([a-f0-9-]{36})\/ack$/.exec(url.pathname);
+      if (reminderMatch || reminderAckMatch) {
+        if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        if (reminderAckMatch && request.method === "POST")
+          return reminders.acknowledge(reminderAckMatch[1]!)
+            ? new Response(null, { status: 204 })
+            : errorResponse("not_found", "Reminder item unavailable", 404);
+        if (reminderMatch && !reminderMatch[1] && request.method === "GET")
+          return json(reminders.list());
+        if (reminderMatch && !reminderMatch[1] && request.method === "POST") {
+          try {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            if (typeof body.title !== "string" || typeof body.dueAt !== "string")
+              throw new Error("title and dueAt are required");
+            const { reminder, created } = reminders.create({
+              title: body.title,
+              dueAt: body.dueAt,
+              ...(typeof body.timezone === "string" ? { timezone: body.timezone } : {}),
+              ...(typeof body.clientRequestId === "string"
+                ? { clientRequestId: body.clientRequestId }
+                : {}),
+            });
+            return json({ reminder }, created ? 201 : 200);
+          } catch (error) {
+            return errorResponse(
+              "invalid_request",
+              safeMessage(error),
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+        }
+        if (reminderMatch?.[1] && request.method === "DELETE")
+          return reminders.cancel(reminderMatch[1])
+            ? new Response(null, { status: 204 })
+            : errorResponse("not_found", "No scheduled reminder with that ID", 404);
+        return errorResponse("method_not_allowed", "Unsupported reminder request", 405);
       }
       const bookmarkMatch = url.pathname.match(
         /^\/v1\/sessions\/([^/]+)\/bookmarks(?:\/([^/]+))?$/,
@@ -2152,6 +2196,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
   };
   const server = options.listener ? options.listener.reload(handlers) : Bun.serve(handlers);
+  reminders.start();
 
   return {
     server,
@@ -2334,6 +2379,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      reminders.stop();
       options.t3Watcher?.stop();
       for (const data of clients.values()) data.androidScreen?.finish();
       snapshots.clearAll();
