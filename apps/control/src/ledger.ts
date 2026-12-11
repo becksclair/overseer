@@ -107,6 +107,7 @@ import {
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
 import { migrateRoutineExecutions } from "./routine-runs.ts";
+import { migrateRoutineTranscripts, RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -117,7 +118,7 @@ import {
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 42;
+const SCHEMA_VERSION = 43;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -835,6 +836,7 @@ export class Ledger {
   readonly #androidEnrollment: AndroidEnrollmentLedger;
   readonly reminders: ReminderStore;
   readonly brainTranscripts: BrainTranscriptStore;
+  readonly routineTranscripts: RoutineTranscriptStore;
   /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
   operatorDriver: OperatorDriverName = "t3";
 
@@ -853,6 +855,9 @@ export class Ledger {
     );
     this.reminders = new ReminderStore(this.database, (operation) => this.transaction(operation));
     this.brainTranscripts = new BrainTranscriptStore(this.database, (operation) =>
+      this.transaction(operation),
+    );
+    this.routineTranscripts = new RoutineTranscriptStore(this.database, (operation) =>
       this.transaction(operation),
     );
     this.configure();
@@ -1073,6 +1078,11 @@ export class Ledger {
       this.transaction(() => {
         migrateRoutineExecutions(this.database);
         this.database.exec("PRAGMA user_version = 42");
+      });
+    if (version < 43)
+      this.transaction(() => {
+        migrateRoutineTranscripts(this.database);
+        this.database.exec("PRAGMA user_version = 43");
       });
   }
 

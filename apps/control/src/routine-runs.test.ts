@@ -11,6 +11,7 @@ import {
   type RoutineClaim,
   type RoutineExecutor,
   type RoutineOutcome,
+  type RoutineStart,
 } from "./routine-runs.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -32,7 +33,11 @@ const settle = async () => {
   for (let i = 0; i < 5; i++) await Bun.sleep(0);
 };
 
-type Receipt = RoutineOutcome | { status: "running" };
+type Receipt =
+  | RoutineOutcome
+  | { status: "running" }
+  | { status: "unknown" }
+  | { status: "interrupted"; reason: string };
 
 /**
  * Stands in for an external system: its receipts outlive any one daemon process, so a reopened
@@ -40,7 +45,11 @@ type Receipt = RoutineOutcome | { status: "running" };
  */
 class FixtureExecutor implements RoutineExecutor {
   readonly starts: RoutineClaim[] = [];
+  /** Each start's admission, with the run's recorded state when it resolved. */
+  readonly admissions: Array<Promise<boolean>> = [];
   readonly reconciles: Array<[string, string | null]> = [];
+  /** The owner evidence each reconcile was given. */
+  readonly owners: unknown[] = [];
   readonly receipts = new Map<string, Receipt>();
   readonly #finish = new Map<string, (outcome: RoutineOutcome) => void>();
   onStart: "run" | "hang" | "fail" | "refuse" = "run";
@@ -49,8 +58,9 @@ class FixtureExecutor implements RoutineExecutor {
   /** When set, `start` answers only once this resolves. */
   gate?: Promise<void>;
 
-  async start(claim: RoutineClaim) {
+  async start(claim: RoutineClaim, run: RoutineStart) {
     this.starts.push(claim);
+    this.admissions.push(run.admitted);
     this.beforeStart?.();
     await this.gate;
     if (this.onStart === "hang") return new Promise<never>(() => {});
@@ -67,8 +77,9 @@ class FixtureExecutor implements RoutineExecutor {
     this.#finish.get(runId)?.(outcome);
   }
 
-  reconcile(claim: RoutineClaim, ref: string | null) {
+  reconcile(claim: RoutineClaim, ref: string | null, owner?: unknown) {
     this.reconciles.push([claim.runId, ref]);
+    this.owners.push(owner);
     return Promise.resolve(this.receipts.get(claim.runId) ?? { status: "unknown" as const });
   }
 }
@@ -90,6 +101,13 @@ function runner(ledger: Ledger, executor: RoutineExecutor) {
   cleanups.push(() => routines.stop());
   return routines;
 }
+
+const interruptedAt = (ledger: Ledger, runId: string) =>
+  ledger.database
+    .query<{ at: number | null }, [string]>(
+      "SELECT interrupted_at AS at FROM routine_executions WHERE run_id = ?",
+    )
+    .get(runId)!.at;
 
 const routineState = (ledger: Ledger, id: string) =>
   ledger.database
@@ -460,6 +478,203 @@ describe("routine runs", () => {
     },
   );
 
+  test("a run is admitted only once it is recorded running under its ref", async () => {
+    const path = await ledgerPath();
+    const ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    const kinds = ["run", "refuse", "fail", "superseded", "late"] as const;
+    for (const kind of kinds)
+      ledger.reminders.createRoutine(
+        { title: kind, cron: "0 9 * * *", timezone: MADRID, action: { executor: kind } },
+        nineInMadrid(10) - HOUR,
+      );
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const executors = Object.fromEntries(kinds.map((kind) => [kind, new FixtureExecutor()]));
+    executors.refuse!.onStart = "refuse";
+    executors.fail!.onStart = "fail";
+    // A peer settles this run while its start is still answering.
+    executors.superseded!.beforeStart = () =>
+      ledger.database
+        .query("UPDATE routine_executions SET state = 'failed' WHERE run_id = ?")
+        .run(executors.superseded!.starts[0]!.runId);
+    // This start answers only after the stop grace has passed.
+    const { promise: late, resolve: answerLate } = Promise.withResolvers<void>();
+    executors.late!.gate = late;
+    const routines = ledger.reminders.routineRunner(executors, { stopGraceMs: 10 });
+    // What the run looked like at the moment its admission resolved.
+    const seen = (kind: string) =>
+      executors[kind]!.admissions[0]!.then((admitted) => ({
+        admitted,
+        row: ledger.database
+          .query("SELECT state, ref FROM routine_executions WHERE run_id = ?")
+          .get(executors[kind]!.starts[0]!.runId),
+      }));
+    routines.drain();
+    const run = seen("run");
+    const { runId } = executors.run!.starts[0]!;
+    expect(await run).toEqual({ admitted: true, row: { state: "running", ref: `ref-${runId}` } });
+    for (const kind of ["refuse", "fail", "superseded"])
+      expect((await seen(kind)).admitted).toBe(false);
+    await routines.stop();
+    answerLate();
+    expect(await seen("late")).toEqual({ admitted: false, row: { state: "starting", ref: null } });
+  });
+
+  test("an owned start is left to its receipt, and never reconciled by the runner starting it", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    cleanups.push(() => first.close());
+    const id = learning(first);
+    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const owner = {
+      host: "host-a",
+      pid: 4242,
+      started: "Thu Dec 10 09:00:00 2026",
+      instance: "i-1",
+    };
+    const executor = new FixtureExecutor();
+    const { promise: answer, resolve: answerStart } = Promise.withResolvers<void>();
+    executor.gate = answer;
+    const routines = first.reminders.routineRunner({ fixture: executor }, { owner });
+    cleanups.push(() => routines.stop());
+    routines.drain();
+    await settle();
+    const { runId } = executor.starts[0]!;
+    // Whatever its receipt says, the runner still waiting for the start's answer does not ask.
+    executor.receipts.set(runId, { status: "failed", error: "Not started yet" });
+    await routines.reconcile();
+    expect(executor.reconciles).toEqual([]);
+
+    // A daemon booting beside it leaves a possibly live owner's start to the receipt.
+    const second = new Ledger(path);
+    cleanups.push(() => second.close());
+    const peer = new FixtureExecutor();
+    const recovering = second.reminders.routineRunner({ fixture: peer });
+    recovering.recover();
+    await recovering.stop();
+    expect(peer.owners).toEqual([owner]);
+    expect(recovering.executions()).toMatchObject([{ runId, state: "starting" }]);
+    expect(routineState(second, id).paused_at).toBeNull();
+    expect(second.reminders.unacknowledged()).toEqual([]);
+
+    answerStart();
+    await settle();
+    expect(routines.executions()).toMatchObject([{ runId, state: "running", ref: `ref-${runId}` }]);
+  });
+
+  test("an owned start whose executor is not registered here is treated as interrupted", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    cleanups.push(() => first.close());
+    const id = learning(first);
+    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const owner = {
+      host: "host-a",
+      pid: 4242,
+      started: "Thu Dec 10 09:00:00 2026",
+      instance: "i-1",
+    };
+    const executor = new FixtureExecutor();
+    executor.onStart = "hang";
+    const routines = first.reminders.routineRunner(
+      { fixture: executor },
+      { owner, stopGraceMs: 0 },
+    );
+    routines.drain();
+    await routines.stop();
+
+    const second = new Ledger(path);
+    cleanups.push(() => second.close());
+    const recovering = second.reminders.routineRunner({});
+    recovering.recover();
+    await recovering.stop();
+    expect(recovering.executions()).toMatchObject([
+      { state: "indeterminate", error: "Interrupted while starting" },
+    ]);
+    expect(routineState(second, id).paused_at).not.toBeNull();
+  });
+
+  test("a start records its owner, and only an interrupted receipt pauses a running run", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    cleanups.push(() => first.close());
+    const id = learning(first);
+    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const owner = {
+      host: "host-a",
+      pid: 4242,
+      started: "Thu Dec 10 09:00:00 2026",
+      instance: "i-1",
+    };
+    const executor = new FixtureExecutor();
+    const routines = first.reminders.routineRunner({ fixture: executor }, { owner });
+    cleanups.push(() => routines.stop());
+    routines.drain();
+    await settle();
+    const { runId } = executor.starts[0]!;
+    expect(
+      first.database.query("SELECT owner FROM routine_executions WHERE run_id = ?").get(runId),
+    ).toEqual({ owner: JSON.stringify(owner) });
+    await routines.stop();
+
+    // A second daemon finds the run open and asks its executor, which sees who started it.
+    const second = new Ledger(path);
+    cleanups.push(() => second.close());
+    const peer = new FixtureExecutor();
+    const ticks: number[] = [];
+    const recovering = second.reminders.routineRunner(
+      { fixture: peer },
+      { onReconcile: (now) => ticks.push(now) },
+    );
+    cleanups.push(() => recovering.stop());
+    peer.receipts.set(runId, { status: "unknown" });
+    await recovering.reconcile();
+    expect(peer.owners).toEqual([owner]);
+    expect(ticks).toHaveLength(1);
+    // A possibly live owner leaves the run alone.
+    expect(recovering.executions()).toMatchObject([{ runId, state: "running" }]);
+    expect(routineState(second, id).paused_at).toBeNull();
+    expect(second.reminders.unacknowledged()).toEqual([]);
+    expect(interruptedAt(second, runId)).toBeNull();
+
+    // A run that certainly stopped without a settled outcome pauses, once, and stays open.
+    peer.receipts.set(runId, { status: "interrupted", reason: "The daemon stopped mid-run" });
+    await recovering.reconcile();
+    await recovering.reconcile();
+    expect(recovering.executions()).toMatchObject([
+      { runId, state: "indeterminate", error: "The daemon stopped mid-run" },
+    ]);
+    expect(routineState(second, id)).toMatchObject({ paused_by_run: runId, next_due_at: null });
+    expect(second.reminders.unacknowledged()).toHaveLength(1);
+    expect(interruptedAt(second, runId)).not.toBeNull();
+    expect(peer.starts).toEqual([]);
+  });
+
+  test("a run already open as uncertain is marked interrupted once its owner certainly stopped", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    learning(ledger);
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const executor = new FixtureExecutor();
+    executor.onStart = "fail";
+    const routines = runner(ledger, executor);
+    routines.drain();
+    await settle();
+    const { runId } = executor.starts[0]!;
+    expect(routines.executions()).toMatchObject([
+      { state: "indeterminate", error: "connection reset" },
+    ]);
+    expect(interruptedAt(ledger, runId)).toBeNull();
+
+    executor.receipts.set(runId, { status: "interrupted", reason: "The daemon stopped mid-run" });
+    await routines.reconcile();
+    expect(routines.executions()).toMatchObject([
+      { state: "indeterminate", error: "The daemon stopped mid-run" },
+    ]);
+    expect(interruptedAt(ledger, runId)).not.toBeNull();
+    expect(ledger.reminders.unacknowledged()).toHaveLength(1);
+  });
+
   test("the reminder API cannot see or change a routine", () => {
     const ledger = new Ledger(":memory:");
     cleanups.push(() => ledger.close());
@@ -524,10 +739,10 @@ describe("routine runs", () => {
       });
     const paused = async () =>
       ((await (await call("/v1/routines/paused")).json()) as { routines: unknown[] }).routines;
-    const enable = (revision: number, routine = id) =>
+    const enable = (revision: number, routine = id, acknowledgeRun?: string) =>
       call(`/v1/routines/${routine}/enable`, {
         method: "POST",
-        body: JSON.stringify({ revision }),
+        body: JSON.stringify({ revision, acknowledgeRun }),
       });
     const restart = async () => {
       await service.close();
@@ -575,6 +790,9 @@ describe("routine runs", () => {
     expect(unresolved.status).toBe(409);
     expect(await unresolved.json()).toMatchObject({ error: { code: "conflict" } });
     expect(await paused()).toHaveLength(1);
+    // Nor can it be acknowledged: nothing shows this run stopped, so it may still be live.
+    expect((await enable(1, id, runId)).status).toBe(409);
+    expect(await paused()).toMatchObject([{ revision: 1, pausedBy: { state: "indeterminate" } }]);
 
     // The receipt settles while paused; the routine still waits for the operator.
     executor.receipts.set(runId, { status: "completed" });
@@ -675,6 +893,7 @@ describe("routine runs", () => {
     const [item] = ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
     ledger.reminders.update(reminder.id, { revision: 1, enabled: false }, nineInMadrid(10) + 1);
     ledger.database.exec(`
+      DROP TABLE routine_transcript_entries;
       DROP TABLE routine_executions;
       ALTER TABLE routines DROP COLUMN action;
       ALTER TABLE routines DROP COLUMN paused_by_run;
@@ -684,7 +903,7 @@ describe("routine runs", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 42 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 43 });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(memory()).toEqual(before);
     expect(before[2]).toHaveLength(2);
