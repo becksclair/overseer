@@ -56,6 +56,8 @@ Spike 0 proved `@earendil-works/pi-agent-core@1.6.0` and `@earendil-works/pi-ai@
 
 **Stage 1 implementation update (2026-12-11).** The compiled offline-startup smoke runs on Linux in GitHub Actions. macOS packaging is verified locally. See the [CI workflow](../../.github/workflows/ci.yml) and [Stage 1 exit checks](../architecture/harness-migration-roadmap.md#stage-1--pure-decoupling-zero-pi-dependency).
 
+**Stage 3 preflight update (2026-12-11).** Evidence from pinned Pi `1.6.0` replaces the planned patches. The `openai-beta: responses_websockets=2026-02-06` header already reaches the wire, so leave its casing alone. An idle pooled socket holds the process open even when its timer is unref'd, so the fix is `cleanupSessionResources` on close and shutdown, not a timer patch. Bounded SSE recovery resets only the affected session through `resetOpenAICodexWebSocketDebugStats(sessionId)`. No `patchedDependencies` are needed. See the [Pi transport preflight](../spikes/pi-transport-preflight-2026-12-11.md).
+
 ## Consequences
 
 - **Positive:** Complete ownership of persona, prompt purity, subagent isolation, memory injection, compaction, and multi-model routing inside one compiled binary (`Helpers/overseerd`). Zero coding-harness prompt bleed. Strict Zod-validated boundaries with minimal external dependency sprawl beyond Pi and Zod.
