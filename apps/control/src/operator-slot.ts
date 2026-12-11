@@ -148,6 +148,17 @@ export class OperatorSlot<Task extends SlotTask> {
     this.#aborts.set(commandId, { commandId, taskCommandId, unresolved: false, reconcile });
   }
 
+  /** Startup restores interrupts before the queue can admit another task. */
+  restoreAbort(
+    commandId: string,
+    taskCommandId: string,
+    sessionId: string | undefined,
+    reconcile: PendingAbort["reconcile"],
+  ): void {
+    this.#sessionId ??= sessionId;
+    this.#aborts.set(commandId, { commandId, taskCommandId, reconcile, unresolved: true });
+  }
+
   /** T3 answered the interrupt. Only an ambiguous answer keeps it pending. */
   abortAnswered(commandId: string, kind: OperatorResult["kind"]): void {
     const abort = this.#aborts.get(commandId);

@@ -5886,6 +5886,46 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("Cancel reads the voice steer's own receipt after uncertain delivery", async () => {
+    class UnknownSteerOperator extends HeldSendOperator {
+      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        if (action.kind === "prompt" && action.delivery === "steer") {
+          this.actions.push(action);
+          return {
+            kind: "indeterminate",
+            commandId: action.commandId,
+            reason: "Lost steer receipt",
+          };
+        }
+        return super.dispatch(action);
+      }
+    }
+    const operator = new UnknownSteerOperator();
+    const { runtime, voiceCall, session, inbox, close } = await voiceTask(operator);
+    try {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "add",
+        name: "steer_operator",
+        instruction: "Also count tests",
+      });
+      const original = operator.actions[0]!.commandId;
+      const task = runtime.ledger.taskDispatchForCommand(original)!;
+      expect(task.state).toBe("indeterminate");
+      operator.reconciliations.set(original, { kind: "accepted", commandId: original });
+      inbox.socket.send(
+        JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+      );
+      await answerTo(inbox, "cancel");
+      await until(() => operator.reconciled.length === 1);
+      expect(operator.reconciled).toEqual([operator.actions[1]!.commandId]);
+      expect(operator.reconcileActions).toEqual([]);
+      expect(operator.actions.some((action) => action.kind === "abort")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
   test("a second failure is final", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, types, close } = await voiceTask(operator);
@@ -8643,6 +8683,40 @@ describe("operator thread created on first use", () => {
       }
     },
   );
+
+  test("Cancel waits for the retry prompt's own admission receipt", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask({});
+    try {
+      operator.held.add("c1:retry");
+      operator.answerPrompt("c1", "accepted");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      operator.emit({
+        kind: "failed",
+        threadId: "operator-session",
+        eventId: "failed-1",
+        message: "Failed",
+      });
+      await until(() => operator.sent().includes("prompt:c1:retry"));
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await answerTo(inbox, "cancel");
+      operator.answerPrompt("c1:retry", "indeterminate");
+      const cancelState = () =>
+        runtime.ledger.database
+          .query<{ state: string }, []>(
+            "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+          )
+          .get()?.state;
+      await until(() => cancelState() !== "dispatching");
+      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("indeterminate");
+      expect(cancelState()).toBe("indeterminate");
+      expect(operator.reconciled).toEqual(["c1:retry"]);
+      expect(operator.sent()).toEqual(["prompt:c1", "prompt:c1:retry"]);
+      delegateAnother(inbox, session.connectionEpoch, "early");
+      expect((await answerTo(inbox, "early")).type).toBe("error");
+    } finally {
+      await close();
+    }
+  });
 
   test("an interrupt left unanswered when its task ends holds the next task until T3 answers it", async () => {
     const { operator, runtime, inbox, session, close } = await sendingTask({

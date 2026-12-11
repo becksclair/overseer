@@ -75,6 +75,7 @@ import {
 type ActiveTask = TaskDispatch & {
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
+  followupsInFlight?: number;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -656,6 +657,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     settlingAtStartup,
     ledger.operatorSettlingSessionId(),
   );
+  for (const saved of ledger.unresolvedInterrupts()) {
+    const { commandId, taskCommandId, target, stopThread } = saved;
+    slot.restoreAbort(
+      commandId,
+      taskCommandId,
+      ledger.taskDispatchForCommand(taskCommandId)?.sessionId,
+      async () => {
+        const operator = await options.operators.bind(target);
+        return operator.reconcile(commandId, {
+          kind: "abort",
+          commandId,
+          ...(stopThread ? { stopThread: true } : {}),
+        });
+      },
+    );
+  }
   /** The next attempt to send the queued tasks while T3 does not answer, and its backoff. */
   const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
   let queueRetry: ReturnType<typeof setTimeout> | undefined;
@@ -1600,6 +1617,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     taskCommandId: string,
     action: OperatorAction,
   ): Promise<OperatorResult> => {
+    if (action.kind !== "abort") throw new Error("Expected an interrupt");
+    ledger.recordInterrupt(
+      taskCommandId,
+      action.commandId,
+      operator.target,
+      action.stopThread === true,
+    );
     const idleAbort = idleAbortEventId(action.commandId);
     // Its task can end before the answer, and the next task must not take the idle turn.
     idleAborts.set(idleAbort, taskCommandId);
@@ -1618,6 +1642,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     // Only an accepted abort reports an idle turn.
     if (result.kind !== "accepted") idleAborts.delete(idleAbort);
+    if (result.kind !== "indeterminate") ledger.clearInterrupt(action.commandId);
     slot.abortAnswered(action.commandId, result.kind);
     return result;
   };
@@ -1668,8 +1693,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // A prompt is on its way to the thread. An interrupt sent now could reach T3 first, find
       // no run, and leave the prompt to start one nobody tracks, so the Cancel waits for T3's
       // answer. A prompt T3 did not take then ends the task with no interrupt.
+      task.cancelledBy ??= claimed.commandId;
       if (slot.state === "sending") {
-        task.cancelledBy ??= claimed.commandId;
         void slot
           .afterSends()
           .then(() => controlTask(claimed, task))
@@ -1688,7 +1713,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
-    if (task.cancelledBy === claimed.commandId) task.cancelledBy = undefined;
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
@@ -1696,18 +1720,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!isActive(task)) return;
     if (abort && task.state === "indeterminate") {
       // With no action, reconcile only reads the receipt. Passing the prompt here can send it.
-      const receipt = await operator?.reconcile(task.commandId).catch(() => undefined);
-      while (slot.state === "sending" && isActive(task)) await slot.afterSends();
-      if (!isActive(task)) return;
-      if (
-        receipt?.commandId === task.commandId &&
-        receipt.kind === "rejected" &&
-        !receipt.unavailable
-      ) {
-        cancelActive(task, claimed.commandId);
-        return "accepted";
+      const followups = ledger.followupSends(task.commandId);
+      let confirmed = true;
+      for (const id of followups.length ? followups : [task.commandId]) {
+        const receipt = await operator?.reconcile(id).catch(() => undefined);
+        if (!isActive(task)) return;
+        if (
+          receipt?.commandId !== id ||
+          receipt.kind === "indeterminate" ||
+          (receipt.kind === "rejected" && receipt.unavailable)
+        ) {
+          confirmed = false;
+          break;
+        }
+        if (id === task.commandId && receipt.kind === "rejected") {
+          cancelActive(task, claimed.commandId);
+          return "accepted";
+        }
       }
-      if (receipt?.commandId !== task.commandId || receipt.kind !== "accepted") {
+      if (!confirmed) {
         const reason = "T3 Code could not confirm delivery. No interrupt was sent.";
         ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
         append(task, {
@@ -1760,6 +1791,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return result.kind;
     }
     if (result.kind === "rejected") {
+      if (task.cancelledBy === claimed.commandId) task.cancelledBy = undefined;
       ledger.transitionOperatorAction(
         claimed.commandId,
         "dispatching",
@@ -1787,6 +1819,51 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger.transitionOperatorAction(claimed.commandId, "dispatching", "completed");
     }
     return result.kind;
+  };
+
+  /** Save a follow-up's own request ID before it can reach the thread, including across restart. */
+  const dispatchFollowup = async (
+    operator: OperatorContract,
+    task: ActiveTask,
+    action: Extract<OperatorAction, { kind: "prompt" }>,
+  ): Promise<OperatorResult> => {
+    ledger.recordFollowupSend(task.commandId, action.commandId);
+    const answered = slot.beginSend(task);
+    task.followupsInFlight = (task.followupsInFlight ?? 0) + 1;
+    try {
+      let result: OperatorResult;
+      try {
+        result = await operator.dispatch(action);
+      } catch {
+        result = {
+          kind: "indeterminate",
+          commandId: action.commandId,
+          reason: "Follow-up prompt delivery is unknown",
+        };
+      }
+      if (result.kind === "indeterminate") {
+        Object.assign(
+          task,
+          ledger.transitionTaskDispatch(
+            task.commandId,
+            ["active", "indeterminate"],
+            "indeterminate",
+            safeFailure(result),
+          ),
+        );
+        append(task, {
+          eventId: `dispatch-indeterminate:${action.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskProgress",
+          payload: { message: safeFailure(result) },
+        });
+      } else ledger.clearFollowupSend(action.commandId);
+      return result;
+    } finally {
+      task.followupsInFlight--;
+      answered();
+    }
   };
 
   const dispatchSteer = async (
@@ -1840,6 +1917,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (
           !currentTask ||
           !canStillSend(task, operator) ||
+          currentTask.cancelledBy ||
           currentTask.state !== "active" ||
           currentDelegation?.delegationId !== claimed.delegationId ||
           currentDelegation.callbackState !== "waiting_terminal"
@@ -1853,19 +1931,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
-        const answered = slot.beginSend(currentTask);
-        try {
-          result = await operator.dispatch({
-            kind: "prompt",
-            text: claimed.instruction,
-            deviceContext: deviceContext(claimed.sessionId),
-            commandId: claimed.steerId,
-            ingestionPolicy: currentTask.ingestionPolicy,
-            delivery: "steer",
-          });
-        } finally {
-          answered();
-        }
+        result = await dispatchFollowup(operator, currentTask, {
+          kind: "prompt",
+          text: claimed.instruction,
+          deviceContext: deviceContext(claimed.sessionId),
+          commandId: claimed.steerId,
+          ingestionPolicy: currentTask.ingestionPolicy,
+          delivery: "steer",
+        });
       } catch {
         result = {
           kind: "indeterminate",
@@ -2887,21 +2960,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     try {
       const operator = await operatorForSession(task);
-      if (!canStillSend(task, operator)) return !isActive(task);
+      if (!isActive(task) || task.cancelledBy || task.state === "indeterminate") return true;
+      if (!canStillSend(task, operator)) return false;
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
-      const answered = slot.beginSend(task);
-      try {
-        result = await operator.dispatch({
-          kind: "prompt",
-          commandId,
-          text: SEND_BACK[kind].prompt,
-          deviceContext: deviceContext(task.sessionId),
-          ingestionPolicy: task.ingestionPolicy,
-          delivery: "queue",
-        });
-      } finally {
-        answered();
-      }
+      result = await dispatchFollowup(operator, task, {
+        kind: "prompt",
+        commandId,
+        text: SEND_BACK[kind].prompt,
+        deviceContext: deviceContext(task.sessionId),
+        ingestionPolicy: task.ingestionPolicy,
+        delivery: "queue",
+      });
       // Ended in the meantime: the run this just started is nobody's.
       if (!isActive(task) && result.kind === "accepted")
         await interrupt(operator, task.commandId, {
@@ -2913,7 +2982,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return !isActive(task);
     }
     if (!isActive(task)) return true;
-    if (result.kind !== "accepted") return false;
+    if (result.kind === "indeterminate") return true;
+    if (result.kind === "rejected") return false;
     // A Cancel waited for this answer and now stops the run, so the retry is not announced.
     if (task.cancelledBy) return true;
     append(task, { ...base, type: "TaskProgress", payload: { message: SEND_BACK[kind].progress } });
@@ -3047,6 +3117,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
+    if (
+      task.followupsInFlight &&
+      (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
+    ) {
+      void slot
+        .afterSends()
+        .then(() => {
+          if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
+        })
+        .catch((error: unknown) => options.onError?.(error));
+      return;
+    }
     if (task.state === "indeterminate") return;
     const eventId = `t3:${event.eventId}:${event.kind}`;
     if (event.kind === "display") {
@@ -3345,7 +3427,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           !(result.kind === "rejected" && result.unavailable);
         if (!certain || result.kind !== "accepted") idleAborts.delete(idleAbort);
         if (closing) return;
-        if (certain) slot.abortAnswered(abort.commandId, result.kind);
+        if (certain) {
+          ledger.clearInterrupt(abort.commandId);
+          slot.abortAnswered(abort.commandId, result.kind);
+        }
       }
     } finally {
       reconcilingAborts = false;
@@ -3364,6 +3449,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     setTimeout(() => drainQueue().catch((error: unknown) => options.onError?.(error)), 0);
   }
 
+  if (!slot.task && slot.unresolvedAborts().length) reconcileAbortsSoon();
   if (recovery) retryRecovery(options.recoveryRetryMs ?? 1_000);
   else resumeRecoveredWork();
   drainSoon();

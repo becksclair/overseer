@@ -766,7 +766,47 @@ async function slotTraces(): Promise<void> {
     await rm(directory, { recursive: true, force: true });
   }
 
-  const unresolved = await liveSession();
+  const followupDir = await mkdtemp(join(tmpdir(), "overseer-unknown-followup-"));
+  const followupPath = join(followupDir, "ledger.sqlite");
+  let followup = await liveSession(followupPath);
+  try {
+    await followup.command(COMMAND);
+    await until("first prompt in transit", () => followup.operator.log.length === 1);
+    followup.operator.answer(COMMAND, "accepted");
+    await until("first prompt admitted", () => followup.state(COMMAND) === "active");
+    followup.operator.emit({
+      kind: "failed",
+      threadId: THREAD,
+      eventId: "first-failure",
+      message: "Failed",
+    });
+    await until("retry in transit", () =>
+      followup.operator.log.includes(`prompt:${COMMAND}:retry`),
+    );
+    await followup.command("cancel-retry", true);
+    // Stop with the retry still in flight. The new operator knows only the first prompt was admitted.
+    await followup.close();
+    followup = await liveSession(followupPath, "resume");
+    followup.operator.reconciliations.set(COMMAND, { kind: "accepted", commandId: COMMAND });
+    await followup.command("cancel-after-restart", true);
+    await until(
+      "recovered Cancel stays indeterminate",
+      () => followup.actionState("cancel-after-restart") === "indeterminate",
+    );
+    if (
+      followup.state(COMMAND) !== "indeterminate" ||
+      (await followup.command("early")) !== "error"
+    )
+      throw new Error("restart lost a follow-up that could still land");
+    followup.expectLog([], "after restart with an unconfirmed follow-up");
+  } finally {
+    await followup.close();
+    await rm(followupDir, { recursive: true, force: true });
+  }
+
+  const abortDir = await mkdtemp(join(tmpdir(), "overseer-unknown-abort-"));
+  const abortPath = join(abortDir, "ledger.sqlite");
+  let unresolved = await liveSession(abortPath);
   try {
     await unresolved.command(COMMAND);
     await until("the prompt is on its way", () => unresolved.operator.log.length === 1);
@@ -787,6 +827,10 @@ async function slotTraces(): Promise<void> {
     await until("the task completes", () => unresolved.state(COMMAND) === "completed");
     if ((await unresolved.command("early")) !== "error")
       throw new Error("a task was accepted while an ambiguous interrupt could still land on it");
+    await unresolved.close();
+    unresolved = await liveSession(abortPath, "resume");
+    if ((await unresolved.command("early-after-restart")) !== "error")
+      throw new Error("restart lost the unresolved interrupt");
     unresolved.operator.reconciliations.set("cancel", { kind: "accepted", commandId: "cancel" });
     for (let attempt = 0; ; attempt += 1) {
       if ((await unresolved.command(`next-${attempt}`)) === "command") {
@@ -797,11 +841,12 @@ async function slotTraces(): Promise<void> {
       await Bun.sleep(20);
     }
     unresolved.expectLog(
-      [`prompt:${COMMAND}`, "abort:cancel", `prompt:${unresolved.operator.log.at(-1)!.slice(7)}`],
+      [`prompt:${unresolved.operator.log.at(-1)!.slice(7)}`],
       "after the interrupt was answered",
     );
   } finally {
     await unresolved.close();
+    await rm(abortDir, { recursive: true, force: true });
   }
 }
 

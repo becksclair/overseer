@@ -635,13 +635,9 @@ export class T3Operator implements OperatorContract {
   }
 
   async #send(message: string, clientRequestId: string, mode: "queue" | "auto") {
-    const sent = await retryAmbiguous(() =>
-      this.#client.call<{ messageId?: string; runId?: string | null }>("t3_thread_send", {
-        threadId: this.target.threadId,
-        message,
-        clientRequestId,
-        mode,
-      }),
+    const sent = await this.#client.call<{ messageId?: string; runId?: string | null }>(
+      "t3_thread_send",
+      { threadId: this.target.threadId, message, clientRequestId, mode },
     );
     this.#dispatched(sent.runId);
     return sent.messageId;
@@ -730,6 +726,7 @@ export class T3Operator implements OperatorContract {
           ]
             .filter(Boolean)
             .join("\n\n");
+          // A repeat after ambiguity could first deliver the prompt after Cancel.
           const providerMessageId = attachments.length
             ? await this.#sendWithAttachments(text, attachments)
             : await this.#send(text, commandId, action.delivery === "steer" ? "auto" : "queue");
@@ -740,10 +737,9 @@ export class T3Operator implements OperatorContract {
           };
         }
         case "coordinator-report": {
-          const providerMessageId = await this.#send(
-            renderCoordinatorWorkerReport(action.report),
-            commandId,
-            "auto",
+          const message = renderCoordinatorWorkerReport(action.report);
+          const providerMessageId = await retryAmbiguous(() =>
+            this.#send(message, commandId, "auto"),
           );
           return {
             kind: "accepted",
@@ -800,8 +796,10 @@ export class T3Operator implements OperatorContract {
     if (!retrySafe) return prior;
     // T3 deduplicates sends and interrupts by client request id, so re-sending is an
     // authoritative lookup.
-    this.#commands.delete(commandId);
-    return this.dispatch(action);
+    const result = await this.#attempt(action);
+    if (result.kind === "rejected" && result.unavailable)
+      return this.#remember(prior ?? { kind: "indeterminate", commandId, reason: result.reason });
+    return this.#remember(result);
   }
 
   async #read(args: Record<string, unknown>): Promise<ThreadRead> {

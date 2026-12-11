@@ -106,10 +106,7 @@
 \* ForgetUnresolvedAbort models a slot that lets go of an interrupt T3 answered
 \* ambiguously: the task ends, the slot is free, and the interrupt is still on
 \* its way to the thread the next task will use.
-\* An interrupt on its way when overseerd dies lands before it
-\* starts again (Recover waits for them): restarting takes far longer than T3
-\* takes to act on a request it already has. Nothing durable holds the slot
-\* for them.
+\* A durable interrupt fence survives a crash. Recovery can precede its arrival.
 \* Reset needs the row ended first, so a send that waits for a live row cannot
 \* reach a superseded thread either.
 
@@ -134,11 +131,11 @@ VARIABLES
   available,      \* T3 Code answers right now
   tried,          \* a send to the thread began (sendStarted), whether or not T3 received it
   cancelReq,      \* a Cancel's succeeded receipt is stored and the row is not yet cancelled
-  cancelling,     \* the process is between that receipt and applying it (a crash clears it)
+  cancelling,     \* the process is between that receipt and applying it (durable across a crash)
   prompt,         \* T3's side of the prompt: none | transit | landed | refused | lost
   run,            \* the thread's run for this task: none | running | stopped | done
   interrupt,      \* T3's side of the interrupt: none | transit | landed
-  unresolved,     \* the slot holds an interrupt T3 answered ambiguously (a crash clears it)
+  unresolved,     \* the slot holds an interrupt T3 answered ambiguously (durable across a crash)
   waiting         \* a Cancel waits for the send's answer (cancelledBy; a crash clears it)
 
 vars == <<row, pc, outcome, sent, admitted, bound, needsRecovery, aborting, asked, lateSend,
@@ -534,7 +531,7 @@ Crash ==
   /\ outcome' = "none"
   /\ aborting' = FALSE
   /\ cancelling' = FALSE
-  /\ unresolved' = FALSE
+  /\ unresolved' = (unresolved \/ aborting)
   /\ waiting' = FALSE
   /\ UNCHANGED <<row, sent, admitted, bound, asked, lateSend>>
   /\ UNCHANGED <<held, available, tried, cancelReq>>
@@ -542,10 +539,9 @@ Crash ==
 
 \* A Cancel acknowledged before the crash ends an unsent row before startup can
 \* claim it. A quarantined row can still have a prompt in transit. An
-\* interrupt on its way lands before the next start.
+\* interrupt on its way stays fenced even if recovery precedes its arrival.
 Recover ==
   /\ needsRecovery
-  /\ interrupt # "transit"
   /\ needsRecovery' = FALSE
   /\ LET recovered == IF row = "dispatching" THEN
                          IF Broken THEN "pending"
