@@ -1105,6 +1105,8 @@ describe("T3Operator.events", () => {
     const abort = new AbortController();
     const events = await operator.events(abort.signal);
     t3.startRun("run-typed");
+    // The search precedes the command, so only its own tracking can hold the cursor for it.
+    const search = t3.item("run-typed", "web_search", "running", "weather");
     const command = t3.item("run-typed", "command_execution", "running", "$ make");
     const tool = t3.item(
       "run-typed",
@@ -1112,8 +1114,9 @@ describe("T3Operator.events", () => {
       "running",
       JSON.stringify({ toolName: "lookup_weather", input: { city: "private" } }),
     );
-    await collect(events, (rows) => rows.filter((row) => row.kind === "progress").length >= 2);
+    await collect(events, (rows) => rows.filter((row) => row.kind === "progress").length >= 3);
     command.text = "$ make\nerror";
+    search.status = "completed";
     command.status = "failed";
     tool.status = "completed";
     t3.item("run-typed", "assistant_message", "completed", "Fixed and done.");
@@ -1132,6 +1135,12 @@ describe("T3Operator.events", () => {
         eventId: `${tool.itemId}:settled`,
         itemId: tool.itemId,
         item: { type: "dynamic_tool", status: "completed", tool: "lookup_weather" },
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${search.itemId}:settled`,
+        item: { type: "web_search", status: "completed" },
       }),
     );
     expect(JSON.stringify(progress)).not.toContain("private");

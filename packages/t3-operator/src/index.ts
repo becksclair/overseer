@@ -726,8 +726,8 @@ export class T3Operator implements OperatorContract {
       const workKind = workDetails[item.type];
       if (
         item.type === "assistant_message" ||
-        item.type === "dynamic_tool" ||
         item.type === "subagent" ||
+        ACTION_ITEM_TYPES.has(item.type) ||
         workKind
       ) {
         if (finished) state.pendingItems.delete(item.itemId);

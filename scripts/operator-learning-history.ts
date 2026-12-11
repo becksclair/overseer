@@ -170,9 +170,6 @@ function localActionsFor(db: Database, tasks: Task[]) {
       AND p.event_type IN ('TaskProgress', 'TaskDisplay')
       AND p.envelope_json ->> '$.source' = 'operator'
       AND p.envelope_json ->> '$.taskId' = t.envelope_json ->> '$.taskId'
-      AND p.sequence > COALESCE((SELECT MAX(x.sequence) FROM ledger.session_events x
-        WHERE x.session_id = t.session_id AND x.command_id = t.command_id
-          AND x.event_type IN ('TaskCompleted', 'TaskFailed') AND x.sequence < t.sequence), -1)
     ORDER BY p.sequence
   `);
   const actions = new Map<string, Action[]>();
