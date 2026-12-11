@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { createHash, createHmac } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService } from "./service.ts";
@@ -741,6 +745,87 @@ describe("control service", () => {
       resumed.socket.close();
     } finally {
       await service.close();
+    }
+  });
+
+  test("a held ledger lock answers a websocket command as retryable, and the retry commits once", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "overseer-ws-busy-"));
+    const path = join(directory, "ledger.sqlite");
+    const ledger = new Ledger(path);
+    ledger.database.exec("PRAGMA busy_timeout = 50");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => new URL(request.url).searchParams.get("token") === "test",
+      decide: (input) => [
+        {
+          eventId: `accepted-${input.commandId}`,
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskAccepted",
+          taskId: input.taskId ?? input.commandId,
+          payload: { title: "Accepted" },
+        },
+      ],
+    });
+    const peer = new Database(path);
+    try {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control?token=test`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "session-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      const session = await inbox.next("session");
+      const taskCommand = command(session.connectionEpoch);
+      const busy = {
+        commandId: taskCommand.commandId,
+        error: { code: "unavailable", message: "The ledger is busy; retry the request" },
+      };
+
+      peer.exec("BEGIN EXCLUSIVE");
+      inbox.socket.send(JSON.stringify(taskCommand));
+      expect(await inbox.next("error")).toMatchObject(busy);
+      inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
+      expect(await inbox.next("error")).toMatchObject(busy);
+      // A frame that never reaches the ledger is still the client's fault.
+      inbox.socket.send("not-json");
+      expect(await inbox.next("error")).toMatchObject({ error: { code: "invalid_message" } });
+      peer.exec("ROLLBACK");
+
+      // Nothing was committed under contention: the retry is the first delivery, then a duplicate.
+      inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
+      expect(await inbox.next("error")).toMatchObject({
+        commandId: taskCommand.commandId,
+        error: {
+          code: "invalid_message",
+          message: expect.stringContaining("No committed receipt"),
+        },
+      });
+      inbox.socket.send(JSON.stringify(taskCommand));
+      expect((await inbox.next("event")).event.type).toBe("TaskAccepted");
+      expect((await inbox.next("command")).duplicate).toBeFalse();
+      inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
+      expect(await inbox.next("command")).toMatchObject({
+        commandId: taskCommand.commandId,
+        duplicate: true,
+      });
+      inbox.socket.send(JSON.stringify(taskCommand));
+      expect((await inbox.next("command")).duplicate).toBeTrue();
+      expect(
+        peer
+          .query("SELECT count(*) AS n FROM command_receipts WHERE command_id = ?")
+          .get(taskCommand.commandId),
+      ).toEqual({ n: 1 });
+      inbox.socket.close();
+    } finally {
+      if (peer.inTransaction) peer.exec("ROLLBACK");
+      peer.close();
+      await service.close();
+      ledger.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 
