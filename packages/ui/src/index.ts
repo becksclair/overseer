@@ -61,3 +61,4 @@ export { mountProblemReporter } from "./problem-reporter";
 
 export { mountReminderStrip } from "./reminder-strip";
 export { mountActionApprovalCard } from "./action-approval-card";
+export { mountDraftCard, type DraftCardActions } from "./draft-card";

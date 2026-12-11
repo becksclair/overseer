@@ -1,0 +1,501 @@
+import type { Database } from "bun:sqlite";
+import type { CommandEnvelope, DraftCard, DraftMessage } from "@overseer/protocol";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  daemonToolScopeKey,
+  type DaemonToolOwner,
+  type DaemonToolScope,
+} from "./daemon-tool-approvals.ts";
+import type { CommandOutcome, Ledger } from "./ledger.ts";
+
+const DRAFT_LIFETIME_MS = 10 * 60 * 1_000;
+const DECISION_POLL_MS = 100;
+
+export type DraftRespondCommand = Extract<CommandEnvelope, { type: "DraftRespond" }>;
+export type DraftEditCommand = Extract<CommandEnvelope, { type: "DraftEdit" }>;
+
+/** What a transport receives: exactly the revision the owner approved. */
+export type DraftDelivery = DraftMessage & { channel: string; draftId: string; revision: number };
+
+/**
+ * Delivers one approved revision. A returned rejection means nothing was sent; a throw means the
+ * outcome is unknown, so the revision is settled indeterminate and never retried.
+ */
+export interface DraftTransport {
+  readonly channel: string;
+  send(
+    delivery: DraftDelivery,
+    idempotencyKey: string,
+  ): Promise<{ status: "sent"; messageRef: string } | { status: "rejected"; reason: string }>;
+}
+
+export interface DraftRevision {
+  draftId: string;
+  revision: number;
+  revisionHash: string;
+  expiresAt: number;
+}
+
+type DraftStatus =
+  | "pending"
+  | "superseded"
+  | "claimed"
+  | "sent"
+  | "cancelled"
+  | "failed"
+  | "indeterminate";
+type TerminalStatus = Exclude<DraftStatus, "pending" | "superseded" | "claimed">;
+type DraftReceipt = { duplicate: boolean; outcome: CommandOutcome };
+export type DraftDecision =
+  | {
+      kind: "draft";
+      draftId: string;
+      revision: number;
+      outcome: TerminalStatus | "expired";
+    }
+  | { kind: "denied"; reason: string };
+
+type DraftRow = {
+  draft_id: string;
+  revision: number;
+  revision_hash: string;
+  session_id: string;
+  owner_id: string;
+  scope_key: string;
+  channel: string;
+  recipient_name: string;
+  recipient_address: string;
+  subject: string | null;
+  body: string;
+  expires_at: number;
+  status: DraftStatus;
+  response_command_id: string | null;
+};
+
+export function migrateDaemonDrafts(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS daemon_drafts (
+      seq INTEGER PRIMARY KEY,
+      draft_id TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK (revision > 0),
+      revision_hash TEXT NOT NULL,
+      dispatch_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      recipient_name TEXT NOT NULL,
+      recipient_address TEXT NOT NULL,
+      subject TEXT,
+      body TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      status TEXT NOT NULL
+        CHECK (status IN ('pending', 'superseded', 'claimed', 'sent', 'cancelled', 'failed', 'indeterminate')),
+      response_command_id TEXT UNIQUE,
+      message_ref TEXT,
+      UNIQUE (draft_id, revision)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS daemon_drafts_dispatch ON daemon_drafts (dispatch_id, seq);
+    CREATE INDEX IF NOT EXISTS daemon_drafts_session ON daemon_drafts (session_id, owner_id, seq);
+  `);
+}
+
+export function purgeDaemonDrafts(database: Database, sessionId: string): void {
+  database.query("DELETE FROM daemon_drafts WHERE session_id = ?").run(sessionId);
+}
+
+/** Identifies one exact message: any change to what would be sent changes the hash. */
+export function draftRevisionHash(channel: string, message: DraftMessage): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        channel,
+        message.recipient.name,
+        message.recipient.address,
+        message.subject ?? null,
+        message.body,
+      ]),
+    )
+    .digest("hex");
+}
+
+function messageOf(row: DraftRow): DraftMessage {
+  return {
+    recipient: { name: row.recipient_name, address: row.recipient_address },
+    ...(row.subject === null ? {} : { subject: row.subject }),
+    body: row.body,
+  };
+}
+
+function revisionOf(row: DraftRow): DraftRevision {
+  return {
+    draftId: row.draft_id,
+    revision: row.revision,
+    revisionHash: row.revision_hash,
+    expiresAt: row.expires_at,
+  };
+}
+
+export class DaemonDrafts {
+  private readonly database: Database;
+  /** Claims whose transport call is still running in this process. */
+  private readonly sending = new Set<string>();
+
+  constructor(
+    private readonly ledger: Ledger,
+    private readonly transport: DraftTransport | undefined,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.database = ledger.database;
+  }
+
+  get available(): boolean {
+    return this.transport !== undefined;
+  }
+
+  /** Records revision 1 of a new draft, replacing any open draft from the same dispatch. */
+  propose(scope: DaemonToolScope, message: DraftMessage): DraftRevision | "uncertain" {
+    const transport = this.transport;
+    if (!transport) throw new Error("No draft transport is configured");
+    return this.database
+      .transaction((): DraftRevision | "uncertain" => {
+        const key = daemonToolScopeKey(scope);
+        const hash = draftRevisionHash(transport.channel, message);
+        const last = this.database
+          .query<DraftRow, [string]>(
+            "SELECT * FROM daemon_drafts WHERE dispatch_id = ? ORDER BY seq DESC LIMIT 1",
+          )
+          .get(scope.dispatchId);
+        if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
+        const now = this.now();
+        if (last?.status === "pending") {
+          if (last.scope_key === key && last.revision_hash === hash && last.expires_at > now)
+            return revisionOf(last);
+          this.supersede(last);
+        }
+        const draftId = `daemon:draft:${randomUUID()}`;
+        const expiresAt = now + DRAFT_LIFETIME_MS;
+        this.insertRevision(scope, key, draftId, 1, transport.channel, message, hash, expiresAt);
+        return { draftId, revision: 1, revisionHash: hash, expiresAt };
+      })
+      .immediate();
+  }
+
+  currentCard(owner: DaemonToolOwner, scope: DaemonToolScope | undefined): DraftCard | null {
+    const row = this.database
+      .query<DraftRow & { receipt_state: string | null }, [string, string]>(`
+        SELECT draft.*, receipt.state AS receipt_state
+        FROM daemon_drafts draft
+        LEFT JOIN command_receipts receipt ON receipt.command_id = draft.response_command_id
+        WHERE draft.session_id = ? AND draft.owner_id = ?
+        ORDER BY draft.seq DESC LIMIT 1
+      `)
+      .get(owner.sessionId, owner.ownerId);
+    if (!row || row.status === "superseded") return null;
+    if (row.status === "pending") {
+      if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
+        return null;
+      return {
+        state: "pending",
+        draftId: row.draft_id,
+        revision: row.revision,
+        revisionHash: row.revision_hash,
+        taskId: scope.taskId,
+        channel: row.channel,
+        ...messageOf(row),
+        expiresAt: row.expires_at,
+      };
+    }
+    if (!row.receipt_state) return null;
+    const generation = this.ledger.operatorGeneration(owner.sessionId);
+    const [, , , threadGeneration, contextEpoch] = JSON.parse(row.scope_key) as [
+      string,
+      string,
+      string,
+      number,
+      number,
+    ];
+    if (
+      generation?.threadGeneration !== threadGeneration ||
+      generation.contextEpoch !== contextEpoch
+    )
+      return null;
+    return {
+      state: "resolved",
+      draftId: row.draft_id,
+      revision: row.revision,
+      outcome:
+        row.receipt_state === "indeterminate" || row.status === "claimed"
+          ? "indeterminate"
+          : row.status,
+    };
+  }
+
+  /** Replace the subject and body of the displayed revision with the owner's edit. */
+  edit(command: DraftEditCommand, currentScope: () => DaemonToolScope | undefined): DraftReceipt {
+    const { draftId, baseRevision, revisionHash, subject, body } = command.payload;
+    return this.database
+      .transaction((): DraftReceipt => {
+        const scope = this.authenticate(command, currentScope);
+        const key = daemonToolScopeKey(scope);
+        const base = this.revision(draftId, baseRevision);
+        if (!base || base.scope_key !== key) throw new Error("Draft is stale or unavailable");
+        if (base.response_command_id === command.commandId) return this.receiptFor(command, base);
+        if (base.status !== "pending" || base.revision_hash !== revisionHash)
+          throw new Error("Draft revision is stale");
+        const now = this.now();
+        if (base.expires_at <= now) throw new Error("Draft expired");
+        if (this.ledger.commandResult(command))
+          throw new Error("Draft command ID was already used");
+
+        const message: DraftMessage = {
+          recipient: { name: base.recipient_name, address: base.recipient_address },
+          ...(subject === undefined ? {} : { subject }),
+          body,
+        };
+        const hash = draftRevisionHash(base.channel, message);
+        if (hash === base.revision_hash) throw new Error("Edit does not change the draft");
+        this.supersede(base, command.commandId);
+        this.insertRevision(
+          scope,
+          key,
+          draftId,
+          baseRevision + 1,
+          base.channel,
+          message,
+          hash,
+          now + DRAFT_LIFETIME_MS,
+        );
+        const outcome: CommandOutcome = { status: "succeeded", eventRefs: [] };
+        this.ledger.reserveDaemonApprovalReceipt(command);
+        this.ledger.completeDaemonApprovalReceipt(command, outcome);
+        return { duplicate: false, outcome };
+      })
+      .immediate();
+  }
+
+  /**
+   * Claim one revision for Send or Cancel. The claim and its receipt are durable before the
+   * transport runs, so a crash or failure afterwards leaves an indeterminate receipt, never a
+   * reusable draft.
+   */
+  async respond(
+    command: DraftRespondCommand,
+    currentScope: () => DaemonToolScope | undefined,
+  ): Promise<DraftReceipt> {
+    if (this.database.inTransaction) throw new Error("Draft response requires its own claim");
+    const { draftId, revision, revisionHash, action } = command.payload;
+    const admitted = this.database
+      .transaction((): DraftRow | DraftReceipt => {
+        const key = daemonToolScopeKey(this.authenticate(command, currentScope));
+        const row = this.revision(draftId, revision);
+        if (!row || row.scope_key !== key) throw new Error("Draft is stale or unavailable");
+        if (row.response_command_id === command.commandId) return this.receiptFor(command, row);
+        if (row.status !== "pending" || row.revision_hash !== revisionHash)
+          throw new Error("Draft revision is stale");
+        if (row.expires_at <= this.now()) throw new Error("Draft expired");
+        if (this.ledger.commandResult(command))
+          throw new Error("Draft command ID was already used");
+        const claim = this.database
+          .query(`
+            UPDATE daemon_drafts SET status = 'claimed', response_command_id = ?
+            WHERE draft_id = ? AND revision = ? AND status = 'pending'
+          `)
+          .run(command.commandId, draftId, revision);
+        if (claim.changes !== 1) throw new Error("Draft claim changed");
+        this.ledger.reserveDaemonApprovalReceipt(command);
+        return row;
+      })
+      .immediate();
+    if ("outcome" in admitted) return admitted;
+
+    const settle = (status: TerminalStatus, messageRef?: string): DraftReceipt => {
+      try {
+        return this.database
+          .transaction(() => this.finish(command, status, messageRef))
+          .immediate();
+      } catch {
+        return { duplicate: false, outcome: { status: "indeterminate", eventRefs: [] } };
+      }
+    };
+    let key: string;
+    try {
+      key = daemonToolScopeKey(this.authenticate(command, currentScope));
+    } catch {
+      return settle("failed");
+    }
+    if (key !== admitted.scope_key) return settle("failed");
+    if (action === "cancel") return settle("cancelled");
+    if (!this.transport || this.transport.channel !== admitted.channel) return settle("failed");
+
+    const claimKey = `${draftId}:${revision}`;
+    this.sending.add(claimKey);
+    try {
+      const result = await this.transport.send(
+        { channel: admitted.channel, draftId, revision, ...messageOf(admitted) },
+        claimKey,
+      );
+      return result.status === "sent" ? settle("sent", result.messageRef) : settle("failed");
+    } catch {
+      return settle("indeterminate");
+    } finally {
+      this.sending.delete(claimKey);
+    }
+  }
+
+  /**
+   * Wait for the owner's answer on the latest revision of a draft. A claim whose transport call
+   * is no longer running here (a crash or a lost settlement) is reported indeterminate.
+   */
+  async awaitDecision(
+    draftId: string,
+    { signal, isCurrent }: { signal?: AbortSignal; isCurrent: () => boolean },
+  ): Promise<DraftDecision> {
+    for (;;) {
+      if (signal?.aborted || !isCurrent())
+        return { kind: "denied", reason: "Tool binding is no longer active" };
+      const row = this.database
+        .query<DraftRow, [string]>(
+          "SELECT * FROM daemon_drafts WHERE draft_id = ? ORDER BY revision DESC LIMIT 1",
+        )
+        .get(draftId);
+      if (!row || row.status === "superseded")
+        return { kind: "denied", reason: "Draft was replaced" };
+      const decided = (outcome: TerminalStatus | "expired"): DraftDecision => ({
+        kind: "draft",
+        draftId,
+        revision: row.revision,
+        outcome,
+      });
+      if (row.status === "claimed") {
+        if (!this.sending.has(`${draftId}:${row.revision}`)) return decided("indeterminate");
+      } else if (row.status !== "pending") return decided(row.status);
+      else if (row.expires_at <= this.now()) return decided("expired");
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, DECISION_POLL_MS);
+        signal?.addEventListener("abort", done, { once: true });
+      });
+    }
+  }
+
+  lookup(command: DraftRespondCommand | DraftEditCommand, owner: DaemonToolOwner): DraftReceipt {
+    const revision =
+      command.type === "DraftRespond" ? command.payload.revision : command.payload.baseRevision;
+    const row = this.revision(command.payload.draftId, revision);
+    if (
+      !row ||
+      row.session_id !== owner.sessionId ||
+      row.session_id !== command.sessionId ||
+      row.owner_id !== owner.ownerId
+    )
+      throw new Error("Draft is stale or unavailable");
+    return this.receiptFor(command, row);
+  }
+
+  private authenticate(
+    command: DraftRespondCommand | DraftEditCommand,
+    currentScope: () => DaemonToolScope | undefined,
+  ): DaemonToolScope {
+    const scope = currentScope();
+    if (
+      !scope ||
+      command.sessionId !== scope.sessionId ||
+      command.taskId !== scope.taskId ||
+      command.connectionEpoch !== scope.connectionEpoch
+    )
+      throw new Error("Draft is outside the current task or owner");
+    return scope;
+  }
+
+  private receiptFor(command: DraftRespondCommand | DraftEditCommand, row: DraftRow): DraftReceipt {
+    if (row.response_command_id === null) throw new Error("Draft has no committed receipt");
+    if (row.response_command_id !== command.commandId)
+      throw new Error("Draft was already answered");
+    const receipt = this.ledger.commandResult(command);
+    if (!receipt) throw new Error("Draft has no committed receipt");
+    return { duplicate: true, outcome: receipt.outcome };
+  }
+
+  private revision(draftId: string, revision: number): DraftRow | null {
+    return this.database
+      .query<DraftRow, [string, number]>(
+        "SELECT * FROM daemon_drafts WHERE draft_id = ? AND revision = ?",
+      )
+      .get(draftId, revision);
+  }
+
+  private supersede(row: DraftRow, commandId: string | null = null): void {
+    this.database
+      .query(`
+        UPDATE daemon_drafts SET status = 'superseded', response_command_id = ?
+        WHERE draft_id = ? AND revision = ? AND status = 'pending'
+      `)
+      .run(commandId, row.draft_id, row.revision);
+  }
+
+  private insertRevision(
+    scope: DaemonToolScope,
+    key: string,
+    draftId: string,
+    revision: number,
+    channel: string,
+    message: DraftMessage,
+    hash: string,
+    expiresAt: number,
+  ): void {
+    this.database
+      .query(`
+        INSERT INTO daemon_drafts (
+          draft_id, revision, revision_hash, dispatch_id, session_id, owner_id, scope_key,
+          channel, recipient_name, recipient_address, subject, body, expires_at, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+      `)
+      .run(
+        draftId,
+        revision,
+        hash,
+        scope.dispatchId,
+        scope.sessionId,
+        scope.ownerId,
+        key,
+        channel,
+        message.recipient.name,
+        message.recipient.address,
+        message.subject ?? null,
+        message.body,
+        expiresAt,
+      );
+  }
+
+  private finish(
+    command: DraftRespondCommand,
+    status: TerminalStatus,
+    messageRef?: string,
+  ): DraftReceipt {
+    const result = this.database
+      .query(`
+        UPDATE daemon_drafts SET status = ?, message_ref = ?
+        WHERE draft_id = ? AND revision = ? AND status = 'claimed' AND response_command_id = ?
+      `)
+      .run(
+        status,
+        messageRef ?? null,
+        command.payload.draftId,
+        command.payload.revision,
+        command.commandId,
+      );
+    if (result.changes !== 1) throw new Error("Draft claim changed");
+    const outcome: CommandOutcome = {
+      status:
+        status === "indeterminate" ? "indeterminate" : status === "failed" ? "failed" : "succeeded",
+      eventRefs: [],
+    };
+    this.ledger.completeDaemonApprovalReceipt(command, outcome);
+    return { duplicate: false, outcome };
+  }
+}

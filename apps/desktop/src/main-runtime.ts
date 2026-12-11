@@ -1230,6 +1230,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           provider: bootstrap.provider,
           owner: "desktop",
           actionApprovalCards: 1,
+          draftCards: 1,
           ...(process.platform === "darwin"
             ? { desktopMapActions: 1, desktopSnapshotActions: 1, callLocality: 1 }
             : {}),

@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
   actionApprovalControlMessageSchema,
+  draftCardControlMessageSchema,
   isDaemonApprovalId,
   SpokenFarewell,
   createOwningClientDeliveryController,
@@ -116,6 +117,7 @@ import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   isPointInsideOrb,
   mountActionApprovalCard,
+  mountDraftCard,
   mountProblemReporter,
   mountReminderStrip,
   readVoiceOrbBands,
@@ -923,6 +925,7 @@ function clearChat(keepComposer = false) {
   chatProjection.clear();
   chatTimeline.clear();
   actionApprovalCard.show(null);
+  draftCard.show(null);
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -1349,6 +1352,7 @@ function sendCommand(
 
 function clearTask(taskId?: string) {
   actionApprovalCard.clearPending(taskId);
+  draftCard.clearPending(taskId);
   if (!taskId) heldTasks.clear();
   if (taskId && activeTaskId !== taskId) return;
   if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
@@ -1507,6 +1511,56 @@ function receiveActionApproval(raw: unknown) {
   if (card) chatDrawerController.open();
 }
 
+const draftCard = mountDraftCard($("#draft-card-root"), {
+  async respond(pending, action) {
+    if (!thread.ready) throw new Error("Control session is not ready");
+    try {
+      await sendCommand(
+        "DraftRespond",
+        {
+          draftId: pending.draftId,
+          revision: pending.revision,
+          revisionHash: pending.revisionHash,
+          action,
+        },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+  async edit(pending, change) {
+    if (!thread.ready) throw new Error("Control session is not ready");
+    try {
+      await sendCommand(
+        "DraftEdit",
+        {
+          draftId: pending.draftId,
+          baseRevision: pending.revision,
+          revisionHash: pending.revisionHash,
+          ...change,
+        },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+});
+
+function receiveDraftCard(raw: unknown) {
+  const { sessionId, connectionEpoch, draft } = draftCardControlMessageSchema.parse(raw);
+  if (
+    thread.identity?.sessionId !== sessionId ||
+    thread.identity.connectionEpoch !== connectionEpoch
+  )
+    return;
+  draftCard.show(draft);
+  if (draft) chatDrawerController.open();
+}
+
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
   if (
@@ -1552,6 +1606,10 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "action.approval") {
     receiveActionApproval(message);
+    return;
+  }
+  if (message.type === "draft.card") {
+    receiveDraftCard(message);
     return;
   }
   if (message.type === "voice.draft") {
@@ -3298,6 +3356,7 @@ void Native.addListener("controlStatus", (event) => {
     if (!target || target.sessionId !== event.sessionId || target.provider !== event.provider)
       return;
     actionApprovalCard.show(null);
+    draftCard.show(null);
     screenShare.clear();
     void thread
       .connect(
@@ -3331,6 +3390,7 @@ void Native.addListener("controlStatus", (event) => {
   }
   screenShare.clear();
   actionApprovalCard.show(null);
+  draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   thread.disconnect(message);
@@ -3358,6 +3418,7 @@ void Native.addListener("controlStatus", (event) => {
 });
 void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
+  draftCard.show(null);
   screenShare.clear();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();

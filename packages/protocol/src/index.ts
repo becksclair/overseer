@@ -1,7 +1,14 @@
 import { z } from "zod";
+import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 
 export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action-approval.ts";
 export type { ActionApproval, ActionApprovalControlMessage } from "./action-approval.ts";
+export {
+  draftCardControlMessageSchema,
+  draftMessageSchema,
+  isDaemonDraftId,
+} from "./draft-card.ts";
+export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";
@@ -1061,6 +1068,8 @@ const commandPayloadSchemas = {
     decision: z.enum(["approve", "deny"]),
     response: z.string().min(1).optional(),
   }),
+  DraftRespond: draftRespondPayloadSchema,
+  DraftEdit: draftEditPayloadSchema,
   QuestionRespond: z.object({
     questionId: z.string().min(1),
     answers: z.array(z.array(z.string().min(1)).min(1)).min(1),
@@ -1190,6 +1199,8 @@ export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("TaskSteer"), payload: commandPayloadSchemas.TaskSteer }),
   z.object({ type: z.literal("TaskCancel"), payload: commandPayloadSchemas.TaskCancel }),
   z.object({ type: z.literal("ApprovalRespond"), payload: commandPayloadSchemas.ApprovalRespond }),
+  z.object({ type: z.literal("DraftRespond"), payload: commandPayloadSchemas.DraftRespond }),
+  z.object({ type: z.literal("DraftEdit"), payload: commandPayloadSchemas.DraftEdit }),
   z.object({ type: z.literal("QuestionRespond"), payload: commandPayloadSchemas.QuestionRespond }),
   z.object({
     type: z.literal("HistoryDeleteSession"),
@@ -1256,6 +1267,8 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
       (value.type === "TaskSteer" ||
         value.type === "TaskCancel" ||
         value.type === "ApprovalRespond" ||
+        value.type === "DraftRespond" ||
+        value.type === "DraftEdit" ||
         value.type === "QuestionRespond") &&
       value.taskId === undefined
     ) {

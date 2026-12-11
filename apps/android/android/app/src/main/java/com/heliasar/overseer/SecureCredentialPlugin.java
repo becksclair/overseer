@@ -81,7 +81,7 @@ public class SecureCredentialPlugin extends Plugin {
     private static final int OPENAI_WEBRTC_DATA_CHANNEL_ID = 4;
     private static final int MAX_OPENAI_CALL_RESPONSE_BYTES = 1_000_000;
     private static final Set<String> COMMAND_TYPES = Set.of(
-        "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "QuestionRespond",
+        "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call"
@@ -1283,6 +1283,7 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
             bootstrap.put("actionApprovalCards", 1);
+            bootstrap.put("draftCards", 1);
             bootstrap.put("phoneActions", 1);
             bootstrap.put("intentActions", 1);
             bootstrap.put("callLocality", 1);
