@@ -2,6 +2,18 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  HindsightIntegration,
+  type HindsightCaptureRow,
+  type ReadHindsightCapture,
+} from "./hindsight-capture.ts";
+import { HindsightMemory } from "./hindsight-memory.ts";
+import {
+  HindsightReceipts,
+  hindsightRetainRequest,
+  migrateHindsightReceipts,
+} from "./hindsight-receipts.ts";
+import { Ledger } from "./ledger.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
 
@@ -14,6 +26,9 @@ function memoryFixture(
     loseWrite?: boolean;
     expireRecall?: boolean;
     redirect?: boolean;
+    initialize?: () => Promise<void>;
+    onRetain?: (content: string) => Promise<void>;
+    onRecall?: () => Promise<void>;
   } = {},
 ) {
   const home = mkdtempSync(join(tmpdir(), "overseerd-hindsight-"));
@@ -46,6 +61,7 @@ function memoryFixture(
         params: ToolCall;
       };
       if (method === "initialize") {
+        await options.initialize?.();
         const session = `fixture-${++initialized}`;
         sessions.set(session, false);
         return Response.json(
@@ -74,6 +90,7 @@ function memoryFixture(
         expect(typeof document_id).toBe("string");
         expect(typeof content).toBe("string");
         documents.set(document_id as string, content as string);
+        await options.onRetain?.(content as string);
         if (options.loseWrite) return new Response("fixture-private-error", { status: 502 });
         return Response.json({
           jsonrpc: "2.0",
@@ -82,6 +99,7 @@ function memoryFixture(
         });
       }
       expect(params.name).toBe("recall");
+      await options.onRecall?.();
       if (options.expireRecall) {
         options.expireRecall = false;
         sessions.delete(sessionId!);
@@ -114,6 +132,11 @@ function memoryFixture(
   return {
     calls,
     documents,
+    directory: home,
+    memoryEnv: {
+      OVERSEER_HINDSIGHT_MCP_URL: `${server.url.origin}${bankPath}`,
+      OVERSEER_HINDSIGHT_TOKEN: "fixture-token",
+    },
     get initialized() {
       return initialized;
     },
@@ -263,4 +286,348 @@ test("the CLI preserves a URL-encoded UTF-8 bank ID", async () => {
   const reply = await fixture.call("recall", { query: "synthetic" });
   expect(reply.status).toBe(0);
   expect(fixture.calls).toHaveLength(1);
+});
+
+const scope = { sessionId: "fixture-voice", threadGeneration: 1 };
+const otherSession = { ...scope, sessionId: "other-fixture-voice" };
+const readCapture =
+  (...rows: HindsightCaptureRow[]): ReadHindsightCapture =>
+  (_scope, after, limit) =>
+    rows.filter(({ sequence }) => sequence > after).slice(0, limit);
+const alwaysCurrent = () => true;
+const retention = (content: string) => ({ content });
+
+test("concurrent consumers account for each eligible row once and skip excluded entries", async () => {
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  using fixture = memoryFixture({
+    async onRetain(content) {
+      if (content !== "First user turn") return;
+      entered.resolve();
+      await reply.promise;
+    },
+  });
+  const memory = new HindsightMemory(fixture.memoryEnv);
+  const path = join(fixture.directory, "capture.sqlite");
+  const ledger = new Ledger(path);
+  const reopened = new Ledger(path);
+  try {
+    migrateHindsightReceipts(ledger.database);
+    ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+    ledger.startSessionConnection(otherSession.sessionId, "openai", "desktop");
+    const receipts = new HindsightReceipts(ledger.database);
+    const capture = new HindsightIntegration(memory, receipts);
+    const concurrent = new HindsightIntegration(memory, new HindsightReceipts(reopened.database));
+    const read = readCapture(
+      { sequence: 1, capture: null },
+      { sequence: 2, capture: { role: "user", text: "First user turn" } },
+      { sequence: 3, capture: null },
+      { sequence: 4, capture: { role: "assistant", text: "Next assistant turn" } },
+    );
+    const first = capture.capture(scope, read, alwaysCurrent);
+    await entered.promise;
+    try {
+      expect(receipts.cursor(scope)).toBe(2);
+      await concurrent.capture(scope, read, alwaysCurrent);
+      expect(receipts.cursor(scope)).toBe(4);
+    } finally {
+      reply.resolve();
+      await first;
+    }
+
+    await capture.capture(
+      otherSession,
+      readCapture({ sequence: 2, capture: { role: "user", text: "First user turn" } }),
+      alwaysCurrent,
+    );
+    const request = hindsightRetainRequest(
+      scope,
+      "capture",
+      "2",
+      memory.destination,
+      "First user turn",
+    );
+    expect(receipts.find(request.id)).toMatchObject({ status: "completed" });
+    expect(fixture.calls.map(({ arguments: args }) => [args.content, args.context])).toEqual([
+      ["First user turn", "Overseer conversation capture (user)"],
+      ["Next assistant turn", "Overseer conversation capture (assistant)"],
+      ["First user turn", "Overseer conversation capture (user)"],
+    ]);
+    expect(fixture.documents.size).toBe(3);
+    expect(
+      ledger.database.query("SELECT COUNT(*) AS count FROM hindsight_retain_receipts").get(),
+    ).toEqual({ count: 3 });
+  } finally {
+    await memory.close();
+    reopened.close();
+    ledger.close();
+  }
+});
+
+test("a restart after remote acceptance preserves uncertainty and advances across a bank change", async () => {
+  const reachedBank = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  using firstBank = memoryFixture({
+    async onRetain() {
+      reachedBank.resolve();
+      await reply.promise;
+    },
+  });
+  using secondBank = memoryFixture({ bank: "next-fixture-bank" });
+  const path = join(firstBank.directory, "capture.sqlite");
+  const before = new Ledger(path);
+  try {
+    migrateHindsightReceipts(before.database);
+    before.startSessionConnection(scope.sessionId, "openai", "desktop");
+  } finally {
+    before.close();
+  }
+  const original = {
+    sequence: 1,
+    capture: { role: "user", text: "Original retained turn" },
+  } as const;
+  const program = `
+    import { HindsightIntegration } from "./hindsight-capture.ts";
+    import { HindsightReceipts } from "./hindsight-receipts.ts";
+    import { HindsightMemory } from "./hindsight-memory.ts";
+    import { Ledger } from "./ledger.ts";
+    const ledger = new Ledger(process.env.OVERSEER_DATABASE);
+    const consumer = new HindsightIntegration(new HindsightMemory(process.env), new HindsightReceipts(ledger.database));
+    await consumer.capture(${JSON.stringify(scope)}, (_, after) => after > 0 ? [] : [${JSON.stringify(original)}], () => true);
+  `;
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", program], {
+    cwd: import.meta.dir,
+    env: { ...firstBank.memoryEnv, OVERSEER_DATABASE: path },
+    stdout: "ignore",
+    stderr: "pipe",
+    signal: AbortSignal.timeout(5_000),
+  });
+  try {
+    await Promise.race([
+      reachedBank.promise,
+      child.exited.then(async () => {
+        throw new Error(
+          `Fixture exited before Hindsight saw the write: ${await new Response(child.stderr).text()}`,
+        );
+      }),
+    ]);
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+    reply.resolve();
+  }
+
+  const ledger = new Ledger(path);
+  const memory = new HindsightMemory(secondBank.memoryEnv);
+  try {
+    const receipts = new HindsightReceipts(ledger.database);
+    const oldMemory = new HindsightMemory(firstBank.memoryEnv);
+    const request = hindsightRetainRequest(
+      scope,
+      "capture",
+      "1",
+      oldMemory.destination,
+      original.capture.text,
+    );
+    const reserved = receipts.find(request.id);
+    expect(reserved).toMatchObject({ status: "reserved", destination: oldMemory.destination });
+    expect(receipts.cursor(scope)).toBe(1);
+
+    await new HindsightIntegration(memory, receipts).capture(
+      scope,
+      readCapture(original, {
+        sequence: 2,
+        capture: { role: "assistant", text: "Later eligible turn" },
+      }),
+      alwaysCurrent,
+    );
+    expect(firstBank.calls).toHaveLength(1);
+    expect([...secondBank.documents.values()]).toEqual(["Later eligible turn"]);
+    expect(receipts.cursor(scope)).toBe(2);
+    expect(receipts.find(request.id)).toEqual(reserved);
+  } finally {
+    await memory.close();
+    ledger.close();
+  }
+});
+
+function resetMemorySession(ledger: Ledger, connectionEpoch: number) {
+  expect(
+    ledger.commitSessionReset({
+      protocolVersion: 1,
+      sessionId: scope.sessionId,
+      provider: "openai",
+      connectionEpoch,
+      eventId: "memory-reset-event",
+      commandId: "memory-reset-command",
+      source: "desktop",
+      ingestionPolicy: "exclude",
+      createdAt: "2026-12-11T00:00:00Z",
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    }).outcome.status,
+  ).toBe("succeeded");
+}
+
+test("Reset fences a delayed recall and keeps a sent retain receipt in the old generation", async () => {
+  const recallEntered = Promise.withResolvers<void>();
+  const retainEntered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  using fixture = memoryFixture({
+    async onRecall() {
+      recallEntered.resolve();
+      await reply.promise;
+    },
+    async onRetain() {
+      retainEntered.resolve();
+      await reply.promise;
+    },
+  });
+  const memory = new HindsightMemory(fixture.memoryEnv);
+  const ledger = new Ledger(":memory:");
+  try {
+    migrateHindsightReceipts(ledger.database);
+    const epoch = ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+    const receipts = new HindsightReceipts(ledger.database);
+    const integration = new HindsightIntegration(memory, receipts);
+    const binding = {
+      scope,
+      isCurrent: () =>
+        ledger.operatorGeneration(scope.sessionId)?.threadGeneration === scope.threadGeneration,
+      claimRetain: () => true,
+    };
+    const read = integration.bind({ ...binding, trigger: "read-only" });
+    const user = integration.bind({ ...binding, trigger: "user" });
+    expect(read.tools.map(({ name }) => name)).toEqual(["memory_recall"]);
+    expect(await read.invoke("memory_retain", retention("Denied"), "call")).toMatchObject({
+      kind: "denied",
+    });
+    expect(
+      await user.invoke("memory_retain", { ...retention("Denied"), bank: "forged" }, "call"),
+    ).toMatchObject({ kind: "denied" });
+    const recall = read.invoke("memory_recall", { query: "Synthetic query" });
+    const retain = user.invoke("memory_retain", retention("Old-generation memory"), "call");
+    await Promise.all([recallEntered.promise, retainEntered.promise]);
+    resetMemorySession(ledger, epoch);
+    reply.resolve();
+    expect(await recall).toEqual({
+      kind: "denied",
+      reason: "Memory tool binding is no longer active",
+    });
+    expect(await retain).toMatchObject({ kind: "denied" });
+    const request = hindsightRetainRequest(
+      scope,
+      "tool",
+      "call",
+      memory.destination,
+      "Old-generation memory",
+    );
+    expect(receipts.find(request.id)).toMatchObject({
+      destination: memory.destination,
+      status: "completed",
+    });
+    expect(
+      ledger.database
+        .query("SELECT session_id, thread_generation FROM hindsight_retain_receipts")
+        .get(),
+    ).toEqual({ session_id: scope.sessionId, thread_generation: 1 });
+    expect(fixture.calls.map(({ name }) => name).toSorted()).toEqual(["recall", "sync_retain"]);
+  } finally {
+    reply.resolve();
+    await memory.close();
+    ledger.close();
+  }
+});
+
+test("a retain awaiting its MCP handshake cannot dispatch after Reset", async () => {
+  const initializing = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  using fixture = memoryFixture({
+    async initialize() {
+      initializing.resolve();
+      await ready.promise;
+    },
+  });
+  const memory = new HindsightMemory(fixture.memoryEnv);
+  const ledger = new Ledger(":memory:");
+  try {
+    migrateHindsightReceipts(ledger.database);
+    const epoch = ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+    const receipts = new HindsightReceipts(ledger.database);
+    const binding = new HindsightIntegration(memory, receipts).bind({
+      scope,
+      trigger: "user",
+      isCurrent: () =>
+        ledger.operatorGeneration(scope.sessionId)?.threadGeneration === scope.threadGeneration,
+      claimRetain: () => true,
+    });
+    const pending = binding.invoke("memory_retain", retention("Do not send"), "call");
+    await initializing.promise;
+    resetMemorySession(ledger, epoch);
+    ready.resolve();
+    expect(await pending).toMatchObject({ kind: "denied" });
+    const request = hindsightRetainRequest(
+      scope,
+      "tool",
+      "call",
+      memory.destination,
+      "Do not send",
+    );
+    expect(receipts.find(request.id)).toMatchObject({ status: "unavailable" });
+    expect(fixture.calls).toEqual([]);
+  } finally {
+    ready.resolve();
+    await memory.close();
+    ledger.close();
+  }
+});
+
+test("a tool call ID is immutable within its scope and an uncertain retain cannot move banks", async () => {
+  using first = memoryFixture({ loseWrite: true });
+  using second = memoryFixture({ bank: "next-fixture-bank" });
+  const firstBank = new HindsightMemory(first.memoryEnv);
+  const secondBank = new HindsightMemory(second.memoryEnv);
+  const ledger = new Ledger(":memory:");
+  try {
+    migrateHindsightReceipts(ledger.database);
+    ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+    ledger.startSessionConnection(otherSession.sessionId, "openai", "desktop");
+    const receipts = new HindsightReceipts(ledger.database);
+    const original = new HindsightIntegration(firstBank, receipts);
+    const binding = {
+      scope,
+      trigger: "user",
+      isCurrent: alwaysCurrent,
+      claimRetain: () => true,
+    } as const;
+    const request = retention("Synthetic note");
+    const tool = original.bind(binding);
+    const denied = original.bind({ ...binding, claimRetain: () => false });
+    expect(await denied.invoke("memory_retain", request, "provider-call")).toMatchObject({
+      kind: "denied",
+    });
+    expect(first.calls).toEqual([]);
+    const result = await tool.invoke("memory_retain", request, "provider-call");
+    expect(result).toMatchObject({ kind: "retain", status: "retain-unconfirmed" });
+    expect(await tool.invoke("memory_retain", request, "provider-call")).toEqual(result);
+    expect(await tool.invoke("memory_retain", retention("Mutated"), "provider-call")).toMatchObject(
+      { kind: "denied" },
+    );
+    const newBank = new HindsightIntegration(secondBank, receipts).bind(binding);
+    expect(await newBank.invoke("memory_retain", request, "provider-call")).toMatchObject({
+      kind: "denied",
+    });
+    expect(first.calls).toHaveLength(1);
+    expect(second.calls).toEqual([]);
+    expect(
+      await original
+        .bind({ ...binding, scope: otherSession })
+        .invoke("memory_retain", request, "provider-call"),
+    ).toMatchObject({ kind: "retain", status: "retain-unconfirmed" });
+    expect(first.calls).toHaveLength(2);
+    expect(first.documents.size).toBe(2);
+  } finally {
+    await Promise.all([firstBank.close(), secondBank.close()]);
+    ledger.close();
+  }
 });

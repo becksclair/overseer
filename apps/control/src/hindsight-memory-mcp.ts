@@ -204,10 +204,16 @@ export class HindsightMcpClient {
     return this.#session;
   }
 
-  async call(tool: Tool, args: Record<string, unknown>): Promise<unknown> {
+  async call(
+    tool: Tool,
+    args: Record<string, unknown>,
+    canDispatch?: () => boolean,
+  ): Promise<unknown> {
     for (let attempt = 0; ; attempt++) {
       const connection = this.#connection();
       const session = await connection;
+      if (canDispatch && canDispatch() !== true)
+        throw new HindsightMemoryError("unavailable", "The Hindsight request is no longer active.");
       try {
         const { result } = await this.#request(
           "tools/call",

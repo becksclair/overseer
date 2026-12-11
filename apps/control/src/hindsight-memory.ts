@@ -6,10 +6,11 @@ import { HindsightMcpClient, HindsightMemoryError } from "./hindsight-memory-mcp
 export const memoryRecallInput = z.strictObject({
   query: z.string().trim().min(1).max(4_000),
 });
+export const MAX_MEMORY_CONTENT = 16_000;
 export const memoryRetainInput = z.strictObject({
   content: z
     .string()
-    .max(16_000)
+    .max(MAX_MEMORY_CONTENT)
     .refine((value) => !!value.trim()),
 });
 export const memoryRetainRequestId = z.string().trim().min(1).max(512);
@@ -86,22 +87,31 @@ function unconfirmed(documentId: string) {
   );
 }
 
+export function hindsightDocumentId(requestId: string) {
+  const hash = createHash("sha256").update(requestId).digest("hex");
+  return `overseer-memory-${hash}`;
+}
+
 export class HindsightMemory {
   readonly #client: HindsightMcpClient;
+  readonly destination: string;
 
   constructor(env: NodeJS.ProcessEnv) {
     const { endpoint, token } = configuration(env);
+    this.destination = createHash("sha256")
+      .update(JSON.stringify([endpoint.origin, decodeURIComponent(endpoint.pathname)]))
+      .digest("hex");
     this.#client = new HindsightMcpClient(endpoint, token);
   }
 
-  async recall(input: unknown) {
+  async recall(input: unknown, canDispatch?: () => boolean) {
     const request = memoryRecallInput.safeParse(input).data;
     if (!request) throw new HindsightMemoryError("input", "Provide a nonempty memory query.");
-    const reply = await this.#client.call("recall", {
-      query: request.query,
-      budget: "low",
-      max_tokens: 1024,
-    });
+    const reply = await this.#client.call(
+      "recall",
+      { query: request.query, budget: "low", max_tokens: 1024 },
+      canDispatch,
+    );
     const result = recallResult.safeParse(reply).data;
     if (!result)
       throw new HindsightMemoryError("unavailable", "Hindsight did not return recall results.");
@@ -124,19 +134,28 @@ export class HindsightMemory {
   }
 
   /** requestId is supplied by the trusted caller for one immutable retain request. */
-  async retain(requestId: string, input: unknown) {
+  async retain(
+    requestId: string,
+    input: unknown,
+    options: { captureRole?: "user" | "assistant"; canDispatch?: () => boolean } = {},
+  ) {
     const id = memoryRetainRequestId.safeParse(requestId).data;
     const request = memoryRetainInput.safeParse(input).data;
     if (!id || !request)
       throw new HindsightMemoryError("input", "Provide a retain request ID and nonempty content.");
-    const hash = createHash("sha256").update(id).digest("hex");
-    const documentId = `overseer-memory-${hash}`;
+    const documentId = hindsightDocumentId(id);
     const reply = await this.#client
-      .call("sync_retain", {
-        content: request.content,
-        context: "Overseer explicit memory",
-        document_id: documentId,
-      })
+      .call(
+        "sync_retain",
+        {
+          content: request.content,
+          context: options.captureRole
+            ? `Overseer conversation capture (${options.captureRole})`
+            : "Overseer explicit memory",
+          document_id: documentId,
+        },
+        options.canDispatch,
+      )
       .catch((error: unknown) => {
         if (error instanceof HindsightMemoryError && error.code === "retain-unconfirmed")
           throw unconfirmed(documentId);
