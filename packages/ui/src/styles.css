@@ -1,5 +1,48 @@
 @import "./theme.css";
 
+.action-approval-card {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.9rem;
+  background: var(--t3-grouped-card);
+  color: var(--t3-foreground);
+  font-size: 0.85rem;
+}
+
+.action-approval-card h2,
+.action-approval-card p,
+.action-approval-card dl,
+.action-approval-card dd {
+  margin: 0;
+}
+
+.action-approval-card h2 {
+  font-size: 1rem;
+}
+
+.action-approval-card dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.25rem 0.7rem;
+}
+
+.action-approval-card dt {
+  color: var(--t3-foreground-secondary);
+}
+
+.action-approval-card dd {
+  overflow-wrap: anywhere;
+}
+
+.action-approval-card__actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 :root {
   -webkit-tap-highlight-color: transparent;
   --overseer-titlebar-sky: url("./nightly-sky.svg");

@@ -21,6 +21,7 @@ import {
   SPOKEN_FAREWELL_RULE,
 } from "@overseer/personas";
 import {
+  actionApprovalControlMessageSchema,
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   type ContextSnapshot,
@@ -7679,115 +7680,350 @@ function cancelTask(connectionEpoch: number) {
   };
 }
 
-test("authenticated native watch approvals never dispatch as T3 permissions", async () => {
+test.each(["desktop", "android"] as const)(
+  "authenticated %s watch approval cards never dispatch as T3 permissions",
+  async (owner) => {
+    const operator = new FakeOperator();
+    const authorization = "Bearer test-daemon-tool-token";
+    const ledger = new Ledger(":memory:");
+    const credential = "a".repeat(43);
+    const deviceId = crypto.randomUUID();
+    if (owner === "android") {
+      const issued = ledger.createAndroidEnrollmentTicket({
+        origin: "https://overseer.example.test/",
+        displayName: "Approval fixture",
+      });
+      ledger.enrollAndroidDevice({
+        ticket: JSON.parse(issued.payload).ticket,
+        deviceId,
+        credential,
+        displayName: "Approval fixture",
+      });
+    }
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: new FakeOperatorManager(operator),
+      watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
+      authenticate: (request) => {
+        const supplied = request.headers.get("authorization");
+        if (supplied === authorization) return true;
+        const device =
+          supplied && ledger.authenticateAndroidDevice(supplied.replace(/^Bearer /u, ""));
+        return device ? { kind: "device", deviceId: device.deviceId } : false;
+      },
+    });
+    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+    const headers = {
+      authorization: owner === "android" ? `Bearer ${credential}` : authorization,
+      "x-client-id": "daemon-tool-owner",
+    };
+    const inbox = await Inbox.open(url, headers);
+    const readCard = async () =>
+      actionApprovalControlMessageSchema.parse(await inbox.type("action.approval")).approval;
+    let resumed: Inbox | undefined;
+    try {
+      const sessionId = "watch-tool-session";
+      const session = { sessionId, provider: "openai", owner, actionApprovalCards: 1 };
+      inbox.socket.send(JSON.stringify({ type: "start", ...session }));
+      const { connectionEpoch } = await inbox.type("session");
+      expect(await readCard()).toBeNull();
+      const dispatch = {
+        ...taskCommand(sessionId, connectionEpoch, "watch-tool-dispatch"),
+        source: owner,
+      };
+      inbox.socket.send(JSON.stringify(dispatch));
+      await inbox.type("command");
+      await until(
+        () => runtime.ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active",
+      );
+
+      const rulesUrl = `http://127.0.0.1:${runtime.port}/v1/watch-rules`;
+      async function addRule(name: string) {
+        const response = await fetch(rulesUrl, {
+          method: "POST",
+          headers: { authorization, "content-type": "application/json" },
+          body: JSON.stringify({ name, action: "badge" }),
+        });
+        expect(response.status).toBe(201);
+        return (await response.json()).rule;
+      }
+      const rule = await addRule("Synthetic alert");
+      const keep = await addRule("Keep this rule");
+      const bound = runtime.bindDaemonTools(sessionId, dispatch.commandId, "user");
+      expect(bound.invoke("list_watch_rules", {})).toMatchObject({
+        kind: "result",
+        rules: [rule, keep],
+      });
+      async function propose(target: { id: string; name: string }) {
+        const proposal = bound.invoke("remove_watch_rule", { ruleId: target.id });
+        if (proposal.kind !== "approval-required") throw new Error("Missing native approval");
+        expect(await readCard()).toEqual({
+          ...proposal.approval,
+          state: "pending",
+          taskId: dispatch.taskId,
+          reason: "Stop this rule from matching future events.",
+          ruleName: target.name,
+          args: { ruleId: target.id },
+        });
+        return proposal.approval.approvalId;
+      }
+      const reply = (
+        commandId: string,
+        approvalId: string,
+        decision: "approve" | "deny" = "approve",
+      ) =>
+        ({
+          ...dispatch,
+          commandId,
+          eventId: `event-${commandId}`,
+          type: "ApprovalRespond",
+          payload: { approvalId, decision },
+        }) as const;
+
+      const stale = reply("stale-read", await propose(rule));
+      const decline = reply("decline", await propose(keep), "deny");
+      inbox.socket.send(JSON.stringify(stale));
+      expect(await inbox.type("error")).toMatchObject({
+        commandId: stale.commandId,
+        error: { message: expect.stringContaining("stale") },
+      });
+      expect(await readCard()).toMatchObject({
+        state: "pending",
+        approvalId: decline.payload.approvalId,
+      });
+      inbox.socket.send(JSON.stringify(decline));
+      expect(await inbox.type("command")).toMatchObject({
+        commandId: decline.commandId,
+        duplicate: false,
+      });
+      expect(await readCard()).toMatchObject({
+        state: "resolved",
+        outcome: "denied",
+        args: { ruleId: keep.id },
+      });
+
+      const expired = reply("expired", await propose(rule));
+      ledger.database
+        .query("UPDATE daemon_tool_approvals SET expires_at = 1 WHERE approval_id = ?")
+        .run(expired.payload.approvalId);
+      inbox.socket.send(JSON.stringify(expired));
+      expect(await inbox.type("error")).toMatchObject({
+        commandId: expired.commandId,
+        error: { message: expect.stringContaining("expired") },
+      });
+      expect(await readCard()).toBeNull();
+
+      const confirm = reply("native-confirm", await propose(rule));
+      expect(() => runtime.ledger.commitCommand(confirm)).toThrow(/authenticated control/);
+      inbox.socket.send(JSON.stringify({ ...confirm, commandId: dispatch.commandId }));
+      expect(await inbox.type("error")).toMatchObject({
+        commandId: dispatch.commandId,
+        error: { message: expect.stringContaining("command_id_reuse") },
+      });
+      expect(await readCard()).toMatchObject({
+        state: "pending",
+        approvalId: confirm.payload.approvalId,
+      });
+      inbox.socket.send(JSON.stringify(confirm));
+      inbox.socket.send(JSON.stringify({ ...confirm, commandId: "second-confirm" }));
+      expect(await inbox.type("command")).toMatchObject({
+        commandId: confirm.commandId,
+        duplicate: false,
+        outcome: { status: "succeeded" },
+      });
+      const removed = await readCard();
+      expect(removed).toEqual({
+        state: "resolved",
+        outcome: "removed",
+        tool: "remove_watch_rule",
+        approvalId: confirm.payload.approvalId,
+        args: { ruleId: rule.id },
+      });
+      expect(await inbox.type("error")).toMatchObject({
+        commandId: "second-confirm",
+        error: { message: expect.stringContaining("consumed") },
+      });
+      expect(await readCard()).toEqual(removed);
+
+      inbox.socket.send(
+        JSON.stringify({
+          ...dispatch,
+          commandId: "release-owner",
+          eventId: "event-release-owner",
+          type: "SessionRelease",
+          payload: {},
+        }),
+      );
+      expect(await inbox.type("command")).toMatchObject({
+        commandId: "release-owner",
+        duplicate: false,
+      });
+      inbox.socket.close();
+      resumed = await Inbox.open(url, headers);
+      resumed.socket.send(
+        JSON.stringify({
+          type: "resume",
+          ...session,
+          afterSequence: 0,
+        }),
+      );
+      const reconnected = await resumed.type("session");
+      expect(reconnected.connectionEpoch).toBeGreaterThan(connectionEpoch);
+      expect(
+        actionApprovalControlMessageSchema.parse(await resumed.type("action.approval")).approval,
+      ).toEqual(removed);
+      resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: confirm }));
+      expect(await resumed.type("command")).toMatchObject({
+        commandId: confirm.commandId,
+        duplicate: true,
+        outcome: { status: "succeeded" },
+      });
+      resumed.socket.send(JSON.stringify(confirm));
+      expect(await resumed.type("error")).toMatchObject({
+        commandId: confirm.commandId,
+        error: { message: expect.stringContaining("outside the current task") },
+      });
+      expect(await (await fetch(rulesUrl, { headers: { authorization } })).json()).toMatchObject({
+        rules: [keep],
+      });
+      expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt"]);
+    } finally {
+      inbox.socket.close();
+      resumed?.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  },
+);
+
+test("a resumed socket needs a fresh approval, and another client's session sees no card", async () => {
   const operator = new FakeOperator();
-  const authorization = "Bearer test-daemon-tool-token";
   const ledger = new Ledger(":memory:");
+  const deviceId = crypto.randomUUID();
+  const ticket = ledger.createAndroidEnrollmentTicket({
+    origin: "https://overseer.example.test/",
+    displayName: "Approval fixture",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(ticket.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Approval fixture",
+  });
   const runtime = await createOperatorRuntime({
     ledger,
-    operators: new FakeOperatorManager(operator),
-    watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
-    authenticate: (request) => request.headers.get("authorization") === authorization,
+    operators: managerFor(operator),
+    authenticate: (request) => {
+      switch (request.headers.get("authorization")) {
+        case "fixture-desktop":
+          return true;
+        case "fixture-android":
+          return { kind: "device", deviceId };
+        default:
+          return false;
+      }
+    },
   });
-  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-    authorization,
-    "x-client-id": "daemon-tool-owner",
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const desktop = await Inbox.open(url, {
+    authorization: "fixture-desktop",
+    "x-client-id": "desktop-owner",
   });
-  let resumed: Inbox | undefined;
+  const android = await Inbox.open(url, { authorization: "fixture-android" });
+  const resumed = await Inbox.open(url, {
+    authorization: "fixture-desktop",
+    "x-client-id": "desktop-owner",
+  });
+  const sessionId = "watch-handoff";
+  const session = { sessionId, provider: "openai", actionApprovalCards: 1, owner: "desktop" };
   try {
-    const sessionId = "watch-tool-session";
-    inbox.socket.send(
-      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    android.socket.send(
+      JSON.stringify({
+        type: "start",
+        ...session,
+        sessionId: "android-separate",
+        owner: "android",
+      }),
     );
-    const { connectionEpoch } = await inbox.type("session");
-    const dispatch = taskCommand(sessionId, connectionEpoch, "watch-tool-dispatch");
-    inbox.socket.send(JSON.stringify(dispatch));
-    await inbox.type("command");
-    await until(
-      () => runtime.ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active",
-    );
+    const phone = await android.type("session");
+    expect(await android.type("action.approval")).toMatchObject({ approval: null });
+    desktop.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await desktop.type("session");
+    expect(await desktop.type("action.approval")).toMatchObject({ approval: null });
+    const dispatch = taskCommand(sessionId, connectionEpoch, "handoff-watch-task");
+    desktop.socket.send(JSON.stringify(dispatch));
+    await desktop.type("command");
+    await until(() => ledger.taskDispatchForCommand(dispatch.commandId)?.state === "active");
 
-    const rulesUrl = `http://127.0.0.1:${runtime.port}/v1/watch-rules`;
-    const addRule = await fetch(rulesUrl, {
-      method: "POST",
-      headers: { authorization, "content-type": "application/json" },
-      body: JSON.stringify({ name: "Synthetic alert", action: "badge" }),
-    });
-    expect(addRule.status).toBe(201);
-    const { rule } = await addRule.json();
+    const rule = runtime.watchRules.addRule({ name: "Synthetic alert", action: "badge" });
     const bound = runtime.bindDaemonTools(sessionId, dispatch.commandId, "user");
-    expect(bound.invoke("list_watch_rules", {})).toMatchObject({ kind: "result", rules: [rule] });
-    const proposal = bound.invoke("remove_watch_rule", { ruleId: rule.id });
-    if (proposal.kind !== "approval-required") throw new Error("Missing native approval");
+    const proposed = bound.invoke("remove_watch_rule", { ruleId: rule.id });
+    if (proposed.kind !== "approval-required") throw new Error("Missing native approval");
+    expect(await desktop.type("action.approval")).toMatchObject({ approval: { state: "pending" } });
+
+    resumed.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const current = await resumed.type("session");
+    expect(current.connectionEpoch).toBeGreaterThan(connectionEpoch);
+    expect(await desktop.type("action.approval")).toMatchObject({ approval: null });
+    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
+
     const confirm = {
       ...dispatch,
-      commandId: "native-confirm",
-      eventId: "event-native-confirm",
+      commandId: "delayed-confirm",
+      eventId: "event-delayed-confirm",
       type: "ApprovalRespond",
-      payload: { approvalId: proposal.approval.approvalId, decision: "approve" },
-    } as const;
-    expect(() => runtime.ledger.commitCommand(confirm)).toThrow(/authenticated control/);
-
-    const stale = {
-      ...confirm,
-      commandId: "stale-read",
-      payload: { ...confirm.payload, approvalId: "daemon:unknown" },
+      payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
     };
-    inbox.socket.send(JSON.stringify(stale));
-    expect(await inbox.type("error")).toMatchObject({
-      commandId: stale.commandId,
-      error: { message: expect.stringContaining("stale") },
+    desktop.socket.send(JSON.stringify(confirm));
+    expect(await desktop.type("error")).toMatchObject({ commandId: confirm.commandId });
+    expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
+    android.socket.send(
+      JSON.stringify({
+        ...confirm,
+        source: "android",
+        sessionId: phone.sessionId,
+        connectionEpoch: phone.connectionEpoch,
+      }),
+    );
+    expect(await android.type("error")).toMatchObject({
+      error: { message: expect.stringContaining("outside the current task") },
     });
-    inbox.socket.send(JSON.stringify({ ...confirm, commandId: dispatch.commandId }));
-    expect(await inbox.type("error")).toMatchObject({
-      commandId: dispatch.commandId,
-      error: { message: expect.stringContaining("command_id_reuse") },
-    });
-    inbox.socket.send(JSON.stringify(confirm));
-    inbox.socket.send(JSON.stringify({ ...confirm, commandId: "second-confirm" }));
-    expect(await inbox.type("command")).toMatchObject({
-      commandId: confirm.commandId,
-      duplicate: false,
-      outcome: { status: "succeeded" },
-    });
-    expect(await inbox.type("error")).toMatchObject({
-      commandId: "second-confirm",
-      error: { message: expect.stringContaining("consumed") },
-    });
+    expect(await android.type("action.approval")).toMatchObject({ approval: null });
+    expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
 
-    inbox.socket.close();
-    resumed = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      authorization,
-      "x-client-id": "daemon-tool-owner",
+    const fresh = runtime
+      .bindDaemonTools(sessionId, dispatch.commandId, "user")
+      .invoke("remove_watch_rule", { ruleId: rule.id });
+    if (fresh.kind !== "approval-required") throw new Error("Missing fresh approval");
+    expect(fresh.approval.approvalId).not.toBe(proposed.approval.approvalId);
+    expect(await resumed.type("action.approval")).toMatchObject({
+      approval: {
+        state: "pending",
+        approvalId: fresh.approval.approvalId,
+        args: { ruleId: rule.id },
+      },
     });
     resumed.socket.send(
       JSON.stringify({
-        type: "resume",
-        sessionId,
-        provider: "openai",
-        owner: "desktop",
-        afterSequence: 0,
+        ...confirm,
+        commandId: "fresh-confirm",
+        eventId: "event-fresh-confirm",
+        connectionEpoch: current.connectionEpoch,
+        payload: { ...confirm.payload, approvalId: fresh.approval.approvalId },
       }),
     );
-    expect((await resumed.type("session")).connectionEpoch).toBeGreaterThan(connectionEpoch);
-    resumed.socket.send(JSON.stringify({ type: "client.command.lookup", command: confirm }));
     expect(await resumed.type("command")).toMatchObject({
-      commandId: confirm.commandId,
-      duplicate: true,
-      outcome: { status: "succeeded" },
+      commandId: "fresh-confirm",
+      duplicate: false,
     });
-    resumed.socket.send(JSON.stringify(confirm));
-    expect(await resumed.type("error")).toMatchObject({
-      commandId: confirm.commandId,
-      error: { message: expect.stringContaining("outside the current task") },
+    expect(await resumed.type("action.approval")).toMatchObject({
+      approval: { outcome: "removed" },
     });
-    expect(await (await fetch(rulesUrl, { headers: { authorization } })).json()).toMatchObject({
-      rules: [],
-    });
-    expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt"]);
+    expect(runtime.watchRules.findRule(rule.id)).toBeUndefined();
   } finally {
-    inbox.socket.close();
-    resumed?.socket.close();
+    desktop.socket.close();
+    android.socket.close();
+    resumed.socket.close();
     await runtime.close();
     ledger.close();
   }

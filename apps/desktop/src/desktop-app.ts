@@ -13,6 +13,8 @@ import type {
   VoiceSettings,
 } from "@overseer/protocol";
 import {
+  actionApprovalControlMessageSchema,
+  isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   deletionPreviewResponseSchema,
@@ -35,7 +37,11 @@ import {
   voiceNativeCommand,
   voiceNativeDraftSchema,
 } from "@overseer/protocol";
-import type { ClientDeliveryControlClientMessage, OwningClientSession } from "@overseer/protocol";
+import type {
+  ActionApprovalControlMessage,
+  ClientDeliveryControlClientMessage,
+  OwningClientSession,
+} from "@overseer/protocol";
 import {
   ArrowDown,
   ArrowUp,
@@ -44,6 +50,7 @@ import {
   LoaderCircle,
   Plus,
   X,
+  mountActionApprovalCard,
   mountProblemReporter,
   mountReminderStrip,
 } from "@overseer/ui";
@@ -142,6 +149,21 @@ const approvalPrompt = element<HTMLElement>("#approval-prompt");
 const voiceNativeDraft = element<HTMLElement>("#voice-native-draft");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
 const denyButton = element<HTMLButtonElement>("#approval-deny");
+const actionApprovalCard = mountActionApprovalCard(
+  element("#action-approval-root"),
+  async (pending, decision) => {
+    try {
+      await sendCommand(
+        "ApprovalRespond",
+        { approvalId: pending.approvalId, decision },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+);
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
 orbHost.addEventListener("pointermove", (event) => {
   orbHost.style.cursor = isPointInsideOrb(orbHost, event) ? "pointer" : "";
@@ -171,6 +193,7 @@ const lifecycleDialogError = element<HTMLElement>("#lifecycle-dialog-error");
 const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-confirm");
 
 let identity: OwningClientSession | undefined;
+let stagedActionApproval: ActionApprovalControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
@@ -901,6 +924,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   heldTasks.clear();
   pendingApproval = undefined;
   pendingQuestion = undefined;
+  actionApprovalCard.show(null);
   approval.dataset.visible = "false";
   renderQuestion();
   updateComposerAvailability();
@@ -1246,6 +1270,13 @@ function updateOrbAudio() {
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
+async function reconnectControlForCommand() {
+  await window.overseer.control.disconnect();
+  identity = undefined;
+  taskInput.disabled = true;
+  return startControl({ reconnect: true });
+}
+
 async function sendCommandNow(
   type: Parameters<typeof createDesktopCommand>[1],
   payload: Parameters<typeof createDesktopCommand>[2],
@@ -1257,10 +1288,22 @@ async function sendCommandNow(
   if (result.sent || type === "ClientAck") return result;
   if (!result.uncertain) throw new Error(result.reason ?? "Control command was not sent");
 
-  await window.overseer.control.disconnect();
-  identity = undefined;
-  taskInput.disabled = true;
-  const reconnectedIdentity = await startControl({ reconnect: true });
+  if (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId)) {
+    const owner = await reconnectControlForCommand();
+    if (owner.sessionId !== command.sessionId) throw new Error("Selected conversation changed");
+    const receipt = await window.overseer.control.send({
+      type: "client.command.lookup",
+      command,
+    });
+    if (receipt.sent) return receipt;
+    throw new Error(
+      receipt.reason === "Tool approval has no committed receipt" ||
+        receipt.reason === "Tool approval is stale or unavailable"
+        ? "No approval decision was recorded. Ask for a fresh approval."
+        : "Could not verify the approval decision. Check the watch rule before trying again.",
+    );
+  }
+  const reconnectedIdentity = await reconnectControlForCommand();
   result = await window.overseer.control.send(command);
   if (result.sent) return result;
   if (!result.reason?.includes("Stale connection epoch"))
@@ -1314,6 +1357,7 @@ async function delegate(instruction: string, attachmentIds: string[]) {
 
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
+  actionApprovalCard.clearPending(taskId);
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -1382,6 +1426,7 @@ function handleControlEvent(event: EventEnvelope) {
       }
       break;
     case "TaskApprovalRequired":
+      if (isDaemonApprovalId(event.payload.approvalId)) break;
       setChatDrawer(true);
       if (event.taskId) {
         pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
@@ -1399,11 +1444,27 @@ function handleControlEvent(event: EventEnvelope) {
   updateComposerAvailability();
 }
 
+function receiveActionApproval(message: ActionApprovalControlMessage) {
+  if (!identity) {
+    // Gemini can finish delivering context before the renderer receives its session identity.
+    stagedActionApproval = message;
+    return;
+  }
+  const { sessionId, connectionEpoch, approval: card } = message;
+  if (identity?.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
+  actionApprovalCard.show(card);
+  if (card) setChatDrawer(true);
+}
+
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
+      if (stagedActionApproval) {
+        receiveActionApproval(stagedActionApproval);
+        stagedActionApproval = undefined;
+      }
       clearVoiceNative();
       clearWorkStatus();
       updateComposerAvailability();
@@ -1419,7 +1480,9 @@ window.overseer.control.onMessage((raw) => {
     ) {
       const operation = deliveryMessageTask.then(() => deliveryController.handle(message));
       deliveryMessageTask = operation.catch(showError);
-    } else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
+    } else if (message.type === "action.approval")
+      receiveActionApproval(actionApprovalControlMessageSchema.parse(message));
+    else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
@@ -1438,6 +1501,8 @@ window.overseer.control.onMessage((raw) => {
 });
 
 window.overseer.control.onStatus(() => {
+  stagedActionApproval = undefined;
+  actionApprovalCard.show(null);
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
@@ -1591,6 +1656,8 @@ async function waitForControl() {
 
 async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
   identity = undefined;
+  stagedActionApproval = undefined;
+  actionApprovalCard.show(null);
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");

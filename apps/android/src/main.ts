@@ -1,5 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import {
+  actionApprovalControlMessageSchema,
+  isDaemonApprovalId,
   SpokenFarewell,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -113,6 +115,7 @@ import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
   isPointInsideOrb,
+  mountActionApprovalCard,
   mountProblemReporter,
   mountReminderStrip,
   readVoiceOrbBands,
@@ -919,6 +922,7 @@ function clearChat(keepComposer = false) {
   }
   chatProjection.clear();
   chatTimeline.clear();
+  actionApprovalCard.show(null);
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -1344,6 +1348,7 @@ function sendCommand(
 }
 
 function clearTask(taskId?: string) {
+  actionApprovalCard.clearPending(taskId);
   if (!taskId) heldTasks.clear();
   if (taskId && activeTaskId !== taskId) return;
   if (!taskId || voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
@@ -1402,6 +1407,8 @@ function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>)
 function showPendingPrompt(
   event: Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }> | null,
 ) {
+  if (event?.type === "TaskApprovalRequired" && isDaemonApprovalId(event.payload.approvalId))
+    return;
   if (
     event?.type === "TaskQuestion" &&
     pendingQuestion?.eventId === event.eventId &&
@@ -1468,6 +1475,38 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   if (!replay) void refreshCatalog().catch(() => undefined);
 }
 
+const actionApprovalCard = mountActionApprovalCard(
+  $("#action-approval-root"),
+  async (pending, decision) => {
+    if (!thread.ready) throw new Error("Control session is not ready");
+    try {
+      await sendCommand(
+        "ApprovalRespond",
+        { approvalId: pending.approvalId, decision },
+        pending.taskId,
+      );
+    } catch (error) {
+      showError(error);
+      throw error;
+    }
+  },
+);
+
+function receiveActionApproval(raw: unknown) {
+  const {
+    sessionId,
+    connectionEpoch,
+    approval: card,
+  } = actionApprovalControlMessageSchema.parse(raw);
+  if (
+    thread.identity?.sessionId !== sessionId ||
+    thread.identity.connectionEpoch !== connectionEpoch
+  )
+    return;
+  actionApprovalCard.show(card);
+  if (card) chatDrawerController.open();
+}
+
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
   if (
@@ -1509,6 +1548,10 @@ async function onControlMessage(raw: string) {
           thread.disconnect(error instanceof Error ? error.message : "Context read failed");
       });
     }
+    return;
+  }
+  if (message.type === "action.approval") {
+    receiveActionApproval(message);
     return;
   }
   if (message.type === "voice.draft") {
@@ -3254,6 +3297,7 @@ void Native.addListener("controlStatus", (event) => {
     const target = thread.target;
     if (!target || target.sessionId !== event.sessionId || target.provider !== event.provider)
       return;
+    actionApprovalCard.show(null);
     screenShare.clear();
     void thread
       .connect(
@@ -3286,6 +3330,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   screenShare.clear();
+  actionApprovalCard.show(null);
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   thread.disconnect(message);
@@ -3312,6 +3357,7 @@ void Native.addListener("controlStatus", (event) => {
   );
 });
 void Native.addListener("foregroundLost", () => {
+  actionApprovalCard.show(null);
   screenShare.clear();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();

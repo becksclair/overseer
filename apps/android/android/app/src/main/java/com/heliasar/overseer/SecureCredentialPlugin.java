@@ -1282,6 +1282,7 @@ public class SecureCredentialPlugin extends Plugin {
             bootstrap.put("sessionId", target.sessionId);
             bootstrap.put("provider", target.provider);
             bootstrap.put("owner", "android");
+            bootstrap.put("actionApprovalCards", 1);
             bootstrap.put("phoneActions", 1);
             bootstrap.put("intentActions", 1);
             bootstrap.put("callLocality", 1);

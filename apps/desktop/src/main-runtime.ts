@@ -1174,17 +1174,23 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           outcome: message.outcome,
         });
       }
-    } else if (message?.type === "error" && record.pending.size === 1) {
-      const first = record.pending.entries().next().value;
-      if (!first) return;
-      const [commandId, pending] = first;
-      clearTimeout(pending.timer);
-      record.pending.delete(commandId);
-      pending.resolve({
-        sent: false,
-        reason: message.error?.message ?? "control command failed",
-      });
-      return;
+    } else if (message?.type === "error") {
+      const commandId =
+        typeof message.commandId === "string"
+          ? message.commandId
+          : record.pending.size === 1
+            ? record.pending.keys().next().value
+            : undefined;
+      const pending = commandId ? record.pending.get(commandId) : undefined;
+      if (commandId && pending) {
+        clearTimeout(pending.timer);
+        record.pending.delete(commandId);
+        pending.resolve({
+          sent: false,
+          reason: message.error?.message ?? "control command failed",
+        });
+        return;
+      }
     }
     if (!event.sender.isDestroyed()) event.sender.send("control-message", raw);
   });
@@ -1223,6 +1229,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           sessionId: bootstrap.sessionId,
           provider: bootstrap.provider,
           owner: "desktop",
+          actionApprovalCards: 1,
           ...(process.platform === "darwin"
             ? { desktopMapActions: 1, desktopSnapshotActions: 1, callLocality: 1 }
             : {}),
@@ -1260,24 +1267,26 @@ ipcMain.handle("control-send", (event, message) => {
     record.socket.send(payload);
     return { sent: true };
   }
-  if (typeof message?.commandId !== "string" || !message.commandId)
+  const commandId =
+    message?.type === "client.command.lookup" ? message.command?.commandId : message?.commandId;
+  if (typeof commandId !== "string" || !commandId)
     return { sent: false, reason: "control command is missing commandId" };
-  if (record.pending.has(message.commandId))
+  if (record.pending.has(commandId))
     return { sent: false, reason: "control command is already pending" };
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
-      record.pending.delete(message.commandId);
+      record.pending.delete(commandId);
       resolve({
         sent: false,
         uncertain: true,
         reason: "control acknowledgement timed out",
       });
     }, 8_000);
-    record.pending.set(message.commandId, { resolve, timer });
+    record.pending.set(commandId, { resolve, timer });
     record.socket.send(payload, (error) => {
       if (!error) return;
       clearTimeout(timer);
-      record.pending.delete(message.commandId);
+      record.pending.delete(commandId);
       resolve({ sent: false, reason: error.message });
     });
   });

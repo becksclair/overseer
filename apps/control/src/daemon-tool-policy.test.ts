@@ -175,6 +175,46 @@ test("an approval is limited to the exact active owner, task, generation, connec
   }
 });
 
+test("Reset hides the old action card but preserves exact receipt lookup", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const { sessionId } = originalScope;
+    ledger.startSessionConnection(sessionId, "openai", "desktop");
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const rule = broker.addRule({ name: "Synthetic alert", action: "badge" });
+    const policy = new DaemonToolPolicy(ledger);
+    const tool = policy.bind("user", () => originalScope);
+    const approval = approvalFrom(tool.invoke("remove_watch_rule", { ruleId: rule.id }));
+    const decision = response(approval.approvalId, "decline-before-reset", "deny");
+    policy.respond(decision, () => originalScope);
+
+    const owner = {
+      ...originalScope,
+      connectionEpoch: ledger.resumeSessionConnection(sessionId, "openai", "desktop"),
+    };
+    expect(policy.currentCard(owner, undefined)).toMatchObject({
+      state: "resolved",
+      outcome: "denied",
+    });
+    ledger.commitSessionReset({
+      ...decision,
+      commandId: "reset",
+      eventId: "event-reset",
+      connectionEpoch: owner.connectionEpoch,
+      taskId: undefined,
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(policy.currentCard(owner, undefined)).toBeNull();
+    expect(policy.lookup(decision, owner)).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+  } finally {
+    ledger.close();
+  }
+});
+
 test("two ledger connections can use a watch approval only once", () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-approval-"));
   const path = join(root, "overseer.sqlite");

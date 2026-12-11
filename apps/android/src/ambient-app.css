@@ -600,6 +600,13 @@ button:active:not(:disabled) {
 .chat-drawer[data-open="false"] .task-form textarea {
   max-height: 2.5rem;
 }
+.chat-drawer[data-open="false"] #action-approval-root {
+  display: none;
+}
+#action-approval-root {
+  grid-column: 1 / -1;
+  margin: 0.25rem;
+}
 .conversation {
   flex: 1;
   min-height: 0;

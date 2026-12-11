@@ -408,7 +408,7 @@ select {
   max-height: 2.5rem;
 }
 .chat-drawer[data-open="false"] .attachment-list,
-.chat-drawer[data-open="false"] :is(.approval, .question) {
+.chat-drawer[data-open="false"] :is(.approval, .question, #action-approval-root) {
   display: none;
 }
 
