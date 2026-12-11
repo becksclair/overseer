@@ -16,6 +16,8 @@ export type CompletionsRequest = {
   /** The wire value Pi mapped the chosen effort to. */
   reasoningEffort: string | undefined;
   authorization: string | null;
+  /** Every header name the request carried, lowercased and sorted. */
+  headers: string[];
   /** Every top-level field the request sent, so an unexpected one shows up. */
   fields: string[];
   roles: string[];
@@ -28,6 +30,7 @@ export function startCompletionsFixture() {
   const requests: CompletionsRequest[] = [];
   let completed = 0;
   let cancelled = 0;
+  let stray = 0;
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
@@ -42,9 +45,9 @@ export function startCompletionsFixture() {
         return Response.json({ requests: requests.length, completed });
       }
       if (new URL(req.url).pathname !== "/v1/chat/completions" || req.method !== "POST") {
+        stray++;
         return new Response("not found", { status: 404 });
       }
-      if (redirectTo) return Response.redirect(redirectTo, 307);
       const body = (await req.json()) as Record<string, unknown> & {
         model?: string;
         reasoning_effort?: string;
@@ -57,6 +60,7 @@ export function startCompletionsFixture() {
         model: body.model,
         reasoningEffort: body.reasoning_effort,
         authorization: req.headers.get("authorization"),
+        headers: [...req.headers.keys()].toSorted(),
         fields: Object.keys(body).toSorted(),
         roles: messages.map((m) => String(m.role)),
         systemText: messages
@@ -66,7 +70,8 @@ export function startCompletionsFixture() {
         lastUserText,
         tools: body.tools?.length ?? 0,
       });
-      // Recorded first, so a refused request still shows what it asked for.
+      // Recorded first, so a refused or redirected request still shows what it asked for.
+      if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
@@ -106,6 +111,10 @@ export function startCompletionsFixture() {
     /** Responses streamed through `[DONE]`. */
     get completed() {
       return completed;
+    },
+    /** Requests to any other path or method. */
+    get stray() {
+      return stray;
     },
     /** Responses the client closed before `[DONE]`. */
     get cancelled() {

@@ -40,6 +40,7 @@ import { resolveControlToken } from "./control-token.ts";
 import {
   BRAIN_PROVIDER,
   OLLAMA_CLOUD_PROVIDER,
+  type OllamaCloudChildManager,
   ollamaCloudCatalog,
 } from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
@@ -240,9 +241,10 @@ async function startDaemon(
   });
   // An Ollama Cloud tandem gets its own manager and key; any other keeps the brain's.
   let quietPrepBrain: QuietPrepBrain = brain.manager;
+  let ollama: OllamaCloudChildManager | undefined;
   if (subagents?.quietPrep.model.instanceId === OLLAMA_CLOUD_PROVIDER) {
     try {
-      quietPrepBrain = ollamaCloudFromEnvironment(process.env);
+      quietPrepBrain = ollama = ollamaCloudFromEnvironment(process.env);
     } catch (error) {
       throw new StartupError(errorMessage(error), { cause: error });
     }
@@ -480,6 +482,8 @@ async function startDaemon(
     } finally {
       try {
         await runtime.close();
+        // The quiet lane only starts discarding its child; wait for it to settle.
+        await ollama?.close();
       } finally {
         ledger.close();
       }

@@ -87,7 +87,11 @@ export function ollamaCloudFromEnvironment(
   if (credentialsFile && brainFile && sameFile(credentialsFile, brainFile)) {
     throw new Error("OVERSEER_OLLAMA_CREDENTIALS must not be the brain's credential file");
   }
-  return new OllamaCloudChildManager(credentialsFile ? { credentialsFile } : {});
+  return new OllamaCloudChildManager(
+    credentialsFile
+      ? { credentialsFile, ...(brainFile && { excludedCredentialFiles: [brainFile] }) }
+      : {},
+  );
 }
 
 /** The same path, or two names for one file. */

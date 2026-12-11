@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorContract, OperatorEvent } from "@overseer/operator-contract";
 import { BRAIN_PROVIDER, OllamaCloudChildManager, ollamaCloudCatalog } from "./index.ts";
-import { OLLAMA_CLOUD_PROVIDER, PrivateApiKeyFile } from "./ollama-cloud.ts";
+import {
+  OLLAMA_CLOUD_PROVIDER,
+  pinnedCompletionsFetch,
+  PrivateApiKeyFile,
+} from "./ollama-cloud.ts";
 import {
   fixtureOllamaCredentials,
   startCompletionsFixture,
@@ -172,26 +176,168 @@ describe("Ollama Cloud children", () => {
     });
   });
 
-  test("removing the key file revokes it before the next child", async () => {
+  test("a key replaced or removed after a turn applies from the next child, with nothing extra sent", async () => {
     const { fixture, manager, credentialsFile } = await setup();
-    await manager.probe();
+    await run(await manager.createEphemeral("c-1", model("low"), PROMPT), "first");
+    expect(fixture.requests.map((r) => r.authorization)).toEqual(["Bearer fixture-ollama-key"]);
+
+    // Replaced by a new private file: the next child carries the new key, not a cached one.
+    await rm(credentialsFile!);
+    await writeFile(
+      credentialsFile!,
+      JSON.stringify({ "ollama-cloud": { type: "api_key", key: "rotated-key" } }),
+      { mode: 0o600 },
+    );
+    await run(await manager.createEphemeral("c-2", model("low"), PROMPT), "second");
+    expect(fixture.requests.at(-1)?.authorization).toBe("Bearer rotated-key");
+
+    // Replaced by a file others can read: refused before anything is sent.
+    await chmod(credentialsFile!, 0o644);
+    expect(await refused(await manager.createEphemeral("c-3", model("low"), PROMPT))).toMatchObject(
+      { kind: "rejected", unavailable: "credential-invalid" },
+    );
+
+    // Removed: refused, and the provider saw only the two earlier turns.
     await rm(credentialsFile!);
     await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-missing" });
+    expect(await refused(await manager.createEphemeral("c-4", model("low"), PROMPT))).toMatchObject(
+      { kind: "rejected", unavailable: "credential-missing" },
+    );
+    expect(fixture.requests).toHaveLength(2);
+  });
+
+  test("the fetch reaches only the pinned completions endpoint", async () => {
+    const fixture = startCompletionsFixture();
+    cleanup.push(() => fixture.stop());
+    const pinned = pinnedCompletionsFetch(fixture.baseUrl, async () => "fixture-ollama-key");
+    const post = { method: "POST", body: "{}" };
+    for (const url of [
+      `${fixture.baseUrl}/models`,
+      `${fixture.baseUrl}/chat/completions?x=1`,
+      `${fixture.baseUrl.replace("127.0.0.1", "localhost")}/chat/completions`,
+      "https://ollama.com/v1/chat/completions",
+    ]) {
+      await expect(pinned(url, post)).rejects.toThrow("pinned Ollama Cloud endpoint");
+    }
+    expect(fixture.requests).toHaveLength(0);
+    await expect(
+      pinnedCompletionsFetch(
+        "https://ollama.com/v1",
+        async () => "k",
+      )("https://ollama.com/v1/models"),
+    ).rejects.toThrow("pinned Ollama Cloud endpoint");
+  });
+
+  test("a redirect is not followed, to another path or another host", async () => {
+    const { fixture, manager } = await setup();
+    const elsewhere = startCompletionsFixture();
+    cleanup.push(() => elsewhere.stop());
+    for (const target of [
+      `${fixture.baseUrl}/elsewhere`,
+      `${elsewhere.baseUrl}/chat/completions`,
+    ]) {
+      fixture.redirect(target);
+      const before = fixture.requests.length;
+      const events = await run(
+        await manager.createEphemeral(`c-${before}`, model("low"), PROMPT),
+        "hi",
+      );
+      expect(events.at(-1)?.kind).toBe("failed");
+      // The pinned request was made, and nothing followed its redirect.
+      expect(fixture.requests).toHaveLength(before + 1);
+    }
+    expect(fixture.stray).toBe(0);
+    expect(elsewhere.requests).toHaveLength(0);
+  });
+
+  test("only the stored key and allowed headers reach the provider, whatever the environment adds", async () => {
+    const ambient = {
+      OPENAI_CUSTOM_HEADERS: "Authorization: Bearer ambient-key\nX-Ambient: 1",
+      OPENAI_ORG_ID: "org-ambient",
+      OPENAI_PROJECT_ID: "proj-ambient",
+      OPENAI_API_KEY: "ambient-openai-key",
+      OLLAMA_API_KEY: "ambient-ollama-key",
+    };
+    const saved = Object.fromEntries(Object.keys(ambient).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, ambient);
+    cleanup.push(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+    const { fixture, manager } = await setup();
+    await run(await manager.createEphemeral("c", model("medium"), PROMPT), "hi");
+    expect(fixture.requests).toHaveLength(1);
+    const [request] = fixture.requests;
+    expect(request!.authorization).toBe("Bearer fixture-ollama-key");
+    expect(request!.reasoningEffort).toBe("medium");
+    for (const name of request!.headers) {
+      expect(name).not.toMatch(/^(openai-|x-ambient|x-stainless)/u);
+    }
+  });
+
+  test.each([
+    ["only spaces", "   "],
+    ["a space inside", "abc def"],
+    ["a newline", "abc\ndef"],
+    ["a non-ASCII character", "abcé"],
+  ])("a key with %s is refused and nothing is sent", async (_case, key) => {
+    const { fixture, manager } = await setup({
+      credentialsFile: await fixtureOllamaCredentials(key),
+    });
+    await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
     expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
       kind: "rejected",
-      unavailable: "credential-missing",
     });
     expect(fixture.requests).toHaveLength(0);
   });
 
-  test("a redirect is not followed and nothing leaves the pinned endpoint", async () => {
+  test("closing the manager aborts a streaming child and waits for it", async () => {
     const { fixture, manager } = await setup();
-    const elsewhere = startCompletionsFixture();
-    cleanup.push(() => elsewhere.stop());
-    fixture.redirect(`${elsewhere.baseUrl}/chat/completions`);
-    const events = await run(await manager.createEphemeral("c", model("low"), PROMPT), "hi");
-    expect(events.at(-1)?.kind).toBe("failed");
-    expect(elsewhere.requests).toHaveLength(0);
+    fixture.pace(200);
+    const child = await manager.createEphemeral("c", model("low"), PROMPT);
+    const controller = new AbortController();
+    const events = (await child.events(controller.signal))[Symbol.asyncIterator]();
+    const started = fixture.nextRequest();
+    expect((await child.dispatch({ kind: "prompt", text: "slow", commandId: "p1" })).kind).toBe(
+      "accepted",
+    );
+    await started;
+    await manager.close();
+    let last: OperatorEvent | undefined;
+    for (let next = await events.next(); !next.done; next = await events.next()) last = next.value;
+    expect(last?.kind).toBe("cancelled");
+    for (const deadline = Date.now() + 2_000; fixture.cancelled === 0 && Date.now() < deadline;)
+      await Bun.sleep(10);
+    expect(fixture.cancelled).toBe(1);
+    expect(fixture.completed).toBe(0);
+    await expect(manager.createEphemeral("c-2", model("low"), PROMPT)).rejects.toThrow("closed");
+  });
+
+  test("the key file is refused once another credential file becomes it, by any name", async () => {
+    const dir = await tempDir();
+    const credentialsFile = await fixtureOllamaCredentials();
+    const brain = join(dir, "brain.json");
+    await writeFile(brain, "{}", { mode: 0o600 });
+    const fixture = startCompletionsFixture();
+    cleanup.push(() => fixture.stop());
+    const manager = new OllamaCloudChildManager({
+      credentialsFile,
+      baseUrl: fixture.baseUrl,
+      excludedCredentialFiles: [brain],
+    });
+    cleanup.push(() => manager.close());
+    await manager.probe();
+    // The brain's path is retargeted at the Ollama key file after startup.
+    await rm(brain);
+    await symlink(credentialsFile, brain);
+    await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
+    expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-invalid",
+    });
+    expect(fixture.requests).toHaveLength(0);
   });
 
   test("a non-loopback endpoint override is refused", () => {
@@ -253,6 +399,14 @@ describe("PrivateApiKeyFile", () => {
       { mode: 0o600 },
     );
     await expect(keyFile(oauth).read(OLLAMA_CLOUD_PROVIDER)).rejects.toThrow("not an API key");
+
+    const garbled = join(dir, "garbled.json");
+    await writeFile(garbled, '{"ollama-cloud": {"key": secret-key-value', { mode: 0o600 });
+    const error = await keyFile(garbled)
+      .read(OLLAMA_CLOUD_PROVIDER)
+      .catch((caught: Error) => caught);
+    expect(String(error)).toContain("not valid JSON");
+    expect(String(error)).not.toContain("secret-key-value");
 
     const big = join(dir, "big.json");
     await writeFile(big, " ".repeat(17 * 1024), { mode: 0o600 });

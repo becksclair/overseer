@@ -42,6 +42,7 @@ import {
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudEfforts,
   ollamaCloudProvider,
+  pinnedCompletionsFetch,
   PrivateApiKeyFile,
 } from "./ollama-cloud.ts";
 
@@ -370,6 +371,8 @@ export type OllamaCloudChildOptions = {
   credentialsFile?: string;
   /** Replaces the endpoint, for loopback tests only. */
   baseUrl?: string;
+  /** Credential files the key file must never be, under any name; checked on every read. */
+  excludedCredentialFiles?: readonly string[];
 };
 
 /**
@@ -389,11 +392,21 @@ export class OllamaCloudChildManager {
   constructor(options: OllamaCloudChildOptions = {}) {
     if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
     this.#baseUrl = options.baseUrl ?? OLLAMA_CLOUD_BASE_URL;
-    this.#fetch = pinnedFetch(this.#baseUrl);
     this.#models = createModels(
       options.credentialsFile
-        ? { credentials: new PrivateApiKeyFile(options.credentialsFile, OLLAMA_CLOUD_PROVIDER) }
+        ? {
+            credentials: new PrivateApiKeyFile(
+              options.credentialsFile,
+              OLLAMA_CLOUD_PROVIDER,
+              options.excludedCredentialFiles,
+            ),
+          }
         : {},
+    );
+    // The key is resolved again at send time, from the same store, for the rebuilt headers.
+    this.#fetch = pinnedCompletionsFetch(
+      this.#baseUrl,
+      async () => (await this.#models.getAuth(OLLAMA_CLOUD_PROVIDER))?.auth.apiKey,
     );
     this.#models.setProvider(ollamaCloudProvider());
   }
@@ -454,17 +467,6 @@ export class OllamaCloudChildManager {
     this.#closed = true;
     await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
   }
-}
-
-/** A fetch that only reaches `baseUrl`'s origin and never follows a redirect elsewhere. */
-function pinnedFetch(baseUrl: string): typeof fetch {
-  const origin = new URL(baseUrl).origin;
-  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.origin !== origin)
-      return Promise.reject(new Error("request outside the pinned Ollama Cloud endpoint"));
-    return fetch(input, { ...init, redirect: "error" });
-  }) as typeof fetch;
 }
 
 function thinkingLevel(selection: OperatorModelSelection): ThinkingLevel | undefined {
