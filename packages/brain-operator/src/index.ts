@@ -57,7 +57,15 @@ export type BrainOperatorOptions = {
    * it takes effect, and `bind` resumes a thread from an earlier daemon.
    */
   transcripts?: BrainTranscripts;
+  /**
+   * Durable transcript for scheduled routine runs (`createRoutine`), kept apart from every voice
+   * session's. Without it, routine runs cannot be created.
+   */
+  routineTranscripts?: BrainTranscripts;
 };
+
+/** A routine run's thread: no session thread has this shape, since those end in `/<generation>`. */
+const ROUTINE_THREAD = /^routine:[^/]+$/;
 
 /**
  * One committed record. `kind` and `payload` belong to this package: store them unchanged and
@@ -142,22 +150,45 @@ export class BrainOperatorManager implements OperatorManagerContract {
     // The brain has no tools yet, so every runtime mode behaves the same.
     _runtimeMode?: OperatorThreadMode,
   ): Promise<OperatorContract> {
-    return this.#open(`${voiceSessionId}/${threadGeneration}`, model);
+    return this.#open(`${voiceSessionId}/${threadGeneration}`, model, this.#options.transcripts);
+  }
+
+  /**
+   * A fresh thread for one scheduled routine run, recorded in the routine transcript. It is never
+   * bound again: recovery reads its records with `brainRunReceipt` instead of resuming it.
+   */
+  async createRoutine(runId: string, model: OperatorModelSelection): Promise<OperatorContract> {
+    const threadId = `routine:${runId}`;
+    if (!ROUTINE_THREAD.test(threadId))
+      throw new OperatorBackendError(`Invalid routine run ${runId}`);
+    const transcripts = this.#options.routineTranscripts;
+    if (!transcripts) throw new OperatorBackendError("Routine runs need a routine transcript");
+    // A run is started once; resuming its records here would answer its prompt from the cache.
+    if (transcripts.load(threadId).length > 0)
+      throw new OperatorBackendError(`Routine run ${runId} has already started`);
+    return this.#open(threadId, model, transcripts);
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
     this.#assertOpen();
+    // Before the live cache: resuming a routine run here would be a second live agent for it.
+    if (ROUTINE_THREAD.test(target.threadId))
+      throw new OperatorBackendError(`brain routine thread ${target.threadId} is not bindable`);
     const live = this.#own(target);
     if (live) return live;
     // Without a durable transcript, a thread from an earlier daemon cannot be resumed.
     if (target.projectId !== this.projectId || !this.#options.transcripts) {
       throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
     }
-    return this.#open(target.threadId, target.model);
+    return this.#open(target.threadId, target.model, this.#options.transcripts);
   }
 
   /** The live operator for `threadId`, or a new one resumed from its committed transcript. */
-  async #open(threadId: string, model: OperatorModelSelection): Promise<BrainOperator> {
+  async #open(
+    threadId: string,
+    model: OperatorModelSelection,
+    transcripts: BrainTranscripts | undefined,
+  ): Promise<BrainOperator> {
     this.#assertOpen();
     const piModel = this.#model(model);
     let existing = this.#operators.get(threadId);
@@ -179,7 +210,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         checkAuth: () => this.#checkAuth(),
         // A loopback override must not be redirected elsewhere with the prompt and token.
         fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
-        transcripts: this.#options.transcripts,
+        transcripts,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -1076,6 +1107,35 @@ type RecordKind = "message" | "admission" | "abort" | "run" | "event" | "interru
 const RECOVERY_RETRY_MS = 250;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
+
+/** What a thread's committed records say about its latest run. */
+export type BrainRunReceipt = {
+  /** Commands whose prompt was durably admitted. */
+  admitted: string[];
+  /** The latest run's terminal event, if it recorded one. */
+  terminal?: { kind: "completed" | "failed" | "cancelled"; message?: string };
+  /** Work was admitted or started that has no outcome recorded yet. */
+  open: boolean;
+};
+
+/**
+ * Reads a thread's records without opening an operator for it, so nothing is recovered, resumed
+ * or sent. Throws if the records cannot be parsed.
+ */
+export function brainRunReceipt(records: BrainTranscriptRecord[]): BrainRunReceipt {
+  const restored = restore(records);
+  const last = restored.run.findLast((event) => TERMINAL_KINDS.has(event.kind));
+  return {
+    admitted: restored.admitted,
+    ...(last && {
+      terminal: {
+        kind: last.kind as "completed" | "failed" | "cancelled",
+        ...(last.kind === "failed" && { message: last.message }),
+      },
+    }),
+    open: restored.open > 0,
+  };
+}
 
 /** Rebuilds a thread's state from its records. */
 function restore(records: BrainTranscriptRecord[]) {
