@@ -376,7 +376,7 @@ test("local mode reads typed steps and their real status from the ledger without
   recordStep(ledger, 3, "t3:cmd:detail:progress", {
     itemId: "cmd",
     detail: { kind: "command", text: "private command output" },
-    item: { type: "command_execution", status: "failed" },
+    item: { type: "command_execution", local: true, status: "failed" },
   });
   recordStep(ledger, 4, "t3:tool:progress:progress", {
     itemId: "tool",
@@ -384,7 +384,16 @@ test("local mode reads typed steps and their real status from the ledger without
   });
   recordStep(ledger, 5, "t3:tool:settled:progress", {
     itemId: "tool",
-    item: { type: "dynamic_tool", status: "completed", tool: "music.play" },
+    item: { type: "dynamic_tool", local: true, status: "completed", tool: "music.play" },
+  });
+  // Inherited work from another thread is shown but never learned from.
+  recordStep(ledger, 6, "t3:copied:detail:progress", {
+    itemId: "copied",
+    detail: { kind: "command", text: "copied command" },
+    item: { type: "command_execution", local: false },
+  });
+  recordStep(ledger, 6, "t3:forwarded:progress:progress", {
+    item: { type: "dynamic_tool", local: false },
   });
   recordStep(ledger, 6, "t3:think:progress:progress", { item: { type: "reasoning" } });
   recordStep(ledger, 7, "t3:plan:detail:progress", {
@@ -412,6 +421,12 @@ test("local mode leaves work pending when only T3 can describe a step", async ()
     ["t3:old:progress:progress", {}, {}],
     // A tool that never recorded a settled status.
     ["t3:tool:progress:progress", { itemId: "tool", item: { type: "web_search" } }, {}],
+    // A typed, settled action recorded before its origin was: it may be another thread's.
+    [
+      "t3:tool:settled:progress",
+      { itemId: "tool", item: { type: "web_search", status: "completed" } },
+      {},
+    ],
     // A display row is excluded from ingestion.
     ["t3:shown:display:display", {}, { type: "TaskDisplay", policy: "exclude" }],
   ] as const) {

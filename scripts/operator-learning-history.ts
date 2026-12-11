@@ -181,7 +181,7 @@ function localActionsFor(db: Database, tasks: Task[]) {
   for (const task of tasks) {
     const items = new Map<
       string,
-      { type?: string; status?: string; tool?: string; plan?: boolean }
+      { type?: string; local?: boolean; status?: string; tool?: string; plan?: boolean }
     >();
     let unknown = false;
     for (const event of recorded.all(task.sourceRef)) {
@@ -195,9 +195,10 @@ function localActionsFor(db: Database, tasks: Task[]) {
       if (!itemId) continue;
       const payload = JSON.parse(event.payload ?? "{}") as {
         detail?: { kind?: string };
-        item?: { type?: string; status?: string; tool?: string };
+        item?: { type?: string; local?: boolean; status?: string; tool?: string };
       };
       const step = items.get(itemId) ?? {};
+      if (typeof payload.item?.local === "boolean") step.local = payload.item.local;
       if (payload.item?.type) step.type = payload.item.type;
       if (payload.item?.status && SETTLED.has(payload.item.status))
         step.status = payload.item.status;
@@ -207,11 +208,14 @@ function localActionsFor(db: Database, tasks: Task[]) {
     }
     const list: Action[] = [];
     for (const step of items.values()) {
+      // Another thread's work, such as a fork's copied history, is not this task's action.
+      if (step.local === false) continue;
       if (step.type === undefined) {
         // Older records name only plans reliably; plans are not actions.
         if (!step.plan) unknown = true;
       } else if (ACTION_TYPES.has(step.type)) {
-        if (!step.status) unknown = true;
+        // Records from before the local marker cannot prove the action was this thread's.
+        if (!step.status || step.local !== true) unknown = true;
         else
           list.push({
             kind: step.type,

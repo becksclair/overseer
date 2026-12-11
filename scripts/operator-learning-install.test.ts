@@ -247,7 +247,7 @@ test("installed tools learn from local evidence and acknowledge only a verified 
       payload: {
         message: "Run command",
         itemId: "action",
-        item: { type: "command_execution", status: "failed" },
+        item: { type: "command_execution", local: true, status: "failed" },
       },
     },
     {
@@ -255,7 +255,7 @@ test("installed tools learn from local evidence and acknowledge only a verified 
       payload: {
         message: "Play music",
         itemId: "tool",
-        item: { type: "dynamic_tool", status: "completed", tool: "music.play" },
+        item: { type: "dynamic_tool", local: true, status: "completed", tool: "music.play" },
       },
     },
   ]);
