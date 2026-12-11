@@ -433,7 +433,6 @@ function bootstrap(input: unknown): SessionBootstrap {
   };
 }
 
-/** Claim the socket before operator provisioning and ledger recovery can change shared state. */
 /** The named fields that are present, rejecting any that are not strings. */
 function stringFields<Name extends string>(
   body: Record<string, unknown>,
@@ -449,6 +448,7 @@ function stringFields<Name extends string>(
   return fields;
 }
 
+/** Claim the socket before operator provisioning and ledger recovery can change shared state. */
 export function reserveControlListener(address: { hostname: string; port: number }) {
   return Bun.serve<SocketData>({
     ...address,
