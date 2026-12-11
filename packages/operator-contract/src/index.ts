@@ -92,6 +92,8 @@ export type OperatorResult =
     }
   | { kind: "indeterminate"; commandId: string; reason: string };
 
+export type OperatorItemStatus = "completed" | "failed" | "cancelled" | "interrupted";
+
 export type OperatorEvent =
   | ({ kind: "display"; eventId: string; threadId: string } & OperatorDisplay)
   | {
@@ -102,6 +104,8 @@ export type OperatorEvent =
       text: string;
       itemId?: string;
       detail?: { kind: "command" | "diff" | "plan"; text: string };
+      /** The backend's item type, its settled status, and a dynamic tool's name. */
+      item?: { type: string; status?: OperatorItemStatus; tool?: string };
       subagent?: OperatorSubagent;
       /** The run is stopped until someone approves or denies a permission request in the backend. */
       approval?: true;
