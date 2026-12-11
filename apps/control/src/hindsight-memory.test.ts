@@ -7,6 +7,7 @@ import {
   type HindsightCaptureRow,
   type ReadHindsightCapture,
 } from "./hindsight-capture.ts";
+import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import {
   HindsightReceipts,
@@ -628,6 +629,210 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
     expect(first.documents.size).toBe(2);
   } finally {
     await Promise.all([firstBank.close(), secondBank.close()]);
+    ledger.close();
+  }
+});
+
+function daemonCaptureFixture(ledger: Ledger) {
+  migrateHindsightReceipts(ledger.database);
+  ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+  ledger.database.exec(`
+    ALTER TABLE operator_thread_bindings ADD COLUMN driver TEXT NOT NULL DEFAULT 't3';
+    UPDATE operator_thread_bindings SET driver = 'brain';
+    CREATE TABLE brain_transcript_entries (
+      voice_session_id TEXT NOT NULL,
+      thread_generation INTEGER NOT NULL,
+      sequence INTEGER NOT NULL,
+      capture_role TEXT,
+      capture_text TEXT,
+      PRIMARY KEY (voice_session_id, thread_generation, sequence)
+    ) STRICT;
+  `);
+  const source = { voiceSessionId: scope.sessionId, threadGeneration: scope.threadGeneration };
+  const listeners = new Set<(scope: typeof source) => void>();
+  const drained = Promise.withResolvers<void>();
+  let lastSequence = 0;
+  return {
+    commit(text: string) {
+      ledger.database
+        .query("INSERT INTO brain_transcript_entries VALUES (?, ?, ?, 'user', ?)")
+        .run(scope.sessionId, scope.threadGeneration, ++lastSequence, text);
+      for (const listener of listeners) listener(source);
+    },
+    get listening() {
+      return listeners.size;
+    },
+    readPage(
+      { voiceSessionId, threadGeneration }: typeof source,
+      after: number,
+      limit: number,
+    ): HindsightCaptureRow[] {
+      const rows = ledger.database
+        .query<{ sequence: number; capture_text: string }, [string, number, number, number]>(`
+        SELECT sequence, capture_text FROM brain_transcript_entries
+        WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ?
+        ORDER BY sequence LIMIT ?
+      `)
+        .all(voiceSessionId, threadGeneration, after, limit);
+      if (rows.length === 0) drained.resolve();
+      return rows.map(({ sequence, capture_text }) => ({
+        sequence,
+        capture: { role: "user", text: capture_text },
+      }));
+    },
+    onCommitted(listener: (scope: typeof source) => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    drained: drained.promise,
+  };
+}
+
+function captureError() {
+  throw new Error("Unexpected Hindsight daemon error");
+}
+
+test("startup capture performs only opted-in work and preserves the old bank's receipts", async () => {
+  using first = memoryFixture();
+  using second = memoryFixture({ bank: "new-capture-bank" });
+  const ledger = new Ledger(":memory:");
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const feed = daemonCaptureFixture(ledger);
+    const receipts = new HindsightReceipts(ledger.database);
+    const configure = (env: NodeJS.ProcessEnv, capture: boolean) =>
+      configureHindsight(
+        ledger.database,
+        { ...env, OVERSEER_HINDSIGHT_CAPTURE: capture ? "1" : "0" },
+        captureError,
+      )!;
+
+    const manual = configure(first.memoryEnv, false);
+    expect(manual.captureEnabled).toBe(false);
+    feed.commit("Before consent");
+    await manual.close();
+    expect(first.requests).toBe(0);
+
+    const enabled = configure(first.memoryEnv, true);
+    expect(receipts.cursor(scope)).toBe(1);
+    feed.commit("Opted-in backlog");
+    await enabled.close();
+
+    const restarted = configure(first.memoryEnv, true);
+    expect(receipts.cursor(scope)).toBe(1);
+    stop = startHindsightCapture({
+      database: ledger.database,
+      feed,
+      hindsight: restarted,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    await feed.drained;
+    await stop();
+    expect([...first.documents.values()]).toEqual(["Opted-in backlog"]);
+    expect(feed.listening).toBe(0);
+
+    const firstDestination = receipts.captureDestination()!;
+    const oldRequest = hindsightRetainRequest(
+      scope,
+      "capture",
+      "2",
+      firstDestination,
+      "Opted-in backlog",
+    );
+    expect(receipts.find(oldRequest.id)).toMatchObject({
+      destination: firstDestination,
+      status: "completed",
+    });
+    feed.commit("Pending old-bank turn");
+    const newBank = configure(second.memoryEnv, true);
+    expect(receipts.cursor(scope)).toBe(3);
+    expect(second.requests).toBe(0);
+    const newDrain = Promise.withResolvers<void>();
+    stop = startHindsightCapture({
+      database: ledger.database,
+      feed: {
+        onCommitted: feed.onCommitted,
+        readPage(source, after, limit) {
+          const next = feed.readPage(source, after, limit);
+          if (!next.length) newDrain.resolve();
+          return next;
+        },
+      },
+      hindsight: newBank,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    feed.commit("New bank's eligible turn");
+    await newDrain.promise;
+    await stop();
+    expect([...second.documents.values()]).toEqual(["New bank's eligible turn"]);
+    expect(receipts.cursor(scope)).toBe(4);
+    expect(receipts.find(oldRequest.id)).toMatchObject({
+      destination: firstDestination,
+      status: "completed",
+    });
+  } finally {
+    await stop?.();
+    ledger.close();
+  }
+});
+
+test("daemon capture shutdown durably marks a sent retain unconfirmed before closing SQLite", async () => {
+  const sent = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  using fixture = memoryFixture({
+    async onRetain() {
+      sent.resolve();
+      await release.promise;
+    },
+  });
+  const root = join(fixture.directory, "daemon-capture.sqlite");
+  const ledger = new Ledger(root);
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const feed = daemonCaptureFixture(ledger);
+    const hindsight = configureHindsight(
+      ledger.database,
+      { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" },
+      captureError,
+    )!;
+    const receipts = new HindsightReceipts(ledger.database);
+    const destination = receipts.captureDestination()!;
+    stop = startHindsightCapture({
+      database: ledger.database,
+      feed,
+      hindsight,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    feed.commit("Sent before shutdown");
+    await sent.promise;
+    await stop();
+    expect(feed.listening).toBe(0);
+
+    const request = hindsightRetainRequest(
+      scope,
+      "capture",
+      "1",
+      destination,
+      "Sent before shutdown",
+    );
+    const reopened = new Ledger(root);
+    try {
+      expect(new HindsightReceipts(reopened.database).find(request.id)).toMatchObject({
+        destination,
+        status: "retain-unconfirmed",
+      });
+    } finally {
+      reopened.close();
+    }
+    expect(fixture.calls).toHaveLength(1);
+  } finally {
+    release.resolve();
+    await stop?.();
     ledger.close();
   }
 });

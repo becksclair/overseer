@@ -43,6 +43,13 @@ export function hindsightRetainRequest(
 
 export function migrateHindsightReceipts(database: Database) {
   database.exec(`
+    CREATE TABLE IF NOT EXISTS hindsight_capture_policy (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      destination TEXT
+    ) STRICT;
+    INSERT INTO hindsight_capture_policy (singleton, destination) VALUES (1, NULL)
+      ON CONFLICT (singleton) DO NOTHING;
+
     CREATE TABLE IF NOT EXISTS hindsight_capture_cursors (
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       thread_generation INTEGER NOT NULL,
@@ -68,6 +75,41 @@ export function migrateHindsightReceipts(database: Database) {
 
 export class HindsightReceipts {
   constructor(private readonly database: Database) {}
+
+  captureDestination() {
+    return (
+      this.database
+        .query<{ destination: string | null }, []>(
+          "SELECT destination FROM hindsight_capture_policy WHERE singleton = 1",
+        )
+        .get()?.destination ?? null
+    );
+  }
+
+  /** Begin capture at the current transcript boundary on enablement or a bank change. */
+  configureCapture(destination: string | null) {
+    this.database
+      .transaction(() => {
+        if (this.captureDestination() === destination) return;
+        if (destination !== null)
+          this.database.exec(`
+          INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
+          SELECT entry.voice_session_id, entry.thread_generation, MAX(entry.sequence)
+          FROM brain_transcript_entries entry
+          JOIN operator_thread_bindings binding
+            ON binding.voice_session_id = entry.voice_session_id
+              AND binding.thread_generation = entry.thread_generation
+          WHERE binding.status = 'active' AND binding.driver = 'brain'
+          GROUP BY entry.voice_session_id, entry.thread_generation
+          ON CONFLICT (session_id, thread_generation) DO UPDATE
+            SET sequence = MAX(sequence, excluded.sequence)
+        `);
+        this.database
+          .query("UPDATE hindsight_capture_policy SET destination = ? WHERE singleton = 1")
+          .run(destination);
+      })
+      .immediate();
+  }
 
   cursor({ sessionId, threadGeneration }: HindsightScope): number {
     return (

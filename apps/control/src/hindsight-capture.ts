@@ -54,20 +54,28 @@ function denied(reason: string): HindsightToolResult {
 const stale = () => denied("Memory tool binding is no longer active");
 
 export class HindsightIntegration {
+  readonly #pendingRetains = new Set<Promise<RetainResult>>();
+  #closing: Promise<void> | undefined;
+
   constructor(
     private readonly memory: HindsightMemory,
     private readonly receipts: HindsightReceipts,
   ) {}
 
+  get captureEnabled() {
+    return !this.#closing && this.receipts.captureDestination() === this.memory.destination;
+  }
+
   async capture(scope: HindsightScope, read: ReadHindsightCapture, isCurrent: () => boolean) {
     const source = { ...scope };
-    while (isCurrent() === true) {
+    const current = () => !this.#closing && isCurrent() === true;
+    while (current()) {
       let after = this.receipts.cursor(source);
       const page = read(source, after, 32);
       if (page.length === 0) return;
 
       for (const { sequence, capture } of page) {
-        if (isCurrent() !== true) return;
+        if (!current()) return;
         if (!Number.isSafeInteger(sequence) || sequence <= after)
           throw new Error("Hindsight capture feed is out of sequence");
 
@@ -89,14 +97,14 @@ export class HindsightIntegration {
         if (!this.receipts.accountCapture(source, after, sequence, request)) break;
         after = sequence;
         if (request && content && capture)
-          await this.retain(request, content, isCurrent, capture.role);
+          await this.retain(request, content, current, capture.role);
       }
     }
   }
 
   bind({ scope, trigger, isCurrent, claimRetain }: Binding) {
     const source = { ...scope };
-    const current = () => isCurrent() === true;
+    const current = () => !this.#closing && isCurrent() === true;
     return {
       tools: trigger === "user" ? [recallTool, retainTool] : [recallTool],
       invoke: async (
@@ -146,6 +154,13 @@ export class HindsightIntegration {
     };
   }
 
+  close() {
+    return (this.#closing ??= Promise.all([
+      this.memory.close(),
+      Promise.allSettled(this.#pendingRetains),
+    ]).then(() => undefined));
+  }
+
   private replay(request: HindsightRetainRequest): HindsightToolResult | undefined {
     const receipt = this.receipts.find(request.id);
     if (!receipt) return;
@@ -162,23 +177,26 @@ export class HindsightIntegration {
     };
   }
 
-  private async retain(
+  private retain(
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
     role?: CaptureText["role"],
   ): Promise<RetainResult> {
-    let status: RetainOutcome;
-    try {
-      await this.memory.retain(request.id, { content }, { captureRole: role, canDispatch });
-      status = "completed";
-    } catch (error) {
-      status =
-        error instanceof HindsightMemoryError && error.code === "unavailable"
-          ? "unavailable"
-          : "retain-unconfirmed";
-    }
-    this.receipts.settle(request.id, status);
-    return { kind: "retain", documentId: request.documentId, status };
+    const pending = this.memory
+      .retain(request.id, { content }, { captureRole: role, canDispatch })
+      .then<RetainOutcome, RetainOutcome>(
+        () => "completed",
+        (error: unknown) =>
+          error instanceof HindsightMemoryError && error.code === "unavailable"
+            ? "unavailable"
+            : "retain-unconfirmed",
+      )
+      .then((status): RetainResult => {
+        this.receipts.settle(request.id, status);
+        return { kind: "retain", documentId: request.documentId, status };
+      });
+    this.#pendingRetains.add(pending);
+    return pending.finally(() => this.#pendingRetains.delete(pending));
   }
 }

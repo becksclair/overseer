@@ -112,8 +112,10 @@ async function readReply(response: Response, id: number) {
 }
 
 export class HindsightMcpClient {
+  readonly #lifetime = new AbortController();
   #session: Promise<Session> | undefined;
   #id = 0;
+  #closing: Promise<void> | undefined;
 
   constructor(
     private readonly endpoint: URL,
@@ -141,7 +143,10 @@ export class HindsightMcpClient {
           ...(session?.id ? { "mcp-session-id": session.id } : {}),
         },
         body: message && JSON.stringify(message),
-        signal: AbortSignal.timeout(timeout),
+        signal:
+          method === "DELETE"
+            ? AbortSignal.timeout(timeout)
+            : AbortSignal.any([AbortSignal.timeout(timeout), this.#lifetime.signal]),
       });
     } catch {
       throw new HindsightMemoryError("unavailable", "Hindsight MCP request did not complete.");
@@ -212,7 +217,7 @@ export class HindsightMcpClient {
     for (let attempt = 0; ; attempt++) {
       const connection = this.#connection();
       const session = await connection;
-      if (canDispatch && canDispatch() !== true)
+      if (this.#lifetime.signal.aborted || (canDispatch && canDispatch() !== true))
         throw new HindsightMemoryError("unavailable", "The Hindsight request is no longer active.");
       try {
         const { result } = await this.#request(
@@ -244,7 +249,12 @@ export class HindsightMcpClient {
     }
   }
 
-  async close() {
+  close() {
+    return (this.#closing ??= this.stop());
+  }
+
+  private async stop() {
+    this.#lifetime.abort();
     const connection = this.#session;
     this.#session = undefined;
     const session = await connection?.catch(() => undefined);
