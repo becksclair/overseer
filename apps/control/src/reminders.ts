@@ -1002,13 +1002,17 @@ export class ReminderStore {
   }
 
   /** Items every client shows until one of them acknowledges it. */
-  unacknowledged(limit = -1): ReminderItem[] {
+  unacknowledged({ limit = -1, includeRoutineAlerts = true } = {}): ReminderItem[] {
+    // Interruption alerts share the UI inbox but still belong to action routine executions.
+    const excludeRoutineAlerts = includeRoutineAlerts
+      ? ""
+      : "AND NOT EXISTS (SELECT 1 FROM routine_executions e WHERE e.run_id = i.run_id)";
     return this.#database
       .query<ItemRow, [number]>(
         `SELECT ${ITEM_COLUMNS}
            FROM reminder_items i
            JOIN routine_runs u ON u.run_id = i.run_id
-          WHERE i.acknowledged_at IS NULL
+          WHERE i.acknowledged_at IS NULL ${excludeRoutineAlerts}
           ORDER BY u.due_at ASC, i.run_id ASC LIMIT ?`,
       )
       .all(limit)
@@ -1022,7 +1026,7 @@ export class ReminderStore {
       reminders: foregroundPage(this.scheduled(fetchLimit), foregroundDefinition),
       pausedReminders: foregroundPage(this.paused(fetchLimit), foregroundDefinition),
       items: foregroundPage(
-        this.unacknowledged(fetchLimit),
+        this.unacknowledged({ limit: fetchLimit, includeRoutineAlerts: false }),
         ({ id, title, dueAt, timezone, overdue }) => ({
           id,
           ...foregroundTitle(title),
