@@ -4,7 +4,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
-import { markReviewed, nextEvidence, openHistory } from "./operator-learning-history.ts";
+import {
+  acknowledge,
+  markReviewed,
+  nextEvidence,
+  openHistory,
+  writeLearnedSkill,
+} from "./operator-learning-history.ts";
+import { readSkill, writeSkill } from "./operator-learning-skill.ts";
 
 const directories: string[] = [];
 const databases: Database[] = [];
@@ -427,4 +434,70 @@ test("local mode skips to a describable task and marks an undescribable earlier 
   expect(packet?.actions).toEqual([]);
   expect(packet?.previous).toBeUndefined();
   expect(packet?.previousPending).toBe(true);
+});
+
+const learnedSkill = (step: string) =>
+  `---\nname: retry-playback\ndescription: Use when playback fails.\nmetadata:\n  author: kate-learning\n---\n\n1. ${step}\n`;
+
+function project() {
+  const workspace = mkdtempSync(join(tmpdir(), "overseer-learn-project-"));
+  directories.push(workspace);
+  return workspace;
+}
+
+test("a learned-skill write acknowledges its record only once the skill holds it", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const written = await writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    learnedSkill("Retry."),
+    "absent",
+  );
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(written.sha256);
+  expect(await nextEvidence(db, "local")).toBeNull();
+
+  // A failed write leaves the next record pending, with no intent left behind.
+  const next = add(10);
+  await expect(
+    writeLearnedSkill(db, workspace, next, "retry-playback", learnedSkill("Stale."), "absent"),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(next);
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  await expect(
+    acknowledge(db, workspace, next, {
+      wrote: { skill: "retry-playback", sha256: "0".repeat(64) },
+    }),
+  ).rejects.toThrow();
+  // A rejected write is never acknowledged, even when the skill already holds the same bytes.
+  await expect(
+    writeLearnedSkill(db, workspace, next, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(next);
+  await acknowledge(db, workspace, next, { skipped: true });
+  expect(await nextEvidence(db, "local")).toBeNull();
+});
+
+test("a run that died after its skill write is acknowledged once, unless the skill changed", async () => {
+  for (const changed of [false, true]) {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    const content = learnedSkill("Retry.");
+    // State a run leaves when it dies after the write and before the acknowledgement.
+    const { sha256 } = await writeSkill(workspace, "retry-playback", content, "absent");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256,
+    );
+    if (changed) await writeSkill(workspace, "retry-playback", learnedSkill("Edited."), sha256);
+    const packet = await nextEvidence(db, "local");
+    expect(packet?.sourceRef).toBe(changed ? ref : undefined);
+    expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: changed ? 0 : 1 });
+  }
 });

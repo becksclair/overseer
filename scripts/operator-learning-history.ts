@@ -9,6 +9,7 @@ import {
   t3AccessToken,
 } from "../packages/t3-operator/src/credential.ts";
 import { T3McpClient, T3McpError } from "../packages/t3-operator/src/mcp-client.ts";
+import { readSkill, sha256, writeSkill } from "./operator-learning-skill.ts";
 
 type Task = {
   sourceRef: string;
@@ -38,6 +39,10 @@ export function openHistory(ledgerPath: string, statePath: string) {
     db.query("ATTACH DATABASE ? AS ledger").run(ledger.href);
     db.exec(`
       CREATE TABLE IF NOT EXISTS reviewed (source_ref TEXT PRIMARY KEY) WITHOUT ROWID;
+      -- A skill write in progress for a record, finished or abandoned by recoverSkillWrites.
+      CREATE TABLE IF NOT EXISTS skill_writes (
+        source_ref TEXT PRIMARY KEY, workspace TEXT NOT NULL, skill TEXT NOT NULL, sha256 TEXT NOT NULL
+      ) WITHOUT ROWID;
       CREATE TEMP VIEW eligibleEvents AS
       SELECT e.event_id AS sourceRef, b.opencode_session_id AS threadId, b.directory AS projectId,
         e.command_id AS commandId, e.sequence, e.event_type AS eventType, e.created_at AS completedAt, d.instruction AS request,
@@ -238,6 +243,7 @@ export async function nextEvidence(
   read: Read | "local",
   threadId: string | null = null,
 ) {
+  await recoverSkillWrites(db);
   // Only bootstrap/review the last week. Reopened threads have independent terminal refs.
   const candidates = db
     .query<Task, [string | null, string | null]>(`
@@ -300,17 +306,104 @@ export function markReviewed(db: Database, sourceRef: string) {
     throw new Error("The completed operator task is no longer eligible");
 }
 
+export type Disposition = { wrote: { skill: string; sha256: string } } | { skipped: true };
+
+/** Acknowledge a record after a deliberate skip, or once its learned skill holds what was written. */
+export async function acknowledge(
+  db: Database,
+  workspace: string,
+  sourceRef: string,
+  disposition: Disposition,
+) {
+  if ("wrote" in disposition) {
+    const skill = await readSkill(workspace, disposition.wrote.skill);
+    if (!skill.learned || skill.sha256 !== disposition.wrote.sha256)
+      throw new Error(
+        `${disposition.wrote.skill} does not hold the learned skill that was written`,
+      );
+  }
+  db.transaction(() => {
+    markReviewed(db, sourceRef);
+    db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+  })();
+}
+
+/**
+ * Save a learned skill for a record and acknowledge it. The intent is recorded first, so a run
+ * that dies after the write is acknowledged by the next run if the skill still holds that write.
+ */
+export async function writeLearnedSkill(
+  db: Database,
+  workspace: string,
+  sourceRef: string,
+  name: string,
+  content: string,
+  expected: string | "absent",
+) {
+  if (
+    !db
+      .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
+      .get(sourceRef)
+  )
+    throw new Error("The completed operator task is no longer eligible");
+  db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
+    sourceRef,
+    workspace,
+    name,
+    sha256(content),
+  );
+  // A rejected write is never acknowledged, even if the skill already holds these bytes.
+  const written = await writeSkill(workspace, name, content, expected).catch((error: unknown) => {
+    db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+    throw error;
+  });
+  await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
+  return written;
+}
+
+/** Finish writes a dead run left unacknowledged; a changed or missing skill leaves the record pending. */
+export async function recoverSkillWrites(db: Database) {
+  const pending = db
+    .query<{ sourceRef: string; workspace: string; skill: string; sha256: string }, []>(
+      "SELECT source_ref AS sourceRef, workspace, skill, sha256 FROM skill_writes",
+    )
+    .all();
+  for (const write of pending) {
+    const skill = await readSkill(write.workspace, write.skill).catch(() => null);
+    const eligible = db
+      .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
+      .get(write.sourceRef);
+    if (eligible && skill?.learned && skill.sha256 === write.sha256)
+      await acknowledge(db, write.workspace, write.sourceRef, {
+        wrote: { skill: write.skill, sha256: write.sha256 },
+      });
+    else db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   // --local reads actions from the ledger alone, with no T3 credential or connection.
   const local = args.includes("--local");
   const [command, value, ...rest] = args.filter((arg) => arg !== "--local");
-  if (
-    rest.length ||
-    (command !== "next" && command !== "done") ||
-    (command === "done" && (!value || local))
-  )
-    throw new Error("Usage: history next [threadId] [--local] | done <sourceRef>");
+  // done may name its disposition: a skill write to verify, or a deliberate skip.
+  const wrote =
+    rest.length === 2 && rest[0] === "--wrote"
+      ? rest[1]!.match(/^([^@\s]+)@([0-9a-f]{64})$/)
+      : null;
+  const disposition: Disposition | undefined = wrote
+    ? { wrote: { skill: wrote[1]!, sha256: wrote[2]! } }
+    : rest.length === 1 && rest[0] === "--skipped"
+      ? { skipped: true }
+      : undefined;
+  const valid =
+    command === "next"
+      ? !rest.length
+      : command === "done" && !!value && !local && (!rest.length || !!disposition);
+  if (!valid)
+    throw new Error(
+      "Usage: history next [threadId] [--local] | done <sourceRef> [--wrote <skill>@<sha256> | --skipped]",
+    );
   const root = process.env.OVERSEER_PROJECT_DIR || join(homedir(), "projects", "overseer");
   const ledgerPath = process.env.OVERSEER_DATABASE ?? join(root, ".overseer", "overseer.sqlite");
   const workspace = process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
@@ -320,7 +413,8 @@ async function main() {
   const db = openHistory(ledgerPath, statePath);
   try {
     if (command === "done") {
-      markReviewed(db, value!);
+      if (disposition) await acknowledge(db, workspace, value!, disposition);
+      else markReviewed(db, value!);
       return;
     }
     if (local) {

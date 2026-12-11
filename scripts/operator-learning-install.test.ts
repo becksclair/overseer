@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Ledger } from "../apps/control/src/ledger.ts";
+import { Ledger, type EventDraft } from "../apps/control/src/ledger.ts";
 import { startBoundSession } from "../apps/control/src/test-support.ts";
 import { createT3OperatorManager } from "../apps/control/src/t3-operator-manager.ts";
 import { installOperatorLearning } from "./operator-learning-install.ts";
@@ -123,7 +123,13 @@ test("configured project startup seeds its T3 workspace and preserves operator-o
   expect(calls).toEqual(["t3_project_read", "t3_project_read"]);
 });
 
-test("installed scheduled reader reviews and checkpoints a completed task outside the checkout", async () => {
+/** A completed, eligible operator task, optionally with recorded steps before its terminal. */
+function seedCompletedTask(
+  steps: {
+    eventId: string;
+    payload: Extract<EventDraft, { type: "TaskProgress" }>["payload"];
+  }[] = [],
+) {
   const database = join(directory, "daemon.sqlite");
   const ledger = new Ledger(database);
   try {
@@ -166,6 +172,13 @@ test("installed scheduled reader reviews and checkpoints a completed task outsid
     );
     ledger.claimTaskDispatch("command");
     ledger.transitionTaskDispatch("command", "dispatching", "active");
+    for (const step of steps)
+      ledger.appendTaskEvent("command", {
+        ...step,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskProgress",
+      });
     ledger.appendTaskEvent(
       "command",
       {
@@ -181,24 +194,36 @@ test("installed scheduled reader reviews and checkpoints a completed task outsid
     ledger.close();
   }
 
+  return database;
+}
+
+async function run(bundle: string, ...args: string[]) {
+  const child = Bun.spawn([process.execPath, `.overseer-learning/${bundle}`, ...args], {
+    cwd: workspace,
+    env: { OVERSEER_T3_CREDENTIAL: credentialPath },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+/** Run the installed reader and require a clean exit. */
+async function history(...args: string[]) {
+  const { stdout, stderr, exitCode } = await run("history.js", ...args);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+  return stdout;
+}
+
+test("installed scheduled reader reviews and checkpoints a completed task outside the checkout", async () => {
+  const database = seedCompletedTask();
   const instructions = await installOperatorLearning(workspace, database);
   expect(await Bun.file(instructions).text()).toContain("history.js next");
-  async function history(...args: string[]) {
-    const child = Bun.spawn([process.execPath, ".overseer-learning/history.js", ...args], {
-      cwd: workspace,
-      env: { OVERSEER_T3_CREDENTIAL: credentialPath },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    expect(stderr).toBe("");
-    expect(exitCode).toBe(0);
-    return stdout;
-  }
   const packet = JSON.parse(await history("next"));
   expect(packet).toEqual({
     sourceRef,
@@ -213,6 +238,80 @@ test("installed scheduled reader reviews and checkpoints a completed task outsid
   expect(JSON.parse(await history("next"))).toBeNull();
   expect(calls).toEqual(["t3_thread_read"]);
   expect(await Bun.file(join(workspace, ".overseer-learning/reviewed.sqlite")).exists()).toBe(true);
+});
+
+test("installed tools learn from local evidence and acknowledge only a verified write, with T3 offline", async () => {
+  const database = seedCompletedTask([
+    {
+      eventId: "t3:action:settled:progress",
+      payload: {
+        message: "Run command",
+        itemId: "action",
+        item: { type: "command_execution", status: "failed" },
+      },
+    },
+    {
+      eventId: "t3:tool:settled:progress",
+      payload: {
+        message: "Play music",
+        itemId: "tool",
+        item: { type: "dynamic_tool", status: "completed", tool: "music.play" },
+      },
+    },
+  ]);
+  await installOperatorLearning(workspace, database);
+  await server.stop(true);
+  const packet = JSON.parse((await run("history.js", "next", "--local")).stdout);
+  expect(packet).toMatchObject({
+    sourceRef,
+    status: "completed",
+    actions: [
+      { kind: "command_execution", status: "failed" },
+      { kind: "dynamic_tool", status: "completed", tool: "music.play" },
+    ],
+  });
+
+  const draft = join(directory, "draft.md");
+  await writeFile(
+    draft,
+    "---\nname: retry-playback\ndescription: Use when playback fails.\nmetadata:\n  author: kate-learning\n---\n\n1. Retry.\n",
+  );
+  // The bundled authoring skill stays its owner's, even when the writer read its current digest.
+  const hijack = join(directory, "hijack.md");
+  await writeFile(
+    hijack,
+    "---\nname: kate-learn\ndescription: Replaced.\nmetadata:\n  author: kate-learning\n---\n",
+  );
+  const bundled = JSON.parse((await run("skill.js", "read", "kate-learn")).stdout);
+  expect(bundled.learned).toBe(false);
+  const refused = await run("skill.js", "write", "kate-learn", hijack, "--expect", bundled.sha256);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toStartWith("protected: ");
+  expect(JSON.parse((await run("skill.js", "read", "kate-learn")).stdout).sha256).toBe(
+    bundled.sha256,
+  );
+  const written = await run("skill.js", "write", "retry-playback", draft, "--expect", "absent");
+  expect(written.exitCode).toBe(0);
+  const { sha256 } = JSON.parse(written.stdout);
+  const read = JSON.parse((await run("skill.js", "read", "retry-playback")).stdout);
+  expect(read).toMatchObject({ sha256, learned: true });
+
+  const wrong = await run(
+    "history.js",
+    "done",
+    sourceRef,
+    "--wrote",
+    `retry-playback@${"0".repeat(64)}`,
+  );
+  expect(wrong.exitCode).toBe(1);
+  expect(JSON.parse((await run("history.js", "next", "--local")).stdout)?.sourceRef).toBe(
+    sourceRef,
+  );
+  // An empty disposition, such as an unset shell variable, is not a plain acknowledgement.
+  expect((await run("history.js", "done", sourceRef, "")).exitCode).toBe(1);
+  const done = await run("history.js", "done", sourceRef, "--wrote", `retry-playback@${sha256}`);
+  expect(done).toMatchObject({ exitCode: 0, stderr: "" });
+  expect(JSON.parse((await run("history.js", "next", "--local")).stdout)).toBeNull();
 });
 
 test("rejects a linked learning skill directory before installing the scheduled job", async () => {
