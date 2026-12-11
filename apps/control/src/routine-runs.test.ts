@@ -91,9 +91,10 @@ function runner(ledger: Ledger, executor: RoutineExecutor) {
 
 const routineState = (ledger: Ledger, id: string) =>
   ledger.database
-    .query<{ paused_at: number | null; next_due_at: number | null }, [string]>(
-      "SELECT paused_at, next_due_at FROM routines WHERE routine_id = ?",
-    )
+    .query<
+      { paused_at: number | null; next_due_at: number | null; paused_by_run: string | null },
+      [string]
+    >("SELECT paused_at, next_due_at, paused_by_run FROM routines WHERE routine_id = ?")
     .get(id)!;
 
 describe("routine runs", () => {
@@ -224,7 +225,11 @@ describe("routine runs", () => {
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
     // Paused with one item for the user, and the clock moves on without it.
-    expect(routineState(ledger, id)).toEqual({ paused_at: expect.any(Number), next_due_at: null });
+    expect(routineState(ledger, id)).toEqual({
+      paused_at: expect.any(Number),
+      next_due_at: null,
+      paused_by_run: runId,
+    });
     const [attention, ...rest] = ledger.reminders.unacknowledged();
     expect(rest).toEqual([]);
     expect(attention).toMatchObject({
@@ -279,6 +284,7 @@ describe("routine runs", () => {
     expect(routineState(ledger, refused)).toEqual({
       paused_at: null,
       next_due_at: nineInMadrid(11),
+      paused_by_run: null,
     });
     expect(ledger.reminders.unacknowledged().map(({ reminderId }) => reminderId)).toEqual([
       uncertain,
@@ -485,6 +491,7 @@ describe("routine runs", () => {
     ledger.database.exec(`
       DROP TABLE routine_executions;
       ALTER TABLE routines DROP COLUMN action;
+      ALTER TABLE routines DROP COLUMN paused_by_run;
       PRAGMA user_version = 40;
     `);
     ledger.close();

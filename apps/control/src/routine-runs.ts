@@ -58,14 +58,19 @@ const STOP_GRACE_MS = 5_000;
 
 /** Schema 42: what a routine runs, and each run's execution state and receipt. */
 export function migrateRoutineExecutions(database: Database): void {
-  const applied = database
-    .query<{ name: string }, []>("PRAGMA table_info(routines)")
-    .all()
-    .some(({ name }) => name === "action");
-  if (!applied)
-    database.exec(`
-      ALTER TABLE routines ADD COLUMN action TEXT CHECK (action IS NULL OR json_valid(action));
-    `);
+  const columns = new Set(
+    database
+      .query<{ name: string }, []>("PRAGMA table_info(routines)")
+      .all()
+      .map(({ name }) => name),
+  );
+  if (!columns.has("action"))
+    database.exec(
+      "ALTER TABLE routines ADD COLUMN action TEXT CHECK (action IS NULL OR json_valid(action))",
+    );
+  // The run whose unknown outcome paused the routine, kept until the routine is enabled again.
+  if (!columns.has("paused_by_run"))
+    database.exec("ALTER TABLE routines ADD COLUMN paused_by_run TEXT");
   database.exec(`
     CREATE TABLE IF NOT EXISTS routine_executions (
       run_id TEXT PRIMARY KEY REFERENCES routine_runs(run_id),
@@ -370,10 +375,11 @@ export class RoutineRunner {
       if (!changed) return;
       this.#database
         .query(
-          `UPDATE routines SET paused_at = coalesce(paused_at, ?), next_due_at = NULL
+          `UPDATE routines SET paused_at = coalesce(paused_at, ?),
+             paused_by_run = coalesce(paused_by_run, ?), next_due_at = NULL
             WHERE routine_id = ?`,
         )
-        .run(now, row.routine_id);
+        .run(now, row.run_id, row.routine_id);
       this.#database
         .query(
           `INSERT INTO reminder_items (run_id, title, timezone, fired_at, overdue, missed_slots)
