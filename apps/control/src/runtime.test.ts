@@ -2287,6 +2287,91 @@ describe("operator runtime", () => {
     }
   });
 
+  test.each(["owner read", "settings write"])(
+    "closes an OpenAI call when the post-create %s fails",
+    async (failure) => {
+      const sessionId = "post-create-failure";
+      const ledger = new Ledger(":memory:");
+      const closed: string[] = [];
+      let sessions = 0;
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "fixture",
+        onFunctionCall() {},
+        fetch: async () => {
+          const id = `live_${++sessions}`;
+          if (sessions === 1 && failure === "owner read")
+            spyOn(ledger, "sessionOwner").mockImplementationOnce(() => {
+              throw new Error("fixture owner read failed");
+            });
+          return Response.json({ session: { id }, transport: { sdp: `v=0\r\nanswer ${id}` } });
+        },
+        socketFactory: async (url) => ({
+          on(event, callback) {
+            if (event === "open") queueMicrotask(callback);
+          },
+          send(data) {
+            if (JSON.parse(data).type === "session.close")
+              closed.push(new URL(url).pathname.split("/").at(-2)!);
+          },
+          close() {},
+        }),
+      });
+      const runtime = await createOperatorRuntime({
+        ledger,
+        operators: managerFor(new FakeOperator()),
+        openAiRealtime: gateway,
+      });
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      try {
+        inbox.socket.send(
+          JSON.stringify({ type: "start", sessionId, owner: "desktop", provider: "openai" }),
+        );
+        const { connectionEpoch } = await inbox.type("session");
+        if (failure === "settings write") {
+          ledger.database.exec(`
+            UPDATE voice_session_settings SET desired_revision = applied_revision + 1,
+              apply_state = 'pending';
+            CREATE TRIGGER reject_settings_apply BEFORE UPDATE OF apply_state ON voice_session_settings
+            WHEN NEW.apply_state = 'applied' BEGIN
+              SELECT RAISE(ABORT, 'fixture settings write failed');
+            END;
+          `);
+        }
+        const call = (method: "POST" | "DELETE") =>
+          fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+          });
+        const failed = await call("POST");
+        expect(failed.status).toBe(400);
+        expect(await failed.text()).toContain(`fixture ${failure} failed`);
+        expect(closed).toEqual(["live_1"]);
+        expect(
+          gateway.isCallActive({ voiceSessionId: sessionId, providerSessionId: "live_1" }),
+        ).toBeFalse();
+        expect(await (await call("DELETE")).json()).toEqual({ closed: false });
+        if (failure === "settings write") {
+          expect(ledger.sessionSettings(sessionId).state).toBe("pending");
+          ledger.database.exec("DROP TRIGGER reject_settings_apply");
+        }
+        const retry = await call("POST");
+        expect(retry.status).toBe(200);
+        expect(await retry.json()).toEqual({ answerSdp: "v=0\r\nanswer live_2" });
+        expect(
+          gateway.isCallActive({ voiceSessionId: sessionId, providerSessionId: "live_2" }),
+        ).toBeTrue();
+        expect(ledger.sessionSettings(sessionId).state).toBe("applied");
+        expect(await (await call("DELETE")).json()).toEqual({ closed: true });
+        expect(closed).toEqual(["live_1", "live_2"]);
+      } finally {
+        inbox.socket.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
   test("an Android call intent requires its ID for a delayed offer", async () => {
     const { control, call, gateway, close } = await androidVoiceFixture();
     try {

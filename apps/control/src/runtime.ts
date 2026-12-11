@@ -2817,29 +2817,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),
               });
+              let connection: OpenAiConnection;
               try {
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
                 ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                connection = {
+                  connectionEpoch: owner.connectionEpoch,
+                  providerSessionId: call.providerSessionId,
+                  toolContext,
+                  voiceCallId,
+                  owner: ledger.sessionOwner(sessionId),
+                  state: "ready",
+                  surroundings,
+                };
+                if (settings.state !== "applied")
+                  ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
               } catch (error) {
                 options.openAiRealtime!.closeCall(sessionId);
                 throw error;
               }
-              const connection: OpenAiConnection = {
-                connectionEpoch: owner.connectionEpoch,
-                providerSessionId: call.providerSessionId,
-                toolContext,
-                voiceCallId,
-                owner: ledger.sessionOwner(sessionId),
-                state: "ready",
-                surroundings,
-              };
               openAiConnections.set(sessionId, connection);
               void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                 (error: unknown) => options.onError?.(error),
               );
-              if (settings.state !== "applied")
-                ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
               return { answerSdp: call.answerSdp };
             } catch (error) {
               if (
