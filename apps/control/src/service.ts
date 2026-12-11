@@ -41,7 +41,11 @@ import {
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
-import { DaemonToolPolicy, type DaemonToolTrigger } from "./daemon-tool-policy.ts";
+import {
+  DaemonToolPolicy,
+  watchRuleToolNames,
+  type DaemonToolTrigger,
+} from "./daemon-tool-policy.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -126,6 +130,15 @@ export type GeminiEphemeralTokenRequest = {
 export type OwningClientDeliveryRequest = Omit<ClientDeliveryEnqueue, "recipientId" | "owner">;
 class SnapshotBindingRefused extends Error {}
 
+type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
+  invoke(
+    ...args: Parameters<OperatorToolBinding["invoke"]>
+  ): Promise<
+    | { kind: "result"; value: { trust: "untrusted"; data: unknown } }
+    | { kind: "denied" | "unavailable"; reason: string }
+  >;
+};
+
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -134,6 +147,7 @@ export type ControlServiceOptions = {
   ledgerPath?: string;
   authenticate?: AuthPredicate;
   phoneMcpKey?: string;
+  portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2457,11 +2471,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!isCurrentRun() || !sameOwner()) return;
       const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
+      const isCurrent = () => {
+        const current = isCurrentRun() && daemonToolScope(sessionId);
+        return !!current && daemonToolScopeKey(current) === scopeKey;
+      };
+      const offered = options.portableRead?.bind({ isCurrent });
+      const portable = offered?.tools.some(({ name }) => watchRuleToolNames.includes(name))
+        ? undefined
+        : offered;
       return {
-        tools: binding.tools,
-        async invoke(name, args, { signal }) {
-          if (signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
-          if (!(await admissionAccepted) || signal?.aborted || !isCurrentRun()) return denied;
+        tools: [...binding.tools, ...(portable?.tools ?? [])],
+        async invoke(name, args, call) {
+          if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
+          if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (portable?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await portable.invoke(name, args, call);
+            if (call.signal?.aborted || !isCurrent()) return denied;
+            return result.kind === "result"
+              ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
+              : result;
+          }
           return binding.invoke(name, args);
         },
       };
