@@ -352,8 +352,11 @@ export async function writeLearnedSkill(
     name,
     sha256(content),
   );
-  // A failed write leaves the intent for recoverSkillWrites, which drops it unless the skill holds it.
-  const written = await writeSkill(workspace, name, content, expected);
+  // A rejected write is never acknowledged, even if the skill already holds these bytes.
+  const written = await writeSkill(workspace, name, content, expected).catch((error: unknown) => {
+    db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+    throw error;
+  });
   await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
   return written;
 }

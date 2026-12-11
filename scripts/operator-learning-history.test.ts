@@ -472,6 +472,11 @@ test("a learned-skill write acknowledges its record only once the skill holds it
       wrote: { skill: "retry-playback", sha256: "0".repeat(64) },
     }),
   ).rejects.toThrow();
+  // A rejected write is never acknowledged, even when the skill already holds the same bytes.
+  await expect(
+    writeLearnedSkill(db, workspace, next, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(next);
   await acknowledge(db, workspace, next, { skipped: true });
   expect(await nextEvidence(db, "local")).toBeNull();
 });
