@@ -5976,38 +5976,64 @@ describe("sending work back to the operator", () => {
     },
   );
 
-  test("a partial completion releases the task when its concurrent Cancel is refused", async () => {
-    const operator = new DeferredAbortOperator();
-    const judged = Promise.withResolvers<void>();
-    const { runtime, inbox, session, close } = await voiceTask(operator, {
-      judgeReply: async () => {
-        judged.resolve();
-        return "partial";
-      },
-    });
-    try {
-      const commandId = operator.actions[0]!.commandId;
-      const task = runtime.ledger.taskDispatchForCommand(commandId)!;
-      inbox.socket.send(
-        JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
-      );
-      await answerTo(inbox, "cancel");
-      await until(() => operator.actions.some((action) => action.kind === "abort"));
-      operatorReply(operator, "final-text", "Only the first half");
-      operatorFinish(operator, "done");
-      await judged.promise;
-      await Bun.sleep(0);
-      operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "refused" });
-      delegateAnother(inbox, session.connectionEpoch, "next");
-      expect((await answerTo(inbox, "next")).type).toBe("command");
-      expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe("completed");
-      expect(operator.actions.some((action) => action.commandId === commandId + ":rest")).toBe(
-        false,
-      );
-    } finally {
-      await close();
-    }
-  });
+  test.each(["before", "after"] as const)(
+    "a partial verdict %s the concurrent Cancel refusal completes the task",
+    async (order) => {
+      const operator = new DeferredAbortOperator();
+      const judging = Promise.withResolvers<void>();
+      const verdict = Promise.withResolvers<"partial">();
+      const { runtime, inbox, session, close } = await voiceTask(operator, {
+        judgeReply: async () => {
+          judging.resolve();
+          return verdict.promise;
+        },
+      });
+      try {
+        const commandId = operator.actions[0]!.commandId;
+        const task = runtime.ledger.taskDispatchForCommand(commandId)!;
+        inbox.socket.send(
+          JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+        );
+        await answerTo(inbox, "cancel");
+        await until(() => operator.actions.some((action) => action.kind === "abort"));
+        operatorReply(operator, "final-text", "Only the first half");
+        operatorFinish(operator, "done");
+        await judging.promise;
+        if (order === "before") {
+          verdict.resolve("partial");
+          await until(
+            () => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed",
+          );
+        }
+        operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "refused" });
+        if (order === "after") {
+          await until(
+            () =>
+              runtime.ledger.database
+                .query<{ state: string }, []>(
+                  "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+                )
+                .get()?.state === "failed",
+          );
+          verdict.resolve("partial");
+        }
+        await until(
+          () =>
+            runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed" ||
+            operator.actions.some((action) => action.commandId === commandId + ":rest"),
+        );
+
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        expect((await answerTo(inbox, "next")).type).toBe("command");
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe("completed");
+        expect(operator.actions.some((action) => action.commandId === commandId + ":rest")).toBe(
+          false,
+        );
+      } finally {
+        await close();
+      }
+    },
+  );
 
   test("a second failure is final", async () => {
     const operator = new FakeOperator();

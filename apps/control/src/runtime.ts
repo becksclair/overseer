@@ -109,6 +109,8 @@ type ActiveTask = TaskDispatch & {
   question?: { requestId: string; questions: OperatorQuestion[] };
   /** The question whose answer the operator already refused once; it is not reopened again. */
   refusedQuestionId?: string;
+  /** These turns ended while Cancel was pending. A delayed verdict must not restart them. */
+  completionsDuringCancel?: Set<string>;
   /** A completion set aside for an addition sent while its reply was judged. */
   heldCompletion?: { base: OperatorEventBase; round: number };
 };
@@ -3025,7 +3027,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.heldCompletion = { base, round };
       return;
     }
-    if (verdict === "partial") {
+    if (verdict === "partial" && !task.completionsDuringCancel?.has(base.eventId)) {
       task.askedForRest = true;
       if (await sendBack(task, "rest", base)) return;
     }
@@ -3129,6 +3131,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
+    const eventId = `t3:${event.eventId}:${event.kind}`;
+    if (event.kind === "completed" && task.cancelledBy)
+      (task.completionsDuringCancel ??= new Set()).add(eventId);
     if (
       slot.state === "sending" &&
       (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
@@ -3142,7 +3147,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (task.state === "indeterminate") return;
-    const eventId = `t3:${event.eventId}:${event.kind}`;
     if (event.kind === "display") {
       for (const source of event.assets)
         if (source.type === "path" && source.generated)
