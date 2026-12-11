@@ -105,8 +105,9 @@ import {
   pendingTaskRequest as projectPendingTaskRequest,
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
+import { ReminderStore } from "./reminders.ts";
 
-const SCHEMA_VERSION = 33;
+const SCHEMA_VERSION = 34;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -808,6 +809,7 @@ export class Ledger {
   readonly #initialSettings: VoiceSettings;
   readonly #personas: PersonaRegistry;
   readonly #androidEnrollment: AndroidEnrollmentLedger;
+  readonly reminders: ReminderStore;
 
   constructor(
     path: string,
@@ -822,6 +824,7 @@ export class Ledger {
     this.#androidEnrollment = new AndroidEnrollmentLedger(this.database, (operation) =>
       this.transaction(operation),
     );
+    this.reminders = new ReminderStore(this.database, (operation) => this.transaction(operation));
     this.configure();
     this.migrate();
     this.assertPersonaRevisions();
@@ -1008,6 +1011,7 @@ export class Ledger {
           PRAGMA user_version = 33;
         `);
       });
+    if (version < 34) this.reminders.migrate();
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
