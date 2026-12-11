@@ -107,6 +107,38 @@ export function validAction(value: RoutineAction): string {
   return json;
 }
 
+export type RoutineRunStatus = {
+  runId: string;
+  dueAt: string;
+  state: RoutineExecutionState;
+  error?: string;
+  settledAt?: string;
+};
+
+/** One run's status, as an operator sees it while deciding whether to resume its routine. */
+export function executionStatus(database: Database, runId: string): RoutineRunStatus | null {
+  const row = database
+    .query<
+      {
+        run_id: string;
+        due_at: number;
+        state: RoutineExecutionState;
+        error: string | null;
+        settled_at: number | null;
+      },
+      [string]
+    >("SELECT run_id, due_at, state, error, settled_at FROM routine_executions WHERE run_id = ?")
+    .get(runId);
+  if (!row) return null;
+  return {
+    runId: row.run_id,
+    dueAt: new Date(row.due_at).toISOString(),
+    state: row.state,
+    ...(row.error === null ? {} : { error: row.error }),
+    ...(row.settled_at === null ? {} : { settledAt: new Date(row.settled_at).toISOString() }),
+  };
+}
+
 export function hasOpenExecution(database: Database, routineId: string): boolean {
   return !!database
     .query(`SELECT 1 FROM routine_executions WHERE routine_id = ? AND state IN ${OPEN_STATES}`)

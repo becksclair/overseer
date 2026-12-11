@@ -2,11 +2,13 @@ import type { Database } from "bun:sqlite";
 import {
   claimExecution,
   hasOpenExecution,
+  executionStatus,
   RoutineRunner,
   validAction,
   type RoutineAction,
   type RoutineExecutor,
   type RoutineRunnerOptions,
+  type RoutineRunStatus,
 } from "./routine-runs.ts";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
@@ -34,6 +36,23 @@ export class ReminderNotFoundError extends Error {}
 export class ReminderConflictError extends Error {}
 /** The request ID created a reminder that was later cancelled; replaying it creates nothing. */
 export class ReminderGoneError extends Error {}
+/** A paused routine's last run has no known outcome yet, so it stays paused. */
+export class RoutineUnresolvedError extends ReminderConflictError {}
+
+/** A routine that runs something, paused by its operator or by a run with an unknown outcome. */
+export type PausedRoutine = {
+  id: string;
+  title: string;
+  cron: string;
+  timezone: string;
+  revision: number;
+  pausedAt: string;
+  /**
+   * The run whose unknown outcome paused it, as that run stands now. Until it settles, the routine
+   * cannot be enabled.
+   */
+  pausedBy: RoutineRunStatus | null;
+};
 
 export type ScheduledReminder = {
   id: string;
@@ -115,10 +134,12 @@ type RoutineRow = {
   paused_at: number | null;
   /** Set for routines that run something; NULL for reminders. */
   action: string | null;
+  /** The run whose unknown outcome paused this routine, until it is enabled again. */
+  paused_by_run: string | null;
 };
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
-  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action`;
+  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action, paused_by_run`;
 
 type ItemRow = {
   run_id: string;
@@ -534,6 +555,61 @@ export class ReminderStore {
           now,
         );
       return { reminder: reminderDefinition(this.#routine(id)!), created: true };
+    });
+  }
+
+  /** Paused routines that run something, with each one's latest run. */
+  pausedRoutines(): PausedRoutine[] {
+    return this.#database
+      .query<RoutineRow, []>(
+        `SELECT ${ROUTINE_COLUMNS} FROM routines
+          WHERE paused_at IS NOT NULL AND action IS NOT NULL
+          ORDER BY paused_at DESC, routine_id ASC`,
+      )
+      .all()
+      .map((row) => ({
+        id: row.routine_id,
+        title: row.title,
+        cron: row.cron!,
+        timezone: row.timezone,
+        revision: row.revision,
+        pausedAt: iso(row.paused_at!),
+        pausedBy:
+          row.paused_by_run === null ? null : executionStatus(this.#database, row.paused_by_run),
+      }));
+  }
+
+  /**
+   * Resumes a paused routine at `revision` from its next slot after now; occurrences that passed
+   * while paused are never run. Refused while its last run's outcome is unknown, since enabling
+   * could then run it a second time.
+   */
+  enableRoutine(
+    id: string,
+    revision: number,
+    now: number,
+  ): { id: string; revision: number; nextDueAt: string } {
+    return this.#transaction(() => {
+      const row = this.#routine(id);
+      if (!row || row.action === null || (row.paused_at === null && row.next_due_at === null))
+        throw new ReminderNotFoundError("No routine with that ID");
+      if (row.revision !== revision)
+        throw new ReminderConflictError(`Routine is at revision ${row.revision}`);
+      if (row.paused_at === null) throw new ReminderConflictError("Routine is not paused");
+      if (hasOpenExecution(this.#database, id))
+        throw new RoutineUnresolvedError(
+          "The routine's last run has no known outcome yet; it stays paused until it settles",
+        );
+      const next = nextSlot(row.cron!, now, row.timezone);
+      if (next === undefined) throw new Error("cron never fires");
+      this.#database
+        .query(
+          `UPDATE routines SET paused_at = NULL, paused_by_run = NULL, next_due_at = ?,
+             revision = revision + 1
+            WHERE routine_id = ?`,
+        )
+        .run(next, id);
+      return { id, revision: row.revision + 1, nextDueAt: iso(next) };
     });
   }
 
@@ -965,6 +1041,16 @@ export class ReminderClock {
 
   acknowledge(id: string): boolean {
     return this.#store.acknowledge(id, this.#now());
+  }
+
+  pausedRoutines(): PausedRoutine[] {
+    return this.#store.pausedRoutines();
+  }
+
+  enableRoutine(id: string, revision: number) {
+    const enabled = this.#store.enableRoutine(id, revision, this.#now());
+    this.#tick(true);
+    return enabled;
   }
 
   list() {

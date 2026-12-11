@@ -1415,10 +1415,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const reminderMatch = /^\/v1\/reminders(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
       const reminderRunMatch = /^\/v1\/reminders\/([a-f0-9-]{36})\/run$/.exec(url.pathname);
       const reminderAckMatch = /^\/v1\/reminder-items\/([a-f0-9-]{36})\/ack$/.exec(url.pathname);
-      if (reminderMatch || reminderRunMatch || reminderAckMatch) {
+      const pausedRoutinesMatch = url.pathname === "/v1/routines/paused";
+      const routineEnableMatch = /^\/v1\/routines\/([a-f0-9-]{36})\/enable$/.exec(url.pathname);
+      if (
+        reminderMatch ||
+        reminderRunMatch ||
+        reminderAckMatch ||
+        pausedRoutinesMatch ||
+        routineEnableMatch
+      ) {
         try {
           if (authenticated.kind === "device" && !handoffs.active(authenticated.deviceId))
             return errorResponse("forbidden", "Active Android device authorization required", 403);
+          if (pausedRoutinesMatch && request.method === "GET")
+            return json({ routines: reminders.pausedRoutines() });
+          if (routineEnableMatch && request.method === "POST") {
+            try {
+              const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+                string,
+                unknown
+              >;
+              if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
+                throw new Error("revision is required");
+              return json({
+                routine: reminders.enableRoutine(routineEnableMatch[1]!, body.revision),
+              });
+            } catch (error) {
+              return reminderFailure(error);
+            }
+          }
           if (reminderAckMatch && request.method === "POST")
             return reminders.acknowledge(reminderAckMatch[1]!)
               ? new Response(null, { status: 204 })
