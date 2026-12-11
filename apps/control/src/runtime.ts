@@ -31,17 +31,18 @@ import type {
   OperatorQuestion,
   OperatorResult,
   OperatorTarget,
-} from "@overseer/t3-operator";
+} from "@overseer/operator-contract";
 import {
+  operatorTargetSchema,
   idleAbortEventId,
-  localMediaLinks,
   modelChoice,
   operatorUnavailableReason,
   OperatorUnavailableError,
-} from "@overseer/t3-operator";
+} from "@overseer/operator-contract";
+import { localMediaLinks } from "@overseer/operator-contract/display";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
@@ -251,6 +252,7 @@ export type OperatorRuntimeOptions = Omit<
 > & {
   ledger?: Ledger;
   operators: OperatorManagerContract;
+  t3Inspector?: T3ThreadWatcherOptions["inspector"];
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
@@ -362,34 +364,37 @@ export type OperatorRuntimeOptions = Omit<
  * may change in T3 or in settings without breaking resume, Reset, or deletion.
  */
 function targetFromBinding(binding: OperatorBinding): OperatorTarget {
-  let options: OperatorModelSelection["options"];
   try {
-    options = JSON.parse(binding.variant) as OperatorModelSelection["options"];
-    if (!Array.isArray(options)) throw new Error("not an option list");
-  } catch {
+    return operatorTargetSchema.parse({
+      projectId: binding.directory,
+      threadId: binding.opencodeSessionId,
+      model: {
+        instanceId: binding.providerId,
+        model: binding.modelId,
+        options: JSON.parse(binding.variant),
+      },
+    });
+  } catch (cause) {
     throw new Error(
-      `Voice session ${binding.voiceSessionId} predates the T3 operator and cannot be resumed`,
+      `Voice session ${binding.voiceSessionId} has an invalid saved operator target`,
+      { cause },
     );
   }
-  return {
-    projectId: binding.directory,
-    threadId: binding.opencodeSessionId,
-    model: { instanceId: binding.providerId, model: binding.modelId, options },
-  };
 }
 
 function bindingFromOperator(
   generation: OperatorGeneration,
   operator: OperatorContract,
 ): OperatorBinding {
+  const target = operatorTargetSchema.parse(operator.target);
   return {
     ...generation,
-    opencodeSessionId: operator.target.threadId,
-    directory: operator.target.projectId,
+    opencodeSessionId: target.threadId,
+    directory: target.projectId,
     agent: "t3",
-    providerId: operator.target.model.instanceId,
-    modelId: operator.target.model.model,
-    variant: JSON.stringify(operator.target.model.options),
+    providerId: target.model.instanceId,
+    modelId: target.model.model,
+    variant: JSON.stringify(target.model.options),
   };
 }
 
@@ -1255,7 +1260,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         operatorModel(settings),
         settings.operator.runtime_mode,
       );
-      const binding = bindingFromOperator(generation, operator);
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
       if (closing) {
@@ -1265,7 +1269,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       let bound: boolean;
       try {
-        bound = ledger.bindOperatorThread(binding);
+        bound = ledger.bindOperatorThread(bindingFromOperator(generation, operator));
       } catch (error) {
         // Shut down meanwhile: the closed ledger recorded nothing, so the thread is nobody's.
         await discard();
@@ -1274,7 +1278,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!bound) {
         // Deleted or Reset meanwhile. Creation is keyed by session and generation, so the
         // thread may be one this generation already recorded.
-        if (ledger.operatorBindingOwner(binding.opencodeSessionId) === undefined) await discard();
+        if (ledger.operatorBindingOwner(operator.target.threadId) === undefined) await discard();
         throw new Error(`Session ${sessionId} changed while its operator thread was created`);
       }
       sessionOperators.set(sessionId, operator);
@@ -2365,7 +2369,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       },
     });
-  const t3Inspector = options.operators.readOnlyInspector?.();
+  const { t3Inspector } = options;
   const t3Watcher =
     options.t3Watcher ??
     (t3Inspector

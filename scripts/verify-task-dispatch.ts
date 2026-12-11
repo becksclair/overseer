@@ -34,7 +34,7 @@ import {
   type OperatorResult,
   type OperatorTarget,
   type OperatorThreadMode,
-} from "../packages/t3-operator/src/index.ts";
+} from "../packages/operator-contract/src/index.ts";
 import { Ledger, type EventDraft, type OperatorBinding } from "../apps/control/src/ledger.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
 

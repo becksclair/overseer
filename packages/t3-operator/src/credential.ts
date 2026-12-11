@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { OperatorBackendError } from "@overseer/operator-contract";
 
 /** An approved T3 Code MCP OAuth client session. Owner-only on disk; never logged. */
 export type T3Credential = {
@@ -15,10 +16,10 @@ export type T3Credential = {
 export const DEFAULT_T3_ORIGIN = "http://127.0.0.1:3773";
 export const defaultT3CredentialPath = () => join(homedir(), ".overseer", "t3-mcp-client.json");
 
-export class T3CredentialError extends Error {
+export class T3CredentialError extends OperatorBackendError {
   readonly reason: "missing" | "invalid" | "expired";
   constructor(message: string, reason: T3CredentialError["reason"]) {
-    super(message);
+    super(message, `credential-${reason}`);
     this.name = "T3CredentialError";
     this.reason = reason;
   }

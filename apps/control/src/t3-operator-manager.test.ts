@@ -13,11 +13,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   OperatorUnavailableError,
-  T3McpClient,
-  ensureLearningSkill,
   type OperatorTarget,
   type OperatorUnavailableReason,
-} from "@overseer/t3-operator";
+} from "@overseer/operator-contract";
+import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
 import { createControlService } from "./service.ts";
 import {
   LazyT3OperatorManager,

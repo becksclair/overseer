@@ -5,16 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { OperatorModelChoice } from "@overseer/protocol";
 import {
   OperatorUnavailableError,
-  T3CredentialError,
-  T3McpClient,
-  T3OperatorManager,
-  defaultT3CredentialPath,
-  ensureLearningSkill,
-  ensureT3OperatorProject,
-  operatorSkillsDirectory,
   operatorUnavailableReason,
-  readT3Credential,
-  t3AccessToken,
   type OperatorAvailability,
   type OperatorContract,
   type OperatorDeletionResult,
@@ -23,6 +14,17 @@ import {
   type OperatorTarget,
   type OperatorThreadMode,
   type ProblemReportLaunch,
+} from "@overseer/operator-contract";
+import {
+  T3CredentialError,
+  T3McpClient,
+  T3OperatorManager,
+  defaultT3CredentialPath,
+  ensureLearningSkill,
+  ensureT3OperatorProject,
+  operatorSkillsDirectory,
+  readT3Credential,
+  t3AccessToken,
   type T3ReadOnlyInspector,
 } from "@overseer/t3-operator";
 

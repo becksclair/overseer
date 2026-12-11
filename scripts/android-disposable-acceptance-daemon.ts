@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createT3OperatorManager } from "../apps/control/src/t3-operator-manager.ts";
-import type { OperatorTarget } from "../packages/t3-operator/src/index.ts";
+import type { OperatorTarget } from "../packages/operator-contract/src/index.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { homedir, tmpdir } from "node:os";

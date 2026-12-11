@@ -24,7 +24,8 @@ import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
-import { OperatorUnavailableError, T3CredentialError, T3McpError } from "@overseer/t3-operator";
+import { OperatorUnavailableError } from "@overseer/operator-contract";
+import { T3CredentialError, T3McpError } from "@overseer/t3-operator";
 import projectPackage from "../../../package.json";
 import {
   canonicalEnrollmentOrigin,
@@ -268,6 +269,7 @@ async function startDaemon(
   });
   const runtime = await createOperatorRuntime({
     operators,
+    t3Inspector: operators.readOnlyInspector(),
     openAiRealtime,
     visionLane,
     judgeReply: createReplyJudge(decisions),

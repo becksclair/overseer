@@ -7,16 +7,22 @@
  *   server error).
  */
 
+import { OperatorBackendError, type OperatorUnavailableReason } from "@overseer/operator-contract";
+
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 export type T3McpFailureKind = "definite" | "ambiguous";
 
-export class T3McpError extends Error {
+export class T3McpError extends OperatorBackendError {
   readonly kind: T3McpFailureKind;
   readonly code: string | undefined;
   constructor(message: string, kind: T3McpFailureKind, code?: string) {
-    super(message);
+    let unavailable: OperatorUnavailableReason | undefined;
+    if (code === "unauthorized") unavailable = "credential-invalid";
+    else if (kind === "ambiguous" || code === "unreachable" || code === "session_expired")
+      unavailable = "unreachable";
+    super(message, unavailable);
     this.name = "T3McpError";
     this.kind = kind;
     this.code = code;

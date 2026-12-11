@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "bun:test";
-import type { ProblemReportLaunch } from "@overseer/t3-operator";
+import type { ProblemReportLaunch } from "@overseer/operator-contract";
 import { PROBLEM_REPORT_SKILL_PATH } from "./problem-reports.ts";
 import { createControlService, Ledger } from "./service.ts";
 import { startBoundSession } from "./test-support.ts";

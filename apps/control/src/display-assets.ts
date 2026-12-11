@@ -8,7 +8,7 @@ import {
   type AttachmentMetadata,
   type DisplayAsset,
 } from "@overseer/protocol";
-import type { OperatorAssetSource } from "@overseer/t3-operator";
+import type { OperatorAssetSource } from "@overseer/operator-contract";
 import palette from "../../../packages/ui/src/theme.css" with { type: "text" };
 import artifactTheme from "./artifact-theme.css" with { type: "text" };
 import type { Ledger } from "./ledger.ts";

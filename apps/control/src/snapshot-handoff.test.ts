@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type {
-  OperatorContract,
-  OperatorManagerContract,
-  T3ReadOnlyInspector,
-} from "@overseer/t3-operator";
+import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { createOperatorRuntime } from "./runtime.ts";
 import { Ledger } from "./ledger.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
@@ -54,7 +51,6 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       discard: async () => {},
       settleWhenIdle: () => {},
       catalog: async () => ({ providers: [] }),
-      readOnlyInspector: () => fakeInspector,
     };
 
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
@@ -63,6 +59,7 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       port: 0,
       ledger,
       operators,
+      t3Inspector: fakeInspector,
       snapshots,
       authenticate: (request) =>
         request.headers.get("authorization") === "Bearer admin-token" ? { kind: "admin" } : false,

@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type {
-  OperatorContract,
-  OperatorManagerContract,
-  T3ReadOnlyInspector,
-} from "@overseer/t3-operator";
+import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
+import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { createOperatorRuntime } from "./runtime.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -26,7 +23,7 @@ function mkOperator(threadId: string): OperatorContract {
   };
 }
 
-function createFakeOperators(inspector?: T3ReadOnlyInspector): OperatorManagerContract {
+function createFakeOperators(): OperatorManagerContract {
   let seq = 0;
   return {
     create: async () => mkOperator(`thread-${++seq}`),
@@ -35,7 +32,6 @@ function createFakeOperators(inspector?: T3ReadOnlyInspector): OperatorManagerCo
     settleWhenIdle: () => {},
     deleteTarget: async (target) => ({ kind: "verified-absent", target }),
     catalog: async () => ({ providers: [] }),
-    ...(inspector ? { readOnlyInspector: () => inspector } : {}),
   };
 }
 
@@ -90,7 +86,8 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
 
     const runtime = await createOperatorRuntime({
       port: 0,
-      operators: createFakeOperators(inspector),
+      operators: createFakeOperators(),
+      t3Inspector: inspector,
       openAiRealtime: {
         createCall: async () => ({ answerSdp: "v=0\r\n", providerSessionId: "live-p3-1" }),
         waitUntilConnected: async () => {},

@@ -12,12 +12,9 @@ import type {
   OperatorResult,
   OperatorThreadMode,
   OperatorTarget,
-} from "@overseer/t3-operator";
-import {
-  OperatorUnavailableError,
-  T3McpError,
-  type OperatorAvailability,
-} from "@overseer/t3-operator";
+} from "@overseer/operator-contract";
+import { OperatorUnavailableError, type OperatorAvailability } from "@overseer/operator-contract";
+import { T3McpError } from "@overseer/t3-operator";
 import {
   loadBundledPersonas,
   OPENAI_LIVE_CALL_RULES,

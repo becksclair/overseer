@@ -3,202 +3,49 @@ import { constants, copyFile, mkdir, realpath, writeFile } from "node:fs/promise
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  OPERATOR_RUNTIME_MODES,
+  type OperatorAction,
+  type OperatorAttachment,
+  type OperatorCatalog,
+  type OperatorContract,
+  type OperatorDeletionResult,
+  type OperatorDisplay,
+  type OperatorEvent,
+  type OperatorManagerContract,
+  type OperatorModelSelection,
+  type OperatorOptionValue,
+  type OperatorQuestion,
+  type OperatorResult,
+  type OperatorTarget,
+  type OperatorThreadMode,
+  type ProblemReportLaunch,
+  idleAbortEventId,
+  modelChoice,
+  operatorUnavailableReason,
+} from "@overseer/operator-contract";
+import { DISPLAY_SUMMARY, spokenRichReply } from "@overseer/operator-contract/display";
+import {
   isOperatorReasoningOption,
   type OperatorModelChoice,
-  type CommandEnvelope,
   coordinatorWorkerReportSchema,
   taskSteerTranscriptTailSchema,
   type OperatorSubagent,
   type CoordinatorWorkerReport,
   type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
-import {
-  DISPLAY_SUMMARY,
-  displayInstructions,
-  readDisplayTool,
-  spokenRichReply,
-  type OperatorDisplay,
-} from "./display.ts";
-import { T3CredentialError } from "./credential.ts";
+import { displayInstructions, readDisplayTool } from "./display.ts";
 import { T3McpClient, T3McpError } from "./mcp-client.ts";
 import {
   findRegisteredProject,
   reportProject,
   reportWorkspaceStrategy,
   savedDefaultModel,
-  type ProblemReportLaunch,
 } from "./problem-report.ts";
+import { readThreadModelSelection } from "./model-selection.ts";
 import { uploadAttachments } from "./upload.ts";
-
-export type { ProblemReportLaunch } from "./problem-report.ts";
 
 export * from "./credential.ts";
 export * from "./mcp-client.ts";
 export * from "./display.ts";
-
-export type OperatorOptionValue = string | number | boolean;
-/** A model on a T3 provider instance, with its model options (for example reasoning effort). */
-export type OperatorModelSelection = {
-  instanceId: string;
-  model: string;
-  options: Array<{ id: string; value: OperatorOptionValue }>;
-};
-
-/** A voice session's operator thread: identity is project and thread; the model is advisory. */
-export type OperatorTarget = {
-  projectId: string;
-  threadId: string;
-  model: OperatorModelSelection;
-};
-
-/** A bounded, integrity-checked attachment accepted by the operator adapter. */
-export type OperatorAttachment = {
-  filename: string;
-  mime: string;
-  dataBase64: string;
-  sha256: string;
-  sizeBytes: number;
-};
-
-export type OperatorAction =
-  | {
-      kind: "prompt";
-      text: string;
-      /** Runtime context from the authenticated Overseer session, independent of the user request. */
-      deviceContext?: string;
-      commandId: string;
-      /** Policy on the task's original receipt, including for steers and retries. */
-      ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
-      transcriptTail?: TaskSteerTranscriptTail;
-      attachments?: OperatorAttachment[];
-      /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
-      delivery?: "queue" | "steer";
-    }
-  | { kind: "abort"; commandId: string; stopThread?: true }
-  | {
-      kind: "permission";
-      requestId: string;
-      reply: "once" | "always" | "reject";
-      commandId: string;
-    }
-  | { kind: "question"; requestId: string; answers: string[][]; commandId: string }
-  | { kind: "coordinator-report"; report: CoordinatorWorkerReport; commandId: string };
-
-export type OperatorQuestion = {
-  header: string;
-  question: string;
-  options: { label: string; description: string }[];
-  multiple?: boolean;
-  custom?: boolean;
-};
-
-export type OperatorResult =
-  | { kind: "accepted"; commandId: string; providerMessageId?: string }
-  | {
-      kind: "rejected";
-      commandId: string;
-      reason: string;
-      /** T3 Code did not answer, so it never received the action. */
-      unavailable?: OperatorUnavailableReason;
-    }
-  | { kind: "indeterminate"; commandId: string; reason: string };
-
-export type OperatorEvent =
-  | ({ kind: "display"; eventId: string; threadId: string } & OperatorDisplay)
-  | {
-      kind: "progress";
-      eventId: string;
-      threadId: string;
-      messageID?: string;
-      text: string;
-      itemId?: string;
-      detail?: { kind: "command" | "diff" | "plan"; text: string };
-      subagent?: OperatorSubagent;
-      /** The run is stopped until someone approves or denies a permission request in T3. */
-      approval?: true;
-    }
-  | {
-      kind: "question";
-      eventId: string;
-      threadId: string;
-      requestId: string;
-      prompt: string;
-      questions: OperatorQuestion[];
-      verbatim: unknown;
-    }
-  | { kind: "completed"; eventId: string; threadId: string; messageID?: string }
-  | { kind: "failed"; eventId: string; threadId: string; message: string; verbatim?: unknown }
-  | { kind: "cancelled"; eventId: string; threadId: string; messageID?: string }
-  | {
-      kind: "assistant-text";
-      eventId: string;
-      threadId: string;
-      messageID: string;
-      text: string;
-      finalized: true;
-      displayed?: true;
-      /** A generic spoken summary depends on at least one of these displays reaching the chat. */
-      displayEventIds?: string[];
-    };
-
-/**
- * Deletion maps to T3 archive. `verified-absent` means the thread is verified archived (or no
- * longer exists); the name is kept for the ledger's recorded deletion states.
- */
-export type OperatorDeletionResult =
-  | { kind: "verified-absent"; target: OperatorTarget }
-  | {
-      kind: "failed";
-      target: OperatorTarget;
-      phase: "pre-delete" | "delete" | "verify";
-      reason: string;
-    }
-  | {
-      kind: "indeterminate";
-      target: OperatorTarget;
-      phase: "delete" | "verify";
-      reason: string;
-    };
-
-export type OperatorCatalog = {
-  providers: Array<{
-    instanceId: string;
-    displayName: string;
-    driverKind?: string;
-    omittedModels?: number;
-    models: Array<{
-      id: string;
-      label: string;
-      favorite?: true;
-      options: Array<{ id: string; values: OperatorOptionValue[]; default?: OperatorOptionValue }>;
-    }>;
-  }>;
-};
-
-export interface OperatorContract {
-  readonly target: OperatorTarget;
-  dispatch(action: OperatorAction): Promise<OperatorResult>;
-  reconcile(commandId: string, action?: OperatorAction): Promise<OperatorResult | undefined>;
-  /**
-   * Live events from subscription onward. With `resume`, used when the daemon recovers an
-   * outstanding task, the latest run is replayed from its first item and always ends in a
-   * terminal event; the caller drops events it already recorded.
-   */
-  events(
-    signal?: AbortSignal,
-    options?: { resume?: boolean },
-  ): Promise<AsyncIterable<OperatorEvent>>;
-}
-
-/** T3 permission mode for an operator thread. Edits-only mode leaves other approvals to T3's UI. */
-export type OperatorRuntimeMode = (typeof OPERATOR_RUNTIME_MODES)[number];
-
-/**
- * Modes a thread can be created in. `approval-required` is for threads Overseer runs on its own
- * (background look-ups); it is not a setting she can choose for the operator.
- */
-export type OperatorThreadMode = OperatorRuntimeMode | "approval-required";
 
 export interface T3ReadOnlyInspector {
   listThreads(input?: { limit?: number; projectId?: string }): Promise<{
@@ -244,70 +91,6 @@ export interface T3ReadOnlyInspector {
     threadId: string,
     requestId: string,
   ): Promise<{ prompt?: string; questions?: Array<{ question?: string }> }>;
-}
-
-export type OperatorUnavailableReason =
-  | "credential-missing"
-  | "credential-expired"
-  | "credential-invalid"
-  | "unreachable";
-
-export type OperatorAvailability =
-  | { status: "connecting" }
-  | { status: "available" }
-  | { status: "unavailable"; reason: OperatorUnavailableReason }
-  /** Connecting failed for a reason other than an outage, such as an unknown project. */
-  | { status: "failed" };
-
-/** The operator could not be reached, so nothing was sent to it. */
-export class OperatorUnavailableError extends Error {
-  readonly reason: OperatorUnavailableReason;
-  constructor(unavailable: OperatorUnavailableReason, options?: ErrorOptions) {
-    super(`The operator is unavailable (${unavailable})`, options);
-    this.name = "OperatorUnavailableError";
-    this.reason = unavailable;
-  }
-}
-
-/**
- * Why T3 Code cannot serve Overseer right now: it is down, or will not accept the credential.
- * Undefined for any other failure.
- */
-export function operatorUnavailableReason(error: unknown): OperatorUnavailableReason | undefined {
-  if (error instanceof OperatorUnavailableError) return error.reason;
-  if (error instanceof T3CredentialError) return `credential-${error.reason}`;
-  if (!(error instanceof T3McpError)) return undefined;
-  if (error.code === "unauthorized") return "credential-invalid";
-  if (
-    error.kind === "ambiguous" ||
-    error.code === "unreachable" ||
-    error.code === "session_expired"
-  )
-    return "unreachable";
-  return undefined;
-}
-
-export interface OperatorManagerContract {
-  create(
-    voiceSessionId: string,
-    threadGeneration: number,
-    model: OperatorModelSelection,
-    runtimeMode: OperatorThreadMode,
-  ): Promise<OperatorContract>;
-  bind(target: OperatorTarget): Promise<OperatorContract>;
-  deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
-  discard(operator: OperatorContract): Promise<void>;
-  /** Best effort: settle the thread in T3 once its work has finished. Never throws. */
-  settleWhenIdle(target: OperatorTarget): void;
-  catalog(search?: string): Promise<OperatorCatalog>;
-  threadModel?(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice>;
-  reportDefaultModel?(): Promise<OperatorModelChoice>;
-  launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
-  readOnlyInspector?(): T3ReadOnlyInspector;
-  /** The last known connection state. Never waits for a connection, though it may start one. */
-  availability?(): OperatorAvailability;
-  /** Asks T3 Code whether it answers now. Rejects with OperatorUnavailableError when it does not. */
-  probe?(): Promise<void>;
 }
 
 const TRANSCRIPT_TAIL_WARNING =
@@ -600,9 +383,6 @@ export type T3OperatorOptions = {
   idlePollMs?: number;
   onError?: (error: unknown) => void;
 };
-
-/** The id of the `cancelled` event an abort of an idle thread delivers in place of a run's end. */
-export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;
 
 export class T3Operator implements OperatorContract {
   readonly target: OperatorTarget;
@@ -1212,13 +992,11 @@ export class T3Operator implements OperatorContract {
       metadata.startedAt = child.createdAt;
       metadata.provider = child.providerInstanceId;
       if (child.model) metadata.model = child.model;
-      const { modelSelection } = await this.#client.call<{
-        modelSelection: OperatorModelSelection;
-      }>("t3_thread_configure", { threadId: child.threadId });
-      const effort = modelSelection.options?.find((option) => isOperatorReasoningOption(option.id));
+      const selection = await readThreadModelSelection(this.#client, child.threadId);
+      const effort = selection.options.find((option) => isOperatorReasoningOption(option.id));
       if (
-        modelSelection.instanceId === child.providerInstanceId &&
-        modelSelection.model === child.model &&
+        selection.instanceId === child.providerInstanceId &&
+        selection.model === child.model &&
         typeof effort?.value === "string" &&
         effort.value
       )
@@ -1297,15 +1075,6 @@ This project hosts Overseer voice-session backend threads. Requests arrive from 
 - When what you find suggests something she might want to do (a message waiting for a reply, a free evening for the dinner she was invited to), say so and offer to draft it.
 - End with the next step when there is a real one: offer the fix for what you found, name what is worth checking next, or ask for the one decision you need. One short sentence, and never a generic offer of more help.
 `;
-
-export function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {
-  const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
-  return {
-    instanceId: selection.instanceId,
-    model: selection.model,
-    ...(effort ? { effort: String(effort.value) } : {}),
-  };
-}
 
 export type T3OperatorManagerOptions = {
   client: T3McpClient;
@@ -1573,21 +1342,14 @@ export class T3OperatorManager implements OperatorManagerContract {
   }
 
   async threadModel(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice> {
-    const read = async () => {
-      const result = await this.#client.call<{ modelSelection: OperatorModelSelection }>(
-        "t3_thread_configure",
-        { threadId },
-      );
-      return result.modelSelection;
-    };
-    let selection = await read();
+    let selection = await readThreadModelSelection(this.#client, threadId);
     if (choice) {
       await this.#client.call("t3_thread_configure", {
         threadId,
         modelSelection: await this.#applyModelChoice(selection, choice),
       });
       try {
-        selection = await read();
+        selection = await readThreadModelSelection(this.#client, threadId);
       } catch (error) {
         // T3 acknowledged the exact selection above. A failed refresh cannot undo that write.
         this.#options.onError?.(error);

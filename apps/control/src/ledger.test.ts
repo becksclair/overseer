@@ -254,6 +254,38 @@ function lateOutcomePresentation(
 }
 
 describe("SQLite ledger", () => {
+  test("validates the recorded operator target before recovering an interrupt", () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      const target = {
+        projectId: "project",
+        threadId: "thread",
+        model: {
+          instanceId: "backend",
+          model: "model",
+          options: [{ id: "effort", value: "high" }],
+        },
+      };
+      ledger.recordInterrupt("task", "cancel", target, true);
+      expect(ledger.unresolvedInterrupts()).toEqual([
+        { taskCommandId: "task", commandId: "cancel", target, stopThread: true },
+      ]);
+
+      expect(() =>
+        ledger.recordInterrupt("task", "bad-cancel", { ...target, threadId: "" }, true),
+      ).toThrow();
+      expect(ledger.unresolvedInterrupts()).toHaveLength(1);
+
+      const malformed = { ...target, model: { ...target.model, options: [{ id: "effort" }] } };
+      ledger.database
+        .query("UPDATE operator_interrupts SET target_json = ? WHERE command_id = ?")
+        .run(JSON.stringify(malformed), "cancel");
+      expect(() => ledger.unresolvedInterrupts()).toThrow();
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("captures an idempotent bounded same-epoch context snapshot", () => {
     const ledger = new Ledger(":memory:");
     const epoch = startBoundSession(

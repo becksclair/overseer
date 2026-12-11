@@ -3,13 +3,12 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
+import { T3McpClient, T3OperatorManager } from "./index.ts";
 import {
-  T3McpClient,
-  T3OperatorManager,
   type OperatorAction,
   type OperatorEvent,
   type OperatorTarget,
-} from "./index.ts";
+} from "@overseer/operator-contract";
 
 type Item = {
   position: number;
@@ -436,6 +435,27 @@ describe("T3OperatorManager", () => {
       const last = t3.calls.at(-1)!.args;
       expect(last.message).toBe("A small report");
       expect(last.modelSelection).toBeUndefined();
+
+      await writeFile(
+        join(settings, "settings.json"),
+        JSON.stringify({ defaultModelSelection: { ...MODEL, options: null } }),
+      );
+      t3.override("t3_project_list", list, list);
+      t3.override("t3_thread_launch", () => receipt);
+      expect(await manager.reportDefaultModel()).toEqual({
+        instanceId: MODEL.instanceId,
+        model: MODEL.model,
+      });
+      await manager.launchProblemReport({
+        ...request,
+        requestId: "null-options",
+        images: [],
+        message: "Report",
+      });
+      expect(t3.calls.at(-1)!.args.modelSelection).toEqual({
+        ...MODEL,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
     } finally {
       if (previousProject === undefined) delete process.env.OVERSEER_PROJECT_DIR;
       else process.env.OVERSEER_PROJECT_DIR = previousProject;
@@ -452,6 +472,21 @@ describe("T3OperatorManager", () => {
       manager.bind({ ...target, model: { ...MODEL, model: "other" } }),
     ).resolves.toBeDefined();
     await expect(manager.bind({ ...target, projectId: "elsewhere" })).rejects.toThrow("different");
+  });
+
+  test("reads a thread model with default options and rejects malformed wire data", async () => {
+    const t3 = setup();
+    const manager = t3.manager();
+    const model = { instanceId: MODEL.instanceId, model: MODEL.model };
+    t3.override(
+      "t3_thread_configure",
+      () => ({ modelSelection: model }),
+      () => ({ modelSelection: { ...model, options: null } }),
+      () => ({ modelSelection: { ...model, options: [{ id: "effort" }] } }),
+    );
+    expect(await manager.threadModel("thread-1")).toEqual(model);
+    expect(await manager.threadModel("thread-1")).toEqual(model);
+    await expect(manager.threadModel("thread-1")).rejects.toThrow();
   });
 
   test("deletion archives and verifies", async () => {

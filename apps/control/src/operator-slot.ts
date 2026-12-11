@@ -1,4 +1,4 @@
-import type { OperatorResult } from "@overseer/t3-operator";
+import type { OperatorResult } from "@overseer/operator-contract";
 
 /**
  * Who holds the operator, and what may still reach its thread.

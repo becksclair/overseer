@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { open, mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { OperatorAssetSource } from "@overseer/t3-operator";
+import type { OperatorAssetSource } from "@overseer/operator-contract";
 import {
   localDisplayAssetRoots,
   importDisplayAsset,
