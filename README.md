@@ -135,6 +135,8 @@ Optional environment overrides:
 | `OVERSEER_T3_WORKSPACE`  | `~/.overseer/operator`                                   |
 | `OVERSEER_T3_PROJECT_ID` | resolved from the workspace root, created if missing     |
 
+The daemon and the T3 adapter share the dispatch, event, display, and recovery types in `@overseer/operator-contract`. The adapter implements those contracts and owns T3 transport and thread inspection.
+
 Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](docs/spikes/t3-operator-2026-11-25.md).
 
 ## Voice configuration

@@ -6,7 +6,7 @@ import {
   type ProblemReportRequest,
   type ProblemReportResult,
 } from "@overseer/protocol";
-import type { OperatorManagerContract } from "@overseer/t3-operator";
+import type { OperatorManagerContract } from "@overseer/operator-contract";
 import { mediaMime, safeFilename } from "./display-assets.ts";
 import type { Ledger } from "./ledger.ts";
 

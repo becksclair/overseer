@@ -36,6 +36,7 @@
     "apps/control": {
       "name": "@overseer/control",
       "dependencies": {
+        "@overseer/operator-contract": "workspace:*",
         "@overseer/personas": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@overseer/provider-gemini": "workspace:*",
@@ -77,6 +78,16 @@
         "zod": "4.6.7",
       },
     },
+    "packages/operator-contract": {
+      "name": "@overseer/operator-contract",
+      "dependencies": {
+        "@overseer/protocol": "workspace:*",
+        "mdast-util-from-markdown": "2.1.0",
+        "mdast-util-gfm-table": "2.0.1",
+        "micromark-extension-gfm-table": "2.1.2",
+        "zod": "4.6.7",
+      },
+    },
     "packages/personas": {
       "name": "@overseer/personas",
     },
@@ -108,10 +119,8 @@
     "packages/t3-operator": {
       "name": "@overseer/t3-operator",
       "dependencies": {
+        "@overseer/operator-contract": "workspace:*",
         "@overseer/protocol": "workspace:*",
-        "mdast-util-from-markdown": "2.1.0",
-        "mdast-util-gfm-table": "2.0.1",
-        "micromark-extension-gfm-table": "2.1.2",
       },
     },
     "packages/ui": {
@@ -204,6 +213,8 @@
     "@overseer/desktop": ["@overseer/desktop@workspace:apps/desktop"],
 
     "@overseer/opencode-operator": ["@overseer/opencode-operator@workspace:packages/opencode-operator"],
+
+    "@overseer/operator-contract": ["@overseer/operator-contract@workspace:packages/operator-contract"],
 
     "@overseer/personas": ["@overseer/personas@workspace:packages/personas"],
 

@@ -21,7 +21,7 @@ import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
-import type { OperatorAvailability } from "@overseer/t3-operator";
+import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
@@ -660,7 +660,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
         const operator = options.operatorAvailability?.();
-        return json({ ok: true, ...(operator ? { operator } : {}) });
+        return json({
+          ok: true,
+          ...(operator ? { operator: operatorAvailabilitySchema.parse(operator) } : {}),
+        });
       }
       if (url.pathname === "/v1/android/enroll" && request.method === "POST") {
         if (!options.exchangeAndroidEnrollment)

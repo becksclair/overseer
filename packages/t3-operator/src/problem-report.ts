@@ -3,22 +3,16 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { OperatorModelChoice } from "@overseer/protocol";
-import type { OperatorModelSelection } from "./index.ts";
+import {
+  operatorModelSelectionSchema,
+  type OperatorModelSelection,
+} from "@overseer/operator-contract";
 import type { T3McpClient } from "./mcp-client.ts";
-
-export type ProblemReportLaunch = {
-  requestId: string;
-  title: string;
-  message: string;
-  choice?: OperatorModelChoice;
-  images: Array<{ name: string; mime: string; dataBase64: string }>;
-};
 
 type Project = {
   id: string;
   workspaceRoot: string;
-  defaultModelSelection?: OperatorModelSelection | null;
+  defaultModelSelection?: unknown;
 };
 
 const exec = promisify(execFile);
@@ -58,7 +52,8 @@ export async function reportProject(client: T3McpClient) {
 export async function savedDefaultModel(
   project: Project,
 ): Promise<OperatorModelSelection | undefined> {
-  if (project.defaultModelSelection) return project.defaultModelSelection;
+  if (project.defaultModelSelection != null)
+    return operatorModelSelectionSchema.parse(project.defaultModelSelection);
   // Project reads return null when a new thread inherits the local T3 environment setting.
   const settingsFile = join(
     process.env.T3CODE_HOME ?? join(homedir(), ".t3"),
@@ -72,7 +67,8 @@ export async function savedDefaultModel(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  return JSON.parse(raw).defaultModelSelection ?? undefined;
+  const selection = JSON.parse(raw).defaultModelSelection;
+  return selection == null ? undefined : operatorModelSelectionSchema.parse(selection);
 }
 
 export async function reportWorkspaceStrategy(directory: string) {

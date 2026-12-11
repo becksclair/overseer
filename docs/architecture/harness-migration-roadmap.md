@@ -88,14 +88,14 @@ flowchart LR
 
 ### Deliverables
 
-1. **Set up Cloud CI (`.github/workflows/ci.yml`):** Stand up GitHub Actions CI pinned to Bun `1.4.5` running on every PR and push to `main`—with Java available for the verifier’s checksum-pinned TLC jar, executing `bun run check` (`format:check`, `lint`, `typecheck`, tests), `bun run verify:task-dispatch`, and a macOS compiled-binary (`bun build --compile`) offline-startup smoke job so every stage of the migration is continuously verified in the cloud.
-2. **Extract `@overseer/operator-contract`:** Move neutral operator interfaces (`OperatorContract`, `OperatorManagerContract`, `OperatorAction`, `OperatorEvent`, `OperatorTarget`, `OperatorAssetSource`, display types) out of `@overseer/t3-operator`, backed by Zod schemas where boundaries cross processes or configs. Keep `@overseer/t3-operator` strictly as the T3 adapter implementation.
+1. **Set up Cloud CI (`.github/workflows/ci.yml`):** Stand up GitHub Actions CI pinned to Bun `1.4.5` running on every PR and push to `main`—with Java available for the verifier’s checksum-pinned TLC jar, executing `bun run check` (`format:check`, `lint`, `typecheck`, tests), `bun run verify:task-dispatch`, and a Linux compiled-binary (`bun build --compile`) offline-startup smoke test so every stage of the migration is continuously verified in the cloud.
+2. **Operator contract (implemented):** `@overseer/operator-contract` defines the operator and manager interfaces, actions, results, events, display assets, and backend targets. Zod validates persisted targets, model selections from T3, and the availability state served by `/health`. T3 implements the interfaces in `@overseer/t3-operator`. Its read-only thread inspector is wired separately for the watch service.
 3. **Eliminate the T3 boot gate:** Refactor `apps/control/src/main.ts` and `apps/control/src/t3-operator-manager.ts` so `overseerd` starts cleanly when T3 Code is offline or its 30-day token is expired/missing. Surface T3 availability as a structured health/capability state and connect lazily on demand. Offer to queue coding requests while T3 is offline. Only dispatch on reconnect if the user accepted the offer.
 4. **Align repository documentation:** Keep `README.md` and `docs/architecture/` synchronized with the accepted ADRs.
 
 ### Exit Gate (Proof Bar)
 
-- GitHub Actions CI (`.github/workflows/ci.yml`) is green on PR and `main`, including the macOS compiled-binary offline-startup smoke test.
+- GitHub Actions CI (`.github/workflows/ci.yml`) is green on PR and `main`, including the Linux compiled-binary offline-startup smoke test.
 - Stop T3 Code (or remove/expire `~/.overseer/t3-mcp-client.json`), start `overseerd` in both dev and compiled-binary modes, and verify `/health`, control WebSocket, and voice startup succeed with T3 reported unavailable.
 - Restore T3 Code without restarting `overseerd` and verify a delegated task connects lazily and completes.
 - Repeat recovery with an existing active or settling task. When T3 returns, reconcile the original handoff and verify the worker received the task at most once.

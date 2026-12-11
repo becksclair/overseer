@@ -1,0 +1,123 @@
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTable } from "micromark-extension-gfm-table";
+
+export const DISPLAY_SUMMARY = "The result is in the chat.";
+
+export interface LocalMediaLink {
+  start: number;
+  end: number;
+  path: string;
+  label: string;
+  image: boolean;
+}
+
+const mediaExtension =
+  /\.(?:png|jpe?g|webp|gif|avif|wav|mp3|ogg|oga|flac|m4a|mp4|m4v|webm|weba|ogv|mov)$/i;
+
+type MarkdownNode = ReturnType<typeof fromMarkdown>["children"][number];
+
+function nodeText(node: MarkdownNode): string {
+  if ("value" in node) return node.value;
+  if ("alt" in node) return node.alt ?? "";
+  return "children" in node ? node.children.map(nodeText).join("") : "";
+}
+
+// Positions belong to the original Markdown; literals inside code fences and inline code are untouched.
+function documentMediaLinks(tree: ReturnType<typeof fromMarkdown>): LocalMediaLink[] {
+  const definitions = new Map<string, string>();
+  const links: Array<
+    Extract<MarkdownNode, { type: "link" | "image" | "linkReference" | "imageReference" }>
+  > = [];
+  const visit = (node: MarkdownNode) => {
+    if (node.type === "definition" && !definitions.has(node.identifier))
+      definitions.set(node.identifier, node.url);
+    else if (
+      node.type === "image" ||
+      node.type === "imageReference" ||
+      node.type === "link" ||
+      node.type === "linkReference"
+    ) {
+      // A linked thumbnail uses its image destination, even when the enclosing link goes elsewhere.
+      if (
+        "children" in node &&
+        node.children.some((child) => child.type === "image" || child.type === "imageReference")
+      )
+        node.children.forEach(visit);
+      else links.push(node);
+    } else if ("children" in node) node.children.forEach(visit);
+  };
+  tree.children.forEach(visit);
+  return links.flatMap((node) => {
+    const url = "url" in node ? node.url : definitions.get(node.identifier);
+    if (!url) return [];
+    let path: string;
+    try {
+      if (/^file:\/\//i.test(url)) path = fileURLToPath(url);
+      else if (/^[a-z][a-z\d+.-]*:|^\/\//i.test(url)) return [];
+      else path = decodeURIComponent(url);
+    } catch {
+      return [];
+    }
+    if (!mediaExtension.test(path)) return [];
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined) return [];
+    return [
+      {
+        start,
+        end,
+        path,
+        label: nodeText(node) || basename(path),
+        image: node.type.startsWith("image"),
+      },
+    ];
+  });
+}
+
+export function localMediaLinks(text: string): LocalMediaLink[] {
+  return text.includes("[") ? documentMediaLinks(fromMarkdown(text)) : [];
+}
+
+/** A final containing visual content still has a separate, readable spoken result. */
+export function spokenRichReply(text: string): string | undefined {
+  if (!text.includes("[") && !/^\s*(?:`{3,}|~{3,}|\$\$)|\|/m.test(text)) return;
+  const document = fromMarkdown(text, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  });
+  const paragraphs: string[] = [];
+  const media = new Set(documentMediaLinks(document).map((link) => link.start));
+  let rich = media.size > 0;
+  type Block = (typeof document.children)[number];
+  function spoken(node: Block): string {
+    // A paragraph starts at its first link's offset, so only the link itself is omitted.
+    if (
+      ((node.type === "link" || node.type === "linkReference") &&
+        media.has(node.position?.start.offset ?? -1)) ||
+      node.type === "code" ||
+      node.type === "table" ||
+      node.type === "image" ||
+      node.type === "imageReference" ||
+      (node.type === "link" && mediaExtension.test(node.url))
+    ) {
+      rich = true;
+      return "";
+    }
+    if (node.type === "definition") return "";
+    if (node.type === "text" && /^\s*\$\$[\s\S]*\$\$\s*$/.test(node.value)) {
+      rich = true;
+      return "";
+    }
+    if ("children" in node) return node.children.map(spoken).join("");
+    return "value" in node ? node.value : "";
+  }
+  for (const node of document.children) {
+    const paragraph = spoken(node).trim();
+    if (paragraph) paragraphs.push(paragraph);
+  }
+  if (!rich) return;
+  return paragraphs.join("\n\n") || DISPLAY_SUMMARY;
+}

@@ -33,6 +33,7 @@ const operators = await createT3OperatorManager({
 });
 const runtime = await createOperatorRuntime({
   operators,
+  t3Inspector: operators.readOnlyInspector(),
   hostname: "127.0.0.1",
   port: 0,
   onError: (error) => errors.push(error instanceof Error ? error.message : String(error)),

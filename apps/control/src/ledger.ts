@@ -1,4 +1,4 @@
-import type { OperatorTarget } from "@overseer/t3-operator";
+import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -2139,7 +2139,12 @@ export class Ledger {
       .query(
         "INSERT INTO operator_interrupts (task_command_id, command_id, target_json, stop_thread) VALUES (?, ?, ?, ?)",
       )
-      .run(taskCommandId, commandId, JSON.stringify(target), Number(stopThread));
+      .run(
+        taskCommandId,
+        commandId,
+        JSON.stringify(operatorTargetSchema.parse(target)),
+        Number(stopThread),
+      );
   }
 
   unresolvedInterrupts() {
@@ -2152,7 +2157,7 @@ export class Ledger {
       .map((row) => ({
         commandId: row.command_id,
         taskCommandId: row.task_command_id,
-        target: JSON.parse(row.target_json) as OperatorTarget,
+        target: operatorTargetSchema.parse(JSON.parse(row.target_json)),
         stopThread: Boolean(row.stop_thread),
       }));
   }

@@ -1,0 +1,272 @@
+import { z } from "zod";
+import {
+  isOperatorReasoningOption,
+  type CommandEnvelope,
+  type CoordinatorWorkerReport,
+  type OperatorModelChoice,
+  type OperatorSettings,
+  type OperatorSubagent,
+  type TaskSteerTranscriptTail,
+} from "@overseer/protocol";
+
+/** Backends can omit options when a model uses its defaults. */
+export const operatorModelSelectionSchema = z.object({
+  instanceId: z.string().min(1),
+  model: z.string().min(1),
+  options: z
+    .array(
+      z.object({ id: z.string().min(1), value: z.union([z.string(), z.number(), z.boolean()]) }),
+    )
+    .default([]),
+});
+export type OperatorModelSelection = z.infer<typeof operatorModelSelectionSchema>;
+export type OperatorOptionValue = OperatorModelSelection["options"][number]["value"];
+
+/** Backend project and thread identify the target. Its model selection is advisory. */
+export const operatorTargetSchema = z.strictObject({
+  projectId: z.string().min(1),
+  threadId: z.string().min(1),
+  model: operatorModelSelectionSchema,
+});
+export type OperatorTarget = z.infer<typeof operatorTargetSchema>;
+
+export type OperatorAssetSource =
+  | { type: "t3-attachment"; id: string; title: string; mime: "text/html"; height?: number }
+  | { type: "path"; path: string; title: string; generated?: true }
+  | { type: "bytes"; mime: string; base64: string; title: string };
+
+export interface OperatorDisplay {
+  text: string;
+  assets: OperatorAssetSource[];
+}
+
+/** A bounded, integrity-checked attachment accepted by the operator adapter. */
+export type OperatorAttachment = {
+  filename: string;
+  mime: string;
+  dataBase64: string;
+  sha256: string;
+  sizeBytes: number;
+};
+
+export type OperatorAction =
+  | {
+      kind: "prompt";
+      text: string;
+      /** Runtime context from the authenticated Overseer session, independent of the user request. */
+      deviceContext?: string;
+      commandId: string;
+      /** Policy on the task's original receipt, including for steers and retries. */
+      ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
+      transcriptTail?: TaskSteerTranscriptTail;
+      attachments?: OperatorAttachment[];
+      /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
+      delivery?: "queue" | "steer";
+    }
+  | { kind: "abort"; commandId: string; stopThread?: true }
+  | {
+      kind: "permission";
+      requestId: string;
+      reply: "once" | "always" | "reject";
+      commandId: string;
+    }
+  | { kind: "question"; requestId: string; answers: string[][]; commandId: string }
+  | { kind: "coordinator-report"; report: CoordinatorWorkerReport; commandId: string };
+
+export type OperatorQuestion = {
+  header: string;
+  question: string;
+  options: { label: string; description: string }[];
+  multiple?: boolean;
+  custom?: boolean;
+};
+
+export type OperatorResult =
+  | { kind: "accepted"; commandId: string; providerMessageId?: string }
+  | {
+      kind: "rejected";
+      commandId: string;
+      reason: string;
+      /** The backend could not receive this action. */
+      unavailable?: OperatorUnavailableReason;
+    }
+  | { kind: "indeterminate"; commandId: string; reason: string };
+
+export type OperatorEvent =
+  | ({ kind: "display"; eventId: string; threadId: string } & OperatorDisplay)
+  | {
+      kind: "progress";
+      eventId: string;
+      threadId: string;
+      messageID?: string;
+      text: string;
+      itemId?: string;
+      detail?: { kind: "command" | "diff" | "plan"; text: string };
+      subagent?: OperatorSubagent;
+      /** The run is stopped until someone approves or denies a permission request in the backend. */
+      approval?: true;
+    }
+  | {
+      kind: "question";
+      eventId: string;
+      threadId: string;
+      requestId: string;
+      prompt: string;
+      questions: OperatorQuestion[];
+      verbatim: unknown;
+    }
+  | { kind: "completed"; eventId: string; threadId: string; messageID?: string }
+  | { kind: "failed"; eventId: string; threadId: string; message: string; verbatim?: unknown }
+  | { kind: "cancelled"; eventId: string; threadId: string; messageID?: string }
+  | {
+      kind: "assistant-text";
+      eventId: string;
+      threadId: string;
+      messageID: string;
+      text: string;
+      finalized: true;
+      displayed?: true;
+      /** A generic spoken summary depends on at least one of these displays reaching the chat. */
+      displayEventIds?: string[];
+    };
+
+/**
+ * A verified-absent target has been deleted or archived by the backend.
+ */
+export type OperatorDeletionResult =
+  | { kind: "verified-absent"; target: OperatorTarget }
+  | {
+      kind: "failed";
+      target: OperatorTarget;
+      phase: "pre-delete" | "delete" | "verify";
+      reason: string;
+    }
+  | {
+      kind: "indeterminate";
+      target: OperatorTarget;
+      phase: "delete" | "verify";
+      reason: string;
+    };
+
+export type OperatorCatalog = {
+  providers: Array<{
+    instanceId: string;
+    displayName: string;
+    driverKind?: string;
+    omittedModels?: number;
+    models: Array<{
+      id: string;
+      label: string;
+      favorite?: true;
+      options: Array<{ id: string; values: OperatorOptionValue[]; default?: OperatorOptionValue }>;
+    }>;
+  }>;
+};
+
+export interface OperatorContract {
+  readonly target: OperatorTarget;
+  dispatch(action: OperatorAction): Promise<OperatorResult>;
+  /** Without an action, read only the receipt. Supplying the action may repeat the send. */
+  reconcile(commandId: string, action?: OperatorAction): Promise<OperatorResult | undefined>;
+  /**
+   * Live events from subscription onward. With `resume`, used when the daemon recovers an
+   * outstanding task, the latest run is replayed from its first item and always ends in a
+   * terminal event; the caller drops events it already recorded.
+   */
+  events(
+    signal?: AbortSignal,
+    options?: { resume?: boolean },
+  ): Promise<AsyncIterable<OperatorEvent>>;
+}
+
+/** Permission mode configured for a foreground operator thread. */
+export type OperatorRuntimeMode = OperatorSettings["runtime_mode"];
+
+/**
+ * Modes a thread can be created in. `approval-required` is for threads Overseer runs on its own
+ * (background look-ups); it is not a setting she can choose for the operator.
+ */
+export type OperatorThreadMode = OperatorRuntimeMode | "approval-required";
+
+export const operatorUnavailableReasonSchema = z.enum([
+  "credential-missing",
+  "credential-expired",
+  "credential-invalid",
+  "unreachable",
+]);
+export type OperatorUnavailableReason = z.infer<typeof operatorUnavailableReasonSchema>;
+
+export const operatorAvailabilitySchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("connecting") }),
+  z.strictObject({ status: z.literal("available") }),
+  z.strictObject({ status: z.literal("unavailable"), reason: operatorUnavailableReasonSchema }),
+  z.strictObject({ status: z.literal("failed") }),
+]);
+export type OperatorAvailability = z.infer<typeof operatorAvailabilitySchema>;
+
+/** Adapters classify connection failures while retaining their original error details. */
+export class OperatorBackendError extends Error {
+  constructor(
+    message: string,
+    readonly unavailableReason?: OperatorUnavailableReason,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
+}
+
+export function operatorUnavailableReason(error: unknown): OperatorUnavailableReason | undefined {
+  return error instanceof OperatorBackendError ? error.unavailableReason : undefined;
+}
+
+/** The operator could not be reached, so nothing was sent to it. */
+export class OperatorUnavailableError extends OperatorBackendError {
+  readonly reason: OperatorUnavailableReason;
+  constructor(unavailable: OperatorUnavailableReason, options?: ErrorOptions) {
+    super(`The operator is unavailable (${unavailable})`, unavailable, options);
+    this.name = "OperatorUnavailableError";
+    this.reason = unavailable;
+  }
+}
+
+export type ProblemReportLaunch = {
+  requestId: string;
+  title: string;
+  message: string;
+  choice?: OperatorModelChoice;
+  images: Array<{ name: string; mime: string; dataBase64: string }>;
+};
+
+export interface OperatorManagerContract {
+  create(
+    voiceSessionId: string,
+    threadGeneration: number,
+    model: OperatorModelSelection,
+    runtimeMode: OperatorThreadMode,
+  ): Promise<OperatorContract>;
+  bind(target: OperatorTarget): Promise<OperatorContract>;
+  deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
+  discard(operator: OperatorContract): Promise<void>;
+  /** Best effort: settle the backend thread once its work has finished. Never throws. */
+  settleWhenIdle(target: OperatorTarget): void;
+  catalog(search?: string): Promise<OperatorCatalog>;
+  threadModel?(threadId: string, choice?: OperatorModelChoice): Promise<OperatorModelChoice>;
+  reportDefaultModel?(): Promise<OperatorModelChoice>;
+  launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
+  /** The last known connection state. Never waits for a connection, though it may start one. */
+  availability?(): OperatorAvailability;
+  /** Checks whether the backend answers now. Rejects with OperatorUnavailableError when it does not. */
+  probe?(): Promise<void>;
+}
+
+export function modelChoice(selection: OperatorModelSelection): OperatorModelChoice {
+  const effort = selection.options?.find((option) => isOperatorReasoningOption(option.id));
+  return {
+    instanceId: selection.instanceId,
+    model: selection.model,
+    ...(effort ? { effort: String(effort.value) } : {}),
+  };
+}
+
+/** Identifies the terminal event for an interrupt that found its target already idle. */
+export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;

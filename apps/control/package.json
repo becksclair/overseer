@@ -12,6 +12,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@overseer/operator-contract": "workspace:*",
     "@overseer/personas": "workspace:*",
     "@overseer/protocol": "workspace:*",
     "@overseer/provider-gemini": "workspace:*",
