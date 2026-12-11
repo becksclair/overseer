@@ -42,7 +42,7 @@ import {
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { QUIET_PREP_SYSTEM_PROMPT } from "./quiet-prep.ts";
+import { QUIET_PREP_BACKGROUND_LEAD, QUIET_PREP_SYSTEM_PROMPT } from "./quiet-prep.ts";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import {
   fakeCodexToken,
@@ -11990,9 +11990,10 @@ class OfflineManager extends FakeOperatorManager {
   /** Holds the runtime's shutdown open at the operators, before it closes the quiet lanes. */
   readonly closeGate = Promise.withResolvers<void>();
   #holdClose = false;
+  online = false;
 
   availability(): OperatorAvailability {
-    return { status: "unavailable", reason: "unreachable" };
+    return this.online ? { status: "available" } : { status: "unavailable", reason: "unreachable" };
   }
 
   holdClose() {
@@ -12137,6 +12138,24 @@ describe("the opt-in quietPrep child", () => {
       await Bun.sleep(50);
       expect(call.fixture.requests[1]!.userTexts).toHaveLength(1);
       expect(call.openAiRealtime.backgrounds).toHaveLength(1);
+
+      // A delegation carries the quote as reported speech from the call, not as found facts.
+      call.manager.online = true;
+      await call.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegate-after-prep",
+        name: "delegate_to_operator",
+        instruction: "Book the dinner",
+      });
+      const operator = [...call.manager.operators.values()][0]!;
+      await until(() => operator.actions.some((action) => action.kind === "prompt"));
+      const delegated = operator.actions.find((action) => action.kind === "prompt");
+      if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(delegated.text).toContain(
+        `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Inma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
+      );
+      expect(delegated.text).not.toContain("use them as facts");
     } finally {
       await call.close();
     }
