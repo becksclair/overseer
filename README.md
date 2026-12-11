@@ -440,6 +440,24 @@ per checkout. Set `OVERSEER_CONTROL_URL` to override the local route or
 
 For an existing Mac LaunchAgent, follow the [one-time switch to app ownership](docs/vesper-updates.md#switch-an-existing-mac-to-the-bundled-daemon).
 
+### Listing portable plugins
+
+Run `bun run apps/control/src/main.ts plugins list` from the checkout, or pass `plugins list`
+to the bundled `overseerd`. It prints a JSON catalog of plugin metadata, skill and command
+paths, opt-in rule paths, hook events, and declared stdio and Streamable HTTP MCP servers.
+The command runs offline before daemon startup and needs no credentials.
+
+The default roots are `~/.agents/plugins` then `~/.overseer/plugins`. Repeat
+`--root DIRECTORY` to replace that list in the order given. Each root and its immediate
+child directories are checked. The first valid plugin with a given name wins. Within a
+directory, `plugin.json` (Agent Plugins 1.0), `.cursor-plugin/plugin.json`, and
+`.codex-plugin/plugin.json` are checked in that order. An invalid higher-priority manifest
+produces a diagnostic and skips that directory. Agent Plugins use `mcp.json`.
+Cursor and Codex-compatible default discovery checks `mcp.json` before `.mcp.json`.
+Cursor component declarations override defaults, and skill, command, and rule paths can use globs.
+Codex declarations supplement defaults and may include multiple hook sources.
+Plugin content stays inert, and marketplace and vendor app configuration are ignored.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:

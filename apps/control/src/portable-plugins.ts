@@ -1,0 +1,435 @@
+import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  agentManifest,
+  agentMcpConfig,
+  compatibleManifest,
+  configObject,
+  hookEvents,
+  manifestPaths,
+  mcpTransport,
+  skillMetadata,
+  type PluginFormat,
+  type PluginManifest,
+} from "./portable-plugins-schema.ts";
+
+type Diagnostic = { path: string; message: string };
+type Report = (path: string, message: string) => void;
+
+function within(root: string, path: string): boolean {
+  const local = relative(root, path);
+  return local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local);
+}
+
+function missing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function packageRelative(path: string) {
+  return !isAbsolute(path) && !path.includes("\\") && !path.split("/").includes("..");
+}
+
+// Resolve only package-relative sources. A symlink can point to another file inside the package.
+async function componentPath(
+  root: string,
+  path: string,
+  kind: "file" | "directory" | "either",
+  report: Report,
+  required = false,
+) {
+  if (!packageRelative(path)) {
+    report(root, "Ignored a component path that is not package-relative.");
+    return;
+  }
+  const absolute = join(root, path);
+  try {
+    const target = await realpath(absolute);
+    if (!within(root, target)) {
+      report(absolute, "Ignored a path outside the plugin directory.");
+      return;
+    }
+    const info = await stat(target);
+    if (kind !== "directory" && info.isFile()) return { target, directory: false };
+    if (kind !== "file" && info.isDirectory()) return { target, directory: true };
+    report(absolute, `Expected a regular ${kind === "either" ? "file or directory" : kind}.`);
+  } catch (error) {
+    if (required || !missing(error)) report(absolute, "Could not read the component path.");
+  }
+}
+
+async function json(path: string, report: Report): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    // Parser errors can contain config values. Report the source without echoing its contents.
+    report(path, "Could not read valid JSON.");
+  }
+}
+
+async function cursorPaths(root: string, source: string, report: Report) {
+  const parts = source.split("/");
+  const firstWildcard = parts.findIndex((part) => /[*?[{]/.test(part));
+  if (firstWildcard < 0) return [source];
+  if (!packageRelative(source)) {
+    report(root, "Ignored a component path that is not package-relative.");
+    return [];
+  }
+
+  const base = parts.slice(0, firstWildcard).join("/") || ".";
+  const location = await componentPath(root, base, "directory", report, true);
+  if (!location) return [];
+  try {
+    const rest = parts.slice(firstWildcard);
+    const matcher = new Bun.Glob(rest.join("/"));
+    // Enumerate inside the resolved base. Manifest globs only match the resulting paths.
+    const scan = new Bun.Glob(rest.length === 1 ? "*" : "**/*");
+    const paths = await Array.fromAsync(
+      scan.scan({ cwd: location.target, onlyFiles: false, followSymlinks: false, dot: true }),
+    );
+    return paths
+      .toSorted()
+      .filter((path) => matcher.match(path))
+      .map((path) => join(base, path));
+  } catch {
+    report(location.target, "Could not scan components.");
+    return [];
+  }
+}
+
+async function markdownPaths(
+  root: string,
+  declared: string | string[] | undefined,
+  fallback: string,
+  pattern: string,
+  report: Report,
+  format: PluginFormat,
+) {
+  const files = new Map<string, string>();
+  const sources = [
+    ...arrayOf(declared),
+    ...(declared === undefined || format === "codex" ? [fallback] : []),
+  ];
+  const glob = new Bun.Glob(pattern);
+  const isSkill = fallback === "skills";
+  for (const declaration of sources) {
+    const candidates =
+      format === "cursor" ? await cursorPaths(root, declaration, report) : [declaration];
+    for (const source of candidates) {
+      const isDefault = source === fallback;
+      const location = await componentPath(
+        root,
+        source,
+        isDefault ? "directory" : "either",
+        report,
+        !isDefault,
+      );
+      if (!location) continue;
+      if (!location.directory) {
+        if (isSkill ? basename(source) === "SKILL.md" : glob.match(basename(source)))
+          files.set(join(source), location.target);
+        else report(location.target, "Ignored an unsupported component file.");
+        continue;
+      }
+      try {
+        const paths = await Array.fromAsync(glob.scan({ cwd: location.target }));
+        if (!isDefault && isSkill) paths.push("SKILL.md");
+        for (const path of paths.toSorted()) {
+          const local = join(source, path);
+          const file = await componentPath(root, local, "file", report, false);
+          if (file) files.set(local, file.target);
+        }
+      } catch {
+        report(location.target, "Could not scan components.");
+      }
+    }
+  }
+  return files;
+}
+
+async function skills(
+  root: string,
+  declared: PluginManifest["skills"],
+  report: Report,
+  format: PluginFormat,
+) {
+  const entries = [];
+  for (const [path, file] of await markdownPaths(
+    root,
+    declared,
+    "skills",
+    "*/SKILL.md",
+    report,
+    format,
+  )) {
+    try {
+      const data = skillMetadata.parse(await skillFrontmatter(file));
+      if (data.name !== basename(dirname(path)))
+        throw new Error("Skill name must match its directory.");
+      entries.push({ name: data.name, path });
+    } catch {
+      report(file, "Invalid SKILL.md frontmatter or skill name.");
+    }
+  }
+  return entries;
+}
+
+async function skillFrontmatter(path: string) {
+  await using file = await open(path);
+  const lines: string[] = [];
+  let started = false;
+  for await (const line of file.readLines({ highWaterMark: 4096, autoClose: false })) {
+    if (started) {
+      if (/^---[ \t]*$/.test(line)) return Bun.YAML.parse(lines.join("\n"));
+      lines.push(line);
+    } else {
+      if (!/^\uFEFF?---[ \t]*$/.test(line)) return;
+      started = true;
+    }
+  }
+}
+
+function arrayOf<T>(value: T | T[] | undefined): T[] {
+  return value === undefined ? [] : Array.isArray(value) ? value : [value];
+}
+
+async function* configSources(
+  root: string,
+  declared: PluginManifest["mcpServers"],
+  defaults: string[],
+  manifestPath: string,
+  report: Report,
+  supplement: boolean,
+) {
+  const sources = [...arrayOf(declared)];
+  if (declared === undefined || supplement) {
+    for (const path of defaults) {
+      // A present primary config owns the slot even when malformed.
+      if (!(await hasEntry(join(root, path), report))) continue;
+      sources.push(path);
+      break;
+    }
+  }
+  const files = new Set<string>();
+  for (const source of sources) {
+    if (typeof source !== "string") {
+      yield { path: manifestPath, value: source };
+      continue;
+    }
+    const file = await componentPath(root, source, "file", report, true);
+    if (!file || files.has(file.target)) continue;
+    files.add(file.target);
+    const value = await json(file.target, report);
+    if (value !== undefined) yield { path: file.target, value };
+  }
+}
+
+async function mcpServers(
+  root: string,
+  format: PluginFormat,
+  manifest: PluginManifest,
+  manifestPath: string,
+  report: Report,
+) {
+  const agent = format === "agent";
+  const entries = new Map<string, NonNullable<ReturnType<typeof mcpTransport>>>();
+  for await (const config of configSources(
+    root,
+    manifest.mcpServers,
+    agent ? ["mcp.json"] : ["mcp.json", ".mcp.json"],
+    manifestPath,
+    report,
+    format === "codex",
+  )) {
+    const data = mcpServerEntries(config.value, agent);
+    if (!data) {
+      report(config.path, "Invalid MCP configuration.");
+      continue;
+    }
+    for (const name of Object.keys(data).toSorted()) {
+      const transport = mcpTransport(data[name], agent);
+      if (!transport || !name.trim())
+        report(config.path, `Ignored invalid or unsupported MCP server "${name}".`);
+      else if (entries.has(name)) report(config.path, `Ignored duplicate MCP server "${name}".`);
+      else entries.set(name, transport);
+    }
+  }
+  return Array.from(entries, ([name, transport]) => ({ name, transport }));
+}
+
+function mcpServerEntries(value: unknown, agent: boolean) {
+  if (agent) return agentMcpConfig.safeParse(value).data?.mcpServers;
+  const object = configObject.safeParse(value).data;
+  return (
+    object &&
+    (Object.hasOwn(object, "mcpServers") ? configObject.safeParse(object.mcpServers).data : object)
+  );
+}
+
+async function hooks(
+  root: string,
+  manifest: PluginManifest,
+  manifestPath: string,
+  report: Report,
+  supplement: boolean,
+) {
+  const entries = new Set<string>();
+  for await (const config of configSources(
+    root,
+    manifest.hooks,
+    ["hooks/hooks.json", "hooks.json"],
+    manifestPath,
+    report,
+    supplement,
+  )) {
+    const object = configObject.safeParse(config.value);
+    const events = object.success && hookEvents.safeParse(object.data.hooks ?? object.data);
+    if (events && events.success) {
+      for (const event of Object.keys(events.data)) entries.add(event);
+    } else {
+      report(config.path, "Invalid hook catalog.");
+    }
+  }
+  return [...entries].toSorted();
+}
+
+async function hasEntry(path: string, report: Report): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (missing(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    report(path, "Could not inspect the path.");
+    return true;
+  }
+}
+
+const formats = Object.keys(manifestPaths) as PluginFormat[];
+
+async function pluginManifest(root: string, report: Report) {
+  for (const format of formats) {
+    const path = manifestPaths[format];
+    if (!(await hasEntry(join(root, path), report))) continue;
+    const location = await componentPath(root, path, "file", report, true);
+    if (!location) return;
+    const file = location.target;
+    const raw = await json(file, report);
+    if (raw === undefined) return;
+    const schema = format === "agent" ? agentManifest : compatibleManifest;
+    const result = schema.safeParse(raw);
+    if (!result.success) {
+      const fields = result.error.issues.map((issue) => issue.path.join(".") || "manifest");
+      report(file, `Invalid ${format} manifest fields: ${[...new Set(fields)].join(", ")}.`);
+      return;
+    }
+
+    const manifest: PluginManifest = result.data;
+    const extras = Object.keys(raw as object).filter((key) => !Object.hasOwn(schema.shape, key));
+    for (const key of extras.toSorted())
+      report(file, `Ignored unsupported manifest field "${key}".`);
+    const extensions = configObject.safeParse(manifest.extensions);
+    if (extensions.success) {
+      for (const name of Object.keys(extensions.data).toSorted())
+        report(file, `Ignored client extension "${name}".`);
+    } else if (manifest.extensions !== undefined) {
+      report(file, 'Ignored invalid "extensions" field.');
+    }
+    if (await hasEntry(join(root, ".app.json"), report))
+      report(join(root, ".app.json"), "Ignored vendor app configuration.");
+    return { format, manifest, file };
+  }
+}
+
+async function listComponents(
+  root: string,
+  format: PluginFormat,
+  manifest: PluginManifest,
+  file: string,
+  report: Report,
+) {
+  const supplement = format === "codex";
+  return {
+    skills: await skills(root, manifest.skills, report, format),
+    commands: [
+      ...(
+        await markdownPaths(
+          root,
+          manifest.commands,
+          "commands",
+          "**/*.{md,mdc,markdown,txt}",
+          report,
+          format,
+        )
+      ).keys(),
+    ],
+    rules: [
+      ...(
+        await markdownPaths(root, manifest.rules, "rules", "**/*.{md,mdc,markdown}", report, format)
+      ).keys(),
+    ],
+    hooks: await hooks(root, manifest, file, report, supplement),
+    mcpServers: await mcpServers(root, format, manifest, file, report),
+  };
+}
+
+export async function discoverPortablePlugins(configuredRoots?: readonly string[]) {
+  const roots = (
+    configuredRoots ?? [
+      join(homedir(), ".agents", "plugins"),
+      join(homedir(), ".overseer", "plugins"),
+    ]
+  ).map((root) => resolve(root));
+  const diagnostics: Diagnostic[] = [];
+  const report: Report = (path, message) => diagnostics.push({ path, message });
+  const plugins = [];
+  const directories = new Set<string>();
+  const names = new Map<string, string>();
+
+  for (const root of roots) {
+    let directory: string;
+    let children: string[];
+    try {
+      directory = await realpath(root);
+      children = await Array.fromAsync(
+        new Bun.Glob("*").scan({ cwd: directory, onlyFiles: false }),
+      );
+    } catch (error) {
+      if (configuredRoots || !missing(error))
+        report(root, "Could not scan the configured plugin root.");
+      continue;
+    }
+    for (const entry of ["", ...children.toSorted()]) {
+      const pluginRoot = entry ? join(directory, entry) : directory;
+      if (directories.has(pluginRoot)) continue;
+      try {
+        // Only explicitly configured roots may point at a directory through a symlink.
+        if (entry && !(await lstat(pluginRoot)).isDirectory()) continue;
+      } catch {
+        report(pluginRoot, "Could not inspect the plugin directory.");
+        continue;
+      }
+      directories.add(pluginRoot);
+      const selected = await pluginManifest(pluginRoot, report);
+      if (!selected) continue;
+      const { format, manifest, file } = selected;
+      const { name, version, description } = manifest;
+      const first = names.get(name);
+      if (first) {
+        report(file, `Ignored duplicate plugin "${name}". First found at ${first}.`);
+        continue;
+      }
+      names.set(name, file);
+      const components = await listComponents(pluginRoot, format, manifest, file, report);
+      plugins.push({
+        name,
+        version,
+        description,
+        format,
+        root: pluginRoot,
+        manifest: relative(pluginRoot, file),
+        components,
+      });
+    }
+  }
+  return { roots, plugins, diagnostics };
+}

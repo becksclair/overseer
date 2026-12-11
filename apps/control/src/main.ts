@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { parseEnv } from "node:util";
+import { parseArgs, parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
@@ -60,6 +60,28 @@ export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--version") {
     console.log(`overseerd ${projectPackage.version}`);
+    return;
+  }
+  if (args[0] === "plugins") {
+    const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
+    if (args[1] !== "list") throw new StartupError(usage);
+    if (args.length === 3 && args[2] === "--help") {
+      console.log(usage);
+      return;
+    }
+    let roots: string[] | undefined;
+    try {
+      const { values } = parseArgs({
+        args: args.slice(2),
+        options: { root: { type: "string", multiple: true } },
+      });
+      roots = values.root;
+      if (roots?.some((root) => !root.trim())) throw new Error(usage);
+    } catch {
+      throw new StartupError(usage);
+    }
+    const { discoverPortablePlugins } = await import("./portable-plugins.ts");
+    console.log(JSON.stringify(await discoverPortablePlugins(roots), null, 2));
     return;
   }
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
