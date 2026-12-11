@@ -1,7 +1,7 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
-import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import { Ledger, SessionAuthorizationError, type EventDraft, type TaskDispatch } from "./ledger.ts";
 import type {
   CommandEnvelope,
   ClientDeliveryEnqueue,
@@ -28,10 +28,15 @@ import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
-import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
+import {
+  operatorAvailabilitySchema,
+  type OperatorAvailability,
+  type OperatorToolBinding,
+} from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import {
+  daemonToolScopeKey,
   isDaemonApprovalId,
   type DaemonToolOwner,
   type DaemonToolScope,
@@ -569,21 +574,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ownerId: target.socket.data.clientId,
     };
   }
-  function daemonToolScope(
+  function daemonToolScopeForDispatch(
     sessionId: string,
+    task: Pick<DaemonToolScope, "taskId" | "dispatchId">,
     confirmingSocket?: ServerWebSocket<SocketData>,
   ): DaemonToolScope | undefined {
     const owner = daemonToolOwner(sessionId, confirmingSocket);
     if (!owner) return;
-    const task = options.activeToolDispatch?.(sessionId);
     const generation = ledger.operatorGeneration(sessionId);
-    if (!task || !generation) return;
+    if (!generation) return;
     return {
       ...owner,
-      ...task,
+      taskId: task.taskId,
+      dispatchId: task.dispatchId,
       threadGeneration: generation.threadGeneration,
       contextEpoch: generation.contextEpoch,
     };
+  }
+  function daemonToolScope(
+    sessionId: string,
+    confirmingSocket?: ServerWebSocket<SocketData>,
+  ): DaemonToolScope | undefined {
+    const task = options.activeToolDispatch?.(sessionId);
+    return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
   function sendActionApproval(socket: ServerWebSocket<SocketData>): void {
     const { sessionId, epoch, actionApprovalCards } = socket.data;
@@ -607,6 +620,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // A notification failure cannot overturn the proposal or receipt.
       }
     }
+  }
+  function bindDaemonTools(
+    sessionId: string,
+    dispatchId: string,
+    trigger: DaemonToolTrigger,
+    expectedScope?: DaemonToolScope,
+  ) {
+    const binding = daemonTools.bind(
+      trigger,
+      () => {
+        const scope = daemonToolScope(sessionId);
+        return scope?.dispatchId === dispatchId ? scope : undefined;
+      },
+      expectedScope,
+    );
+    return {
+      tools: binding.tools,
+      invoke(name: string, args: unknown) {
+        const result = binding.invoke(name, args);
+        if (name === "remove_watch_rule") {
+          const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+          if (socket) sendActionApproval(socket);
+        }
+        return result;
+      },
+    };
   }
   function conversationDeviceContext(sessionId: string): string {
     const owner = latestSessionOwner(ledger.database, sessionId);
@@ -2384,19 +2423,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
     watchRules,
     bookmarks,
     bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
-      const binding = daemonTools.bind(trigger, () => {
-        const scope = daemonToolScope(sessionId);
-        return scope?.dispatchId === dispatchId ? scope : undefined;
-      });
+      return bindDaemonTools(sessionId, dispatchId, trigger);
+    },
+    bindOperatorTools(
+      task: Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "connectionEpoch">,
+      trigger: DaemonToolTrigger,
+      admissionRecorded: Promise<void>,
+      isCurrentTask: () => boolean,
+    ): OperatorToolBinding | undefined {
+      const { sessionId, taskId, commandId, connectionEpoch } = task;
+      const dispatch = { taskId, dispatchId: commandId };
+      const expected = daemonToolScopeForDispatch(sessionId, dispatch);
+      if (!expected || expected.connectionEpoch !== connectionEpoch) return;
+      const scopeKey = daemonToolScopeKey(expected);
+      const binding = bindDaemonTools(sessionId, commandId, trigger, expected);
+      const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       return {
         tools: binding.tools,
-        invoke(name: string, args: unknown) {
-          const result = binding.invoke(name, args);
-          if (name === "remove_watch_rule") {
-            const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-            if (socket) sendActionApproval(socket);
-          }
-          return result;
+        async invoke(name, args, { signal }) {
+          if (signal?.aborted || !isCurrentTask()) return denied;
+          const beforeAdmission = daemonToolScopeForDispatch(sessionId, dispatch);
+          if (!beforeAdmission || daemonToolScopeKey(beforeAdmission) !== scopeKey) return denied;
+          await admissionRecorded;
+          if (signal?.aborted || !isCurrentTask()) return denied;
+          return binding.invoke(name, args);
         },
       };
     },

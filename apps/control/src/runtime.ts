@@ -1525,7 +1525,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /** `promptText` replaces the instruction in what the operator is sent, not in the task. */
-  const dispatchPending = async (pending: TaskDispatch, promptText?: string) => {
+  const dispatchPending = async (
+    pending: TaskDispatch,
+    {
+      promptText,
+      authenticatedForeground,
+    }: { promptText?: string; authenticatedForeground?: boolean } = {},
+  ) => {
     const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     slot.claim(claimed);
@@ -1553,6 +1559,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     }
     let answered: (() => void) | undefined;
+    const admission = authenticatedForeground ? Promise.withResolvers<void>() : undefined;
     try {
       if (operator) {
         if (!canStillSend(claimed, operator))
@@ -1567,7 +1574,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             promptText,
           );
           try {
-            result = await operator.dispatch(action);
+            const tools =
+              admission &&
+              service.bindOperatorTools(
+                claimed,
+                attachments!.length ? "read-only" : "user",
+                admission.promise,
+                () => !closing && slot.task === claimed && !claimed.cancelledBy,
+              );
+            result = tools
+              ? await operator.dispatch(action, { tools })
+              : await operator.dispatch(action);
           } catch {
             result = {
               kind: "indeterminate",
@@ -1581,6 +1598,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (isActive(claimed)) recordDispatch(claimed, result, unavailable);
     } finally {
       // The answer is recorded, so a Cancel that waited on it sees what T3 did with the prompt.
+      admission?.resolve();
       answered?.();
     }
   };
@@ -2506,6 +2524,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       watchRules,
       bookmarks,
       activeToolDispatch(sessionId) {
+        if (closing) return;
         const task = slot.task;
         if (task?.state !== "active" || task.cancelledBy || task.sessionId !== sessionId) return;
         const saved = ledger.taskDispatchForCommand(task.commandId);
@@ -2868,7 +2887,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (command.type === "TaskSteer") {
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
-          await dispatchPending(pending);
+          await dispatchPending(pending, { authenticatedForeground: true });
           return;
         }
         const action = controlAction(command);
@@ -4141,7 +4160,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
     // The background goes only to the operator: the task stays her words, which the turn and
     // reply judges and the task title read.
-    await dispatchPending(pending, withBackground(call.voiceSessionId, call.instruction));
+    await dispatchPending(pending, {
+      promptText: withBackground(call.voiceSessionId, call.instruction),
+    });
   };
 
   return {

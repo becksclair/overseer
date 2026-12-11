@@ -6,11 +6,13 @@ import type {
   OperatorAction,
   OperatorCatalog,
   OperatorContract,
+  OperatorDispatchContext,
   OperatorEvent,
   OperatorManagerContract,
   OperatorModelSelection,
   OperatorResult,
   OperatorThreadMode,
+  OperatorToolBinding,
   OperatorTarget,
 } from "@overseer/operator-contract";
 import { OperatorUnavailableError, type OperatorAvailability } from "@overseer/operator-contract";
@@ -7679,6 +7681,112 @@ function cancelTask(connectionEpoch: number) {
     payload: { reason: "Stop" },
   };
 }
+
+test("the first operator tool call waits for its own foreground admission", async () => {
+  const firstAdmission = Promise.withResolvers<void>();
+  const nextAdmission = Promise.withResolvers<void>();
+  const firstBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
+  const nextBinding = Promise.withResolvers<OperatorToolBinding | undefined>();
+  let firstResult: Promise<unknown> | undefined;
+  let firstSettled = false;
+  class CallingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "first-tool-task") {
+        firstResult = context?.tools?.invoke("list_watch_rules", {}, { toolCallId: "first-call" });
+        void firstResult?.then(() => (firstSettled = true));
+        firstBinding.resolve(context?.tools);
+        await firstAdmission.promise;
+      } else if (action.commandId === "next-tool-task") {
+        nextBinding.resolve(context?.tools);
+        await nextAdmission.promise;
+      }
+      return super.dispatch(action);
+    }
+  }
+  const operator = new CallingOperator();
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(operator),
+    authenticate: () => true,
+  });
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const original = await Inbox.open(url, { "x-client-id": "first-tool-owner" });
+  const replacement = await Inbox.open(url, { "x-client-id": "next-tool-owner" });
+  const sessionId = "foreground-tools";
+  const session = { sessionId, provider: "openai", owner: "desktop" };
+  const toolCall = { toolCallId: "provider-call" };
+  try {
+    const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+    original.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await original.type("session");
+    const first = taskCommand(sessionId, connectionEpoch, "first-tool-task");
+    original.socket.send(JSON.stringify(first));
+    await original.type("command");
+    const old = await firstBinding.promise;
+    if (!old || !firstResult) throw new Error("Foreground tool binding was not supplied");
+    expect(old.tools.map(({ name }) => name)).toContain("list_watch_rules");
+    expect(runtime.ledger.taskDispatchForCommand(first.commandId)?.state).toBe("dispatching");
+    expect(firstSettled).toBe(false);
+
+    firstAdmission.resolve();
+    expect(await firstResult).toEqual({ kind: "result", rules: [rule] });
+    expect(runtime.ledger.taskDispatchForCommand(first.commandId)?.state).toBe("active");
+    expect(await old.invoke("list_watch_rules", { toolCallId: "forged" }, toolCall)).toMatchObject({
+      kind: "denied",
+    });
+
+    replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
+    const resumed = await replacement.type("session");
+    expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
+    expect(await old.invoke("list_watch_rules", {}, toolCall)).toMatchObject({ kind: "denied" });
+    operator.emit({
+      kind: "assistant-text",
+      eventId: "first-tool-reply",
+      threadId: operator.target.threadId,
+      messageID: "final",
+      text: "Done.",
+      finalized: true,
+    });
+    operator.emit({
+      kind: "completed",
+      eventId: "first-tool-complete",
+      threadId: operator.target.threadId,
+    });
+    await until(
+      () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
+    );
+
+    const next = {
+      ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
+      taskId: "task-2",
+    };
+    replacement.socket.send(JSON.stringify(next));
+    await replacement.type("command");
+    const current = await nextBinding.promise;
+    if (!current) throw new Error("Replacement owner did not receive a tool binding");
+    expect(await old.invoke("remove_watch_rule", { ruleId: rule.id }, toolCall)).toMatchObject({
+      kind: "denied",
+    });
+    expect(runtime.ledger.taskDispatchForCommand(next.commandId)?.state).toBe("dispatching");
+    nextAdmission.resolve();
+    expect(await current.invoke("list_watch_rules", {}, toolCall)).toEqual({
+      kind: "result",
+      rules: [rule],
+    });
+
+    replacement.socket.send(JSON.stringify(next));
+    expect(await replacement.type("command")).toMatchObject({ duplicate: true });
+    expect(operator.actions.map(({ commandId }) => commandId)).toEqual([
+      first.commandId,
+      next.commandId,
+    ]);
+  } finally {
+    firstAdmission.resolve();
+    nextAdmission.resolve();
+    original.socket.close();
+    replacement.socket.close();
+    await runtime.close();
+  }
+});
 
 test.each(["desktop", "android"] as const)(
   "authenticated %s watch approval cards never dispatch as T3 permissions",
