@@ -411,36 +411,46 @@ describe("routine runs", () => {
     expect(ledger.reminders.unacknowledged()).toEqual([]);
   });
 
-  test("a start that answers after a peer marked it indeterminate keeps its ref", async () => {
-    const path = await ledgerPath();
-    const first = new Ledger(path);
-    const second = new Ledger(path);
-    cleanups.push(() => {
-      first.close();
-      second.close();
-    });
-    learning(first);
-    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
-    const { promise: answer, resolve } = Promise.withResolvers<void>();
-    const executor = new FixtureExecutor();
-    executor.gate = answer;
-    runner(first, executor).drain();
-    // A second daemon boots while the first is still waiting on the executor.
-    const peer = new FixtureExecutor();
-    const recovering = runner(second, peer);
-    recovering.recover();
-    await settle();
-    expect(recovering.executions()).toMatchObject([{ state: "indeterminate" }]);
-    resolve();
-    await settle();
-    const runId = executor.starts[0]!.runId;
-    expect(recovering.executions()).toMatchObject([
-      { runId, state: "running", ref: `ref-${runId}` },
-    ]);
-    expect(peer.starts).toEqual([]);
-    // The pause and its one item stay until the user acts.
-    expect(second.reminders.unacknowledged()).toHaveLength(1);
-  });
+  test.each([
+    ["unknown", "running", `ref-`],
+    ["running", "running", `ref-`],
+    ["completed", "completed", undefined],
+  ] as const)(
+    "a start that answers after a peer's recovery found its receipt %s keeps its ref and outcome",
+    async (receipt, settledBeforeFinish, refPrefix) => {
+      const path = await ledgerPath();
+      const first = new Ledger(path);
+      const second = new Ledger(path);
+      cleanups.push(() => {
+        first.close();
+        second.close();
+      });
+      learning(first);
+      first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+      const { promise: answer, resolve } = Promise.withResolvers<void>();
+      const executor = new FixtureExecutor();
+      executor.gate = answer;
+      runner(first, executor).drain();
+      const runId = executor.starts[0]!.runId;
+      // A second daemon boots while the first is still waiting on the executor.
+      const peer = new FixtureExecutor();
+      if (receipt !== "unknown") peer.receipts.set(runId, { status: receipt });
+      const recovering = runner(second, peer);
+      recovering.recover();
+      await settle();
+      resolve();
+      await settle();
+      const [run] = recovering.executions();
+      expect(run).toMatchObject({ runId, state: settledBeforeFinish });
+      expect(run!.ref).toBe(refPrefix && `${refPrefix}${runId}`);
+      executor.finish(runId);
+      await settle();
+      expect(recovering.executions()).toMatchObject([{ runId, state: "completed" }]);
+      expect(peer.starts).toEqual([]);
+      // The pause and its one item stay until the user acts.
+      expect(second.reminders.unacknowledged()).toHaveLength(1);
+    },
+  );
 
   test("the reminder API cannot see or change a routine", () => {
     const ledger = new Ledger(":memory:");

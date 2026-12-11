@@ -286,10 +286,13 @@ export class RoutineRunner {
       return;
     }
     if (this.#closed) return;
+    // A peer's recovery may already have marked this run indeterminate, or recorded it running
+    // from a receipt without knowing its ref. A settled outcome that won the race stands.
     const running = this.#database
       .query(
         `UPDATE routine_executions SET state = 'running', ref = ?
-          WHERE run_id = ? AND state IN ('starting', 'indeterminate')`,
+          WHERE run_id = ? AND (state IN ('starting', 'indeterminate')
+            OR (state = 'running' AND ref IS NULL))`,
       )
       .run(started.ref, row.run_id).changes;
     if (!running) return;
