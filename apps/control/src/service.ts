@@ -2477,7 +2477,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             JSON.stringify({
               type: "error",
               ...(commandId ? { commandId } : {}),
-              error: { code: "invalid_message", message: safeMessage(error) },
+              // Contention, not the client's fault. The wire message promises no recovery: a
+              // command recovers by its receipt lookup, a partly opened session by resuming.
+              error: busy(error)
+                ? { code: "unavailable", message: "The ledger is busy" }
+                : { code: "invalid_message", message: safeMessage(error) },
             }),
           );
         }
