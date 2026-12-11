@@ -1645,3 +1645,117 @@ describe("routine runs", () => {
     expect(() => brainRunReceipt([{ kind: "admission", payload: "{" }])).toThrow();
   });
 });
+
+describe("ephemeral children", () => {
+  const CHILD_PROMPT = "You quote facts from an excerpt.";
+
+  test("a child has its own prompt and no tools, and is never bound, resumed or reused", async () => {
+    const { fixture, manager } = await setup();
+    const child = await manager.createEphemeral("c-1", MODEL, CHILD_PROMPT);
+    expect(manager.createEphemeral("c-1", MODEL, CHILD_PROMPT)).rejects.toThrow("already exists");
+    expect(manager.createEphemeral("a/b", MODEL, CHILD_PROMPT)).rejects.toThrow("Invalid");
+    expect(manager.bind(child.target)).rejects.toThrow("not bindable");
+
+    // Tools are refused before admission, even an empty binding, and nothing is sent.
+    const withTools = await child.dispatch(
+      { kind: "prompt", text: "hi", commandId: "t1" },
+      { tools: { tools: [], invoke: async () => null } },
+    );
+    expect(withTools).toMatchObject({
+      kind: "rejected",
+      reason: "this brain thread takes no tools",
+    });
+    expect(fixture.requests).toHaveLength(0);
+
+    const events = await subscribe(child);
+    expect((await child.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).kind).toBe(
+      "accepted",
+    );
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: hi"]);
+    expect(fixture.requests).toHaveLength(1);
+    expect(fixture.requests[0]!.tools).toEqual([]);
+    expect(fixture.requests[0]!.instructions.join("\n")).toContain(CHILD_PROMPT);
+    expect(fixture.requests[0]!.instructions.join("\n")).not.toContain("You are a test brain.");
+
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+    await manager.discard(child);
+    expect(cleaned).toHaveLength(1);
+    // Discarded, the same id can open a fresh child; nothing of the old one carries over.
+    const again = await manager.createEphemeral("c-1", MODEL, CHILD_PROMPT);
+    const replay = await subscribe(again);
+    await again.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
+    await untilTerminal(replay);
+    expect(fixture.requests[1]!.userTexts).toEqual(["second"]);
+  });
+
+  test("closing the manager aborts a running child and releases it", async () => {
+    const { fixture, manager } = await setup();
+    fixture.pace(200);
+    const child = await manager.createEphemeral("c-run", MODEL, CHILD_PROMPT);
+    const events = await subscribe(child);
+    const started = fixture.nextRequest();
+    await child.dispatch({ kind: "prompt", text: "slow", commandId: "c1" });
+    await started;
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+    await manager.close();
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    // The setup's foreground thread and the child.
+    expect(cleaned).toHaveLength(2);
+    expect(manager.createEphemeral("c-new", MODEL, CHILD_PROMPT)).rejects.toThrow("closed");
+  });
+
+  test("the foreground and a child refresh an expiring credential once, through one store", async () => {
+    const fixture = startCodexSseFixture();
+    const credentialsFile = await fixtureCredentials();
+    const expiring = JSON.parse(await Bun.file(credentialsFile).text());
+    // Inside Pi's five-minute refresh window.
+    expiring["openai-codex"].expires = Date.now() + 60_000;
+    await writeFile(credentialsFile, JSON.stringify(expiring));
+    const rotated = fakeCodexToken("rotated");
+    const refreshes: string[] = [];
+    const realFetch = globalThis.fetch;
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.endsWith("/oauth/token")) return realFetch(input, init);
+      refreshes.push(new URLSearchParams(String(init?.body)).get("refresh_token") ?? "");
+      // Slow enough that both turns are waiting on the same refresh.
+      await Bun.sleep(50);
+      return Response.json({
+        access_token: rotated,
+        refresh_token: `fixture-refresh-${refreshes.length + 1}`,
+        expires_in: 3600,
+      });
+    }) as typeof fetch);
+    const manager = new BrainOperatorManager({
+      credentialsFile,
+      systemPrompt: "You are a test brain.",
+      baseUrl: fixture.baseUrl,
+    });
+    cleanup.push(
+      () => spy.mockRestore(),
+      () => void manager.close(),
+      () => fixture.stop(),
+    );
+    const foreground = await manager.create("voice-1", 1, MODEL, "full-access");
+    const child = await manager.createEphemeral("c-auth", MODEL, CHILD_PROMPT);
+    const foregroundEvents = await subscribe(foreground);
+    const childEvents = await subscribe(child);
+    const results = await Promise.all([
+      foreground.dispatch({ kind: "prompt", text: "foreground", commandId: "f1" }),
+      child.dispatch({ kind: "prompt", text: "child", commandId: "c1" }),
+    ]);
+    expect(results.map((result) => result.kind)).toEqual(["accepted", "accepted"]);
+    await Promise.all([untilTerminal(foregroundEvents), untilTerminal(childEvents)]);
+
+    // One refresh, with the stored token; both turns carried the rotated access token.
+    expect(refreshes).toEqual(["fixture-refresh"]);
+    expect(fixture.requests.map((request) => request.authorization)).toEqual([
+      `Bearer ${rotated}`,
+      `Bearer ${rotated}`,
+    ]);
+    const stored = JSON.parse(await Bun.file(credentialsFile).text())["openai-codex"];
+    expect(stored).toMatchObject({ access: rotated, refresh: "fixture-refresh-2" });
+  });
+});

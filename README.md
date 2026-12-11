@@ -191,6 +191,27 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
+### Quiet-prep subagent (opt-in)
+
+By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. Setting `OVERSEER_SUBAGENTS_CONFIG` to a TOML file replaces that one check with a `quietPrep` subagent on the brain:
+
+```toml
+version = 1
+
+[tandems.quiet-fast]
+provider = "openai-codex"
+model = "gpt-6.1-terra"
+effort = "low"
+description = "Picks quotes from the conversation"
+
+[subagents.quietPrep]
+tandem = "quiet-fast"
+```
+
+- **What changes.** Opting in sends the most recent 4,000 characters of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
+- **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`) and never sees the operator's transcript, persona or tools. Without that credential the check is skipped; it never falls back to T3. Nothing about the child is stored.
+- **Strict.** The only supported provider is `openai-codex`, with one static tandem for `quietPrep`. The model must be one the brain offers, and the effort one that model takes. An unknown key, subagent type or fallback stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
+
 ## Voice configuration
 
 OpenAI voice runs on the GPT-Live API with `gpt-live-1.1`, a full-duplex model that listens while it speaks and decides turn-taking itself. The client carries the audio over WebRTC; `overseerd` creates the Live session, attaches to it server-side, and does everything else there:
