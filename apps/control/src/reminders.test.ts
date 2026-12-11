@@ -81,26 +81,20 @@ describe("one-shot reminders", () => {
       first.close();
       second.close();
     });
-    first.reminders.create({ title: "Stand up", dueAt: new Date(T0 + 1000).toISOString() }, T0);
-    // The second daemon read the same due time before the first one committed its claim.
-    second.database
-      .query(
-        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
-         SELECT 'pre-claimed', routine_id, 'once:' || next_due_at, next_due_at, 'claimed', ?
-           FROM routines`,
-      )
-      .run(T0 + 1000);
-    expect(first.reminders.fireDue(T0 + 2000)).toEqual([]);
-    expect(second.reminders.fireDue(T0 + 2000)).toEqual([]);
-    expect(first.reminders.nextDueAt()).toBeUndefined();
-    expect(first.reminders.unacknowledged()).toEqual([]);
-
     first.reminders.create({ title: "Stretch", dueAt: new Date(T0 + 3000).toISOString() }, T0);
-    const fired = first.reminders.fireDue(T0 + 3000);
+    const fired = first.reminders.fireDue(T0 + 3000, T0);
     expect(fired).toHaveLength(1);
     expect(fired[0]!.overdue).toBe(false);
-    expect(second.reminders.fireDue(T0 + 4000)).toEqual([]);
+    expect(second.reminders.fireDue(T0 + 4000, T0)).toEqual([]);
     expect(second.reminders.unacknowledged()).toEqual(fired);
+    expect(() =>
+      second.database
+        .query(
+          `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+           SELECT 'duplicate', routine_id, occurrence_key, due_at, 'claimed', 0 FROM routine_runs`,
+        )
+        .run(),
+    ).toThrow("UNIQUE");
   });
 
   test("creation rejects past times and deduplicates retries", () => {
@@ -115,6 +109,15 @@ describe("one-shot reminders", () => {
         T0,
       ),
     ).toThrow("IANA");
+    expect(() =>
+      ledger.reminders.create(
+        { title: "Floating", dueAt: "2026-12-12T09:00:00", timezone: "America/New_York" },
+        T0,
+      ),
+    ).toThrow("UTC offset");
+    // Due one second before the daemon started: it was stopped at the due time.
+    ledger.reminders.create({ title: "Missed", dueAt: new Date(T0 + 1).toISOString() }, T0);
+    expect(ledger.reminders.fireDue(T0 + 1000, T0 + 2)[0]).toMatchObject({ overdue: true });
     const input = {
       title: "Water plants",
       dueAt: new Date(T0 + HOUR).toISOString(),
@@ -141,7 +144,7 @@ describe("one-shot reminders", () => {
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
     ).toEqual({ user_version: 34 });
     ledger.reminders.create({ title: "Upgraded", dueAt: new Date(T0 + 1).toISOString() }, T0);
-    expect(ledger.reminders.fireDue(T0 + 1)).toHaveLength(1);
+    expect(ledger.reminders.fireDue(T0 + 1, T0)).toHaveLength(1);
   });
 
   test("the running clock fires a reminder at its due time", async () => {
@@ -198,13 +201,19 @@ describe("one-shot reminders", () => {
     });
     expect(past.status).toBe(400);
     const dueAt = new Date(Date.now() + 300).toISOString();
-    const created = await call(base, PHONE, "/v1/reminders", {
-      method: "POST",
-      body: JSON.stringify({ title: "Take the bread out", dueAt, timezone: "America/New_York" }),
+    const body = JSON.stringify({
+      title: "Take the bread out",
+      dueAt,
+      timezone: "America/New_York",
+      clientRequestId: "retry-1",
     });
+    const created = await call(base, PHONE, "/v1/reminders", { method: "POST", body });
     expect(created.status).toBe(201);
     const { reminder } = (await created.json()) as { reminder: { id: string; dueAt: string } };
     expect(reminder.dueAt).toBe(dueAt);
+    const retried = await call(base, PHONE, "/v1/reminders", { method: "POST", body });
+    expect(retried.status).toBe(200);
+    expect(await retried.json()).toEqual({ reminder });
     const unwanted = (await (
       await call(base, DESKTOP, "/v1/reminders", {
         method: "POST",
@@ -236,7 +245,7 @@ describe("one-shot reminders", () => {
     const phone = await (await call(base, PHONE, "/v1/reminders")).json();
     expect(desktop.reminders).toEqual([]);
     expect(desktop.items).toHaveLength(1);
-    expect(desktop.items[0]).toMatchObject({ reminderId: reminder.id, dueAt });
+    expect(desktop.items[0]).toMatchObject({ reminderId: reminder.id, dueAt, overdue: true });
     expect(phone).toEqual(desktop);
 
     const ack = `/v1/reminder-items/${desktop.items[0]!.id}/ack`;

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
 
-/** A reminder delivered this long after its due time is shown as overdue. */
+/** A reminder delivered this long after its due time while the daemon was running is overdue. */
 export const REMINDER_OVERDUE_GRACE_MS = 60_000;
 const MAX_TITLE_LENGTH = 500;
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
@@ -136,8 +136,10 @@ export class ReminderStore {
     const title = input.title.trim();
     if (!title || title.length > MAX_TITLE_LENGTH)
       throw new Error(`title must be 1-${MAX_TITLE_LENGTH} characters`);
-    const runAt = Date.parse(input.dueAt);
-    if (!Number.isFinite(runAt)) throw new Error("dueAt must be an ISO 8601 time");
+    // Without an offset the daemon's zone would silently decide the instant.
+    const runAt = /(?:Z|[+-]\d{2}:\d{2})$/i.test(input.dueAt) ? Date.parse(input.dueAt) : NaN;
+    if (!Number.isFinite(runAt))
+      throw new Error("dueAt must be an ISO 8601 time with Z or a UTC offset");
     const timezone = validTimezone(
       input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     );
@@ -227,9 +229,10 @@ export class ReminderStore {
 
   /**
    * Claims each due occurrence and creates its shared item in one transaction, so an occurrence
-   * produces exactly one item even across a crash or a second daemon on the same file.
+   * produces exactly one item even across a crash or a second daemon on the same file. Anything
+   * due before `runningSince` came due while the daemon was stopped and is overdue.
    */
-  fireDue(now: number): ReminderItem[] {
+  fireDue(now: number, runningSince: number): ReminderItem[] {
     return this.#transaction(() => {
       const due = this.#database
         .query<{ routine_id: string; next_due_at: number }, [number]>(
@@ -254,7 +257,11 @@ export class ReminderStore {
         if (!claimed) continue;
         this.#database
           .query("INSERT INTO reminder_items (run_id, fired_at, overdue) VALUES (?, ?, ?)")
-          .run(runId, now, now - next_due_at > REMINDER_OVERDUE_GRACE_MS ? 1 : 0);
+          .run(
+            runId,
+            now,
+            next_due_at < runningSince || now - next_due_at > REMINDER_OVERDUE_GRACE_MS ? 1 : 0,
+          );
         this.#database
           .query("UPDATE routine_runs SET state = 'completed', completed_at = ? WHERE run_id = ?")
           .run(now, runId);
@@ -286,6 +293,7 @@ export class ReminderClock {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #nextDueAt: number | undefined;
   #hintReadAt = 0;
+  #startedAt = 0;
   #running = false;
 
   constructor(store: ReminderStore, options: ReminderClockOptions = {}) {
@@ -298,6 +306,7 @@ export class ReminderClock {
   start(): void {
     if (this.#running) return;
     this.#running = true;
+    this.#startedAt = this.#now();
     this.#tick(true);
   }
 
@@ -338,7 +347,7 @@ export class ReminderClock {
         now - this.#hintReadAt >= DUE_HINT_BACKSTOP_MS ||
         (this.#nextDueAt !== undefined && this.#nextDueAt <= now)
       ) {
-        const fired = this.#store.fireDue(now);
+        const fired = this.#store.fireDue(now, this.#startedAt);
         this.#nextDueAt = this.#store.nextDueAt();
         this.#hintReadAt = now;
         if (fired.length > 0) this.#onFired?.(fired);
