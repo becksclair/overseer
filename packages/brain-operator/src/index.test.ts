@@ -5,6 +5,7 @@ import {
   type OperatorContract,
   type OperatorEvent,
 } from "@overseer/operator-contract";
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "./index.ts";
 import {
   fakeCodexToken,
@@ -345,6 +346,91 @@ describe("brain operator", () => {
     await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
     expect(hits).toBe(0);
+  });
+
+  test("a late discard of an old instance leaves its replacement bound and usable", async () => {
+    const { manager, operator: old } = await setup();
+    await manager.discard(old);
+    const replacement = await manager.create("voice-1", 1, MODEL, "full-access");
+    expect(replacement).not.toBe(old);
+    await manager.discard(old);
+    expect(await manager.bind(replacement.target)).toBe(replacement);
+    const events = await subscribe(replacement);
+    await replacement.dispatch({ kind: "prompt", text: "still here", commandId: "c1" });
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: still here"]);
+  });
+
+  test("delete and settle ignore targets from another backend", async () => {
+    const { manager, operator } = await setup();
+    const foreign = { ...operator.target, projectId: "t3-project" };
+    expect(await manager.deleteTarget(foreign)).toMatchObject({
+      kind: "failed",
+      phase: "pre-delete",
+    });
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+    manager.settleWhenIdle(foreign);
+    expect(cleaned).toEqual([]);
+    manager.settleWhenIdle(operator.target);
+    expect(cleaned).toHaveLength(1);
+    expect(await manager.bind(operator.target)).toBe(operator);
+    expect(await manager.deleteTarget(operator.target)).toEqual({
+      kind: "verified-absent",
+      target: operator.target,
+    });
+    expect(manager.bind(operator.target)).rejects.toThrow("not active");
+  });
+
+  test("discard ignores an operator this manager did not create", async () => {
+    const { manager, operator } = await setup();
+    const other = await setup();
+    await manager.discard(other.operator);
+    expect(await other.manager.bind(other.operator.target)).toBe(other.operator);
+    expect(await manager.bind(operator.target)).toBe(operator);
+  });
+
+  test("closing a manager leaves another manager's turn running", async () => {
+    const first = await setup();
+    const second = await setup();
+    second.fixture.pace(20);
+    const events = await subscribe(second.operator);
+    const started = second.fixture.nextRequest();
+    await second.operator.dispatch({ kind: "prompt", text: "survives", commandId: "c1" });
+    await started;
+    await first.manager.close();
+    const run = await untilTerminal(events);
+    expect(texts(run)).toEqual(["Echo: survives"]);
+    expect(run.at(-1)?.kind).toBe("completed");
+  });
+
+  test("managers reusing a thread ID stream and clean up under their own Pi session", async () => {
+    const a = await setup();
+    const b = await setup();
+    expect(b.operator.target).toEqual(a.operator.target);
+    const turn = async (side: typeof a, text: string, commandId: string) => {
+      const events = await subscribe(side.operator);
+      await side.operator.dispatch({ kind: "prompt", text, commandId });
+      expect(texts(await untilTerminal(events))).toEqual([`Echo: ${text}`]);
+      return side.fixture.requests.at(-1)?.promptCacheKey;
+    };
+    const keyA = await turn(a, "from a", "a1");
+    const keyB = await turn(b, "from b", "b1");
+    expect(keyA).toBeString();
+    expect(keyB).toBeString();
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).not.toBe(a.operator.target.threadId);
+
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+    a.manager.settleWhenIdle(a.operator.target);
+    await a.manager.discard(a.operator);
+    expect(cleaned).toEqual([keyA, keyA]);
+
+    // B keeps its session: settling it releases only its own key, and it streams on the same one.
+    expect(await turn(b, "b again", "b2")).toBe(keyB);
+    b.manager.settleWhenIdle(b.operator.target);
+    expect(await turn(b, "after settle", "b3")).toBe(keyB);
+    expect(cleaned).toEqual([keyA, keyA, keyB]);
   });
 
   test("closing a thread ends its event streams and rejects later actions", async () => {
