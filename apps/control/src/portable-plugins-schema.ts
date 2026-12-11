@@ -147,9 +147,11 @@ const compatibleRemote = remote.extend({
   command: z.never().optional(),
 });
 
-export function mcpTransport(value: unknown, agent: boolean) {
-  if ((agent ? agentStdio : compatibleStdio).safeParse(value).success) return "stdio";
-  if ((agent ? agentRemote : compatibleRemote).safeParse(value).success) return "streamable-http";
+export function parseMcpServer(value: unknown, agent: boolean) {
+  const local = (agent ? agentStdio : compatibleStdio).safeParse(value).data;
+  if (local) return { ...local, type: "stdio" as const };
+  const http = (agent ? agentRemote : compatibleRemote).safeParse(value).data;
+  if (http) return { ...http, type: "streamable-http" as const };
 }
 
 export const hookEvents = z.record(z.string(), z.array(z.unknown()));

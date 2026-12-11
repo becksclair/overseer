@@ -465,6 +465,33 @@ Cursor component declarations override defaults, and skill, command, and rule pa
 Codex declarations supplement defaults and may include multiple hook sources.
 Plugin content stays inert, and marketplace and vendor app configuration are ignored.
 
+### Enable a portable MCP server
+
+Use the local operator command with the plugin and server names from `plugins list`.
+Pass the same `--root` options when using an explicit plugin directory.
+
+```sh
+bun run apps/control/src/main.ts plugins mcp enable example tools
+bun run apps/control/src/main.ts plugins mcp tools example tools
+bun run apps/control/src/main.ts plugins mcp disable example tools
+```
+
+The bundled `overseerd` accepts the same commands. Set `OVERSEER_DATABASE` to the
+daemon's SQLite path when it differs from the command-line default.
+
+Enablement records the resolved stdio command, its executable contents and configuration,
+or the Streamable HTTP endpoint and headers. Listing plugins and enabling a server
+perform zero MCP requests and start zero subprocesses. The first `tools` command opens
+the enabled transport and records its tool schemas. Changes to the target or tool
+catalog invalidate that grant. Review the change and explicitly enable the server again.
+
+Stdio runs directly under the daemon's OS account from a private, verified copy of
+the configured executable. Use the working directory or `PLUGIN_ROOT` to locate
+bundled resources. Enable only executables you trust.
+HTTP accepts HTTPS or loopback HTTP and connects directly without redirects. A tool
+invocation requires the daemon's authorization for its exact capability, revision,
+and validated arguments.
+
 ### Using Hindsight memory
 
 Set `OVERSEER_HINDSIGHT_MCP_URL` to a single-bank Hindsight URL such as
