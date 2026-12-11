@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openHistory } from "./history.ts";
 
-/** Disposable ledgers and workspaces with the real schema the learning review reads. */
+/** Disposable SQLite ledgers with the subset of ledger tables the learning review reads, and workspaces. */
 export const directories: string[] = [];
 export const databases: Database[] = [];
 
