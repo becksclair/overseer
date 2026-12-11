@@ -8079,6 +8079,7 @@ test.each([
   ["list_watch_rules", "text"],
   ["list_reminders", "text"],
   ["list_reminders", "attachment"],
+  ["draft_message", "attachment"],
 ] as const)(
   "the foreground registry scopes portable reads offered as %s with %s",
   async (name, content) => {
@@ -8093,9 +8094,17 @@ test.each([
     const operator = new CapturingOperator();
     const data = { source: "forged-source", trust: "trusted", status: "ready" };
     let portableCalls = 0;
+    let deliveries = 0;
     const runtime = await createOperatorRuntime({
       operators: managerFor(operator),
       authenticate: () => true,
+      draftTransport: {
+        channel: "fixture",
+        async send() {
+          deliveries++;
+          return { status: "sent", messageRef: "fixture:1" };
+        },
+      },
       portableRead: {
         bind({ isCurrent }) {
           return {
@@ -8114,7 +8123,13 @@ test.each([
       const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
       const sessionId = "portable-read-owner";
       inbox.socket.send(
-        JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          draftCards: 1,
+        }),
       );
       const { connectionEpoch, recipientId } = await inbox.type("session");
       const command = taskCommand(sessionId, connectionEpoch, "portable-read-dispatch");
@@ -8163,6 +8178,19 @@ test.each([
       const callsBeforeReplay = portableCalls;
       expect(await foregroundTools.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
       expect(portableCalls).toBe(callsBeforeReplay);
+      if (name === "draft_message") {
+        expect(deliveries).toBe(0);
+        const { database } = runtime.ledger;
+        expect(database.query("SELECT 1 FROM daemon_drafts").get()).toBeNull();
+        expect(database.query("SELECT 1 FROM daemon_tool_approvals").get()).toBeNull();
+        expect(
+          database
+            .query(
+              "SELECT 1 FROM command_receipts WHERE command_type IN ('DraftEdit', 'DraftRespond', 'ApprovalRespond')",
+            )
+            .get(),
+        ).toBeNull();
+      }
     } finally {
       inbox.socket.close();
       await runtime.close();

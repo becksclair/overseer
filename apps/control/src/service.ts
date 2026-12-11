@@ -270,6 +270,7 @@ export type ControlServiceOptions = {
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const GEMINI_DISABLED_MESSAGE = "Gemini voice is turned off on overseerd";
+const draftMessageToolName = "draft_message";
 const errorResponse = (code: string, message: string, status = 400) =>
   json({ error: { code, message } }, status);
 const settingsErrorResponse = (code: string, message: string, status: number, current?: unknown) =>
@@ -2735,7 +2736,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const draftTool =
         trigger === "user" && drafts.available && ownerShowsDrafts()
           ? {
-              name: "draft_message",
+              name: draftMessageToolName,
               description:
                 "Propose a message for the owner to review. Nothing is sent until the owner " +
                 "presses Send on the exact draft shown; the result reports what happened.",
@@ -2759,7 +2760,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ({ name }) =>
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
-          name === draftTool?.name ||
+          name === draftMessageToolName ||
           name === obsidianReadNoteToolName,
       )
         ? undefined
