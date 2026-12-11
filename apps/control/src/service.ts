@@ -248,6 +248,13 @@ const safeMessage = (error: unknown) => {
   const message = error instanceof Error ? error.message : "Request rejected";
   return message.length > 200 ? message.slice(0, 200) : message;
 };
+/** Another connection holds the ledger's lock: retryable, and not the caller's fault. */
+const busy = (error: unknown) =>
+  error instanceof SQLiteError && /^SQLITE_(?:BUSY|LOCKED)/.test(error.code ?? "");
+const ledgerBusy = () => errorResponse("unavailable", "The ledger is busy; retry the request", 503);
+/** A request that failed: ledger contention is a 503, anything else the given client error. */
+const requestFailure = (error: unknown, code: string, status = 400) =>
+  busy(error) ? ledgerBusy() : errorResponse(code, safeMessage(error), status);
 const errorCode = (error: unknown) =>
   typeof error === "object" && error !== null && "code" in error
     ? String((error as { code: unknown }).code)
@@ -463,13 +470,9 @@ function bootstrap(input: unknown): SessionBootstrap {
   };
 }
 
-const busy = (error: unknown) =>
-  error instanceof SQLiteError && /^SQLITE_(?:BUSY|LOCKED)/.test(error.code ?? "");
-
 /** Maps a reminder store error to its response; contention is retryable, not the caller's fault. */
 function reminderFailure(error: unknown): Response {
-  if (busy(error))
-    return errorResponse("unavailable", "The reminder store is busy; retry the request", 503);
+  if (busy(error)) return ledgerBusy();
   if (error instanceof ReminderNotFoundError) return errorResponse("not_found", error.message, 404);
   if (error instanceof ReminderConflictError) return errorResponse("conflict", error.message, 409);
   if (error instanceof ReminderGoneError) return errorResponse("gone", error.message, 410);
@@ -814,13 +817,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
       return json(revoked);
     } catch (error) {
-      return errorResponse("invalid_request", safeMessage(error));
+      return requestFailure(error, "invalid_request");
     }
   };
 
   const handlers: Bun.Serve.Options<SocketData> = {
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
+    // Contention outside a route's own handling, such as while authenticating, is still a 503.
+    error: (error) => {
+      if (busy(error)) return ledgerBusy();
+      throw error;
+    },
     fetch: async (request, bunServer) => {
       const url = new URL(request.url);
       if (url.pathname === "/health" && request.method === "GET") {
@@ -841,7 +849,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             201,
           );
         } catch (error) {
-          return errorResponse("invalid_enrollment", safeMessage(error), 400);
+          return requestFailure(error, "invalid_enrollment", 400);
         }
       }
       if (url.pathname === "/v1/phone/mcp") {
@@ -958,7 +966,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           return json({ attachment: meta }, 201);
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshots$/);
@@ -1143,7 +1151,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           if (error instanceof SnapshotBindingRefused)
             return errorResponse("conflict", error.message, 409);
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       const snapshotHandoffMatch = url.pathname.match(
@@ -1242,7 +1250,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               403,
             );
           }
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       if (url.pathname === "/v1/t3/threads" && request.method === "GET") {
@@ -1258,7 +1266,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ),
           });
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       const t3WatchMatch = url.pathname.match(/^\/v1\/t3\/watches(?:\/([^/]+))?$/);
@@ -1292,7 +1300,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json({ ok: true, removed });
           }
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       if (url.pathname === "/v1/watch-rules/unread" && request.method === "DELETE") {
@@ -1336,7 +1344,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return json({ ok: true, removed });
           }
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       if (url.pathname === "/v1/watch-events" && request.method === "POST") {
@@ -1362,6 +1370,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (!event) return json({ duplicate: true }, 200);
           return json({ event, duplicate: false }, 201);
         } catch (error) {
+          if (busy(error)) return ledgerBusy();
           const message = safeMessage(error);
           return errorResponse(
             message.includes("fail closed") ? "forbidden" : "invalid_request",
@@ -1469,7 +1478,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             try {
               ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
             } catch (error) {
-              return errorResponse("forbidden", safeMessage(error), 403);
+              return requestFailure(error, "forbidden", 403);
             }
           }
           const list = bookmarks.list(sessionId);
@@ -1540,7 +1549,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
             return json({ bookmark, recall: formatPlaceRecall(bookmark) }, 201);
           } catch (error) {
-            return errorResponse("invalid_request", safeMessage(error), 400);
+            return requestFailure(error, "invalid_request", 400);
           }
         }
         if (request.method === "DELETE") {
@@ -1571,7 +1580,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             201,
           );
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       if (url.pathname === "/v1/android/enrollment-qr" && request.method === "POST") {
@@ -1585,7 +1594,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             201,
           );
         } catch (error) {
-          return errorResponse("invalid_enrollment", safeMessage(error), 400);
+          return requestFailure(error, "invalid_enrollment", 400);
         }
       }
       if (url.pathname === "/v1/android/devices" && request.method === "GET") {
@@ -1665,7 +1674,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ),
           );
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error), 400);
+          return requestFailure(error, "invalid_request", 400);
         }
       }
       const catalogSessionMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)$/);
@@ -1695,7 +1704,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ),
           );
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       const deletionRetryMatch = url.pathname.match(
@@ -1730,7 +1739,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }),
           );
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       if (url.pathname === "/v1/settings/capabilities" && request.method === "GET") {
@@ -1793,6 +1802,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             throw new Error("Expected revision and complete settings are required");
           return json(ledger.updateDefaultSettings(Number(body.expectedRevision), body.settings));
         } catch (error) {
+          if (busy(error)) return ledgerBusy();
           const code = errorCode(error);
           return settingsErrorResponse(
             code,
@@ -1861,7 +1871,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : undefined;
           return json(await options.threadModel(sessionId, choice));
         } catch (error) {
-          return errorResponse("model_selection_failed", safeMessage(error));
+          return requestFailure(error, "model_selection_failed");
         }
       }
       const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);
@@ -1877,13 +1887,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
           } catch (error) {
-            return errorResponse("forbidden", safeMessage(error), 403);
+            return requestFailure(error, "forbidden", 403);
           }
         if (request.method === "GET") {
           try {
             return json(ledger.sessionSettings(sessionId));
           } catch (error) {
-            return errorResponse("not_found", safeMessage(error), 404);
+            return requestFailure(error, "not_found", 404);
           }
         }
       }
@@ -1929,7 +1939,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           if (error instanceof RequestBodyTooLarge)
             return errorResponse("invalid_request", "OpenAI call request is too large", 413);
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       if (url.pathname === "/v1/openai/calls" && request.method === "DELETE") {
@@ -1960,7 +1970,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch (error) {
           if (error instanceof SessionAuthorizationError)
             return errorResponse("forbidden", "This session is unavailable", 403);
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       if (url.pathname === "/v1/gemini/ephemeral-token" && request.method === "POST") {
@@ -1998,7 +2008,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
           return json(token);
         } catch (error) {
-          return errorResponse("invalid_request", safeMessage(error));
+          return requestFailure(error, "invalid_request");
         }
       }
       if (url.pathname !== "/v1/control") return errorResponse("not_found", "Not found", 404);
