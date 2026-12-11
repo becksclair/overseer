@@ -42,7 +42,7 @@
  * The operator runs with full access: keep prompts read-only.
  */
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -524,7 +524,9 @@ async function main() {
 
     const [controlPort, debugPort] = [await freePort(), await freePort()];
     const token = crypto.randomUUID();
-    const daemonLog = Bun.file(join(evidence, "daemon.log"));
+    const daemonPath = join(evidence, "daemon.log");
+    const daemonLog = Bun.file(daemonPath);
+    await using daemonOutput = await open(daemonPath, "w", 0o600);
     children.push(
       Bun.spawn(["bun", "run", "apps/control/src/main.ts"], {
         cwd: projectRoot,
@@ -535,8 +537,8 @@ async function main() {
           OVERSEER_CONTROL_TOKEN: token,
           ...(selected.record ? { OVERSEER_RECORD_CALLS_DIR: evidence } : {}),
         },
-        stdout: daemonLog,
-        stderr: daemonLog,
+        stdout: daemonOutput.fd,
+        stderr: daemonOutput.fd,
       }),
     );
     await until("overseerd to listen", 30_000, async () => {
@@ -552,7 +554,7 @@ async function main() {
         default: string;
       }
     ).default;
-    const desktopLog = Bun.file(join(evidence, "desktop.log"));
+    await using desktopOutput = await open(join(evidence, "desktop.log"), "w", 0o600);
     children.push(
       Bun.spawn(
         [
@@ -567,11 +569,12 @@ async function main() {
           cwd: projectRoot,
           env: {
             ...process.env,
+            ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
           },
-          stdout: desktopLog,
-          stderr: desktopLog,
+          stdout: desktopOutput.fd,
+          stderr: desktopOutput.fd,
         },
       ),
     );

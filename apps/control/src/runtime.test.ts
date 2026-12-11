@@ -9146,12 +9146,30 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
+  test("listening sounds leave the original offline request available for her yes", async () => {
+    const voice = await offlineVoiceCall();
+    try {
+      await voice.askWhileDown("ask", "Fix the failing build");
+      const offered = voice.offerId();
+      voice.said("Oh.", 1_000);
+      voice.said("Mm-hmm.", 2_000);
+      voice.said("Yes, please do that.", 3_000);
+      expect(voice.offerId()).toBe(offered);
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.dispatches().filter(({ state }) => state === "queued")).toMatchObject([
+        { instruction: "Fix the failing build" },
+      ]);
+    } finally {
+      await voice.close();
+    }
+  });
+
   test("an offer she does not take up is never queued or sent", async () => {
     const voice = await offlineVoiceCall();
     try {
       // She talks past the offer: it was only for her next turn, and one more to ask again.
       await voice.askWhileDown("ask", "Fix the failing build");
-      voice.said("Hmm", 1_000);
+      voice.said("I was thinking about something else", 1_000);
       voice.said("Tell me about your day", 2_000);
       voice.said("Yes, tell me a joke", 3_000);
       await voice.answer("late-yes", "queue_operator_task");
