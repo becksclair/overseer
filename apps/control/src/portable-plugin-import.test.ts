@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -240,3 +241,30 @@ test("failed copy leaves no catalog entry and releases the failed import's reser
     "fixture",
   ]);
 });
+
+test.skipIf(process.getuid?.() === 0)(
+  "opens a selected package beneath a search-only directory",
+  async () => {
+    using local = fixture();
+    local.put("search-only/selected/.codex-plugin/plugin.json", { name: "fixture" });
+    local.put("search-only/selected/commands/status.md");
+    const ancestor = join(local.home, "search-only");
+    chmodSync(ancestor, 0o100);
+    try {
+      expect(() => readdirSync(ancestor)).toThrow();
+      const preview = await local.cli("import", "search-only/selected", "--preview");
+      expect({ status: preview.status, stderr: preview.stderr }).toEqual({ status: 0, stderr: "" });
+      const imported = await local.cli("import", "search-only/selected");
+      expect({ status: imported.status, stderr: imported.stderr }).toEqual({
+        status: 0,
+        stderr: "",
+      });
+      const listed = await local.cli("list");
+      expect(JSON.parse(listed.stdout).plugins.map(({ name }: { name: string }) => name)).toEqual([
+        "fixture",
+      ]);
+    } finally {
+      chmodSync(ancestor, 0o700);
+    }
+  },
+);

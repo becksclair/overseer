@@ -3,7 +3,9 @@ import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { getSystemErrorName } from "node:util";
 
-const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+// Directory handles need search permission. Bun does not expose O_SEARCH (macOS) or O_PATH (Linux).
+const searchOnly = process.platform === "darwin" ? 0x40000000 : 0x200000;
+const directoryFlags = searchOnly | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 const cString = (value: string) => Buffer.from(`${value}\0`);
 
