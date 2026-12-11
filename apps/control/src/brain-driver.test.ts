@@ -16,6 +16,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { DEFAULT_VOICE_SETTINGS, type VoiceSettings } from "@overseer/protocol";
+import type { ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import {
@@ -137,7 +138,13 @@ async function daemonParts() {
     ledger.operatorDriver = driver;
     return ledger;
   };
-  const start = async (ledger: Ledger, t3 = new RecordingT3(), brainEnabled = true) => {
+  const start = async (
+    ledger: Ledger,
+    t3 = new RecordingT3(),
+    brainEnabled = true,
+    judgeReply?: ReplyJudge,
+    wrapBrain?: (manager: OperatorManagerContract) => void,
+  ) => {
     const brain = brainFromEnvironment(
       {
         ...(brainEnabled && { OVERSEER_BRAIN_CREDENTIALS: credentials }),
@@ -145,11 +152,13 @@ async function daemonParts() {
       },
       ledger.brainTranscripts.transcripts,
     );
+    wrapBrain?.(brain.manager);
     const runtime = await createOperatorRuntime({
       operators: new OperatorDrivers(t3, brain, (voiceSessionId, threadGeneration) =>
         ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
       ),
       ledger,
+      ...(judgeReply && { judgeReply }),
     });
     return { runtime, t3 };
   };
@@ -194,6 +203,29 @@ async function until(read: () => boolean, timeoutMs = 5_000): Promise<void> {
     await Bun.sleep(10);
   }
 }
+
+/** An authenticated control connection that resumes `sessionId`, for sending it commands. */
+async function connect(port: number, sessionId: string) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`);
+  await new Promise<void>((resolve) =>
+    socket.addEventListener("open", () => resolve(), { once: true }),
+  );
+  const session = Promise.withResolvers<number>();
+  socket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(String(data));
+    if (message.type === "session") session.resolve(message.connectionEpoch);
+  });
+  socket.send(JSON.stringify({ type: "resume", sessionId, provider: "openai", owner: "desktop" }));
+  const epoch = await session.promise;
+  return {
+    epoch,
+    send: (message: unknown) => socket.send(JSON.stringify(message)),
+    close: () => socket.close(),
+  };
+}
+
+/** A reply judge that always finds part of the request unanswered. */
+const partial: ReplyJudge = async () => "partial";
 
 /** What memory capture may keep from a session's first brain generation. */
 const captured = (ledger: Ledger, voiceSessionId: string) =>
@@ -383,6 +415,298 @@ describe("brain driver", () => {
         captured(recovered, "voice-1").filter((turn) => turn.text === "Half way"),
       ).toHaveLength(1);
       expect(t3.actions).toEqual([]);
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a task the brain admitted before the daemon recorded it is finished from the brain's receipt", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
+    fixture.pace(200);
+    const started = fixture.nextRequest();
+    const { runtime } = await start(ledger);
+    await started;
+    const crashed = join(directory, "crashed.sqlite");
+    ledger.database.exec(`VACUUM INTO '${crashed}'`);
+    await runtime.close();
+    ledger.close();
+    fixture.pace(0);
+    // The crash fell after the brain admitted the prompt and before the daemon recorded its
+    // answer, so the claim is still dispatching.
+    const image = new Ledger(crashed, SETTINGS);
+    image.database
+      .query("UPDATE task_dispatches SET state = 'dispatching' WHERE command_id = 'c1'")
+      .run();
+    image.close();
+
+    const recovered = openLedger("t3", crashed);
+    const { runtime: next } = await start(recovered);
+    try {
+      // The brain's receipt confirms the send, so the task is not left waiting for a Cancel:
+      // its interrupted run is retried once and finishes.
+      await until(() => outcomes(recovered, "voice-1").length === 1);
+      expect(outcomes(recovered, "voice-1")[0]).toMatchObject({ type: "TaskCompleted" });
+      expect(fixture.requests).toHaveLength(2);
+      expect(fixture.requests[1]!.userTexts[0]).toBe("Half way");
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a retry the brain accepted before the daemon recorded it is not sent again", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    // The first attempt ends without a reply, so the runtime sends it back once.
+    ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
+    fixture.pace(200);
+    const first = fixture.nextRequest();
+    const retried = fixture.nextRequest();
+    const { runtime } = await start(ledger);
+    await first;
+    await retried;
+    const crashed = join(directory, "crashed.sqlite");
+    ledger.database.exec(`VACUUM INTO '${crashed}'`);
+    await runtime.close();
+    ledger.close();
+    fixture.pace(0);
+    // The crash fell after the brain accepted the retry and before the daemon wrote the
+    // progress event that records it: the image ends just before that event.
+    const image = new Ledger(crashed, SETTINGS);
+    const removed = image.database
+      .query(
+        "DELETE FROM session_events WHERE event_type = 'TaskProgress' AND envelope_json LIKE ?",
+      )
+      .run("%trying again%").changes;
+    expect(removed).toBe(1);
+    image.close();
+
+    const recovered = openLedger("t3", crashed);
+    const { runtime: next } = await start(recovered);
+    try {
+      // The retry's run was interrupted. It was the one retry, so the task fails for good
+      // rather than waiting on a cached send that starts nothing.
+      await until(() => outcomes(recovered, "voice-1").length === 1);
+      expect(outcomes(recovered, "voice-1")[0]).toMatchObject({ type: "TaskFailed" });
+      expect(fixture.requests).toHaveLength(2);
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a request for the rest the brain accepted before the daemon recorded it is not sent again", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    ledger.commitCommand(task("voice-1", epoch, "c1", "Two things"));
+    fixture.pace(200);
+    const first = fixture.nextRequest();
+    const rest = fixture.nextRequest();
+    const { runtime } = await start(ledger, new RecordingT3(), true, partial);
+    await first;
+    await rest;
+    const crashed = join(directory, "crashed.sqlite");
+    ledger.database.exec(`VACUUM INTO '${crashed}'`);
+    await runtime.close();
+    ledger.close();
+    fixture.pace(0);
+    // The crash fell after the brain accepted the request for the rest and before the daemon
+    // wrote the progress event that records it.
+    const image = new Ledger(crashed, SETTINGS);
+    const removed = image.database
+      .query(
+        "DELETE FROM session_events WHERE event_type = 'TaskProgress' AND envelope_json LIKE ?",
+      )
+      .run("%asking for the rest%").changes;
+    expect(removed).toBe(1);
+    image.close();
+
+    const recovered = openLedger("t3", crashed);
+    const { runtime: next } = await start(recovered, new RecordingT3(), true, partial);
+    try {
+      // Its run was interrupted and is retried once. The rest was already asked for, so the
+      // retry's answer ends the task instead of a second request that would start nothing.
+      await until(() => outcomes(recovered, "voice-1").length === 1);
+      expect(outcomes(recovered, "voice-1")[0]).toMatchObject({ type: "TaskCompleted" });
+      expect(fixture.requests).toHaveLength(3);
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a Cancel outstanding at a crash settles the task, not the replayed retry", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    const crashed = join(directory, "crashed.sqlite");
+    const snapshot = Promise.withResolvers<void>();
+    const clearFollowupSend = ledger.clearFollowupSend.bind(ledger);
+    ledger.clearFollowupSend = (id) => {
+      if (id === "c1:retry") {
+        // A Cancel commits while the retry is on its way, and the daemon dies before it records
+        // the retry's answer or sends the Cancel.
+        ledger.commitCommand({
+          ...command("voice-1", epoch, "cancel"),
+          taskId: "task-c1",
+          type: "TaskCancel",
+          payload: {},
+        });
+        ledger.database.exec(`VACUUM INTO '${crashed}'`);
+        snapshot.resolve();
+      }
+      clearFollowupSend(id);
+    };
+    ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
+    fixture.pace(120);
+    const { runtime } = await start(ledger);
+    await snapshot.promise;
+    await runtime.close();
+    ledger.close();
+
+    const recovered = openLedger("brain", crashed);
+    expect(recovered.followupSends("c1")).toEqual(["c1:retry"]);
+    const { runtime: next } = await start(recovered);
+    try {
+      await until(() =>
+        ["cancelled", "failed"].includes(recovered.taskDispatchForCommand("c1")?.state ?? ""),
+      );
+      expect(recovered.taskDispatchForCommand("c1")?.state).toBe("cancelled");
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a task whose ID looks like an earlier task's retry is not confirmed by that retry", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    // The earlier task is cancelled while its retry runs, so the brain holds a receipt for
+    // "c1:retry".
+    ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
+    fixture.pace(300);
+    const retried = Promise.withResolvers<void>();
+    const clearFollowupSend = ledger.clearFollowupSend.bind(ledger);
+    ledger.clearFollowupSend = (id) => {
+      clearFollowupSend(id);
+      if (id === "c1:retry") retried.resolve();
+    };
+    const { runtime } = await start(ledger);
+    const control = await connect(runtime.port!, "voice-1");
+    try {
+      await retried.promise;
+      control.send({
+        ...command("voice-1", control.epoch, "cancel-first"),
+        taskId: "task-c1",
+        type: "TaskCancel",
+        payload: {},
+      });
+      await until(
+        () =>
+          ledger.taskDispatchForCommand("c1")?.state === "cancelled" && !ledger.operatorSettling(),
+      );
+      // A client's next task uses that ID, and the daemon dies right after claiming it.
+      ledger.commitCommand(task("voice-1", control.epoch, "c1:retry", "Unsent task"));
+      expect(ledger.claimTaskDispatch("c1:retry")?.state).toBe("dispatching");
+      ledger.database.exec(`VACUUM INTO '${join(directory, "claimed.sqlite")}'`);
+    } finally {
+      control.close();
+      await runtime.close();
+      ledger.close();
+    }
+
+    const recovered = openLedger("brain", join(directory, "claimed.sqlite"));
+    const { runtime: next } = await start(recovered);
+    try {
+      await Bun.sleep(100);
+      // Never sent, so it stays unconfirmed instead of inheriting the old retry's outcome.
+      expect(recovered.taskDispatchForCommand("c1:retry")?.state).toBe("indeterminate");
+    } finally {
+      await next.close();
+      recovered.close();
+    }
+  });
+
+  test("a retry whose progress a Cancel withheld keeps its saved answer after a crash", async () => {
+    const { directory, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    const crashed = join(directory, "crashed.sqlite");
+    const appendTaskEvent = ledger.appendTaskEvent.bind(ledger);
+    ledger.appendTaskEvent = (id, draft, ...rest) => {
+      if (id === "c1" && draft.type === "TaskCompleted")
+        ledger.database.exec(`VACUUM INTO '${crashed}'`);
+      return appendTaskEvent(id, draft, ...rest);
+    };
+    // The Cancel's interrupt cannot be recorded, so the brain refuses it and the retry answers.
+    const store = ledger.brainTranscripts.transcripts;
+    const commit = store.commit.bind(store);
+    store.commit = (thread, record) => {
+      if (record.kind === "abort") throw new Error("disk full");
+      return commit(thread, record);
+    };
+    const retrySending = Promise.withResolvers<void>();
+    const letRetrySend = Promise.withResolvers<void>();
+    ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
+    const { runtime } = await start(ledger, new RecordingT3(), true, undefined, (manager) => {
+      const create = manager.create.bind(manager);
+      manager.create = async (...args) => {
+        const operator = await create(...args);
+        const dispatch = operator.dispatch.bind(operator);
+        operator.dispatch = async (action, context) => {
+          if (action.commandId === "c1:retry") {
+            retrySending.resolve();
+            await letRetrySend.promise;
+          }
+          return dispatch(action, context);
+        };
+        return operator;
+      };
+    });
+    const control = await connect(runtime.port!, "voice-1");
+    try {
+      await retrySending.promise;
+      control.send({
+        ...command("voice-1", control.epoch, "cancel"),
+        taskId: "task-c1",
+        type: "TaskCancel",
+        payload: {},
+      });
+      await until(
+        () =>
+          ledger.database
+            .query<{ state: string }, []>(
+              "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+            )
+            .get()?.state === "dispatching",
+      );
+      letRetrySend.resolve();
+      await until(() => ledger.taskDispatchForCommand("c1")?.state === "completed");
+    } finally {
+      letRetrySend.resolve();
+      control.close();
+      await runtime.close();
+      ledger.close();
+    }
+
+    const recovered = openLedger("brain", crashed);
+    const events = recovered.replay("voice-1", 0).events;
+    expect(
+      events.some((e) => e.type === "TaskProgress" && e.payload.message.includes("trying again")),
+    ).toBe(false);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "AssistantTurnFinal", taskId: "task-c1" }),
+    );
+    const { runtime: next } = await start(recovered);
+    try {
+      await until(() => recovered.taskDispatchForCommand("c1")?.state === "completed");
     } finally {
       await next.close();
       recovered.close();

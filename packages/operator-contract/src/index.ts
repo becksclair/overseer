@@ -189,6 +189,11 @@ export interface OperatorContract {
   /** Without an action, read only the receipt. Supplying the action may repeat the send. */
   reconcile(commandId: string, action?: OperatorAction): Promise<OperatorResult | undefined>;
   /**
+   * True when `reconcile` without an action answers from receipts that survive a daemon restart.
+   * Startup recovery reads them only then, so it never waits on an operator that has none.
+   */
+  readonly durableReceipts?: boolean;
+  /**
    * Live events from subscription onward. With `resume`, used when the daemon recovers an
    * outstanding task, the latest run is replayed from its first item and always ends in a
    * terminal event; the caller drops events it already recorded.
