@@ -16,6 +16,8 @@ export type CompletionsRequest = {
   /** The wire value Pi mapped the chosen effort to. */
   reasoningEffort: string | undefined;
   authorization: string | null;
+  accept: string | null;
+  contentType: string | null;
   /** Every header name the request carried, lowercased and sorted. */
   headers: string[];
   /** Every top-level field the request sent, so an unexpected one shows up. */
@@ -60,6 +62,8 @@ export function startCompletionsFixture() {
         model: body.model,
         reasoningEffort: body.reasoning_effort,
         authorization: req.headers.get("authorization"),
+        accept: req.headers.get("accept"),
+        contentType: req.headers.get("content-type"),
         headers: [...req.headers.keys()].toSorted(),
         fields: Object.keys(body).toSorted(),
         roles: messages.map((m) => String(m.role)),

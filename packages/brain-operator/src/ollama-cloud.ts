@@ -80,9 +80,6 @@ const storedKeyOnly: ApiKeyAuth = {
 /** A bearer token (RFC 6750 `b64token`), so it is sent exactly as stored. */
 const API_KEY = /^(?=.{1,4096}$)[A-Za-z0-9\-._~+/]+=*$/u;
 
-/** The only request headers that reach Ollama Cloud, besides the authorization set here. */
-const FORWARDED_HEADERS = ["accept", "content-type"];
-
 /** The only body fields that reach Ollama Cloud: what Pi sends for a toolless child. */
 const FORWARDED_FIELDS = new Set([
   "model",
@@ -174,11 +171,15 @@ export function pinnedCompletionsFetch(
     const signal = init.signal ?? undefined;
     const key = await apiKey(signal);
     if (!key || !API_KEY.test(key)) throw new Error("no usable Ollama Cloud key");
-    const headers = new Headers({ authorization: `Bearer ${key}` });
-    for (const name of FORWARDED_HEADERS) {
-      const value = given.get(name);
-      if (value !== null) headers.set(name, value);
-    }
+    // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
+    if (ollamaCloudAmbientSettings().length > 0)
+      throw new Error("an ambient setting would change the Ollama Cloud request");
+    // Every header is set here; none of the SDK's, which ambient settings can shape, is sent.
+    const headers = new Headers({
+      authorization: `Bearer ${key}`,
+      accept: "text/event-stream",
+      "content-type": "application/json",
+    });
     const response = await fetch(url, {
       method: "POST",
       headers,

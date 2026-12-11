@@ -326,16 +326,25 @@ describe("Ollama Cloud children", () => {
       "openai-organization": "org-ambient",
       "openai-project": "proj-ambient",
       "x-ambient": "1",
-      "content-type": "application/json",
+      accept: "application/xml",
+      "content-type": "text/plain",
       "x-stainless-retry-count": "0",
     };
     await (await pinned(url, { method: "POST", headers, body })).text();
     expect(fixture.requests[0]).toMatchObject({
       authorization: "Bearer fixture-ollama-key",
+      accept: "text/event-stream",
+      contentType: "application/json",
       fields: ["messages", "model", "stream"],
     });
     expect(fixture.requests[0]!.headers).not.toContain("openai-organization");
     expect(fixture.requests[0]!.headers).not.toContain("x-ambient");
+
+    // A setting made after the turn's check still stops the send.
+    withEnvironment({ OPENAI_CUSTOM_HEADERS: "Accept: application/xml" });
+    await expect(pinned(url, { method: "POST", headers, body })).rejects.toThrow("ambient setting");
+    expect(fixture.requests).toHaveLength(1);
+    delete process.env.OPENAI_CUSTOM_HEADERS;
 
     // The SDK's own retry of the same excerpt is refused before it is sent.
     await expect(
