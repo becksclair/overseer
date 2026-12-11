@@ -326,6 +326,8 @@ describe("scheduled learning runs", () => {
   });
 });
 
+// Tests that spawn a run child allow 50 s: longer than its two 20 s waits plus setup, so a stalled
+// child fails with its own diagnostics on stderr instead of being killed by the test timeout first.
 describe("scheduled learning runs across processes", () => {
   test("a peer daemon leaves a live owner's run alone", async () => {
     const h = await harness();
@@ -347,7 +349,7 @@ describe("scheduled learning runs across processes", () => {
     expect(await owner.next()).toMatchObject({ event: "settled", state: "completed" });
     expect(await owner.child.exited).toBe(0);
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
-  }, 30_000);
+  }, 50_000);
 
   test("a peer booting while a live owner is still starting leaves its run alone", async () => {
     const h = await harness();
@@ -373,7 +375,7 @@ describe("scheduled learning runs across processes", () => {
     });
     expect(await owner.child.exited).toBe(0);
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
-  }, 30_000);
+  }, 50_000);
 
   test("a run killed between a skill write and its receipt pauses, and nothing is sent again", async () => {
     const h = await harness();
@@ -481,5 +483,5 @@ describe("scheduled learning runs across processes", () => {
     expect(h.fixture.requests).toHaveLength(sent);
     expect(reviewed(h.paths).intents).toHaveLength(2);
     expect((await readSkill(h.paths.workspace, "retry-playback")).sha256).toBe(sha256(content));
-  }, 30_000);
+  }, 50_000);
 });

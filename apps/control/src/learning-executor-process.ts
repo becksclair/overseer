@@ -7,6 +7,7 @@
 import { Database } from "bun:sqlite";
 import { Ledger } from "./ledger.ts";
 import { learningParts, type LearningPaths } from "./learning-executor-fixture.ts";
+import type { RoutineExecutor } from "./routine-runs.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 
 const paths = JSON.parse(process.env.LEARNING_PATHS!) as LearningPaths;
@@ -24,14 +25,43 @@ if (process.env.LEARNING_CRASH_BEFORE_RECEIPT) {
 
 const ledger = new Ledger(paths.ledger);
 const owner = currentOwner();
-const { manager, executor } = learningParts(ledger, paths, owner, {
+const began = Date.now();
+/** A timestamped diagnostic on stderr, which the test shows when this process fails. */
+const trace = (message: string, detail?: unknown) =>
+  console.error(
+    `[${mode} ${process.pid} +${Date.now() - began}ms] ${message}`,
+    ...(detail === undefined ? [] : [detail]),
+  );
+const { manager, executor: learning } = learningParts(ledger, paths, owner, {
   ...(process.env.LEARNING_PROMPT && { prompt: process.env.LEARNING_PROMPT }),
   serveFirst: true,
   ...(process.env.LEARNING_HOLD_START_MS && {
     holdStartMs: Number(process.env.LEARNING_HOLD_START_MS),
   }),
 });
-const runner = ledger.reminders.routineRunner({ learning: executor }, { owner });
+// Traces each start's answer, so a run that never records running shows how far it got.
+const executor: RoutineExecutor = {
+  async start(claim, run) {
+    trace("executor start");
+    try {
+      const started = await learning.start(claim, run);
+      trace("executor start returned");
+      return started;
+    } catch (error) {
+      trace("executor start threw", error);
+      throw error;
+    }
+  },
+  reconcile: (claim, ref, runOwner) => learning.reconcile(claim, ref, runOwner),
+};
+// The runner reports what it cannot record, such as a failed write, only here.
+const runner = ledger.reminders.routineRunner(
+  { learning: executor },
+  { owner, onError: (error) => trace("runner error", error) },
+);
+const execution = ledger.database.query(
+  "SELECT run_id, state, ref, owner, error, claimed_at, started_at, settled_at FROM routine_executions",
+);
 const read = ledger.database.query<{ state: string; pausedBy: string | null }, []>(`
   SELECT e.state, r.paused_by_run AS pausedBy
   FROM routine_executions e JOIN routines r USING (routine_id)
@@ -46,10 +76,13 @@ const report = (event: string) =>
     }),
   );
 
-async function until(done: () => boolean) {
+async function until(label: string, done: () => boolean) {
   const deadline = Date.now() + 20_000;
   while (!done()) {
-    if (Date.now() > deadline) throw new Error("condition timeout");
+    if (Date.now() > deadline) {
+      trace(`timed out waiting for ${label} at ${Date.now()} (began ${began})`, execution.all());
+      throw new Error(`condition timeout: ${label}`);
+    }
     await Bun.sleep(5);
   }
 }
@@ -57,9 +90,9 @@ async function until(done: () => boolean) {
 if (mode === "run") {
   runner.drain();
   report("starting");
-  await until(() => read.get()!.state === "running");
+  await until("running", () => read.get()!.state === "running");
   report("running");
-  await until(() => read.get()!.state !== "running");
+  await until("settled", () => read.get()!.state !== "running");
   report("settled");
 } else if (mode === "recover") {
   // A daemon booting beside this one: recovery, then its first reconcile, as at startup.
