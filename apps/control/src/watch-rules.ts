@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { WatchRuleStore } from "./watch-rule-store.ts";
 
 export type WatchEventSource = "t3" | "build" | "connector";
 export type WatchDeliveryAction = "nudge" | "silent" | "badge";
@@ -17,7 +18,7 @@ export interface WatchRule {
 export interface WatchEventInput {
   eventId?: string;
   source: WatchEventSource;
-  /** The watched thing the event is about, such as a T3 thread; a newer event replaces it. */
+  /** Events about the same subject can coalesce within their source. */
   subjectId?: string;
   kind: string;
   title: string;
@@ -42,14 +43,18 @@ export type AmbiguousEventTriager = (
 ) => Promise<WatchDeliveryAction | undefined>;
 
 export interface WatchRulesBrokerOptions {
+  store?: WatchRuleStore;
   /** Optional LLM triage (`gpt-6-luna` Decisions) invoked only when no deterministic rule matches. */
   triageAmbiguous?: AmbiguousEventTriager;
   /** True only when a verified read-only background lane is configured; connectors fail closed otherwise. */
   readOnlyConnectorLaneAvailable?: boolean;
+  /** True when a live call accepted the nudge. Otherwise it remains unread. */
+  deliverNudge?: (event: WatchEventRecord) => boolean;
   onDeliver?: (event: WatchEventRecord) => void;
   onError?: (error: unknown) => void;
   now?: () => number;
   maxUnread?: number;
+  coalesceWindowSeconds?: number;
 }
 
 function cleanText(value: string, max: number): string {
@@ -65,23 +70,27 @@ function cleanText(value: string, max: number): string {
  * and fails closed for connector events when no read-only lane is verified.
  */
 export class WatchRulesBroker {
-  private readonly rules = new Map<string, WatchRule>();
-  private readonly seenEventIds = new Set<string>();
-  private readonly unread: WatchEventRecord[] = [];
+  private readonly store: WatchRuleStore;
+  private readonly pendingCommits = new Map<string, Promise<WatchEventRecord | undefined>>();
   private readonly triageAmbiguous?: AmbiguousEventTriager;
   private readonly readOnlyConnectorLaneAvailable: boolean;
+  private readonly deliverNudge?: (event: WatchEventRecord) => boolean;
   private readonly onDeliver?: (event: WatchEventRecord) => void;
   private readonly onError?: (error: unknown) => void;
   private readonly now: () => number;
   private readonly maxUnread: number;
+  private readonly coalesceWindowMs: number;
 
   constructor(options: WatchRulesBrokerOptions = {}) {
+    this.store = options.store ?? WatchRuleStore.ephemeral();
     this.triageAmbiguous = options.triageAmbiguous;
     this.readOnlyConnectorLaneAvailable = options.readOnlyConnectorLaneAvailable ?? false;
+    this.deliverNudge = options.deliverNudge;
     this.onDeliver = options.onDeliver;
     this.onError = options.onError;
     this.now = options.now ?? Date.now;
-    this.maxUnread = Math.max(10, options.maxUnread ?? 50);
+    this.maxUnread = Math.max(10, Math.floor(options.maxUnread ?? 50));
+    this.coalesceWindowMs = Math.max(0, (options.coalesceWindowSeconds ?? 60) * 1_000);
   }
 
   addRule(input: {
@@ -110,32 +119,28 @@ export class WatchRulesBroker {
       active: true,
       createdAt: new Date(this.now()).toISOString(),
     };
-    this.rules.set(rule.id, rule);
-    return { ...rule };
+    this.store.addRule(rule);
+    return rule;
   }
 
   removeRule(id: string): boolean {
-    return this.rules.delete(id.trim());
+    return this.store.removeRule(id.trim());
   }
 
   listRules(): WatchRule[] {
-    const out: WatchRule[] = [];
-    for (const rule of this.rules.values()) out.push({ ...rule });
-    return out;
+    return this.store.listRules();
   }
 
   unreadBadges(): WatchEventRecord[] {
-    return this.unread.slice();
+    return this.store.unreadBadges(this.maxUnread);
   }
 
   recordUnread(record: WatchEventRecord): void {
-    if (this.unread.some((existing) => existing.eventId === record.eventId)) return;
-    this.unread.push(record);
-    while (this.unread.length > this.maxUnread) this.unread.shift();
+    this.store.recordUnread(record, this.maxUnread);
   }
 
   clearUnread(): void {
-    this.unread.length = 0;
+    this.store.clearUnread();
   }
 
   async ingest(input: WatchEventInput): Promise<WatchEventRecord | undefined> {
@@ -150,35 +155,15 @@ export class WatchRulesBroker {
     if (!kind || !summary) throw new Error("Watch event kind and summary are required");
 
     const eventId = input.eventId?.trim() || randomUUID();
-    if (this.seenEventIds.has(eventId)) return undefined;
-    this.seenEventIds.add(eventId);
-    if (this.seenEventIds.size > 1_000) {
-      const oldest = this.seenEventIds.values().next().value;
-      if (oldest) this.seenEventIds.delete(oldest);
+    const pending = this.pendingCommits.get(eventId);
+    if (pending) {
+      await pending;
+      return undefined;
     }
+    if (this.store.hasSeen(eventId)) return undefined;
     const observedAt = input.observedAt ?? new Date(this.now()).toISOString();
     const subjectId = input.subjectId ? cleanText(input.subjectId, 200) : "";
-
-    const matched = this.matchDeterministic(input.source, kind, `${title} ${summary}`);
-    let delivery: WatchDeliveryAction = matched?.action ?? "silent";
-    if (!matched && this.triageAmbiguous) {
-      try {
-        const triaged = await this.triageAmbiguous({
-          eventId,
-          source: input.source,
-          kind,
-          title,
-          summary,
-          observedAt,
-        });
-        if (triaged) delivery = triaged;
-      } catch (error) {
-        this.onError?.(error);
-        delivery = "badge";
-      }
-    }
-
-    const record: WatchEventRecord = {
+    const event = {
       eventId,
       source: input.source,
       ...(subjectId ? { subjectId } : {}),
@@ -186,15 +171,44 @@ export class WatchRulesBroker {
       title,
       summary,
       observedAt,
-      ...(matched ? { matchedRuleId: matched.id } : {}),
-      delivery,
     };
-    if (delivery === "badge") {
-      this.unread.push(record);
-      while (this.unread.length > this.maxUnread) this.unread.shift();
+    const commit = Promise.resolve().then(() => this.classifyAndRecord(event));
+    this.pendingCommits.set(eventId, commit);
+    let record: WatchEventRecord | undefined;
+    try {
+      record = await commit;
+    } finally {
+      this.pendingCommits.delete(eventId);
     }
+    if (!record) return;
+    if (record.delivery === "nudge" && this.deliverNudge?.(record))
+      this.store.acknowledgeUnread(eventId);
     this.onDeliver?.(record);
     return record;
+  }
+
+  private async classifyAndRecord(
+    event: Omit<WatchEventRecord, "delivery">,
+  ): Promise<WatchEventRecord | undefined> {
+    const matched = this.matchDeterministic(
+      event.source,
+      event.kind,
+      `${event.title} ${event.summary}`,
+    );
+    let delivery: WatchDeliveryAction = matched?.action ?? "silent";
+    if (!matched && this.triageAmbiguous) {
+      try {
+        delivery = (await this.triageAmbiguous(event)) ?? delivery;
+      } catch (error) {
+        this.onError?.(error);
+        delivery = "badge";
+      }
+    }
+
+    const record = { ...event, ...(matched ? { matchedRuleId: matched.id } : {}), delivery };
+    const unread = delivery === "badge" || (delivery === "nudge" && !!this.deliverNudge);
+    if (this.store.recordEvent(record, this.now(), this.coalesceWindowMs, unread, this.maxUnread))
+      return record;
   }
 
   private matchDeterministic(
@@ -203,7 +217,7 @@ export class WatchRulesBroker {
     haystack: string,
   ): WatchRule | undefined {
     const lowerHaystack = haystack.toLowerCase();
-    for (const rule of this.rules.values()) {
+    for (const rule of this.store.listRules()) {
       if (!rule.active) continue;
       if (rule.source !== "any" && rule.source !== source) continue;
       if (rule.kinds && !rule.kinds.includes(kind)) continue;

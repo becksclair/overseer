@@ -106,8 +106,9 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ReminderStore } from "./reminders.ts";
+import { migrateWatchRules } from "./watch-rule-store.ts";
 
-const SCHEMA_VERSION = 34;
+const SCHEMA_VERSION = 35;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1012,6 +1013,11 @@ export class Ledger {
         `);
       });
     if (version < 34) this.reminders.migrate();
+    if (version < 35)
+      this.transaction(() => {
+        migrateWatchRules(this.database);
+        this.database.exec("PRAGMA user_version = 35");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

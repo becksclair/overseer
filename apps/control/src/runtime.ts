@@ -44,6 +44,7 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -2341,41 +2342,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const watchRules: WatchRulesBroker =
     options.watchRules ??
     new WatchRulesBroker({
+      store: new WatchRuleStore(ledger.database),
       readOnlyConnectorLaneAvailable: Boolean(options.backgroundInstance),
       triageAmbiguous: options.triageWatchEvent,
       onError: (error) => options.onError?.(error),
+      deliverNudge: (event) => {
+        const content = event.title ? `${event.title}: ${event.summary}` : event.summary;
+        const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
+        let queuedOnCall = false;
+        for (const [voiceSessionId, conn] of openAiConnections) {
+          if (conn.state !== "ready") continue;
+          if (
+            options.openAiRealtime?.enqueueIdleNudge?.({
+              voiceSessionId,
+              providerSessionId: conn.providerSessionId,
+              content,
+              key,
+            })
+          )
+            queuedOnCall = true;
+        }
+        return queuedOnCall;
+      },
       onDeliver: (event) => {
+        if (event.delivery !== "silent") return;
         const detail = event.title ? `${event.title}: ${event.summary}` : event.summary;
         // What the event is about, so a newer update replaces one not yet heard.
         const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
-        if (event.delivery === "silent") {
-          // Watches are hers, not one session's, so every call she is on hears of them.
-          for (const [voiceSessionId, conn] of openAiConnections) {
-            if (conn.state !== "ready") continue;
-            options.openAiRealtime?.noteWatch?.({
-              voiceSessionId,
-              providerSessionId: conn.providerSessionId,
-              key,
-              brief: `Watched ${event.source} update (${event.kind}): ${detail}`,
-            });
-          }
-          return;
-        }
-        if (event.delivery === "nudge") {
-          let queuedOnCall = false;
-          for (const [voiceSessionId, conn] of openAiConnections) {
-            if (conn.state !== "ready") continue;
-            if (
-              options.openAiRealtime?.enqueueIdleNudge?.({
-                voiceSessionId,
-                providerSessionId: conn.providerSessionId,
-                content: detail,
-                key,
-              })
-            )
-              queuedOnCall = true;
-          }
-          if (!queuedOnCall) watchRules.recordUnread(event);
+        for (const [voiceSessionId, conn] of openAiConnections) {
+          if (conn.state !== "ready") continue;
+          options.openAiRealtime?.noteWatch?.({
+            voiceSessionId,
+            providerSessionId: conn.providerSessionId,
+            key,
+            brief: `Watched ${event.source} update (${event.kind}): ${detail}`,
+          });
         }
       },
     });

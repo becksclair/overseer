@@ -1,5 +1,19 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { WatchRulesBroker, type WatchEventRecord } from "./watch-rules.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { migrateWatchRules, WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRulesBroker, type WatchEventInput, type WatchEventRecord } from "./watch-rules.ts";
+
+const failedBuild: WatchEventInput = {
+  eventId: "build-1",
+  source: "build",
+  subjectId: "desktop",
+  kind: "failed",
+  title: "Test build",
+  summary: "Typecheck failed",
+};
 
 describe("WatchRulesBroker (Phase 3)", () => {
   test("applies deterministic rules before optional ambiguous triage and deduplicates by eventId", async () => {
@@ -92,5 +106,141 @@ describe("WatchRulesBroker (Phase 3)", () => {
       summary: "Checks passed",
     });
     expect(retried?.eventId).toBe("build-42");
+  });
+
+  test("rules, unread fallback, coalescing, and acknowledgments survive reopening SQLite", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-watch-"));
+    const path = join(root, "ledger.sqlite");
+    let database = new Database(path, { strict: true });
+    const delivered: WatchEventRecord[] = [];
+    let now = Date.parse("2026-12-01T10:00:00Z");
+    const openBroker = () =>
+      new WatchRulesBroker({
+        store: new WatchRuleStore(database),
+        now: () => now,
+        coalesceWindowSeconds: 30,
+        deliverNudge: () => false,
+        onDeliver: (event) => delivered.push(event),
+      });
+    const restart = () => {
+      database.close();
+      database = new Database(path, { strict: true });
+      return openBroker();
+    };
+
+    try {
+      migrateWatchRules(database);
+      let broker = openBroker();
+      const rule = broker.addRule({ name: "Build failures", kinds: ["failed"], action: "nudge" });
+      const first = await broker.ingest(failedBuild);
+      expect(first?.matchedRuleId).toBe(rule.id);
+
+      broker = restart();
+      expect(broker.listRules()).toEqual([rule]);
+      expect(broker.unreadBadges()).toEqual([first!]);
+      expect(delivered).toEqual([first!]);
+      expect(await broker.ingest(failedBuild)).toBeUndefined();
+      broker.clearUnread();
+
+      now += 1_000;
+      const coalesced = { ...failedBuild, eventId: "build-2" };
+      expect(await broker.ingest(coalesced)).toBeUndefined();
+      const anotherSource = { ...failedBuild, source: "t3", eventId: "t3-1" } as const;
+      expect(await broker.ingest(anotherSource)).toMatchObject({ eventId: "t3-1" });
+
+      broker = restart();
+      expect(broker.unreadBadges().map(({ eventId }) => eventId)).toEqual(["t3-1"]);
+      expect(await broker.ingest(failedBuild)).toBeUndefined();
+      broker.recordUnread(first!);
+      expect(broker.unreadBadges().map(({ eventId }) => eventId)).toEqual(["t3-1"]);
+
+      now += 29_000;
+      expect(await broker.ingest(coalesced)).toBeUndefined();
+      expect(await broker.ingest({ ...failedBuild, eventId: "build-3" })).toMatchObject({
+        eventId: "build-3",
+      });
+      expect(delivered.map(({ eventId }) => eventId)).toEqual(["build-1", "t3-1", "build-3"]);
+      expect(broker.removeRule(rule.id)).toBe(true);
+      expect(restart().listRules()).toEqual([]);
+    } finally {
+      database.close();
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+
+  test("bounds retention independently so suppressed traffic cannot evict alerts", async () => {
+    using database = new Database(":memory:", { strict: true });
+    migrateWatchRules(database);
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(database), maxUnread: 10 });
+    broker.addRule({ name: "Build failures", kinds: ["failed"], action: "badge" });
+    for (let i = 0; i <= 1_000; i++) {
+      await broker.ingest({ ...failedBuild, eventId: `alert-${i}`, subjectId: undefined });
+    }
+    for (let i = 0; i <= 1_000; i++) {
+      await broker.ingest({ ...failedBuild, eventId: `silent-${i}`, kind: "started" });
+    }
+
+    const rowCount = database.query(
+      "SELECT alert, count(*) AS count FROM watch_events GROUP BY alert",
+    );
+    expect(rowCount.all()).toEqual([
+      { alert: 0, count: 1_000 },
+      { alert: 1, count: 1_000 },
+    ]);
+    expect(broker.unreadBadges().map(({ eventId }) => eventId)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `alert-${991 + i}`),
+    );
+    expect(await broker.ingest({ ...failedBuild, eventId: "alert-1" })).toBeUndefined();
+    expect(await broker.ingest({ ...failedBuild, eventId: "silent-1" })).toBeUndefined();
+    expect(await broker.ingest({ ...failedBuild, eventId: "alert-0" })).toMatchObject({
+      eventId: "alert-0",
+    });
+  });
+
+  test("concurrent retries wait for one triage and one committed delivery", async () => {
+    const triage = Promise.withResolvers<"badge">();
+    const delivered: WatchEventRecord[] = [];
+    let triageCalls = 0;
+    const broker = new WatchRulesBroker({
+      triageAmbiguous: () => {
+        triageCalls += 1;
+        return triage.promise;
+      },
+      onDeliver: (event) => delivered.push(event),
+    });
+    const first = broker.ingest(failedBuild);
+    let retryFinished = false;
+    const retry = broker.ingest(failedBuild).then((result) => {
+      retryFinished = true;
+      return result;
+    });
+    await Bun.sleep(0);
+    const retryFinishedBeforeCommit = retryFinished;
+    triage.resolve("badge");
+    expect(await first).toMatchObject({ eventId: failedBuild.eventId });
+    expect(await retry).toBeUndefined();
+    expect(retryFinishedBeforeCommit).toBe(false);
+    expect(triageCalls).toBe(1);
+    expect(delivered).toHaveLength(1);
+    expect(broker.unreadBadges()).toEqual(delivered);
+  });
+
+  test("concurrent retries fail with the original if SQLite cannot commit the event", async () => {
+    const database = new Database(":memory:", { strict: true });
+    migrateWatchRules(database);
+    const triageStarted = Promise.withResolvers<void>();
+    const triage = Promise.withResolvers<"badge">();
+    const broker = new WatchRulesBroker({
+      store: new WatchRuleStore(database),
+      triageAmbiguous: () => {
+        triageStarted.resolve();
+        return triage.promise;
+      },
+    });
+    const outcomes = Promise.allSettled([broker.ingest(failedBuild), broker.ingest(failedBuild)]);
+    await triageStarted.promise;
+    database.close();
+    triage.resolve("badge");
+    expect((await outcomes).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
   });
 });

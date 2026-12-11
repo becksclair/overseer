@@ -142,7 +142,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 34 });
+    ).toEqual({ user_version: 35 });
     ledger.reminders.create({ title: "Upgraded", dueAt: new Date(T0 + 1).toISOString() }, T0);
     expect(ledger.reminders.fireDue(T0 + 1, T0)).toHaveLength(1);
   });
