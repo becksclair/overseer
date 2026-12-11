@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { ReminderNotFoundError } from "./reminders.ts";
+import { createControlService } from "./service.ts";
 import {
   RoutineNotStartedError,
   type RoutineClaim,
@@ -478,6 +479,137 @@ describe("routine runs", () => {
         0,
       ),
     ).toThrow("action.executor");
+  });
+
+  test("an operator resumes a routine only once its last run's outcome is known", async () => {
+    const path = await ledgerPath();
+    const DAY = 24 * HOUR;
+    const created = Date.now() - 3 * DAY;
+    let ledger = new Ledger(path);
+    const id = learning(ledger, created, "0 9 * * *");
+    const plain = ledger.reminders.create(
+      { title: "Plain", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "plain" },
+      created,
+    ).reminder.id;
+    ledger.reminders.fireDue(created + DAY, created);
+    const lost = new FixtureExecutor();
+    lost.onStart = "hang";
+    ledger.reminders.routineRunner({ fixture: lost }).drain();
+    await settle();
+    // Killed with the start reserved; the next boot, two days ago, paused the routine.
+    const earlier = ledger.reminders.routineRunner(
+      { fixture: new FixtureExecutor() },
+      { now: () => created + DAY + 60_000 },
+    );
+    earlier.recover();
+    await earlier.stop();
+    ledger.close();
+    const runId = lost.starts[0]!.runId;
+
+    const executor = new FixtureExecutor();
+    const token = "operator-token";
+    const authenticate = (request: Request) =>
+      request.headers.get("authorization") === `Bearer ${token}`
+        ? { kind: "admin" as const }
+        : false;
+    let service = createControlService({
+      ledgerPath: path,
+      authenticate,
+      routineExecutors: { fixture: executor },
+    });
+    const call = (route: string, init: RequestInit = {}) =>
+      fetch(`http://127.0.0.1:${service.server.port}${route}`, {
+        ...init,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      });
+    const paused = async () =>
+      ((await (await call("/v1/routines/paused")).json()) as { routines: unknown[] }).routines;
+    const enable = (revision: number, routine = id) =>
+      call(`/v1/routines/${routine}/enable`, {
+        method: "POST",
+        body: JSON.stringify({ revision }),
+      });
+    const restart = async () => {
+      await service.close();
+      service = createControlService({
+        ledgerPath: path,
+        authenticate,
+        routineExecutors: { fixture: executor },
+      });
+      await settle();
+    };
+    cleanups.push(() => service.close());
+    await settle();
+
+    // The user sees the notification, not the routine, and acknowledging only clears it.
+    const list = (await (await call("/v1/reminders")).json()) as {
+      reminders: Array<{ id: string }>;
+      items: Array<{ id: string }>;
+    };
+    expect(list.reminders.map((reminder) => reminder.id)).toEqual([plain]);
+    expect(list.items.map((item) => item.id)).toContain(runId);
+    expect((await call(`/v1/reminder-items/${runId}/ack`, { method: "POST" })).status).toBe(204);
+    await restart();
+    const items = ((await (await call("/v1/reminders")).json()) as { items: Array<{ id: string }> })
+      .items;
+    expect(items.map((item) => item.id)).not.toContain(runId);
+    expect(await paused()).toEqual([
+      {
+        id,
+        title: "Daily learning review",
+        cron: "0 9 * * *",
+        timezone: MADRID,
+        revision: 1,
+        pausedAt: expect.any(String),
+        lastRun: {
+          runId,
+          dueAt: expect.any(String),
+          state: "indeterminate",
+          error: "Interrupted while starting",
+        },
+      },
+    ]);
+
+    // Unresolved: enabling is refused and the pause stays.
+    const unresolved = await enable(1);
+    expect(unresolved.status).toBe(409);
+    expect(await unresolved.json()).toMatchObject({ error: { code: "conflict" } });
+    expect(await paused()).toHaveLength(1);
+
+    // The receipt settles while paused; the routine still waits for the operator.
+    executor.receipts.set(runId, { status: "completed" });
+    await restart();
+    expect(await paused()).toMatchObject([
+      { id, revision: 1, lastRun: { runId, state: "completed", settledAt: expect.any(String) } },
+    ]);
+
+    // Wrong revision, a plain reminder and an unknown ID are refused; then it resumes.
+    expect((await enable(0)).status).toBe(409);
+    expect((await enable(1, plain)).status).toBe(404);
+    expect((await enable(1, crypto.randomUUID())).status).toBe(404);
+    const before = Date.now();
+    const enabled = await enable(1);
+    expect(enabled.status).toBe(200);
+    const { routine } = (await enabled.json()) as {
+      routine: { id: string; revision: number; nextDueAt: string };
+    };
+    expect(routine).toMatchObject({ id, revision: 2 });
+    const next = Date.parse(routine.nextDueAt);
+    expect(next).toBeGreaterThan(before);
+    expect(next - before).toBeLessThanOrEqual(DAY);
+    expect(await paused()).toEqual([]);
+    expect((await enable(2)).status).toBe(409);
+
+    // Nothing that passed while paused ran, and the old run never started again.
+    await restart();
+    expect(executor.starts).toEqual([]);
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(
+      ledger.database
+        .query("SELECT count(*) AS runs FROM routine_runs WHERE routine_id = ?")
+        .get(id),
+    ).toEqual({ runs: 1 });
   });
 
   test("a populated schema 41 ledger upgrades to routine runs with its memory receipts intact", async () => {
