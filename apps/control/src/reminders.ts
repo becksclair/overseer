@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   claimExecution,
   hasOpenExecution,
-  latestExecution,
+  executionStatus,
   RoutineRunner,
   validAction,
   type RoutineAction,
@@ -47,8 +47,11 @@ export type PausedRoutine = {
   timezone: string;
   revision: number;
   pausedAt: string;
-  /** Its latest run, settled or not. Until an open one settles, the routine cannot be enabled. */
-  lastRun: RoutineRunStatus | null;
+  /**
+   * The run whose unknown outcome paused it, as that run stands now. Until it settles, the routine
+   * cannot be enabled.
+   */
+  pausedBy: RoutineRunStatus | null;
 };
 
 export type ScheduledReminder = {
@@ -131,10 +134,12 @@ type RoutineRow = {
   paused_at: number | null;
   /** Set for routines that run something; NULL for reminders. */
   action: string | null;
+  /** The run whose unknown outcome paused this routine, until it is enabled again. */
+  paused_by_run: string | null;
 };
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
-  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action`;
+  timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action, paused_by_run`;
 
 type ItemRow = {
   run_id: string;
@@ -569,7 +574,8 @@ export class ReminderStore {
         timezone: row.timezone,
         revision: row.revision,
         pausedAt: iso(row.paused_at!),
-        lastRun: latestExecution(this.#database, row.routine_id),
+        pausedBy:
+          row.paused_by_run === null ? null : executionStatus(this.#database, row.paused_by_run),
       }));
   }
 
@@ -598,7 +604,8 @@ export class ReminderStore {
       if (next === undefined) throw new Error("cron never fires");
       this.#database
         .query(
-          `UPDATE routines SET paused_at = NULL, next_due_at = ?, revision = revision + 1
+          `UPDATE routines SET paused_at = NULL, paused_by_run = NULL, next_due_at = ?,
+             revision = revision + 1
             WHERE routine_id = ?`,
         )
         .run(next, id);

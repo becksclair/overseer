@@ -107,7 +107,6 @@ export function validAction(value: RoutineAction): string {
   return json;
 }
 
-/** A routine's latest run, as an operator sees it while deciding whether to resume the routine. */
 export type RoutineRunStatus = {
   runId: string;
   dueAt: string;
@@ -116,8 +115,8 @@ export type RoutineRunStatus = {
   settledAt?: string;
 };
 
-/** The open run if there is one (it is what blocks enabling), else the latest by claim time. */
-export function latestExecution(database: Database, routineId: string): RoutineRunStatus | null {
+/** One run's status, as an operator sees it while deciding whether to resume its routine. */
+export function executionStatus(database: Database, runId: string): RoutineRunStatus | null {
   const row = database
     .query<
       {
@@ -128,12 +127,8 @@ export function latestExecution(database: Database, routineId: string): RoutineR
         settled_at: number | null;
       },
       [string]
-    >(
-      `SELECT run_id, due_at, state, error, settled_at FROM routine_executions
-        WHERE routine_id = ?
-        ORDER BY state IN ${OPEN_STATES} DESC, claimed_at DESC, run_id DESC LIMIT 1`,
-    )
-    .get(routineId);
+    >("SELECT run_id, due_at, state, error, settled_at FROM routine_executions WHERE run_id = ?")
+    .get(runId);
   if (!row) return null;
   return {
     runId: row.run_id,

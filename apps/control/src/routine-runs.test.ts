@@ -561,7 +561,7 @@ describe("routine runs", () => {
         timezone: MADRID,
         revision: 1,
         pausedAt: expect.any(String),
-        lastRun: {
+        pausedBy: {
           runId,
           dueAt: expect.any(String),
           state: "indeterminate",
@@ -580,7 +580,7 @@ describe("routine runs", () => {
     executor.receipts.set(runId, { status: "completed" });
     await restart();
     expect(await paused()).toMatchObject([
-      { id, revision: 1, lastRun: { runId, state: "completed", settledAt: expect.any(String) } },
+      { id, revision: 1, pausedBy: { runId, state: "completed", settledAt: expect.any(String) } },
     ]);
 
     // Wrong revision, a plain reminder and an unknown ID are refused; then it resumes.
@@ -610,30 +610,43 @@ describe("routine runs", () => {
         .query("SELECT count(*) AS runs FROM routine_runs WHERE routine_id = ?")
         .get(id),
     ).toEqual({ runs: 1 });
+    expect(routineState(ledger, id)).toMatchObject({ paused_at: null, paused_by_run: null });
   });
 
-  test("the paused list shows the open run that blocks enabling, even after a clock step back", async () => {
-    const ledger = new Ledger(":memory:");
-    cleanups.push(() => ledger.close());
+  test("the paused list keeps the run that caused the pause through settlement, ack and reopen", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
     const id = learning(ledger, nineInMadrid(10) - HOUR, "* * * * *");
     const executor = new FixtureExecutor();
     ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
     ledger.reminders.routineRunner({ fixture: executor }, { now: () => nineInMadrid(10) }).drain();
     await settle();
-    const settled = executor.starts[0]!.runId;
-    executor.finish(settled);
+    const earlier = executor.starts[0]!.runId;
+    executor.finish(earlier);
     await settle();
-    // The wall clock steps back a minute; the next claim is older than the settled one.
+    // The wall clock steps back; the run that pauses the routine is claimed "before" the other.
     ledger.database
       .query("UPDATE routine_executions SET claimed_at = claimed_at + 120000 WHERE run_id = ?")
-      .run(settled);
+      .run(earlier);
     executor.onStart = "fail";
     ledger.reminders.fireDue(nineInMadrid(10) + 60_000, nineInMadrid(10) - HOUR);
-    ledger.reminders.routineRunner({ fixture: executor }).drain();
+    const routines = ledger.reminders.routineRunner({ fixture: executor });
+    routines.drain();
     await settle();
-    const open = executor.starts[1]!.runId;
+    const cause = executor.starts[1]!.runId;
     expect(ledger.reminders.pausedRoutines()).toMatchObject([
-      { id, lastRun: { runId: open, state: "indeterminate" } },
+      { id, pausedBy: { runId: cause, state: "indeterminate" } },
+    ]);
+
+    executor.receipts.set(cause, { status: "failed", error: "review never began" });
+    await routines.reconcile();
+    await routines.stop();
+    expect(ledger.reminders.acknowledge(cause, nineInMadrid(11))).toBe(true);
+    ledger.close();
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.reminders.pausedRoutines()).toMatchObject([
+      { id, pausedBy: { runId: cause, state: "failed", error: "review never began" } },
     ]);
   });
 
