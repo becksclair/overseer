@@ -435,6 +435,27 @@ describe("T3OperatorManager", () => {
       const last = t3.calls.at(-1)!.args;
       expect(last.message).toBe("A small report");
       expect(last.modelSelection).toBeUndefined();
+
+      await writeFile(
+        join(settings, "settings.json"),
+        JSON.stringify({ defaultModelSelection: { ...MODEL, options: null } }),
+      );
+      t3.override("t3_project_list", list, list);
+      t3.override("t3_thread_launch", () => receipt);
+      expect(await manager.reportDefaultModel()).toEqual({
+        instanceId: MODEL.instanceId,
+        model: MODEL.model,
+      });
+      await manager.launchProblemReport({
+        ...request,
+        requestId: "null-options",
+        images: [],
+        message: "Report",
+      });
+      expect(t3.calls.at(-1)!.args.modelSelection).toEqual({
+        ...MODEL,
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
     } finally {
       if (previousProject === undefined) delete process.env.OVERSEER_PROJECT_DIR;
       else process.env.OVERSEER_PROJECT_DIR = previousProject;
@@ -460,8 +481,10 @@ describe("T3OperatorManager", () => {
     t3.override(
       "t3_thread_configure",
       () => ({ modelSelection: model }),
+      () => ({ modelSelection: { ...model, options: null } }),
       () => ({ modelSelection: { ...model, options: [{ id: "effort" }] } }),
     );
+    expect(await manager.threadModel("thread-1")).toEqual(model);
     expect(await manager.threadModel("thread-1")).toEqual(model);
     await expect(manager.threadModel("thread-1")).rejects.toThrow();
   });

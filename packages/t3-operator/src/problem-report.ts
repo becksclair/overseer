@@ -3,10 +3,8 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import {
-  operatorModelSelectionSchema,
-  type OperatorModelSelection,
-} from "@overseer/operator-contract";
+import type { OperatorModelSelection } from "@overseer/operator-contract";
+import { t3ModelSelectionSchema } from "./model-selection.ts";
 import type { T3McpClient } from "./mcp-client.ts";
 
 type Project = {
@@ -53,7 +51,7 @@ export async function savedDefaultModel(
   project: Project,
 ): Promise<OperatorModelSelection | undefined> {
   if (project.defaultModelSelection != null)
-    return operatorModelSelectionSchema.parse(project.defaultModelSelection);
+    return t3ModelSelectionSchema.parse(project.defaultModelSelection);
   // Project reads return null when a new thread inherits the local T3 environment setting.
   const settingsFile = join(
     process.env.T3CODE_HOME ?? join(homedir(), ".t3"),
@@ -68,7 +66,7 @@ export async function savedDefaultModel(
     throw error;
   }
   const selection = JSON.parse(raw).defaultModelSelection;
-  return selection == null ? undefined : operatorModelSelectionSchema.parse(selection);
+  return selection == null ? undefined : t3ModelSelectionSchema.parse(selection);
 }
 
 export async function reportWorkspaceStrategy(directory: string) {

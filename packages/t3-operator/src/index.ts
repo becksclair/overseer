@@ -21,7 +21,6 @@ import {
   idleAbortEventId,
   modelChoice,
   operatorUnavailableReason,
-  operatorModelSelectionSchema,
 } from "@overseer/operator-contract";
 import { DISPLAY_SUMMARY, spokenRichReply } from "@overseer/operator-contract/display";
 import {
@@ -41,6 +40,7 @@ import {
   reportWorkspaceStrategy,
   savedDefaultModel,
 } from "./problem-report.ts";
+import { readThreadModelSelection } from "./model-selection.ts";
 import { uploadAttachments } from "./upload.ts";
 
 export * from "./credential.ts";
@@ -374,16 +374,6 @@ function runIsBehind(latest: string | null | undefined, expected: string): boole
 
 const isNotFound = (error: unknown) =>
   error instanceof T3McpError && error.kind === "definite" && /not.?found/iu.test(error.message);
-
-async function readThreadModelSelection(
-  client: T3McpClient,
-  threadId: string,
-): Promise<OperatorModelSelection> {
-  const { modelSelection } = await client.call<{ modelSelection: unknown }>("t3_thread_configure", {
-    threadId,
-  });
-  return operatorModelSelectionSchema.parse(modelSelection);
-}
 
 export type T3OperatorOptions = {
   client: T3McpClient;
