@@ -125,6 +125,11 @@ contextBridge.exposeInMainWorld("overseer", {
     remove: (ruleId: string) => ipcRenderer.invoke("watch-rules-remove", ruleId),
     clearUnread: () => ipcRenderer.invoke("watch-rules-clear-unread"),
   },
+  connection: {
+    get: () => ipcRenderer.invoke("connection-preference-get"),
+    set: (input: { mode: "local" | "remote"; url?: string; token?: string }) =>
+      ipcRenderer.invoke("connection-preference-set", input),
+  },
   reminders: {
     list: () => ipcRenderer.invoke("reminders-list"),
     ack: (itemId: string) => ipcRenderer.invoke("reminders-ack", itemId),

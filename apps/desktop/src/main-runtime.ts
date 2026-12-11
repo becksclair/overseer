@@ -67,6 +67,12 @@ import {
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
 import {
+  connectionPreferenceView,
+  nextConnectionPreference,
+  readConnectionPreference,
+  writeConnectionPreference,
+} from "./connection-preference.ts";
+import {
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   problemReportRequestSchema,
@@ -109,15 +115,29 @@ type ControlHttpInit = Omit<RequestInit, "body"> & {
   duplex?: "half";
 };
 
-const ownsDaemon = process.platform === "darwin" && app.isPackaged;
-const primaryInstance = !ownsDaemon || app.requestSingleInstanceLock();
+const packagedMac = process.platform === "darwin" && app.isPackaged;
+const primaryInstance = !packagedMac || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
+// Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
+// the packaged app ignores that variable, as it always has.
+const connectionPreference = readConnectionPreference(daemonDirectory);
+const preferenceApplies = packagedMac || !process.env.OVERSEER_CONTROL_URL;
+const remoteRoute =
+  preferenceApplies && connectionPreference.mode === "remote"
+    ? { url: connectionPreference.url, token: connectionPreference.token }
+    : undefined;
+// A damaged saved choice routes nowhere until it is fixed in settings, rather than silently
+// switching to the bundled service.
+const unusablePreference = preferenceApplies && connectionPreference.mode === "unusable";
+// A remote overseerd runs and is stopped by its own host; this app never starts or stops it.
+const ownsDaemon = packagedMac && connectionPreference.mode === "local";
 let daemonEnvironment = ownsDaemon && primaryInstance ? { ...process.env } : undefined;
 let daemon: OwnedDaemon | undefined;
 let ownedRoute: DesktopControlRoute | undefined;
 let quitting = false;
 
 // Pass shell credentials only to the daemon. Chromium and renderer subprocesses inherit the scrubbed environment.
+const launchOpenAiKey = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 
 protocol.registerSchemesAsPrivileged([
@@ -406,6 +426,11 @@ const geminiCoordinator = new DesktopGeminiCoordinator({
 });
 
 function controlRoute() {
+  if (remoteRoute) return remoteRoute;
+  if (unusablePreference)
+    throw new Error(
+      "The saved service connection can't be used. Choose one in Service connection.",
+    );
   if (ownsDaemon) {
     if (!ownedRoute) throw new Error("The bundled overseerd is unavailable.");
     return ownedRoute;
@@ -451,11 +476,17 @@ function controlHttpBaseUrl() {
 async function controlHealth() {
   try {
     const response = await fetch(new URL("/health", controlHttpBaseUrl()), {
+      redirect: "error",
       signal: AbortSignal.timeout(2_000),
     });
     if (!response.ok) return { online: false };
     const body = await response.json();
-    return { online: body?.ok === true };
+    if (body?.ok !== true) return { online: false };
+    // /health is public; online also means this app's token is still accepted.
+    const authorized = await controlHttpRequest("/v1/settings/defaults", {
+      signal: AbortSignal.timeout(2_000),
+    });
+    return { online: authorized.available };
   } catch {
     return { online: false };
   }
@@ -466,7 +497,12 @@ async function controlHttpRequest(
   options: ControlHttpInit = {},
   onUnconfirmed?: () => ControlHttpResult,
 ): Promise<ControlHttpResult> {
-  const token = controlToken();
+  let token;
+  try {
+    token = controlToken();
+  } catch (error) {
+    return { available: false, reason: error instanceof Error ? error.message : String(error) };
+  }
   if (!token)
     return {
       available: false,
@@ -481,6 +517,8 @@ async function controlHttpRequest(
     response = await fetch(url, {
       ...(options as RequestInit),
       headers,
+      // The token is bound to this destination; never let a redirect carry it elsewhere.
+      redirect: "error",
       signal: options.signal ?? AbortSignal.timeout(10_000),
     });
     text = await response.text();
@@ -585,7 +623,7 @@ function createWindow() {
   });
   nativeTheme.on("updated", updateCanvasColor);
   window.once("closed", () => nativeTheme.off("updated", updateCanvasColor));
-  if (ownsDaemon) app.on("second-instance", () => showDesktopWindow(window));
+  if (packagedMac) app.on("second-instance", () => showDesktopWindow(window));
   const allowClose = installCloseToTray(app, window);
   installMacReleaseUpdater(window, allowClose, stopDaemon);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -1551,6 +1589,46 @@ ipcMain.handle("settings-capabilities", (_event, search?: string, includeFavorit
   const query = params.toString();
   return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
 });
+ipcMain.handle("connection-preference-get", () => ({
+  saved: connectionPreferenceView(readConnectionPreference(daemonDirectory)),
+  active: remoteRoute
+    ? { mode: "remote", url: remoteRoute.url }
+    : { mode: unusablePreference ? "unusable" : "local" },
+}));
+ipcMain.handle("connection-preference-set", async (_event, input) => {
+  let preference;
+  try {
+    preference = nextConnectionPreference(readConnectionPreference(daemonDirectory), input);
+  } catch (error) {
+    return { available: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+  if (preference.mode === "remote") {
+    // Check the server accepts this token before switching, so a typo cannot strand the app.
+    try {
+      const response = await fetch(
+        new URL("/v1/settings/defaults", routedControlHttpBaseUrl(preference)),
+        {
+          headers: { Authorization: `Bearer ${preference.token}` },
+          redirect: "error",
+          signal: AbortSignal.timeout(5_000),
+        },
+      );
+      await response.body?.cancel();
+      if (response.status === 401 || response.status === 403)
+        return { available: false, reason: "The server rejected this control token." };
+      if (!response.ok)
+        return { available: false, reason: `The server answered HTTP ${response.status}.` };
+    } catch {
+      return { available: false, reason: "Couldn't reach overseerd at that address." };
+    }
+  }
+  writeConnectionPreference(daemonDirectory, preference);
+  // The relaunched app inherits this environment; a later switch to Local needs the shell key back.
+  if (launchOpenAiKey) process.env.OPENAI_API_KEY = launchOpenAiKey;
+  app.relaunch();
+  app.quit();
+  return { available: true };
+});
 ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/defaults"));
 ipcMain.handle("settings-defaults-patch", (_event, body) =>
   controlHttpRequest("/v1/settings/defaults", {
@@ -1663,6 +1741,7 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ ...record.identity, sdp, dcid }),
+      redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
   } catch (error) {

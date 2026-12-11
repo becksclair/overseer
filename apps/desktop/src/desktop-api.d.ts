@@ -133,6 +133,13 @@ interface Window {
       add(input: { threadId: string; label?: string }): Promise<SettingsResponse>;
       remove(threadId: string): Promise<SettingsResponse>;
     };
+    connection: {
+      get(): Promise<{
+        saved: { mode: "local" | "unusable" } | { mode: "remote"; url: string };
+        active: { mode: "local" | "unusable" } | { mode: "remote"; url: string };
+      }>;
+      set(input: { mode: "local" | "remote"; url?: string; token?: string }): Promise<Availability>;
+    };
     reminders: {
       list(): Promise<SettingsResponse>;
       ack(itemId: string): Promise<SettingsResponse>;
