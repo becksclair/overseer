@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
@@ -75,7 +88,291 @@ function accepted(commandId: string): EventDraft {
   };
 }
 
+function writeRegisteredAttachment(
+  ledger: Ledger,
+  root: string,
+  epoch: number,
+  content: string,
+  createdAt: number,
+) {
+  const id = randomUUID();
+  writeFileSync(join(root, id), content);
+  ledger.registerAttachment({
+    id,
+    filename: "fixture.txt",
+    mime: "text/plain",
+    sizeBytes: Buffer.byteLength(content),
+    sha256: createHash("sha256").update(content).digest("hex"),
+    sessionId: "session-1",
+    ownerId: "desktop-client",
+    connectionEpoch: epoch,
+    createdAt,
+  });
+  return id;
+}
+
 describe("daemon attachment spool", () => {
+  test.each(["mixed", "generated names only"])(
+    "refuses an unrelated configured root with %s",
+    async (kind) => {
+      const { ledger, epoch, store } = setup();
+      await store.close();
+      const unrelated = join(roots.at(-1)!, "unrelated");
+      mkdirSync(unrelated, { mode: 0o700 });
+      const now = Date.now();
+      const expired = writeRegisteredAttachment(
+        ledger,
+        store.root,
+        epoch,
+        "actual blob",
+        now - 3_600_001,
+      );
+      const unrelatedFiles = {
+        [randomUUID()]: "other UUID file",
+        [expired]: kind === "mixed" ? "actual blob" : "wrong bytes",
+        ...(kind === "mixed" ? { "notes.txt": "unrelated notes" } : {}),
+      };
+      for (const [name, content] of Object.entries(unrelatedFiles))
+        writeFileSync(join(unrelated, name), content);
+      const invalidStore = new AttachmentStore(unrelated, ledger);
+      try {
+        await expect(invalidStore.sweep(now)).rejects.toThrow("not a dedicated spool");
+        expect(ledger.attachmentRecord(expired)?.createdAt).toBe(now - 3_600_001);
+        expect(readFileSync(join(store.root, expired), "utf8")).toBe("actual blob");
+        for (const [name, content] of Object.entries(unrelatedFiles))
+          expect(readFileSync(join(unrelated, name), "utf8")).toBe(content);
+      } finally {
+        await invalidStore.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("adopts the ledger's legacy sidecar with only an orphaned upload", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
+    roots.push(root);
+    const databasePath = join(root, "ledger.sqlite");
+    const sidecar = `${databasePath}.attachments`;
+    mkdirSync(sidecar, { mode: 0o700 });
+    const orphan = join(sidecar, randomUUID());
+    writeFileSync(orphan, "orphan");
+    const ledger = new Ledger(databasePath);
+    const store = new AttachmentStore(sidecar, ledger);
+    try {
+      await store.sweep();
+      expect(existsSync(orphan)).toBeFalse();
+    } finally {
+      await store.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["alias", "shared"])(
+    "refuses an unsafe root (%s) even with a matching blob",
+    async (kind) => {
+      const { ledger, epoch, store } = setup();
+      await store.close();
+      const root = roots.at(-1)!;
+      const unrelated = join(root, "unrelated");
+      const configured = kind === "alias" ? join(root, "alias") : unrelated;
+      mkdirSync(unrelated, { mode: 0o700 });
+      if (kind === "alias") symlinkSync(unrelated, configured, "dir");
+      else chmodSync(unrelated, 0o777);
+      const now = Date.now();
+      const expired = writeRegisteredAttachment(
+        ledger,
+        unrelated,
+        epoch,
+        "fixture",
+        now - 3_600_001,
+      );
+      const invalidStore = new AttachmentStore(configured, ledger);
+      try {
+        await expect(invalidStore.sweep(now)).rejects.toThrow("not a dedicated spool");
+        expect(ledger.attachmentRecord(expired)?.id).toBe(expired);
+        expect(readFileSync(join(unrelated, expired), "utf8")).toBe("fixture");
+      } finally {
+        await invalidStore.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("concurrent stores adopt a verified legacy spool and expire only generated files", async () => {
+    const { ledger, epoch, store } = setup();
+    await store.close();
+    const legacy = join(roots.at(-1)!, "legacy");
+    mkdirSync(legacy, { mode: 0o700 });
+    const now = Date.now();
+    const kept = writeRegisteredAttachment(ledger, legacy, epoch, "retained", now);
+    const expired = writeRegisteredAttachment(ledger, legacy, epoch, "expired", now - 3_600_001);
+    const orphan = randomUUID();
+    const oldTemporary = `.tmp-${randomUUID()}`;
+    const freshTemporary = `.tmp-${randomUUID()}`;
+    for (const name of [orphan, oldTemporary, freshTemporary])
+      writeFileSync(join(legacy, name), "fixture");
+    utimesSync(join(legacy, oldTemporary), new Date(now - 3_600_001), new Date(now - 3_600_001));
+    const adopted = new AttachmentStore(legacy, ledger);
+    const reopened = new Ledger(join(roots.at(-1)!, "ledger.sqlite"));
+    const peer = new AttachmentStore(legacy, reopened);
+    try {
+      await Promise.all([adopted.sweep(now), peer.sweep(now)]);
+      expect(ledger.attachmentRecord(expired)).toBeUndefined();
+      expect(ledger.attachmentRecord(kept)?.id).toBe(kept);
+      expect(readFileSync(join(legacy, kept), "utf8")).toBe("retained");
+      expect(existsSync(join(legacy, expired))).toBeFalse();
+      expect(existsSync(join(legacy, orphan))).toBeFalse();
+      expect(existsSync(join(legacy, oldTemporary))).toBeFalse();
+      expect(existsSync(join(legacy, freshTemporary))).toBeTrue();
+
+      for (const name of ["notes.txt", ".tmp-not-an-upload"]) {
+        writeFileSync(join(legacy, name), "unrelated");
+        utimesSync(join(legacy, name), new Date(0), new Date(0));
+      }
+      await adopted.sweep(now);
+      expect(readFileSync(join(legacy, "notes.txt"), "utf8")).toBe("unrelated");
+      expect(readFileSync(join(legacy, ".tmp-not-an-upload"), "utf8")).toBe("unrelated");
+    } finally {
+      await Promise.all([adopted.close(), peer.close()]);
+      reopened.close();
+      ledger.close();
+    }
+  });
+
+  test("direct sweep revalidates the spool after its root is replaced", async () => {
+    const { ledger, epoch, store } = setup();
+    await store.close();
+    const now = Date.now();
+    const attachment = writeRegisteredAttachment(ledger, store.root, epoch, "genuine", now);
+    const original = `${store.root}-original`;
+    renameSync(store.root, original);
+    mkdirSync(store.root, { mode: 0o700 });
+    writeFileSync(join(store.root, attachment), "unrelated");
+    try {
+      await expect(store.sweep(now + 3_600_001)).rejects.toThrow("not a dedicated spool");
+      expect(ledger.attachmentRecord(attachment)?.id).toBe(attachment);
+      expect(readFileSync(join(store.root, attachment), "utf8")).toBe("unrelated");
+      expect(readFileSync(join(original, attachment), "utf8")).toBe("genuine");
+    } finally {
+      await store.close();
+      ledger.close();
+    }
+  });
+
+  test("only one ledger can claim a concurrently opened empty spool", async () => {
+    const first = setup();
+    const second = setup();
+    await Promise.all([first.store.close(), second.store.close()]);
+    const shared = join(roots.at(-1)!, "shared-spool");
+    mkdirSync(shared, { mode: 0o700 });
+    const claims = [first, second].map(({ ledger, epoch }) => ({
+      ledger,
+      epoch,
+      store: new AttachmentStore(shared, ledger),
+    }));
+    try {
+      const results = await Promise.allSettled(claims.map(({ store }) => store.sweep()));
+      expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+      const winning = results.findIndex(({ status }) => status === "fulfilled");
+      const owner = claims[winning]!;
+      const other = claims[1 - winning]!;
+      const id = writeRegisteredAttachment(owner.ledger, shared, owner.epoch, "kept", Date.now());
+      await expect(other.store.sweep()).rejects.toThrow("not a dedicated spool");
+      expect(readFileSync(join(shared, id), "utf8")).toBe("kept");
+      expect(owner.ledger.attachmentRecord(id)?.id).toBe(id);
+    } finally {
+      await Promise.all(claims.map(({ store }) => store.close()));
+      for (const { ledger } of claims) ledger.close();
+    }
+  });
+
+  test("retains its claim when the durable ledger and spool are moved together", async () => {
+    const { ledger, epoch, store } = setup();
+    await store.close();
+    const id = writeRegisteredAttachment(ledger, store.root, epoch, "kept", Date.now());
+    const root = roots.at(-1)!;
+    const originalDatabase = ledger.database.filename;
+    ledger.close();
+    const nextDatabase = join(root, "moved.sqlite");
+    const nextSpool = `${nextDatabase}.attachments`;
+    renameSync(originalDatabase, nextDatabase);
+    renameSync(store.root, nextSpool);
+    const reopened = new Ledger(nextDatabase);
+    const moved = new AttachmentStore(nextSpool, reopened);
+    try {
+      await moved.sweep();
+      expect(readFileSync(join(nextSpool, id), "utf8")).toBe("kept");
+      expect(reopened.attachmentRecord(id)?.id).toBe(id);
+    } finally {
+      await moved.close();
+      reopened.close();
+    }
+  });
+
+  test("a copied ledger cannot claim the source ledger's spool", async () => {
+    const { ledger, epoch, store } = setup();
+    await store.close();
+    const now = Date.now();
+    const id = writeRegisteredAttachment(ledger, store.root, epoch, "source", now - 3_600_001);
+    const databasePath = ledger.database.filename;
+    ledger.close();
+    const clonePath = join(roots.at(-1)!, "clone.sqlite");
+    copyFileSync(databasePath, clonePath);
+    const clone = new Ledger(clonePath);
+    const contender = new AttachmentStore(store.root, clone);
+    try {
+      await expect(contender.sweep(now)).rejects.toThrow("not a dedicated spool");
+      expect(clone.attachmentRecord(id)?.id).toBe(id);
+      expect(readFileSync(join(store.root, id), "utf8")).toBe("source");
+    } finally {
+      await contender.close();
+      clone.close();
+    }
+  });
+
+  test.skipIf(process.getuid?.() === 0)(
+    "a failed marker publication leaves the expiry and cleanup retryable",
+    async () => {
+      const { ledger, epoch, store } = setup();
+      await store.close();
+      const legacy = join(roots.at(-1)!, "legacy");
+      mkdirSync(legacy, { mode: 0o700 });
+      const now = Date.now();
+      const id = writeRegisteredAttachment(ledger, legacy, epoch, "retry", now - 3_600_001);
+      chmodSync(legacy, 0o500);
+      const guarded = new AttachmentStore(legacy, ledger);
+      try {
+        await expect(guarded.sweep(now)).rejects.toMatchObject({ code: "EACCES" });
+        expect(ledger.attachmentRecord(id)?.id).toBe(id);
+        expect(readFileSync(join(legacy, id), "utf8")).toBe("retry");
+        chmodSync(legacy, 0o700);
+        await guarded.sweep(now);
+        expect(ledger.attachmentRecord(id)).toBeUndefined();
+        expect(existsSync(join(legacy, id))).toBeFalse();
+      } finally {
+        chmodSync(legacy, 0o700);
+        await guarded.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test("two stores using the same in-memory ledger share its spool claim", async () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
+    roots.push(root);
+    const ledger = new Ledger(":memory:");
+    const first = new AttachmentStore(root, ledger);
+    try {
+      await first.sweep();
+      const second = new AttachmentStore(root, ledger);
+      await second.sweep();
+      await second.close();
+    } finally {
+      await first.close();
+      ledger.close();
+    }
+  });
+
   test("imports thread-owned charts and media, serves byte ranges after restart, and removes them with the session", async () => {
     const threadId = "mcp:launch:" + "a".repeat(64);
     const { ledger, store } = setup(threadId);
