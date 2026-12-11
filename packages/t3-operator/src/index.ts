@@ -738,9 +738,7 @@ export class T3Operator implements OperatorContract {
         }
         case "coordinator-report": {
           const message = renderCoordinatorWorkerReport(action.report);
-          const providerMessageId = await retryAmbiguous(() =>
-            this.#send(message, commandId, "auto"),
-          );
+          const providerMessageId = await this.#send(message, commandId, "auto");
           return {
             kind: "accepted",
             commandId,

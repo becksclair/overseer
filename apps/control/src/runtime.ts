@@ -626,6 +626,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const recoveredTask = recovered[0];
   // Rebuild the reply so far, and whether the task was already sent back: each happens once.
   const recoveredActive: ActiveTask | undefined = recoveredTask ? { ...recoveredTask } : undefined;
+  // Report attempts survive restart in the worker outbox. Once Cancel is recorded, an
+  // uncertain report can only be checked for a receipt, including during startup recovery.
+  function holdCancelledReport(task: ActiveTask): void {
+    if (
+      task.cancelledBy &&
+      task.state === "active" &&
+      ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId).length
+    ) {
+      Object.assign(
+        task,
+        ledger.transitionTaskDispatch(
+          task.commandId,
+          "active",
+          "indeterminate",
+          "Coordinator report delivery is unknown",
+        ),
+      );
+    }
+  }
+  if (recoveredActive) {
+    recoveredActive.cancelledBy = recoveredActions.find(
+      (action) =>
+        action.kind === "abort" &&
+        action.sessionId === recoveredActive.sessionId &&
+        action.taskId === recoveredActive.taskId,
+    )?.commandId;
+    holdCancelledReport(recoveredActive);
+  }
   for (const event of recoveredActive ? ledger.replay(recoveredActive.sessionId, 0).events : []) {
     if (!recoveredActive || event.taskId !== recoveredActive.taskId) continue;
     if (event.type === "AssistantTurnFinal")
@@ -1420,7 +1448,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return;
     const operator = await operatorForSession(task);
-    if (!canStillSend(task, operator)) return;
+    const mayDeliver = () =>
+      !task.cancelledBy && task.state === "active" && canStillSend(task, operator);
+    if (!mayDeliver()) return;
     if (operator.target.threadId !== report.coordinatorOpenCodeSessionId) {
       ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "binding_superseded");
       replayDeferredCoordinatorCompletion();
@@ -1433,45 +1463,43 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       report,
     };
     const attempt = ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId);
-    let result: OperatorResult | undefined;
-    let reconciliationCount = 0;
-    if (attempt === "dispatching" || attempt === "indeterminate") {
-      result = await operator.reconcile(commandId, action);
-      reconciliationCount += 1;
-    } else if (ledger.claimCoordinatorWorkerReportDelivery(report.reportId))
-      result = await operator.dispatch(action);
-    else return;
-    if (!result || result.kind === "indeterminate") {
-      if (ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId) === "dispatching")
-        ledger.markCoordinatorWorkerReportDeliveryIndeterminate(report.reportId);
-      while (reconciliationCount < 3) {
+    const recovering = attempt === "dispatching" || attempt === "indeterminate";
+    if (!recovering && !ledger.claimCoordinatorWorkerReportDelivery(report.reportId)) return;
+    const answered = slot.beginSend(task);
+    try {
+      let result = recovering ? undefined : await operator.dispatch(action);
+      for (
+        let retries = 0;
+        retries < 3 && (!result || result.kind === "indeterminate");
+        retries++
+      ) {
+        if (ledger.coordinatorWorkerReportDeliveryAttempt(report.reportId) === "dispatching")
+          ledger.markCoordinatorWorkerReportDeliveryIndeterminate(report.reportId);
+        if (!mayDeliver()) return;
         result = await operator.reconcile(commandId, action);
-        reconciliationCount += 1;
-        if (result && result.kind !== "indeterminate") break;
-        await Promise.resolve();
       }
-      if (!result || result.kind === "indeterminate") {
-        // Keep the durable report outstanding. A bounded reconciliation pass may stop
-        // for this runtime, but only authoritative admission may consume the report
-        // and release the parent completion fence.
-        return;
+      if (!result || result.kind === "indeterminate") return;
+      if (result.kind === "rejected") {
+        ledger.clearRejectedCoordinatorReportAttempt(report.reportId);
+        throw new Error("Coordinator rejected a sanitized worker report");
       }
+      if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
+      ledger.consumeCoordinatorWorkerReport({
+        voiceSessionId: report.voiceSessionId,
+        delegationId: report.delegationId,
+        taskId: report.taskId,
+        coordinatorOpenCodeSessionId: report.coordinatorOpenCodeSessionId,
+        expectedThreadGeneration: report.expectedThreadGeneration,
+        expectedContextEpoch: report.expectedContextEpoch,
+        workerTaskId: report.workerTaskId,
+        workerPrincipalId: report.workerPrincipalId,
+        reportId: report.reportId,
+      });
+      task.latestAcceptedFollowup = commandId;
+    } finally {
+      holdCancelledReport(task);
+      answered();
     }
-    if (result.kind !== "accepted") {
-      throw new Error("Coordinator rejected a sanitized worker report");
-    }
-    if (ledger.coordinatorWorkerReportDisposition(report.reportId)) return;
-    ledger.consumeCoordinatorWorkerReport({
-      voiceSessionId: report.voiceSessionId,
-      delegationId: report.delegationId,
-      taskId: report.taskId,
-      coordinatorOpenCodeSessionId: report.coordinatorOpenCodeSessionId,
-      expectedThreadGeneration: report.expectedThreadGeneration,
-      expectedContextEpoch: report.expectedContextEpoch,
-      workerTaskId: report.workerTaskId,
-      workerPrincipalId: report.workerPrincipalId,
-      reportId: report.reportId,
-    });
     replayDeferredCoordinatorCompletion();
   };
 
@@ -1716,6 +1744,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // A task that ended meanwhile completed its actions with it.
     if (!isActive(task)) return;
     const abort = claimed.kind === "abort";
+    if (abort) holdCancelledReport(task);
     const operator = await resolveOperator(task);
     // Nothing overtakes a send on the thread. Check the durable outcome after the last wait,
     // including on a fresh process where the original send's answer is no longer cached.
@@ -1723,7 +1752,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!isActive(task)) return;
     if (abort && task.state === "indeterminate") {
       // With no action, reconcile only reads the receipt. Passing the prompt here can send it.
-      const followups = ledger.followupSends(task.commandId);
+      const followups = [
+        ...ledger.followupSends(task.commandId),
+        ...ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId),
+      ];
       let confirmed = true;
       for (const id of followups.length ? followups : [task.commandId]) {
         const receipt = await operator?.reconcile(id).catch(() => undefined);

@@ -6,6 +6,7 @@ import { $ } from "bun";
 import {
   T3McpClient,
   T3OperatorManager,
+  type OperatorAction,
   type OperatorEvent,
   type OperatorTarget,
 } from "./index.ts";
@@ -703,6 +704,41 @@ describe("T3Operator.dispatch", () => {
     expect(
       (await operator.reconcile("c1", { kind: "prompt", text: "x", commandId: "c1" }))?.kind,
     ).toBe("accepted");
+  });
+
+  test("an ambiguous coordinator report makes one attempt until explicitly reconciled", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const commandId = "coordinator-report:report-1";
+    const action: OperatorAction = {
+      kind: "coordinator-report",
+      commandId,
+      report: {
+        policyVersion: 1,
+        voiceSessionId: "voice",
+        delegationId: "delegation",
+        taskId: "task",
+        coordinatorOpenCodeSessionId: target.threadId,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+        workerTaskId: "child",
+        workerPrincipalId: "worker",
+        reportId: "report-1",
+        sequence: 1,
+        kind: "completed",
+        summary: "Done",
+        provenance: { verificationState: "passed", artifactRefs: [] },
+        metrics: { summaryUtf8Bytes: 4, artifactCount: 0, artifactUtf8Bytes: 0 },
+        deliveryState: "pending",
+        acceptedAt: new Date().toISOString(),
+      },
+    };
+    t3.override("t3_thread_send", unavailable);
+    const result = await operator.dispatch(action);
+    expect(result.kind).toBe("indeterminate");
+    expect(await operator.reconcile(commandId)).toEqual(result);
+    expect(t3.calls.filter((call) => call.tool === "t3_thread_send")).toHaveLength(1);
+    expect((await operator.reconcile(commandId, action))?.kind).toBe("accepted");
   });
 
   test("an interrupt whose answer was lost is asked again under the same key", async () => {

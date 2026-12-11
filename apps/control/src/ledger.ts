@@ -4908,6 +4908,28 @@ export class Ledger {
       .map((row) => this.mapCoordinatorWorkerReport(row, row));
   }
 
+  unconfirmedCoordinatorReportSends(sessionId: string, taskId: string): string[] {
+    return this.database
+      .query<{ report_id: string }, [string, string]>(`
+        SELECT a.report_id FROM coordinator_report_delivery_attempts a
+        JOIN coordinator_worker_reports r ON r.report_id = a.report_id
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE t.session_id = ? AND t.task_id = ? AND a.state IN ('dispatching', 'indeterminate')
+          AND r.delivery_state = 'pending' AND d.report_id IS NULL
+      `)
+      .all(sessionId, taskId)
+      .map(({ report_id }) => `coordinator-report:${report_id}`);
+  }
+
+  clearRejectedCoordinatorReportAttempt(reportId: string): void {
+    this.database
+      .query(
+        "DELETE FROM coordinator_report_delivery_attempts WHERE report_id = ? AND state IN ('dispatching', 'indeterminate')",
+      )
+      .run(reportId);
+  }
+
   claimCoordinatorWorkerReportDelivery(reportId: string): boolean {
     return this.transaction(() => {
       const report = this.coordinatorWorkerReportRow(reportId);

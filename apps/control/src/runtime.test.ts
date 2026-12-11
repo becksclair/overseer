@@ -260,8 +260,7 @@ class HeldSendOperator extends FakeOperator {
       return this.abortAnswer === "accepted"
         ? { kind: "accepted", commandId: action.commandId }
         : { kind: this.abortAnswer, commandId: action.commandId, reason: "T3 did not answer" };
-    if (action.kind !== "prompt" || !this.held.has(action.commandId))
-      return { kind: "accepted", commandId: action.commandId };
+    if (!this.held.has(action.commandId)) return { kind: "accepted", commandId: action.commandId };
     return await new Promise<OperatorResult>((resolve) => {
       this.#prompts.set(action.commandId, resolve);
     });
@@ -3463,6 +3462,95 @@ describe("operator runtime", () => {
       ledger.close();
     }
   });
+
+  test.each(["accepted", "indeterminate"] as const)(
+    "Cancel waits for a coordinator report with an %s receipt",
+    async (outcome) => {
+      const operator = new HeldSendOperator();
+      const reportId = "child-report-cancel";
+      const reportCommand = `coordinator-report:${reportId}`;
+      operator.held.add(reportCommand);
+      const path = runtimeDatabasePath();
+      const ledger = new Ledger(":memory:");
+      const { runtime, inbox, session, close } = await voiceTask(operator, { ledger });
+      const parentCommand = operator.actions[0]!.commandId;
+      try {
+        const { task, reportCapability } = runtime.issueCoordinatorWorkerTask({
+          workerTaskId: "child-task",
+          workerPrincipalId: "child-worker",
+        });
+        const payload = {
+          voiceSessionId: task.voiceSessionId,
+          delegationId: task.delegationId,
+          taskId: task.taskId,
+          coordinatorOpenCodeSessionId: task.coordinatorOpenCodeSessionId,
+          expectedThreadGeneration: task.expectedThreadGeneration,
+          expectedContextEpoch: task.expectedContextEpoch,
+          workerTaskId: task.workerTaskId,
+          reportId,
+          sequence: 1,
+          kind: "status",
+          summary: "Worker started",
+          provenance: { verificationState: "passed", artifactRefs: [] },
+        };
+        const authentication = { workerPrincipalId: task.workerPrincipalId, reportCapability };
+        const delivery = runtime.submitCoordinatorWorkerReport(payload, authentication);
+        await until(() => operator.actions.some((action) => action.commandId === reportCommand));
+        inbox.socket.send(
+          JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+        );
+        await answerTo(inbox, "cancel");
+        const interruptedEarly = operator.actions.some((action) => action.kind === "abort");
+        // Preserve the crash window after Cancel is acknowledged and before the report answers.
+        if (outcome === "indeterminate") ledger.database.query("VACUUM INTO ?").run(path);
+        const queued = runtime.submitCoordinatorWorkerReport(
+          { ...payload, reportId: "later-report", sequence: 2, kind: "completed" },
+          authentication,
+        );
+        operator.answerPrompt(reportCommand, outcome);
+        const report = await delivery;
+        await queued;
+        expect(
+          operator.actions.some((action) => action.commandId === "coordinator-report:later-report"),
+        ).toBeFalse();
+        expect(interruptedEarly).toBeFalse();
+        if (outcome === "accepted") {
+          await until(() => ledger.taskDispatchForCommand(parentCommand)?.state === "cancelled");
+          expect(report.deliveryState).toBe("consumed");
+          expect(operator.sent().at(-1)).toBe("abort:cancel");
+        } else {
+          await until(() => operator.reconciled.includes(reportCommand));
+          expect(report.deliveryState).toBe("pending");
+          expect(operator.reconcileActions).toEqual([]);
+          expect(operator.actions.some((action) => action.kind === "abort")).toBeFalse();
+          expect(ledger.taskDispatchForCommand(parentCommand)?.state).toBe("indeterminate");
+        }
+      } finally {
+        await close();
+        ledger.close();
+      }
+      if (outcome === "accepted") return;
+
+      const recovered = new HeldSendOperator();
+      const recoveredLedger = new Ledger(path);
+      const restarted = await createOperatorRuntime({
+        ledger: recoveredLedger,
+        operators: managerFor(recovered),
+      });
+      try {
+        const { inbox: next, session: resumed } = await resumeRecovered(restarted.port);
+        delegateAnother(next, resumed.connectionEpoch, "next");
+        expect((await answerTo(next, "next")).type).toBe("error");
+        expect(recoveredLedger.taskDispatchForCommand(parentCommand)?.state).toBe("indeterminate");
+        expect(recovered.actions).toEqual([]);
+        expect(recovered.reconcileActions).toEqual([]);
+        next.socket.close();
+      } finally {
+        await restarted.close();
+        recoveredLedger.close();
+      }
+    },
+  );
 
   test("keeps indeterminate coordinator report delivery outstanding after bounded reconciliation", async () => {
     const operator = new IndeterminateReportOperator();
