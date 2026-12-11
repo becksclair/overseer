@@ -5,7 +5,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installPortablePlugin, planPortablePluginImport } from "./portable-plugin-import.ts";
+import { ImportDirectory } from "./portable-plugin-import-files.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
 import type { discoverPortablePlugins } from "./portable-plugins.ts";
 
@@ -191,6 +194,28 @@ test("excludes escaping paths and aborts on a selected linked file", async () =>
   expect(existsSync(join(local.home, "plugins"))).toBe(false);
 });
 
+test("document opens stay bound to the selected directory and publication preserves an empty destination", async () => {
+  using local = fixture();
+  local.put("selected/commands/status.md", "Original package");
+  using source = new ImportDirectory(join(local.home, "selected"));
+  renameSync(join(local.home, "selected"), join(local.home, "moved"));
+  local.put("selected/commands/status.md", "Different package");
+  await using document = await source.openFile("commands/status.md");
+  expect(await document.readFile("utf8")).toBe("Original package");
+
+  local.put("moved/other/status.md");
+  symlinkSync(join(local.home, "moved/other"), join(local.home, "moved/linked"));
+  await expect(source.openFile("linked/status.md")).rejects.toThrow("Could not open");
+
+  local.put("plugins/.staging/plugin.json", { name: "fixture" });
+  const reserved = join(local.home, "plugins/fixture");
+  mkdirSync(reserved);
+  using root = new ImportDirectory(join(local.home, "plugins"));
+  expect(() => root.publish(".staging", "fixture")).toThrow("without replacing");
+  expect(readdirSync(reserved)).toEqual([]);
+  expect(existsSync(join(local.home, "plugins/.staging/plugin.json"))).toBe(true);
+});
+
 test("failed copy leaves no catalog entry and releases the failed import's reservation", async () => {
   using local = fixture();
   local.put("selected/.codex-plugin/plugin.json", { name: "fixture" });
@@ -203,6 +228,7 @@ test("failed copy leaves no catalog entry and releases the failed import's reser
   rmSync(later);
   await expect(installPortablePlugin(plan)).rejects.toThrow();
   expect(existsSync(plan.destination)).toBe(false);
+  expect(readdirSync(join(local.home, "plugins"))).toEqual([]);
   const list = await local.cli("list", "--root", "plugins");
   expect(list.status).toBe(0);
   expect(JSON.parse(list.stdout).plugins).toEqual([]);

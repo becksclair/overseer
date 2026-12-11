@@ -506,10 +506,11 @@ credential stores and grants. Import and preview both run offline before daemon
 startup.
 
 An existing destination path or duplicate name within the chosen root causes an
-error. Catalog visibility begins when the importer publishes the complete manifest.
-An interrupted import can leave a reserved directory without a manifest. Choose a
-fresh root or remove that incomplete directory after checking its contents. When
-listing across multiple roots, the first valid plugin with a given name still wins.
+error. The importer prepares the package in a private staging directory and
+publishes it only after the documents and complete manifest are in place.
+An interrupted import can leave a hidden `.overseer-import-*` staging directory.
+It is safe to retry the import. When listing across multiple roots, the first
+valid plugin with a given name still wins.
 
 ### Enable a portable MCP server
 

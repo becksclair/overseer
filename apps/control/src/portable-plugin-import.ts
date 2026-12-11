@@ -1,9 +1,20 @@
-import { constants, createWriteStream } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
+import { ImportDirectory, ImportError } from "./portable-plugin-import-files.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
 import {
   portablePluginImportPaths,
@@ -15,39 +26,11 @@ const usage = "Usage: overseerd plugins import SOURCE [--preview] [--root DIRECT
 const ignoreDiagnostic = () => {};
 const standardSkill = /^skills\/[^/.][^/]*\/SKILL\.md$/;
 
-class ImportError extends Error {}
-
 async function entry(path: string) {
   try {
     return await lstat(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
-async function openPackageFile(root: string, path: string) {
-  const local = relative(root, path);
-  if (!local || local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local))
-    throw new ImportError("Cannot import a file outside the selected package.");
-  if ((await realpath(path)) !== path) throw new ImportError("Cannot import a symbolic link.");
-
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const opened = await file.stat();
-    const named = await lstat(path);
-    if (
-      !opened.isFile() ||
-      opened.nlink !== 1 ||
-      !named.isFile() ||
-      named.dev !== opened.dev ||
-      named.ino !== opened.ino ||
-      (await realpath(path)) !== path
-    )
-      throw new ImportError("Cannot import a linked, non-regular or replaced file.");
-    return file;
-  } catch (error) {
-    await file.close();
-    throw error;
   }
 }
 
@@ -72,8 +55,9 @@ async function checkCollision(root: string, name: string) {
 
 export async function planPortablePluginImport(source: string, destinationRoot: string) {
   const root = await realpath(source);
+  using directory = new ImportDirectory(root);
   const selected = await readPortablePluginManifest(root, ignoreDiagnostic, async (path) => {
-    await using file = await openPackageFile(root, path);
+    await using file = await directory.openFile(relative(root, path));
     return await file.readFile("utf8");
   });
   if (!selected) throw new ImportError("The source has no readable compatible plugin manifest.");
@@ -85,8 +69,9 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
 
   const paths = await portablePluginImportPaths(root, manifest, ignoreDiagnostic, format);
   const documents = [];
-  for (const path of paths.skills.filter((path) => standardSkill.test(path))) {
-    await using file = await openPackageFile(root, join(root, path));
+  for (const path of paths.skills) {
+    if (!standardSkill.test(path)) continue;
+    await using file = await directory.openFile(path);
     try {
       await readPortableSkill(file, path);
     } catch {
@@ -101,12 +86,14 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
       path.split("/").some((part) => part.startsWith("."))
     )
       continue;
-    await using file = await openPackageFile(root, join(root, path));
+    const file = await directory.openFile(path);
+    await file.close();
     documents.push(path);
   }
 
   return {
     source: root,
+    sourceIdentity: directory.identity(),
     destinationRoot,
     destination,
     format,
@@ -123,22 +110,23 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
 export async function installPortablePlugin(
   plan: Awaited<ReturnType<typeof planPortablePluginImport>>,
 ) {
-  const { destination, destinationRoot, source, format, manifest, documents } = plan;
+  const { destinationRoot, source, sourceIdentity, format, manifest, documents } = plan;
+  using input = new ImportDirectory(source);
+  const { dev, ino } = input.identity();
+  if (dev !== sourceIdentity.dev || ino !== sourceIdentity.ino)
+    throw new ImportError("The source package changed before import.");
+
   await mkdir(destinationRoot, { recursive: true, mode: 0o700 });
   await checkCollision(destinationRoot, manifest.name);
-  try {
-    await mkdir(destination, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
-      throw new ImportError(`The destination path for "${manifest.name}" already exists.`);
-    throw error;
-  }
+  const root = await realpath(destinationRoot);
+  using output = new ImportDirectory(root);
+  const staging = await mkdtemp(join(root, ".overseer-import-"));
 
   try {
     for (const path of documents) {
-      const target = join(destination, path);
+      const target = join(staging, path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-      await using file = await openPackageFile(source, join(source, path));
+      await using file = await input.openFile(path);
       await pipeline(
         file.createReadStream({ autoClose: false }),
         createWriteStream(target, { flags: "wx", mode: 0o600 }),
@@ -148,14 +136,17 @@ export async function installPortablePlugin(
         await readPortableSkill(copied, path);
       }
     }
-    const target = join(destination, manifestPaths[format]);
+    const target = join(staging, manifestPaths[format]);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    // Discovery only sees packages with a manifest. Publish it after all documents are ready.
+    // Finish the manifest privately, then publish the whole package as a single catalog entry.
     const staged = `${target}.importing`;
     await writeFile(staged, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     await rename(staged, target);
+    output.publish(basename(staging), manifest.name);
   } catch (error) {
-    await rm(destination, { force: true, recursive: true });
+    await rm(staging, { force: true, recursive: true });
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+      throw new ImportError(`The destination path for "${manifest.name}" already exists.`);
     throw error;
   }
 }
