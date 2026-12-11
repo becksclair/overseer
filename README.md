@@ -581,6 +581,19 @@ the durable brain transcript. With Hindsight capture enabled, an eligible
 assistant reply that quotes or summarizes the note may also be retained. Choose
 a directory whose contents you are willing to expose this way.
 
+To look up a note without knowing its path, also set
+`OVERSEER_OBSIDIAN_DISCOVERY_PATHS` to a JSON array of 1–32 distinct, visible
+Markdown paths relative to that directory, for example
+`["Projects/Plans.md","Journal/2026.md"]`. This separately enables
+`obsidian_find_notes` for the same foreground desktop scope. Missing or invalid
+discovery configuration leaves exact reads available.
+
+Discovery scans only the listed notes for a case-sensitive literal of up to
+128 UTF-8 bytes. It can scan once per admitted request and returns at most five
+relative paths. An incomplete result means a candidate could not be inspected
+or a result limit was reached. An empty result only covers the configured list.
+A subsequent exact read checks the selected note again.
+
 ### Enable a portable MCP server
 
 Use the local operator command with the plugin and server names from `plugins list`.

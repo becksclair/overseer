@@ -171,7 +171,13 @@ export type OperatorCatalog = {
 };
 
 export type OperatorToolBinding = {
-  tools: readonly { name: string; description: string; inputSchema: z.ZodType }[];
+  tools: readonly {
+    name: string;
+    description: string;
+    inputSchema: z.ZodType;
+    /** Check the original arguments against inputSchema before the harness can coerce them. */
+    validateRawArguments?: true;
+  }[];
   invoke(
     name: string,
     args: unknown,
