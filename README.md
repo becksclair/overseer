@@ -534,6 +534,19 @@ payload. Hindsight replaces the existing document if you reuse its ID with diffe
 content. A completed receipt means Hindsight finished storing the memory. Recall returns
 untrusted text with any associated source context.
 
+Set `OVERSEER_HINDSIGHT_CAPTURE=1` in the daemon environment to retain eligible finalized
+text from brain sessions automatically. A bank URL by itself configures explicit memory
+access. First enable, re-enable, and switching banks start capture at the current
+transcript position. A restart with capture still enabled for the same bank resumes from
+the recorded position, including when no client has reconnected. If the bank is
+unavailable before a write starts, capture retries the pending turn. Capture uses the
+same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
+replay.
+
+An excluded turn suppresses assistant capture for the rest of that generation, including
+across restarts. Eligible user text is still captured. Reset starts a fresh generation
+that can capture both eligible user text and assistant replies.
+
 ## Documentation
 
 Canonical project notes live in the HeliasMind Obsidian vault:
