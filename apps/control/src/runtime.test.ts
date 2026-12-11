@@ -5853,6 +5853,20 @@ async function voiceTask(
   return { runtime, openAiRealtime, voiceCall, types, close, inbox, session };
 }
 
+class UnknownSteerOperator extends HeldSendOperator {
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (action.kind === "prompt" && action.delivery === "steer") {
+      this.actions.push(action);
+      return {
+        kind: "indeterminate",
+        commandId: action.commandId,
+        reason: "Lost steer receipt",
+      };
+    }
+    return super.dispatch(action);
+  }
+}
+
 describe("sending work back to the operator", () => {
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
@@ -5887,19 +5901,6 @@ describe("sending work back to the operator", () => {
   });
 
   test("Cancel reads the voice steer's own receipt after uncertain delivery", async () => {
-    class UnknownSteerOperator extends HeldSendOperator {
-      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
-        if (action.kind === "prompt" && action.delivery === "steer") {
-          this.actions.push(action);
-          return {
-            kind: "indeterminate",
-            commandId: action.commandId,
-            reason: "Lost steer receipt",
-          };
-        }
-        return super.dispatch(action);
-      }
-    }
     const operator = new UnknownSteerOperator();
     const { runtime, voiceCall, session, inbox, close } = await voiceTask(operator);
     try {
@@ -5921,6 +5922,88 @@ describe("sending work back to the operator", () => {
       expect(operator.reconciled).toEqual([operator.actions[1]!.commandId]);
       expect(operator.reconcileActions).toEqual([]);
       expect(operator.actions.some((action) => action.kind === "abort")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an early failure waits for the initial receipt before starting its retry", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask();
+    try {
+      operator.held.add("c1:retry");
+      operatorFail(operator, "early-failure");
+      operatorReply(operator, "after-failure", "Failure details");
+      await until(() => runtime.ledger.hasEvent("t3:after-failure:assistant-text"));
+      expect(operator.sent()).toEqual(["prompt:c1"]);
+      operator.answerPrompt("c1", "accepted");
+      await until(() => operator.sent().includes("prompt:c1:retry"));
+      operator.answerPrompt("c1:retry", "indeterminate");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "indeterminate");
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      expect((await answerTo(inbox, "next")).type).toBe("error");
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["indeterminate", "active"] as const)(
+    "a retry refusal cannot release the %s task of another voice steer",
+    async (expectedState) => {
+      const operator =
+        expectedState === "indeterminate" ? new UnknownSteerOperator() : new HeldSendOperator();
+      const { runtime, voiceCall, inbox, session, close } = await voiceTask(operator);
+      try {
+        const commandId = operator.actions[0]!.commandId;
+        const retryId = commandId + ":retry";
+        operator.held.add(retryId);
+        operatorFail(operator, "failed");
+        await until(() => operator.sent().includes("prompt:" + retryId));
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "add",
+          name: "steer_operator",
+          instruction: "Also count tests",
+        });
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe(expectedState);
+        operator.answerPrompt(retryId, "rejected");
+        await until(() => !runtime.ledger.followupSends(commandId).includes(retryId));
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        expect((await answerTo(inbox, "next")).type).toBe("error");
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe(expectedState);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("a partial completion releases the task when its concurrent Cancel is refused", async () => {
+    const operator = new DeferredAbortOperator();
+    const judged = Promise.withResolvers<void>();
+    const { runtime, inbox, session, close } = await voiceTask(operator, {
+      judgeReply: async () => {
+        judged.resolve();
+        return "partial";
+      },
+    });
+    try {
+      const commandId = operator.actions[0]!.commandId;
+      const task = runtime.ledger.taskDispatchForCommand(commandId)!;
+      inbox.socket.send(
+        JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+      );
+      await answerTo(inbox, "cancel");
+      await until(() => operator.actions.some((action) => action.kind === "abort"));
+      operatorReply(operator, "final-text", "Only the first half");
+      operatorFinish(operator, "done");
+      await judged.promise;
+      await Bun.sleep(0);
+      operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "refused" });
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      expect((await answerTo(inbox, "next")).type).toBe("command");
+      expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe("completed");
+      expect(operator.actions.some((action) => action.commandId === commandId + ":rest")).toBe(
+        false,
+      );
     } finally {
       await close();
     }

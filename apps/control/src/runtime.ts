@@ -75,7 +75,8 @@ import {
 type ActiveTask = TaskDispatch & {
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
-  followupsInFlight?: number;
+  /** A refused retry cannot end a different follow-up that T3 took in the meantime. */
+  latestAcceptedFollowup?: string;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -1829,7 +1830,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
-    task.followupsInFlight = (task.followupsInFlight ?? 0) + 1;
     try {
       let result: OperatorResult;
       try {
@@ -1858,10 +1858,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           type: "TaskProgress",
           payload: { message: safeFailure(result) },
         });
-      } else ledger.clearFollowupSend(action.commandId);
+      } else {
+        ledger.clearFollowupSend(action.commandId);
+        if (result.kind === "accepted") task.latestAcceptedFollowup = action.commandId;
+      }
       return result;
     } finally {
-      task.followupsInFlight--;
       answered();
     }
   };
@@ -2946,6 +2948,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     kind: keyof typeof SEND_BACK,
     base: OperatorEventBase,
   ): Promise<boolean> {
+    const previousFollowup = task.latestAcceptedFollowup;
+    // This attempt can end the task only once all sends have answered and none owns more work.
+    const otherWorkRemains = async () => {
+      await slot.afterSends();
+      return (
+        !isActive(task) ||
+        task.state === "indeterminate" ||
+        task.latestAcceptedFollowup !== previousFollowup
+      );
+    };
     task.accumulate = true;
     task.round = (task.round ?? 0) + 1;
     task.finishing = false;
@@ -2960,8 +2972,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let result: OperatorResult;
     try {
       const operator = await operatorForSession(task);
-      if (!isActive(task) || task.cancelledBy || task.state === "indeterminate") return true;
-      if (!canStillSend(task, operator)) return false;
+      if (!isActive(task) || task.state === "indeterminate") return true;
+      if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
@@ -2979,11 +2991,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
     } catch (error) {
       options.onError?.(error);
-      return !isActive(task);
+      return otherWorkRemains();
     }
     if (!isActive(task)) return true;
     if (result.kind === "indeterminate") return true;
-    if (result.kind === "rejected") return false;
+    if (result.kind === "rejected") return otherWorkRemains();
     // A Cancel waited for this answer and now stops the run, so the retry is not announced.
     if (task.cancelledBy) return true;
     append(task, { ...base, type: "TaskProgress", payload: { message: SEND_BACK[kind].progress } });
@@ -3118,7 +3130,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     if (ledger.operatorBinding(task.sessionId)?.opencodeSessionId !== operatorSessionId) return;
     if (
-      task.followupsInFlight &&
+      slot.state === "sending" &&
       (event.kind === "completed" || event.kind === "cancelled" || event.kind === "failed")
     ) {
       void slot
