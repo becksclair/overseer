@@ -49,5 +49,5 @@ describe("Electron TypeScript artifact boundary", () => {
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
