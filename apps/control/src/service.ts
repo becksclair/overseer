@@ -14,7 +14,12 @@ import type {
 import type { ServerWebSocket } from "bun";
 import { PhoneActions } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
-import { ReminderClock } from "./reminders.ts";
+import {
+  ReminderClock,
+  ReminderConflictError,
+  ReminderGoneError,
+  ReminderNotFoundError,
+} from "./reminders.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -426,6 +431,21 @@ function bootstrap(input: unknown): SessionBootstrap {
     owner,
     afterSequence: afterSequence as number,
   };
+}
+
+/** The named fields that are present, rejecting any that are not strings. */
+function stringFields<Name extends string>(
+  body: Record<string, unknown>,
+  names: readonly Name[],
+): Partial<Record<Name, string>> {
+  const fields: Partial<Record<Name, string>> = {};
+  for (const name of names) {
+    const value = body[name];
+    if (value === undefined) continue;
+    if (typeof value !== "string") throw new Error(`${name} must be a string`);
+    fields[name] = value;
+  }
+  return fields;
 }
 
 /** Claim the socket before operator provisioning and ledger recovery can change shared state. */
@@ -1227,18 +1247,47 @@ export function createControlService(options: ControlServiceOptions = {}) {
               string,
               unknown
             >;
-            if (typeof body.title !== "string" || typeof body.dueAt !== "string")
-              throw new Error("title and dueAt are required");
+            if (typeof body.title !== "string") throw new Error("title is required");
             const { reminder, created } = reminders.create({
               title: body.title,
-              dueAt: body.dueAt,
-              ...(typeof body.timezone === "string" ? { timezone: body.timezone } : {}),
-              ...(typeof body.clientRequestId === "string"
-                ? { clientRequestId: body.clientRequestId }
-                : {}),
+              ...stringFields(body, [
+                "dueAt",
+                "cron",
+                "timezone",
+                "missedRunPolicy",
+                "clientRequestId",
+              ]),
             });
             return json({ reminder }, created ? 201 : 200);
           } catch (error) {
+            if (error instanceof ReminderGoneError)
+              return errorResponse("gone", error.message, 410);
+            return errorResponse(
+              "invalid_request",
+              safeMessage(error),
+              error instanceof RequestBodyTooLarge ? 413 : 400,
+            );
+          }
+        }
+        if (reminderMatch?.[1] && request.method === "PATCH") {
+          try {
+            const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
+              string,
+              unknown
+            >;
+            if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
+              throw new Error("revision is required");
+            return json({
+              reminder: reminders.update(reminderMatch[1], {
+                revision: body.revision,
+                ...stringFields(body, ["title", "cron", "timezone", "missedRunPolicy"]),
+              }),
+            });
+          } catch (error) {
+            if (error instanceof ReminderNotFoundError)
+              return errorResponse("not_found", error.message, 404);
+            if (error instanceof ReminderConflictError)
+              return errorResponse("conflict", error.message, 409);
             return errorResponse(
               "invalid_request",
               safeMessage(error),
