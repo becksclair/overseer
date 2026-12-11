@@ -1,0 +1,428 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Ledger } from "./ledger.ts";
+import { ReminderNotFoundError } from "./reminders.ts";
+import {
+  RoutineNotStartedError,
+  type RoutineClaim,
+  type RoutineExecutor,
+  type RoutineOutcome,
+} from "./routine-runs.ts";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+async function ledgerPath() {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-routines-"));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  return join(directory, "ledger.sqlite");
+}
+
+const HOUR = 60 * 60_000;
+const MADRID = "Europe/Madrid";
+/** 09:00 in Madrid (UTC+1 in December) on the given December 2026 day. */
+const nineInMadrid = (day: number) => Date.UTC(2026, 11, day, 8);
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await Bun.sleep(0);
+};
+
+type Receipt = RoutineOutcome | { status: "running" };
+
+/**
+ * Stands in for an external system: its receipts outlive any one daemon process, so a reopened
+ * ledger can reconcile against them.
+ */
+class FixtureExecutor implements RoutineExecutor {
+  readonly starts: RoutineClaim[] = [];
+  readonly reconciles: Array<[string, string | null]> = [];
+  readonly receipts = new Map<string, Receipt>();
+  readonly #finish = new Map<string, (outcome: RoutineOutcome) => void>();
+  onStart: "run" | "hang" | "fail" | "refuse" = "run";
+  /** Runs inside `start`, before it answers, to interleave another daemon. */
+  beforeStart?: () => void;
+
+  start(claim: RoutineClaim) {
+    this.starts.push(claim);
+    this.beforeStart?.();
+    if (this.onStart === "hang") return new Promise<never>(() => {});
+    if (this.onStart === "fail") return Promise.reject(new Error("connection reset"));
+    if (this.onStart === "refuse")
+      return Promise.reject(new RoutineNotStartedError("workspace is not configured"));
+    const { promise, resolve } = Promise.withResolvers<RoutineOutcome>();
+    this.#finish.set(claim.runId, resolve);
+    this.receipts.set(claim.runId, { status: "running" });
+    return Promise.resolve({ ref: `ref-${claim.runId}`, settled: promise });
+  }
+
+  finish(runId: string, outcome: RoutineOutcome = { status: "completed" }) {
+    this.receipts.set(runId, outcome);
+    this.#finish.get(runId)?.(outcome);
+  }
+
+  reconcile(claim: RoutineClaim, ref: string | null) {
+    this.reconciles.push([claim.runId, ref]);
+    return Promise.resolve(this.receipts.get(claim.runId) ?? { status: "unknown" as const });
+  }
+}
+
+function learning(ledger: Ledger, now = nineInMadrid(10) - HOUR, cron = "0 9 * * *") {
+  return ledger.reminders.createRoutine(
+    {
+      title: "Daily learning review",
+      cron,
+      timezone: MADRID,
+      action: { executor: "fixture", input: { limit: 12 } },
+    },
+    now,
+  );
+}
+
+function runner(ledger: Ledger, executor: RoutineExecutor) {
+  const routines = ledger.reminders.routineRunner({ fixture: executor });
+  cleanups.push(() => routines.stop());
+  return routines;
+}
+
+const routineState = (ledger: Ledger, id: string) =>
+  ledger.database
+    .query<{ paused_at: number | null; next_due_at: number | null }, [string]>(
+      "SELECT paused_at, next_due_at FROM routines WHERE routine_id = ?",
+    )
+    .get(id)!;
+
+describe("routine runs", () => {
+  test("a scheduled run reaches its executor once, with what to run pinned at claim", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const id = learning(ledger);
+    expect(ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR)).toEqual([]);
+    // An edit after the claim cannot change the pending run.
+    ledger.database
+      .query(
+        `UPDATE routines SET title = 'Renamed', action = '{"executor":"other","input":null}'
+          WHERE routine_id = ?`,
+      )
+      .run(id);
+    const executor = new FixtureExecutor();
+    const routines = runner(ledger, executor);
+    routines.recover();
+    routines.drain();
+    routines.drain();
+    await settle();
+    expect(executor.starts).toEqual([
+      {
+        runId: expect.any(String),
+        routineId: id,
+        title: "Daily learning review",
+        executor: "fixture",
+        action: { limit: 12 },
+        dueAt: new Date(nineInMadrid(10)).toISOString(),
+        claimedAt: new Date(nineInMadrid(10)).toISOString(),
+      },
+    ]);
+    const { runId } = executor.starts[0]!;
+    expect(routines.executions()).toMatchObject([{ runId, state: "running", ref: `ref-${runId}` }]);
+    executor.finish(runId);
+    await settle();
+    expect(routines.executions()).toMatchObject([{ runId, state: "completed" }]);
+    expect(
+      ledger.database.query("SELECT state FROM routine_runs WHERE run_id = ?").get(runId),
+    ).toEqual({ state: "completed" });
+    // Nothing reaches the reminder feed, and the next slot is due tomorrow.
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
+    expect(ledger.reminders.nextDueAt()).toBe(nineInMadrid(11));
+  });
+
+  test("two daemons draining the same claim start it once", async () => {
+    const path = await ledgerPath();
+    const first = new Ledger(path);
+    const second = new Ledger(path);
+    cleanups.push(() => {
+      first.close();
+      second.close();
+    });
+    learning(first);
+    learning(first);
+    first.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const one = new FixtureExecutor();
+    const two = new FixtureExecutor();
+    const a = runner(first, one);
+    const b = runner(second, two);
+    // The second daemon drains after the first has read both claims but reserved only one.
+    one.beforeStart = () => {
+      one.beforeStart = undefined;
+      b.drain();
+    };
+    a.drain();
+    b.drain();
+    await settle();
+    const started = [...one.starts, ...two.starts].map(({ runId }) => runId);
+    expect(started).toHaveLength(2);
+    expect(new Set(started).size).toBe(2);
+    expect(two.starts).toHaveLength(1);
+  });
+
+  test("a run claimed but not yet reserved starts once after a restart", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    learning(ledger);
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    ledger.close(); // The daemon stops before its runner reserved the start.
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    const executor = new FixtureExecutor();
+    const routines = runner(ledger, executor);
+    routines.recover();
+    expect(routines.executions()).toMatchObject([{ state: "claimed" }]);
+    routines.drain();
+    await settle();
+    expect(executor.starts).toHaveLength(1);
+    expect(executor.reconciles).toEqual([]);
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
+  });
+
+  test("once a start is reserved, recovery pauses the routine and only reconciles", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const id = learning(ledger);
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const lost = new FixtureExecutor();
+    lost.onStart = "hang";
+    ledger.reminders.routineRunner({ fixture: lost }).drain();
+    await settle();
+    expect(lost.starts).toHaveLength(1);
+    ledger.close(); // Killed with the start reserved and its outcome unknown.
+
+    // The external system kept no receipt: the run may or may not have happened.
+    const executor = new FixtureExecutor();
+    for (let restart = 0; restart < 2; restart++) {
+      ledger = new Ledger(path);
+      const routines = ledger.reminders.routineRunner({ fixture: executor });
+      routines.recover();
+      routines.drain();
+      await settle();
+      await routines.stop();
+      expect(routines.executions()).toMatchObject([
+        { state: "indeterminate", error: "Interrupted while starting" },
+      ]);
+      ledger.close();
+    }
+    expect(executor.starts).toEqual([]);
+    const runId = lost.starts[0]!.runId;
+    expect(executor.reconciles).toEqual([
+      [runId, null],
+      [runId, null],
+    ]);
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    // Paused with one item for the user, and the clock moves on without it.
+    expect(routineState(ledger, id)).toEqual({ paused_at: expect.any(Number), next_due_at: null });
+    const [attention, ...rest] = ledger.reminders.unacknowledged();
+    expect(rest).toEqual([]);
+    expect(attention).toMatchObject({
+      id: runId,
+      reminderId: id,
+      title: "Daily learning review: paused, its last run may not have finished",
+    });
+    expect(ledger.reminders.fireDue(nineInMadrid(12), nineInMadrid(10))).toEqual([]);
+
+    // Its receipt turns up: the run settles, and the routine stays paused until enabled.
+    executor.receipts.set(runId, { status: "completed" });
+    const routines = runner(ledger, executor);
+    routines.recover();
+    await routines.reconcile();
+    expect(routines.executions()).toMatchObject([{ runId, state: "completed" }]);
+    expect(executor.starts).toEqual([]);
+    expect(ledger.reminders.acknowledge(attention!.id, nineInMadrid(12))).toBe(true);
+    expect(ledger.reminders.unacknowledged()).toEqual([]);
+    expect(routineState(ledger, id).paused_at).not.toBeNull();
+  });
+
+  test("an uncertain start pauses its routine; a certain refusal or a missing executor fails", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const uncertain = learning(ledger);
+    const refused = ledger.reminders.createRoutine(
+      { title: "Refused", cron: "0 9 * * *", timezone: MADRID, action: { executor: "refuse" } },
+      nineInMadrid(10) - HOUR,
+    );
+    const missing = ledger.reminders.createRoutine(
+      { title: "Missing", cron: "0 9 * * *", timezone: MADRID, action: { executor: "missing" } },
+      nineInMadrid(10) - HOUR,
+    );
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const failing = new FixtureExecutor();
+    failing.onStart = "fail";
+    const refusing = new FixtureExecutor();
+    refusing.onStart = "refuse";
+    const routines = ledger.reminders.routineRunner({ fixture: failing, refuse: refusing });
+    cleanups.push(() => routines.stop());
+    routines.drain();
+    await settle();
+    const byRoutine = Object.fromEntries(
+      routines.executions().map(({ routineId, state, error }) => [routineId, { state, error }]),
+    );
+    expect(byRoutine).toEqual({
+      [uncertain]: { state: "indeterminate", error: "connection reset" },
+      [refused]: { state: "failed", error: "workspace is not configured" },
+      [missing]: { state: "failed", error: "No executor named missing" },
+    });
+    expect(routineState(ledger, uncertain).paused_at).not.toBeNull();
+    expect(routineState(ledger, refused)).toEqual({
+      paused_at: null,
+      next_due_at: nineInMadrid(11),
+    });
+    expect(ledger.reminders.unacknowledged().map(({ reminderId }) => reminderId)).toEqual([
+      uncertain,
+    ]);
+  });
+
+  test("a slot that comes due while a run is open is skipped as an overlap", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const T0 = Date.parse("2026-12-11T09:00:00Z");
+    const id = learning(ledger, T0 - 30_000, "* * * * *");
+    const executor = new FixtureExecutor();
+    const routines = runner(ledger, executor);
+    ledger.reminders.fireDue(T0, T0 - HOUR);
+    routines.drain();
+    await settle();
+    ledger.reminders.fireDue(T0 + 60_000, T0 - HOUR);
+    routines.drain();
+    await settle();
+    expect(executor.starts).toHaveLength(1);
+    expect(
+      ledger.database
+        .query(
+          "SELECT occurrence_key, state FROM routine_runs WHERE routine_id = ? ORDER BY due_at",
+        )
+        .all(id),
+    ).toEqual([
+      { occurrence_key: `slot:${T0}`, state: "claimed" },
+      { occurrence_key: `overlap:${T0 + 60_000}`, state: "skipped" },
+    ]);
+    executor.finish(executor.starts[0]!.runId);
+    await settle();
+    ledger.reminders.fireDue(T0 + 120_000, T0 - HOUR);
+    routines.drain();
+    await settle();
+    expect(executor.starts).toHaveLength(2);
+  });
+
+  test("a run that was running when its daemon stopped settles from its receipt", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const id = learning(ledger);
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const executor = new FixtureExecutor();
+    ledger.reminders.routineRunner({ fixture: executor }).drain();
+    await settle();
+    ledger.close();
+    const runId = executor.starts[0]!.runId;
+    executor.receipts.set(runId, { status: "failed", error: "review found nothing to write" });
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    const routines = runner(ledger, executor);
+    routines.recover();
+    await settle();
+    expect(routines.executions()).toMatchObject([
+      { runId, state: "failed", error: "review found nothing to write" },
+    ]);
+    expect(executor.reconciles).toEqual([[runId, `ref-${runId}`]]);
+    expect(executor.starts).toHaveLength(1);
+    expect(routineState(ledger, id).paused_at).toBeNull();
+  });
+
+  test("stopping does not wait for a long run or a start that never answers", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const long = learning(ledger);
+    const hung = ledger.reminders.createRoutine(
+      { title: "Hung", cron: "0 9 * * *", timezone: MADRID, action: { executor: "hung" } },
+      nineInMadrid(10) - HOUR,
+    );
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    const executor = new FixtureExecutor();
+    const hanging = new FixtureExecutor();
+    hanging.onStart = "hang";
+    const routines = ledger.reminders.routineRunner(
+      { fixture: executor, hung: hanging },
+      { stopGraceMs: 20 },
+    );
+    routines.drain();
+    await settle();
+    await routines.stop();
+    // A run that finishes after the stop writes nothing to a closing ledger.
+    executor.finish(executor.starts[0]!.runId);
+    await settle();
+    ledger.close();
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    const next = ledger.reminders.routineRunner({ fixture: executor, hung: new FixtureExecutor() });
+    cleanups.push(() => next.stop());
+    next.recover();
+    await settle();
+    const byRoutine = Object.fromEntries(
+      next.executions().map(({ routineId, state }) => [routineId, state]),
+    );
+    expect(byRoutine).toEqual({ [long]: "completed", [hung]: "indeterminate" });
+    expect(executor.starts).toHaveLength(1);
+  });
+
+  test("the reminder API cannot see or change a routine", () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const id = learning(ledger);
+    expect(ledger.reminders.scheduled()).toEqual([]);
+    expect(ledger.reminders.paused()).toEqual([]);
+    expect(() =>
+      ledger.reminders.update(id, { revision: 1, enabled: false }, nineInMadrid(10) - HOUR),
+    ).toThrow(ReminderNotFoundError);
+    expect(ledger.reminders.cancel(id, nineInMadrid(10) - HOUR)).toBe(false);
+    expect(() => ledger.reminders.runNow(id, "now", nineInMadrid(10) - HOUR)).toThrow(
+      ReminderNotFoundError,
+    );
+    expect(() =>
+      ledger.reminders.createRoutine(
+        { title: "Bad", cron: "0 9 * * *", timezone: MADRID, action: { executor: "Bad Name" } },
+        0,
+      ),
+    ).toThrow("action.executor");
+  });
+
+  test("a populated schema 40 ledger upgrades to routine runs", async () => {
+    const path = await ledgerPath();
+    let ledger = new Ledger(path);
+    const { reminder } = ledger.reminders.create(
+      { title: "Daily", cron: "0 9 * * *", timezone: MADRID, clientRequestId: "daily" },
+      nineInMadrid(10) - HOUR,
+    );
+    const [item] = ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    ledger.reminders.update(reminder.id, { revision: 1, enabled: false }, nineInMadrid(10) + 1);
+    ledger.database.exec(`
+      DROP TABLE routine_executions;
+      ALTER TABLE routines DROP COLUMN action;
+      PRAGMA user_version = 40;
+    `);
+    ledger.close();
+
+    ledger = new Ledger(path);
+    cleanups.push(() => ledger.close());
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 42 });
+    expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(ledger.reminders.paused()).toMatchObject([{ id: reminder.id, runCount: 1 }]);
+    expect(ledger.reminders.unacknowledged()).toEqual([item!]);
+    expect(
+      ledger.reminders.create({ title: "x", cron: "0 9 * * *", clientRequestId: "daily" }, 0),
+    ).toMatchObject({ created: false, reminder: { id: reminder.id } });
+    learning(ledger);
+  });
+});

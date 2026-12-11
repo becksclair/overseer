@@ -21,6 +21,7 @@ import {
   ReminderGoneError,
   ReminderNotFoundError,
 } from "./reminders.ts";
+import type { RoutineExecutor } from "./routine-runs.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
@@ -147,6 +148,8 @@ export type ControlServiceOptions = {
   listener?: Bun.Server<SocketData>;
   ledger?: Ledger;
   ledgerPath?: string;
+  /** Executors for scheduled routines, by name. None by default: routines then fail to start. */
+  routineExecutors?: Readonly<Record<string, RoutineExecutor>>;
   authenticate?: AuthPredicate;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
@@ -562,7 +565,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
   const phoneActions = new PhoneActions();
   const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
-  const reminders = new ReminderClock(ledger.reminders, { onError: options.onError });
+  const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
+    onError: options.onError,
+  });
+  const reminders = new ReminderClock(ledger.reminders, {
+    onSettled: () => routines.drain(),
+    onError: options.onError,
+  });
   function actionTarget(threadId: string) {
     return targetFor(ledger.operatorActionSession(threadId));
   }
@@ -2474,6 +2483,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
   };
   const server = options.listener ? options.listener.reload(handlers) : Bun.serve(handlers);
+  // Runs that may have reached an executor are settled from receipts before the clock arms.
+  routines.recover();
   reminders.start();
 
   return {
@@ -2701,6 +2712,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       reminders.stop();
+      await routines.stop();
       options.t3Watcher?.stop();
       for (const data of clients.values()) data.androidScreen?.finish();
       snapshots.clearAll();
