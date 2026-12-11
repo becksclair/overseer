@@ -1,3 +1,4 @@
+import type { OperatorTarget } from "@overseer/t3-operator";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -105,7 +106,7 @@ import {
 } from "./ledger-projections.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 
-const SCHEMA_VERSION = 32;
+const SCHEMA_VERSION = 33;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -991,6 +992,22 @@ export class Ledger {
       });
     if (version < 31) this.migrateLazyOperatorThreads();
     if (version < 32) this.migrateQueuedTaskDispatches();
+    if (version < 33)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS operator_followup_sends (
+            command_id TEXT PRIMARY KEY,
+            task_command_id TEXT NOT NULL REFERENCES task_dispatches(command_id) ON DELETE CASCADE
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS operator_interrupts (
+            command_id TEXT PRIMARY KEY,
+            task_command_id TEXT NOT NULL,
+            target_json TEXT NOT NULL,
+            stop_thread INTEGER NOT NULL
+          ) STRICT;
+          PRAGMA user_version = 33;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -2091,6 +2108,57 @@ export class Ledger {
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       return device;
     });
+  }
+
+  recordFollowupSend(taskCommandId: string, commandId: string): void {
+    this.database
+      .query("INSERT INTO operator_followup_sends (task_command_id, command_id) VALUES (?, ?)")
+      .run(taskCommandId, commandId);
+  }
+
+  followupSends(taskCommandId: string): string[] {
+    return this.database
+      .query<{ command_id: string }, [string]>(
+        "SELECT command_id FROM operator_followup_sends WHERE task_command_id = ?",
+      )
+      .all(taskCommandId)
+      .map((row) => row.command_id);
+  }
+
+  clearFollowupSend(commandId: string): void {
+    this.database.query("DELETE FROM operator_followup_sends WHERE command_id = ?").run(commandId);
+  }
+
+  recordInterrupt(
+    taskCommandId: string,
+    commandId: string,
+    target: OperatorTarget,
+    stopThread: boolean,
+  ): void {
+    this.database
+      .query(
+        "INSERT INTO operator_interrupts (task_command_id, command_id, target_json, stop_thread) VALUES (?, ?, ?, ?)",
+      )
+      .run(taskCommandId, commandId, JSON.stringify(target), Number(stopThread));
+  }
+
+  unresolvedInterrupts() {
+    return this.database
+      .query<
+        { command_id: string; task_command_id: string; target_json: string; stop_thread: number },
+        []
+      >("SELECT * FROM operator_interrupts")
+      .all()
+      .map((row) => ({
+        commandId: row.command_id,
+        taskCommandId: row.task_command_id,
+        target: JSON.parse(row.target_json) as OperatorTarget,
+        stopThread: Boolean(row.stop_thread),
+      }));
+  }
+
+  clearInterrupt(commandId: string): void {
+    this.database.query("DELETE FROM operator_interrupts WHERE command_id = ?").run(commandId);
   }
 
   operatorSettling(): boolean {
@@ -3852,6 +3920,12 @@ export class Ledger {
         "cancelled",
       );
     return this.transaction(() => {
+      this.database
+        .query(`
+        UPDATE task_dispatches SET state = 'indeterminate', updated_at = ?, last_error = 'Follow-up prompt delivery is unknown'
+        WHERE state = 'active' AND command_id IN (SELECT task_command_id FROM operator_followup_sends)
+      `)
+        .run(new Date().toISOString());
       const interrupted = this.database
         .query<TaskDispatchRow, []>("SELECT * FROM task_dispatches WHERE state = 'dispatching'")
         .all();
@@ -4021,6 +4095,10 @@ export class Ledger {
           ["completed", "failed", "cancelled"].includes(state) ? now : null,
           commandId,
         );
+      if (current.state === "indeterminate" && state === "active")
+        this.database
+          .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
+          .run(commandId);
       return this.taskDispatch(commandId)!;
     });
   }
@@ -4828,6 +4906,28 @@ export class Ledger {
       `)
       .all()
       .map((row) => this.mapCoordinatorWorkerReport(row, row));
+  }
+
+  unconfirmedCoordinatorReportSends(sessionId: string, taskId: string): string[] {
+    return this.database
+      .query<{ report_id: string }, [string, string]>(`
+        SELECT a.report_id FROM coordinator_report_delivery_attempts a
+        JOIN coordinator_worker_reports r ON r.report_id = a.report_id
+        JOIN coordinator_worker_tasks t ON t.worker_task_id = r.worker_task_id
+        LEFT JOIN coordinator_report_terminal_dispositions d ON d.report_id = r.report_id
+        WHERE t.session_id = ? AND t.task_id = ? AND a.state IN ('dispatching', 'indeterminate')
+          AND r.delivery_state = 'pending' AND d.report_id IS NULL
+      `)
+      .all(sessionId, taskId)
+      .map(({ report_id }) => `coordinator-report:${report_id}`);
+  }
+
+  clearRejectedCoordinatorReportAttempt(reportId: string): void {
+    this.database
+      .query(
+        "DELETE FROM coordinator_report_delivery_attempts WHERE report_id = ? AND state IN ('dispatching', 'indeterminate')",
+      )
+      .run(reportId);
   }
 
   claimCoordinatorWorkerReportDelivery(reportId: string): boolean {

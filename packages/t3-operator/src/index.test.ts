@@ -6,6 +6,7 @@ import { $ } from "bun";
 import {
   T3McpClient,
   T3OperatorManager,
+  type OperatorAction,
   type OperatorEvent,
   type OperatorTarget,
 } from "./index.ts";
@@ -687,19 +688,78 @@ describe("T3Operator.dispatch", () => {
     ]);
   });
 
-  test("retries ambiguous sends with the same key, then reports indeterminate", async () => {
+  test("an ambiguous prompt returns after one transport attempt so Cancel cannot be overtaken", async () => {
     const t3 = setup();
     const operator = await t3.manager().bind(target);
-    t3.override("t3_thread_send", unavailable, unavailable, unavailable);
+    t3.override("t3_thread_send", unavailable);
     const result = await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" });
     expect(result.kind).toBe("indeterminate");
+    const callsBeforeReceiptRead = t3.calls.length;
+    expect(await operator.reconcile("c1")).toEqual(result);
+    expect(t3.calls).toHaveLength(callsBeforeReceiptRead);
     const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
-    expect(sends).toHaveLength(3);
+    expect(sends).toHaveLength(1);
     expect(new Set(sends.map((call) => call.args.clientRequestId))).toEqual(new Set(["c1"]));
     // Reconciliation re-sends under the same key; T3 deduplicates.
     expect(
       (await operator.reconcile("c1", { kind: "prompt", text: "x", commandId: "c1" }))?.kind,
     ).toBe("accepted");
+  });
+
+  test("an ambiguous coordinator report makes one attempt until explicitly reconciled", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const commandId = "coordinator-report:report-1";
+    const action: OperatorAction = {
+      kind: "coordinator-report",
+      commandId,
+      report: {
+        policyVersion: 1,
+        voiceSessionId: "voice",
+        delegationId: "delegation",
+        taskId: "task",
+        coordinatorOpenCodeSessionId: target.threadId,
+        expectedThreadGeneration: 1,
+        expectedContextEpoch: 1,
+        workerTaskId: "child",
+        workerPrincipalId: "worker",
+        reportId: "report-1",
+        sequence: 1,
+        kind: "completed",
+        summary: "Done",
+        provenance: { verificationState: "passed", artifactRefs: [] },
+        metrics: { summaryUtf8Bytes: 4, artifactCount: 0, artifactUtf8Bytes: 0 },
+        deliveryState: "pending",
+        acceptedAt: new Date().toISOString(),
+      },
+    };
+    t3.override("t3_thread_send", unavailable);
+    const result = await operator.dispatch(action);
+    expect(result.kind).toBe("indeterminate");
+    expect(await operator.reconcile(commandId)).toEqual(result);
+    expect(t3.calls.filter((call) => call.tool === "t3_thread_send")).toHaveLength(1);
+    expect((await operator.reconcile(commandId, action))?.kind).toBe("accepted");
+  });
+
+  test("an interrupt whose answer was lost is asked again under the same key", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    t3.override("t3_thread_interrupt", unavailable, unavailable, unavailable);
+    const abort = { kind: "abort", commandId: "cancel-1" } as const;
+    expect((await operator.dispatch(abort)).kind).toBe("indeterminate");
+    // An expired session twice means this reconciliation never reached the tool.
+    t3.override(
+      "t3_thread_interrupt",
+      () => ({ httpStatus: 404 }),
+      () => ({ httpStatus: 404 }),
+    );
+    expect((await operator.reconcile("cancel-1", abort))?.kind).toBe("indeterminate");
+    expect((await operator.reconcile("cancel-1", abort))?.kind).toBe("accepted");
+    const interrupts = t3.calls.filter((call) => call.tool === "t3_thread_interrupt");
+    expect(interrupts).toHaveLength(6);
+    expect(new Set(interrupts.map((call) => call.args.clientRequestId))).toEqual(
+      new Set(["cancel-1"]),
+    );
   });
 
   test("a send T3 never received because it is down is a refusal that says so", async () => {

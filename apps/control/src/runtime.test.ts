@@ -243,6 +243,54 @@ class DeferredPromptOperator extends FakeOperator {
   }
 }
 
+/**
+ * Holds the prompts named in `held` until the test answers them, answers every interrupt with
+ * `abortAnswer`, and records each reconciliation it is asked for.
+ */
+class HeldSendOperator extends FakeOperator {
+  readonly held = new Set(["c1"]);
+  abortAnswer: OperatorResult["kind"] = "accepted";
+  readonly reconciled: string[] = [];
+  readonly reconcileActions: OperatorAction[] = [];
+  readonly #prompts = new Map<string, (result: OperatorResult) => void>();
+
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    this.actions.push(action);
+    if (action.kind === "abort")
+      return this.abortAnswer === "accepted"
+        ? { kind: "accepted", commandId: action.commandId }
+        : { kind: this.abortAnswer, commandId: action.commandId, reason: "T3 did not answer" };
+    if (!this.held.has(action.commandId)) return { kind: "accepted", commandId: action.commandId };
+    return await new Promise<OperatorResult>((resolve) => {
+      this.#prompts.set(action.commandId, resolve);
+    });
+  }
+
+  answerPrompt(commandId: string, kind: OperatorResult["kind"]): void {
+    const resolve = this.#prompts.get(commandId);
+    if (!resolve) throw new Error(`No pending prompt ${commandId}`);
+    this.#prompts.delete(commandId);
+    resolve(
+      kind === "accepted"
+        ? { kind, commandId }
+        : { kind, commandId, reason: kind === "rejected" ? "T3 refused it" : "lost the reply" },
+    );
+  }
+
+  override async reconcile(
+    commandId: string,
+    action?: OperatorAction,
+  ): Promise<OperatorResult | undefined> {
+    if (action) this.reconcileActions.push(action);
+    this.reconciled.push(commandId);
+    return this.reconciliations.get(commandId);
+  }
+
+  sent(): string[] {
+    return this.actions.map(({ kind, commandId }) => `${kind}:${commandId}`);
+  }
+}
+
 class DeferredReconcileOperator extends FakeOperator {
   reconcilePending = false;
   #resolveReconcile: ((result: OperatorResult) => void) | undefined;
@@ -3415,6 +3463,95 @@ describe("operator runtime", () => {
     }
   });
 
+  test.each(["accepted", "indeterminate"] as const)(
+    "Cancel waits for a coordinator report with an %s receipt",
+    async (outcome) => {
+      const operator = new HeldSendOperator();
+      const reportId = "child-report-cancel";
+      const reportCommand = `coordinator-report:${reportId}`;
+      operator.held.add(reportCommand);
+      const path = runtimeDatabasePath();
+      const ledger = new Ledger(":memory:");
+      const { runtime, inbox, session, close } = await voiceTask(operator, { ledger });
+      const parentCommand = operator.actions[0]!.commandId;
+      try {
+        const { task, reportCapability } = runtime.issueCoordinatorWorkerTask({
+          workerTaskId: "child-task",
+          workerPrincipalId: "child-worker",
+        });
+        const payload = {
+          voiceSessionId: task.voiceSessionId,
+          delegationId: task.delegationId,
+          taskId: task.taskId,
+          coordinatorOpenCodeSessionId: task.coordinatorOpenCodeSessionId,
+          expectedThreadGeneration: task.expectedThreadGeneration,
+          expectedContextEpoch: task.expectedContextEpoch,
+          workerTaskId: task.workerTaskId,
+          reportId,
+          sequence: 1,
+          kind: "status",
+          summary: "Worker started",
+          provenance: { verificationState: "passed", artifactRefs: [] },
+        };
+        const authentication = { workerPrincipalId: task.workerPrincipalId, reportCapability };
+        const delivery = runtime.submitCoordinatorWorkerReport(payload, authentication);
+        await until(() => operator.actions.some((action) => action.commandId === reportCommand));
+        inbox.socket.send(
+          JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+        );
+        await answerTo(inbox, "cancel");
+        const interruptedEarly = operator.actions.some((action) => action.kind === "abort");
+        // Preserve the crash window after Cancel is acknowledged and before the report answers.
+        if (outcome === "indeterminate") ledger.database.query("VACUUM INTO ?").run(path);
+        const queued = runtime.submitCoordinatorWorkerReport(
+          { ...payload, reportId: "later-report", sequence: 2, kind: "completed" },
+          authentication,
+        );
+        operator.answerPrompt(reportCommand, outcome);
+        const report = await delivery;
+        await queued;
+        expect(
+          operator.actions.some((action) => action.commandId === "coordinator-report:later-report"),
+        ).toBeFalse();
+        expect(interruptedEarly).toBeFalse();
+        if (outcome === "accepted") {
+          await until(() => ledger.taskDispatchForCommand(parentCommand)?.state === "cancelled");
+          expect(report.deliveryState).toBe("consumed");
+          expect(operator.sent().at(-1)).toBe("abort:cancel");
+        } else {
+          await until(() => operator.reconciled.includes(reportCommand));
+          expect(report.deliveryState).toBe("pending");
+          expect(operator.reconcileActions).toEqual([]);
+          expect(operator.actions.some((action) => action.kind === "abort")).toBeFalse();
+          expect(ledger.taskDispatchForCommand(parentCommand)?.state).toBe("indeterminate");
+        }
+      } finally {
+        await close();
+        ledger.close();
+      }
+      if (outcome === "accepted") return;
+
+      const recovered = new HeldSendOperator();
+      const recoveredLedger = new Ledger(path);
+      const restarted = await createOperatorRuntime({
+        ledger: recoveredLedger,
+        operators: managerFor(recovered),
+      });
+      try {
+        const { inbox: next, session: resumed } = await resumeRecovered(restarted.port);
+        delegateAnother(next, resumed.connectionEpoch, "next");
+        expect((await answerTo(next, "next")).type).toBe("error");
+        expect(recoveredLedger.taskDispatchForCommand(parentCommand)?.state).toBe("indeterminate");
+        expect(recovered.actions).toEqual([]);
+        expect(recovered.reconcileActions).toEqual([]);
+        next.socket.close();
+      } finally {
+        await restarted.close();
+        recoveredLedger.close();
+      }
+    },
+  );
+
   test("keeps indeterminate coordinator report delivery outstanding after bounded reconciliation", async () => {
     const operator = new IndeterminateReportOperator();
     const runtime = await createOperatorRuntime({
@@ -5804,6 +5941,20 @@ async function voiceTask(
   return { runtime, openAiRealtime, voiceCall, types, close, inbox, session };
 }
 
+class UnknownSteerOperator extends HeldSendOperator {
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (action.kind === "prompt" && action.delivery === "steer") {
+      this.actions.push(action);
+      return {
+        kind: "indeterminate",
+        commandId: action.commandId,
+        reason: "Lost steer receipt",
+      };
+    }
+    return super.dispatch(action);
+  }
+}
+
 describe("sending work back to the operator", () => {
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
@@ -5836,6 +5987,141 @@ describe("sending work back to the operator", () => {
       await close();
     }
   });
+
+  test("Cancel reads the voice steer's own receipt after uncertain delivery", async () => {
+    const operator = new UnknownSteerOperator();
+    const { runtime, voiceCall, session, inbox, close } = await voiceTask(operator);
+    try {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "add",
+        name: "steer_operator",
+        instruction: "Also count tests",
+      });
+      const original = operator.actions[0]!.commandId;
+      const task = runtime.ledger.taskDispatchForCommand(original)!;
+      expect(task.state).toBe("indeterminate");
+      operator.reconciliations.set(original, { kind: "accepted", commandId: original });
+      inbox.socket.send(
+        JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+      );
+      await answerTo(inbox, "cancel");
+      await until(() => operator.reconciled.length === 1);
+      expect(operator.reconciled).toEqual([operator.actions[1]!.commandId]);
+      expect(operator.reconcileActions).toEqual([]);
+      expect(operator.actions.some((action) => action.kind === "abort")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an early failure waits for the initial receipt before starting its retry", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask();
+    try {
+      operator.held.add("c1:retry");
+      operatorFail(operator, "early-failure");
+      operatorReply(operator, "after-failure", "Failure details");
+      await until(() => runtime.ledger.hasEvent("t3:after-failure:assistant-text"));
+      expect(operator.sent()).toEqual(["prompt:c1"]);
+      operator.answerPrompt("c1", "accepted");
+      await until(() => operator.sent().includes("prompt:c1:retry"));
+      operator.answerPrompt("c1:retry", "indeterminate");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "indeterminate");
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      expect((await answerTo(inbox, "next")).type).toBe("error");
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["indeterminate", "active"] as const)(
+    "a retry refusal cannot release the %s task of another voice steer",
+    async (expectedState) => {
+      const operator =
+        expectedState === "indeterminate" ? new UnknownSteerOperator() : new HeldSendOperator();
+      const { runtime, voiceCall, inbox, session, close } = await voiceTask(operator);
+      try {
+        const commandId = operator.actions[0]!.commandId;
+        const retryId = commandId + ":retry";
+        operator.held.add(retryId);
+        operatorFail(operator, "failed");
+        await until(() => operator.sent().includes("prompt:" + retryId));
+        await runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "add",
+          name: "steer_operator",
+          instruction: "Also count tests",
+        });
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe(expectedState);
+        operator.answerPrompt(retryId, "rejected");
+        await until(() => !runtime.ledger.followupSends(commandId).includes(retryId));
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        expect((await answerTo(inbox, "next")).type).toBe("error");
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe(expectedState);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test.each(["before", "after"] as const)(
+    "a partial verdict %s the concurrent Cancel refusal completes the task",
+    async (order) => {
+      const operator = new DeferredAbortOperator();
+      const judging = Promise.withResolvers<void>();
+      const verdict = Promise.withResolvers<"partial">();
+      const { runtime, inbox, session, close } = await voiceTask(operator, {
+        judgeReply: async () => {
+          judging.resolve();
+          return verdict.promise;
+        },
+      });
+      try {
+        const commandId = operator.actions[0]!.commandId;
+        const task = runtime.ledger.taskDispatchForCommand(commandId)!;
+        inbox.socket.send(
+          JSON.stringify({ ...cancelTask(session.connectionEpoch), taskId: task.taskId }),
+        );
+        await answerTo(inbox, "cancel");
+        await until(() => operator.actions.some((action) => action.kind === "abort"));
+        operatorReply(operator, "final-text", "Only the first half");
+        operatorFinish(operator, "done");
+        await judging.promise;
+        if (order === "before") {
+          verdict.resolve("partial");
+          await until(
+            () => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed",
+          );
+        }
+        operator.resolveAbort({ kind: "rejected", commandId: "cancel", reason: "refused" });
+        if (order === "after") {
+          await until(
+            () =>
+              runtime.ledger.database
+                .query<{ state: string }, []>(
+                  "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+                )
+                .get()?.state === "failed",
+          );
+          verdict.resolve("partial");
+        }
+        await until(
+          () =>
+            runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed" ||
+            operator.actions.some((action) => action.commandId === commandId + ":rest"),
+        );
+
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        expect((await answerTo(inbox, "next")).type).toBe("command");
+        expect(runtime.ledger.taskDispatchForCommand(commandId)?.state).toBe("completed");
+        expect(operator.actions.some((action) => action.commandId === commandId + ":rest")).toBe(
+          false,
+        );
+      } finally {
+        await close();
+      }
+    },
+  );
 
   test("a second failure is final", async () => {
     const operator = new FakeOperator();
@@ -5875,7 +6161,7 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("a cancellation during the retry wins and stops the run the retry started", async () => {
+  test("a cancellation during the retry waits for its answer, then stops the run it started", async () => {
     const operator = new DeferredPromptOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
     const runtime = await createOperatorRuntime({
@@ -5921,10 +6207,12 @@ describe("sending work back to the operator", () => {
         name: "cancel_operator_task",
       });
       const types = () => runtime.ledger.replay("voice-1", 0).events.map(({ type }) => type);
-      expect(types()).toContain("TaskCancelled");
-      const before = operator.actions.length;
+      // The interrupt waits for the retry's answer, so it cannot overtake it and miss its run.
+      expect(operator.actions).toHaveLength(2);
+      expect(types()).not.toContain("TaskCancelled");
       operator.resolvePrompt({ kind: "accepted", commandId: operator.actions[1]!.commandId });
-      await until(() => operator.actions.length === before + 1);
+      await until(() => types().includes("TaskCancelled"));
+      expect(operator.actions).toHaveLength(3);
       expect(operator.actions.at(-1)).toMatchObject({ kind: "abort" });
       expect(types()).not.toContain("TaskFailed");
       expect(types()).not.toContain("TaskProgress");
@@ -7874,6 +8162,45 @@ async function delegationAwaitingThread() {
   }
 }
 
+/** Starts `voice-1` and sends task `c1`, whose prompt the operator holds until answered. */
+async function sendingTask({
+  withAttachment,
+  ...options
+}: { recoveryRetryMs?: number; withAttachment?: boolean } = {}) {
+  const operator = new HeldSendOperator();
+  const runtime = await createOperatorRuntime({ operators: managerFor(operator), ...options });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+    "x-client-id": "slot-test",
+  });
+  inbox.socket.send(
+    JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
+  );
+  const session = await inbox.type("session");
+  const command = taskCommand("voice-1", session.connectionEpoch, "c1");
+  const attachment = withAttachment
+    ? await runtime.attachments.upload({
+        sessionId: "voice-1",
+        ownerId: "slot-test",
+        epoch: session.connectionEpoch,
+        filename: "notes.txt",
+        body: new Response("task notes").body,
+      })
+    : undefined;
+  inbox.socket.send(
+    JSON.stringify(
+      attachment
+        ? { ...command, payload: { ...command.payload, attachmentIds: [attachment.id] } }
+        : command,
+    ),
+  );
+  await until(() => operator.actions.length === 1);
+  const close = async () => {
+    inbox.socket.close();
+    await runtime.close();
+  };
+  return { operator, runtime, inbox, session, close };
+}
+
 /** Delegates a further task on `voice-1`, with its own task id. */
 function delegateAnother(inbox: Inbox, connectionEpoch: number, commandId: string) {
   inbox.socket.send(
@@ -8475,35 +8802,156 @@ describe("operator thread created on first use", () => {
     },
   );
 
-  test("a task cancelled while its prompt is being sent is interrupted, and holds the thread", async () => {
-    const operator = new DeferredPromptOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+  test("a Cancel during a prompt's send interrupts the thread only after T3 answers the send", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask();
     try {
-      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
-      inbox.socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId: "voice-1",
-          provider: "openai",
-          owner: "desktop",
-        }),
-      );
-      const session = await inbox.type("session");
-      inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
-      await until(() => operator.actions.length === 1);
-
-      // The prompt may already have started a turn, so the Cancel goes to the thread.
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await answerTo(inbox, "cancel");
+      await Bun.sleep(20);
+      // An interrupt sent now could reach T3 before the prompt, find no run, and leave the
+      // prompt to start one nobody tracks.
+      expect(operator.sent()).toEqual(["prompt:c1"]);
+      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("dispatching");
+
+      operator.answerPrompt("c1", "accepted");
       await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
-      expect(operator.actions.map(({ kind, commandId }) => `${kind}:${commandId}`)).toEqual([
-        "prompt:c1",
-        "abort:cancel",
-      ]);
+      expect(operator.sent()).toEqual(["prompt:c1", "abort:cancel"]);
+      // The interrupted turn holds the thread until it ends.
       expect(runtime.ledger.operatorSettling()).toBe(true);
-      operator.resolvePrompt({ kind: "accepted", commandId: "c1" });
-      inbox.socket.close();
     } finally {
-      await runtime.close();
+      await close();
+    }
+  });
+
+  test.each(["accepted", "indeterminate"] as const)(
+    "a Cancel during a send T3 refuses sends no interrupt, so none can reach the next task, when T3 would answer it %s",
+    async (answer) => {
+      const { operator, runtime, inbox, session, close } = await sendingTask();
+      try {
+        operator.abortAnswer = answer;
+        inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+        await answerTo(inbox, "cancel");
+        await Bun.sleep(20);
+        operator.answerPrompt("c1", "rejected");
+        await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "cancelled");
+
+        delegateAnother(inbox, session.connectionEpoch, "next");
+        await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+        expect(operator.sent()).toEqual(["prompt:c1", "prompt:next"]);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test.each([
+    ["accepted", ["prompt:c1", "abort:cancel"], "cancelled", false],
+    ["rejected", ["prompt:c1"], "cancelled", false],
+    [undefined, ["prompt:c1"], "indeterminate", false],
+    [undefined, ["prompt:c1"], "indeterminate", true],
+  ] as const)(
+    "a Cancel after an ambiguous send only reads the original receipt, which says %s",
+    async (reconciled, sent, state, withAttachment) => {
+      const { operator, runtime, inbox, session, close } = await sendingTask({ withAttachment });
+      try {
+        if (withAttachment)
+          expect(operator.actions[0]).toMatchObject({ attachments: [{ filename: "notes.txt" }] });
+        if (reconciled)
+          operator.reconciliations.set(
+            "c1",
+            reconciled === "accepted"
+              ? { kind: reconciled, commandId: "c1" }
+              : { kind: reconciled, commandId: "c1", reason: "T3 refused it" },
+          );
+        operator.answerPrompt("c1", "indeterminate");
+        await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "indeterminate");
+
+        inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+        await answerTo(inbox, "cancel");
+        await until(() => operator.reconciled.length === 1);
+        await Bun.sleep(20);
+        // The prompt may still be on its way, so an interrupt waits until T3 says where it is.
+        expect(operator.reconcileActions).toEqual([]);
+        expect(operator.reconciled).toEqual(["c1"]);
+        expect(operator.sent()).toEqual([...sent]);
+        expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe(state);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("Cancel waits for the retry prompt's own admission receipt", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask({});
+    try {
+      operator.held.add("c1:retry");
+      operator.answerPrompt("c1", "accepted");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      operator.emit({
+        kind: "failed",
+        threadId: "operator-session",
+        eventId: "failed-1",
+        message: "Failed",
+      });
+      await until(() => operator.sent().includes("prompt:c1:retry"));
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await answerTo(inbox, "cancel");
+      operator.answerPrompt("c1:retry", "indeterminate");
+      const cancelState = () =>
+        runtime.ledger.database
+          .query<{ state: string }, []>(
+            "SELECT state FROM operator_actions WHERE command_id = 'cancel'",
+          )
+          .get()?.state;
+      await until(() => cancelState() !== "dispatching");
+      expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("indeterminate");
+      expect(cancelState()).toBe("indeterminate");
+      expect(operator.reconciled).toEqual(["c1:retry"]);
+      expect(operator.sent()).toEqual(["prompt:c1", "prompt:c1:retry"]);
+      delegateAnother(inbox, session.connectionEpoch, "early");
+      expect((await answerTo(inbox, "early")).type).toBe("error");
+    } finally {
+      await close();
+    }
+  });
+
+  test("an interrupt left unanswered when its task ends holds the next task until T3 answers it", async () => {
+    const { operator, runtime, inbox, session, close } = await sendingTask({
+      recoveryRetryMs: 10,
+    });
+    try {
+      operator.answerPrompt("c1", "accepted");
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "active");
+      operator.abortAnswer = "indeterminate";
+      inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
+      await until(() => operator.sent().includes("abort:cancel"));
+      await Bun.sleep(20);
+      // The run ends on its own while the interrupt may still be on its way.
+      operator.emit({
+        kind: "assistant-text",
+        threadId: "operator-session",
+        eventId: "reply-1",
+        messageID: "final",
+        text: "Done.",
+        finalized: true,
+      });
+      operator.emit({ kind: "completed", eventId: "run-1", threadId: "operator-session" });
+      await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "completed");
+
+      delegateAnother(inbox, session.connectionEpoch, "next");
+      expect((await answerTo(inbox, "next")).type).toBe("error");
+      await until(() => operator.reconciled.includes("cancel"));
+      expect(operator.sent()).toEqual(["prompt:c1", "abort:cancel"]);
+
+      // T3 answers the repeated interrupt, so the first can no longer land on a later run.
+      operator.reconciliations.set("cancel", { kind: "accepted", commandId: "cancel" });
+      await until(() => !runtime.ledger.operatorSettling() && operator.reconciled.length > 1);
+      await Bun.sleep(50);
+      delegateAnother(inbox, session.connectionEpoch, "after");
+      await until(() => runtime.ledger.taskDispatchForCommand("after")?.state === "active");
+      expect(operator.sent()).toEqual(["prompt:c1", "abort:cancel", "prompt:after"]);
+    } finally {
+      await close();
     }
   });
 
@@ -8537,14 +8985,18 @@ describe("operator thread created on first use", () => {
       });
       operator.emit({ kind: "completed", eventId: "run-1", threadId: "operator-session" });
       await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "completed");
+      // The interrupt is still on its way, so it holds the thread from the next task.
+      delegateAnother(inbox, session.connectionEpoch, "early");
+      expect((await answerTo(inbox, "early")).type).toBe("error");
+      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
       delegateAnother(inbox, session.connectionEpoch, "next");
       await until(() => runtime.ledger.taskDispatchForCommand("next")?.state === "active");
+      // Its idle-thread answer arrives after the next task started.
       operator.emit({
         kind: "cancelled",
         eventId: "cancel:no-active-run",
         threadId: "operator-session",
       });
-      operator.resolveAbort({ kind: "accepted", commandId: "cancel" });
       await Bun.sleep(20);
 
       expect(runtime.ledger.taskDispatchForCommand("next")?.state).toBe("active");
@@ -9713,7 +10165,7 @@ describe("queueing work while T3 is down", () => {
     }
   });
 
-  test("a held request cancelled while its send is refused holds the next one until its interrupt is answered", async () => {
+  test("a held request cancelled while its send is refused sends no interrupt, and the next one runs", async () => {
     const voice = await offlineVoiceCall();
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
@@ -9722,8 +10174,6 @@ describe("queueing work while T3 is down", () => {
       await voice.answer("yes-2", "queue_operator_task");
       const sending = Promise.withResolvers<void>();
       const refused = Promise.withResolvers<void>();
-      const interrupting = Promise.withResolvers<void>();
-      const answered = Promise.withResolvers<void>();
       const dispatch = voice.operator.dispatch.bind(voice.operator);
       voice.operator.dispatch = async (action) => {
         if (action.kind === "prompt" && action.text === "Fix the failing build") {
@@ -9731,27 +10181,21 @@ describe("queueing work while T3 is down", () => {
           await refused.promise;
           return unreachable(action.commandId);
         }
-        if (action.kind === "abort") {
-          interrupting.resolve();
-          await answered.promise;
-        }
         return dispatch(action);
       };
 
       voice.operator.available = true;
       await sending.promise;
-      // Her Cancel waits on the interrupt it sent.
-      const stopping = voice.call("stop", "cancel_operator_task");
-      await interrupting.promise;
+      // Her Cancel waits for the send's answer instead of racing an interrupt ahead of it.
+      await voice.call("stop", "cancel_operator_task");
+      await Bun.sleep(20);
+      expect(voice.dispatches()[1]?.state).toBe("dispatching");
       refused.resolve();
       await until(() => voice.dispatches()[1]?.state === "cancelled");
-      await Bun.sleep(100);
-      expect(voice.prompts()).toEqual([]);
 
-      answered.resolve();
-      await stopping;
       await until(() => voice.prompts().length === 1);
       expect(voice.prompts()).toEqual(["Count the files"]);
+      expect(voice.operator.actions.filter(({ kind }) => kind === "abort")).toEqual([]);
     } finally {
       await voice.close();
     }

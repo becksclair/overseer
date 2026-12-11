@@ -121,8 +121,9 @@ pending → dispatching → active → completed | failed | cancelled
 - `pending` proves no external attempt began and is safe to dispatch after restart.
 - `dispatching` is committed before the SDK call. A restart converts it to `indeterminate` because OpenCode may already have accepted it.
 - `active` is restored after restart and continues to occupy the single task slot.
-- `indeterminate` is never retried automatically. It remains visible as task progress and blocks another task. An explicit task cancellation can abandon it and release the slot; richer provider reconciliation is deferred until authoritative command-ID lookup is proven.
+- `indeterminate` is never retried automatically. It remains visible as task progress and blocks another task. Cancel reads the receipt for each prompt whose delivery is unknown. A retry or voice steer has its own durable request ID. A confirmed refusal of the initial prompt ends the task locally. A confirmed admission permits an interrupt. With no definitive receipt, the Cancel also stays indeterminate, including after a restart.
 - After an accepted cancellation or failed OpenCode turn, the ledger persists a settling fence until the provider emits its terminal idle/cancelled event. This survives daemon restart and prevents late events from the prior turn being attributed to a newly accepted task.
+- Before dispatching an interrupt, the ledger stores its request ID and target. A pending interrupt still holds the slot if its task completes or the daemon restarts. A definitive receipt releases it.
 - Terminal task state and its normalized terminal event commit atomically.
 
 The first slice retains its stricter daemon-wide single-task slot, which also guarantees at most one active delegation per voice session. A delegation remains open through accepted, progress, and waiting states. Only `TaskCompleted`, `TaskFailed`, or `TaskCancelled` closes it. New finalized speech during an active delegation becomes correlated `TaskSteer` unless it matches the explicit cancellation intent/path; barge-in alone still affects speech only.
