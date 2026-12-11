@@ -590,6 +590,8 @@ test("an aborted foreground recall cannot dispatch after its handshake or return
     reply.resolve();
     expect(await late).toMatchObject({ kind: "denied" });
     expect(fixture.calls.map(({ name }) => name)).toEqual(["recall"]);
+    expect(fixture.initialized).toBe(1);
+    expect(fixture.closed).toBe(0);
   } finally {
     ready.resolve();
     reply.resolve();
