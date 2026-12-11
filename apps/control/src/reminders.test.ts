@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { androidEnrollmentQrSchema } from "@overseer/protocol";
+import { androidEnrollmentQrSchema, reminderListResponseSchema } from "@overseer/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -363,6 +363,8 @@ describe("one-shot reminders", () => {
     expect(desktop.items).toHaveLength(1);
     expect(desktop.items[0]).toMatchObject({ reminderId: reminder.id, dueAt, overdue: true });
     expect(phone).toEqual(desktop);
+    // The desktop and Android clients read this response through the shared protocol schema.
+    expect(reminderListResponseSchema.parse(desktop).items).toHaveLength(1);
 
     const ack = `/v1/reminder-items/${desktop.items[0]!.id}/ack`;
     expect((await call(base, PHONE, ack, { method: "POST" })).status).toBe(204);
@@ -784,6 +786,7 @@ describe("recurring reminders", () => {
       revision: 1,
       runCount: 0,
     });
+    reminderListResponseSchema.parse(await (await call(base, DESKTOP, "/v1/reminders")).json());
     const route = `/v1/reminders/${reminder.id}`;
     const patch = (body: unknown) =>
       call(base, DESKTOP, route, { method: "PATCH", body: JSON.stringify(body) });
