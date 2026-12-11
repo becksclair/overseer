@@ -760,6 +760,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   // was never dispatched must not inherit the previous run's events.
   let resume = recoveredTask?.state === "active" || settlingAtStartup;
   /**
+   * Whether a committed client command owns `id`. Commands committed before the runtime's derived
+   * IDs were reserved can sit in those slots, and the operator would answer for them instead.
+   */
+  const ownedElsewhere = (id: string) =>
+    ledger.commandReceiptExists(id) || ledger.taskDispatchForCommand(id) !== null;
+  /**
    * An operator with durable receipts can confirm sends whose answer the daemon never recorded.
    * When every send the recovered task is unsure of was accepted, it is active again and its
    * outcome is read from the run, rather than waiting for a Cancel. A send-back it accepted is
@@ -774,13 +780,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // answer for another task's command. A receipt whose ID another task could own confirms
     // nothing.
     const ambiguous = (id: string) => {
-      if (id !== task.commandId && ledger.taskDispatchForCommand(id)) return true;
+      if (id !== task.commandId && ownedElsewhere(id)) return true;
       const derived = /^(.*):(?:retry|rest|abort)$/.exec(id)?.[1];
-      return (
-        derived !== undefined &&
-        derived !== task.commandId &&
-        ledger.taskDispatchForCommand(derived) !== null
-      );
+      return derived !== undefined && derived !== task.commandId && ownedElsewhere(derived);
     };
     const accepted = (id: string) =>
       ambiguous(id)
@@ -1569,6 +1571,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     const commandId = `coordinator-report:${report.reportId}`;
+    // A client command committed under this ID would answer for the report, so it is not sent.
+    if (ownedElsewhere(commandId)) {
+      ledger.fenceCoordinatorWorkerReportDelivery(report.reportId, "delivery_indeterminate");
+      replayDeferredCoordinatorCompletion();
+      return;
+    }
     const action: OperatorAction = {
       kind: "coordinator-report",
       commandId,
@@ -3155,6 +3163,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     base: OperatorEventBase,
   ): Promise<boolean> {
     const previousFollowup = task.latestAcceptedFollowup;
+    const commandId = `${task.commandId}:${kind}`;
     // This attempt can end the task only once all sends have answered and none owns more work.
     const otherWorkRemains = async () => {
       await slot.afterSends();
@@ -3164,6 +3173,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         task.latestAcceptedFollowup !== previousFollowup
       );
     };
+    // A command committed before these IDs were reserved may own this one or its abort. The operator
+    // would answer with that command's receipt, so nothing is sent, as for a refused follow-up.
+    if (ownedElsewhere(commandId) || ownedElsewhere(`${commandId}:abort`))
+      return otherWorkRemains();
     task.accumulate = true;
     task.round = (task.round ?? 0) + 1;
     task.finishing = false;
@@ -3174,7 +3187,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.spokenReplies = undefined;
       task.narration = undefined;
     }
-    const commandId = `${task.commandId}:${kind}`;
     let result: OperatorResult;
     try {
       const operator = await operatorForSession(task);

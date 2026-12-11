@@ -11284,3 +11284,126 @@ describe("queueing work while T3 is down", () => {
     }
   });
 });
+
+/** Commits `command` as a daemon from before the runtime's operator IDs were reserved could. */
+function commitLegacy(ledger: Ledger, command: unknown) {
+  const reserved = ledger.isReservedCommandId;
+  ledger.isReservedCommandId = () => false;
+  try {
+    return ledger.commitCommand(command);
+  } finally {
+    ledger.isReservedCommandId = reserved;
+  }
+}
+
+describe("operator command IDs", () => {
+  test("new work cannot take an ID the runtime derives; a legacy command still replays", async () => {
+    const operator = new FakeOperator();
+    const { runtime, inbox, session, close } = await voiceTask(operator);
+    try {
+      const epoch = session.connectionEpoch;
+      const legacy = { ...cancelTask(epoch), commandId: "legacy:retry", eventId: "event-legacy" };
+      commitLegacy(runtime.ledger, legacy);
+      // Its exact replay and its lookup both answer from the stored receipt.
+      inbox.socket.send(JSON.stringify(legacy));
+      expect(await answerTo(inbox, "legacy:retry")).toMatchObject({
+        type: "command",
+        duplicate: true,
+      });
+      inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: legacy }));
+      expect(await answerTo(inbox, "legacy:retry")).toMatchObject({ type: "command" });
+
+      const fresh = [
+        taskCommand("voice-1", epoch, "next:rest"),
+        { ...cancelTask(epoch), commandId: "stop:abort", eventId: "event-stop" },
+        taskCommand("voice-1", epoch, "coordinator-report:r1"),
+      ];
+      for (const command of fresh) {
+        inbox.socket.send(JSON.stringify(command));
+        const answer = await answerTo(inbox, command.commandId);
+        expect(answer).toMatchObject({ type: "error" });
+        expect(answer.error.message).toContain("reserved_command_id");
+        expect(runtime.ledger.commandReceiptExists(command.commandId)).toBeFalse();
+      }
+      // An ordinary ID with a colon is still fine.
+      inbox.socket.send(
+        JSON.stringify({
+          ...cancelTask(epoch),
+          commandId: "ns:stop",
+          eventId: "event-ns",
+          taskId: runtime.ledger.taskDispatchForCommand(operator.actions[0]!.commandId)!.taskId,
+        }),
+      );
+      expect(await answerTo(inbox, "ns:stop")).toMatchObject({ type: "command", duplicate: false });
+      expect(operator.actions.map((action) => action.commandId)).not.toContain("next:rest");
+    } finally {
+      await close();
+    }
+  });
+
+  test.each([":retry", ":retry:abort"])(
+    "a legacy command holding a task's %s ID keeps the retry from being sent",
+    async (suffix) => {
+      const operator = new FakeOperator();
+      const { runtime, session, types, close } = await voiceTask(operator);
+      try {
+        const original = operator.actions[0]!.commandId;
+        commitLegacy(runtime.ledger, {
+          ...cancelTask(session.connectionEpoch),
+          commandId: `${original}${suffix}`,
+          eventId: "event-legacy",
+        });
+        operatorFail(operator, "run-1:failed");
+        // The operator would answer that command's receipt for the retry, so none is sent.
+        await until(() => types().includes("TaskFailed"));
+        expect(operator.actions).toHaveLength(1);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("a legacy command holding a coordinator report's ID fences the report unsent", async () => {
+    const operator = new FakeOperator();
+    const { runtime, session, close } = await voiceTask(operator);
+    try {
+      const reportId = "child-report-1";
+      commitLegacy(runtime.ledger, {
+        ...cancelTask(session.connectionEpoch),
+        commandId: `coordinator-report:${reportId}`,
+        eventId: "event-legacy",
+      });
+      const { task, reportCapability } = runtime.issueCoordinatorWorkerTask({
+        workerTaskId: "child-task",
+        workerPrincipalId: "child-worker",
+      });
+      const report = await runtime.submitCoordinatorWorkerReport(
+        {
+          voiceSessionId: task.voiceSessionId,
+          delegationId: task.delegationId,
+          taskId: task.taskId,
+          coordinatorOpenCodeSessionId: task.coordinatorOpenCodeSessionId,
+          expectedThreadGeneration: task.expectedThreadGeneration,
+          expectedContextEpoch: task.expectedContextEpoch,
+          workerTaskId: task.workerTaskId,
+          reportId,
+          sequence: 1,
+          kind: "status",
+          summary: "Worker started",
+          provenance: { verificationState: "passed", artifactRefs: [] },
+        },
+        { workerPrincipalId: task.workerPrincipalId, reportCapability },
+      );
+      expect(operator.actions.map((action) => action.commandId)).not.toContain(
+        `coordinator-report:${reportId}`,
+      );
+      expect(report.deliveryState).not.toBe("consumed");
+      await until(
+        () =>
+          runtime.ledger.coordinatorWorkerReportDisposition(reportId) === "delivery_indeterminate",
+      );
+    } finally {
+      await close();
+    }
+  });
+});

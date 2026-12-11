@@ -820,6 +820,14 @@ function truncateUtf8(value: string, maximum: number): string {
 
 export class SessionAuthorizationError extends Error {}
 
+/** Client commands the runtime hands to the operator under their own command ID. */
+const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
+  "TaskSteer",
+  "TaskCancel",
+  "ApprovalRespond",
+  "QuestionRespond",
+]);
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -3237,6 +3245,27 @@ export class Ledger {
       .map(({ session_id }) => session_id);
   }
 
+  /**
+   * Whether a new operator-bound client command may not use `commandId`: the runtime derives a
+   * task's send-backs (`<id>:retry`, `<id>:rest`), their aborts (`…:abort`) and coordinator reports
+   * for its own operator commands. A client command in one of these slots could be answered with
+   * the runtime's receipt, or answer for it.
+   */
+  isReservedCommandId(commandId: string): boolean {
+    return /:(?:retry|rest|abort)$/u.test(commandId) || commandId.startsWith("coordinator-report:");
+  }
+
+  /** Whether a committed command already owns `commandId`. Reads only. */
+  commandReceiptExists(commandId: string): boolean {
+    return (
+      this.database
+        .query<{ found: number }, [string]>(
+          "SELECT 1 AS found FROM command_receipts WHERE command_id = ?",
+        )
+        .get(commandId) !== null
+    );
+  }
+
   commandResult(input: unknown): CommitResult | null {
     const command = parseCommandEnvelope(input);
     const existing = this.database
@@ -3687,6 +3716,9 @@ export class Ledger {
           events: [],
         };
       }
+      // Checked only for new work, so a command committed before the reservation still replays.
+      if (OPERATOR_BOUND_COMMANDS.has(command.type) && this.isReservedCommandId(command.commandId))
+        throw new Error(`reserved_command_id: ${command.commandId}`);
 
       if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll")
         throw new Error("History deletion requires a prepared confirmation token");
