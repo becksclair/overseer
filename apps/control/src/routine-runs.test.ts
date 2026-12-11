@@ -612,6 +612,31 @@ describe("routine runs", () => {
     ).toEqual({ runs: 1 });
   });
 
+  test("the paused list shows the open run that blocks enabling, even after a clock step back", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const id = learning(ledger, nineInMadrid(10) - HOUR, "* * * * *");
+    const executor = new FixtureExecutor();
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    ledger.reminders.routineRunner({ fixture: executor }, { now: () => nineInMadrid(10) }).drain();
+    await settle();
+    const settled = executor.starts[0]!.runId;
+    executor.finish(settled);
+    await settle();
+    // The wall clock steps back a minute; the next claim is older than the settled one.
+    ledger.database
+      .query("UPDATE routine_executions SET claimed_at = claimed_at + 120000 WHERE run_id = ?")
+      .run(settled);
+    executor.onStart = "fail";
+    ledger.reminders.fireDue(nineInMadrid(10) + 60_000, nineInMadrid(10) - HOUR);
+    ledger.reminders.routineRunner({ fixture: executor }).drain();
+    await settle();
+    const open = executor.starts[1]!.runId;
+    expect(ledger.reminders.pausedRoutines()).toMatchObject([
+      { id, lastRun: { runId: open, state: "indeterminate" } },
+    ]);
+  });
+
   test("a populated schema 41 ledger upgrades to routine runs with its memory receipts intact", async () => {
     const path = await ledgerPath();
     let ledger = new Ledger(path);

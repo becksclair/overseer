@@ -116,6 +116,7 @@ export type RoutineRunStatus = {
   settledAt?: string;
 };
 
+/** The open run if there is one (it is what blocks enabling), else the latest by claim time. */
 export function latestExecution(database: Database, routineId: string): RoutineRunStatus | null {
   const row = database
     .query<
@@ -129,7 +130,8 @@ export function latestExecution(database: Database, routineId: string): RoutineR
       [string]
     >(
       `SELECT run_id, due_at, state, error, settled_at FROM routine_executions
-        WHERE routine_id = ? ORDER BY claimed_at DESC, run_id DESC LIMIT 1`,
+        WHERE routine_id = ?
+        ORDER BY state IN ${OPEN_STATES} DESC, claimed_at DESC, run_id DESC LIMIT 1`,
     )
     .get(routineId);
   if (!row) return null;
