@@ -34,8 +34,9 @@ test(
     expect(compiled.exitCode).toBe(0);
 
     const fixture = startCodexSseFixture();
-    // Paced so the steer and the abort land while a run is streaming.
+    // Paced so the steer lands while a run is streaming; the abort's answer waits for it.
     fixture.pace(20);
+    fixture.holdUntilDisconnect("to abort");
     try {
       const child = spawn(binary, [], {
         cwd: work,
@@ -73,6 +74,10 @@ test(
       const steered = fixture.requests.find((r) => r.lastUserText === "steered");
       expect(steered?.userTexts.slice(-2)).toEqual(["slow", "steered"]);
       expect(fixture.requests.at(-1)?.lastUserText).toBe("to abort");
+      // The provider saw the client go away mid-answer. The server can learn of it a little
+      // after the child has exited, so the wait is bounded rather than immediate.
+      for (const deadline = Date.now() + 2_000; fixture.cancelled === 0 && Date.now() < deadline;)
+        await Bun.sleep(10);
       expect(fixture.cancelled).toBe(1);
       expect(exitedAt! - settledAt!).toBeLessThan(EXIT_DEADLINE_MS);
     } finally {
