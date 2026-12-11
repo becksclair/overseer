@@ -3,11 +3,7 @@ import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.
 
 export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action-approval.ts";
 export type { ActionApproval, ActionApprovalControlMessage } from "./action-approval.ts";
-export {
-  draftCardControlMessageSchema,
-  draftMessageSchema,
-  isDaemonDraftId,
-} from "./draft-card.ts";
+export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";
 export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema } from "./reminders.ts";

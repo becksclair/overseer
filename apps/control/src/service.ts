@@ -2426,7 +2426,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : await drafts.respond(command, scope);
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
+              // A send can settle after the owner reconnects, so refresh whoever owns it now.
+              const current = targetFor(ledger.actionSession(command.sessionId), false)?.socket;
               sendApprovalCards(socket);
+              if (current && current !== socket) sendApprovalCards(current);
             }
             return;
           }

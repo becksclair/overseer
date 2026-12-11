@@ -124,7 +124,10 @@ function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCa
         <>
           <p className="draft-card__body">{pending.body}</p>
           {error && <p role="alert">{error}</p>}
-          {expired ? (
+          {busy ? (
+            // A Send pressed before expiry may still be delivering; only the daemon knows.
+            <p role="status">Waiting for the outcome…</p>
+          ) : expired ? (
             <p role="status">Draft expired. Nothing was sent.</p>
           ) : (
             <div className="action-approval-card__actions">

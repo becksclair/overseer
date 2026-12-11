@@ -352,8 +352,15 @@ export class DaemonDrafts {
     { signal, isCurrent }: { signal?: AbortSignal; isCurrent: () => boolean },
   ): Promise<DraftDecision> {
     for (;;) {
-      if (signal?.aborted || !isCurrent())
+      if (signal?.aborted || !isCurrent()) {
+        // Nobody will hear the outcome, so the open revision can't be sent. A claimed send settles.
+        this.database
+          .query(
+            "UPDATE daemon_drafts SET status = 'superseded' WHERE draft_id = ? AND status = 'pending'",
+          )
+          .run(draftId);
         return { kind: "denied", reason: "Tool binding is no longer active" };
+      }
       const row = this.database
         .query<DraftRow, [string]>(
           "SELECT * FROM daemon_drafts WHERE draft_id = ? ORDER BY revision DESC LIMIT 1",

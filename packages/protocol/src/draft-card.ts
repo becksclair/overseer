@@ -1,9 +1,5 @@
 import { z } from "zod";
 
-export function isDaemonDraftId(id: string): boolean {
-  return id.startsWith("daemon:draft:");
-}
-
 const draftId = z.string().startsWith("daemon:draft:");
 const revision = z.number().int().positive();
 const revisionHash = z.string().regex(/^[0-9a-f]{64}$/u);

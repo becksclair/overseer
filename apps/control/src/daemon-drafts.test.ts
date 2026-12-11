@@ -259,6 +259,42 @@ test("cancel, expiry, replacement and another owner never reach the transport", 
   }
 });
 
+test("a draft whose model call ended is withdrawn, but a claimed send still settles", async () => {
+  const held = Promise.withResolvers<void>();
+  const { transport, calls } = fixtureTransport(async (delivery) => {
+    if (delivery.body === "Claimed first.") await held.promise;
+    return { status: "sent", messageRef: "fixture:held" };
+  });
+  const { ledger, drafts } = open(transport);
+  try {
+    const abandoned = proposed(drafts);
+    expect(await drafts.awaitDecision(abandoned.draftId, { isCurrent: () => false })).toEqual({
+      kind: "denied",
+      reason: "Tool binding is no longer active",
+    });
+    expect(drafts.currentCard(scope, scope)).toBeNull();
+    await expect(drafts.respond(send(abandoned, "send-abandoned"), current)).rejects.toThrow(
+      /stale/,
+    );
+    expect(calls).toEqual([]);
+
+    const claimed = proposed(drafts, "Claimed first.");
+    const sending = drafts.respond(send(claimed, "send-claimed"), current);
+    expect(await drafts.awaitDecision(claimed.draftId, { isCurrent: () => false })).toMatchObject({
+      kind: "denied",
+    });
+    held.resolve();
+    expect(await sending).toMatchObject({ outcome: { status: "succeeded" } });
+    expect(drafts.lookup(send(claimed, "send-claimed"), scope)).toMatchObject({
+      outcome: { status: "succeeded" },
+    });
+    expect(calls).toHaveLength(1);
+  } finally {
+    held.resolve();
+    ledger.close();
+  }
+});
+
 test("a rejected send fails and an unknown one stays indeterminate without a retry", async () => {
   let reply: "reject" | "throw" = "reject";
   const { transport, calls } = fixtureTransport(async () => {

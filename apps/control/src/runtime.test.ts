@@ -8477,6 +8477,95 @@ test("a draft card sends only the owner's exact revision through the configured 
   }
 });
 
+test("a client that reconnects during Send sees the settled draft outcome", async () => {
+  const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+  class DraftingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      if (action.commandId === "draft-reconnect-task") offered.resolve(context?.tools);
+      return super.dispatch(action);
+    }
+  }
+  const held = Promise.withResolvers<void>();
+  let delivered = 0;
+  const runtime = await createOperatorRuntime({
+    operators: managerFor(new DraftingOperator()),
+    authenticate: () => true,
+    draftTransport: {
+      channel: "fixture",
+      async send() {
+        await held.promise;
+        delivered += 1;
+        return { status: "sent", messageRef: "fixture:reconnect" };
+      },
+    },
+  });
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  const headers = { "x-client-id": "draft-reconnecting-owner" };
+  const first = await Inbox.open(url, headers);
+  let second: Inbox | undefined;
+  const sessionId = "draft-reconnect-session";
+  const session = { sessionId, provider: "openai", owner: "desktop", draftCards: 1 };
+  const readCard = async (inbox: Inbox) =>
+    draftCardControlMessageSchema.parse(await inbox.type("draft.card")).draft;
+  try {
+    first.socket.send(JSON.stringify({ type: "start", ...session }));
+    const { connectionEpoch } = await first.type("session");
+    const task = taskCommand(sessionId, connectionEpoch, "draft-reconnect-task");
+    first.socket.send(JSON.stringify(task));
+    await first.type("command");
+    const tools = await offered.promise;
+    if (!tools) throw new Error("Missing operator tool binding");
+    await until(() => runtime.ledger.taskDispatchForCommand(task.commandId)?.state === "active");
+    const waiting = tools.invoke(
+      "draft_message",
+      { recipient: { name: "Fixture", address: "fixture@example.invalid" }, body: "Hello." },
+      { toolCallId: "reconnect-call" },
+    );
+    let card = await readCard(first);
+    while (card?.state !== "pending") card = await readCard(first);
+    first.socket.send(
+      JSON.stringify({
+        ...task,
+        commandId: "send-during-reconnect",
+        eventId: "event-send-during-reconnect",
+        type: "DraftRespond",
+        payload: {
+          draftId: card.draftId,
+          revision: card.revision,
+          revisionHash: card.revisionHash,
+          action: "send",
+        },
+      }),
+    );
+    await until(
+      () =>
+        runtime.ledger.database
+          .query<{ status: string }, []>("SELECT status FROM daemon_drafts")
+          .get()?.status === "claimed",
+    );
+    second = await Inbox.open(url, headers);
+    second.socket.send(JSON.stringify({ type: "resume", ...session }));
+    await second.type("session");
+    // The model's call ends with the old connection; only the send's settlement can update the card.
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    held.resolve();
+    let seen = await readCard(second);
+    while (seen?.state !== "resolved" || seen.outcome !== "sent") seen = await readCard(second);
+    expect(seen).toEqual({
+      state: "resolved",
+      draftId: card.draftId,
+      revision: 1,
+      outcome: "sent",
+    });
+    expect(delivered).toBe(1);
+  } finally {
+    held.resolve();
+    first.socket.close();
+    second?.socket.close();
+    await runtime.close();
+  }
+});
+
 test("thread creation cannot transfer the submitting socket's tool authority", async () => {
   const context = Promise.withResolvers<OperatorDispatchContext | undefined>();
   class CapturingOperator extends FakeOperator {
