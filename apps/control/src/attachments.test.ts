@@ -265,9 +265,10 @@ describe("daemon attachment spool", () => {
     await Promise.all([first.store.close(), second.store.close()]);
     const shared = join(roots.at(-1)!, "shared-spool");
     mkdirSync(shared, { mode: 0o700 });
-    const claims = [first, second].map((owner) => ({
-      ...owner,
-      store: new AttachmentStore(shared, owner.ledger),
+    const claims = [first, second].map(({ ledger, epoch }) => ({
+      ledger,
+      epoch,
+      store: new AttachmentStore(shared, ledger),
     }));
     try {
       const results = await Promise.allSettled(claims.map(({ store }) => store.sweep()));
