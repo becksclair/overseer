@@ -20,10 +20,14 @@ const argsSchema = z.record(z.string(), z.json());
 const validator = new CfWorkerJsonSchemaValidator();
 type Args = z.infer<typeof argsSchema>;
 
+function capabilityRevision(grant: Grant, tool: string) {
+  return fingerprint([grant.id, grant.transportRevision, grant.toolsRevision, tool]);
+}
+
 function descriptor(id: PortableMcpServerId, grant: Grant, tool: Tool) {
   return {
     capability: { plugin: id.plugin, server: id.server, tool: tool.name },
-    revision: fingerprint([grant.id, grant.transportRevision, grant.toolsRevision, tool.name]),
+    revision: capabilityRevision(grant, tool.name),
     description: tool.description,
     inputSchema: tool.inputSchema,
   };
@@ -94,6 +98,16 @@ export class PortableMcp {
 
   disable(id: PortableMcpServerId) {
     this.grants.disable(id);
+  }
+
+  /** Checks the stored pin without resolving or connecting to the plugin transport. */
+  hasPinnedCapability(id: CapabilityId, revision: string) {
+    const grant = this.grants.get(id);
+    return (
+      !!grant?.toolsRevision &&
+      !grant.invalidated &&
+      capabilityRevision(grant, id.tool) === revision
+    );
   }
 
   async tools(id: PortableMcpServerId) {

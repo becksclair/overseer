@@ -511,6 +511,35 @@ HTTP accepts HTTPS or loopback HTTP and connects directly without redirects. A t
 invocation requires the daemon's authorization for its exact capability, revision,
 and validated arguments.
 
+### Offer a portable status read
+
+`OVERSEER_PORTABLE_READ_CONFIG` can point to an absolute path to a JSON file that
+selects one enabled tool for admitted foreground operator requests. The daemon
+offers it as `portable_status` with empty arguments. Choose a trusted tool whose
+call with `{}` only reads status and returns structured content with one `status`
+string of 1–256 characters. The operator makes this determination from the tool's
+actual behavior. A plugin's `readOnlyHint` does not grant permission.
+
+Run `overseerd plugins mcp tools example tools` against the daemon's database and
+copy the selected tool's `revision` into the file:
+
+```json
+{
+  "plugin": "example",
+  "server": "tools",
+  "tool": "read_status",
+  "revision": "<copy the revision from the CLI output>"
+}
+```
+
+For a custom plugin directory, add `"roots": ["/absolute/plugin-directory"]` and
+pass the same directories in order as `--root` options to `enable` and `tools`.
+Start the daemon with `OVERSEER_PORTABLE_READ_CONFIG=/absolute/read.json`. Startup
+checks the stored grant without contacting the plugin. The daemon stays available
+without the read if the grant is missing or stale. After explicitly re-enabling a
+changed server, inspect it again, update the revision in the file, and restart to
+offer the read under the new grant.
+
 ### Using Hindsight memory
 
 Set `OVERSEER_HINDSIGHT_MCP_URL` to a single-bank Hindsight URL such as
