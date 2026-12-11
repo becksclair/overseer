@@ -1,6 +1,6 @@
 # overseer
 
-`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence backed by `overseerd` for control, persistence, and operator execution. Today, each voice session binds an exclusive durable T3 Code operator thread (migrated from the legacy OpenCode adapter) for consequential reasoning, consultation, tools, permissions, and task outcomes; threads are never shared across voice sessions.
+`overseer` is the persona-agnostic realtime voice runtime for BexOS. It gives a selected persona a manually started, full-duplex voice presence backed by `overseerd` for control, persistence, and operator execution. Voice sessions start and resume independently of T3 Code. When a session first needs an operator thread, the daemon binds one exclusively to that session for coding tasks and consultation.
 
 > **Accepted architecture roadmap:** Overseer is transitioning `overseerd` from a T3-coupled voice wrapper into an independent, general-purpose personal bot runtime—with its own Pi/Bun-backed brain, durable routines/watch clock, fail-closed subscription + Ollama Cloud routing, Hindsight memory, portable Agent/Cursor/Codex plugins, and T3 Code demoted to a lazy coding arm. See the [ADRs](docs/adr/README.md), [Harness Migration Roadmap](docs/architecture/harness-migration-roadmap.md), and [Spike 0 evidence](docs/spikes/minimal-agent-harness-2026-11-29.md).
 
@@ -21,18 +21,18 @@ The first release checkpoint is deliberately narrow:
 - Desktop and Android clients. Android supports silent T3 threads and starts voice on demand. A user-started call has native mute, audio routing and an ongoing notification.
 - OpenAI GPT-Live and Gemini Live, selected when a session starts with no mid-call failover.
 - Provider-native direct media: OpenAI uses client WebRTC plus a daemon sideband; Gemini uses a client WebSocket and forwards normalized tool events through `overseerd`.
-- Every newly created voice session receives its own durable T3 Code operator thread in the operator workspace; that thread provides both authoritative task execution and any deeper consultation needed for delegated work. Selecting a listed prior session resumes only that session and its recorded thread/history.
+- A voice session can stay unbound. The first operator task or an explicit operator-model change creates its T3 thread on demand. A saved session resumes its own history and retains its recorded binding if it has one.
 - A deterministic `overseerd` control service for authentication, ordering, replay, persistence, approvals, and task correlation.
 - Durable finalized dialogue and normalized task history until explicit per-session or delete-all removal.
 - Tailnet access and one-time QR enrollment for Android, with revocable credentials stored in Android Keystore.
 
-The first slice does not include additional consult sessions, generic worker swarms, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, offline action queues, or automatic provider failover. Possible future delegation to OpenClaw Hermes is explicitly deferred and does not shape this vertical.
+The first slice does not include additional consult sessions, generic worker swarms, CUA, generated presentation surfaces, distributed orchestration, wake words, push-to-talk, general-purpose offline action queues, or automatic provider failover. Possible future delegation to OpenClaw Hermes is explicitly deferred and does not shape this vertical.
 
 The KDE desktop now includes a transparent foreground voice bubble backed by the reviewed private Electron Wayland input-regions snapshot. Only its explicit Hide and End rectangles accept pointer input; transparent gaps remain click-through. Overseer retains app-specific DOM hit-region discovery, while broader compositor support and KWin policy hardening remain separate concerns.
 
 Project delivery uses one direct build/install path plus proof through the real consumer. Release candidates, staging generations, provenance inventories, completion attestations, promotion machinery, and rollback frameworks are not part of the project plan and must not be reintroduced without an explicit request for a concrete external release operation.
 
-The runtime now admits one bounded coordinator-originated child coding/project task at a time. Every child is joined to its parent delegation and coordinator thread generation/context, and may return only semantically sanitized, capability- and principal-authorized status, completion, blocker, and decision reports. Durable report admission/recovery feeds the bounded projection back to the same OpenCode coordinator thread; only that coordinator can emit user-facing progress, structured questions, or the parent terminal result. This introduces neither a consult runtime nor a generic worker swarm.
+The runtime now admits one bounded coordinator-originated child coding/project task at a time. Every child is joined to its parent delegation and coordinator thread generation/context, and may return only semantically sanitized, capability- and principal-authorized status, completion, blocker, and decision reports. Durable report admission/recovery feeds the bounded projection back to the same T3 coordinator thread; only that coordinator can emit user-facing progress, structured questions, or the parent terminal result. This introduces neither a consult runtime nor a generic worker swarm.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ flowchart LR
     OA["OpenAI Realtime<br/>WebRTC"]
     GL["Gemini Live<br/>WebSocket"]
     OVR["overseerd<br/>control and history"]
-    OC["OpenCode<br/>dedicated operator thread"]
+    OC["T3 Code<br/>on-demand operator thread"]
     T["Tools and workspace"]
 
     U <--> D
@@ -61,11 +61,11 @@ flowchart LR
     OC --> T
 ```
 
-Raw audio never traverses `overseerd` or OpenCode. The two providers share a normalized control contract, not a fictitious common transport:
+Clients send audio directly to the chosen realtime provider. The two providers share a normalized control contract, not a fictitious common transport:
 
 - OpenAI calls use direct client WebRTC, while `overseerd` owns signaling and the server sideband.
 - Gemini calls use a direct client-to-provider bidirectional WebSocket. The client forwards tool calls and results between Gemini and `overseerd`; the adapter assembles transcripts and server content that may arrive independently or out of order.
-- A provider disconnect does not cancel work already accepted by OpenCode. Realtime recovery is provider-specific and never silently switches providers.
+- A provider disconnect does not cancel work already accepted by T3 Code. Realtime recovery is provider-specific and never silently switches providers.
 
 ## Authority boundaries (current implementation)
 
@@ -82,7 +82,7 @@ Under the current T3-coupled runtime, `overseerd` transports and normalizes oper
 
 ## Operator configuration
 
-The operator backend is T3 Code, running on the same Mac as `overseerd`. Each voice session gets its own thread in a dedicated T3 project, **Overseer**, rooted at `~/.overseer/operator`. The project's `AGENTS.md` holds the operator's standing instructions. The thread inherits the global agent configuration (persona, skills, MCP servers). `operator.runtime_mode` sets its T3 permission mode: `full-access` (the default) asks for nothing, and `auto-accept-edits` accepts file edits but holds other steps (for example network commands) for approval. Overseer cannot answer those prompts: approve them in T3 Code, while Overseer shows the task as waiting for approval. Structured questions still flow through Overseer.
+The operator backend is T3 Code, running on the same Mac as `overseerd`. Bound voice sessions use exclusive threads in a dedicated T3 project, **Overseer**, rooted at `~/.overseer/operator`. The project's `AGENTS.md` holds the operator's standing instructions. The thread inherits the global agent configuration (persona, skills, MCP servers). `operator.runtime_mode` sets its T3 permission mode: `full-access` (the default) asks for nothing, and `auto-accept-edits` accepts file edits but holds other steps (for example network commands) for approval. Overseer cannot answer those prompts: approve them in T3 Code, while Overseer shows the task as waiting for approval. Structured questions still flow through Overseer.
 
 `overseerd` talks to T3 as an approved MCP client. On a Mac with Overseer installed in Applications, run the bundled sign-in command and approve **Overseer** in T3 Code with Full access.
 
@@ -96,7 +96,9 @@ For a source installation, run the equivalent command from the checkout.
 bun run t3:sign-in
 ```
 
-The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issues 30-day sessions with no refresh. If the credential is missing, expired or revoked, or T3 is not running, `overseerd` refuses to start and prints one line naming the problem and the fix.
+The credential is stored owner-only at `~/.overseer/t3-mcp-client.json`. T3 issues 30-day sessions with no refresh. With a missing, expired or revoked credential, or while T3 is unreachable, the daemon still serves control and voice. `GET /health` reports operator availability separately. Restore T3 or sign in again to make coding available.
+
+When a voice delegation cannot reach T3, Kate offers to hold the request. An explicit yes queues that request durably. On reconnect the daemon dispatches queued work and reconciles already-active work against its recorded thread. An ambiguous send stays held until its outcome is known.
 
 The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
 
@@ -220,7 +222,7 @@ Setting it up:
 | Control service        | Bun HTTP/WebSocket service                                                                   |
 | Persistence            | SQLite through `bun:sqlite`, explicit migrations, owner-only filesystem permissions          |
 | Protocol validation    | Zod discriminated unions                                                                     |
-| OpenCode integration   | Exact-pinned `@opencode-ai/sdk` `1.19.6` behind an adapter                                   |
+| Coding operator        | T3 Code over MCP behind `@overseer/operator-contract`                                        |
 | Tests                  | Bun tests, Kate-in-the-middle synthetic voice acceptance, and focused physical-device checks |
 
 Plain SQLite is an accepted first-slice tradeoff: app-level history encryption is deferred, but the storage boundary must permit migration later.
@@ -239,7 +241,9 @@ packages/
   ui/                  # shared React/shadcn-style controls, icons, and semantic UI tokens
   provider-openai/     # WebRTC client and daemon-side sideband adapter
   provider-gemini/     # WebSocket client, event forwarding, and turn assembly
-  opencode-operator/   # pinned-thread adapter and approval/event normalization
+  operator-contract/   # operator actions, events, recovery, and thread targets
+  t3-operator/         # T3 MCP adapter and thread inspection
+  opencode-operator/   # legacy OpenCode adapter
   personas/            # validated Base/Sky packages, composition, and snapshot hashes
 ```
 
@@ -250,28 +254,28 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Exactly one client owns the active voice session. Android sessions are durably scoped to the enrolled device that created them; another device cannot list, resume, signal, or mutate that session.
 - Every session owns an immutable persona prompt/voice snapshot. Package edits affect only later sessions; reconnect, resume, and Reset retain the exact stored revision and hashes. See [persona packages and spoken execution](docs/architecture/persona-packages.md).
 - Sessions are manual and full-duplex, ending explicitly or by defined timeout.
-- Each newly created voice session owns one new T3 Code operator thread exclusively. “Persistent” means that thread remains bound to that session and can be resumed only by explicitly selecting the same listed session; it never means global or cross-session reuse. Thread selection is never heuristic.
-- **Reset session** rotates the selected session to a brand-new empty OpenCode thread generation after explicit confirmation and only when no task, question, approval, cancellation, indeterminate dispatch, child work/report, or other control action is outstanding. Reset never accepts, selects, or reuses an existing thread. The prior generation remains attached to that session for audit until coupled deletion, but cannot receive new work or seed the reset context.
+- A bound thread belongs to one voice session and generation. Resume uses that recorded identity, including after a daemon restart.
+- **Reset session** rotates the selected session to a new, unbound thread generation after explicit confirmation and only when no task, question, approval, cancellation, indeterminate dispatch, child work/report, or other control action is outstanding. Reset never accepts, selects, or reuses an existing thread. The prior generation remains attached to that session for audit until coupled deletion, but cannot receive new work or seed the reset context.
 - Voice startup uses two context planes: stable behavior/policy in session instructions, plus a deterministic bounded `ContextSnapshot` tagged as background that may be stale. The snapshot contains only this voice session's recent finalized dialogue (newest first), a small authoritative task projection, and—only if explicitly enabled later—promoted Honcho memory with provenance. The implemented OpenAI path appends only the sanitized task projection to initial instructions, injects finalized dialogue chronologically as acknowledged native role history before releasing the SDP, never replays it on a ready same-call reconnect, and closes any unpublished call whose startup delivery becomes ambiguous. The implemented Gemini path silently reconstructs a fresh call from the snapshot's bounded finalized dialogue, reversed into chronological native `user`/`model` history; tasks are not sent through Gemini history. This deliberately has a weaker claim because the Developer API provides no history-consumed acknowledgement: it is never provider-confirmed exact resume. Same-call checkpoint reconnect remains exact and never replays the snapshot; ambiguous fresh-call history admission fails closed, and any later fresh call uses a newly delivered frozen snapshot rather than uncertain provider state.
 - A task that becomes terminal after its realtime call expires is hidden by default. Explicit retrieval may reveal it; otherwise a one-time same-session/current-epoch re-entry requires causal linkage to the originating delegation and direct relevance to the ongoing conversation. Late compile/search/research information may be integrated naturally when the user is still discussing that same work and conversation policy permits; internal execution/correlation stays invisible, while vague topical similarity, cross-session candidates, raw payloads, and repeated presentation fail closed.
 - Commentary coalescing, worker-report, and optional transcript-tail bounds are conservative versioned operational configuration. Overflow is deterministic, terminal outcomes are never dropped, metrics contain counts/sizes/truncation only, and tuning requires measured trace evidence.
-- OpenCode remains the sole execution and approval-policy authority.
+- T3 executes coding work and owns its permission decisions. Approve or deny T3 requests in T3 Code.
 - Every accepted handoff receives a persisted `delegationId` mapped to its `taskId` and, while the realtime session remains valid, its session-scoped provider `callId`. `delegationId` is the recovery/domain identity; `callId` is transport correlation only.
 - Voice updates are sanitized projections of durable task state: one accepted marker, the newest eight payload-free progress markers, the latest content-free waiting-for-question marker, and the first terminal marker. The daemon delivers this sequence-based, eleven-row-bounded projection to the sole authenticated desktop or Android owner for both OpenAI and Gemini sessions. Delivery is fenced by session/delegation/task/generation/context/current connection, remains separate from terminal callback authority, and is rendered silently as local work status by default.
 - Authenticated daemon-to-owning-client delivery uses a separate durable V1 ledger containing only strict `context_snapshot`, `voice_update_batch`, or `late_outcome` payloads. Each record and cumulative cursor receipt is fenced by recipient, owner, voice session, active thread generation, context epoch, and current connection epoch. At most 32 records may remain unacknowledged per connection and reads return at most 16. One shared protocol controller advances contiguous delivery, acknowledges only after successful local application, and preserves pending work for retry when acknowledgement fails; desktop and Android keep presentation and provider startup policy local. Gemini KDE/Android acknowledges its frozen snapshot and both clients acknowledge locally applied work status or an explicitly recovered result as `local_client`; none of those receipts claim provider admission, Gemini history consumption, semantic relevance, provider presentation, or speech. Reconnect regenerates the newest bounded work projection and rebinds only the same owner's unacknowledged late-result delivery under the replacement connection epoch; Reset and cross-session identities cannot restore either projection.
-- Approvals and questions remain daemon-authoritative structured events and commands. Voice providers may submit only a typed, non-authoritative draft for the exact pending request; the owning desktop/Android client renders the original request and draft, speaks the draft, and accepts only literal `confirm answer`, `confirm approval`, `change answer`, or `cancel` after playback and a fresh speech epoch. Confirmation is fenced by request/task/session/connection/provider-generation/thread/context/owner and maps to the existing `QuestionRespond`/`ApprovalRespond` commands; no provider tool can mutate work directly.
+- T3 permission requests are decided in T3 Code. For operator questions, the daemon binds each answer to the pending request on the active task’s recorded thread.
 - Normalized events are persisted before publication; state-changing commands are idempotent and retry-safe.
 - Barge-in stops speech, not backend execution. Cancellation is a separate acknowledged command.
 - Finalized user/assistant dialogue and task events persist until explicit deletion; raw audio, interim deltas, and hidden reasoning do not.
-- Deleting history is coupled to backend lifecycle: after explicit confirmation and only with no outstanding work/interactions, Overseer deletes and verifies every current/prior Reset OpenCode thread generation owned by the session before finalizing local ledger removal. Failure or uncertainty remains visible/recoverable and never reports deletion success.
-- The first vertical creates no consult session or consult transcript. Any deeper reasoning occurs inside the same pinned OpenCode thread.
+- Deleting history is coupled to backend lifecycle: after explicit confirmation and only with no outstanding work/interactions, Overseer archives each recorded T3 thread generation and verifies archival or absence before finalizing local ledger removal. Failure or uncertainty remains visible/recoverable and never reports deletion success.
+- The first vertical creates no consult session or consult transcript. Any deeper reasoning occurs inside the same bound T3 thread.
 - Context sources have fixed budgets and deterministic extractive truncation. Raw tool payloads, hidden reasoning, interim text, credentials, approvals, question metadata, other sessions/projects, and filesystem scans are excluded; logs record only per-source budgets and included/truncated counts.
-- Initial `TaskSteer` may explicitly request a role-preserving finalized-dialogue tail only when its distilled instruction is insufficient. The implemented V1 tail is materialized atomically before dispatch from the same session/current Reset epoch, persists chronologically with limits of six items, 2,000 UTF-8 bytes per item and 6,000 total, remains immutable across restart, and is tagged untrusted/stale/ingestion-excluded. The OpenCode adapter renders it as a separate JSON-escaped context part because the pinned SDK has no native history-role surface. It is not startup `ContextSnapshot`, task authority, or part of active `delegation_steers`; omitted/legacy rows stay tail-less with no inference.
+- Initial `TaskSteer` may explicitly request a role-preserving finalized-dialogue tail only when its distilled instruction is insufficient. The implemented V1 tail is materialized atomically before dispatch from the same session/current Reset epoch, persists chronologically with limits of six items, 2,000 UTF-8 bytes per item and 6,000 total, remains immutable across restart, and is tagged untrusted/stale/ingestion-excluded. The T3 adapter appends the role-labeled, JSON-escaped tail to the task text. It is not startup `ContextSnapshot`, task authority, or part of active `delegation_steers`; omitted/legacy rows stay tail-less with no inference.
 - Each voice session has at most one active delegation. Progress never closes it; only completed, failed, or cancelled does. Stale/mismatched updates are dropped. New speech steers the active delegation unless it invokes the explicit cancellation path.
 - Architecture review is traceable: every proposed component, runtime, persistence path, or authority boundary must cite a recorded requirement or explicit decision. A deviation must be labeled as a proposed change, explain why it is necessary, state its scope and compatibility impact, and receive explicit approval before implementation.
 - Verified research is evidence, not a template to copy wholesale. Record observed facts separately from inference, reconcile them against Overseer's decision ledger and anti-drift rule, adapt only compatible patterns, and surface conflicts for explicit decision before changing architecture.
-- Enrollment credentials, provider tokens, OpenCode credentials, and pairing secrets never enter logs or conversation history.
-- Desktop attachments are optional ordered inputs to a non-empty typed instruction. The renderer receives opaque upload state, never host paths; task admission atomically binds ready uploads to the authoritative submission event before OpenCode receives verified file parts.
+- Enrollment credentials, provider tokens, T3 credentials, and pairing secrets never enter logs or conversation history.
+- Desktop attachments are optional ordered inputs to a non-empty typed instruction. The renderer receives opaque upload state, never host paths; task admission atomically binds ready uploads to the authoritative submission event before T3 receives the attachments.
 - Enrollment QR issuance, active-device listing, and generic device revocation are admin-only. An enrolled Android device may revoke only itself through the dedicated self endpoint.
 
 ## Delivery order

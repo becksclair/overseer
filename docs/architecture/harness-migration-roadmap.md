@@ -90,7 +90,7 @@ flowchart LR
 
 1. **Set up Cloud CI (`.github/workflows/ci.yml`):** Stand up GitHub Actions CI pinned to Bun `1.4.5` running on every PR and push to `main`—with Java available for the verifier’s checksum-pinned TLC jar, executing `bun run check` (`format:check`, `lint`, `typecheck`, tests), `bun run verify:task-dispatch`, and a Linux compiled-binary (`bun build --compile`) offline-startup smoke test so every stage of the migration is continuously verified in the cloud.
 2. **Operator contract (implemented):** `@overseer/operator-contract` defines the operator and manager interfaces, actions, results, events, display assets, and backend targets. Zod validates persisted targets, model selections from T3, and the availability state served by `/health`. T3 implements the interfaces in `@overseer/t3-operator`. Its read-only thread inspector is wired separately for the watch service.
-3. **Eliminate the T3 boot gate:** Refactor `apps/control/src/main.ts` and `apps/control/src/t3-operator-manager.ts` so `overseerd` starts cleanly when T3 Code is offline or its 30-day token is expired/missing. Surface T3 availability as a structured health/capability state and connect lazily on demand. Offer to queue coding requests while T3 is offline. Only dispatch on reconnect if the user accepted the offer.
+3. **Eliminate the T3 boot gate (implemented):** `overseerd` serves control and voice when T3 or its credential is unavailable. Operator availability is exposed in `/health`. The daemon binds a thread on demand and queues an offline voice request only after the caller accepts the offer.
 4. **Align repository documentation:** Keep `README.md` and `docs/architecture/` synchronized with the accepted ADRs.
 
 ### Exit Gate (Proof Bar)
@@ -100,6 +100,13 @@ flowchart LR
 - Restore T3 Code without restarting `overseerd` and verify a delegated task connects lazily and completes.
 - Repeat recovery with an existing active or settling task. When T3 returns, reconcile the original handoff and verify the worker received the task at most once.
 - Existing `bun run check` and `bun run verify:task-dispatch` remain green.
+
+**Live reconnect evidence, 2026-12-11.** A disposable runtime used a loopback relay to interrupt its connection to real T3. The OpenAI call used a media stub and the production tool handler. Each prompt carried a distinct marker so the worker’s message history and run count could be checked against the SQLite ledger.
+
+| Case           | What happened during the outage                                                                                | What reconnect proved                                                                                                                                    |
+| -------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New request    | The caller accepted the hold. The task was queued with no bound thread.                                        | The same running daemon bound a thread and completed the request. T3 recorded one matching user message and one run. The ledger recorded one completion. |
+| Active request | T3 finished while the daemon was disconnected. The ledger still held the task as active when reopened offline. | The recovered daemon reattached to the same thread and run, recorded the original reply and one completion, and started zero additional runs.            |
 
 ---
 

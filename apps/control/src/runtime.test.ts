@@ -3945,7 +3945,7 @@ describe("operator runtime", () => {
     }
   });
 
-  test("does not dispatch a task before its operator subscription is ready", async () => {
+  test("the prompt and a concurrent control action share one ready operator subscription", async () => {
     const operator = new BlockedSubscriptionOperator();
     const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
     try {
@@ -3961,12 +3961,25 @@ describe("operator runtime", () => {
       const session = await inbox.type("session");
       inbox.socket.send(JSON.stringify(taskCommand("voice-1", session.connectionEpoch, "c1")));
       await until(() => runtime.ledger.replay("voice-1", 0).events.at(-1)?.type === "TaskAccepted");
-      await Bun.sleep(10);
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "answer"),
+          type: "QuestionRespond",
+          payload: { questionId: "question-1", answers: [["yes"]] },
+        }),
+      );
+      expect((await answerTo(inbox, "answer")).type).toBe("command");
       expect(operator.actions).toEqual([]);
       operator.releaseSubscription();
-      await until(() => operator.actions.length === 1);
+      await until(() => operator.actions.length === 2);
+      expect(operator.subscriptions).toBe(1);
+      expect(operator.actions.map((action) => action.kind).toSorted()).toEqual([
+        "prompt",
+        "question",
+      ]);
       inbox.socket.close();
     } finally {
+      operator.releaseSubscription();
       await runtime.close();
     }
   });
