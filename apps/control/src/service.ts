@@ -57,7 +57,7 @@ import {
 import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
 import {
   DaemonToolPolicy,
-  watchRuleToolNames,
+  daemonPolicyToolNames,
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
@@ -2757,7 +2757,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const offered = options.portableRead?.bind({ isCurrent });
       const portable = offered?.tools.some(
         ({ name }) =>
-          watchRuleToolNames.includes(name) ||
+          daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
           name === draftTool?.name ||
           name === obsidianReadNoteToolName,

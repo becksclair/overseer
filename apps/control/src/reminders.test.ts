@@ -37,6 +37,87 @@ function call(base: string, token: string, route: string, init: RequestInit = {}
   });
 }
 const T0 = Date.parse("2026-12-11T09:00:00.000Z");
+const reminderIds = (entries: { id: string }[]) => entries.map(({ id }) => id);
+
+test("the foreground reminder list preserves UI ordering and leaves the HTTP list unbounded", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const store = ledger.reminders;
+    const firstCreatedAt = Date.now();
+    for (let index = 0; index < 6; index++) {
+      const now = firstCreatedAt + index;
+      const dueAt = new Date(now + HOUR).toISOString();
+      const title = "🧪".repeat(125);
+      const { reminder } = store.create({ title, dueAt, timezone: "UTC" }, now);
+      store.runNow(reminder.id, `foreground-item-${index}`, now);
+      const { reminder: paused } = store.create({ title: `Paused ${index}`, dueAt }, now);
+      store.update(paused.id, { revision: paused.revision, enabled: false }, now);
+    }
+    const scheduled = store.scheduled();
+    const paused = store.paused();
+    const unread = store.unacknowledged();
+    const read = store.foregroundList();
+
+    expect(scheduled).toHaveLength(6);
+    expect(paused).toHaveLength(6);
+    expect(unread).toHaveLength(6);
+    expect(reminderIds(read.reminders.entries)).toEqual(reminderIds(scheduled).slice(0, 5));
+    expect(reminderIds(read.pausedReminders.entries)).toEqual(reminderIds(paused).slice(0, 5));
+    expect(reminderIds(read.items.entries)).toEqual(reminderIds(unread).slice(0, 5));
+    expect([read.reminders.hasMore, read.pausedReminders.hasMore, read.items.hasMore]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(read.reminders.entries[0]).toMatchObject({
+      title: "🧪".repeat(120),
+      titleTruncated: true,
+    });
+    const service = createControlService({
+      ledger,
+      authenticate: (request) => request.headers.get("authorization") === `Bearer ${DESKTOP}`,
+    });
+    try {
+      const response = await call(
+        `http://127.0.0.1:${service.server.port}`,
+        DESKTOP,
+        "/v1/reminders",
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        reminders: scheduled,
+        pausedReminders: paused,
+        items: unread,
+      });
+    } finally {
+      await service.close();
+    }
+  } finally {
+    ledger.close();
+  }
+});
+
+test("the foreground reminder list budgets escaped bytes even for legacy text fields", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const store = ledger.reminders;
+    const dueAt = new Date(T0 + HOUR).toISOString();
+    const { reminder: legacy } = store.create({ title: "Legacy metadata", dueAt }, T0);
+    const { reminder: normal } = store.create({ title: "Short metadata", dueAt }, T0 + 1);
+    ledger.database
+      .query("UPDATE routines SET timezone = ? WHERE routine_id = ?")
+      .run("<".repeat(3000), legacy.id);
+
+    const read = store.foregroundList();
+    expect(read.reminders).toMatchObject({ entries: [{ id: normal.id }], hasMore: true });
+    expect(Buffer.byteLength(JSON.stringify(read).replaceAll("<", "\\u003c"))).toBeLessThanOrEqual(
+      16 * 1024,
+    );
+    expect(store.scheduled().map(({ id }) => id)).toEqual([normal.id, legacy.id]);
+  } finally {
+    ledger.close();
+  }
+});
 
 /** Rewinds a fresh ledger's reminder tables to schema 35 with pending, delivered and acked rows. */
 function seedSchema35(ledger: Ledger) {

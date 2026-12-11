@@ -23,6 +23,9 @@ export type ReminderTransaction = <T>(operation: () => T) => T;
 export const REMINDER_OVERDUE_GRACE_MS = 60_000;
 const MAX_TITLE_LENGTH = 500;
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
+const FOREGROUND_LIST_LIMIT = 5;
+const FOREGROUND_TITLE_LIMIT = 120;
+const FOREGROUND_LIST_BYTES = 16 * 1024;
 /** Re-check the clock at least this often so a sleeping host catches up soon after waking. */
 const WAKE_CHECK_MS = 30_000;
 /** Re-read the next due time this often even when nothing changed through this process. */
@@ -229,6 +232,22 @@ function reminderItem(row: ItemRow): ReminderItem {
     ...(row.missed_slots_lower_bound === 1 ? { missedSlotsLowerBound: true as const } : {}),
     ...(row.occurrence_key.startsWith(MANUAL_KEY) ? { manual: true as const } : {}),
   };
+}
+
+function foregroundTitle(title: string) {
+  const clipped = Array.from(title).slice(0, FOREGROUND_TITLE_LIMIT).join("");
+  return { title: clipped, ...(clipped !== title && { titleTruncated: true }) };
+}
+
+function foregroundPage<Row, Entry>(rows: Row[], project: (row: Row) => Entry) {
+  return {
+    entries: rows.slice(0, FOREGROUND_LIST_LIMIT).map(project),
+    hasMore: rows.length > FOREGROUND_LIST_LIMIT,
+  };
+}
+
+function foregroundDefinition({ id, title, kind, dueAt, timezone }: ReminderDefinition) {
+  return { id, ...foregroundTitle(title), kind, dueAt, timezone };
 }
 
 /** With the `u` flag a valid surrogate pair is one code point, so this matches only lone halves. */
@@ -910,14 +929,14 @@ export class ReminderStore {
     });
   }
 
-  scheduled(): ScheduledReminder[] {
+  scheduled(limit = -1): ScheduledReminder[] {
     return this.#database
-      .query<RoutineRow, []>(
+      .query<RoutineRow, [number]>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
           WHERE next_due_at IS NOT NULL AND action IS NULL
-          ORDER BY created_at DESC, routine_id ASC`,
+          ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
       )
-      .all()
+      .all(limit)
       .map(scheduledReminder);
   }
 
@@ -971,29 +990,61 @@ export class ReminderStore {
     });
   }
 
-  paused(): PausedReminder[] {
+  paused(limit = -1): PausedReminder[] {
     return this.#database
-      .query<RoutineRow, []>(
+      .query<RoutineRow, [number]>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
           WHERE paused_at IS NOT NULL AND action IS NULL
-          ORDER BY created_at DESC, routine_id ASC`,
+          ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
       )
-      .all()
+      .all(limit)
       .map((row) => reminderDefinition(row) as PausedReminder);
   }
 
   /** Items every client shows until one of them acknowledges it. */
-  unacknowledged(): ReminderItem[] {
+  unacknowledged({ limit = -1, includeRoutineAlerts = true } = {}): ReminderItem[] {
+    // Interruption alerts share the UI inbox but still belong to action routine executions.
+    const excludeRoutineAlerts = includeRoutineAlerts
+      ? ""
+      : "AND NOT EXISTS (SELECT 1 FROM routine_executions e WHERE e.run_id = i.run_id)";
     return this.#database
-      .query<ItemRow, []>(
+      .query<ItemRow, [number]>(
         `SELECT ${ITEM_COLUMNS}
            FROM reminder_items i
            JOIN routine_runs u ON u.run_id = i.run_id
-          WHERE i.acknowledged_at IS NULL
-          ORDER BY u.due_at ASC, i.run_id ASC`,
+          WHERE i.acknowledged_at IS NULL ${excludeRoutineAlerts}
+          ORDER BY u.due_at ASC, i.run_id ASC LIMIT ?`,
       )
-      .all()
+      .all(limit)
       .map(reminderItem);
+  }
+
+  /** Current reminder state for the foreground tool, with no scheduler side effects. */
+  foregroundList() {
+    const fetchLimit = FOREGROUND_LIST_LIMIT + 1;
+    const result = {
+      reminders: foregroundPage(this.scheduled(fetchLimit), foregroundDefinition),
+      pausedReminders: foregroundPage(this.paused(fetchLimit), foregroundDefinition),
+      items: foregroundPage(
+        this.unacknowledged({ limit: fetchLimit, includeRoutineAlerts: false }),
+        ({ id, title, dueAt, timezone, overdue }) => ({
+          id,
+          ...foregroundTitle(title),
+          dueAt,
+          timezone,
+          overdue,
+        }),
+      ),
+    };
+    // Count JSON bytes the model will receive, including the Brain adapter's escaping of '<'.
+    const payloadBytes = () => Buffer.byteLength(JSON.stringify(result).replaceAll("<", "\\u003c"));
+    for (const section of [result.items, result.pausedReminders, result.reminders]) {
+      while (section.entries.length && payloadBytes() > FOREGROUND_LIST_BYTES) {
+        section.entries.pop();
+        section.hasMore = true;
+      }
+    }
+    return result;
   }
 
   /** Clears the item for every client; repeating it is harmless. Returns false for unknown IDs. */

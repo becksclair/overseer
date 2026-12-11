@@ -8074,9 +8074,15 @@ test.each([
   }
 });
 
-test.each(["fixture_read_status", "list_watch_rules"])(
-  "the foreground registry scopes and labels portable reads offered as %s",
-  async (name) => {
+test.each([
+  ["fixture_read_status", "text"],
+  ["list_watch_rules", "text"],
+  ["list_reminders", "text"],
+  ["list_reminders", "attachment"],
+] as const)(
+  "the foreground registry scopes portable reads offered as %s with %s",
+  async (name, content) => {
+    const withAttachment = content === "attachment";
     const context = Promise.withResolvers<OperatorToolBinding | undefined>();
     class CapturingOperator extends FakeOperator {
       override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
@@ -8110,21 +8116,41 @@ test.each(["fixture_read_status", "list_watch_rules"])(
       inbox.socket.send(
         JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
       );
-      const { connectionEpoch } = await inbox.type("session");
+      const { connectionEpoch, recipientId } = await inbox.type("session");
       const command = taskCommand(sessionId, connectionEpoch, "portable-read-dispatch");
-      inbox.socket.send(JSON.stringify(command));
+      const attachment = withAttachment
+        ? await runtime.attachments.upload({
+            sessionId,
+            ownerId: recipientId,
+            epoch: connectionEpoch,
+            filename: "notes.txt",
+            body: new Response("synthetic task notes").body,
+          })
+        : undefined;
+      inbox.socket.send(
+        JSON.stringify(
+          attachment
+            ? { ...command, payload: { ...command.payload, attachmentIds: [attachment.id] } }
+            : command,
+        ),
+      );
       await inbox.type("command");
       const foregroundTools = await context.promise;
       if (!foregroundTools) throw new Error("Foreground tool binding was not supplied");
-      expect(foregroundTools.tools.filter((tool) => tool.name === name)).toHaveLength(1);
+      expect(foregroundTools.tools.filter((tool) => tool.name === name)).toHaveLength(
+        withAttachment ? 0 : 1,
+      );
       const call = { toolCallId: "fixture-read-call" };
       const result = await foregroundTools.invoke(name, {}, call);
-      if (name === "list_watch_rules") {
-        expect(result).toEqual({ kind: "result", rules: [rule] });
-        expect(portableCalls).toBe(0);
-      } else {
+      if (name === "fixture_read_status") {
         expect(result).toEqual({ kind: "untrusted", source: "portable-mcp", data });
         expect(portableCalls).toBe(1);
+      } else {
+        expect(portableCalls).toBe(0);
+        if (withAttachment) expect(result).toMatchObject({ kind: "denied" });
+        else if (name === "list_reminders")
+          expect(result).toMatchObject({ kind: "untrusted", source: "reminders" });
+        else expect(result).toEqual({ kind: "result", rules: [rule] });
       }
       operator.emit({
         kind: "cancelled",
@@ -8700,6 +8726,96 @@ test("another command's acceptance never releases foreground tool authority", as
     await runtime.close();
   }
 });
+
+test.each(["replaced", "revoked"])(
+  "an enrolled Android reminder binding is denied once its owner is %s",
+  async (change) => {
+    const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
+    const admit = Promise.withResolvers<void>();
+    class ReminderOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        offered.resolve(context?.tools);
+        await admit.promise;
+        return super.dispatch(action);
+      }
+    }
+    const ledger = new Ledger(":memory:");
+    const credential = "a".repeat(43);
+    const deviceId = crypto.randomUUID();
+    const enrollment = ledger.createAndroidEnrollmentTicket({
+      origin: "https://overseer.example.test/",
+      displayName: "Reminder fixture",
+    });
+    ledger.enrollAndroidDevice({
+      ticket: JSON.parse(enrollment.payload).ticket,
+      deviceId,
+      credential,
+      displayName: "Reminder fixture",
+    });
+    const reads = spyOn(ledger.reminders, "foregroundList");
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(new ReminderOperator()),
+      authenticate: (request) => {
+        const supplied = request.headers.get("authorization");
+        const device =
+          supplied && ledger.authenticateAndroidDevice(supplied.replace(/^Bearer /u, ""));
+        return device ? { kind: "device", deviceId: device.deviceId } : false;
+      },
+    });
+    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+    const headers = { authorization: `Bearer ${credential}`, "x-client-id": "reminder-fixture" };
+    const first = await Inbox.open(url, headers);
+    let second: Inbox | undefined;
+    try {
+      const sessionId = "android-reminder-tools";
+      const session = { sessionId, provider: "openai", owner: "android" };
+      first.socket.send(JSON.stringify({ type: "start", ...session }));
+      const { connectionEpoch } = await first.type("session");
+      const task = {
+        ...taskCommand(sessionId, connectionEpoch, "android-reminder-task"),
+        source: "android",
+      };
+      first.socket.send(JSON.stringify(task));
+      await first.type("command");
+      const reminderBinding = await offered.promise;
+      if (!reminderBinding) throw new Error("Missing Android foreground binding");
+      expect(reminderBinding.tools.map(({ name }) => name)).toContain("list_reminders");
+
+      const early = reminderBinding.invoke(
+        "list_reminders",
+        {},
+        { toolCallId: "before-admission" },
+      );
+      expect(ledger.taskDispatchForCommand(task.commandId)?.state).toBe("dispatching");
+      expect(reads).not.toHaveBeenCalled();
+      admit.resolve();
+      expect(await early).toMatchObject({ kind: "untrusted", source: "reminders" });
+      expect(reads).toHaveBeenCalledTimes(1);
+
+      if (change === "replaced") {
+        second = await Inbox.open(url, headers);
+        second.socket.send(JSON.stringify({ type: "resume", ...session, lastSeenSequence: 0 }));
+        expect((await second.type("session")).connectionEpoch).toBeGreaterThan(connectionEpoch);
+      } else {
+        ledger.revokeAndroidDevice(deviceId);
+        expect(first.socket.readyState).toBe(WebSocket.OPEN);
+      }
+      expect(
+        await reminderBinding.invoke("list_reminders", {}, { toolCallId: "stale-read" }),
+      ).toMatchObject({
+        kind: "denied",
+      });
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      admit.resolve();
+      first.socket.close();
+      second?.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  },
+);
 
 test.each(["desktop", "android"] as const)(
   "authenticated %s watch approval cards never dispatch as T3 permissions",

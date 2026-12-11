@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -160,6 +160,33 @@ function daemon(
 }
 
 describe("scheduled learning runs", () => {
+  test("a routine cannot read reminders through the foreground tool name", async () => {
+    const h = await harness();
+    const now = Date.now();
+    h.ledger.reminders.create(
+      {
+        title: "Synthetic foreground-only reminder",
+        dueAt: new Date(now + 3_600_000).toISOString(),
+      },
+      now,
+    );
+    const reads = spyOn(h.ledger.reminders, "foregroundList");
+    const { executor, offered } = inProcess(h, "call:list_reminders {}");
+    const runner = h.ledger.reminders.routineRunner({ learning: executor });
+    cleanups.push(() => runner.stop());
+    runner.drain();
+    await until(() => h.execution().state === "completed");
+
+    expect(h.fixture.requests[0]!.tools).not.toContain("list_reminders");
+    const [output] = h.fixture.requests[1]!.toolOutputs;
+    expect(output).toBe("The tool failed");
+    expect(output).not.toContain("Synthetic foreground-only reminder");
+    expect(
+      await offered[0]!.invoke("list_reminders", {}, { toolCallId: "forged-routine-tool" }),
+    ).toMatchObject({ kind: "denied" });
+    expect(reads).not.toHaveBeenCalled();
+  });
+
   test("a run reads real evidence only once it is recorded running, and its tools end with it", async () => {
     const h = await harness();
     const { executor, offered } = inProcess(h, NEXT);
