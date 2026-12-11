@@ -286,6 +286,33 @@ describe("adaptive quietPrep selection", () => {
     expect(prep.fixture.requests).toEqual([]);
   });
 
+  test("a picker that misses its deadline is told to stop as the child falls back", async () => {
+    const prep = await child(() => new Promise<never>(() => {}));
+    expect((await prep.run()).completed).toBeTrue();
+    expect(prep.picks[0]!.signal.aborted).toBeTrue();
+    expect(prep.created).toEqual(["gpt-6.1-terra/low"]);
+  });
+
+  test("a call that changes once the child is ready sends nothing; one that changes after sending is the lane's to drop", async () => {
+    // Current through selection, creation and the subscription; changed just before the send.
+    const before = await child(async () => "quiet-deep");
+    let checks = 0;
+    expect(await before.run(undefined, () => ++checks <= 3)).toEqual({ completed: false });
+    expect(before.created).toEqual(["gpt-6.2-sol/high"]);
+    expect(before.fixture.requests).toEqual([]);
+
+    // Changed only after the request began: it was sent, and the child's answer comes back for
+    // the lane's own check to drop.
+    const after = await child(async () => "quiet-deep");
+    let live = true;
+    const started = after.fixture.nextRequest();
+    const run = after.run(undefined, () => live);
+    await started;
+    live = false;
+    expect((await run).completed).toBeTrue();
+    expect(after.fixture.requests).toHaveLength(1);
+  });
+
   test("each child checks the credential afresh, so a revoked one stops the next pick", async () => {
     const prep = await child(async () => "quiet-deep");
     expect((await prep.run()).completed).toBeTrue();

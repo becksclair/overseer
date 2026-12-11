@@ -12575,6 +12575,32 @@ describe("adaptive quietPrep selection on a call", () => {
     }
   });
 
+  test("an owner change after the child's request began drops its answer", async () => {
+    const call = await quietPrepCall({ pick: async () => "quiet-deep" });
+    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.fixture.pace(40);
+    try {
+      const started = call.fixture.nextRequest();
+      await call.prepare();
+      await started;
+      call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
+        eventId: "revoked-after-send",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      await until(() => call.fixture.completed === 1);
+      await Bun.sleep(100);
+      // Sent before the change, so it was not stopped; its answer reaches no one.
+      expect(call.fixture.requests).toHaveLength(1);
+      expect(call.children).toEqual(["gpt-6.2-sol"]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
   test.each(["hang-up", "replacement", "owner change", "shutdown"] as const)(
     "after %s during the pick no child starts, even when the picker answers",
     async (end) => {

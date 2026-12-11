@@ -79,20 +79,23 @@ async function selectTandem(
   const { selection } = adaptive;
   // Checked with nothing awaited before the call, so an ended lane never reaches the picker.
   if (signal.aborted || !current()) return undefined;
-  // Bounded even for a picker that ignores the signal.
-  const stop = Promise.withResolvers<undefined>();
+  // The picker's signal ends with the lane or at the deadline, so a picker that honours it stops
+  // when the child stops waiting; the wait ends then too, even for a picker that ignores it.
+  const deadline = new AbortController();
   const timer = setTimeout(
-    () => stop.resolve(undefined),
+    () => deadline.abort(),
     adaptive.timeoutMs ?? QUIET_PREP_PICK_TIMEOUT_MS,
   );
-  const aborted = () => stop.resolve(undefined);
-  signal.addEventListener("abort", aborted, { once: true });
+  const pickSignal = AbortSignal.any([signal, deadline.signal]);
+  const stop = Promise.withResolvers<undefined>();
+  const stopped = () => stop.resolve(undefined);
+  pickSignal.addEventListener("abort", stopped, { once: true });
   let label: string | undefined;
   try {
     const candidates = selection.candidates.map(({ name, description }) => ({ name, description }));
     let picked: Promise<string | undefined>;
     try {
-      picked = Promise.resolve(adaptive.pick({ excerpt, candidates, signal })).catch(
+      picked = Promise.resolve(adaptive.pick({ excerpt, candidates, signal: pickSignal })).catch(
         () => undefined,
       );
     } catch {
@@ -101,7 +104,7 @@ async function selectTandem(
     label = await Promise.race([picked, stop.promise]);
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", aborted);
+    pickSignal.removeEventListener("abort", stopped);
   }
   if (signal.aborted || !current()) return undefined;
   return selection.candidates.find((tandem) => tandem.name === label) ?? selection.static;
@@ -213,7 +216,9 @@ export async function runQuietPrepChild(options: {
   signal.addEventListener("abort", close, { once: true });
   try {
     const events = await operator.events(signal);
-    if (signal.aborted) return { completed: false };
+    // The call or its owner can change without ending the lane: checked again before anything is
+    // sent, with nothing awaited in between.
+    if (signal.aborted || !options.current()) return { completed: false };
     const nonce = crypto.randomUUID().replaceAll("-", "");
     const sent = await operator.dispatch({
       kind: "prompt",
