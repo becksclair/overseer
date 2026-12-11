@@ -535,6 +535,61 @@ test("Reset fences a delayed recall and keeps a sent retain receipt in the old g
   }
 });
 
+test("an aborted foreground recall cannot dispatch after its handshake or return late data", async () => {
+  const initializing = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const recalling = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  let holdHandshake = false;
+  using fixture = memoryFixture({
+    async initialize() {
+      if (!holdHandshake) return new Response(null, { status: 503 });
+      initializing.resolve();
+      await ready.promise;
+    },
+    async onRecall() {
+      recalling.resolve();
+      await reply.promise;
+    },
+  });
+  const memory = new HindsightMemory(fixture.memoryEnv);
+  const ledger = new Ledger(":memory:");
+  try {
+    const binding = new HindsightIntegration(memory, new HindsightReceipts(ledger.database)).bind({
+      scope,
+      trigger: "read-only",
+      isCurrent: alwaysCurrent,
+      claimRetain: () => false,
+    });
+    const recall = (signal: AbortSignal) =>
+      binding.invoke("memory_recall", { query: "Synthetic query" }, "fixture-read", signal);
+    expect(await recall(AbortSignal.abort())).toMatchObject({ kind: "denied" });
+    expect(fixture.requests).toBe(0);
+
+    holdHandshake = true;
+    const beforeDispatch = new AbortController();
+    const first = recall(beforeDispatch.signal);
+    await initializing.promise;
+    beforeDispatch.abort();
+    ready.resolve();
+    expect(await first).toMatchObject({ kind: "denied" });
+    expect(fixture.calls).toEqual([]);
+
+    const afterDispatch = new AbortController();
+    const late = recall(afterDispatch.signal);
+    await recalling.promise;
+    afterDispatch.abort();
+    reply.resolve();
+    expect(await late).toMatchObject({ kind: "denied" });
+    expect(fixture.calls.map(({ name }) => name)).toEqual(["recall"]);
+  } finally {
+    ready.resolve();
+    reply.resolve();
+    await memory.close();
+    ledger.close();
+  }
+});
+
 test("a retain awaiting its MCP handshake cannot dispatch after Reset", async () => {
   const initializing = Promise.withResolvers<void>();
   const ready = Promise.withResolvers<void>();
