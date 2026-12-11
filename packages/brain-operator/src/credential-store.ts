@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 
@@ -47,6 +47,8 @@ export class FileCredentialStore implements CredentialStore {
 
   private async load(): Promise<Record<string, Credential>> {
     try {
+      // A store written by hand or by another tool may be group- or world-readable.
+      if (((await stat(this.path)).mode & 0o077) !== 0) await chmod(this.path, 0o600);
       return JSON.parse(await readFile(this.path, "utf8")) as Record<string, Credential>;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};

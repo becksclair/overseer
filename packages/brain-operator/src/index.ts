@@ -60,6 +60,21 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
 
 let oauthFlowsRegistered = false;
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/** The endpoint override exists for loopback test fixtures only; anything else could leak the credential. */
+function assertLoopback(baseUrl: string) {
+  let host: string | undefined;
+  try {
+    host = new URL(baseUrl).hostname;
+  } catch {
+    // Reported below as a non-loopback override.
+  }
+  if (host === undefined || !LOOPBACK_HOSTS.has(host)) {
+    throw new Error("brain baseUrl override must point at a loopback host");
+  }
+}
+
 export class BrainOperatorManager implements OperatorManagerContract {
   readonly projectId: string;
   readonly #models: MutableModels;
@@ -74,6 +89,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       registerBunOAuthFlows();
       oauthFlowsRegistered = true;
     }
+    if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
     this.#options = options;
     this.projectId = options.projectId ?? "brain";
     // OAuth only: the codex provider has no environment API-key path to fall back to.
@@ -91,7 +107,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
     this.#assertOpen();
     const threadId = `${voiceSessionId}/${threadGeneration}`;
     const existing = this.#operators.get(threadId);
-    if (existing) return existing;
+    if (existing && !existing.closing) return existing;
+    // A thread that is still closing releases its Pi session id before it is reused.
+    await existing?.closing;
+    this.#assertOpen();
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
@@ -120,12 +139,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   async deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {
-    this.#operators.get(target.threadId)?.close();
+    await this.#operators.get(target.threadId)?.close();
     return { kind: "verified-absent", target };
   }
 
   async discard(operator: OperatorContract): Promise<void> {
-    this.#operators.get(operator.target.threadId)?.close();
+    await this.#operators.get(operator.target.threadId)?.close();
   }
 
   settleWhenIdle(target: OperatorTarget): void {
@@ -168,9 +187,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /** Daemon shutdown: stop every run and release Pi's per-session resources. */
-  close(): void {
+  async close(): Promise<void> {
     this.#closed = true;
-    for (const operator of this.#operators.values()) operator.close();
+    await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
     closeOpenAICodexWebSocketSessions();
   }
 
@@ -191,7 +210,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
   async #checkAuth(): Promise<OperatorUnavailableReason | undefined> {
     let reason: OperatorUnavailableReason | undefined;
     try {
-      if (!(await this.#models.getAuth(BRAIN_PROVIDER))) reason = "credential-missing";
+      const resolved = await this.#models.getAuth(BRAIN_PROVIDER);
+      if (!resolved) reason = "credential-missing";
+      // Pi resolves a stored OAuth record even when its access token is empty.
+      else if (!resolved.auth.apiKey) reason = "credential-invalid";
     } catch (error) {
       reason = /fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|timed? ?out/i.test(String(error))
         ? "unreachable"
@@ -234,12 +256,17 @@ class BrainOperator implements OperatorContract {
    * the run that is ending.
    */
   #running = false;
-  /** Prompts sent with `queue` delivery during a run. Each batch runs after the current one. */
-  #queued: AgentMessage[] = [];
+  /** True while a Pi prompt is in flight, so an abort can reach it. */
+  #piRun = false;
+  /** Whether the current run produced any assistant text. */
+  #sawText = false;
+  /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
+  #queued: AgentMessage[][] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
   #steered: AgentMessage[] = [];
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
+  #closing: Promise<void> | undefined;
 
   constructor(target: OperatorTarget, deps: OperatorDeps) {
     this.target = target;
@@ -290,16 +317,18 @@ class BrainOperator implements OperatorContract {
       if (event) queue.push(event);
       wake?.();
     };
-    const detach = () => this.#listeners.delete(listener);
-    this.#listeners.add(listener);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        detach();
-        wake?.();
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      this.#listeners.delete(listener);
+      wake?.();
+    };
+    const detach = () => {
+      this.#listeners.delete(listener);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    if (!signal?.aborted) {
+      this.#listeners.add(listener);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    }
     const closed = () => this.#closed;
     return (async function* () {
       try {
@@ -318,18 +347,42 @@ class BrainOperator implements OperatorContract {
     })();
   }
 
-  /** Closes once no run is active and nothing is queued behind it. */
+  /**
+   * Once no run is active and nothing is queued, releases Pi's per-session resources. The thread
+   * stays usable: a later prompt opens a fresh connection.
+   */
   settleWhenIdle(): void {
-    if (this.#running) this.#idle.push(() => this.close());
-    else this.close();
+    const release = () => {
+      if (!this.#closed && !this.#running) cleanupSessionResources(this.target.threadId);
+    };
+    if (this.#running) this.#idle.push(release);
+    else release();
   }
 
-  close(): void {
-    if (this.#closed) return;
+  /**
+   * Aborts and settles this thread's run before releasing its Pi session resources.
+   * Only this session is cleaned up; the process-wide socket sweep belongs to manager shutdown.
+   */
+  close(): Promise<void> {
+    this.#closing ??= this.#close();
+    return this.#closing;
+  }
+
+  get closing(): Promise<void> | undefined {
+    return this.#closing;
+  }
+
+  async #close(): Promise<void> {
     this.#closed = true;
+    this.#queued = [];
+    this.#steered = [];
     this.#agent.clearAllQueues();
-    this.#agent.abort();
     try {
+      if (this.#running) {
+        const settled = new Promise<void>((resolve) => this.#idle.push(resolve));
+        this.#agent.abort();
+        await settled;
+      }
       cleanupSessionResources(this.target.threadId);
     } finally {
       for (const wake of this.#listeners) wake();
@@ -346,25 +399,25 @@ class BrainOperator implements OperatorContract {
           return { kind: "rejected", commandId, reason: "the brain does not take attachments yet" };
         }
         const message = userMessage(action.text, action.deviceContext);
-        if (this.#running) {
-          if (action.delivery === "steer") {
-            this.#agent.steer(message);
-            this.#steered.push(message);
-          } else this.#queued.push(message);
-          return { kind: "accepted", commandId };
-        }
+        // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
           return { kind: "rejected", commandId, reason: "no usable brain credential", unavailable };
         }
-        this.#start([message]);
+        // The thread may have closed while the credential was checked.
+        if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
+        if (!this.#running) this.#start([message]);
+        else if (action.delivery === "steer" && this.#piRun) {
+          this.#agent.steer(message);
+          this.#steered.push(message);
+        } else this.#queued.push([message]);
         return { kind: "accepted", commandId };
       }
       case "abort": {
         this.#queued = [];
         this.#steered = [];
         this.#agent.clearAllQueues();
-        if (this.#running) this.#agent.abort();
+        if (this.#piRun) this.#agent.abort();
         else {
           this.#emit({
             kind: "cancelled",
@@ -384,6 +437,8 @@ class BrainOperator implements OperatorContract {
 
   #start(messages: AgentMessage[]) {
     this.#running = true;
+    this.#piRun = true;
+    this.#sawText = false;
     this.#steered = [];
     this.#terminal = undefined;
     void this.#agent.prompt(messages).then(
@@ -397,21 +452,25 @@ class BrainOperator implements OperatorContract {
 
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
+    this.#piRun = false;
     const transcript = new Set(this.#agent.state.messages);
-    const next = [...this.#steered.filter((m) => !transcript.has(m)), ...this.#queued];
+    const missed = this.#steered.filter((m) => !transcript.has(m));
     this.#steered = [];
-    this.#queued = [];
     this.#agent.clearAllQueues();
+    // Steers that missed the last turn go first; queued prompts follow one run at a time.
+    if (missed.length) this.#queued.unshift(missed);
     if (this.#terminal) this.#emit(this.#terminal);
-    this.#running = false;
-    // Abort clears both lists, so anything here arrived after it and still runs.
-    if (next.length && !this.#closed) {
-      this.#running = true;
+    // Still "running" while the credential is checked, so new prompts queue behind this work.
+    while (this.#queued.length && !this.#closed) {
       const unavailable = await this.#deps.checkAuth();
+      // Taken only now: an abort or close during the check has already emptied the queue.
+      const next = this.#queued.shift();
+      if (!next || this.#closed) break;
       if (!unavailable) return this.#start(next);
-      this.#running = false;
+      this.#queued = [];
       this.#emit({ kind: "failed", ...this.#ids(), message: `brain unavailable (${unavailable})` });
     }
+    this.#running = false;
     this.#idle.splice(0).forEach((settle) => settle());
   }
 
@@ -432,8 +491,11 @@ class BrainOperator implements OperatorContract {
       case "message_end": {
         const message = event.message;
         if (message.role !== "assistant") return;
+        // Text cut short by an abort or error is not a finalized answer.
+        if (message.stopReason === "aborted" || message.stopReason === "error") return;
         const text = textOf(message);
         if (!text) return;
+        this.#sawText = true;
         const messageID =
           message.responseId ?? `${this.target.threadId}:r${this.#runs}:${this.#seq}`;
         this.#emit({ kind: "assistant-text", ...this.#ids(), messageID, text, finalized: true });
@@ -450,6 +512,12 @@ class BrainOperator implements OperatorContract {
             kind: "failed",
             ...this.#ids(),
             message: last.errorMessage ?? "brain run failed",
+          };
+        } else if (!this.#sawText) {
+          this.#terminal = {
+            kind: "failed",
+            ...this.#ids(),
+            message: "The brain finished without a reply",
           };
         } else {
           this.#terminal = { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };

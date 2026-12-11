@@ -1,6 +1,6 @@
 /**
  * Loopback stand-in for ChatGPT's Codex Responses endpoint, SSE only. Each request is answered
- * with `Echo: <last user text>` streamed in small deltas. Test-only; never exported by the package.
+ * with `Echo: <last user text>` streamed in small deltas (`(no reply)` gets an empty answer). Test-only; never exported by the package.
  */
 import { chmod, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,12 +14,17 @@ export function startCodexSseFixture() {
   const requests: FixtureRequest[] = [];
   let delayMs = 0;
   let responses = 0;
+  let cancelled = 0;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
+      // Test-only progress probe, so a compiled client can wait for its request to land.
+      if (new URL(req.url).pathname === "/backend-api/__state") {
+        return Response.json({ requests: requests.length, cancelled });
+      }
       if (new URL(req.url).pathname !== "/backend-api/codex/responses" || req.method !== "POST") {
         return new Response("not found", { status: 404 });
       }
@@ -37,12 +42,16 @@ export function startCodexSseFixture() {
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
       });
       started.splice(0).forEach((resolve) => resolve());
-      const events = script(`${++responses}`, `Echo: ${lastUserText}`);
+      // "(no reply)" ends the response without any output text.
+      const reply = lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`;
+      const events = script(`${++responses}`, reply);
       const pace = delayMs;
+      let sent = 0;
       const stream = new ReadableStream({
         async start(controller) {
           try {
             for (const event of events) {
+              sent++;
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
               if (pace) await Bun.sleep(pace);
             }
@@ -50,6 +59,10 @@ export function startCodexSseFixture() {
           } catch {
             // The client went away (abort); nothing left to send.
           }
+        },
+        cancel() {
+          // A client may drop the connection after the final event; only earlier is a cancel.
+          if (sent < events.length) cancelled++;
         },
       });
       return new Response(stream, { headers: { "content-type": "text/event-stream" } });
@@ -59,6 +72,10 @@ export function startCodexSseFixture() {
   return {
     baseUrl: `http://127.0.0.1:${server.port}/backend-api`,
     requests,
+    /** Responses the client closed before their final event. */
+    get cancelled() {
+      return cancelled;
+    },
     /** Milliseconds between streamed events. */
     pace(ms: number) {
       delayMs = ms;
@@ -86,9 +103,11 @@ function script(id: string, text: string): Item[] {
       output_index: 0,
       item: { type: "message", id: `msg_${id}`, role: "assistant", content: [] },
     },
-    ...text
-      .match(/.{1,6}/gs)!
-      .map((delta) => ({ type: "response.output_text.delta", output_index: 0, delta })),
+    ...(text.match(/.{1,6}/gs) ?? []).map((delta) => ({
+      type: "response.output_text.delta",
+      output_index: 0,
+      delta,
+    })),
     {
       type: "response.output_item.done",
       output_index: 0,
@@ -96,7 +115,7 @@ function script(id: string, text: string): Item[] {
         type: "message",
         id: `msg_${id}`,
         role: "assistant",
-        content: [{ type: "output_text", text }],
+        content: text ? [{ type: "output_text", text }] : [],
       },
     },
     {

@@ -69,7 +69,11 @@ test(
       expect(result.steer.texts.at(-1)).toBe("Echo: steered");
       expect(result.steer.terminal).toBe("completed");
       expect(result.abort).toEqual({ texts: [], terminal: "cancelled" });
-      expect(fixture.requests[1]?.userTexts.slice(-2)).toEqual(["slow", "steered"]);
+      // The steer reached the model in order, after the prompt it steered.
+      const steered = fixture.requests.find((r) => r.lastUserText === "steered");
+      expect(steered?.userTexts.slice(-2)).toEqual(["slow", "steered"]);
+      expect(fixture.requests.at(-1)?.lastUserText).toBe("to abort");
+      expect(fixture.cancelled).toBe(1);
       expect(exitedAt! - settledAt!).toBeLessThan(EXIT_DEADLINE_MS);
     } finally {
       fixture.stop();

@@ -42,11 +42,17 @@ await operator.dispatch({ kind: "prompt", text: "slow", commandId: "c2" });
 await operator.dispatch({ kind: "prompt", text: "steered", commandId: "c3", delivery: "steer" });
 const steer = summary(await run());
 
+const fixtureRequests = async () =>
+  ((await (await fetch(`${process.env.BRAIN_BASE_URL}/__state`)).json()) as { requests: number })
+    .requests;
+const before = await fixtureRequests();
 await operator.dispatch({ kind: "prompt", text: "to abort", commandId: "c4" });
+// Abort only once the request is streaming, so the provider side sees the cancellation.
+while ((await fixtureRequests()) === before) await Bun.sleep(5);
 await operator.dispatch({ kind: "abort", commandId: "a1" });
 const abort = summary(await run());
 
 controller.abort();
-manager.close();
+await manager.close();
 console.log(`RESULT ${JSON.stringify({ turn, steer, abort })}`);
 console.log("SETTLED");
