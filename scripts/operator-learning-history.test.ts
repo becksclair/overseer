@@ -386,6 +386,15 @@ test("local mode reads typed steps and their real status from the ledger without
     itemId: "tool",
     item: { type: "dynamic_tool", status: "completed", tool: "music.play" },
   });
+  // Inherited work from another thread is shown but never learned from.
+  recordStep(ledger, 6, "t3:copied:detail:progress", {
+    itemId: "copied",
+    detail: { kind: "command", text: "copied command" },
+    item: { type: "command_execution", inherited: true },
+  });
+  recordStep(ledger, 6, "t3:forwarded:progress:progress", {
+    item: { type: "dynamic_tool", inherited: true },
+  });
   recordStep(ledger, 6, "t3:think:progress:progress", { item: { type: "reasoning" } });
   recordStep(ledger, 7, "t3:plan:detail:progress", {
     itemId: "plan",

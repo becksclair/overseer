@@ -19,6 +19,8 @@ type Item = {
   text?: string;
   title?: string;
   messageId?: string;
+  visibility?: string;
+  sourceThreadId?: string;
 };
 type Thread = {
   threadId: string;
@@ -216,7 +218,16 @@ function fakeT3() {
       overrides.set(tool, [...(overrides.get(tool) ?? []), ...replies]);
     },
     item(runId: string | null, type: string, status: string, text?: string): Item {
-      const item = { position: ++position, itemId: `item-${position}`, runId, type, status, text };
+      const item: Item = {
+        position: ++position,
+        itemId: `item-${position}`,
+        runId,
+        type,
+        status,
+        text,
+        visibility: "local",
+        sourceThreadId: thread.threadId,
+      };
       items.push(item);
       return item;
     },
@@ -1145,6 +1156,55 @@ describe("T3Operator.events", () => {
     );
     expect(JSON.stringify(progress)).not.toContain("private");
     expect(settled.at(-1)).toMatchObject({ kind: "completed" });
+  });
+
+  test("keeps inherited work out of learning evidence without changing how it is shown", async () => {
+    const t3 = setup();
+    const operator = await t3.manager().bind(target);
+    const abort = new AbortController();
+    const events = await operator.events(abort.signal);
+    t3.startRun("run-fork");
+    const copied = t3.item("run-fork", "command_execution", "completed", "$ make");
+    // A fork's copied history keeps this thread as its source.
+    Object.assign(copied, { visibility: "inherited" });
+    const forwarded = t3.item(
+      "run-fork",
+      "dynamic_tool",
+      "completed",
+      JSON.stringify({ toolName: "lookup_weather", input: {} }),
+    );
+    // Work forwarded from another thread, even when T3 labels it local.
+    Object.assign(forwarded, { sourceThreadId: "child-thread" });
+    const own = t3.item("run-fork", "web_search", "completed", "weather");
+    t3.item("run-fork", "assistant_message", "completed", "Done.");
+    t3.finishRun();
+    const settled = await collect(events, (rows) => rows.some((row) => row.kind === "completed"));
+    abort.abort();
+    const progress = settled.filter((row) => row.kind === "progress");
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${copied.itemId}:detail`,
+        itemId: copied.itemId,
+        detail: { kind: "command", text: "$ make" },
+        item: { type: "command_execution", inherited: true },
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${forwarded.itemId}:progress`,
+        text: "dynamic tool",
+        item: { type: "dynamic_tool", inherited: true },
+      }),
+    );
+    expect(
+      progress.find((row) => row.eventId === `${forwarded.itemId}:progress`),
+    ).not.toHaveProperty("itemId");
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        eventId: `${own.itemId}:settled`,
+        item: { type: "web_search", status: "completed" },
+      }),
+    );
   });
 
   test("publishes a native subagent and its terminal snapshot without exposing command output", async () => {

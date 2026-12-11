@@ -181,7 +181,7 @@ function localActionsFor(db: Database, tasks: Task[]) {
   for (const task of tasks) {
     const items = new Map<
       string,
-      { type?: string; status?: string; tool?: string; plan?: boolean }
+      { type?: string; status?: string; tool?: string; plan?: boolean; inherited?: boolean }
     >();
     let unknown = false;
     for (const event of recorded.all(task.sourceRef)) {
@@ -195,9 +195,10 @@ function localActionsFor(db: Database, tasks: Task[]) {
       if (!itemId) continue;
       const payload = JSON.parse(event.payload ?? "{}") as {
         detail?: { kind?: string };
-        item?: { type?: string; status?: string; tool?: string };
+        item?: { type?: string; status?: string; tool?: string; inherited?: boolean };
       };
       const step = items.get(itemId) ?? {};
+      if (payload.item?.inherited) step.inherited = true;
       if (payload.item?.type) step.type = payload.item.type;
       if (payload.item?.status && SETTLED.has(payload.item.status))
         step.status = payload.item.status;
@@ -207,6 +208,8 @@ function localActionsFor(db: Database, tasks: Task[]) {
     }
     const list: Action[] = [];
     for (const step of items.values()) {
+      // Another thread's work, such as a fork's copied history, is not this task's action.
+      if (step.inherited) continue;
       if (step.type === undefined) {
         // Older records name only plans reliably; plans are not actions.
         if (!step.plan) unknown = true;

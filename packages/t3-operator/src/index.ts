@@ -248,6 +248,8 @@ type ThreadItem = {
   text?: string | null;
   textTruncated?: boolean;
   nextTextOffset?: number | null;
+  visibility?: string;
+  sourceThreadId?: string;
 };
 type ThreadRead = {
   thread: ThreadShell;
@@ -838,19 +840,22 @@ export class T3Operator implements OperatorContract {
                     : item.text,
               }
             : undefined;
+        // Learning evidence is this thread's own work, as the T3 activity reader requires.
+        const local = item.visibility === "local" && item.sourceThreadId === threadId;
         // Typed work is recorded again once it settles, so the ledger keeps its real status.
-        const typed = workKind !== undefined || ACTION_ITEM_TYPES.has(item.type);
+        const typed = local && (workKind !== undefined || ACTION_ITEM_TYPES.has(item.type));
         // Only the tool's name: its input and output stay out of the ledger record.
         const tool =
-          item.type === "dynamic_tool"
+          typed && item.type === "dynamic_tool"
             ? item.text?.match(/^\s*\{\s*"toolName"\s*:\s*"([a-zA-Z0-9_.:-]{1,160})"\s*[,}]/)?.[1]
             : undefined;
         yield* once(state, {
           kind: "progress",
           eventId: `${item.itemId}:${detail ? "detail" : typed && finished ? "settled" : "progress"}`,
-          ...(typed ? { itemId: item.itemId } : {}),
+          ...(typed || workKind ? { itemId: item.itemId } : {}),
           item: {
             type: item.type,
+            ...(local ? {} : { inherited: true as const }),
             ...(typed && finished ? { status: item.status as OperatorItemStatus } : {}),
             ...(tool ? { tool } : {}),
           },
