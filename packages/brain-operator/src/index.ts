@@ -166,7 +166,7 @@ const noRedirectFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** The endpoint override exists for loopback test fixtures only; anything else could leak the credential. */
-function assertLoopback(baseUrl: string) {
+export function assertLoopback(baseUrl: string) {
   let host: string | undefined;
   try {
     host = new URL(baseUrl).hostname;
@@ -176,6 +176,34 @@ function assertLoopback(baseUrl: string) {
   if (host === undefined || !LOOPBACK_HOSTS.has(host)) {
     throw new Error("brain baseUrl override must point at a loopback host");
   }
+}
+
+/** Validate startup routes against the packaged provider before a transcript store exists. */
+export function brainCatalog(): OperatorCatalog {
+  return projectBrainCatalog(openaiCodexProvider().getModels());
+}
+
+function projectBrainCatalog(available: readonly Model<any>[], search?: string): OperatorCatalog {
+  const needle = search?.toLowerCase();
+  const models = available.filter(
+    (m) => !needle || m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
+  );
+  return {
+    providers: [
+      {
+        instanceId: BRAIN_PROVIDER,
+        displayName: "ChatGPT (Overseer brain)",
+        driverKind: "brain",
+        models: models.map((m) => ({
+          id: m.id,
+          label: m.name,
+          options: m.reasoning
+            ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
+            : [],
+        })),
+      },
+    ],
+  };
 }
 
 export class BrainOperatorManager implements OperatorManagerContract {
@@ -362,29 +390,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   async catalog(search?: string): Promise<OperatorCatalog> {
-    const needle = search?.toLowerCase();
-    const models = this.#models
-      .getModels(BRAIN_PROVIDER)
-      .filter(
-        (m) =>
-          !needle || m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
-      );
-    return {
-      providers: [
-        {
-          instanceId: BRAIN_PROVIDER,
-          displayName: "ChatGPT (Overseer brain)",
-          driverKind: "brain",
-          models: models.map((m) => ({
-            id: m.id,
-            label: m.name,
-            options: m.reasoning
-              ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
-              : [],
-          })),
-        },
-      ],
-    };
+    return projectBrainCatalog(this.#models.getModels(BRAIN_PROVIDER), search);
   }
 
   availability(): OperatorAvailability {

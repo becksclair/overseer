@@ -44,7 +44,9 @@ import {
   ANTHROPIC_PROVIDER,
   anthropicAmbientSettings,
   anthropicCatalog,
+  assertLoopback,
   BRAIN_PROVIDER,
+  brainCatalog,
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
@@ -230,9 +232,78 @@ async function startDaemon(
       throw new StartupError(errorMessage(error), { cause: error });
     });
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
-  const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
+  // Check all routes before T3 or any ledger migration that would prevent a rollback.
+  const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
+    providers: [
+      ...brainCatalog().providers,
+      ...ollamaCloudCatalog().providers,
+      ...anthropicCatalog().providers,
+    ],
+  })).catch((error: unknown) => {
+    throw new StartupError(errorMessage(error), { cause: error });
+  });
+  const openAiApiKey = required("OPENAI_API_KEY");
+  const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
+  if (brainBaseUrl) {
+    try {
+      assertLoopback(brainBaseUrl);
+    } catch (error) {
+      throw new StartupError(errorMessage(error), { cause: error });
+    }
+  }
+
+  // Prepare each selected API-key manager once. Codex shares the transcript-backed brain below.
+  const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
+  const prepareQuietPrep = async (provider: string, lead: string) => {
+    if (provider === OLLAMA_CLOUD_PROVIDER) {
+      const ollama = ollamaCloudFromEnvironment(process.env);
+      quietPrepRoutes.push(ollama);
+      console.log(`${lead} conversation excerpts to Ollama Cloud (ollama.com)`);
+      return ollama;
+    }
+    if (provider === ANTHROPIC_PROVIDER) {
+      // Selected deliberately, so its key file is required and checked now, and again at each send.
+      const anthropic = anthropicFromEnvironment(process.env);
+      quietPrepRoutes.push(anthropic);
+      await anthropic.probe().catch((error: unknown) => {
+        throw error instanceof OperatorUnavailableError
+          ? new Error(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${error.reason})`)
+          : error;
+      });
+      console.log(
+        `${lead} conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS`,
+      );
+      return anthropic;
+    }
+    return undefined;
+  };
+  const closeQuietPrepRoutes = () =>
+    Promise.allSettled(quietPrepRoutes.splice(0).map((route) => route.close()));
+  const quietPrep = subagents?.quietPrep;
+  let primaryBrain: QuietPrepBrain | undefined;
+  let fallbackBrain: QuietPrepBrain | undefined;
+  try {
+    if (quietPrep) {
+      const { model, fallback } = quietPrep;
+      primaryBrain = await prepareQuietPrep(model.instanceId, "quietPrep sends");
+      if (fallback) {
+        // Both recipients are disclosed; the brain alone is otherwise not announced.
+        if (model.instanceId === BRAIN_PROVIDER)
+          console.log("quietPrep sends conversation excerpts to the brain");
+        const lead = "When its first provider refuses before sending, quietPrep sends";
+        if (fallback.model.instanceId === BRAIN_PROVIDER)
+          console.log(`${lead} conversation excerpts to the brain`);
+        fallbackBrain = await prepareQuietPrep(fallback.model.instanceId, lead);
+      }
+    }
+  } catch (error) {
+    await closeQuietPrepRoutes();
+    throw new StartupError(errorMessage(error), { cause: error });
+  }
+
+  const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
   const operatorWorkspace =
     process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({
@@ -268,83 +339,27 @@ async function startDaemon(
     (sessionId) => ledger.personaSnapshot(sessionId),
     brainRule,
   );
-  // Unset keeps every lane as it was; a file that names what the brain cannot run stops startup.
-  const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
-    providers: [
-      ...(await brain.manager.catalog()).providers,
-      ...ollamaCloudCatalog().providers,
-      ...anthropicCatalog().providers,
-    ],
-  })).catch((error: unknown) => {
-    throw new StartupError(errorMessage(error), { cause: error });
-  });
-  // An Ollama Cloud or Anthropic tandem gets its own manager and key; any other keeps the brain's.
-  const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
-  const quietPrepBrainFor = async (provider: string, lead: string): Promise<QuietPrepBrain> => {
-    if (provider === OLLAMA_CLOUD_PROVIDER) {
-      const ollama = ollamaCloudFromEnvironment(process.env);
-      quietPrepRoutes.push(ollama);
-      console.log(`${lead} conversation excerpts to Ollama Cloud (ollama.com)`);
-      return ollama;
-    }
-    if (provider === ANTHROPIC_PROVIDER) {
-      // Selected deliberately, so its key file is required and checked now, and again at each send.
-      const anthropic = anthropicFromEnvironment(process.env);
-      quietPrepRoutes.push(anthropic);
-      await anthropic.probe().catch((error: unknown) => {
-        throw error instanceof OperatorUnavailableError
-          ? new Error(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${error.reason})`)
-          : error;
-      });
-      console.log(
-        `${lead} conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS`,
-      );
-      return anthropic;
-    }
-    return brain.manager;
-  };
-  const closeQuietPrepRoutes = () =>
-    Promise.allSettled(quietPrepRoutes.splice(0).map((route) => route.close()));
-  let quietPrepBrain: QuietPrepBrain = brain.manager;
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
-  try {
-    if (subagents?.quietPrep) {
-      const { model, fallback } = subagents.quietPrep;
-      quietPrepBrain = await quietPrepBrainFor(model.instanceId, "quietPrep sends");
-      if (fallback) {
-        const providers = [model.instanceId, fallback.model.instanceId];
-        // Both recipients are disclosed; the brain alone is otherwise not announced.
-        if (model.instanceId === BRAIN_PROVIDER)
-          console.log("quietPrep sends conversation excerpts to the brain");
-        if (fallback.model.instanceId === BRAIN_PROVIDER)
-          console.log(
-            "When its first provider refuses before sending, quietPrep sends conversation excerpts to the brain",
-          );
-        quietPrepFallback = {
-          brain: await quietPrepBrainFor(
-            fallback.model.instanceId,
-            "When its first provider refuses before sending, quietPrep sends",
-          ),
-          model: fallback.model,
-          primaryProvider: model.instanceId,
-          claims: new QuietPrepFailovers(ledger.database),
-          // Read at each decision: a setting either API-key route would honour stops both.
-          policyBlocked: () =>
-            providers.some(
-              (provider) =>
-                (provider === ANTHROPIC_PROVIDER && anthropicAmbientSettings().length > 0) ||
-                (provider === OLLAMA_CLOUD_PROVIDER && ollamaCloudAmbientSettings().length > 0),
-            ),
-        };
-      }
-    }
-  } catch (error) {
-    await closeQuietPrepRoutes();
-    throw new StartupError(errorMessage(error), { cause: error });
+  if (quietPrep?.fallback) {
+    const { model, fallback } = quietPrep;
+    const providers = [model.instanceId, fallback.model.instanceId];
+    quietPrepFallback = {
+      brain: fallbackBrain ?? brain.manager,
+      model: fallback.model,
+      primaryProvider: model.instanceId,
+      claims: new QuietPrepFailovers(ledger.database),
+      // Read at each decision: a setting either API-key route would honour stops both.
+      policyBlocked: () =>
+        providers.some(
+          (provider) =>
+            (provider === ANTHROPIC_PROVIDER && anthropicAmbientSettings().length > 0) ||
+            (provider === OLLAMA_CLOUD_PROVIDER && ollamaCloudAmbientSettings().length > 0),
+        ),
+    };
   }
   // Claims a previous process left open are closed, never resent.
   new QuietPrepFailovers(ledger.database).abandonUnsettled();
-  if (subagents?.quietPrep?.adaptive)
+  if (quietPrep?.adaptive)
     console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
   if (subagents?.foreground)
     console.log(
@@ -385,7 +400,6 @@ async function startDaemon(
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
-  const openAiApiKey = required("OPENAI_API_KEY");
   const decisions = {
     apiKey: openAiApiKey,
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
@@ -536,14 +550,14 @@ async function startDaemon(
       pick: createTandemPicker(decisions, "foreground"),
     },
     // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    ...(subagents?.quietPrep && {
+    ...(quietPrep && {
       quietPrep: {
-        brain: quietPrepBrain,
-        model: subagents.quietPrep.model,
+        brain: primaryBrain ?? brain.manager,
+        model: quietPrep.model,
         // Once per child, after its credential check; any unusable answer keeps the static tandem.
-        ...(subagents.quietPrep.adaptive && {
+        ...(quietPrep.adaptive && {
           adaptive: {
-            selection: subagents.quietPrep.adaptive,
+            selection: quietPrep.adaptive,
             pick: createTandemPicker(decisions),
           },
         }),
