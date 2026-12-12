@@ -50,6 +50,8 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
       )
         throw new Error("The Brain did not receive the labeled Hindsight result");
 
+      if (codex.cancelled !== 0 || codex.completed !== 1)
+        throw new Error("Expected the Brain's second stream to be open before Cancel");
       const cancelled = Promise.withResolvers<void>();
       socket.addEventListener("message", ({ data }) => {
         const message = JSON.parse(String(data));
@@ -69,7 +71,8 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
           payload: {},
         }),
       );
-      await cancelled.promise;
+      // Shutdown can also abort the stream. Require both signals while the session is still open.
+      await Promise.all([cancelled.promise, codex.firstCancellation]);
     },
     verify() {
       if (memory.recalls !== 1 || codex.requests.length !== 2 || codex.cancelled !== 1)

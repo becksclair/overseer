@@ -32,6 +32,7 @@ export type FixtureRequest = {
 
 export function startCodexSseFixture() {
   const requests: FixtureRequest[] = [];
+  const firstCancellation = Promise.withResolvers<void>();
   let delayMs = 0;
   let responses = 0;
   let cancelled = 0;
@@ -146,7 +147,10 @@ export function startCodexSseFixture() {
         },
         cancel() {
           // A client may drop the connection after the final event; only earlier is a cancel.
-          if (sent < events.length) cancelled++;
+          if (sent < events.length) {
+            cancelled++;
+            firstCancellation.resolve();
+          }
           disconnected.resolve();
         },
       });
@@ -161,6 +165,8 @@ export function startCodexSseFixture() {
     requests,
     /** Refresh requests the token endpoint received, oldest first. */
     refreshes,
+    /** Resolves on the first disconnect before a response's final event. */
+    firstCancellation: firstCancellation.promise,
     /** Responses the client closed before their final event. */
     get cancelled() {
       return cancelled;
