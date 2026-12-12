@@ -697,6 +697,116 @@ describe("brain driver", () => {
     }
   });
 
+  test("a desktop Brain task pauses one reminder only after the owner approves its card", async () => {
+    const authorization = "Bearer synthetic-pause-fixture";
+    const { fixture, openLedger, start } = await daemonParts(
+      (request) => request.headers.get("authorization") === authorization,
+    );
+    const ledger = openLedger("brain");
+    const store = ledger.reminders;
+    const now = Date.now();
+    const { reminder: target } = store.create(
+      { title: "Synthetic stretch break", cron: "0 9 * * *", timezone: "Europe/Madrid" },
+      now,
+    );
+    const { reminder: other } = store.create(
+      { title: "Synthetic other", dueAt: new Date(now + 3_600_000).toISOString() },
+      now,
+    );
+    const { runtime, t3 } = await start(ledger);
+    const connectOwner = async (sessionId: string, capable: boolean) => {
+      const socket = new (WebSocket as unknown as {
+        new (url: string, options: { headers: Record<string, string> }): WebSocket;
+      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
+      const messages: Array<Record<string, any>> = [];
+      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          actionApprovalCards: 1,
+          ...(capable ? { reminderPauseCards: 1 } : {}),
+        }),
+      );
+      await until(() => messages.some((message) => message.type === "session"));
+      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
+      return { socket, messages, connectionEpoch };
+    };
+    try {
+      // A client that doesn't show pause cards is never offered the tool or sent a card.
+      const legacy = await connectOwner("pause-legacy", false);
+      legacy.socket.send(
+        JSON.stringify(
+          task("pause-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
+        ),
+      );
+      await until(() => outcomes(ledger, "pause-legacy").length === 1);
+      expect(fixture.requests[0]!.tools).toContain("list_reminders");
+      expect(fixture.requests[0]!.tools).not.toContain("pause_reminder");
+      expect(legacy.messages.some((message) => message.type === "reminder.pause")).toBe(false);
+      legacy.socket.close();
+
+      const owner = await connectOwner("pause-owner", true);
+      const sessionId = "pause-owner";
+      const pauses = () =>
+        owner.messages.filter((m) => m.type === "reminder.pause").map((m) => m.pause);
+      const before = fixture.requests.length;
+      const effect = task(
+        sessionId,
+        owner.connectionEpoch,
+        "pause",
+        `call:pause_reminder ${JSON.stringify({ reminderId: target.id })}`,
+      );
+      owner.socket.send(JSON.stringify(effect));
+      await until(() => pauses().some((card) => card?.state === "pending"));
+      expect(fixture.requests[before]!.tools).toContain("pause_reminder");
+      const card = pauses().findLast((pause) => pause?.state === "pending")!;
+      expect(card).toMatchObject({
+        taskId: effect.taskId,
+        reminderId: target.id,
+        title: "Synthetic stretch break",
+        kind: "recurring",
+        cron: "0 9 * * *",
+        timezone: "Europe/Madrid",
+        nextDueAt: target.dueAt,
+        sameTitleCount: 0,
+      });
+      // Nothing changes until the owner answers the card.
+      expect(
+        store
+          .scheduled()
+          .map(({ id }) => id)
+          .toSorted(),
+      ).toEqual([target.id, other.id].toSorted());
+      owner.socket.send(
+        JSON.stringify({
+          ...command(sessionId, owner.connectionEpoch, "approve-pause"),
+          taskId: effect.taskId,
+          type: "ApprovalRespond",
+          payload: { approvalId: card.approvalId, decision: "approve" },
+        }),
+      );
+      await until(() => outcomes(ledger, sessionId).length === 1);
+      expect(store.scheduled().map(({ id }) => id)).toEqual([other.id]);
+      expect(store.paused().map(({ id }) => id)).toEqual([target.id]);
+      const paused = { kind: "approval", approvalId: card.approvalId, outcome: "paused" };
+      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(paused));
+      expect(pauses().at(-1)).toEqual({
+        state: "resolved",
+        approvalId: card.approvalId,
+        outcome: "paused",
+      });
+      expect(t3.actions).toEqual([]);
+      owner.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
     const authorization = "Bearer first-use-fixture";
     const { fixture, openLedger, start } = await daemonParts(

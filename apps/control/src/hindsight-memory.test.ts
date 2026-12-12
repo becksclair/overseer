@@ -922,7 +922,7 @@ test("schema 41 preserves the current brain transcript and starts with capture o
 
   const ledger = new Ledger(path);
   try {
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 45 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 46 });
     expect(ledger.operatorGeneration(scope.sessionId)).toMatchObject({
       driver: "brain",
       ...source,

@@ -76,6 +76,20 @@ export type ExecutorRoutine = {
   pausedBy?: RoutineRunStatus | null;
 };
 
+/** A reminder exactly as a pause card shows and binds it. Times are epoch milliseconds. */
+export type PausableReminder = {
+  id: string;
+  revision: number;
+  title: string;
+  kind: "once" | "recurring";
+  timezone: string;
+  cron?: string;
+  nextDueAt: number;
+  createdAt: number;
+  /** Other live reminders with the same title, so the owner can tell which one this is. */
+  sameTitleCount: number;
+};
+
 export type ScheduledReminder = {
   id: string;
   kind: "once" | "recurring";
@@ -871,6 +885,59 @@ export class ReminderStore {
   }
 
   /**
+   * The reminder a pause card would bind, read as its owner sees it now: an active reminder whose
+   * next slot is still ahead. Null for anything else, including a routine that runs an action, a
+   * paused, cancelled or delivered reminder, and one whose slot is already due.
+   */
+  pausableReminder(id: string, now: number): PausableReminder | null {
+    const row = this.#routine(id);
+    if (!live(row) || row.paused_at !== null || row.next_due_at === null || row.next_due_at <= now)
+      return null;
+    const { count } = this.#database
+      .query<{ count: number }, [string, string]>(
+        `SELECT count(*) AS count FROM routines
+          WHERE action IS NULL AND title = ? AND routine_id != ?
+            AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)`,
+      )
+      .get(row.title, id)!;
+    return {
+      id,
+      revision: row.revision,
+      title: row.title,
+      kind: row.kind,
+      timezone: row.timezone,
+      ...(row.kind === "recurring" ? { cron: row.cron! } : {}),
+      nextDueAt: row.next_due_at,
+      createdAt: row.created_at,
+      sameTitleCount: count,
+    };
+  }
+
+  /**
+   * Pauses the reminder only if it is still exactly as a card showed it: the same revision, the
+   * same next slot, and that slot still ahead. Runs inside the caller's transaction, which holds
+   * the approval's claim and receipt, so the pause and its receipt commit together. Delivered
+   * items are never touched.
+   */
+  pauseBound(
+    id: string,
+    bound: { revision: number; nextDueAt: number },
+    now: number,
+  ): "paused" | "stale" | "absent" {
+    if (!this.#database.inTransaction)
+      throw new Error("A bound pause requires its approval transaction");
+    const paused = this.#database
+      .query(
+        `UPDATE routines SET next_due_at = NULL, paused_at = ?, revision = revision + 1
+          WHERE routine_id = ? AND action IS NULL AND paused_at IS NULL AND revision = ?
+            AND next_due_at = ? AND next_due_at > ?`,
+      )
+      .run(now, id, bound.revision, bound.nextDueAt, now).changes;
+    if (paused) return "paused";
+    return live(this.#routine(id)) ? "stale" : "absent";
+  }
+
+  /**
    * Edits an active or paused reminder at `revision`. Only a new cron or time zone, or enabling,
    * moves its next due time; run history and a due time the clock advanced concurrently are never
    * overwritten. Pausing clears the next due time; enabling a recurring reminder resumes from its
@@ -1271,6 +1338,11 @@ export class ReminderClock {
     this.#running = false;
     clearTimeout(this.#timer);
     this.#timer = undefined;
+  }
+
+  /** Reschedules the timer after a change made outside this clock, such as an approved pause. */
+  changed(): void {
+    this.#tick(true);
   }
 
   create(input: ReminderCreate) {

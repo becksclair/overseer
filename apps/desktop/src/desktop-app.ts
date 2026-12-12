@@ -15,6 +15,7 @@ import type {
 import {
   actionApprovalControlMessageSchema,
   draftCardControlMessageSchema,
+  reminderPauseControlMessageSchema,
   isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -41,6 +42,7 @@ import {
 import type {
   ActionApprovalControlMessage,
   DraftCardControlMessage,
+  ReminderPauseControlMessage,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -54,6 +56,7 @@ import {
   X,
   mountActionApprovalCard,
   mountDraftCard,
+  mountReminderPauseCard,
   mountProblemReporter,
   mountReminderStrip,
 } from "@overseer/ui";
@@ -154,20 +157,28 @@ const approvalPrompt = element<HTMLElement>("#approval-prompt");
 const voiceNativeDraft = element<HTMLElement>("#voice-native-draft");
 const approveButton = element<HTMLButtonElement>("#approval-approve");
 const denyButton = element<HTMLButtonElement>("#approval-deny");
+async function respondToApproval(
+  pending: { approvalId: string; taskId: string },
+  decision: "approve" | "deny",
+) {
+  try {
+    await sendCommand(
+      "ApprovalRespond",
+      { approvalId: pending.approvalId, decision },
+      pending.taskId,
+    );
+  } catch (error) {
+    showError(error);
+    throw error;
+  }
+}
 const actionApprovalCard = mountActionApprovalCard(
   element("#action-approval-root"),
-  async (pending, decision) => {
-    try {
-      await sendCommand(
-        "ApprovalRespond",
-        { approvalId: pending.approvalId, decision },
-        pending.taskId,
-      );
-    } catch (error) {
-      showError(error);
-      throw error;
-    }
-  },
+  respondToApproval,
+);
+const reminderPauseCard = mountReminderPauseCard(
+  element("#reminder-pause-root"),
+  respondToApproval,
 );
 const draftCard = mountDraftCard(element("#draft-card-root"), {
   async respond(pending, action) {
@@ -239,6 +250,7 @@ const lifecycleDialogConfirm = element<HTMLButtonElement>("#lifecycle-dialog-con
 let identity: OwningClientSession | undefined;
 let stagedActionApproval: ActionApprovalControlMessage | undefined;
 let stagedDraftCard: DraftCardControlMessage | undefined;
+let stagedReminderPause: ReminderPauseControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
@@ -1069,6 +1081,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   pendingQuestion = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
+  reminderPauseCard.show(null);
   approval.dataset.visible = "false";
   renderQuestion();
   updateComposerAvailability();
@@ -1441,11 +1454,15 @@ async function sendCommandNow(
       command,
     });
     if (receipt.sent) return receipt;
+    const pause = command.payload.approvalId.startsWith("daemon:reminder:");
+    const subject = pause ? "Reminder pause" : "Tool approval";
     throw new Error(
-      receipt.reason === "Tool approval has no committed receipt" ||
-        receipt.reason === "Tool approval is stale or unavailable"
+      receipt.reason === `${subject} has no committed receipt` ||
+        receipt.reason === `${subject} is stale or unavailable`
         ? "No approval decision was recorded. Ask for a fresh approval."
-        : "Could not verify the approval decision. Check the watch rule before trying again.",
+        : pause
+          ? "Could not verify the pause. Check the reminder before trying again."
+          : "Could not verify the approval decision. Check the watch rule before trying again.",
     );
   }
   if (command.type === "DraftRespond" || command.type === "DraftEdit") {
@@ -1519,6 +1536,7 @@ function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
   actionApprovalCard.clearPending(taskId);
   draftCard.clearPending(taskId);
+  reminderPauseCard.clearPending(taskId);
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -1628,6 +1646,17 @@ function receiveDraftCard(message: DraftCardControlMessage) {
   if (draft) setChatDrawer(true);
 }
 
+function receiveReminderPause(message: ReminderPauseControlMessage) {
+  if (!identity) {
+    stagedReminderPause = message;
+    return;
+  }
+  const { sessionId, connectionEpoch, pause } = message;
+  if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
+  reminderPauseCard.show(pause);
+  if (pause) setChatDrawer(true);
+}
+
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
@@ -1640,6 +1669,10 @@ window.overseer.control.onMessage((raw) => {
       if (stagedDraftCard) {
         receiveDraftCard(stagedDraftCard);
         stagedDraftCard = undefined;
+      }
+      if (stagedReminderPause) {
+        receiveReminderPause(stagedReminderPause);
+        stagedReminderPause = undefined;
       }
       clearVoiceNative();
       clearWorkStatus();
@@ -1660,6 +1693,8 @@ window.overseer.control.onMessage((raw) => {
       receiveActionApproval(actionApprovalControlMessageSchema.parse(message));
     else if (message.type === "draft.card")
       receiveDraftCard(draftCardControlMessageSchema.parse(message));
+    else if (message.type === "reminder.pause")
+      receiveReminderPause(reminderPauseControlMessageSchema.parse(message));
     else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
@@ -1681,8 +1716,10 @@ window.overseer.control.onMessage((raw) => {
 window.overseer.control.onStatus(() => {
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
+  stagedReminderPause = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
+  reminderPauseCard.show(null);
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
@@ -1838,8 +1875,10 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   identity = undefined;
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
+  stagedReminderPause = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
+  reminderPauseCard.show(null);
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");

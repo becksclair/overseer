@@ -5,6 +5,8 @@ export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action
 export type { ActionApproval, ActionApprovalControlMessage } from "./action-approval.ts";
 export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";
 export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";
+export { reminderPauseControlMessageSchema } from "./reminder-pause.ts";
+export type { ReminderPause, ReminderPauseControlMessage } from "./reminder-pause.ts";
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";

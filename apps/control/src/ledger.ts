@@ -122,10 +122,14 @@ import {
   purgeDaemonToolApprovals,
 } from "./daemon-tool-approvals.ts";
 import { migrateDaemonDrafts, purgeDaemonDrafts } from "./daemon-drafts.ts";
+import {
+  migrateDaemonReminderPauses,
+  purgeDaemonReminderPauses,
+} from "./daemon-reminder-pauses.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 45;
+const SCHEMA_VERSION = 46;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1100,6 +1104,11 @@ export class Ledger {
       this.transaction(() => {
         migrateOperatorDriverOverride(this.database);
         this.database.exec("PRAGMA user_version = 45");
+      });
+    if (version < 46)
+      this.transaction(() => {
+        migrateDaemonReminderPauses(this.database);
+        this.database.exec("PRAGMA user_version = 46");
       });
   }
 
@@ -7651,6 +7660,7 @@ export class Ledger {
         .run(now, expected.session_id);
       purgeDaemonToolApprovals(this.database, expected.session_id);
       purgeDaemonDrafts(this.database, expected.session_id);
+      purgeDaemonReminderPauses(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (
