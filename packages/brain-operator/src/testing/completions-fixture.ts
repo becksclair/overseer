@@ -48,6 +48,7 @@ export function startCompletionsFixture() {
   let delayMs = 0;
   let ending: CompletionsEnding = {};
   const started: Array<() => void> = [];
+  let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -90,6 +91,8 @@ export function startCompletionsFixture() {
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
+      // A held answer waits, with nothing sent, until the fixture stops.
+      if (held) await held.promise;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
       const { usage, finishReason, toolCall } = ending;
       const call = toolCall && {
@@ -172,9 +175,17 @@ export function startCompletionsFixture() {
     pace(ms: number) {
       delayMs = ms;
     },
+    /** Holds every answer, unsent, until the fixture stops. */
+    hold() {
+      held ??= Promise.withResolvers<void>();
+    },
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
-    stop: () => server.stop(true),
+    stop: () => {
+      held?.resolve();
+      held = undefined;
+      return server.stop(true);
+    },
   };
 }
 
