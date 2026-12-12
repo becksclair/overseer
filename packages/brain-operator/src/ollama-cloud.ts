@@ -151,6 +151,8 @@ export function ollamaCloudProvider(): Provider {
 export function pinnedCompletionsFetch(
   baseUrl: string,
   apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+  /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
+  admit?: () => boolean,
 ): typeof fetch {
   const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/chat/completions`);
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -174,6 +176,7 @@ export function pinnedCompletionsFetch(
     // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
     if (ollamaCloudAmbientSettings().length > 0)
       throw new Error("an ambient setting would change the Ollama Cloud request");
+    if (admit?.() === false) throw new Error("the child is no longer wanted");
     // Every header is set here; none of the SDK's, which ambient settings can shape, is sent.
     const headers = new Headers({
       authorization: `Bearer ${key}`,

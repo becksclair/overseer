@@ -38,6 +38,7 @@ export type QuietPrepBrain = {
     childId: string,
     model: OperatorModelSelection,
     systemPrompt: string,
+    options: { admit: () => boolean },
   ): Promise<OperatorContract>;
   discard(operator: OperatorContract): Promise<void>;
   /** The same credential check a prompt passes before it is sent; throws when it cannot run. */
@@ -209,7 +210,11 @@ export async function runQuietPrepChild(options: {
   }
   const childId = crypto.randomUUID();
   // The selection is fixed for this child: it is never picked again, or tried on another tandem.
-  const operator = await brain.createEphemeral(childId, model, QUIET_PREP_SYSTEM_PROMPT);
+  // Asked synchronously after the brain's last credential read and before anything leaves: an
+  // owner change or a hang-up while a credential refresh is awaited sends nothing.
+  const operator = await brain.createEphemeral(childId, model, QUIET_PREP_SYSTEM_PROMPT, {
+    admit: () => !signal.aborted && options.current(),
+  });
   // Closed as soon as the lane aborts, so a prompt still waiting on a shared credential refresh is
   // refused at admission instead of sending the excerpt after the call ended.
   const close = () => void brain.discard(operator);

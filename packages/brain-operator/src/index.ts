@@ -75,6 +75,23 @@ export {
 /** The provider instance id a model selection must name. */
 export const BRAIN_PROVIDER = "openai-codex";
 
+/**
+ * Options for one ephemeral child. `admit` says, synchronously, whether the child is still wanted:
+ * it is asked after the credential check at admission and again just before each request leaves,
+ * after the last awaited credential read, so a child whose call ended meanwhile sends nothing.
+ */
+export type EphemeralOptions = { admit?: () => boolean };
+
+const CHILD_NOT_ADMITTED = "the child is no longer wanted";
+
+/** A fetch that refuses before any byte leaves once `admit` says the child is no longer wanted. */
+function admittedFetch(admit: () => boolean, base: typeof fetch | undefined): typeof fetch {
+  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    admit()
+      ? (base ?? globalThis.fetch)(input, init)
+      : Promise.reject(new OperatorBackendError(CHILD_NOT_ADMITTED))) as typeof fetch;
+}
+
 export type BrainOperatorOptions = {
   /**
    * Owner-only credential file. Never `~/.codex/auth.json`. Without one, threads still resume from
@@ -222,13 +239,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
     childId: string,
     model: OperatorModelSelection,
     systemPrompt: string,
+    options: EphemeralOptions = {},
   ): Promise<OperatorContract> {
     const threadId = `ephemeral:${childId}`;
     if (!EPHEMERAL_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
-    return this.#open(threadId, model, undefined, () => systemPrompt, true);
+    return this.#open(threadId, model, undefined, () => systemPrompt, true, options.admit);
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
@@ -265,6 +283,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     transcripts: BrainTranscripts | undefined,
     systemPrompt: () => string,
     toolless?: true,
+    admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
     const piModel = this.#model(model);
@@ -276,6 +295,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
       existing = this.#operators.get(threadId);
     }
     if (existing) return existing;
+    // A loopback override must not be redirected elsewhere with the prompt and token.
+    const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
@@ -286,8 +307,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         systemPrompt,
         toolless,
         checkAuth: () => this.#checkAuth(),
-        // A loopback override must not be redirected elsewhere with the prompt and token.
-        fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
+        ...(admit && { admit }),
+        // Pi reads the credential again inside the request, so a child is admitted at the fetch.
+        fetch: admit ? admittedFetch(admit, pinned) : pinned,
         transcripts,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
@@ -432,6 +454,7 @@ type ApiKeyRoute = {
   pinnedFetch: (
     baseUrl: string,
     apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+    admit?: () => boolean,
   ) => typeof fetch;
   /** Omitted for the store's default key shape. */
   keyPattern?: RegExp;
@@ -449,6 +472,7 @@ class ApiKeyChildManager {
   readonly #route: ApiKeyRoute;
   readonly #models: MutableModels;
   readonly #baseUrl: string;
+  readonly #apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>;
   readonly #fetch: typeof fetch;
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
@@ -471,11 +495,9 @@ class ApiKeyChildManager {
         : {},
     );
     // The key is resolved again at send time, from the same store, for the rebuilt headers.
-    this.#fetch = route.pinnedFetch(
-      this.#baseUrl,
-      async (signal) =>
-        (await this.#models.getAuth(route.providerId, signal && { signal }))?.auth.apiKey,
-    );
+    this.#apiKey = async (signal) =>
+      (await this.#models.getAuth(route.providerId, signal && { signal }))?.auth.apiKey;
+    this.#fetch = route.pinnedFetch(this.#baseUrl, this.#apiKey);
     this.#models.setProvider(route.provider());
   }
 
@@ -484,6 +506,7 @@ class ApiKeyChildManager {
     childId: string,
     selection: OperatorModelSelection,
     systemPrompt: string,
+    { admit }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
     const { providerId, label } = this.#route;
     if (this.#closed) throw new OperatorBackendError(`${label} child manager is closed`);
@@ -508,7 +531,9 @@ class ApiKeyChildManager {
         systemPrompt: () => systemPrompt,
         toolless: true,
         checkAuth: () => this.#checkAuth(),
-        fetch: this.#fetch,
+        ...(admit && { admit }),
+        // Admitted inside the pinned fetch, after its own awaited key read.
+        fetch: admit ? this.#route.pinnedFetch(this.#baseUrl, this.#apiKey, admit) : this.#fetch,
         ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
         transcripts: undefined,
         onClose: (closed) => {
@@ -606,6 +631,8 @@ type OperatorDeps = {
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
+  /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
+  admit?: () => boolean;
   fetch: typeof globalThis.fetch | undefined;
   /** Request options fixed by the route, applied over the agent's own. */
   streamOptions?: Record<string, unknown>;
@@ -897,8 +924,11 @@ class BrainOperator implements OperatorContract {
         if (this.#storageLost && this.#running) {
           await new Promise<void>((resolve) => this.#idle.push(resolve));
         }
-        // The thread may have closed while the credential was checked.
+        // The thread may have closed, or its child stopped being wanted, while the credential was
+        // checked; nothing awaits between here and admission.
         if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
+        if (this.#deps.admit?.() === false)
+          return { kind: "rejected", commandId, reason: CHILD_NOT_ADMITTED };
         // An abort dispatched after this prompt cancels it, even before it was admitted.
         if (epoch !== this.#aborts) {
           return { kind: "rejected", commandId, reason: "cancelled by a later abort" };

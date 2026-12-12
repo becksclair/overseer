@@ -13130,6 +13130,69 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
+  // Each route reads its credential more than once before a request leaves: at admission, inside
+  // Pi's stream, and for an API-key route in its pinned fetch. An owner change released at any of
+  // them, with nothing awaited in between, must send nothing.
+  for (const [route, callOptions, provider, reads] of [
+    ["the brain", {}, BRAIN_PROVIDER, 2],
+    ["Ollama Cloud", { ollama: { withKey: true } }, OLLAMA_CLOUD_PROVIDER, 3],
+    ["Anthropic", { anthropic: true }, ANTHROPIC_PROVIDER, 3],
+  ] as const)
+    for (let at = 1; at <= reads; at++)
+      test(`an owner change released at ${route}'s credential read ${at} of ${reads} sends nothing`, async () => {
+        const { createModels } =
+          await import("../../../packages/brain-operator/node_modules/@earendil-works/pi-ai/dist/models.js");
+        const prototype = Object.getPrototypeOf(createModels());
+        const getAuth = prototype.getAuth;
+        const call = await quietPrepCall(callOptions);
+        call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        const reached = Promise.withResolvers<void>();
+        const gate = Promise.withResolvers<void>();
+        let count = 0;
+        const sends = () =>
+          call.fixture.requests.length +
+          call.messages.requests.length +
+          call.completions.requests.length;
+        const spy = spyOn(prototype, "getAuth").mockImplementation(async function (
+          this: unknown,
+          ...args: unknown[]
+        ) {
+          const value = await getAuth.apply(this, args);
+          const id =
+            typeof args[0] === "string" ? args[0] : (args[0] as { provider?: string })?.provider;
+          if (id === provider && ++count === at) {
+            reached.resolve();
+            await gate.promise;
+          }
+          return value;
+        });
+        try {
+          await call.prepare();
+          await reached.promise;
+          expect(sends()).toBe(0);
+          for (const [eventId, owner] of [
+            ["handoff-before-send", "operator"],
+            ["handback-before-send", "desktop"],
+          ] as const)
+            call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
+              eventId,
+              source: "system",
+              ingestionPolicy: "eligible",
+              type: "SessionOwnerChanged",
+              payload: { owner },
+            });
+          gate.resolve();
+          await Bun.sleep(200);
+          expect(sends()).toBe(0);
+          expect(call.openAiRealtime.backgrounds).toEqual([]);
+        } finally {
+          gate.resolve();
+          spy.mockRestore();
+          await call.close();
+        }
+      });
+
   test("a hang-up while the child waits on a credential refresh sends nothing", async () => {
     const call = await quietPrepCall({ expiring: true });
     const refreshing = Promise.withResolvers<void>();
