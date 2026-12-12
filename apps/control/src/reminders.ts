@@ -976,6 +976,34 @@ export class ReminderStore {
   }
 
   /**
+   * Moves an active one-off reminder that has not fired to `dueAt`, only if it is still exactly as
+   * a card showed it: the same revision, the same next slot, and that slot still ahead. Its ID,
+   * title, zone, request ID and history stay; the original due time moves too, so pausing and
+   * enabling it later keeps the new time. Runs inside the caller's approval transaction.
+   */
+  rescheduleBound(
+    id: string,
+    bound: { revision: number; nextDueAt: number },
+    dueAt: number,
+    now: number,
+  ): "moved" | "elapsed" | "stale" | "absent" {
+    if (!this.#database.inTransaction)
+      throw new Error("A bound reschedule requires its approval transaction");
+    if (!Number.isSafeInteger(dueAt) || dueAt === bound.nextDueAt)
+      throw new Error("The approved time is not a different exact instant");
+    if (dueAt <= now) return "elapsed";
+    const moved = this.#database
+      .query(
+        `UPDATE routines SET run_at = ?, next_due_at = ?, revision = revision + 1
+          WHERE routine_id = ? AND kind = 'once' AND action IS NULL AND paused_at IS NULL
+            AND revision = ? AND next_due_at = ? AND next_due_at > ?`,
+      )
+      .run(dueAt, dueAt, id, bound.revision, bound.nextDueAt, now).changes;
+    if (moved) return "moved";
+    return live(this.#routine(id)) ? "stale" : "absent";
+  }
+
+  /**
    * Edits an active or paused reminder at `revision`. Only a new cron or time zone, or enabling,
    * moves its next due time; run history and a due time the clock advanced concurrently are never
    * overwritten. Pausing clears the next due time; enabling a recurring reminder resumes from its
