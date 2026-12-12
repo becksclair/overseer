@@ -1241,8 +1241,17 @@ class BrainOperator implements OperatorContract {
           this.#excluded = true;
         // Pi awaits this listener before any tool starts. Throw outside the storage catch so
         // the recorded response survives and Pi ends the run without executing a partial batch.
-        if (final) this.#deps.budget?.response(message);
-        if (message.role !== "assistant" || !final || !text) return;
+        if (!final) return;
+        this.#deps.budget?.response(message);
+        // A child needs a complete answer. Even a normal stop can carry a tool call,
+        // which would make Pi send the excerpt again with an unknown-tool result.
+        if (
+          this.#deps.toolless &&
+          (message.stopReason !== "stop" ||
+            message.content.some((block) => block.type === "toolCall"))
+        )
+          throw new Error("Expected a complete answer without tools");
+        if (!text) return;
         this.#sawText = true;
         const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
         this.#emit({ kind: "assistant-text", ...this.#ids(), messageID, text, finalized: true });

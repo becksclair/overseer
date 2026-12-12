@@ -1826,6 +1826,16 @@ describe("ephemeral children", () => {
     expect(fixture.requests[1]!.userTexts).toEqual(["second"]);
   });
 
+  test("a tool-only answer to a child fails without a follow-up request", async () => {
+    const { fixture, manager } = await setup();
+    const child = await manager.createEphemeral("child", MODEL, CHILD_PROMPT);
+    const events = await subscribe(child);
+    await child.dispatch({ kind: "prompt", text: "call:lookup {}", commandId: "c1" });
+    const seen = await untilTerminal(events);
+    expect(fixture.requests).toHaveLength(1);
+    expect(seen.map((event) => event.kind)).toEqual(["failed"]);
+  });
+
   test("closing the manager aborts a running child and releases it", async () => {
     const { fixture, manager } = await setup();
     fixture.pace(200);
