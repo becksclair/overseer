@@ -13,6 +13,8 @@ type Item = Record<string, unknown>;
 
 export type FixtureRequest = {
   lastUserText: string;
+  /** The device context follows the user's own text in a separate block. */
+  deviceContext: string;
   inputItems: number;
   userTexts: string[];
   /** Pi's per-session key, as sent on the wire. */
@@ -85,6 +87,7 @@ export function startCodexSseFixture() {
       const lastUserText = lastUser(input);
       requests.push({
         lastUserText,
+        deviceContext: lastUser(input, 1),
         inputItems: input.length,
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
         promptCacheKey: body.prompt_cache_key,
@@ -204,13 +207,13 @@ export function startCodexSseFixture() {
   };
 }
 
-function lastUser(input: Item[]): string {
+function lastUser(input: Item[], block = 0): string {
   const user = input.findLast((item) => item.role === "user");
   const content = user?.content;
-  if (typeof content === "string") return content;
+  if (typeof content === "string") return block === 0 ? content : "";
   if (!Array.isArray(content)) return "";
-  const first = content.find((c: Item) => typeof c.text === "string") as Item | undefined;
-  return String(first?.text ?? "");
+  const part: Item | undefined = content.filter((c: Item) => typeof c.text === "string")[block];
+  return String(part?.text ?? "");
 }
 
 function offeredTools(top: Item[], input: Item[]): string[] {

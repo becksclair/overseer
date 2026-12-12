@@ -193,8 +193,25 @@ async function until(read: () => boolean, timeoutMs = 5_000): Promise<void> {
   }
 }
 
-/** An authenticated control connection that resumes `sessionId`, for sending it commands. */
-async function connect(port: number, sessionId: string) {
+function enrollPhone(ledger: Ledger, deviceId: string) {
+  const enrollment = ledger.createAndroidEnrollmentTicket({
+    origin: "https://fixture.invalid",
+    displayName: "Fixture",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(enrollment.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Fixture",
+  });
+}
+
+/** An authenticated control connection for sending commands. */
+async function connect(
+  port: number,
+  sessionId: string,
+  init: Record<string, unknown> = { type: "resume", owner: "desktop" },
+) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`);
   await new Promise<void>((resolve) =>
     socket.addEventListener("open", () => resolve(), { once: true }),
@@ -204,7 +221,7 @@ async function connect(port: number, sessionId: string) {
     const message = JSON.parse(String(data));
     if (message.type === "session") session.resolve(message.connectionEpoch);
   });
-  socket.send(JSON.stringify({ type: "resume", sessionId, provider: "openai", owner: "desktop" }));
+  socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
   const epoch = await session.promise;
   return {
     epoch,
@@ -254,6 +271,34 @@ describe("brain driver", () => {
       expect(t3.created).toEqual([]);
       expect(t3.actions).toEqual([]);
     } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("Brain sees the enrolled phone identity without instructions for absent tools", async () => {
+    const deviceId = crypto.randomUUID();
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "device", deviceId }));
+    const ledger = openLedger("brain");
+    enrollPhone(ledger, deviceId);
+    const { runtime } = await start(ledger);
+    const control = await connect(runtime.port!, "phone", {
+      type: "start",
+      owner: "android",
+      phoneActions: 1,
+      intentActions: 1,
+    });
+    try {
+      control.send({ ...task("phone", control.epoch, "c1", "Ready?"), source: "android" });
+      await until(() => outcomes(ledger, "phone").length === 1);
+      const request = fixture.requests[0]!;
+      expect(request.tools).not.toContain("find_android_intents");
+      expect(request.tools).not.toContain("find_nearby_place");
+      expect(request.deviceContext).toBe(
+        "Device context: Overseer conversation device: Android phone.",
+      );
+    } finally {
+      control.close();
       await runtime.close();
       ledger.close();
     }
@@ -401,18 +446,7 @@ describe("brain driver", () => {
         scenario === "absent" ? undefined : read,
       );
       const ledger = openLedger("brain");
-      if (owner === "android") {
-        const enrollment = ledger.createAndroidEnrollmentTicket({
-          origin: "https://fixture.invalid",
-          displayName: "Fixture",
-        });
-        ledger.enrollAndroidDevice({
-          ticket: JSON.parse(enrollment.payload).ticket,
-          deviceId,
-          credential: "a".repeat(43),
-          displayName: "Fixture",
-        });
-      }
+      if (owner === "android") enrollPhone(ledger, deviceId);
       const { runtime, t3 } = await start(ledger);
       const Socket = WebSocket as unknown as new (
         url: string,
@@ -875,6 +909,9 @@ describe("brain driver", () => {
       await until(() => outcomes(ledger, "voice-1").length === 1);
       expect(ledger.operatorBinding("voice-1")?.agent).toBe("brain");
       expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests[0]!.deviceContext).toBe(
+        "Device context: Overseer has no current conversation device.",
+      );
       expect(t3.created).toEqual([]);
 
       // Reset creates the next generation under the selector in force: T3.
@@ -1448,7 +1485,12 @@ describe("brain driver", () => {
     try {
       await until(() => outcomes(ledger, "voice-t3").length === 1);
       expect(outcomes(ledger, "voice-t3")[0]).toMatchObject({ type: "TaskCompleted" });
-      expect(t3.actions).toMatchObject([{ kind: "prompt" }]);
+      expect(t3.actions).toMatchObject([
+        {
+          kind: "prompt",
+          deviceContext: expect.stringContaining("A device action needs a connected owner."),
+        },
+      ]);
       expect(fixture.requests).toHaveLength(0);
     } finally {
       await runtime.close();

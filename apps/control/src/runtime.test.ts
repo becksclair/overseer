@@ -6100,6 +6100,42 @@ class UnknownSteerOperator extends HeldSendOperator {
 }
 
 describe("sending work back to the operator", () => {
+  test("Brain recomputes device identity on steer and retry after handoff", async () => {
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const { runtime, voiceCall, session, close } = await voiceTask(operator, { ledger });
+    try {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "add",
+        name: "steer_operator",
+        instruction: "Also count tests",
+      });
+      expect(operator.actions[1]).toMatchObject({
+        delivery: "steer",
+        deviceContext: "Overseer conversation device: desktop computer.",
+      });
+      runtime.appendEvent(voiceCall.voiceSessionId, session.connectionEpoch, {
+        type: "SessionOwnerChanged",
+        source: "system",
+        ingestionPolicy: "eligible",
+        eventId: crypto.randomUUID(),
+        payload: { owner: "operator" },
+      });
+      operatorFail(operator, "failed");
+      await until(() => operator.actions.length === 3);
+      expect(operator.actions[2]).toMatchObject({
+        delivery: "queue",
+        deviceContext: "Overseer has no current conversation device.",
+      });
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, types, close } = await voiceTask(operator);
@@ -8332,6 +8368,13 @@ test("get_call_weather reads a measurement arriving after the typed Brain reques
     await until(() => fixture.requests.length === 2);
     const [first, second] = fixture.requests;
     expect(first!.tools).toContain("get_call_weather");
+    expect(first!.deviceContext.split("\n")[0]).toBe(
+      "Device context: Overseer conversation device: Mac (macOS).",
+    );
+    expect(first!.deviceContext).toContain("Test Borough");
+    expect(call.gateway.created[0]!.persona.effectiveLiveInstructions).toContain(
+      "find_nearby_place",
+    );
     expect(first!.userTexts.join(" ")).not.toContain(call.sample.brief);
     const nonce = /untrusted_data_([0-9a-f]{32})/.exec(first!.instructions.join("\n"))?.[1];
     expect(nonce).toBeDefined();
