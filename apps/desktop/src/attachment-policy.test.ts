@@ -4,7 +4,11 @@ import {
   MAX_ATTACHMENT_FILES,
   MAX_ATTACHMENT_TOTAL_BYTES,
 } from "@overseer/protocol";
-import { attachmentSelectionError } from "./attachment-policy.ts";
+import {
+  attachmentSelectionError,
+  attachmentUploadHeaders,
+  composerSendBlock,
+} from "./attachment-policy.ts";
 
 describe("desktop attachment selection", () => {
   test("accepts the boundary limits", () => {
@@ -45,5 +49,39 @@ describe("desktop attachment selection", () => {
         sizeBytes: MAX_ATTACHMENT_TOTAL_BYTES,
       }),
     ).toContain("20 MiB");
+  });
+});
+
+describe("desktop attachment upload headers", () => {
+  test.each(["まとめ.md", "🌤.txt", "café.txt", "100% done & more.txt", "plain.md"])(
+    "carries %s through the encoded filename header",
+    (filename) => {
+      const headers = new Headers(
+        attachmentUploadHeaders({ clientId: "desktop:1", connectionEpoch: 3, filename }),
+      );
+      expect(decodeURIComponent(headers.get("x-filename-encoded")!)).toBe(filename);
+      expect(headers.has("x-filename")).toBe(false);
+      expect(headers.get("x-client-id")).toBe("desktop:1");
+      expect(headers.get("x-connection-epoch")).toBe("3");
+      expect(headers.get("content-type")).toBe("application/octet-stream");
+    },
+  );
+});
+
+describe("desktop composer send block", () => {
+  const ready = { state: "ready" as const, attachment: { id: "a" } };
+
+  test("allows a text-only draft and one whose files are all ready", () => {
+    expect(composerSendBlock([])).toBeUndefined();
+    expect(composerSendBlock([ready, ready])).toBeUndefined();
+  });
+
+  test("blocks while a file is still uploading", () => {
+    expect(composerSendBlock([ready, { state: "uploading" }])).toContain("uploading");
+  });
+
+  test("blocks a failed or stale file instead of sending without it", () => {
+    for (const item of [{ state: "failed" as const }, { state: "ready" as const }])
+      expect(composerSendBlock([ready, item])).toContain("Remove");
   });
 });

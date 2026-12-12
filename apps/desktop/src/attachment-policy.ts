@@ -19,3 +19,32 @@ export function attachmentSelectionError(
     return "Attachments may total at most 20 MiB";
   return undefined;
 }
+
+/**
+ * Header values must be Latin-1, so a filename such as まとめ.md would make the request throw.
+ * The daemon decodes X-Filename-Encoded, the same header Android sends.
+ */
+export function attachmentUploadHeaders(upload: {
+  clientId: string;
+  connectionEpoch: number;
+  filename: string;
+}): Record<string, string> {
+  return {
+    "Content-Type": "application/octet-stream",
+    "X-Client-Id": upload.clientId,
+    "X-Connection-Epoch": String(upload.connectionEpoch),
+    "X-Filename-Encoded": encodeURIComponent(upload.filename),
+  };
+}
+
+/** Why the composer can't send yet; a draft never goes out without a file it shows. */
+export function composerSendBlock(
+  items: Iterable<{ state: "uploading" | "ready" | "failed"; attachment?: unknown }>,
+): string | undefined {
+  let uploading = false;
+  for (const item of items) {
+    if (item.state === "uploading") uploading = true;
+    else if (!item.attachment) return "Remove the failed attachment to send, or add it again";
+  }
+  return uploading ? "Wait for attachments to finish uploading" : undefined;
+}

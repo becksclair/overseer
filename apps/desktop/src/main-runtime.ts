@@ -59,7 +59,7 @@ import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./own
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
-import { attachmentSelectionError } from "./attachment-policy.ts";
+import { attachmentSelectionError, attachmentUploadHeaders } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
   type DesktopControlRoute,
@@ -1419,12 +1419,11 @@ ipcMain.handle("attachments-pick", async (event, request) => {
         `/v1/sessions/${encodeURIComponent(identity.sessionId)}/attachments`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Client-Id": record.clientId,
-            "X-Connection-Epoch": String(identity.connectionEpoch),
-            "X-Filename": filename,
-          },
+          headers: attachmentUploadHeaders({
+            clientId: record.clientId,
+            connectionEpoch: identity.connectionEpoch,
+            filename,
+          }),
           body: createReadStream(filePath),
           duplex: "half",
         },
