@@ -9,6 +9,7 @@ import {
   attachmentUploadHeaders,
   composerAttachmentIds,
   composerSendBlock,
+  uploadedAttachment,
 } from "./attachment-policy.ts";
 
 describe("desktop attachment selection", () => {
@@ -82,7 +83,11 @@ describe("desktop composer send block", () => {
   });
 
   test("blocks a failed or stale file instead of sending without it", () => {
-    for (const item of [{ state: "failed" as const }, { state: "ready" as const }]) {
+    for (const item of [
+      { state: "failed" as const },
+      { state: "failed" as const, attachment: { id: "stale" } },
+      { state: "ready" as const },
+    ]) {
       expect(composerSendBlock([ready, item])).toContain("Remove");
       expect(composerAttachmentIds([ready, item])).toBeUndefined();
     }
@@ -97,5 +102,29 @@ describe("desktop composer send block", () => {
         { state: "ready", attachment: { id: "a" } },
       ]),
     ).toEqual(["b", "a"]);
+  });
+});
+
+describe("desktop upload response", () => {
+  const attachment = {
+    id: "a",
+    filename: "まとめ.md",
+    mime: "text/plain" as const,
+    sizeBytes: 1,
+    sha256: "0".repeat(64),
+  };
+
+  test("reads the attachment the daemon returned", () => {
+    expect(uploadedAttachment({ attachment })).toEqual(attachment);
+  });
+
+  test("never reads a response without a usable ID as ready", () => {
+    for (const body of [
+      undefined,
+      {},
+      { attachment: { ...attachment, id: "" } },
+      { attachment: { ...attachment, id: undefined } },
+    ])
+      expect(() => uploadedAttachment(body)).toThrow("no usable attachment");
   });
 });

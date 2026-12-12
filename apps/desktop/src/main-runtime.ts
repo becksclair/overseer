@@ -59,7 +59,11 @@ import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./own
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
-import { attachmentSelectionError, attachmentUploadHeaders } from "./attachment-policy.ts";
+import {
+  attachmentSelectionError,
+  attachmentUploadHeaders,
+  uploadedAttachment,
+} from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
   type DesktopControlRoute,
@@ -1429,8 +1433,7 @@ ipcMain.handle("attachments-pick", async (event, request) => {
         },
       );
       if (!response.available) throw new Error(response.reason);
-      const attachment = (response.body as { attachment?: unknown } | undefined)?.attachment;
-      publish({ state: "ready", attachment });
+      publish({ state: "ready", attachment: uploadedAttachment(response.body) });
     } catch (error) {
       publish({
         state: "failed",

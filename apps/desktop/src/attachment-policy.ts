@@ -1,4 +1,6 @@
 import {
+  attachmentMetadataSchema,
+  type AttachmentMetadata,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_FILES,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -37,6 +39,15 @@ export function attachmentUploadHeaders(upload: {
   };
 }
 
+/** The attachment an upload response carries; anything without a usable ID is a failed upload. */
+export function uploadedAttachment(body: unknown): AttachmentMetadata {
+  const parsed = attachmentMetadataSchema.safeParse(
+    (body as { attachment?: unknown } | undefined)?.attachment,
+  );
+  if (!parsed.success) throw new Error("The daemon returned no usable attachment");
+  return parsed.data;
+}
+
 type ComposerFile = { state: "uploading" | "ready" | "failed"; attachment?: { id: string } };
 
 /** Why the composer can't send yet; a draft never goes out without a file it shows. */
@@ -44,7 +55,7 @@ export function composerSendBlock(items: Iterable<ComposerFile>): string | undef
   let uploading = false;
   for (const item of items) {
     if (item.state === "uploading") uploading = true;
-    else if (!item.attachment)
+    else if (item.state !== "ready" || !item.attachment)
       return "Remove failed attachments to send. Add them again if you still need them.";
   }
   return uploading ? "Wait for attachments to finish uploading" : undefined;
