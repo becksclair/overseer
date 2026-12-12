@@ -17,7 +17,7 @@ import {
   type VoiceBubblePresentation,
 } from "./voice-bubble-presentation.ts";
 import { permitsDevelopmentNavigation } from "./development-renderer-url.ts";
-import { showDesktopWindow } from "./desktop-window-lifecycle.ts";
+import { installBubbleFocusSync, showDesktopWindow } from "./desktop-window-lifecycle.ts";
 
 export interface BubbleSnapshotState {
   active: boolean;
@@ -193,24 +193,10 @@ export function installVoiceBubble(options: {
   // Clicking the Dock icon reopens a window that was closed to the menu bar.
   app.on("activate", () => showDesktopWindow(desktopWindow));
 
-  let blurTimer: ReturnType<typeof setTimeout> | undefined;
-  const syncFocus = (focused: boolean) => {
-    if (blurTimer) clearTimeout(blurTimer);
-    blurTimer = undefined;
+  installBubbleFocusSync(desktopWindow, bubbleWindow, (focused) => {
     host.setMainWindowFocused(focused);
     sendPresentation();
-  };
-  const scheduleBlur = () => {
-    if (blurTimer) clearTimeout(blurTimer);
-    blurTimer = setTimeout(() => {
-      blurTimer = undefined;
-      if (!desktopWindow.isFocused()) syncFocus(false);
-    }, 150);
-  };
-  desktopWindow.on("focus", () => syncFocus(true));
-  desktopWindow.on("show", () => syncFocus(desktopWindow.isFocused()));
-  desktopWindow.on("blur", scheduleBlur);
-  desktopWindow.on("hide", scheduleBlur);
+  });
 
   ipcMain.handle("voice-bubble-enter", async (event, epoch) => {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
