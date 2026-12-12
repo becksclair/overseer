@@ -2,8 +2,13 @@ import { afterAll, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
+import { dirname, join } from "node:path";
+import {
+  fixtureCredentials,
+  ROTATED_REFRESH,
+  ROTATED_TOKEN,
+  startCodexSseFixture,
+} from "./testing/codex-sse-fixture.ts";
 import {
   fixtureOllamaCredentials,
   startCompletionsFixture,
@@ -24,7 +29,7 @@ const work = await mkdtemp(join(tmpdir(), "brain-compiled-"));
 afterAll(() => rm(work, { recursive: true, force: true }));
 
 test(
-  "the compiled brain runs a turn, a steer and an abort, then exits on its own",
+  "the compiled brain refreshes an expired credential once, runs a turn, a steer and an abort on it, then exits",
   async () => {
     const binary = join(work, "brain-smoke");
     const compiled = Bun.spawnSync([
@@ -37,6 +42,7 @@ test(
     expect(compiled.stderr.toString()).not.toContain("error:");
     expect(compiled.exitCode).toBe(0);
 
+    const credentials = await fixtureCredentials(true, { expired: true });
     const fixture = startCodexSseFixture();
     // Paced so the steer lands while a run is streaming; the abort's answer waits for it.
     fixture.pace(20);
@@ -48,7 +54,8 @@ test(
           PATH: "/usr/bin:/bin",
           HOME: work,
           BRAIN_BASE_URL: fixture.baseUrl,
-          BRAIN_CREDENTIALS: await fixtureCredentials(),
+          BRAIN_TOKEN_URL: fixture.tokenUrl,
+          BRAIN_CREDENTIALS: credentials,
         },
       });
       let stdout = "";
@@ -84,8 +91,26 @@ test(
         await Bun.sleep(10);
       expect(fixture.cancelled).toBe(1);
       expect(exitedAt! - settledAt!).toBeLessThan(EXIT_DEADLINE_MS);
+
+      // One refresh with the stored refresh token, before any model call, and nothing else left
+      // the machine. Every later turn reused the rotated token instead of refreshing again.
+      expect(result.outbound).toEqual([]);
+      expect(fixture.refreshes).toEqual([
+        { grantType: "refresh_token", refreshToken: "fixture-refresh" },
+      ]);
+      expect(fixture.requests.length).toBeGreaterThanOrEqual(3);
+      for (const request of fixture.requests)
+        expect(request.authorization).toBe(`Bearer ${ROTATED_TOKEN}`);
+      const stored = JSON.parse(await Bun.file(credentials).text())["openai-codex"];
+      expect(stored).toMatchObject({
+        type: "oauth",
+        access: ROTATED_TOKEN,
+        refresh: ROTATED_REFRESH,
+      });
+      expect(stored.expires).toBeGreaterThan(Date.now());
     } finally {
       fixture.stop();
+      await rm(dirname(credentials), { recursive: true, force: true });
     }
   },
   { timeout: 60_000 },
@@ -129,6 +154,7 @@ test(
           .slice(7),
       );
     };
+    const credentials = await fixtureOllamaCredentials();
     try {
       // An ambient key is never used: without its own file the child is refused unsent.
       expect(await runBinary({ OLLAMA_API_KEY: "ambient", OLLAMA_EFFORT: "low" })).toEqual({
@@ -138,7 +164,6 @@ test(
       });
       expect(fixture.requests).toHaveLength(0);
 
-      const credentials = await fixtureOllamaCredentials();
       for (const effort of ["low", "high"]) {
         expect(await runBinary({ OLLAMA_CREDENTIALS: credentials, OLLAMA_EFFORT: effort })).toEqual(
           {
@@ -158,6 +183,7 @@ test(
       expect(fixture.requests).toHaveLength(2);
     } finally {
       fixture.stop();
+      await rm(dirname(credentials), { recursive: true, force: true });
     }
   },
   { timeout: 60_000 },
