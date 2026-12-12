@@ -166,6 +166,24 @@ describe("operator drivers", () => {
     expect(drivers.availability()).toEqual({ status: "available" });
   });
 
+  test("a generation only probes its pinned driver, even when the other answers", async () => {
+    const down = fakeT3({
+      probe: () => Promise.reject(new OperatorUnavailableError("unreachable")),
+    });
+    const drivers = new OperatorDrivers(down.manager, await brain(), pinned);
+    try {
+      await expect(drivers.probeGeneration("voice-1", 1)).rejects.toMatchObject({
+        reason: "unreachable",
+      });
+      await drivers.probeGeneration("voice-1", 2);
+      await expect(drivers.probeGeneration("voice-2", 2)).rejects.toMatchObject({
+        reason: "unreachable",
+      });
+    } finally {
+      await drivers.close();
+    }
+  });
+
   test("the brain must use the reserved project", async () => {
     const credentialsFile = await fixtureCredentials();
     const other = new BrainOperatorManager({ credentialsFile, systemPrompt: "" });

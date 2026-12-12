@@ -297,6 +297,13 @@ export class OperatorDrivers implements OperatorManagerContract {
     return brain.status === "available" ? brain : t3;
   }
 
+  /** A held request can only run on the driver that would create its thread. */
+  async probeGeneration(voiceSessionId: string, threadGeneration: number): Promise<void> {
+    if (this.#generationDriver(voiceSessionId, threadGeneration) === "brain")
+      return this.#brain.probe();
+    await this.#t3.probe?.();
+  }
+
   async probe(): Promise<void> {
     try {
       await this.#t3.probe?.();

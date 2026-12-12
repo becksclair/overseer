@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11503,6 +11504,277 @@ const hangUp = (port: number | undefined, connectionEpoch: number) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sessionId: "voice-1", connectionEpoch }),
   });
+
+/** A voice request whose pinned driver is offline. Brain traffic stays on loopback. */
+async function offlineDriverCall(driver: "brain" | "t3") {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = driver;
+  const fixture = startCodexSseFixture();
+  const credentials = await fixtureCredentials(driver === "t3");
+  const brain = brainFromEnvironment(
+    { OVERSEER_BRAIN_CREDENTIALS: credentials, OVERSEER_BRAIN_BASE_URL: fixture.baseUrl },
+    ledger.brainTranscripts.transcripts,
+  );
+  const operator = new SwitchableOperator();
+  const t3 = new SwitchableManager(operator);
+  const voice = await offlineVoiceCall({
+    ledger,
+    operator,
+    recoveryRetryMs: driver === "t3" ? 60_000 : 10,
+    operators: new OperatorDrivers(t3, brain, (id, generation) =>
+      ledger.operatorGenerationDriver(id, generation),
+    ),
+  });
+  const close = async () => {
+    await voice.close();
+    fixture.stop();
+    ledger.close();
+  };
+  return { ledger, fixture, credentials, brain, t3, voice, close };
+}
+
+async function advanceQueueClock(ms: number) {
+  jest.advanceTimersByTime(ms);
+  // Let asynchronous probe and dispatch continuations schedule their next timer.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+describe("queued ledger contention", () => {
+  let cleanup: (() => Promise<void>) | undefined;
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    await cleanup?.();
+  });
+
+  async function heldCall() {
+    const path = runtimeDatabasePath();
+    const errors: unknown[] = [];
+    const voice = await offlineVoiceCall({
+      ledgerPath: path,
+      recoveryRetryMs: 10_000,
+      onError: (error) => errors.push(error),
+    });
+    const ledger = voice.runtime.ledger;
+    const lock = new Database(path);
+    const close = async () => {
+      cleanup = undefined;
+      lock.close();
+      await voice.close();
+    };
+    cleanup = close;
+    ledger.database.exec("PRAGMA busy_timeout = 0");
+    await voice.askWhileDown("ask", "First request");
+    // Flush the refused request's zero-delay idle wakes before controlling the clock.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    jest.useFakeTimers();
+    await voice.answer("yes", "queue_operator_task");
+    voice.operator.available = true;
+    const claim = spyOn(ledger, "claimTaskDispatch");
+    return { voice, ledger, lock, claim, errors, close };
+  }
+
+  test.each(["initial read", "post-probe read", "claim"])(
+    "a busy %s backs off to 30 seconds, then sends once when the lock clears",
+    async (stage) => {
+      const { voice, lock, claim, errors } = await heldCall();
+      const probe = spyOn(voice.manager, "probe");
+      if (stage === "post-probe read") {
+        probe.mockImplementationOnce(async () => {
+          lock.exec("BEGIN EXCLUSIVE");
+        });
+      } else lock.exec(stage === "claim" ? "BEGIN IMMEDIATE" : "BEGIN EXCLUSIVE");
+      await advanceQueueClock(0);
+      expect(probe).toHaveBeenCalledTimes(stage === "initial read" ? 0 : 1);
+      for (const [attempt, delay] of [10_000, 20_000, 30_000, 30_000].entries()) {
+        await advanceQueueClock(delay - 1);
+        expect(errors).toHaveLength(attempt + 1);
+        expect(errors[attempt]).toMatchObject({ code: "SQLITE_BUSY" });
+        expect(claim).toHaveBeenCalledTimes(stage === "claim" ? attempt + 1 : 0);
+        expect(voice.prompts()).toEqual([]);
+        if (attempt === 3) lock.exec("ROLLBACK");
+        await advanceQueueClock(1);
+      }
+      await advanceQueueClock(60_000);
+      expect(voice.dispatches()[1]?.state).toBe("active");
+      expect(voice.prompts()).toEqual(["First request"]);
+      expect(errors).toHaveLength(4);
+    },
+  );
+
+  test("cancelling while a claim backs off releases the next request immediately", async () => {
+    const { voice, ledger, lock, claim, errors } = await heldCall();
+    const epoch = ledger.startSessionConnection("voice-2", "openai", "desktop");
+    ledger.commitCommand(
+      taskCommand("voice-2", epoch, "second"),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { queued: true },
+    );
+    lock.exec("BEGIN IMMEDIATE");
+    await advanceQueueClock(0);
+    expect(errors[0]).toMatchObject({ code: "SQLITE_BUSY" });
+    lock.exec("ROLLBACK");
+    await voice.call("stop", "cancel_operator_task");
+    await advanceQueueClock(0);
+    expect(voice.prompts()).toEqual(["Report readiness"]);
+    await advanceQueueClock(60_000);
+    expect(claim.mock.calls).toEqual([[voice.dispatches()[1]!.command_id], ["second"]]);
+    expect(voice.dispatches().map(({ state }) => state)).toEqual(["failed", "cancelled", "active"]);
+  });
+
+  test("shutdown cancels a busy claim retry", async () => {
+    const { voice, lock, claim, errors, close } = await heldCall();
+    lock.exec("BEGIN IMMEDIATE");
+    await advanceQueueClock(0);
+    lock.exec("ROLLBACK");
+    await close();
+    await advanceQueueClock(60_000);
+    expect(errors).toMatchObject([{ code: "SQLITE_BUSY" }]);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(voice.prompts()).toEqual([]);
+  });
+
+  test("a constraint rejects the claim once without a retry", async () => {
+    const { voice, ledger, claim, errors } = await heldCall();
+    ledger.database.exec(`
+      CREATE TRIGGER reject_claim BEFORE UPDATE OF state ON task_dispatches
+      WHEN OLD.state = 'queued' AND NEW.state = 'dispatching'
+      BEGIN SELECT RAISE(ABORT, 'claim refused'); END
+    `);
+    await advanceQueueClock(0);
+    ledger.database.exec("DROP TRIGGER reject_claim");
+    await advanceQueueClock(60_000);
+    expect(errors).toMatchObject([{ message: "claim refused" }]);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(voice.prompts()).toEqual([]);
+  });
+});
+
+describe("queued driver probes", () => {
+  test("a bound Brain request recovers without waiting on T3", async () => {
+    const { ledger, fixture, credentials, brain, t3, voice, close } =
+      await offlineDriverCall("brain");
+    const stalled = Promise.withResolvers<void>();
+    const t3Probe = spyOn(t3, "probe").mockReturnValue(stalled.promise);
+    const brainProbe = spyOn(brain.manager, "probe");
+    try {
+      await voice.askWhileDown("ask", "Report readiness");
+      expect(ledger.operatorBinding("voice-1")?.agent).toBe("brain");
+      expect(voice.output("ask")).toEqual({ status: "unavailable" });
+      await voice.answer("yes", "queue_operator_task");
+      expect(voice.output("yes")).toEqual({ status: "queued" });
+      await until(() => brainProbe.mock.calls.length > 0 || t3Probe.mock.calls.length > 0);
+      expect(t3Probe).not.toHaveBeenCalled();
+      await expect(brainProbe.mock.results[0]!.value).rejects.toMatchObject({
+        reason: "credential-missing",
+      });
+      expect(fixture.requests).toHaveLength(0);
+      await Bun.write(credentials, Bun.file(await fixtureCredentials()));
+      await until(() => voice.dispatches()[1]?.state === "completed");
+      expect(fixture.requests).toHaveLength(1);
+      expect(t3Probe).not.toHaveBeenCalled();
+    } finally {
+      stalled.resolve();
+      await close();
+    }
+  });
+
+  test.each(["after the next probe starts", "before the next wake", "during backoff"])(
+    "cancelling the T3 head requires a fresh Brain probe even if T3 answers %s",
+    async (timing) => {
+      const { ledger, fixture, brain, t3, voice, close } = await offlineDriverCall("t3");
+      const first = Promise.withResolvers<void>();
+      const second = Promise.withResolvers<void>();
+      const t3Probe = spyOn(t3, "probe");
+      if (timing !== "during backoff") t3Probe.mockReturnValue(first.promise);
+      const brainProbe = spyOn(brain.manager, "probe").mockReturnValue(second.promise);
+      const claim = spyOn(ledger, "claimTaskDispatch");
+      try {
+        await voice.askWhileDown("ask", "Report readiness");
+        claim.mockClear();
+        await voice.answer("yes", "queue_operator_task");
+        ledger.operatorDriver = "brain";
+        const epoch = ledger.startSessionConnection("voice-2", "openai", "desktop");
+        ledger.commitCommand(
+          taskCommand("voice-2", epoch, "second"),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { queued: true },
+        );
+        await until(() => t3Probe.mock.calls.length > 0);
+        expect(brainProbe).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+        await voice.call("stop", "cancel_operator_task");
+        // A late answer may arrive either side of the zero-delay cancellation wake.
+        if (timing === "before the next wake") first.resolve();
+        await until(() => brainProbe.mock.calls.length > 0);
+        first.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(t3Probe).toHaveBeenCalledTimes(1);
+        expect(brainProbe).toHaveBeenCalledTimes(1);
+        expect(claim).not.toHaveBeenCalled();
+        expect(voice.dispatches().map(({ state }) => state)).toEqual([
+          "failed",
+          "cancelled",
+          "queued",
+        ]);
+        second.resolve();
+        await until(() => ledger.taskDispatchForCommand("second")?.state === "completed");
+        expect(claim.mock.calls).toEqual([["second"]]);
+        expect(fixture.requests).toHaveLength(1);
+        expect(voice.operator.actions).toEqual([]);
+      } finally {
+        first.resolve();
+        second.resolve();
+        await close();
+      }
+    },
+  );
+
+  test("the same head backs off across failed probe, create and send, then stops on ambiguity", async () => {
+    const voice = await offlineVoiceCall({ recoveryRetryMs: 100 });
+    try {
+      await voice.askWhileDown("ask", "Report readiness");
+      jest.useFakeTimers();
+      await voice.answer("yes", "queue_operator_task");
+      const { operator, manager } = voice;
+      await advanceQueueClock(0);
+      expect(manager.probes).toBe(1);
+      operator.available = true;
+      spyOn(manager, "create").mockRejectedValueOnce(new OperatorUnavailableError("unreachable"));
+      const send = spyOn(operator, "dispatch")
+        .mockImplementationOnce(async ({ commandId }) => unreachable(commandId))
+        .mockImplementation(async ({ commandId }) => ({
+          kind: "indeterminate",
+          commandId,
+          reason: "no receipt",
+        }));
+      for (const [before, delay] of [
+        [1, 100],
+        [2, 200],
+        [3, 400],
+      ] as const) {
+        await advanceQueueClock(delay - 1);
+        expect(manager.probes).toBe(before);
+        expect(voice.dispatches()[1]?.state).toBe("queued");
+        await advanceQueueClock(1);
+        expect(manager.probes).toBe(before + 1);
+      }
+      await advanceQueueClock(60_000);
+      expect(voice.dispatches()[1]?.state).toBe("indeterminate");
+      expect(manager.probes).toBe(4);
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+      await voice.close();
+    }
+  });
+});
 
 describe("queueing work while T3 is down", () => {
   test("a request while T3 is down is offered to be held, and nothing is stored to send", async () => {
