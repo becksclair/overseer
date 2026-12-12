@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startCodexMock } from "./codex-ws-mock.ts";
 import { check } from "./harness.ts";
+import { sessionAssertions } from "./transport-assertions.ts";
 
 const COMPILE_FLAGS = [
   "--no-env-file",
@@ -121,13 +122,7 @@ async function liveGate(binary: string, work: string, compileMs: number): GateRe
   }
   const r = run.result ?? {};
   const assertions: Record<string, boolean> = {
-    "multi-turn answers": r.turns?.every((t: any) => t.stopReason === "stop" && t.answered),
-    "connectionsReused >= 1": r.afterReuse?.connectionsReused >= 1,
-    "deltaRequests >= 1": r.afterReuse?.deltaRequests >= 1,
-    "stayed on WebSocket": r.afterReuse?.websocketFailures === 0,
-    "clean abort then follow-up":
-      r.abort?.fired && r.abort.aborted.stopReason === "aborted" && r.abort.followUp.answered,
-    "zero held ref timers after shutdown": r.heldTimersAfterShutdown === 0,
+    ...sessionAssertions(r),
     [`natural exit within ${EXIT_DEADLINE_MS} ms`]:
       run.exitAfterSettledMs !== null && run.status === 0,
   };
@@ -181,9 +176,9 @@ async function deterministicGate(binary: string, work: string, compileMs: number
     "upgrade header value on the wire": Object.values(runs).every(
       (run) => run.betaValues.length === 1 && run.betaValues[0] === EXPECTED_BETA,
     ),
-    "multi-turn answers": r.turns?.every((t: any) => t.stopReason === "stop" && t.answered),
-    "connectionsReused >= 1": r.afterReuse?.connectionsReused >= 1,
-    "deltaRequests >= 1": r.afterReuse?.deltaRequests >= 1,
+    ...sessionAssertions(r),
+    "multi-turn used only WebSocket on the wire": sameList(r.reuseWire, ["websocket"]),
+    "abort sequence used only WebSocket on the wire": sameList(r.abortWire, ["websocket"]),
     "transient blip falls back to SSE and answers":
       r.recovery?.blip.stopReason === "stop" &&
       r.recovery.blip.answered &&
@@ -215,10 +210,6 @@ async function deterministicGate(binary: string, work: string, compileMs: number
       r.close.afterClose.statsLeft === false &&
       r.close.keeperTurn.answered &&
       r.close.keeperReused,
-    "clean abort then follow-up":
-      r.abort?.fired && r.abort.aborted.stopReason === "aborted" && r.abort.followUp.answered,
-    "zero held ref timers after shutdown": r.heldTimersAfterShutdown === 0,
-    "Pi stats dropped on close": r.statsLeftAfterShutdown === 0,
     "no open sockets after shutdown": w.openSocketsAtSettled === 0,
     [`natural exit within ${EXIT_DEADLINE_MS} ms`]: w.exitAfterSettledMs !== null && w.status === 0,
   };

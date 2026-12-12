@@ -222,7 +222,9 @@ async function wrapper() {
   const bystanderAgent = agentFor(bystander.sessionId, bystander);
 
   // Multi-turn reuse with delta continuation.
-  result.turns = [await turn(agent), await turn(agent)];
+  result.reuseWire = await wire(async () => {
+    result.turns = [await turn(agent), await turn(agent)];
+  });
   result.afterReuse = session.counters();
 
   // Transient blip on two sessions: each falls back to SSE and pins itself there.
@@ -300,7 +302,9 @@ async function wrapper() {
 
   await control("slow", { ms: 40 });
   const abortSession = sessions.open("preflight-abort");
-  result.abort = await abortThenFollowUp(abortSession);
+  result.abortWire = await wire(async () => {
+    result.abort = await abortThenFollowUp(abortSession);
+  });
   await control("slow", { ms: 0 });
 
   // Close one idle session directly while another keeps its pooled socket.
@@ -348,9 +352,19 @@ async function abortedTurn(agent: Agent) {
 async function abortThenFollowUp(session: CodexTransportSession) {
   const agent = agentFor(session.sessionId, session);
   const first = await turn(agent);
+  const afterFirst = session.counters();
   const aborted = await abortedTurn(agent);
+  const afterAbort = session.counters();
   const followUp = await turn(agent);
-  return { first, fired: aborted.fired, aborted, followUp, counters: session.counters() };
+  return {
+    first,
+    afterFirst,
+    fired: aborted.fired,
+    aborted,
+    afterAbort,
+    followUp,
+    counters: session.counters(),
+  };
 }
 
 /** Daemon shutdown with an idle pooled socket on each session. */
