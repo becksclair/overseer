@@ -11,13 +11,18 @@
  * OVERSEER_UPDATES_ORIGIN from ~/.overseer/release.env or the environment. On Svartal it selects
  * the dedicated personal release keychain by default.
  *
+ * Before it reports success, it extracts the ZIP it built into a temporary directory and checks the
+ * helper there boots and serves offline (see smoke-offline-startup.ts). If it cannot, the ZIP is
+ * removed and the build fails.
+ *
  * Usage: bun run release:mac [--publishable] [--output dist/mac]
  */
-import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildDesktopArtifacts } from "./build-desktop.ts";
 import { readReleaseConfig } from "./release-config.ts";
+import { smoke } from "./smoke-offline-startup.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const BUNDLE_ID = "com.heliasar.overseer";
@@ -109,6 +114,31 @@ export async function buildBundledDaemon(contents: string): Promise<string> {
     await copyFile(join(projectRoot, source), target);
   }
   return executable;
+}
+
+/**
+ * Extracts `archive` into a fresh temporary directory and runs the offline startup check on the
+ * overseerd inside it, the helper clients will download, with its shipped resources. If the check
+ * fails the archive is removed; the temporary directory is removed either way.
+ */
+export async function verifyArchivedHelper(
+  archive: string,
+  check: (mode: string, command: string[]) => Promise<void> = smoke,
+  extract: (archive: string, into: string) => void = (from, into) =>
+    void run(["ditto", "-x", "-k", from, into], { quiet: true }),
+): Promise<void> {
+  const extracted = await mkdtemp(join(tmpdir(), "overseer-archived-helper-"));
+  try {
+    extract(archive, extracted);
+    await check("archived helper", [join(extracted, "Overseer.app/Contents/Helpers/overseerd")]);
+  } catch (error) {
+    await rm(archive, { force: true });
+    throw new Error(`The archived overseerd failed its startup check; removed ${archive}`, {
+      cause: error,
+    });
+  } finally {
+    await rm(extracted, { recursive: true, force: true });
+  }
 }
 
 export async function buildMacApp(outputRoot: string, publishable = false): Promise<string> {
@@ -217,6 +247,7 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
   const archive = join(outputRoot, `Overseer-${version}-mac-${process.arch}.zip`);
   await rm(archive, { force: true });
   run(["ditto", "-c", "-k", "--keepParent", appRoot, archive]);
+  await verifyArchivedHelper(archive);
   console.log(`Built ${appRoot}\nArchived ${archive}`);
   return appRoot;
 }
