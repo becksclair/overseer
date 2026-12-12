@@ -805,6 +805,8 @@ test.each([
   ["withdrawn", "absent"],
   ["replaced", "present"],
   ["replaced", "absent"],
+  ["redigested", "present"],
+  ["redigested", "absent"],
 ])(
   "recovery leaves an intent %s after it was listed to its own writer, with the old skill %s",
   async (change, old) => {
@@ -823,20 +825,25 @@ test.each([
       listed,
     );
     const recovering = nextEvidence(db, "local");
-    const replacement = sha256(otherSkill("Other."));
+    // Replaced by the same record writing another skill, or the same skill with other bytes.
+    const [skill, replacement] =
+      change === "replaced"
+        ? ["other-skill", sha256(otherSkill("Other."))]
+        : ["retry-playback", sha256(learnedSkill("Retry twice."))];
     db.transaction(() => {
       db.exec("DELETE FROM skill_writes");
-      if (change === "replaced")
-        db.query("INSERT INTO skill_writes VALUES (?, ?, 'other-skill', ?)").run(
+      if (change !== "withdrawn")
+        db.query("INSERT INTO skill_writes VALUES (?, ?, ?, ?)").run(
           ref,
           workspace,
+          skill,
           replacement,
         );
     })();
     expect((await recovering)?.sourceRef).toBe(ref);
     expect(receipts(db)).toEqual({ n: 0 });
-    expect(intents(db)).toEqual(change === "replaced" ? [{ sha256: replacement }] : []);
-    // The next recovery settles the replacement on its own merits: other-skill was never written.
+    expect(intents(db)).toEqual(change === "withdrawn" ? [] : [{ sha256: replacement }]);
+    // The next recovery settles the replacement on its own merits: it was never written.
     expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
     expect(intents(db)).toEqual([]);
     expect(receipts(db)).toEqual({ n: 0 });
@@ -864,7 +871,7 @@ test.each(["before", "after"])(
     // same workspace: identical bytes before A published, different bytes after.
     const proposed = crashed === "after" ? learnedSkill("Retry twice.") : content;
     const write = () =>
-      writeLearnedSkill(db, join(workspace, "."), b, "retry-playback", proposed, current);
+      writeLearnedSkill(db, `${workspace}/.`, b, "retry-playback", proposed, current);
     await expect(write()).rejects.toMatchObject({ code: "busy" });
     expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
     expect((await readSkill(workspace, "retry-playback")).sha256).toBe(
