@@ -184,7 +184,21 @@ T3 Code stays the default operator. `overseerd` can instead run new operator con
 | `OVERSEER_BRAIN_CREDENTIALS` | An owner-only credential file. The brain sends nothing without it; with it missing, expired or invalid, each brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
 | `OVERSEER_BRAIN_MODEL`       | The brain's model (default `gpt-6.1-terra`). The session's reasoning effort carries over.                                                                                                           |
 
-The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet. A per-session driver setting is a planned follow-up.
+The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
+
+**Choosing it in Settings.** Settings > Operator driver offers Environment (whatever `OVERSEER_OPERATOR_DRIVER` says), T3 Code or Brain. The choice is stored in the daemon's database and applies to every session's new generations, like the variable it overrides. An existing session keeps its driver until you Reset it. Brain stays disabled until the daemon has `OVERSEER_BRAIN_CREDENTIALS` set; the daemon reads that setting at startup, so restart Overseer after adding it.
+
+#### Signing the brain in
+
+The brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a Mac install, run this in Terminal:
+
+```sh
+/Applications/Overseer.app/Contents/Helpers/overseerd --brain-sign-in
+```
+
+- **Before anything is sent** it shows what will happen and asks for a yes. It uses Pi's OpenAI Codex sign-in, which is the same OAuth client the Codex CLI uses: signing in adds a separate grant for Overseer and never reads, changes or reuses `~/.codex`. You approve it in your browser with a one-time device code; nothing is pasted back into the terminal. OpenAI's sign-in service receives the device-code request and the token exchange.
+- **A new file only.** The tokens go to `OVERSEER_BRAIN_CREDENTIALS` (from the environment or `~/.overseer/daemon.env`), or `~/.overseer/brain-credentials.json` when that is unset, at mode `0600` in a directory only you can write to. An existing file is refused without being read, so a working sign-in and the daemon refreshing it are never disturbed; to sign in again, choose a new path. A declined, cancelled (Ctrl-C) or failed sign-in stores nothing, and its errors never quote a server response.
+- **Nothing else changes.** It writes no other file or setting. It shows the steps to opt in before asking and again after signing in: make sure `~/.overseer/daemon.env` sets `OVERSEER_BRAIN_CREDENTIALS` to the stored file's path (a variable set only in your shell does not reach the daemon), restart Overseer, then choose Brain under Settings > Operator driver and click **Save driver**. `OVERSEER_OPERATOR_DRIVER=brain` applies only while that setting is Environment. Only new generations use it; Reset a session to move it over.
 
 What the brain offers to memory capture (Hindsight) is narrower than its transcript:
 
