@@ -286,8 +286,10 @@ async function drainingClock(cron: string, afterError?: () => void) {
   };
   const routines = store.routineRunner({ stub: executor });
   const errors: unknown[] = [];
+  const fired: ReminderItem[] = [];
   const drained = jest.fn(() => routines.drain());
   const clock = new ReminderClock(store, {
+    onFired: (items) => fired.push(...items),
     onSettled: drained,
     onError: (error) => {
       errors.push(error);
@@ -311,7 +313,7 @@ async function drainingClock(cron: string, afterError?: () => void) {
       )
       .all()
       .map(({ state }) => state);
-  return { store, clock, starts, errors, drained, heal, executions };
+  return { store, clock, starts, errors, fired, drained, heal, executions };
 }
 
 const flush = async () => {
@@ -418,6 +420,31 @@ describe("reminder clock drain retries", () => {
       expect(starts).toHaveLength(1);
       await flush();
       expect(executions()).toEqual(["completed"]);
+    },
+  );
+  test.each(["succeeds", "fails"])(
+    "an edit that %s after a failed drain keeps an item due sooner than the retry on time",
+    async (edit) => {
+      const { store, clock, starts, fired, heal } = await drainingClock("0 10 * * *");
+      const dueAt = new Date(T0 + HOUR + 200).toISOString();
+      const soon = store.create({ title: "Soon", dueAt }, T0).reminder;
+      clock.start();
+      jest.setSystemTime(T0 + HOUR);
+      const update = () =>
+        clock.update(edit === "succeeds" ? soon.id : "missing", {
+          revision: soon.revision,
+          title: "Renamed",
+        });
+      if (edit === "succeeds") update();
+      else expect(update).toThrow(ReminderNotFoundError);
+      heal();
+      jest.advanceTimersByTime(199);
+      expect(fired).toHaveLength(0);
+      expect(starts).toHaveLength(0);
+      // The retry settles at the item's due time, starting the claimed run with it.
+      jest.advanceTimersByTime(1);
+      expect(fired).toMatchObject([{ reminderId: soon.id, dueAt }]);
+      expect(starts).toHaveLength(1);
     },
   );
 });

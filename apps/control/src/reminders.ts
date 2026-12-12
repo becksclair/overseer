@@ -1443,10 +1443,11 @@ export class ReminderClock {
       reminder = this.#store.update(id, patch, now);
     } catch (error) {
       // A failed edit leaves the timer alone, unless its settle left a claimed run unstarted.
+      // The retry still settles by the next due time that settle just read.
       if (!drained) {
         clearTimeout(this.#timer);
         this.#timer = undefined;
-        this.#arm(SETTLE_RETRY_MS, true);
+        this.#rearm(now, false);
       }
       throw error;
     }
@@ -1548,6 +1549,11 @@ export class ReminderClock {
       this.#arm(SETTLE_RETRY_MS, true);
       return;
     }
+    this.#rearm(now, drained);
+  }
+
+  /** Arms for the next due time or wake check, or sooner to retry a failed drain. */
+  #rearm(now: number, drained: boolean): void {
     const delay =
       this.#nextDueAt === undefined
         ? WAKE_CHECK_MS
