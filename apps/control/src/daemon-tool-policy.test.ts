@@ -9,8 +9,10 @@ import {
   daemonPolicyToolNames,
   type DaemonToolResult,
 } from "./daemon-tool-policy.ts";
+import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
+import { startBoundSession } from "./test-support.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 
@@ -62,6 +64,80 @@ test("the current model read accepts only bounded host metadata and empty argume
     }
   } finally {
     ledger.close();
+  }
+});
+
+test("the session voice read is offered only through its own binding, for an active session", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "session-voice-"));
+  const path = join(directory, "ledger.sqlite");
+  let ledger = new Ledger(path);
+  try {
+    const name = "get_session_voice";
+    expect(daemonPolicyToolNames).toContain(name);
+    for (const trigger of ["user", "read-only"] as const) {
+      const general = new DaemonToolPolicy(ledger).bind(trigger, () => originalScope);
+      expect(general.tools.map((tool) => tool.name)).not.toContain(name);
+      expect(general.invoke(name, {})).toMatchObject({ kind: "denied" });
+    }
+    const call = { toolCallId: "fixture" };
+    const unavailable = { kind: "denied", reason: "Session voice unavailable" };
+    expect(
+      await new DaemonToolPolicy(ledger).bindSessionVoiceRead("absent").invoke(name, {}, call),
+    ).toEqual(unavailable);
+
+    // A session from before persona snapshots keeps the Base voices its migration froze.
+    const epoch = startBoundSession(ledger, "legacy", "gemini", "desktop", {
+      voiceSessionId: "legacy",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "operator-legacy",
+      directory: "/project",
+      agent: "overseer",
+      providerId: "openai",
+      modelId: "gpt-5.6-terra",
+      variant: "low",
+    });
+    ledger.appendEvent("legacy", epoch, {
+      eventId: "legacy-owner-ready",
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "SessionReady",
+      payload: { owner: "desktop", resumed: false },
+    });
+    const legacy = { ...DEFAULT_VOICE_SETTINGS, schema_version: 1 } as Record<string, unknown>;
+    delete legacy.persona_id;
+    ledger.database
+      .query(
+        "UPDATE voice_settings_defaults SET schema_version = 1, settings_json = ? WHERE singleton = 1",
+      )
+      .run(JSON.stringify(legacy));
+    ledger.database.exec("DROP TABLE session_persona_snapshots; PRAGMA user_version = 21");
+    ledger.close();
+    ledger = new Ledger(path);
+    expect(ledger.personaSnapshot("legacy")).toMatchObject({ id: "base", revision: 1 });
+    const read = new DaemonToolPolicy(ledger).bindSessionVoiceRead("legacy");
+    expect(read.tools.map((tool) => tool.name)).toEqual([name]);
+    expect(await read.invoke(name, {}, call)).toEqual({
+      kind: "untrusted",
+      source: "session-voice",
+      data: { provider: "gemini", voice: "Kore" },
+    });
+    for (const args of [{ sessionId: "other" }, { provider: "openai" }, undefined, []])
+      expect(await read.invoke(name, args, call)).toMatchObject({ kind: "denied" });
+    expect(await read.invoke("get_current_model", {}, call)).toMatchObject({ kind: "denied" });
+    for (const snapshot of ['{"voices":"Kore"}', '{"voices":{"gemini":["Kore"]}}', "null"]) {
+      ledger.database
+        .query("UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = ?")
+        .run(snapshot, "legacy");
+      expect(await read.invoke(name, {}, call)).toEqual(unavailable);
+    }
+    ledger.database
+      .query("DELETE FROM session_persona_snapshots WHERE session_id = ?")
+      .run("legacy");
+    expect(await read.invoke(name, {}, call)).toEqual(unavailable);
+  } finally {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 export const PERSONA_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSONA_PROMPT_BYTES = 32 * 1024;
 export const MAX_PERSONA_MANIFEST_BYTES = 16 * 1024;
+/** The bounds a persona manifest places on each voice provider's voice name. */
+export const PERSONA_VOICE_PATTERNS: Readonly<Record<"openai" | "gemini", RegExp>> = Object.freeze({
+  openai: /^[a-z][a-z0-9_-]{0,63}$/,
+  gemini: /^[A-Za-z][A-Za-z0-9_-]{0,63}$/,
+});
 export const RESERVED_PERSONA_DELIMITERS = ["[overseer_context_snapshot"] as const;
 
 export const LIVE_RUNTIME_CONTRACT =
@@ -119,8 +124,8 @@ const parseManifest = (value: unknown): PersonaManifest => {
       /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/,
     ),
     voices: {
-      openai: text(voices.openai, "OpenAI voice", /^[a-z][a-z0-9_-]{0,63}$/),
-      gemini: text(voices.gemini, "Gemini voice", /^[A-Za-z][A-Za-z0-9_-]{0,63}$/),
+      openai: text(voices.openai, "OpenAI voice", PERSONA_VOICE_PATTERNS.openai),
+      gemini: text(voices.gemini, "Gemini voice", PERSONA_VOICE_PATTERNS.gemini),
     },
     prompts: {
       live: text(prompts.live, "live prompt path"),
