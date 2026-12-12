@@ -8,14 +8,17 @@ import type { OperatorModelSelection } from "@overseer/operator-contract";
 import type { TandemPicker } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import { DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
-import { quietPrepCandidates, type ResolvedTandem } from "./subagents-config.ts";
+import {
+  parseSubagentsConfig,
+  type ResolvedTandem,
+  type TandemSelection,
+} from "./subagents-config.ts";
 import {
   applicableCandidates,
   chooseTandem,
   migrateTaskEffortChoices,
   storedEffort,
   TaskEffortChoices,
-  type TaskEffortSelection,
 } from "./task-effort-choice.ts";
 
 const model = (
@@ -34,16 +37,10 @@ const tandem = (name: string, selection: OperatorModelSelection): ResolvedTandem
 });
 // As the subagents file resolves it: the static tandem is one of the candidates.
 const STEADY = tandem("steady", model("medium"));
-const SELECTION: TaskEffortSelection = {
+const SELECTION: TandemSelection = {
   static: STEADY,
   candidates: [STEADY, tandem("quick", model("low")), tandem("deep", model("high"))],
 };
-const fileTandem = (effort: string, description: string) => ({
-  provider: BRAIN_PROVIDER,
-  model: DEFAULT_BRAIN_MODEL,
-  effort,
-  description,
-});
 const TASK = { commandId: "command-1", sessionId: "session-1", taskId: "task-1" };
 
 function store() {
@@ -160,14 +157,16 @@ describe("applicable candidates", () => {
 
   test("applies to the selection the subagents file resolves to", async () => {
     const catalog = await new BrainOperatorManager({ systemPrompt: "Test." }).catalog();
-    const selection = quietPrepCandidates(
-      {
-        tandems: { steady: fileTandem("low", "Everyday"), deep: fileTandem("high", "Careful") },
-        static: "steady",
-        candidates: ["steady", "deep"],
-      },
+    const selection = parseSubagentsConfig(
+      `version = 1
+[tandems]
+steady = { provider = "${BRAIN_PROVIDER}", model = "${DEFAULT_BRAIN_MODEL}", effort = "low", description = "Everyday" }
+deep = { provider = "${BRAIN_PROVIDER}", model = "${DEFAULT_BRAIN_MODEL}", effort = "high", description = "Careful" }
+[foreground]
+tandem = "steady"
+adaptive = { picker = "decisions", candidates = ["steady", "deep"] }`,
       catalog,
-    );
+    ).foreground!;
     const bound = selection.static.model;
     expect(applicableCandidates(selection, bound)?.map((c) => c.name)).toEqual(["steady", "deep"]);
   });

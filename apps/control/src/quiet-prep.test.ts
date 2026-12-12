@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import type { OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import { quietPrepCandidates } from "./subagents-config.ts";
+import { adaptiveCandidates } from "./subagents-config.ts";
 import {
   boundedExcerpt,
   groundedBrief,
@@ -166,7 +166,7 @@ describe("adaptive quietPrep selection", () => {
       () => manager.close(),
       () => fixture.stop(),
     );
-    const selection = quietPrepCandidates(
+    const selection = adaptiveCandidates(
       { tandems: TANDEMS, static: "quiet-fast", candidates: ["quiet-fast", "quiet-deep"] },
       await manager.catalog(),
     );

@@ -1,14 +1,7 @@
 import type { OperatorCatalog, OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 
-/**
- * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1-2): named `(provider, model, effort)`
- * tandems and the subagent types that use them. This first version supports `quietPrep` only:
- * one static tandem on the brain's provider, Ollama Cloud or Anthropic, or, with `adaptive`, two to four
- * brain tandems that a Decisions picker chooses between once per child. A static tandem may name a
- * `fallbackTandem` on another of those providers, tried once when the first refuses before
- * sending (ADR 0002 §4). Anything else is refused rather than ignored.
- */
+/** Foreground tasks and quietPrep opt in independently to a shared catalog (ADR 0002). */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
 const tandemSchema = z.strictObject({
@@ -23,43 +16,42 @@ const staticTandemSchema = tandemSchema.extend({
   provider: z.enum(["openai-codex", "ollama-cloud", "anthropic"]),
 });
 
+const adaptiveSchema = z.strictObject({
+  picker: z.literal("decisions"),
+  candidates: z.array(tandemName),
+});
+
+const quietPrepSchema = z
+  .strictObject({
+    tandem: tandemName,
+    adaptive: adaptiveSchema.optional(),
+    fallbackTandem: tandemName.optional(),
+  })
+  .refine(
+    (route) => !route.adaptive || !route.fallbackTandem,
+    "A fallback tandem is for a static route only",
+  );
+
 const subagentsConfigSchema = z
   .strictObject({
     version: z.literal(1),
     tandems: z.record(tandemName, staticTandemSchema),
-    subagents: z.strictObject({
-      quietPrep: z.strictObject({
-        tandem: tandemName,
-        // Named explicitly, so adaptive routing is never enabled by a candidate list alone.
-        adaptive: z
-          .strictObject({ picker: z.literal("decisions"), candidates: z.array(tandemName) })
-          .optional(),
-        fallbackTandem: tandemName.optional(),
-      }),
-    }),
+    subagents: z.strictObject({ quietPrep: quietPrepSchema }).optional(),
+    foreground: z.strictObject({ tandem: tandemName, adaptive: adaptiveSchema }).optional(),
   })
   .refine(
-    ({ subagents }) =>
-      subagents.quietPrep.adaptive === undefined ||
-      subagents.quietPrep.fallbackTandem === undefined,
-    { message: "A fallback tandem is for a static route only", path: ["subagents", "quietPrep"] },
-  )
-  // A static route defines exactly its tandem and any fallback, so no unvalidated entry can sit
-  // beside them; an adaptive one defines exactly its candidates, checked with them below.
-  .refine(
-    ({ tandems, subagents }) =>
-      subagents.quietPrep.adaptive !== undefined ||
-      Object.keys(tandems).length === (subagents.quietPrep.fallbackTandem === undefined ? 1 : 2),
-    { message: "Define exactly the quietPrep tandem and its fallback", path: ["tandems"] },
+    ({ subagents, foreground }) => !!subagents || !!foreground,
+    "Configure at least one route",
   );
 
 export type SubagentsConfig = {
-  quietPrep: {
+  foreground?: TandemSelection;
+  quietPrep?: {
     tandem: string;
     /** The static tandem's selection: the only one, or the adaptive picker's default. */
     model: OperatorModelSelection;
     /** Present when the Decisions picker chooses each child's tandem from these candidates. */
-    adaptive?: QuietPrepCandidates;
+    adaptive?: TandemSelection;
     /** A static route's backup on another provider, for a refusal before anything was sent. */
     fallback?: { tandem: string; model: OperatorModelSelection };
   };
@@ -99,42 +91,59 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   const parsed = subagentsConfigSchema.safeParse(raw);
   if (!parsed.success)
     throw new Error(`OVERSEER_SUBAGENTS_CONFIG is invalid: ${z.prettifyError(parsed.error)}`);
-  const { tandems, subagents } = parsed.data;
-  const name = subagents.quietPrep.tandem;
-  const tandem = tandems[name];
-  if (!tandem) throw new Error(`OVERSEER_SUBAGENTS_CONFIG: quietPrep names unknown tandem ${name}`);
-  const adaptive = subagents.quietPrep.adaptive;
-  if (adaptive) {
-    let selection: QuietPrepCandidates;
-    try {
-      selection = quietPrepCandidates(
-        { tandems, static: name, candidates: adaptive.candidates },
-        catalog,
-      );
-    } catch (error) {
-      throw new Error(`OVERSEER_SUBAGENTS_CONFIG: ${(error as Error).message}`, { cause: error });
-    }
-    return { quietPrep: { tandem: name, model: selection.static.model, adaptive: selection } };
+  const { tandems, subagents, foreground } = parsed.data;
+  const quiet = subagents?.quietPrep;
+  const config: SubagentsConfig = {};
+  const used = new Set<string>();
+  const source = "OVERSEER_SUBAGENTS_CONFIG";
+
+  function named(name: string, role: string) {
+    if (!Object.hasOwn(tandems, name)) throw new Error(`${source}: unknown ${role} ${name}`);
+    used.add(name);
+    return tandems[name]!;
   }
-  const model = resolveTandem("OVERSEER_SUBAGENTS_CONFIG", name, tandem, catalog).model;
-  const fallbackName = subagents.quietPrep.fallbackTandem;
-  if (fallbackName === undefined) return { quietPrep: { tandem: name, model } };
-  const fallback = tandems[fallbackName];
-  if (!fallback || fallbackName === name)
-    throw new Error(`OVERSEER_SUBAGENTS_CONFIG: quietPrep names unknown fallback ${fallbackName}`);
-  // Another provider, so one refusal cannot be retried on the credential that just refused it.
-  if (fallback.provider === tandem.provider)
-    throw new Error("OVERSEER_SUBAGENTS_CONFIG: the fallback tandem must use another provider");
-  return {
-    quietPrep: {
-      tandem: name,
-      model,
-      fallback: {
-        tandem: fallbackName,
-        model: resolveTandem("OVERSEER_SUBAGENTS_CONFIG", fallbackName, fallback, catalog).model,
+
+  // Only a route's own candidates reach its picker. Two routes may share a tandem.
+  function selection(lane: string, name: string, candidates: string[]) {
+    return adaptiveCandidates(
+      {
+        static: name,
+        candidates,
+        tandems: Object.fromEntries(candidates.map((key) => [key, named(key, "candidate")])),
       },
-    },
-  };
+      catalog,
+      `${source}: ${lane} adaptive selection`,
+    );
+  }
+
+  if (foreground) {
+    const route = selection("foreground", foreground.tandem, foreground.adaptive.candidates);
+    if (route.candidates.some((t) => t.model.model !== route.static.model.model))
+      throw new Error(`${source}: foreground candidates must use the same model`);
+    config.foreground = route;
+  }
+  if (quiet?.adaptive) {
+    const adaptive = selection("quietPrep", quiet.tandem, quiet.adaptive.candidates);
+    config.quietPrep = { tandem: quiet.tandem, model: adaptive.static.model, adaptive };
+  } else if (quiet) {
+    const { tandem, fallbackTandem } = quiet;
+    const model = resolveTandem(source, tandem, named(tandem, "tandem"), catalog).model;
+    config.quietPrep = { tandem, model };
+    if (fallbackTandem) {
+      if (fallbackTandem === tandem)
+        throw new Error(`${source}: quietPrep names unknown fallback ${fallbackTandem}`);
+      const fallback = named(fallbackTandem, "fallback");
+      if (fallback.provider === model.instanceId)
+        throw new Error(`${source}: the fallback tandem must use another provider`);
+      config.quietPrep.fallback = {
+        tandem: fallbackTandem,
+        model: resolveTandem(source, fallbackTandem, fallback, catalog).model,
+      };
+    }
+  }
+  if (Object.keys(tandems).length !== used.size)
+    throw new Error(`${source}: Define exactly the tandems used by the configured routes`);
+  return config;
 }
 
 /** A tandem resolved against the brain catalog: its model and effort as one selection. */
@@ -164,8 +173,8 @@ function resolveTandem(
   };
 }
 
-/** A validated static tandem and the candidates a picker may choose between for `quietPrep`. */
-export type QuietPrepCandidates = {
+/** A validated static tandem and the candidates a picker may choose between for one route. */
+export type TandemSelection = {
   readonly static: ResolvedTandem;
   readonly candidates: readonly ResolvedTandem[];
 };
@@ -198,12 +207,15 @@ const candidatesSchema = z
   );
 
 /**
- * Validates an adaptive `quietPrep` selection against the brain catalog: two to four distinct
+ * Validates an adaptive selection against the brain catalog: two to four distinct
  * candidates on the brain's provider, each defined once and runnable, including the static tandem
  * used whenever the picker gives no usable answer.
  */
-export function quietPrepCandidates(input: unknown, catalog: OperatorCatalog): QuietPrepCandidates {
-  const source = "quietPrep adaptive selection";
+export function adaptiveCandidates(
+  input: unknown,
+  catalog: OperatorCatalog,
+  source = "adaptive selection",
+): TandemSelection {
   const parsed = candidatesSchema.safeParse(input);
   if (!parsed.success) throw new Error(`${source} is invalid: ${z.prettifyError(parsed.error)}`);
   const { tandems, candidates } = parsed.data;

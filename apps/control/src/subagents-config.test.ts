@@ -6,7 +6,7 @@ import { anthropicCatalog, ollamaCloudCatalog } from "@overseer/brain-operator";
 import type { OperatorCatalog } from "@overseer/operator-contract";
 import {
   parseSubagentsConfig,
-  quietPrepCandidates,
+  adaptiveCandidates,
   subagentsConfigFromEnvironment,
 } from "./subagents-config.ts";
 
@@ -42,6 +42,110 @@ description = "Quick quotes from the conversation"
 [subagents.quietPrep]
 tandem = "quiet-fast"
 `;
+
+describe("adaptive effort for typed Brain tasks", () => {
+  const foreground = `
+version = 1
+
+[tandems.quick]
+provider = "openai-codex"
+model = "fixture-reasoner"
+effort = "low"
+description = "Short lookups"
+
+[tandems.careful]
+provider = "openai-codex"
+model = "fixture-reasoner"
+effort = "high"
+description = "Multi-step analysis"
+
+[foreground]
+tandem = "quick"
+
+[foreground.adaptive]
+picker = "decisions"
+candidates = ["careful", "quick"]
+`;
+
+  test("the foreground route keeps the named default without enabling quietPrep", () => {
+    const config = parseSubagentsConfig(foreground, catalog);
+    expect(config.quietPrep).toBeUndefined();
+    expect(config.foreground?.static.name).toBe("quick");
+    expect(config.foreground?.candidates.map(({ name, model }) => [name, model.options])).toEqual([
+      ["careful", [{ id: "reasoningEffort", value: "high" }]],
+      ["quick", [{ id: "reasoningEffort", value: "low" }]],
+    ]);
+    expect(parseSubagentsConfig(valid, catalog).foreground).toBeUndefined();
+  });
+
+  test("each picker sees only its candidates, even when the routes share one", () => {
+    const both = parseSubagentsConfig(
+      `${foreground}
+[tandems.quotes]
+provider = "openai-codex"
+model = "fixture-reasoner"
+effort = "medium"
+description = "Extract exact quotes"
+
+[subagents.quietPrep]
+tandem = "quotes"
+
+[subagents.quietPrep.adaptive]
+picker = "decisions"
+candidates = ["quick", "quotes"]
+`,
+      catalog,
+    );
+    expect(both.quietPrep?.adaptive?.candidates.map((t) => t.name)).toEqual(["quick", "quotes"]);
+    expect(both.foreground?.candidates.map((t) => t.name)).toEqual(["careful", "quick"]);
+  });
+
+  test("a static child on a different provider is never a foreground candidate", () => {
+    const withAnthropic = { providers: [...catalog.providers, ...anthropicCatalog().providers] };
+    const both = `${foreground}
+[tandems.quotes]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+effort = "low"
+description = "Extract exact quotes"
+
+[subagents.quietPrep]
+tandem = "quotes"
+`;
+    expect(parseSubagentsConfig(both, withAnthropic).quietPrep?.model.instanceId).toBe("anthropic");
+    expect(() =>
+      parseSubagentsConfig(both.replace('["careful",', '["quotes", "careful",'), withAnthropic),
+    ).toThrow("invalid");
+  });
+
+  test("rejects a second supported model even on the same provider", () => {
+    const provider = catalog.providers[0]!;
+    const second = { ...provider.models[0]!, id: "another-reasoner" };
+    const withSecond = { providers: [{ ...provider, models: [...provider.models, second] }] };
+    expect(() =>
+      parseSubagentsConfig(foreground.replace("fixture-reasoner", second.id), withSecond),
+    ).toThrow("same model");
+  });
+
+  test.each([
+    ["no route", foreground.split("[foreground]")[0]!],
+    ["missing explicit picker", foreground.replace('picker = "decisions"', "")],
+    [
+      "an unknown key",
+      foreground.replace('picker = "decisions"', 'picker = "decisions"\nvoice = true'),
+    ],
+    ["a fallback", foreground.replace("[foreground]", '[foreground]\nfallbackTandem = "careful"')],
+    ["no static candidate", foreground.replace('tandem = "quick"', 'tandem = "missing"')],
+    ["a missing candidate", foreground.replace('["careful",', '["missing",')],
+    ["the same effort twice", foreground.replace('effort = "high"', 'effort = "low"')],
+    [
+      "unused candidates",
+      foreground + valid.slice(valid.indexOf("[tandems."), valid.indexOf("[subagents.")),
+    ],
+  ])("rejects %s", (_reason, config) => {
+    expect(() => parseSubagentsConfig(config, catalog)).toThrow();
+  });
+});
 
 describe("subagents config", () => {
   test("one static quietPrep tandem becomes the brain model selection", () => {
@@ -79,12 +183,12 @@ describe("subagents config", () => {
     [
       "a fallback that is not defined",
       valid.replace('tandem = "quiet-fast"', 'tandem = "quiet-fast"\nfallbackTandem = "gone"'),
-      "Define exactly",
+      "unknown fallback gone",
     ],
     [
       "a second tandem, even one never selected",
       `${valid}\n[tandems.spare]\nprovider = "openai-codex"\nmodel = "gpt-nope"\neffort = "low"\ndescription = "Unused"\n`,
-      "Define exactly the quietPrep tandem",
+      "Define exactly the tandems used",
     ],
     ["a version it does not know", valid.replace("version = 1", "version = 2"), "invalid"],
     ["an effort outside the tandem set", valid.replace('"low"', '"max"'), "invalid"],
@@ -113,7 +217,7 @@ describe("subagents config", () => {
     const ollama = valid
       .replace('"openai-codex"', '"ollama-cloud"')
       .replace("fixture-reasoner", "gpt-oss:120b");
-    expect(parseSubagentsConfig(ollama, withOllama).quietPrep.model).toEqual({
+    expect(parseSubagentsConfig(ollama, withOllama).quietPrep?.model).toEqual({
       instanceId: "ollama-cloud",
       model: "gpt-oss:120b",
       options: [{ id: "reasoningEffort", value: "low" }],
@@ -187,7 +291,7 @@ description = "Backup quotes"
     const anthropic = valid
       .replace('"openai-codex"', '"anthropic"')
       .replace("fixture-reasoner", "claude-haiku-5-5");
-    expect(parseSubagentsConfig(anthropic, withAnthropic).quietPrep.model).toEqual({
+    expect(parseSubagentsConfig(anthropic, withAnthropic).quietPrep?.model).toEqual({
       instanceId: "anthropic",
       model: "claude-haiku-5-5",
       options: [{ id: "reasoningEffort", value: "low" }],
@@ -220,7 +324,7 @@ description = "Backup quotes"
       await Bun.write(path, valid);
       expect(
         (await subagentsConfigFromEnvironment({ OVERSEER_SUBAGENTS_CONFIG: path }, read))?.quietPrep
-          .tandem,
+          ?.tandem,
       ).toBe("quiet-fast");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -246,7 +350,7 @@ describe("adaptive quietPrep candidates", () => {
   };
 
   test("two catalog-checked candidates, one of them the static tandem", () => {
-    const set = quietPrepCandidates(input, catalog);
+    const set = adaptiveCandidates(input, catalog);
     expect(set.static.name).toBe("fast");
     expect(set.candidates.map((c) => [c.name, c.model])).toEqual([
       [
@@ -324,7 +428,7 @@ describe("adaptive quietPrep candidates", () => {
       "does not take effort high",
     ],
   ])("refuses %s", (_case, value, message) => {
-    expect(() => quietPrepCandidates(value, catalog)).toThrow(message);
+    expect(() => adaptiveCandidates(value, catalog)).toThrow(message);
   });
 });
 
@@ -354,6 +458,7 @@ candidates = ["fast", "deep"]
 
   test("the named Decisions picker chooses between the candidates, defaulting to the static tandem", () => {
     const { quietPrep } = parseSubagentsConfig(adaptive, catalog);
+    if (!quietPrep) throw new Error("Missing quietPrep route");
     expect(quietPrep.tandem).toBe("fast");
     expect(quietPrep.model).toEqual({
       instanceId: "openai-codex",
@@ -370,7 +475,7 @@ candidates = ["fast", "deep"]
   });
 
   test("a static route stays static: no picker without the adaptive table", () => {
-    expect(parseSubagentsConfig(valid, catalog).quietPrep.adaptive).toBeUndefined();
+    expect(parseSubagentsConfig(valid, catalog).quietPrep?.adaptive).toBeUndefined();
   });
 
   test.each([
@@ -390,7 +495,7 @@ candidates = ["fast", "deep"]
     [
       "a defined tandem that is not a candidate",
       `${adaptive}\n[tandems.spare]\nprovider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "medium"\ndescription = "Spare"\n`,
-      "exactly the candidate tandems",
+      "Define exactly the tandems used",
     ],
     [
       "an Ollama Cloud candidate",

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import type { TandemPicker } from "@overseer/provider-openai";
-import type { ResolvedTandem } from "./subagents-config.ts";
+import type { ResolvedTandem, TandemSelection } from "./subagents-config.ts";
 
 /**
  * One reasoning effort chosen per task, on the brain's bound model. A typed task the desktop owner
@@ -14,13 +14,8 @@ import type { ResolvedTandem } from "./subagents-config.ts";
  */
 export type RunEffort = "low" | "medium" | "high";
 
-export type TaskEffortSelection = {
-  static: ResolvedTandem;
-  candidates: readonly ResolvedTandem[];
-};
-
 export type TaskEffortOptions = {
-  selection: TaskEffortSelection;
+  selection: TandemSelection;
   /**
    * Production: the brain credential probe. It runs before the picker is asked anything; the
    * signal ends it on Cancel, close or the deadline.
@@ -181,7 +176,7 @@ const effortOf = (model: OperatorModelSelection) =>
  * on that model at its own effort, so a choice can change nothing but the effort.
  */
 export function applicableCandidates(
-  selection: TaskEffortSelection,
+  selection: TandemSelection,
   bound: OperatorModelSelection,
 ): readonly ResolvedTandem[] | undefined {
   const base = selection.static.model;

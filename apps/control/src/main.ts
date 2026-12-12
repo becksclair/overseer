@@ -308,7 +308,7 @@ async function startDaemon(
   let quietPrepBrain: QuietPrepBrain = brain.manager;
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   try {
-    if (subagents) {
+    if (subagents?.quietPrep) {
       const { model, fallback } = subagents.quietPrep;
       quietPrepBrain = await quietPrepBrainFor(model.instanceId, "quietPrep sends");
       if (fallback) {
@@ -344,8 +344,12 @@ async function startDaemon(
   }
   // Claims a previous process left open are closed, never resent.
   new QuietPrepFailovers(ledger.database).abandonUnsettled();
-  if (subagents?.quietPrep.adaptive)
+  if (subagents?.quietPrep?.adaptive)
     console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
+  if (subagents?.foreground)
+    console.log(
+      "Foreground effort selection sends eligible typed Brain instructions to the metered OpenAI Decisions API",
+    );
   // Scheduled learning reviews run on the brain, but only for a routine created with the learning
   // executor; none is created here.
   const routineOwner = currentOwner();
@@ -523,8 +527,13 @@ async function startDaemon(
     geminiEnabled: gemini,
     brainCredentialsConfigured: Boolean(process.env.OVERSEER_BRAIN_CREDENTIALS),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
+    taskEffort: subagents?.foreground && {
+      selection: subagents.foreground,
+      probe: (signal) => brain.manager.probe(signal),
+      pick: createTandemPicker(decisions, "foreground"),
+    },
     // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    ...(subagents && {
+    ...(subagents?.quietPrep && {
       quietPrep: {
         brain: quietPrepBrain,
         model: subagents.quietPrep.model,

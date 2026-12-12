@@ -11,7 +11,7 @@ import {
   type QuietPrepInvocation,
   type QuietPrepRefusal,
 } from "./quiet-prep-failover.ts";
-import type { QuietPrepCandidates, ResolvedTandem } from "./subagents-config.ts";
+import type { TandemSelection, ResolvedTandem } from "./subagents-config.ts";
 
 /**
  * The opt-in `quietPrep` child (ADR 0001 §4): a fresh, toolless brain thread that picks exact
@@ -66,7 +66,7 @@ export type QuietPrepPicker = (request: {
 
 /** Adaptive selection for the child: a validated candidate set and the picker that chooses. */
 export type QuietPrepAdaptive = {
-  selection: QuietPrepCandidates;
+  selection: TandemSelection;
   pick: QuietPrepPicker;
   /** How long a child waits for the picker before it takes the static tandem. */
   timeoutMs?: number;
