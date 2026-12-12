@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "@overseer/t3-operator";
@@ -1097,10 +1098,11 @@ test("recovery withdraws an intent for an ineligible record without reading its 
   const { db, add, ledger } = fixture();
   const workspace = project();
   const [ref, next] = [add(9), add(10)];
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
   db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
     ref,
     workspace,
-    sha256(learnedSkill("Retry.")),
+    written.sha256,
   );
   ledger.query("DELETE FROM session_events WHERE event_id = ?").run(ref);
   // Reading the skill would fail inconclusively, so only checking the record first settles it.
@@ -1151,3 +1153,148 @@ test("recovery withdraws an intent whose workspace link no longer leads anywhere
   expect(intents(db)).toEqual([]);
   expect(receipts(db)).toEqual({ n: 0 });
 });
+
+/** Ways a published write's workspace or skill path can stop being a directory after the write. */
+const replacedByFile: [string, (paths: { root: string; workspace: string }) => void][] = [
+  [
+    "the workspace is now a file",
+    ({ workspace }) => {
+      renameSync(workspace, `${workspace}-moved`);
+      writeFileSync(workspace, "not a directory");
+    },
+  ],
+  [
+    "a parent of the workspace is now a file",
+    ({ root }) => {
+      renameSync(join(root, "parent"), join(root, "parent-moved"));
+      writeFileSync(join(root, "parent"), "not a directory");
+    },
+  ],
+  [
+    "the workspace link now leads to a file",
+    ({ root }) => {
+      const link = join(root, "link");
+      rmSync(link);
+      writeFileSync(join(root, "file"), "not a directory");
+      symlinkSync(join(root, "file"), link);
+    },
+  ],
+  [
+    ".agents is now a file",
+    ({ workspace }) => {
+      renameSync(join(workspace, ".agents"), join(workspace, ".agents-moved"));
+      writeFileSync(join(workspace, ".agents"), "not a directory");
+    },
+  ],
+  [
+    ".agents/skills is now a file",
+    ({ workspace }) => {
+      const skills = join(workspace, ".agents/skills");
+      renameSync(skills, `${skills}-moved`);
+      writeFileSync(skills, "not a directory");
+    },
+  ],
+];
+
+test.each(replacedByFile)("recovery withdraws an intent when %s", async (name, replace) => {
+  const { db, add } = fixture();
+  const root = project();
+  const workspace = join(root, "parent", "workspace");
+  mkdirSync(workspace, { recursive: true });
+  // The link case records the write through a link to the workspace.
+  const recorded = name.includes("link") ? join(root, "link") : workspace;
+  if (recorded !== workspace) symlinkSync(workspace, recorded);
+  const ref = add(9);
+  const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    recorded,
+    written.sha256,
+  );
+  replace({ root, workspace });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery keeps an intent whose skill cannot be inspected, and acknowledges it once readable", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    written.sha256,
+  );
+  const skill = join(workspace, ".agents/skills/retry-playback");
+  chmodSync(skill, 0o000);
+  try {
+    await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code: "EACCES" });
+  } finally {
+    chmodSync(skill, 0o700);
+  }
+  expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+test("recovery acknowledges a write recorded through a link and a parent step", async () => {
+  const { db, add } = fixture();
+  const root = project();
+  const real = join(root, "parent", "real");
+  mkdirSync(join(real, "child"), { recursive: true });
+  const link = join(root, "link");
+  symlinkSync(join(real, "child"), link);
+  // The link resolves before its parent step, so this names the real directory, not the root.
+  const recorded = `${link}/..`;
+  const ref = add(9);
+  const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    recorded,
+    written.sha256,
+  );
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+/** An inaccessible skill outside the project, reached through a link or as the home directory. */
+const sharedSkill = (root: string) => {
+  const skill = join(root, ".agents/skills/retry-playback");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), learnedSkill("Retry."));
+  chmodSync(skill, 0o000);
+  return () => chmodSync(skill, 0o700);
+};
+
+test.each(["a linked skills directory", "the home directory"])(
+  "recovery withdraws an intent whose skill is in %s without reading it",
+  async (where) => {
+    const { db, add } = fixture();
+    const shared = project();
+    const restore = sharedSkill(shared);
+    let workspace = shared;
+    if (where === "the home directory") spyOn(os, "homedir").mockReturnValue(shared);
+    else {
+      workspace = project();
+      mkdirSync(join(workspace, ".agents"));
+      symlinkSync(join(shared, ".agents/skills"), join(workspace, ".agents/skills"));
+    }
+    const ref = add(9);
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256(learnedSkill("Retry.")),
+    );
+    try {
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      mock.restore();
+      restore();
+    }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);

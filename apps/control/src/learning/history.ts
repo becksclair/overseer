@@ -1,5 +1,7 @@
 import { Database, constants } from "bun:sqlite";
-import { stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
@@ -445,6 +447,31 @@ export async function writeLearnedSkill(
   return written;
 }
 
+/** A path that is missing, or that crosses a file, holds nothing. */
+const absent = (error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+  throw error;
+};
+
+/**
+ * Whether the workspace may still hold a project-local file for this skill, checked without
+ * creating anything, since reading the skill creates its skills directories. Like
+ * `operatorSkillsDirectory`, it resolves the workspace first and treats the home directory, or a
+ * linked `.agents` or `skills` directory, as holding no project skill. A missing component, or a
+ * file in place of a directory, holds none either. Any other failure is left to the caller.
+ */
+async function mayHoldSkill(workspace: string, skill: string) {
+  const root = await realpath(workspace);
+  if (root === (await realpath(homedir()))) return false;
+  let directory = root;
+  for (const name of [".agents", "skills"]) {
+    directory = join(directory, name);
+    // A link is not a project-local directory; anything else that is not a directory holds none.
+    if (!(await lstat(directory).catch(absent))?.isDirectory()) return false;
+  }
+  return !!(await lstat(join(directory, skill, "SKILL.md")).catch(absent));
+}
+
 /** Finish writes a dead run left unacknowledged; a changed or missing skill leaves the record pending. */
 export async function recoverSkillWrites(db: Database) {
   const pending = db
@@ -455,15 +482,10 @@ export async function recoverSkillWrites(db: Database) {
   for (const write of pending) {
     const intent = [write.sourceRef, write.workspace, write.skill, write.sha256] as const;
     const settle = () => db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
-    // A workspace that no longer exists, even behind a link, cannot hold the write.
-    const exists = await stat(write.workspace).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      },
-    );
-    if (!exists) {
+    // A workspace that no longer exists or is no longer a directory, even behind a link, cannot
+    // hold the write. ENOTDIR here means a parent of the workspace is not a directory.
+    const workspace = await stat(write.workspace).catch(absent);
+    if (!workspace?.isDirectory()) {
       settle();
       continue;
     }
@@ -475,6 +497,10 @@ export async function recoverSkillWrites(db: Database) {
         .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
         .get(write.sourceRef);
       if (!eligible) {
+        settle();
+        return;
+      }
+      if (!(await mayHoldSkill(write.workspace, write.skill))) {
         settle();
         return;
       }
