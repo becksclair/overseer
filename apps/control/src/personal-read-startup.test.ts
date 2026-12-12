@@ -106,6 +106,18 @@ test("a private owner config offers the selected mailbox with only its own token
   ]);
 });
 
+test("the configured Amsterdam endpoint must match Fastmail's session discovery", async () => {
+  const apiUrl = "https://ams.api.fastmail.com/jmap/api/";
+  const { configure, requests, replies } = await fixture({ ...config, apiUrl });
+  const read = configure()!;
+  expect(await invoke(read)).toMatchObject({ kind: "unavailable" });
+  expect(requests.map(({ url }) => url)).toEqual(["https://api.fastmail.com/jmap/session"]);
+
+  replies.splice(1, 0, () => Response.json({ ...session, apiUrl }));
+  expect(await invoke(read)).toMatchObject({ kind: "untrusted" });
+  expect(requests.at(-1)?.url).toBe(apiUrl);
+});
+
 test("each call re-reads the file, so a rotated token is used and a removed file revokes", async () => {
   const rotated = await fixture();
   const read = rotated.configure()!;
@@ -151,6 +163,11 @@ test.each([
   ["invalid JSON", `{"token":"${config.token}"`, undefined],
   ["an unknown field", { ...config, password: "fixture" }, undefined],
   ["a non-Fastmail API URL", { ...config, apiUrl: "https://example.invalid/jmap/api/" }, undefined],
+  [
+    "an unlisted region",
+    { ...config, apiUrl: "https://other.api.fastmail.com/jmap/api/" },
+    undefined,
+  ],
   ["a malformed token", { ...config, token: `${config.token} extra` }, undefined],
   ["an oversized file", JSON.stringify({ ...config, padding: "x".repeat(8192) }), undefined],
 ] as const)("startup refuses %s without echoing its contents", async (_, contents, environment) => {

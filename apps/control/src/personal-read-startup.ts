@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "n
 import { isAbsolute, resolve } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import { fastmailRead, type FastmailReadBinding } from "./fastmail-read.ts";
+import { fastmailApiUrl, fastmailRead, type FastmailReadBinding } from "./fastmail-read.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import {
   googleCalendarReadToolName,
@@ -29,7 +29,7 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,255}$/u);
 const fastmailSchema = z.strictObject({
   accountId: id,
   mailboxId: id,
-  apiUrl: z.enum(["https://api.fastmail.com/jmap/api/", "https://jmap.fastmail.com/jmap/api/"]),
+  apiUrl: fastmailApiUrl,
   token: z.string().max(2048).regex(bearer),
 });
 const calendarSchema = z.strictObject({
