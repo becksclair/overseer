@@ -5,9 +5,9 @@
  * including refused ones. Exported as `@overseer/brain-operator/testing/completions` for tests only;
  * the daemon never imports it.
  */
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { freshTestDirectory } from "./test-directory.ts";
 
 type Message = { role?: string; content?: unknown };
 
@@ -145,7 +145,7 @@ export function startCompletionsFixture() {
 
 /** A disposable, private Ollama Cloud key file in a fresh temp directory. */
 export async function fixtureOllamaCredentials(key = "fixture-ollama-key"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "overseer-ollama-"));
+  const dir = await freshTestDirectory("overseer-ollama-");
   const path = join(dir, "ollama.json");
   await writeFile(path, JSON.stringify({ "ollama-cloud": { type: "api_key", key } }), {
     mode: 0o600,
