@@ -335,7 +335,7 @@ tandem = "quiet-fast"
 
 #### On Ollama Cloud
 
-With `provider = "ollama-cloud"`, the child runs on Ollama's direct endpoint (`https://ollama.com/v1/chat/completions`) instead of the brain's provider. The only model is `gpt-oss:120b`, with effort `low`, `medium` or `high`:
+With `provider = "ollama-cloud"`, the child runs on Ollama's direct endpoint (`https://ollama.com/v1/chat/completions`) instead of the brain's provider. The models are `gpt-oss:120b`, with effort `low`, `medium` or `high`, and `glm-5.3` and `deepseek-v4.1-flash`, with effort `low` or `high` only. Use these bare names, not the local daemon's `:cloud` tags:
 
 ```toml
 [tandems.quiet-fast]
@@ -345,6 +345,7 @@ effort = "low"
 description = "Picks quotes from the conversation"
 ```
 
+- **Only the efforts listed.** Ollama Cloud treats an effort name a model does not take as that model's default (`max` for `glm-5.3`), so startup refuses any other effort rather than send it.
 - **New recipient.** Opting in sends the same conversation excerpt to Ollama Cloud. The daemon says so on stdout at startup.
 - **Its own key only.** Put the key in a file named by `OVERSEER_OLLAMA_CREDENTIALS` as `{"ollama-cloud": {"type": "api_key", "key": "..."}}`. The file must be a regular file (not a link) owned by the daemon's user, mode `0600` or stricter, with no second name. Startup refuses the brain's credential file under any name. The daemon reads it before every child and never rewrites, repairs or refreshes it, so a file that fails these checks makes the check unavailable until you fix it, and removing it stops the next child.
 - **Fails closed.** Without a usable key, the check is skipped before anything is sent, unless you configured a [fallback](#static-fallback). It never uses `OLLAMA_API_KEY` or any other environment variable, the brain's credential or T3. Requests go only to the pinned endpoint and never follow a redirect. The foreground operator, routines and the brain are unchanged.

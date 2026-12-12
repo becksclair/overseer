@@ -81,6 +81,23 @@ async function run(operator: OperatorContract, text: string, commandId = RUN) {
   return { result, terminal: seen.at(-1) };
 }
 
+/** Dispatches with a per-run effort and waits for any run it starts to end. */
+const dispatchWith = async (operator: OperatorContract, commandId: string, effort: string) => {
+  const controller = new AbortController();
+  const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
+  const result = await operator.dispatch(
+    { kind: "prompt", text: "Summarize", commandId, ingestionPolicy: "exclude" },
+    { effort: effort as "low" },
+  );
+  if (result.kind === "accepted")
+    while (true) {
+      const next = await events.next();
+      if (next.done || ["completed", "failed", "cancelled"].includes(next.value.kind)) break;
+    }
+  controller.abort();
+  return result;
+};
+
 describe("Ollama Cloud routine runs", () => {
   test("one capped, toolless request, admitted durably before it is sent", async () => {
     const { fixture, manager, transcripts } = await setup();
@@ -118,6 +135,55 @@ describe("Ollama Cloud routine runs", () => {
     });
     expect(fixture.requests).toHaveLength(1);
   });
+
+  for (const id of ["glm-5.3", "deepseek-v4.1-flash"]) {
+    test(`a ${id} routine run pins its bare ID, effort and cap`, async () => {
+      const { fixture, manager } = await setup();
+      const selection = {
+        ...MODEL,
+        model: id,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      const operator = await manager.createRoutine(RUN, selection, SYSTEM, () => true);
+      expect((await run(operator, "Summarize the week ahead")).terminal?.kind).toBe("completed");
+      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests[0]).toMatchObject({
+        model: id,
+        reasoningEffort: "high",
+        maxTokens: 16_000,
+        tools: 0,
+      });
+    });
+  }
+
+  for (const id of ["glm-5.3", "deepseek-v4.1-flash"]) {
+    test(`a per-run effort on ${id} is held to low or high on both paths`, async () => {
+      const { fixture, manager, transcripts } = await setup();
+      const selection = { ...MODEL, model: id };
+
+      const routine = await manager.createRoutine(RUN, selection, SYSTEM, () => true);
+      const child = await manager.createEphemeral("c-1", selection, SYSTEM);
+      for (const [operator, prefix] of [
+        [routine, "r"],
+        [child, "e"],
+      ] as const)
+        for (const effort of ["medium", "max", "minimal"])
+          expect(await dispatchWith(operator, `${prefix}-${effort}`, effort)).toMatchObject({
+            kind: "rejected",
+            reason: "this brain model takes no such effort",
+          });
+      // Refused before admission: nothing recorded beyond the thread's system message, nothing sent.
+      expect(transcripts.commits.map(({ kind }) => kind)).toEqual(["message"]);
+      expect(fixture.requests).toHaveLength(0);
+
+      expect((await dispatchWith(routine, RUN, "high")).kind).toBe("accepted");
+      expect((await dispatchWith(child, "e-low", "low")).kind).toBe("accepted");
+      expect(fixture.requests.map((request) => [request.model, request.reasoningEffort])).toEqual([
+        [id, "high"],
+        [id, "low"],
+      ]);
+    });
+  }
 
   for (const [ending, message] of [
     [{ usage: false }, "Routine token usage unavailable"],
