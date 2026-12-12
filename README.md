@@ -272,7 +272,29 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
-On a typed task from the desktop app, the brain can ask to pause one scheduled reminder (`pause_reminder`). Nothing changes until you answer the card in the chat drawer. The card shows the title, the next time it would fire and its repeat schedule in the reminder's own time zone, and how many other reminders share that title. Pause applies only if the reminder still matches the card: an edit, a delivered slot, or a slot that has come due in the meantime refuses it. Past deliveries are never changed. Routines that run an action, the learning routine included, can't be paused this way, and the tool is not offered to T3, Android, voice or untrusted triggers. The desktop app lists every paused reminder under **Paused reminders**, with its schedule and time zone (and its creation time and ID when titles repeat); **Resume** re-enables exactly the version shown and refuses one that changed since. A recurring reminder resumes from its next slot. A paused one-off can be resumed only until its time passes; after that, create a new one.
+### Manage reminders
+
+On a typed task in the desktop app, the brain can propose a reminder change. Nothing
+changes until you approve the card in the chat drawer. These tools are unavailable to
+T3, Android, voice and untrusted triggers. They exclude routines that run an action,
+including scheduled learning.
+
+- **Create** (`create_reminder`). Check the title, time and time zone, then choose
+  **Allow once** to schedule a one-off reminder.
+- **Move** (`move_reminder`). For an active one-off reminder, compare the old and new
+  times in the reminder's time zone. Choose **Allow once** while both times are still
+  in the future. The reminder keeps its title and fires only at the new time.
+- **Pause** (`pause_reminder`). Check the next time and any repeat schedule in the
+  reminder's time zone, then choose **Pause**. Past deliveries stay intact.
+
+When titles repeat, move and pause cards show the reminder ID. If the reminder changes
+or comes due before approval, the card can no longer change it.
+
+On desktop or a paired Android phone, open **Paused reminders** to review schedules
+and time zones. For duplicate titles, check the creation time and ID. **Resume** applies
+only to the version shown. If the app can't confirm the change, check the list before
+trying again. Recurring reminders resume at the next slot. If a paused one-off's time
+has passed, create a new reminder.
 
 ### Pick reasoning effort for a typed task (opt-in)
 
@@ -1004,12 +1026,13 @@ unavailable before a write starts, capture retries the pending turn. Capture use
 same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
 replay.
 
-An excluded turn or a result from Obsidian, Fastmail, Google Calendar or Google Contacts
-stops automatic assistant capture for that generation. This includes queued replies from
-older versions after the read. An unavailable or denied read returns no personal result
-and leaves capture unchanged. Eligible user text is still captured. Reset starts a fresh
-generation that can capture both eligible user text and assistant replies. Existing
-Hindsight memories and local transcripts stay intact.
+An excluded turn or a result from Obsidian, Fastmail, Google Calendar, Google Contacts
+or Google Drive stops automatic capture of assistant replies for the rest of that
+generation. Of these sources, only Obsidian is currently available to the desktop
+brain when configured. Capture also skips replies queued by older versions after a
+personal read. Denied or unavailable reads leave capture unchanged. Eligible user text
+is still captured. Reset starts a fresh generation that can capture both eligible user
+text and assistant replies. Existing Hindsight memories and local transcripts stay intact.
 
 ## Documentation
 
