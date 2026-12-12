@@ -1,6 +1,176 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createWatchTriage } from "@overseer/provider-openai";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { Ledger } from "./ledger.ts";
 import { T3ThreadWatcher, type T3WatchEvent } from "./t3-thread-watcher.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
+
+function approvalInspector(): T3ReadOnlyInspector {
+  return {
+    listThreads: async () => ({ threads: [] }),
+    readThreadActivity: async (threadId) => ({
+      thread: {
+        threadId,
+        title: "Test",
+        status: "running",
+        latestRunId: "run",
+        pendingRequestCount: 1,
+      },
+      items: [{ type: "approval_request", itemId: "approval", status: "in_progress" }],
+    }),
+    listPendingQuestions: async () => ({ requestIds: [] }),
+    readPendingQuestion: async () => ({}),
+  };
+}
+
+function watchLedger() {
+  const dir = mkdtempSync(join(tmpdir(), "watch-poll-"));
+  const path = join(dir, "ledger.sqlite");
+  const ledger = new Ledger(path);
+  const peer = new Database(path);
+  ledger.database.exec("PRAGMA busy_timeout=0");
+  return {
+    ledger,
+    peer,
+    [Symbol.dispose]() {
+      peer.close();
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("T3 watch delivery under SQLite contention", () => {
+  test("one-off completion and persistent approval survive a busy ledger without a second emission", async () => {
+    using db = watchLedger();
+    const { ledger, peer } = db;
+    let requests = 0;
+    const delivered: string[] = [];
+    const errors: unknown[] = [];
+    const broker = new WatchRulesBroker({
+      store: new WatchRuleStore(ledger.database),
+      triageAmbiguous: createWatchTriage({
+        apiKey: "synthetic",
+        fetch: Object.assign(
+          async () => {
+            requests++;
+            return Response.error();
+          },
+          { preconnect() {} },
+        ),
+      }),
+      deliverNudge: () => false,
+      onDeliver: (event) => delivered.push(event.eventId),
+    });
+    broker.addRule({ name: "Updates", source: "t3", kinds: ["completed"], action: "badge" });
+    let status = "running";
+    const inspector = approvalInspector();
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        ...inspector,
+        readThreadActivity: async (threadId, limit) =>
+          threadId === "approval"
+            ? inspector.readThreadActivity(threadId, limit)
+            : { thread: { threadId, title: "Test", status, latestRunId: "run" }, items: [] },
+      },
+      onEvent: (event) => broker.ingest({ ...event, source: "t3", subjectId: event.threadId }),
+      onError: (error) => errors.push(error),
+    });
+    watcher.watch("terminal");
+    await watcher.pollOnce();
+    watcher.watch("approval");
+    status = "completed";
+    peer.exec("BEGIN IMMEDIATE");
+    const first = await watcher.pollOnce();
+    expect(first.map((event) => event.kind)).toEqual(["completed", "waiting_approval"]);
+    expect(errors).toMatchObject([{ code: "SQLITE_BUSY" }, { code: "SQLITE_BUSY" }]);
+    expect(delivered).toEqual([]);
+    expect(broker.unreadBadges()).toEqual([]);
+    peer.exec("ROLLBACK");
+    watcher.watch("approval", "Changed label");
+    expect(await watcher.pollOnce()).toEqual([]);
+    expect(await watcher.pollOnce()).toEqual([]);
+    expect(watcher.recentEvents()).toEqual(first);
+    expect(delivered).toEqual(first.map((event) => event.eventId));
+    const unread = broker.unreadBadges();
+    expect(unread.map((event) => event.delivery)).toEqual(["badge", "nudge"]);
+    for (const [i, event] of first.entries()) {
+      expect(unread[i]).toMatchObject({
+        eventId: event.eventId,
+        observedAt: event.observedAt,
+        title: event.title,
+        summary: event.summary,
+      });
+    }
+    expect(requests).toBe(0);
+    expect(ledger.database.query("SELECT COUNT(*) AS n FROM watch_events").get()).toEqual({ n: 2 });
+  });
+
+  test("a retry belongs only to the original subscription and stops after the next poll", async () => {
+    using db = watchLedger();
+    const { ledger, peer } = db;
+    peer.exec("BEGIN IMMEDIATE");
+    const attempts: string[] = [];
+    const errors: unknown[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: approvalInspector(),
+      onEvent: async ({ threadId }) => {
+        attempts.push(threadId);
+        if (threadId === "other") throw new Error("unrelated");
+        ledger.database.exec("BEGIN IMMEDIATE; ROLLBACK");
+      },
+      onError: (error) => errors.push(error),
+    });
+    for (const id of ["removed", "replaced", "exhausted", "other"]) watcher.watch(id);
+    await watcher.pollOnce();
+    watcher.unwatch("removed");
+    watcher.unwatch("replaced");
+    watcher.watch("replaced");
+    await watcher.pollOnce();
+    expect(errors).toHaveLength(5);
+    expect(errors.at(-1)).toMatchObject({ message: "T3 watch event retry exhausted" });
+    watcher.watch("stopped");
+    await watcher.pollOnce();
+    watcher.stop();
+    peer.exec("ROLLBACK");
+    await watcher.pollOnce();
+    expect(attempts).toEqual(["removed", "replaced", "exhausted", "other", "exhausted", "stopped"]);
+  });
+
+  test("caps pending retries and ignores contention reported after replacement", async () => {
+    using db = watchLedger();
+    db.peer.exec("BEGIN IMMEDIATE");
+    const errors: unknown[] = [];
+    const attempts: string[] = [];
+    const watcher = new T3ThreadWatcher({
+      inspector: approvalInspector(),
+      maxEvents: 10,
+      onEvent: async ({ threadId }) => {
+        attempts.push(threadId);
+        if (threadId === "late") {
+          watcher.unwatch(threadId);
+          watcher.watch(threadId);
+        }
+        db.ledger.database.exec("BEGIN IMMEDIATE; ROLLBACK");
+      },
+      onError: (error) => errors.push(error),
+    });
+    watcher.watch("late");
+    for (let i = 0; i < 11; i++) watcher.watch(String(i));
+    await watcher.pollOnce();
+    expect(errors).toHaveLength(11);
+    expect(errors.at(-1)).toMatchObject({ message: "T3 watch event retry queue full" });
+    db.peer.exec("ROLLBACK");
+    attempts.length = 0;
+    await watcher.pollOnce();
+    expect(attempts).toEqual(Array.from({ length: 10 }, (_, i) => String(i)));
+  });
+});
 
 describe("T3ThreadWatcher (Phase 2)", () => {
   test("detects blocked approvals (via pendingRequestCount + approval_request), questions, and completion once without duplicates", async () => {

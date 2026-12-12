@@ -1,3 +1,4 @@
+import { SQLiteError } from "bun:sqlite";
 import { threadIsBusy, type T3ReadOnlyInspector } from "@overseer/t3-operator";
 
 export type T3WatchEventKind = "waiting_approval" | "waiting_question" | "completed" | "failed";
@@ -24,7 +25,8 @@ export interface T3WatchEvent {
 
 export interface T3ThreadWatcherOptions {
   inspector: T3ReadOnlyInspector;
-  onEvent?: (event: T3WatchEvent) => void;
+  /** Return the ingestion promise so the watcher can observe a failed write. */
+  onEvent?: (event: T3WatchEvent) => unknown;
   onError?: (error: unknown) => void;
   now?: () => number;
   maxEvents?: number;
@@ -48,8 +50,9 @@ export class T3ThreadWatcher {
   private readonly watches = new Map<string, T3WatchEntry>();
   private readonly emittedKeys = new Set<string>();
   private readonly events: T3WatchEvent[] = [];
+  private readonly retries = new Map<string, T3WatchEvent>();
   private readonly inspector: T3ReadOnlyInspector;
-  private readonly onEvent?: (event: T3WatchEvent) => void;
+  private readonly onEvent?: T3ThreadWatcherOptions["onEvent"];
   private readonly onError?: (error: unknown) => void;
   private readonly now: () => number;
   private readonly maxEvents: number;
@@ -84,7 +87,9 @@ export class T3ThreadWatcher {
   }
 
   unwatch(threadId: string): boolean {
-    return this.watches.delete(threadId.trim());
+    const id = threadId.trim();
+    this.retries.delete(id);
+    return this.watches.delete(id);
   }
 
   listWatches(): T3WatchEntry[] {
@@ -115,6 +120,7 @@ export class T3ThreadWatcher {
 
   stop(): void {
     this.stopGeneration += 1;
+    this.retries.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
   }
@@ -131,6 +137,14 @@ export class T3ThreadWatcher {
       for (const entry of entries) {
         if (!isEntryActive(entry)) continue;
         try {
+          // A terminal transition may never be observed again. Retry the original
+          // delivery once, without re-emitting it to recentEvents or pollOnce.
+          const retry = this.retries.get(entry.threadId);
+          if (retry) {
+            this.retries.delete(entry.threadId);
+            await this.deliver(entry, retry, true);
+            if (!isEntryActive(entry)) continue;
+          }
           const read = await this.inspector.readThreadActivity(entry.threadId, 20);
           if (!isEntryActive(entry)) continue;
           const thread = read.thread;
@@ -167,10 +181,10 @@ export class T3ThreadWatcher {
                 detail.prompt?.trim() ||
                 detail.questions?.[0]?.question?.trim() ||
                 "a structured question";
-              const ev = this.recordIfNew(
+              const ev = await this.recordIfNew(
+                entry,
                 `${entry.threadId}:${runId}:waiting_question:${firstId}`,
                 {
-                  threadId: entry.threadId,
                   title: displayTitle,
                   runId,
                   kind: "waiting_question",
@@ -181,10 +195,10 @@ export class T3ThreadWatcher {
               if (ev) newlyEmitted.push(ev);
             } else {
               const approvalKey = approvalItem?.itemId ?? "pending";
-              const ev = this.recordIfNew(
+              const ev = await this.recordIfNew(
+                entry,
                 `${entry.threadId}:${runId}:waiting_approval:${approvalKey}`,
                 {
-                  threadId: entry.threadId,
                   title: displayTitle,
                   runId,
                   kind: "waiting_approval",
@@ -205,8 +219,7 @@ export class T3ThreadWatcher {
             ((thread.status === "completed" && (terminalChanged || prevBusy === true)) ||
               (thread.status === "idle" && (runChanged || prevBusy === true)));
           if (finished) {
-            const ev = this.recordIfNew(`${entry.threadId}:${runId}:completed`, {
-              threadId: entry.threadId,
+            const ev = await this.recordIfNew(entry, `${entry.threadId}:${runId}:completed`, {
               title: displayTitle,
               runId,
               kind: "completed",
@@ -226,8 +239,7 @@ export class T3ThreadWatcher {
                 (item.runId == null || runId === "none" || item.runId === runId),
             );
             const detail = errorItem?.text?.trim().slice(0, 160);
-            const ev = this.recordIfNew(`${entry.threadId}:${runId}:failed`, {
-              threadId: entry.threadId,
+            const ev = await this.recordIfNew(entry, `${entry.threadId}:${runId}:failed`, {
               title: displayTitle,
               runId,
               kind: "failed",
@@ -248,17 +260,48 @@ export class T3ThreadWatcher {
     }
   }
 
-  private recordIfNew(key: string, draft: Omit<T3WatchEvent, "eventId">): T3WatchEvent | undefined {
+  private async recordIfNew(
+    entry: T3WatchEntry,
+    key: string,
+    draft: Omit<T3WatchEvent, "eventId" | "threadId">,
+  ): Promise<T3WatchEvent | undefined> {
     if (this.emittedKeys.has(key)) return undefined;
     this.emittedKeys.add(key);
     if (this.emittedKeys.size > 500) {
       const oldest = this.emittedKeys.values().next().value;
       if (oldest) this.emittedKeys.delete(oldest);
     }
-    const event: T3WatchEvent = { eventId: key, ...draft };
+    const event: T3WatchEvent = { eventId: key, threadId: entry.threadId, ...draft };
     this.events.push(event);
     while (this.events.length > this.maxEvents) this.events.shift();
-    this.onEvent?.(event);
+    await this.deliver(entry, event, false);
     return event;
+  }
+
+  private async deliver(entry: T3WatchEntry, event: T3WatchEvent, retry: boolean) {
+    const generation = this.stopGeneration;
+    try {
+      await this.onEvent?.(event);
+    } catch (error) {
+      // Same cross-connection contention as the watch-events HTTP 503 path.
+      if (
+        !(error instanceof SQLiteError) ||
+        !/^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "")
+      ) {
+        this.onError?.(error);
+        return;
+      }
+      if (generation !== this.stopGeneration || this.watches.get(entry.threadId) !== entry) return;
+      if (retry || this.retries.size >= this.maxEvents) {
+        this.onError?.(
+          new Error(retry ? "T3 watch event retry exhausted" : "T3 watch event retry queue full", {
+            cause: error,
+          }),
+        );
+        return;
+      }
+      this.retries.set(entry.threadId, { ...event });
+      this.onError?.(error);
+    }
   }
 }
