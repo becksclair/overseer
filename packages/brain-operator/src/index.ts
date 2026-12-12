@@ -63,6 +63,12 @@ export type BrainOperatorOptions = {
    */
   credentialsFile?: string;
   systemPrompt: string;
+  /**
+   * The system prompt of a new session thread, by thread ID, in place of `systemPrompt`. Read only
+   * when the thread has no committed records; a resumed thread keeps its recorded system message.
+   * If it throws, the thread does not open and nothing is recorded.
+   */
+  foregroundSystemPrompt?: (threadId: string) => string;
   /** Project id that marks brain targets. */
   projectId?: string;
   /** Replaces the provider endpoint, for loopback tests only. */
@@ -167,7 +173,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     // The brain has no tools yet, so every runtime mode behaves the same.
     _runtimeMode?: OperatorThreadMode,
   ): Promise<OperatorContract> {
-    return this.#open(`${voiceSessionId}/${threadGeneration}`, model, this.#options.transcripts);
+    const threadId = `${voiceSessionId}/${threadGeneration}`;
+    return this.#open(threadId, model, this.#options.transcripts, this.#sessionPrompt(threadId));
   }
 
   /**
@@ -183,7 +190,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     // A run is started once; resuming its records here would answer its prompt from the cache.
     if (transcripts.load(threadId).length > 0)
       throw new OperatorBackendError(`Routine run ${runId} has already started`);
-    return this.#open(threadId, model, transcripts);
+    return this.#open(threadId, model, transcripts, () => this.#options.systemPrompt);
   }
 
   /**
@@ -202,7 +209,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
-    return this.#open(threadId, model, undefined, { systemPrompt, toolless: true });
+    return this.#open(threadId, model, undefined, () => systemPrompt, true);
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
@@ -218,7 +225,18 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (target.projectId !== this.projectId || !this.#options.transcripts) {
       throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
     }
-    return this.#open(target.threadId, target.model, this.#options.transcripts);
+    return this.#open(
+      target.threadId,
+      target.model,
+      this.#options.transcripts,
+      this.#sessionPrompt(target.threadId),
+    );
+  }
+
+  /** A session thread's system prompt, read only if the thread has no committed records. */
+  #sessionPrompt(threadId: string): () => string {
+    const foreground = this.#options.foregroundSystemPrompt;
+    return foreground ? () => foreground(threadId) : () => this.#options.systemPrompt;
   }
 
   /** The live operator for `threadId`, or a new one resumed from its committed transcript. */
@@ -226,7 +244,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     threadId: string,
     model: OperatorModelSelection,
     transcripts: BrainTranscripts | undefined,
-    child?: { systemPrompt: string; toolless: true },
+    systemPrompt: () => string,
+    toolless?: true,
   ): Promise<BrainOperator> {
     this.#assertOpen();
     const piModel = this.#model(model);
@@ -245,8 +264,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
         models: this.#models,
         model: piModel,
         thinkingLevel: thinkingLevel(model),
-        systemPrompt: child?.systemPrompt ?? this.#options.systemPrompt,
-        toolless: child?.toolless,
+        systemPrompt,
+        toolless,
         checkAuth: () => this.#checkAuth(),
         // A loopback override must not be redirected elsewhere with the prompt and token.
         fetch: this.#options.baseUrl ? noRedirectFetch : undefined,
@@ -442,7 +461,7 @@ export class OllamaCloudChildManager {
         models: this.#models,
         model: { ...model, baseUrl: this.#baseUrl },
         thinkingLevel: level,
-        systemPrompt,
+        systemPrompt: () => systemPrompt,
         toolless: true,
         checkAuth: () => this.#checkAuth(),
         fetch: this.#fetch,
@@ -490,7 +509,8 @@ type OperatorDeps = {
   models: MutableModels;
   model: Model<any>;
   thinkingLevel: ThinkingLevel | undefined;
-  systemPrompt: string;
+  /** Read only for a thread with no committed records, before anything is recorded. */
+  systemPrompt: () => string;
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
@@ -587,7 +607,7 @@ class BrainOperator implements OperatorContract {
         model: deps.model,
         // A restored transcript already leads with its system message; never add a second one.
         ...(!restored?.messages.length && {
-          systemPrompt: `${deps.systemPrompt}\n\n${fenceInstruction(fresh)}`,
+          systemPrompt: `${deps.systemPrompt()}\n\n${fenceInstruction(fresh)}`,
         }),
         tools: [],
         ...(deps.thinkingLevel && { thinkingLevel: deps.thinkingLevel }),

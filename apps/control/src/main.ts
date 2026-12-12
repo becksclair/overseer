@@ -232,6 +232,7 @@ async function startDaemon(
     process.env,
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
+    (sessionId) => ledger.personaSnapshot(sessionId),
   );
   // Unset keeps every lane as it was; a file that names what the brain cannot run stops startup.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
