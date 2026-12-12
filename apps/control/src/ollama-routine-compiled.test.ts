@@ -98,7 +98,7 @@ async function harness() {
   };
 
   /** Starts the binary in `mode` in the run's directory, with nothing else in its environment. */
-  const start = (mode: "run" | "reconcile", withKey = true) => {
+  const start = (mode: "run" | "reconcile", keyFile: string = credentialsFile) => {
     const child = Bun.spawn([binary, mode], {
       cwd: directory,
       env: {
@@ -108,7 +108,7 @@ async function harness() {
         OLLAMA_BASE_URL: fixture.baseUrl,
         // An ambient key is never used: the run reads only its own file.
         OLLAMA_API_KEY: "ambient",
-        ...(withKey && { OLLAMA_CREDENTIALS: credentialsFile }),
+        OLLAMA_CREDENTIALS: keyFile,
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -159,8 +159,21 @@ async function harness() {
         .slice(7),
     ) as { state: string; error: string | null };
   };
-  const run = (mode: "run" | "reconcile", withKey = true) => finish(start(mode, withKey));
-  return { fixture, runId, read, peek, start, run };
+  const run = (mode: "run" | "reconcile", keyFile?: string) => finish(start(mode, keyFile));
+  /** Leaves a settled run as a daemon that died before settling it would: still running. */
+  const unsettle = () => {
+    const database = new Database(path);
+    try {
+      database
+        .query(
+          "UPDATE routine_executions SET state = 'running', error = NULL, settled_at = NULL WHERE run_id = ?",
+        )
+        .run(runId);
+    } finally {
+      database.close();
+    }
+  };
+  return { directory, fixture, runId, read, peek, start, run, unsettle };
 }
 
 test("the compiled routine runner sends one capped toolless request and keeps its receipt", async () => {
@@ -183,15 +196,21 @@ test("the compiled routine runner sends one capped toolless request and keeps it
     receipt: { admitted: [h.runId], terminal: { kind: "completed" }, open: false },
   });
 
-  // A later boot reconciles from the receipt and sends nothing.
-  expect(await h.run("reconcile")).toMatchObject({ state: "completed" });
+  // A daemon that died after the answer but before settling: the next boot settles the run from
+  // its terminal receipt, under the exited binary's ownership, and sends nothing.
+  h.unsettle();
+  expect(h.peek()).toEqual({
+    state: "running",
+    receipt: { admitted: [h.runId], terminal: { kind: "completed" }, open: false },
+  });
+  expect(await h.run("reconcile")).toEqual({ state: "completed", error: null });
   expect(h.fixture.requests).toHaveLength(1);
 }, 60_000);
 
 test("the compiled routine runner sends nothing without its own key", async () => {
   const h = await harness();
-  const result = await h.run("run", false);
-  expect(result.state).toBe("failed");
+  const result = await h.run("run", join(h.directory, "missing.json"));
+  expect(result).toEqual({ state: "failed", error: "no usable brain credential" });
   expect(h.fixture.requests).toHaveLength(0);
   expect(h.read().receipt.admitted).toEqual([]);
 }, 60_000);
