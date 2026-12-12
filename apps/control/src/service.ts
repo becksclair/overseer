@@ -719,6 +719,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const task = options.activeToolDispatch?.(sessionId);
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
+  /** Whether a dispatch's scope still has its owner: the same client, generation and epochs. */
+  function sameDispatchOwner(expected: DaemonToolScope): boolean {
+    const current = daemonToolScopeForDispatch(expected.sessionId, expected);
+    return current !== undefined && daemonToolScopeKey(current) === daemonToolScopeKey(expected);
+  }
+  /** Whether the session's owner is the admin desktop app, on a brain generation. */
+  function hasDesktopBrainOwner(sessionId: string): boolean {
+    const target = targetFor(ledger.actionSession(sessionId), false);
+    return (
+      target?.session.owner === "desktop" &&
+      target.socket?.data.principal.kind === "admin" &&
+      ledger.operatorGeneration(sessionId)?.driver === "brain"
+    );
+  }
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
     const {
       sessionId,
@@ -2852,6 +2866,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
       return bindDaemonTools(sessionId, dispatchId, trigger);
     },
+    /** The admin desktop owner on a brain generation still owns this dispatch. */
+    ownsDesktopBrain(expected: DaemonToolScope): boolean {
+      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId);
+    },
     bindOperatorTools(
       expected: DaemonToolScope,
       trigger: DaemonToolTrigger,
@@ -2861,10 +2879,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
-      const sameOwner = () => {
-        const current = daemonToolScopeForDispatch(sessionId, expected);
-        return current !== undefined && daemonToolScopeKey(current) === scopeKey;
-      };
+      const sameOwner = () => sameDispatchOwner(expected);
       if (!isCurrentRun() || !sameOwner()) return;
       const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
@@ -2891,16 +2906,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               inputSchema: draftMessageSchema,
             }
           : undefined;
-      const hasDesktopBrainOwner = () => {
-        const target = targetFor(ledger.actionSession(sessionId), false);
-        return (
-          target?.session.owner === "desktop" &&
-          target.socket?.data.principal.kind === "admin" &&
-          ledger.operatorGeneration(sessionId)?.driver === "brain"
-        );
-      };
-      const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner();
-      const desktopBrain = trigger === "user" && hasDesktopBrainOwner();
+      const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
+      const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
       // A pause must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderPauses = () =>
