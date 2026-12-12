@@ -2208,7 +2208,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
       }
       if (!confirmed) {
-        const reason = "T3 Code could not confirm delivery. No interrupt was sent.";
+        const reason = "Overseer could not confirm delivery. No interrupt was sent.";
         ledger.transitionOperatorAction(claimed.commandId, "dispatching", "indeterminate", reason);
         append(task, {
           eventId: `control-indeterminate:${claimed.commandId}`,
