@@ -53,7 +53,7 @@ async function harness() {
     ((await (await call("/v1/routines/learning")).json()) as { routine: Routine | null }).routine;
   const routineRows = () =>
     ledger.database.query("SELECT count(*) AS count FROM routines").get() as { count: number };
-  return { directory, ledger, call, routine, routineRows };
+  return { directory, ledger, service, call, routine, routineRows };
 }
 
 /** Records, as the runner would, that a run whose owner certainly stopped paused the routine. */
@@ -329,7 +329,7 @@ describe("learning routine provisioning", () => {
   });
 
   test("pausing with acknowledgeRun closes an interrupted run and leaves the routine paused", async () => {
-    const { directory, ledger, call, routine } = await harness();
+    const { directory, ledger, service, call, routine } = await harness();
     await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
     await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
     const { id } = (await routine())!;
@@ -372,6 +372,7 @@ describe("learning routine provisioning", () => {
       };
     ledger.reminders.fireDue(now + 3 * DAY, now - DAY);
     expect(runs()).toEqual({ count: 1 });
+    await service.close();
     ledger.close();
     const reopened = new Ledger(join(directory, "ledger.sqlite"));
     cleanups.push(() => reopened.close());
