@@ -621,3 +621,141 @@ describe("daemon attachment spool", () => {
     ledger.close();
   });
 });
+
+const refusal =
+  "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.";
+
+function brainSetup() {
+  const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
+  roots.push(root);
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  ledger.operatorDriver = "brain";
+  const epoch = ledger.startSessionConnection("session-1", "openai", "desktop");
+  return { ledger, epoch, store: new AttachmentStore(join(root, "spool"), ledger) };
+}
+
+const uploadNotes = (store: AttachmentStore, epoch: number) =>
+  store.upload({
+    sessionId: "session-1",
+    ownerId: "desktop-client",
+    epoch,
+    filename: "notes.txt",
+    body: body(new TextEncoder().encode("synthetic notes")),
+  });
+
+const receipts = (ledger: Ledger) =>
+  ledger.database.query("SELECT command_id FROM command_receipts").all();
+
+describe("attachments on a Brain generation", () => {
+  test("refuses before anything is recorded, keeps the upload removable, and the text alone still sends", async () => {
+    const { ledger, epoch, store } = brainSetup();
+    expect(ledger.operatorGeneration("session-1")?.driver).toBe("brain");
+    const uploaded = await uploadNotes(store, epoch);
+    const published: unknown[] = [];
+    const before = receipts(ledger);
+
+    expect(() =>
+      ledger.commitCommand(
+        task(epoch, [uploaded.id]),
+        () => [accepted("command-1")],
+        (event) => published.push(event),
+        undefined,
+        "desktop-client",
+      ),
+    ).toThrow(refusal);
+    expect(published).toEqual([]);
+    expect(receipts(ledger)).toEqual(before);
+    expect(ledger.taskDispatchForCommand("command-1")).toBeNull();
+    expect(ledger.attachmentRecord(uploaded.id)?.boundCommandId).toBeUndefined();
+
+    // Resubmitting just the text is a new command, and it is admitted as before.
+    const text = { ...task(epoch, [], "command-2"), payload: { instruction: "Read these" } };
+    const committed = ledger.commitCommand(
+      text,
+      () => [accepted("command-2")],
+      undefined,
+      undefined,
+      "desktop-client",
+    );
+    expect(committed.duplicate).toBe(false);
+    expect(committed.events[0]?.payload).toEqual({
+      title: "Read",
+      submission: { text: "Read these", attachments: [] },
+    });
+
+    await store.remove(uploaded.id, "session-1", "desktop-client", epoch);
+    expect(ledger.attachmentRecord(uploaded.id)).toBeUndefined();
+    await store.close();
+    ledger.close();
+  });
+
+  test("the generation's pinned driver decides, not the override for new generations", async () => {
+    // A T3 generation still takes attachments after the override moves new generations to Brain.
+    const t3 = setup();
+    t3.ledger.setOperatorDriverOverride(t3.ledger.operatorDriverOverride().revision, "brain");
+    const t3Upload = await uploadNotes(t3.store, t3.epoch);
+    expect(
+      t3.ledger.commitCommand(
+        task(t3.epoch, [t3Upload.id]),
+        () => [accepted("command-1")],
+        undefined,
+        undefined,
+        "desktop-client",
+      ).duplicate,
+    ).toBe(false);
+    await t3.store.close();
+    t3.ledger.close();
+
+    // A Brain generation still refuses them after the override moves new generations to T3.
+    const brain = brainSetup();
+    brain.ledger.setOperatorDriverOverride(brain.ledger.operatorDriverOverride().revision, "t3");
+    const brainUpload = await uploadNotes(brain.store, brain.epoch);
+    expect(() =>
+      brain.ledger.commitCommand(
+        task(brain.epoch, [brainUpload.id]),
+        () => [accepted("command-1")],
+        undefined,
+        undefined,
+        "desktop-client",
+      ),
+    ).toThrow(refusal);
+    await brain.store.close();
+    brain.ledger.close();
+  });
+
+  test("an exact replay of a task admitted on T3 keeps its receipt after a Reset onto Brain", async () => {
+    const { ledger, epoch, store } = setup();
+    const uploaded = await uploadNotes(store, epoch);
+    const command = task(epoch, [uploaded.id]);
+    ledger.commitCommand(
+      command,
+      () => [accepted(command.commandId)],
+      undefined,
+      undefined,
+      "desktop-client",
+    );
+    // The task ends, so the session may be Reset onto a Brain generation.
+    ledger.claimTaskDispatch(command.commandId);
+    ledger.transitionTaskDispatch(command.commandId, "dispatching", "completed");
+    ledger.operatorDriver = "brain";
+    ledger.commitSessionReset({
+      protocolVersion: 1,
+      sessionId: "session-1",
+      provider: "openai",
+      connectionEpoch: epoch,
+      eventId: "event-reset",
+      commandId: "reset-1",
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: "2026-08-01T12:01:00.000Z",
+      type: "SessionReset",
+      payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+    });
+    expect(ledger.operatorGeneration("session-1")?.driver).toBe("brain");
+    expect(
+      ledger.commitCommand(command, () => [], undefined, undefined, "desktop-client").duplicate,
+    ).toBe(true);
+    await store.close();
+    ledger.close();
+  });
+});
