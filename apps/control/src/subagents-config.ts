@@ -5,8 +5,9 @@ import { z } from "zod";
  * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1-2): named `(provider, model, effort)`
  * tandems and the subagent types that use them. This first version supports `quietPrep` only:
  * one static tandem on the brain's provider, Ollama Cloud or Anthropic, or, with `adaptive`, two to four
- * brain tandems that a Decisions picker chooses between once per child. Anything else is refused
- * rather than ignored.
+ * brain tandems that a Decisions picker chooses between once per child. A static tandem may name a
+ * `fallbackTandem` on another of those providers, tried once when the first refuses before
+ * sending (ADR 0002 §4). Anything else is refused rather than ignored.
  */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
@@ -33,15 +34,23 @@ const subagentsConfigSchema = z
         adaptive: z
           .strictObject({ picker: z.literal("decisions"), candidates: z.array(tandemName) })
           .optional(),
+        fallbackTandem: tandemName.optional(),
       }),
     }),
   })
-  // A static route has exactly one tandem, so no unvalidated entry can sit beside it; an adaptive
-  // one defines exactly its candidates, checked with them below.
+  .refine(
+    ({ subagents }) =>
+      subagents.quietPrep.adaptive === undefined ||
+      subagents.quietPrep.fallbackTandem === undefined,
+    { message: "A fallback tandem is for a static route only", path: ["subagents", "quietPrep"] },
+  )
+  // A static route defines exactly its tandem and any fallback, so no unvalidated entry can sit
+  // beside them; an adaptive one defines exactly its candidates, checked with them below.
   .refine(
     ({ tandems, subagents }) =>
-      subagents.quietPrep.adaptive !== undefined || Object.keys(tandems).length === 1,
-    { message: "Define exactly one tandem", path: ["tandems"] },
+      subagents.quietPrep.adaptive !== undefined ||
+      Object.keys(tandems).length === (subagents.quietPrep.fallbackTandem === undefined ? 1 : 2),
+    { message: "Define exactly the quietPrep tandem and its fallback", path: ["tandems"] },
   );
 
 export type SubagentsConfig = {
@@ -51,6 +60,8 @@ export type SubagentsConfig = {
     model: OperatorModelSelection;
     /** Present when the Decisions picker chooses each child's tandem from these candidates. */
     adaptive?: QuietPrepCandidates;
+    /** A static route's backup on another provider, for a refusal before anything was sent. */
+    fallback?: { tandem: string; model: OperatorModelSelection };
   };
 };
 
@@ -105,10 +116,23 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
     }
     return { quietPrep: { tandem: name, model: selection.static.model, adaptive: selection } };
   }
+  const model = resolveTandem("OVERSEER_SUBAGENTS_CONFIG", name, tandem, catalog).model;
+  const fallbackName = subagents.quietPrep.fallbackTandem;
+  if (fallbackName === undefined) return { quietPrep: { tandem: name, model } };
+  const fallback = tandems[fallbackName];
+  if (!fallback || fallbackName === name)
+    throw new Error(`OVERSEER_SUBAGENTS_CONFIG: quietPrep names unknown fallback ${fallbackName}`);
+  // Another provider, so one refusal cannot be retried on the credential that just refused it.
+  if (fallback.provider === tandem.provider)
+    throw new Error("OVERSEER_SUBAGENTS_CONFIG: the fallback tandem must use another provider");
   return {
     quietPrep: {
       tandem: name,
-      model: resolveTandem("OVERSEER_SUBAGENTS_CONFIG", name, tandem, catalog).model,
+      model,
+      fallback: {
+        tandem: fallbackName,
+        model: resolveTandem("OVERSEER_SUBAGENTS_CONFIG", fallbackName, fallback, catalog).model,
+      },
     },
   };
 }

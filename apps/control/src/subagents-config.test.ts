@@ -77,9 +77,14 @@ describe("subagents config", () => {
     ],
     ["another subagent type", `${valid}\n[subagents.executor]\ntandem = "quiet-fast"\n`, "invalid"],
     [
+      "a fallback that is not defined",
+      valid.replace('tandem = "quiet-fast"', 'tandem = "quiet-fast"\nfallbackTandem = "gone"'),
+      "Define exactly",
+    ],
+    [
       "a second tandem, even one never selected",
       `${valid}\n[tandems.spare]\nprovider = "openai-codex"\nmodel = "gpt-nope"\neffort = "low"\ndescription = "Unused"\n`,
-      "Define exactly one tandem",
+      "Define exactly the quietPrep tandem",
     ],
     ["a version it does not know", valid.replace("version = 1", "version = 2"), "invalid"],
     ["an effort outside the tandem set", valid.replace('"low"', '"max"'), "invalid"],
@@ -120,6 +125,61 @@ describe("subagents config", () => {
     expect(() =>
       parseSubagentsConfig(ollama.replace("gpt-oss:120b", "fixture-reasoner"), withOllama),
     ).toThrow("unknown model fixture-reasoner");
+  });
+
+  test("a static tandem may fall back to one tandem on another provider", () => {
+    const withAnthropic = { providers: [...catalog.providers, ...anthropicCatalog().providers] };
+    const backup = `[tandems.quiet-backup]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+effort = "low"
+description = "Backup quotes"
+`;
+    const config = `${valid.replace('tandem = "quiet-fast"', 'tandem = "quiet-fast"\nfallbackTandem = "quiet-backup"')}\n${backup}`;
+    expect(parseSubagentsConfig(config, withAnthropic).quietPrep).toEqual({
+      tandem: "quiet-fast",
+      model: {
+        instanceId: "openai-codex",
+        model: "fixture-reasoner",
+        options: [{ id: "reasoningEffort", value: "low" }],
+      },
+      fallback: {
+        tandem: "quiet-backup",
+        model: {
+          instanceId: "anthropic",
+          model: "claude-haiku-5-5",
+          options: [{ id: "reasoningEffort", value: "low" }],
+        },
+      },
+    });
+
+    const refused: Array<[string, string]> = [
+      // The same provider, so a refusal would be retried on the credential that refused it.
+      [
+        config
+          .replace('provider = "anthropic"', 'provider = "openai-codex"')
+          .replace("claude-haiku-5-5", "fixture-plain"),
+        "another provider",
+      ],
+      [
+        config.replace('fallbackTandem = "quiet-backup"', 'fallbackTandem = "quiet-fast"'),
+        "unknown fallback",
+      ],
+      [
+        `${config}\n[tandems.spare]\nprovider = "anthropic"\nmodel = "claude-haiku-5-5"\neffort = "low"\ndescription = "Unused"\n`,
+        "Define exactly",
+      ],
+      [config.replace("claude-haiku-5-5", "claude-opus-5-5"), "unknown model claude-opus-5-5"],
+      [
+        config.replace(
+          'fallbackTandem = "quiet-backup"',
+          'fallbackTandem = "quiet-backup"\n[subagents.quietPrep.adaptive]\npicker = "decisions"\ncandidates = ["quiet-fast", "quiet-backup"]',
+        ),
+        "static route only",
+      ],
+    ];
+    for (const [text, message] of refused)
+      expect(() => parseSubagentsConfig(text, withAnthropic)).toThrow(message);
   });
 
   test("the static tandem may run on Anthropic, on a model and effort it offers", () => {

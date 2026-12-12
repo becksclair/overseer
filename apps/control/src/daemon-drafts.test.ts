@@ -474,7 +474,7 @@ test("upgrading a populated schema 43 ledger adds the draft store and keeps its 
     ledger.database.exec("DROP TABLE daemon_drafts; PRAGMA user_version = 43");
     ledger.close();
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 46 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 47 });
     expect(ledger.database.query("PRAGMA integrity_check").get()).toEqual({
       integrity_check: "ok",
     });

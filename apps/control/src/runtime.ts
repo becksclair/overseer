@@ -59,6 +59,7 @@ import {
   QUIET_PREP_BACKGROUND_LEAD,
   type QuietPrepAdaptive,
   type QuietPrepBrain,
+  type QuietPrepFallback,
   runQuietPrepChild,
 } from "./quiet-prep.ts";
 import {
@@ -388,6 +389,8 @@ export type OperatorRuntimeOptions = Omit<
     brain: QuietPrepBrain;
     model: OperatorModelSelection;
     adaptive?: QuietPrepAdaptive;
+    /** A static backup on another provider; each emission is keyed to its own call. */
+    fallback?: Omit<QuietPrepFallback, "invocation">;
   };
   fetchLocalWeather?: typeof fetchLocalWeather;
 };
@@ -3883,7 +3886,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     child?: (
       signal: AbortSignal,
       current: () => boolean,
-    ) => Promise<{ completed: boolean; brief?: string }>,
+    ) => Promise<{ completed: boolean; brief?: string; unsent?: true }>,
   ): Promise<{ completed: boolean; brief?: string }> => {
     // T3 look-ups wait for T3 Code: while it is down they neither connect nor report errors. A
     // child depends only on the brain, whose pre-turn check refuses it without a credential.
@@ -3949,6 +3952,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       if (child) {
         const result = await child(abort.signal, current);
+        // A request held before its claim, such as one delivered again, reached no provider, so
+        // it does not use up one of the call's checks.
+        if (result.unsent && kind === "context") lane.count -= 1;
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
         return result;
@@ -4029,14 +4035,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       quietPrepPrompt(conversation),
       "context",
       quietPrep &&
-        ((signal, current) =>
-          runQuietPrepChild({
-            ...quietPrep,
+        ((signal, current) => {
+          const { fallback, ...route } = quietPrep;
+          return runQuietPrepChild({
+            ...route,
+            ...(fallback && {
+              fallback: {
+                ...fallback,
+                invocation: {
+                  sessionId: call.voiceSessionId,
+                  providerSessionId: call.providerSessionId,
+                  providerCallId: call.providerCallId,
+                  connectionEpoch,
+                },
+              },
+            }),
             conversation,
             earlierBriefs: quietLanes.get(call.voiceSessionId)?.briefs ?? [],
             signal,
             current,
-          })),
+          });
+        }),
     );
     if (!result.brief) return;
     quietLanes.get(call.voiceSessionId)?.briefs.push(result.brief);

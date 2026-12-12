@@ -244,8 +244,8 @@ tandem = "quiet-fast"
 ```
 
 - **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
-- **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3 or another provider. Nothing about the child is stored.
-- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key, subagent type or fallback stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
+- **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3, or to another provider unless you configure a [fallback](#static-fallback). Nothing about the child is stored, apart from a fallback's claims, described there.
+- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key or subagent type stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
 
 #### On Ollama Cloud
 
@@ -261,7 +261,7 @@ description = "Picks quotes from the conversation"
 
 - **New recipient.** Opting in sends the same conversation excerpt to Ollama Cloud. The daemon says so on stdout at startup.
 - **Its own key only.** Put the key in a file named by `OVERSEER_OLLAMA_CREDENTIALS` as `{"ollama-cloud": {"type": "api_key", "key": "..."}}`. The file must be a regular file (not a link) owned by the daemon's user, mode `0600` or stricter, with no second name. Startup refuses the brain's credential file under any name. The daemon reads it before every child and never rewrites, repairs or refreshes it, so a file that fails these checks makes the check unavailable until you fix it, and removing it stops the next child.
-- **Fails closed.** Without a usable key, the check is skipped before anything is sent. It never uses `OLLAMA_API_KEY` or any other environment variable, the brain's credential or T3. Requests go only to the pinned endpoint and never follow a redirect. The foreground operator, routines and the brain are unchanged.
+- **Fails closed.** Without a usable key, the check is skipped before anything is sent, unless you configured a [fallback](#static-fallback). It never uses `OLLAMA_API_KEY` or any other environment variable, the brain's credential or T3. Requests go only to the pinned endpoint and never follow a redirect. The foreground operator, routines and the brain are unchanged.
 
 #### On Anthropic
 
@@ -310,6 +310,21 @@ candidates = ["quiet-fast", "quiet-deep"]
 - **Once per check, after the credential check.** Without a usable brain credential the picker sends nothing to Decisions. The pick is never repeated or retried on another tandem.
 - **The default otherwise.** An unconfident answer, a name outside the candidates, a failed request or no answer within 1.5 seconds runs the default tandem. A hang-up, replacement or owner change during the pick starts no child, whatever Decisions answers; the request is cancelled when the check ends, or at the deadline.
 - **Brain tandems only.** Every candidate must be an `openai-codex` tandem the brain offers, defined exactly once, and the default must be one of them. Ollama Cloud stays a static route. A missing credential, a timeout, an unusable answer or a cancellation never brings in another provider or credential: the check runs on the default tandem or not at all.
+
+#### Static fallback
+
+A static tandem can name one `fallbackTandem` on a different provider. Define exactly the two tandems:
+
+```toml
+[subagents.quietPrep]
+tandem = "quiet-fast"
+fallbackTandem = "quiet-backup"
+```
+
+- **Only a refusal before sending.** The child moves to the fallback only when the first provider refuses it before sending anything because its credential is missing or expired. An invalid or unreachable credential never fails over: either can also mean a credential file that couldn't be read or written, and an invalid one a blocked environment variable. Once the first provider has the excerpt, a failure, timeout, quota error or cancellation ends the check. A hang-up or owner change does too. The fallback's own refusal ends it as well; there is no second hop or retry.
+- **Blocked settings stop both.** While an environment variable either API-key route refuses is set, such as `ANTHROPIC_API_KEY`, neither provider runs. This is checked before the first provider and again at its refusal.
+- **Once per request.** Each `prepare_context` request the voice model makes is claimed in the session ledger before either provider runs, keyed by the session and that request's id. A delivered-again request runs nowhere, whatever happened to the first, and a request with no usable id is skipped. A request the voice model makes again under a new id counts as new, within the usual five checks per call. The route change is recorded before the fallback is sent anything. Claims hold only ids, providers, the refusal reason and the outcome, never conversation text, and are removed with the session's history. Claims left open by a stopped daemon are closed at startup and never resent.
+- **Both recipients disclosed.** The fallback's provider and key are set up as if it were the main tandem, with the same key file and startup checks. At startup the daemon prints one line on stdout for each recipient. A fallback can't be combined with a [picked](#picked-per-check) route.
 
 ## Voice configuration
 
