@@ -541,13 +541,14 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
     admin.socket.send(JSON.stringify(approve));
     expect(await result).toMatchObject({ kind: "approval", outcome: "created" });
     admin.socket.send(JSON.stringify(approve));
-    const answers = async () => {
-      await Bun.sleep(50);
-      return admin.messages.filter(
+    const answers = () =>
+      admin.messages.filter(
         (message) => message.type === "command" && message.commandId === "approve-create",
       );
-    };
-    expect((await answers()).map(({ duplicate }) => duplicate)).toEqual([false, true]);
+    // Wait for both receipts rather than assuming the duplicate arrives within a fixed delay.
+    const answered = Date.now() + 2_000;
+    while (answers().length < 2 && Date.now() < answered) await Bun.sleep(10);
+    expect(answers().map(({ duplicate }) => duplicate)).toEqual([false, true]);
     expect(ledger.reminders.scheduled()).toMatchObject([
       { title: future.title, kind: "once", dueAt: future.dueAt, timezone: "UTC" },
     ]);
