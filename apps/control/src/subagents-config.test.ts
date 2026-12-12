@@ -245,3 +245,89 @@ describe("adaptive quietPrep candidates", () => {
     expect(() => quietPrepCandidates(value, catalog)).toThrow(message);
   });
 });
+
+describe("adaptive quietPrep in the config file", () => {
+  const adaptive = `
+version = 1
+
+[tandems.fast]
+provider = "openai-codex"
+model = "fixture-reasoner"
+effort = "low"
+description = "Quick quotes from a short exchange"
+
+[tandems.deep]
+provider = "openai-codex"
+model = "fixture-reasoner"
+effort = "high"
+description = "Careful quotes from a long, tangled exchange"
+
+[subagents.quietPrep]
+tandem = "fast"
+
+[subagents.quietPrep.adaptive]
+picker = "decisions"
+candidates = ["fast", "deep"]
+`;
+
+  test("the named Decisions picker chooses between the candidates, defaulting to the static tandem", () => {
+    const { quietPrep } = parseSubagentsConfig(adaptive, catalog);
+    expect(quietPrep.tandem).toBe("fast");
+    expect(quietPrep.model).toEqual({
+      instanceId: "openai-codex",
+      model: "fixture-reasoner",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    });
+    expect(quietPrep.adaptive?.static.name).toBe("fast");
+    expect(
+      quietPrep.adaptive?.candidates.map(({ name, description }) => [name, description]),
+    ).toEqual([
+      ["fast", "Quick quotes from a short exchange"],
+      ["deep", "Careful quotes from a long, tangled exchange"],
+    ]);
+  });
+
+  test("a static route stays static: no picker without the adaptive table", () => {
+    expect(parseSubagentsConfig(valid, catalog).quietPrep.adaptive).toBeUndefined();
+  });
+
+  test.each([
+    ["no picker named", adaptive.replace('picker = "decisions"\n', ""), "invalid"],
+    ["another picker", adaptive.replace('"decisions"', '"random"'), "invalid"],
+    [
+      "an unknown adaptive key",
+      adaptive.replace('picker = "decisions"', 'picker = "decisions"\ntimeoutMs = 9000'),
+      "invalid",
+    ],
+    ["one candidate", adaptive.replace('["fast", "deep"]', '["fast"]'), "invalid"],
+    [
+      "a static tandem outside the candidates",
+      adaptive.replace('["fast", "deep"]', '["deep", "fast2"]'),
+      "candidate",
+    ],
+    [
+      "a defined tandem that is not a candidate",
+      `${adaptive}\n[tandems.spare]\nprovider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "medium"\ndescription = "Spare"\n`,
+      "exactly the candidate tandems",
+    ],
+    [
+      "an Ollama Cloud candidate",
+      adaptive.replace(
+        'provider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "high"',
+        'provider = "ollama-cloud"\nmodel = "gpt-oss:120b"\neffort = "high"',
+      ),
+      "invalid",
+    ],
+    [
+      "a candidate effort the model lacks",
+      adaptive.replace(
+        'model = "fixture-reasoner"\neffort = "high"',
+        'model = "fixture-plain"\neffort = "high"',
+      ),
+      "does not take effort high",
+    ],
+  ])("refuses %s", (_case, text, message) => {
+    const withOllama = { providers: [...catalog.providers, ...ollamaCloudCatalog().providers] };
+    expect(() => parseSubagentsConfig(text, withOllama)).toThrow(message);
+  });
+});

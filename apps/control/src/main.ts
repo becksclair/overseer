@@ -6,6 +6,7 @@ import { timingSafeEqual } from "node:crypto";
 import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
 import {
   createAnswerPicker,
+  createTandemPicker,
   createBackgroundJudge,
   createNarrationJudge,
   createRegisterJudge,
@@ -251,6 +252,8 @@ async function startDaemon(
     }
     console.log("quietPrep sends conversation excerpts to Ollama Cloud (ollama.com)");
   }
+  if (subagents?.quietPrep.adaptive)
+    console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
   // Scheduled learning reviews run on the brain, but only for a routine created with the learning
   // executor; none is created here.
   const routineOwner = currentOwner();
@@ -429,7 +432,19 @@ async function startDaemon(
     brainCredentialsConfigured: Boolean(process.env.OVERSEER_BRAIN_CREDENTIALS),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    ...(subagents && { quietPrep: { brain: quietPrepBrain, model: subagents.quietPrep.model } }),
+    ...(subagents && {
+      quietPrep: {
+        brain: quietPrepBrain,
+        model: subagents.quietPrep.model,
+        // Once per child, after its credential check; any unusable answer keeps the static tandem.
+        ...(subagents.quietPrep.adaptive && {
+          adaptive: {
+            selection: subagents.quietPrep.adaptive,
+            pick: createTandemPicker(decisions),
+          },
+        }),
+      },
+    }),
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE
       ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }
