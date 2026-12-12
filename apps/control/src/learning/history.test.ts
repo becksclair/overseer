@@ -990,3 +990,70 @@ test("a skill write refuses malformed Unicode and an already ineligible record",
   expect((await readSkill(workspace, "retry-playback")).sha256).toBeNull();
   expect(intents(db)).toEqual([]);
 });
+
+test("recovery keeps an intent it cannot settle and stops the review until it can", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    written.sha256,
+  );
+  db.exec("PRAGMA busy_timeout = 0");
+  ledger.exec("BEGIN EXCLUSIVE");
+  try {
+    await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code: "SQLITE_BUSY" });
+  } finally {
+    ledger.exec("ROLLBACK");
+  }
+  expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+  // Once the ledger is free, the published write is acknowledged.
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+test("recovery withdraws an intent whose workspace no longer exists", async () => {
+  const { db, add } = fixture();
+  const ref = add(9);
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    join(project(), "removed"),
+    sha256(learnedSkill("Retry.")),
+  );
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("a write whose acknowledgement cannot reach the ledger still reports its published skill", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  db.exec("PRAGMA busy_timeout = 0");
+  // Another connection locks the ledger once the skill is published.
+  const lock = () => queueMicrotask(() => ledger.exec("BEGIN EXCLUSIVE"));
+  try {
+    const error = await writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      content,
+      "absent",
+      lock,
+    ).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      name: "SkillPublishedUnacknowledged",
+      written: { name: "retry-playback", sha256: sha256(content) },
+      cause: { code: "SQLITE_BUSY" },
+    });
+  } finally {
+    if (ledger.inTransaction) ledger.exec("ROLLBACK");
+  }
+  expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});

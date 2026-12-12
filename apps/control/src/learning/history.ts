@@ -433,10 +433,12 @@ export async function writeLearnedSkill(
   try {
     await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
   } catch (error) {
-    // The published skill stays. While its record remains, recovery settles the intent; once the
-    // record is gone, this write is never acknowledged.
-    if (!db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef))
-      db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    // The published skill stays. While its record remains, or if that cannot be told, recovery
+    // settles the intent; once the record is gone, this write is never acknowledged.
+    try {
+      if (!db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef))
+        db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    } catch {}
     throw new SkillPublishedUnacknowledged(written, { cause: error });
   }
   return written;
@@ -456,7 +458,11 @@ export async function recoverSkillWrites(db: Database) {
     await withWriteLock(write.workspace, 0, async () => {
       // A writer that held the lock may have withdrawn or settled this intent since it was listed.
       if (!db.query(`SELECT 1 FROM skill_writes WHERE ${exactIntent}`).get(...intent)) return;
-      const skill = await readSkill(write.workspace, write.skill).catch(() => null);
+      // A skill that cannot be read as a learned skill does not hold the write.
+      const skill = await readSkill(write.workspace, write.skill).catch((error: unknown) => {
+        if (error instanceof SkillWriteError) return null;
+        throw error;
+      });
       const eligible = db
         .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
         .get(write.sourceRef);
@@ -468,7 +474,9 @@ export async function recoverSkillWrites(db: Database) {
     }).catch((error: unknown) => {
       // A live writer holds the lock; its intent stays for it or a later run to settle.
       if (error instanceof SkillWriteError && error.code === "busy") return;
-      // Anything else leaves the record pending.
+      // Anything else is inconclusive, so the intent stays and the review stops here, unless the
+      // workspace no longer exists and so cannot hold the write.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       settle();
     });
   }
