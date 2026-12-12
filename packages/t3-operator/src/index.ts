@@ -43,10 +43,12 @@ import {
 } from "./problem-report.ts";
 import { readThreadModelSelection } from "./model-selection.ts";
 import { uploadAttachments } from "./upload.ts";
+import { codingWorkerHost, type CodingWorkerHost, type CodingWorkerTarget } from "./worker-host.ts";
 
 export * from "./credential.ts";
 export * from "./mcp-client.ts";
 export * from "./display.ts";
+export * from "./worker-host.ts";
 
 export interface T3ReadOnlyInspector {
   listThreads(input?: { limit?: number; projectId?: string }): Promise<{
@@ -1127,6 +1129,13 @@ export class T3OperatorManager implements OperatorManagerContract {
 
   async #shell(threadId: string): Promise<ThreadShell> {
     return (await this.#client.call<ThreadRead>("t3_thread_read", { threadId, limit: 1 })).thread;
+  }
+
+  /** Workers in the owner-configured project, launched only under the enforced coding policy. */
+  codingWorkerHost(target: CodingWorkerTarget): CodingWorkerHost {
+    if (target.projectId === this.projectId)
+      throw new Error("Coding workers cannot run in the operator project");
+    return codingWorkerHost(this.#client, target);
   }
 
   /** Strict read-only inspection facade for T3 thread co-presence (cannot approve or mutate). */
