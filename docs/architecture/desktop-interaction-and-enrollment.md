@@ -12,17 +12,24 @@ Scroll ownership is explicit. Before new content is appended, the renderer recor
 
 Questions and approvals open the text drawer because their original structured content and explicit response controls remain authoritative. Voice never silently answers or approves them.
 
-## Desktop attachment contract
+## Chat attachments
 
-Attachments are desktop-only and accompany one non-empty typed instruction. A submission may include at most five files, 10 MiB each and 20 MiB combined. Accepted content is PNG, JPEG, WebP, PDF, or valid UTF-8 text/source content normalized to `text/plain`; other binary content is rejected.
+In a T3 session, type a message and attach up to **five files**, at most **10 MiB each** and **20 MiB total**. Both clients preserve file order.
 
-Electron main owns the native picker and upload. The sandboxed renderer sees names, sizes, opaque IDs, and uploading/ready/failed state, but never a host path. Removing an unsubmitted ready file calls the authenticated delete endpoint. The composer retains its draft and attachment state until durable `TaskSteer` admission succeeds.
+- **Desktop** uploads on selection. Electron's main process keeps local paths out of the renderer. Uploading or failed files block Send, even if other files are ready. Remove failed files and add them again if needed. Removing a ready file requests deletion of its upload.
+- **Android** uploads the selected files one by one when you press Send. If any upload fails, submission stops and the draft stays in the composer.
 
-`POST /v1/sessions/{sessionId}/attachments` streams bytes through the authenticated live connection fence without increasing the 512 KiB control-message ceiling. The daemon writes a restrictive private temporary file, validates size and content, computes SHA-256, and atomically promotes it into the private spool under an opaque ID. Ownership is fenced by client, session, and connection epoch.
+**Brain** sessions allow uploads but refuse messages with files when you press Send. The daemon accepts no task and leaves the uploads unbound. Both clients keep the draft. Remove all files to send just the text, or select them again in a T3 session. Changing the default operator leaves the current session generation unchanged.
 
-Task admission validates the ordered attachment IDs and transactionally binds them to the command. The durable authoritative submission event includes bounded `AttachmentMetadata`, allowing replay without host paths. Dispatch resolves the admitted bytes, verifies integrity again, and appends ordered OpenCode file parts as daemon-generated `data:` URLs after the text and any transcript-tail part. Missing, corrupt, cross-owner, or unready content fails closed before `promptAsync`.
+The daemon accepts PNG, JPEG, GIF, WebP, AVIF, PDF, audio (WAV, MP3, Ogg, FLAC, M4A, WebM), video (MP4, WebM, Ogg, QuickTime) and UTF-8 text or source without NUL bytes (`text/plain`). It checks file signatures and uses the filename to distinguish some containers, such as `.weba` and `.ogv`. HEIC and unrecognized binary files are rejected.
 
-Unbound uploads are removed when explicitly discarded or after one hour of inactivity. Admitted bytes remain until the task is terminal and are then retained for a 24-hour recovery grace before purge. History deletion removes remaining session blobs. Reuse requires choosing the file again.
+### Delivery and retention
+
+The authenticated `POST /v1/sessions/{sessionId}/attachments` streams bytes to the daemon's private spool. `TaskSteer` references the files by ID. In one transaction the daemon checks the client, session and connection epoch, binds the ordered files to the command and records their metadata with the submission. Select stale files again.
+
+The daemon rechecks size and SHA-256 before dispatch. The T3 adapter prepares and uploads each file in order, then calls `t3_thread_send_attachments` with the message and all file references. If delivery is uncertain, the adapter reports an indeterminate result and skips automatic resend because this call has no retry key.
+
+Unbound uploads become eligible for cleanup **more than one hour after creation**. The daemon sweeps when the attachment store starts and after history deletion is finalized. There is no hourly timer. Admitted files stay available for chat replay beyond 24 hours after task completion. Deleting the session's history removes its attachment records and the sweep removes the local files.
 
 ## Browser domain filtering for desktop awareness
 
