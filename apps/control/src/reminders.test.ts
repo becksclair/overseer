@@ -1762,6 +1762,7 @@ describe("moving a one-shot an owner approved", () => {
     expect(move(target.id, bound, T0 + 1000, T0 + 1000)).toBe("elapsed");
     expect(() => move(target.id, bound, T0 + 2 * HOUR, T0)).toThrow("different exact instant");
     expect(() => move(target.id, bound, Number.NaN, T0)).toThrow("different exact instant");
+    expect(() => move(target.id, bound, 8.64e15 + 1, T0)).toThrow("different exact instant");
     expect(() => ledger.reminders.rescheduleBound(target.id, bound, T0 + 3 * HOUR, T0)).toThrow(
       "approval transaction",
     );

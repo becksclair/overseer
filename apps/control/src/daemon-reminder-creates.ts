@@ -64,6 +64,10 @@ const createReminderInput = z.strictObject({
   timezone: z.string().refine(namedZone, "timezone must be a named IANA time zone"),
 });
 
+/** Whether a stored title, however it was created, can be shown exactly on a card. */
+export const displayableTitle = (title: string) =>
+  createReminderInput.shape.title.safeParse(title).success;
+
 /** Offered only to a desktop Brain owner whose client shows reminder create cards. */
 export const createReminderTool = {
   name: "create_reminder",
