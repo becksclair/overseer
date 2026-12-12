@@ -194,17 +194,35 @@ describe("scheduled learning runs", () => {
     const watchRules = new WatchRulesBroker({ store: new WatchRuleStore(h.ledger.database) });
     const rule = watchRules.addRule({ name: "Disposable fixture watch", action: "badge" });
     const effect = `call:remove_watch_rule ${JSON.stringify({ ruleId: rule.id })}`;
-    const { executor, offered } = inProcess(h, effect);
-    // The model's answer is paced so the run stays live while the test uses its binding.
-    h.fixture.pace(100);
-    const asked = h.fixture.nextRequest();
+    // The run cannot settle until `release`: its outcome is read from its event stream, which
+    // this test holds, so the binding is certainly live while it is probed.
+    const release = Promise.withResolvers<void>();
+    const dispatched = Promise.withResolvers<OperatorToolBinding>();
+    const { executor, manager } = learningParts(h.ledger, h.paths, currentOwner(), {
+      prompt: effect,
+      onOperator(operator) {
+        const dispatch = operator.dispatch.bind(operator);
+        const events = operator.events.bind(operator);
+        operator.dispatch = (action, options) => {
+          if (options?.tools) dispatched.resolve(options.tools);
+          return dispatch(action, options);
+        };
+        operator.events = async (...args) => {
+          const stream = await events(...args);
+          return (async function* () {
+            await release.promise;
+            yield* stream;
+          })();
+        };
+      },
+    });
+    cleanups.push(() => manager.close());
     const runner = h.ledger.reminders.routineRunner({ learning: executor });
     cleanups.push(() => runner.stop());
     runner.drain();
 
     // While the run is live, its binding still serves the routine's own read (the control)...
-    await asked;
-    const tools = offered[0]!;
+    const tools = await dispatched.promise;
     const read = await tools.invoke("learning_next_evidence", {}, { toolCallId: "control" });
     expect(JSON.stringify(read)).toContain(h.sourceRef);
     // ...but refuses the foreground effect tools by name.
@@ -218,6 +236,8 @@ describe("scheduled learning runs", () => {
         reason: `Unknown learning tool ${name}`,
       });
     }
+    expect(h.execution().state).toBe("running");
+    release.resolve();
     await until(() => h.execution().state === "completed");
 
     expect(tools.tools.map(({ name }) => name)).not.toContain("remove_watch_rule");
