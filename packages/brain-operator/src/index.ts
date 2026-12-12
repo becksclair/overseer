@@ -112,7 +112,7 @@ const EPHEMERAL_THREAD = /^ephemeral:[^/]+$/;
 /**
  * One committed record. `kind` and `payload` belong to this package: store them unchanged and
  * return them in order. `capture` is set only on finalized user and assistant text that memory may
- * keep: a prompt whose receipt is `eligible`, and answers from runs that took only such prompts.
+ * keep: eligible prompts, and answers until a private prompt or connector result enters context.
  */
 export type BrainTranscriptRecord = {
   kind: string;
@@ -667,8 +667,8 @@ class BrainOperator implements OperatorContract {
   /** Commands whose receipt allows memory capture; any other policy keeps them out of it. */
   readonly #eligible = new Set<string>();
   /**
-   * Whether the context holds, or a run in progress took, a prompt memory must not keep. Every
-   * later answer can draw on it, so from then on this generation offers no answers to memory.
+   * Once a private prompt or connector result enters context, every later answer in this
+   * generation could repeat it. Eligible user prompts are still captured independently.
    */
   #excluded = false;
   /**
@@ -1073,7 +1073,7 @@ class BrainOperator implements OperatorContract {
           message.stopReason !== "error";
         const text = message.role === "user" ? userText(message) : final ? textOf(message) : "";
         const commandId = this.#commands.get(message);
-        // Memory sees an eligible prompt, and an answer only from a run that took no other kind.
+        // A tool result reaches the model only after this message commits.
         const capturable =
           message.role === "user"
             ? this.#isEligible(message)
@@ -1092,7 +1092,8 @@ class BrainOperator implements OperatorContract {
           this.#lose();
           throw error;
         }
-        if (message.role === "user" && !this.#isEligible(message)) this.#excluded = true;
+        if ((message.role === "user" && !this.#isEligible(message)) || personalRead(message))
+          this.#excluded = true;
         if (message.role !== "assistant" || !final || !text) return;
         this.#sawText = true;
         const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
@@ -1290,6 +1291,31 @@ const SOURCE = /^[a-z0-9_-]+$/;
 /** The source of payloads the daemon returns without naming one. */
 const DAEMON_SOURCE = "daemon";
 
+const PERSONAL_SOURCES = new Set(["obsidian", "fastmail", "google-calendar", "google-contacts"]);
+const EXCLUDE_CAPTURE = "exclude-from-memory";
+
+function personalRead(message: AgentMessage) {
+  if (message.role !== "toolResult") return false;
+  if (message.details === EXCLUDE_CAPTURE) return true;
+  // Earlier versions stored the source only in the opening tag this adapter wrote.
+  const first = message.content[0];
+  if (first?.type !== "text") return false;
+  const source = /^<untrusted_data_[0-9a-f]{32} source="([a-z0-9_-]+)">/.exec(first.text)?.[1];
+  return source !== undefined && PERSONAL_SOURCES.has(source);
+}
+
+/** Older daemons could queue answers for capture after a connector read. Their transcript
+ * still records the source. Stop at an unreadable record rather than send a private answer. */
+export function firstPrivateRead(records: Iterable<{ sequence: number; payload: string }>) {
+  for (const { sequence, payload } of records) {
+    try {
+      if (personalRead(JSON.parse(payload).message)) return sequence;
+    } catch {
+      return sequence;
+    }
+  }
+}
+
 /** Pi's view of a dispatch's tools. Failures reach the model without their text. */
 function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
   return binding.tools.map(({ name, description, inputSchema, validateRawArguments }) => {
@@ -1326,7 +1352,7 @@ function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
  * Every payload the model sees is fenced, labelled results and plain ones alike: a daemon result
  * can still carry editable text such as a rule name. A denial is flagged as an error, fenced too.
  */
-function toolResult(result: unknown, nonce: string): AgentToolResult<undefined> {
+function toolResult(result: unknown, nonce: string): AgentToolResult {
   const tagged = typeof result === "object" && result !== null && "kind" in result;
   if (tagged && result.kind === "denied" && "reason" in result) {
     return toolText(fence(nonce, DAEMON_SOURCE, result.reason), true);
@@ -1334,7 +1360,9 @@ function toolResult(result: unknown, nonce: string): AgentToolResult<undefined> 
   if (tagged && result.kind === "untrusted" && "source" in result) {
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
-    return toolText(fence(nonce, source, "data" in result ? result.data : null));
+    const output = toolText(fence(nonce, source, "data" in result ? result.data : null));
+    // Pi stores details with the message and sends only the fenced content to the model.
+    return PERSONAL_SOURCES.has(source) ? { ...output, details: EXCLUDE_CAPTURE } : output;
   }
   return toolText(fence(nonce, DAEMON_SOURCE, result));
 }
@@ -1443,6 +1471,7 @@ function restore(records: BrainTranscriptRecord[]) {
   let openRunTook: string[] = [];
   const deliver = (message: AgentMessage, commandId: unknown) => {
     messages.push(message);
+    if (personalRead(message)) excluded = true;
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
       if (message.role === "user") excluded = true;

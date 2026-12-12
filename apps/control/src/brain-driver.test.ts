@@ -495,6 +495,7 @@ describe("brain driver", () => {
           ]);
           expect(requests).toEqual(["GET https://api.fastmail.com/jmap/session", `POST ${apiUrl}`]);
           expect(tokenReads).toBe(1);
+          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
         } else {
           expect(tokenReads).toBe(0);
           expect(requests).toEqual([]);
@@ -568,6 +569,7 @@ describe("brain driver", () => {
       // The note's text never appears outside the fence, so it cannot close it early.
       expect(fixture.requests[1]!.toolOutputs[0]!.match(/<\/untrusted_data_/g)).toHaveLength(1);
       expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("marker-7d1c");
+      expect(captured(ledger, "voice-1").map((turn) => turn.role)).toEqual(["user"]);
       expect(t3.created).toEqual([]);
     } finally {
       socket.close();

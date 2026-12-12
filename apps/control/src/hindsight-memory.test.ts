@@ -945,6 +945,66 @@ test("schema 41 preserves the current brain transcript and starts with capture o
   }
 });
 
+test.each([0, 2])(
+  "startup skips queued answers after a personal read with cursor at %i",
+  async (cursor) => {
+    using fixture = memoryFixture();
+    const ledger = new Ledger(":memory:");
+    const feed = daemonCaptureFixture(ledger);
+    const hindsight = configureHindsight(
+      ledger.database,
+      { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" },
+      captureError,
+    )!;
+    const thread = brainThreadId(scope.sessionId, scope.threadGeneration);
+    const transcripts = ledger.brainTranscripts.transcripts;
+    const answer = (text: string) =>
+      transcripts.commit(thread, {
+        kind: "message",
+        payload: JSON.stringify({ message: { role: "assistant", content: text } }),
+        capture: { role: "assistant", text },
+      });
+    answer("Before the read");
+    const result = {
+      role: "toolResult",
+      toolName: "obsidian_read_note",
+      content: [
+        {
+          type: "text",
+          text: `<untrusted_data_${"a".repeat(32)} source="obsidian">"Private"</untrusted_data_${"a".repeat(32)}>`,
+        },
+      ],
+      isError: false,
+    };
+    transcripts.commit(thread, { kind: "message", payload: JSON.stringify({ message: result }) });
+    const receipts = new HindsightReceipts(ledger.database);
+    for (let index = 0; index < cursor; index++) {
+      expect(receipts.accountCapture(scope, index, index + 1)).toBe(true);
+    }
+    // Earlier versions marked the assistant's answer eligible even after a note read.
+    answer("Private");
+    feed.commit("Next request");
+    const stop = startHindsightCapture({
+      database: ledger.database,
+      feed,
+      hindsight,
+      isCurrent: alwaysCurrent,
+      onError: captureError,
+    });
+    try {
+      await feed.drained;
+      expect([...fixture.documents.values()]).toEqual(
+        cursor ? ["Next request"] : ["Before the read", "Next request"],
+      );
+      expect(receipts.cursor(scope)).toBe(4);
+      expect(transcripts.load(thread)[2]?.capture?.text).toBe("Private");
+    } finally {
+      await stop();
+      ledger.close();
+    }
+  },
+);
+
 test("startup capture performs only opted-in work and preserves the old bank's receipts", async () => {
   using first = memoryFixture();
   using second = memoryFixture({ bank: "new-capture-bank" });

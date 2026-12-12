@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { firstPrivateRead } from "@overseer/brain-operator";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
@@ -46,22 +48,38 @@ export function startHindsightCapture({
   onError: () => void;
 }) {
   const pending = database
-    .query<CaptureScope, []>(`
-    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration
+    .query<CaptureScope & { lastAnswer: number | null }, []>(`
+    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration,
+           MAX(entry.sequence) FILTER (WHERE entry.capture_role = 'assistant') AS lastAnswer
     FROM operator_thread_bindings binding
     LEFT JOIN hindsight_capture_cursors cursor
       ON cursor.session_id = binding.voice_session_id AND cursor.thread_generation = binding.thread_generation
+    JOIN brain_transcript_entries entry
+      ON entry.voice_session_id = binding.voice_session_id
+      AND entry.thread_generation = binding.thread_generation
+      AND entry.sequence > COALESCE(cursor.sequence, 0)
     WHERE binding.status = 'active' AND binding.driver = 'brain'
-      AND EXISTS (
-        SELECT 1 FROM brain_transcript_entries entry
-        WHERE entry.voice_session_id = binding.voice_session_id
-          AND entry.thread_generation = binding.thread_generation
-          AND entry.sequence > COALESCE(cursor.sequence, 0)
-          AND entry.capture_role IS NOT NULL AND entry.capture_text IS NOT NULL
-      )
+      AND entry.capture_role IS NOT NULL AND entry.capture_text IS NOT NULL
+    GROUP BY binding.voice_session_id, binding.thread_generation
     ORDER BY binding.voice_session_id
   `)
     .all();
+
+  // Only an older daemon can have queued these answers. A read before the cursor still
+  // influenced them. Keep the local transcript intact and account for each skipped row.
+  const stopAnswers = new Map<string, number>();
+  const messages = database.query<{ sequence: number; payload: string }, [string, number, number]>(`
+    SELECT sequence, payload FROM brain_transcript_entries
+    WHERE voice_session_id = ? AND thread_generation = ? AND sequence < ?
+      AND kind = 'message' AND capture_role IS NULL
+    ORDER BY sequence
+  `);
+  for (const { voiceSessionId, threadGeneration, lastAnswer } of pending) {
+    if (lastAnswer === null) continue;
+    const first = firstPrivateRead(messages.iterate(voiceSessionId, threadGeneration, lastAnswer));
+    if (first !== undefined)
+      stopAnswers.set(brainThreadId(voiceSessionId, threadGeneration), first);
+  }
 
   const queue = new Map<string, HindsightScope>();
   let stopped = false;
@@ -72,10 +90,18 @@ export function startHindsightCapture({
     for (const [key, scope] of queue) {
       queue.delete(key);
       try {
+        const first = stopAnswers.get(key);
         const result = await hindsight.capture(
           scope,
-          ({ sessionId, threadGeneration }, after, limit) =>
-            feed.readPage({ voiceSessionId: sessionId, threadGeneration }, after, limit),
+          ({ sessionId: voiceSessionId, threadGeneration }, after, limit) => {
+            const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
+            if (first === undefined) return page;
+            return page.map((row) =>
+              row.sequence > first && row.capture?.role === "assistant"
+                ? { sequence: row.sequence, capture: null }
+                : row,
+            );
+          },
           () => !stopped && hindsight.captureEnabled && isCurrent(scope) === true,
         );
         if (result === "retry" && !stopped) {
@@ -104,7 +130,7 @@ export function startHindsightCapture({
 
   function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
     if (stopped) return;
-    queue.set(JSON.stringify([voiceSessionId, threadGeneration]), {
+    queue.set(brainThreadId(voiceSessionId, threadGeneration), {
       sessionId: voiceSessionId,
       threadGeneration,
     });
