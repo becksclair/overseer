@@ -1,6 +1,6 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -32,6 +32,11 @@ const EXIT_DEADLINE_MS = 3_000;
 
 const work = await mkdtemp(join(tmpdir(), "brain-compiled-"));
 afterAll(() => rm(work, { recursive: true, force: true }));
+// Each binary is about 90 MB, and CI runs tests on a 256 MB tmpfs: keep only the current test's.
+afterEach(async () => {
+  for (const name of await readdir(work))
+    await rm(join(work, name), { recursive: true, force: true });
+});
 
 test(
   "the compiled brain refreshes an expired credential once, runs a turn, a steer and an abort on it, then exits",
