@@ -51,6 +51,11 @@ import {
   QUIET_PREP_SYSTEM_PROMPT,
   type QuietPrepPicker,
 } from "./quiet-prep.ts";
+import {
+  failoverReasons,
+  type QuietPrepClaims,
+  QuietPrepFailovers,
+} from "./quiet-prep-failover.ts";
 import { parseSubagentsConfig, quietPrepCandidates } from "./subagents-config.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -12790,6 +12795,8 @@ async function quietPrepCall(
     ollama?: { withKey: boolean };
     /** Runs the child on Anthropic with its own key file; the brain keeps its own. */
     anthropic?: true;
+    /** Runs the child on the brain, falling back to Anthropic on a refusal before sending. */
+    fallback?: true;
     /**
      * Builds the route from a subagents file as the daemon does, with `createTandemPicker` on this
      * Decisions fetch when the file is adaptive.
@@ -12806,7 +12813,8 @@ async function quietPrepCall(
       baseUrl: completions.baseUrl,
     });
   const messages = startAnthropicFixture();
-  const anthropicKeyFile = options.anthropic && (await fixtureAnthropicCredentials());
+  const anthropicKeyFile =
+    (options.anthropic || options.fallback) && (await fixtureAnthropicCredentials());
   const anthropic = anthropicKeyFile
     ? new AnthropicChildManager({ credentialsFile: anthropicKeyFile, baseUrl: messages.baseUrl })
     : undefined;
@@ -12835,6 +12843,8 @@ async function quietPrepCall(
     discard: (operator: OperatorContract) => brain.discard(operator),
     probe: () => brain.probe(),
   };
+  // The runtime owns the ledger, so the claims open it at their first use.
+  const claims = (): QuietPrepClaims => new QuietPrepFailovers(runtime.ledger.database);
   const scripted = pick
     ? {
         brain: recordingBrain,
@@ -12868,11 +12878,29 @@ async function quietPrepCall(
           },
         },
       }
-    : ollama
-      ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
-      : anthropic
-        ? { brain: anthropic, model: ANTHROPIC_QUIET_MODEL }
-        : { brain, model: QUIET_MODEL };
+    : options.fallback && anthropic
+      ? {
+          brain,
+          model: QUIET_MODEL,
+          fallback: {
+            brain: anthropic,
+            model: ANTHROPIC_QUIET_MODEL,
+            primaryProvider: BRAIN_PROVIDER,
+            claims: {
+              claim: (...args) => claims().claim(...args),
+              reroute: (...args) => claims().reroute(...args),
+              settle: (...args) => claims().settle(...args),
+              refused: (...args) => claims().refused(...args),
+            } satisfies QuietPrepClaims,
+            failoverOn: failoverReasons(BRAIN_PROVIDER),
+            policyBlocked: () => false,
+          },
+        }
+      : ollama
+        ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
+        : anthropic
+          ? { brain: anthropic, model: ANTHROPIC_QUIET_MODEL }
+          : { brain, model: QUIET_MODEL };
   // Composed as main.ts does from the file; it replaces the scripted route above.
   const { decisions } = options;
   const configured = decisions && parseSubagentsConfig(decisions.config, await brain.catalog());
@@ -12914,11 +12942,11 @@ async function quietPrepCall(
     });
   await renewCall();
   let id = 0;
-  const prepare = (instruction = CONVERSATION) =>
+  const prepare = (instruction = CONVERSATION, providerCallId = `prep-${++id}`) =>
     runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
       providerSessionId: "rtc_voice_1",
-      providerCallId: `prep-${++id}`,
+      providerCallId,
       name: "prepare_context",
       instruction,
     });
@@ -13378,6 +13406,66 @@ describe("a quietPrep child on Anthropic", () => {
       expect(call.messages.completed).toBe(0);
       expect(call.messages.requests).toHaveLength(1);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+describe("a quietPrep child with a static fallback", () => {
+  test("a brain without a credential sends nothing; Anthropic answers once; the redelivered emission runs nowhere", async () => {
+    const call = await quietPrepCall({ fallback: true, withCredential: false });
+    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    try {
+      await call.prepare(CONVERSATION, "overseer_emission-1");
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      );
+      // The same emission delivered again: already claimed, so neither provider is asked.
+      await call.prepare(CONVERSATION, "overseer_emission-1");
+      await Bun.sleep(100);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.messages.requests).toHaveLength(1);
+      expect(call.manager.created).toEqual([]);
+      expect(
+        call.runtime.ledger.database
+          .query(
+            `SELECT session_id, provider_session_id, provider_call_id, connection_epoch,
+             primary_provider, route, primary_reason, fallback_provider, outcome
+             FROM quiet_prep_failovers`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          session_id: "voice-1",
+          provider_session_id: "rtc_voice_1",
+          provider_call_id: "overseer_emission-1",
+          connection_epoch: call.session.connectionEpoch,
+          primary_provider: BRAIN_PROVIDER,
+          route: "fallback",
+          primary_reason: "credential-missing",
+          fallback_provider: ANTHROPIC_PROVIDER,
+          outcome: "completed",
+        },
+      ]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a brain that is accepted and then fails is never retried on Anthropic", async () => {
+    const call = await quietPrepCall({ fallback: true });
+    call.fixture.fail(500, "upstream down");
+    try {
+      await call.prepare(CONVERSATION, "overseer_emission-2");
+      await until(() => call.fixture.requests.length > 0);
+      await Bun.sleep(150);
+      expect(call.messages.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+      expect(
+        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all(),
+      ).toEqual([{ route: "primary", outcome: "failed" }]);
     } finally {
       await call.close();
     }

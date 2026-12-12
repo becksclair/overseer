@@ -2,7 +2,14 @@ import type {
   OperatorContract,
   OperatorModelSelection,
   OperatorEvent,
+  OperatorUnavailableReason,
 } from "@overseer/operator-contract";
+import {
+  claimableInvocation,
+  type QuietPrepClaims,
+  type QuietPrepInvocation,
+  type QuietPrepRefusal,
+} from "./quiet-prep-failover.ts";
 import type { QuietPrepCandidates, ResolvedTandem } from "./subagents-config.ts";
 
 /**
@@ -176,6 +183,30 @@ export function groundedBrief(
 const TERMINAL = new Set<OperatorEvent["kind"]>(["completed", "failed", "cancelled"]);
 
 /**
+ * The static backup for the child (ADR 0002 §4): a second provider tried once, only when the
+ * primary refused before anything was sent. Each emission is claimed before either provider can
+ * start, so a redelivered `prepare_context` never runs twice.
+ */
+export type QuietPrepFallback = {
+  brain: QuietPrepBrain;
+  model: OperatorModelSelection;
+  primaryProvider: string;
+  claims: QuietPrepClaims;
+  /** The emission this child answers; without a stable key the child holds instead. */
+  invocation: QuietPrepInvocation | undefined;
+  /** The primary refusals that move the child to the fallback (`failoverReasons`). */
+  failoverOn: ReadonlySet<OperatorUnavailableReason>;
+  /** Whether a process setting could change either provider's request; then neither runs. */
+  policyBlocked: () => boolean;
+};
+
+type Attempt =
+  | { refused: OperatorUnavailableReason }
+  | { refused?: undefined; completed: boolean; brief?: string };
+
+const NOT_COMPLETED = { completed: false } as const;
+
+/**
  * Runs one child for one `prepare_context`. The signal ends it at any point: the thread is
  * discarded, which aborts its run and releases it, and nothing it says afterwards is used.
  */
@@ -189,10 +220,13 @@ export async function runQuietPrepChild(options: {
   current: () => boolean;
   /** With it, the child's tandem is picked once before it starts; its static tandem replaces `model`. */
   adaptive?: QuietPrepAdaptive;
+  /** With it, a pre-send refusal from the primary moves the child to this provider, once. */
+  fallback?: QuietPrepFallback;
 }): Promise<{ completed: boolean; brief?: string }> {
-  const { brain, signal, adaptive } = options;
+  const { brain, signal, adaptive, fallback } = options;
   const excerpt = boundedExcerpt(options.conversation);
-  if (!excerpt || signal.aborted) return { completed: false };
+  if (!excerpt || signal.aborted) return NOT_COMPLETED;
+  if (fallback) return runWithFallback(options, fallback, excerpt);
   let model = options.model;
   if (adaptive) {
     // A fresh credential check, not the manager's last known state: no pick for a child that
@@ -200,14 +234,96 @@ export async function runQuietPrepChild(options: {
     try {
       await brain.probe();
     } catch {
-      return { completed: false };
+      return NOT_COMPLETED;
     }
     const tandem = await selectTandem(adaptive, excerpt, signal, options.current);
-    if (!tandem) return { completed: false };
+    if (!tandem) return NOT_COMPLETED;
     model = tandem.model;
     // Again with nothing awaited before creation: the call may have changed as selection returned.
-    if (signal.aborted || !options.current()) return { completed: false };
+    if (signal.aborted || !options.current()) return NOT_COMPLETED;
   }
+  const result = await attemptChild(brain, model, excerpt, options);
+  return result.refused ? NOT_COMPLETED : result;
+}
+
+const outcomeOf = (result: Attempt) =>
+  result.refused ? "refused" : result.completed ? "completed" : "failed";
+
+/** Receipts are best-effort once the route is fixed; the startup sweep closes an open one. */
+function record(write: () => unknown): void {
+  try {
+    write();
+  } catch {}
+}
+
+async function runWithFallback(
+  options: Parameters<typeof runQuietPrepChild>[0],
+  fallback: QuietPrepFallback,
+  excerpt: string,
+): Promise<{ completed: boolean; brief?: string }> {
+  const { signal, current } = options;
+  const { claims, invocation } = fallback;
+  // Without a stable key a redelivery could not be recognised, so nothing runs.
+  if (!invocation || !claimableInvocation(invocation)) return NOT_COMPLETED;
+  // A process setting that could change either request stops both, before any claim or send.
+  if (fallback.policyBlocked() || !current()) return NOT_COMPLETED;
+  let claimId: string | undefined;
+  try {
+    claimId = claims.claim(invocation, fallback.primaryProvider);
+  } catch {
+    return NOT_COMPLETED;
+  }
+  // Any earlier claim, whatever became of it, means this emission already had its one run.
+  if (!claimId) return NOT_COMPLETED;
+  const id = claimId;
+  const accepted = () => record(() => claims.settle(id, "accepted"));
+  const attempt = async (route: QuietPrepBrain, model: OperatorModelSelection) => {
+    try {
+      return await attemptChild(route, model, excerpt, options, accepted);
+    } catch (error) {
+      record(() => claims.settle(id, "failed"));
+      throw error;
+    }
+  };
+  const refuse = (reason: QuietPrepRefusal) => {
+    record(() => claims.refused(id, reason));
+    return NOT_COMPLETED;
+  };
+
+  const primary = await attempt(options.brain, options.model);
+  if (!primary.refused) {
+    record(() => claims.settle(id, outcomeOf(primary)));
+    return primary;
+  }
+  // Read once at the refusal: a setting seen here keeps the refusal a policy one even if it is
+  // gone a moment later, so it can never become a credential retry on the other provider.
+  if (fallback.policyBlocked()) return refuse("policy");
+  if (!fallback.failoverOn.has(primary.refused)) return refuse(primary.refused);
+  if (signal.aborted || !current()) return refuse(primary.refused);
+  // The route change is recorded before the fallback is sent anything; a failed record holds.
+  let rerouted = false;
+  try {
+    rerouted = claims.reroute(id, primary.refused, fallback.model.instanceId);
+  } catch {}
+  if (!rerouted) return NOT_COMPLETED;
+  // No second hop: the fallback's own refusal ends the child.
+  const backup = await attempt(fallback.brain, fallback.model);
+  record(() => claims.settle(id, outcomeOf(backup)));
+  return backup.refused ? NOT_COMPLETED : backup;
+}
+
+/**
+ * One child on one provider. A refusal is reported only when the provider said, before sending,
+ * that it cannot run: admission refused for a credential. Everything else is final.
+ */
+async function attemptChild(
+  brain: QuietPrepBrain,
+  model: OperatorModelSelection,
+  excerpt: string,
+  options: Parameters<typeof runQuietPrepChild>[0],
+  onAccepted?: () => void,
+): Promise<Attempt> {
+  const { signal } = options;
   const childId = crypto.randomUUID();
   // The selection is fixed for this child: it is never picked again, or tried on another tandem.
   // Asked synchronously after the brain's last credential read and before anything leaves: an
@@ -223,7 +339,7 @@ export async function runQuietPrepChild(options: {
     const events = await operator.events(signal);
     // The call or its owner can change without ending the lane: checked again before anything is
     // sent, with nothing awaited in between.
-    if (signal.aborted || !options.current()) return { completed: false };
+    if (signal.aborted || !options.current()) return NOT_COMPLETED;
     const nonce = crypto.randomUUID().replaceAll("-", "");
     const sent = await operator.dispatch({
       kind: "prompt",
@@ -231,7 +347,15 @@ export async function runQuietPrepChild(options: {
       commandId: childId,
       ingestionPolicy: "exclude",
     });
-    if (sent.kind !== "accepted") return { completed: false };
+    if (sent.kind !== "accepted") {
+      // Only an admission refusal for a credential, on a lane that is still this call's, can
+      // move the child; a closed thread, an ended lane or any other rejection cannot.
+      const live = !signal.aborted && options.current();
+      return sent.kind === "rejected" && sent.unavailable && live
+        ? { refused: sent.unavailable }
+        : NOT_COMPLETED;
+    }
+    onAccepted?.();
     let reply: string | undefined;
     let outcome: OperatorEvent["kind"] | undefined;
     for await (const event of events) {
@@ -241,7 +365,7 @@ export async function runQuietPrepChild(options: {
         break;
       }
     }
-    if (outcome !== "completed" || signal.aborted) return { completed: false };
+    if (outcome !== "completed" || signal.aborted) return NOT_COMPLETED;
     const brief = reply ? groundedBrief(reply, excerpt, options.earlierBriefs) : undefined;
     return brief ? { completed: true, brief } : { completed: true };
   } finally {

@@ -22,7 +22,8 @@ import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import type { QuietPrepBrain } from "./quiet-prep.ts";
+import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
+import { failoverReasons, QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
@@ -41,9 +42,11 @@ import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
   ANTHROPIC_PROVIDER,
+  anthropicAmbientSettings,
   anthropicCatalog,
   BRAIN_PROVIDER,
   OLLAMA_CLOUD_PROVIDER,
+  ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
 } from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
@@ -276,34 +279,69 @@ async function startDaemon(
     throw new StartupError(errorMessage(error), { cause: error });
   });
   // An Ollama Cloud or Anthropic tandem gets its own manager and key; any other keeps the brain's.
-  let quietPrepBrain: QuietPrepBrain = brain.manager;
-  let quietPrepRoute: { close(): Promise<void> } | undefined;
-  const quietPrepProvider = subagents?.quietPrep.model.instanceId;
-  if (quietPrepProvider === OLLAMA_CLOUD_PROVIDER) {
-    try {
-      quietPrepBrain = quietPrepRoute = ollamaCloudFromEnvironment(process.env);
-    } catch (error) {
-      throw new StartupError(errorMessage(error), { cause: error });
+  const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
+  const quietPrepBrainFor = async (provider: string, lead: string): Promise<QuietPrepBrain> => {
+    if (provider === OLLAMA_CLOUD_PROVIDER) {
+      const ollama = ollamaCloudFromEnvironment(process.env);
+      quietPrepRoutes.push(ollama);
+      console.log(`${lead} conversation excerpts to Ollama Cloud (ollama.com)`);
+      return ollama;
     }
-    console.log("quietPrep sends conversation excerpts to Ollama Cloud (ollama.com)");
-  } else if (quietPrepProvider === ANTHROPIC_PROVIDER) {
-    // Selected deliberately, so its key file is required and checked now, and again at each send.
-    try {
+    if (provider === ANTHROPIC_PROVIDER) {
+      // Selected deliberately, so its key file is required and checked now, and again at each send.
       const anthropic = anthropicFromEnvironment(process.env);
-      quietPrepBrain = quietPrepRoute = anthropic;
-      await anthropic.probe().catch(async (error: unknown) => {
-        await anthropic.close();
+      quietPrepRoutes.push(anthropic);
+      await anthropic.probe().catch((error: unknown) => {
         throw error instanceof OperatorUnavailableError
           ? new Error(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${error.reason})`)
           : error;
       });
-    } catch (error) {
-      throw new StartupError(errorMessage(error), { cause: error });
+      console.log(
+        `${lead} conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS`,
+      );
+      return anthropic;
     }
-    console.log(
-      "quietPrep sends conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS",
-    );
+    return brain.manager;
+  };
+  const closeQuietPrepRoutes = () =>
+    Promise.allSettled(quietPrepRoutes.splice(0).map((route) => route.close()));
+  let quietPrepBrain: QuietPrepBrain = brain.manager;
+  let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
+  try {
+    if (subagents) {
+      const { model, fallback } = subagents.quietPrep;
+      quietPrepBrain = await quietPrepBrainFor(model.instanceId, "quietPrep sends");
+      if (fallback) {
+        const providers = [model.instanceId, fallback.model.instanceId];
+        if (fallback.model.instanceId === BRAIN_PROVIDER)
+          console.log(
+            "When its first provider refuses before sending, quietPrep sends conversation excerpts to the brain",
+          );
+        quietPrepFallback = {
+          brain: await quietPrepBrainFor(
+            fallback.model.instanceId,
+            "When its first provider refuses before sending, quietPrep sends",
+          ),
+          model: fallback.model,
+          primaryProvider: model.instanceId,
+          claims: new QuietPrepFailovers(ledger.database),
+          failoverOn: failoverReasons(model.instanceId),
+          // Read at each decision: a setting either API-key route would honour stops both.
+          policyBlocked: () =>
+            providers.some(
+              (provider) =>
+                (provider === ANTHROPIC_PROVIDER && anthropicAmbientSettings().length > 0) ||
+                (provider === OLLAMA_CLOUD_PROVIDER && ollamaCloudAmbientSettings().length > 0),
+            ),
+        };
+      }
+    }
+  } catch (error) {
+    await closeQuietPrepRoutes();
+    throw new StartupError(errorMessage(error), { cause: error });
   }
+  // Claims a previous process left open are closed, never resent.
+  new QuietPrepFailovers(ledger.database).abandonUnsettled();
   if (subagents?.quietPrep.adaptive)
     console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
   // Scheduled learning reviews run on the brain, but only for a routine created with the learning
@@ -495,6 +533,7 @@ async function startDaemon(
             pick: createTandemPicker(decisions),
           },
         }),
+        ...(quietPrepFallback && { fallback: quietPrepFallback }),
       },
     }),
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
@@ -553,7 +592,7 @@ async function startDaemon(
       } finally {
         try {
           // The quiet lane only starts discarding its child; wait for it to settle.
-          await quietPrepRoute?.close();
+          await closeQuietPrepRoutes();
         } finally {
           ledger.close();
         }

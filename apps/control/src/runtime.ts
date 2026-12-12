@@ -59,6 +59,7 @@ import {
   QUIET_PREP_BACKGROUND_LEAD,
   type QuietPrepAdaptive,
   type QuietPrepBrain,
+  type QuietPrepFallback,
   runQuietPrepChild,
 } from "./quiet-prep.ts";
 import {
@@ -388,6 +389,8 @@ export type OperatorRuntimeOptions = Omit<
     brain: QuietPrepBrain;
     model: OperatorModelSelection;
     adaptive?: QuietPrepAdaptive;
+    /** A static backup on another provider; each emission is keyed to its own call. */
+    fallback?: Omit<QuietPrepFallback, "invocation">;
   };
   fetchLocalWeather?: typeof fetchLocalWeather;
 };
@@ -4029,14 +4032,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       quietPrepPrompt(conversation),
       "context",
       quietPrep &&
-        ((signal, current) =>
-          runQuietPrepChild({
-            ...quietPrep,
+        ((signal, current) => {
+          const { fallback, ...route } = quietPrep;
+          return runQuietPrepChild({
+            ...route,
+            ...(fallback && {
+              fallback: {
+                ...fallback,
+                invocation: {
+                  sessionId: call.voiceSessionId,
+                  providerSessionId: call.providerSessionId,
+                  providerCallId: call.providerCallId,
+                  connectionEpoch,
+                },
+              },
+            }),
             conversation,
             earlierBriefs: quietLanes.get(call.voiceSessionId)?.briefs ?? [],
             signal,
             current,
-          })),
+          });
+        }),
     );
     if (!result.brief) return;
     quietLanes.get(call.voiceSessionId)?.briefs.push(result.brief);

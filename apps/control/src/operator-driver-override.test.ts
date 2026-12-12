@@ -117,7 +117,7 @@ describe("operator driver override", () => {
 
     const upgraded = new Ledger(path);
     try {
-      expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 46 });
+      expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 47 });
       expect(tables(upgraded)).toEqual([...before.keys(), "operator_driver_override"].toSorted());
       for (const [table, contents] of before) expect(rows(upgraded, table)).toEqual(contents);
       expect(upgraded.operatorDriverOverride()).toEqual({ revision: 1, driver: null });
