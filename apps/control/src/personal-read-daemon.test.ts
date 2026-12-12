@@ -4,10 +4,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { fastmailReadToolName } from "./fastmail-read.ts";
+import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 
 const token = "fixture-control-token";
-const fastmailToken = "fmu1-synthetic-daemon-token";
-const variable = "OVERSEER_FASTMAIL_READ_CONFIG";
+const fastmail = {
+  variable: "OVERSEER_FASTMAIL_READ_CONFIG",
+  file: "fastmail.json",
+  tool: fastmailReadToolName,
+  disclosure: "selected Fastmail mailbox",
+  config: {
+    accountId: "fixture-account",
+    mailboxId: "fixture-mailbox",
+    apiUrl: "https://api.fastmail.com/jmap/api/",
+    token: "fmu1-synthetic-daemon-token",
+  },
+};
+const calendar = {
+  variable: "OVERSEER_GOOGLE_CALENDAR_READ_CONFIG",
+  file: "calendar.json",
+  tool: googleCalendarReadToolName,
+  disclosure: "selected Google calendar",
+  config: {
+    clientId: "fixture-client.apps.googleusercontent.com",
+    clientSecret: "fixture-daemon-client-secret",
+    refreshToken: "1//fixture-daemon-refresh-token",
+    calendarId: "fixture-calendar@example.invalid",
+  },
+};
+const sources = [fastmail, calendar];
+const secrets = [
+  fastmail.config.token,
+  fastmail.config.mailboxId,
+  calendar.config.clientSecret,
+  calendar.config.refreshToken,
+  calendar.config.calendarId,
+];
 
 type ModelRequest = { tools?: { name: string }[]; input: { tools?: { name: string }[] }[] };
 
@@ -57,22 +88,21 @@ async function readUntil(stdout: ReadableStream<Uint8Array>, line: string) {
   return { output, found: true, rest };
 }
 
-test.each(["configured", "unset", "unsafe"] as const)(
-  "a fresh daemon with %s Fastmail read startup",
+test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar"] as const)(
+  "a fresh daemon with %s personal read startup",
   async (configuration) => {
     const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
     const credentials = await fixtureCredentials();
-    const configPath = join(home, "fastmail.json");
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        accountId: "fixture-account",
-        mailboxId: "fixture-mailbox",
-        apiUrl: "https://api.fastmail.com/jmap/api/",
-        token: fastmailToken,
-      }),
-      { mode: configuration === "unsafe" ? 0o644 : 0o600 },
-    );
+    const unsafeSource =
+      configuration === "unsafe Fastmail"
+        ? fastmail
+        : configuration === "unsafe Calendar"
+          ? calendar
+          : undefined;
+    for (const source of sources)
+      await writeFile(join(home, source.file), JSON.stringify(source.config), {
+        mode: source === unsafeSource ? 0o644 : 0o600,
+      });
     const requests: ModelRequest[] = [];
     const model = Bun.serve({
       hostname: "127.0.0.1",
@@ -112,7 +142,10 @@ test.each(["configured", "unset", "unsafe"] as const)(
           OVERSEER_OPERATOR_DRIVER: "brain",
           OVERSEER_BRAIN_CREDENTIALS: credentials,
           OVERSEER_BRAIN_BASE_URL: `${model.url.origin}/backend-api`,
-          ...(configuration !== "unset" && { [variable]: configPath }),
+          ...(configuration !== "unset" &&
+            Object.fromEntries(
+              sources.map((source) => [source.variable, join(home, source.file)]),
+            )),
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -122,21 +155,18 @@ test.each(["configured", "unset", "unsafe"] as const)(
     try {
       const stderr = new Response(daemon.stderr).text();
       const started = await readUntil(daemon.stdout, `overseerd listening on 127.0.0.1:${port}\n`);
-      if (configuration === "unsafe") {
+      if (unsafeSource) {
         expect(started.found).toBe(false);
         expect(await daemon.exited).not.toBe(0);
         const diagnostics = started.output + (await stderr);
-        expect(diagnostics).toContain(variable);
-        expect(diagnostics).not.toContain(fastmailToken);
-        expect(diagnostics).not.toContain("fixture-mailbox");
+        expect(diagnostics).toContain(unsafeSource.variable);
+        for (const secret of secrets) expect(diagnostics).not.toContain(secret);
         expect(requests).toEqual([]);
         return;
       }
       expect(started.found).toBe(true);
-      expect(started.output.includes("selected Fastmail mailbox")).toBe(
-        configuration === "configured",
-      );
-      expect(started.output).not.toContain(fastmailToken);
+      for (const { disclosure } of sources)
+        expect(started.output.includes(disclosure)).toBe(configuration === "configured");
 
       const completion = Promise.withResolvers<void>();
       const Socket = WebSocket as unknown as new (
@@ -186,15 +216,14 @@ test.each(["configured", "unset", "unsafe"] as const)(
       ]);
       expect(requests.length).toBeGreaterThan(0);
       for (const request of requests) {
-        expect(toolNames(request).includes(fastmailReadToolName)).toBe(
-          configuration === "configured",
-        );
-        expect(JSON.stringify(request)).not.toContain(fastmailToken);
+        for (const { tool } of sources)
+          expect(toolNames(request).includes(tool)).toBe(configuration === "configured");
+        for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
       }
       daemon.kill();
       await daemon.exited;
-      expect(await stderr).not.toContain(fastmailToken);
-      expect(await started.rest).not.toContain(fastmailToken);
+      const output = (await stderr) + (await started.rest);
+      for (const secret of secrets) expect(output).not.toContain(secret);
     } finally {
       socket?.close();
       daemon.kill();
