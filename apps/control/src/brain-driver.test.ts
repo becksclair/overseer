@@ -15,7 +15,11 @@ import {
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
-import { DEFAULT_VOICE_SETTINGS, type VoiceSettings } from "@overseer/protocol";
+import {
+  CONTACT_LOOKUP_INSTRUCTION,
+  DEFAULT_VOICE_SETTINGS,
+  type VoiceSettings,
+} from "@overseer/protocol";
 import { OpenAiLiveGateway, type ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
@@ -230,15 +234,18 @@ async function connect(
   await new Promise<void>((resolve) =>
     socket.addEventListener("open", () => resolve(), { once: true }),
   );
+  const errors: string[] = [];
   const session = Promise.withResolvers<number>();
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data));
     if (message.type === "session") session.resolve(message.connectionEpoch);
+    if (message.type === "error") errors.push(message.error.message);
   });
   socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
   const epoch = await session.promise;
   return {
     epoch,
+    errors,
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     close: () => socket.close(),
   };
@@ -1102,7 +1109,7 @@ describe("brain driver", () => {
     }
   });
 
-  test.each(["admin", "device", "absent"] as const)(
+  test.each(["admin", "device", "absent", "unselected", "revoked", "t3"] as const)(
     "selected Contacts names through TaskSteer and Pi (%s)",
     async (scenario) => {
       const deviceId = crypto.randomUUID();
@@ -1122,6 +1129,7 @@ describe("brain driver", () => {
         connectionEpoch: 1,
       };
       const name = googleContactsReadToolName;
+      fixture.callToolFor(CONTACT_LOOKUP_INSTRUCTION, name);
       const group = "contactGroups/fixtureGroup";
       const email = "contact-fixture@example.invalid";
       let tokens = 0;
@@ -1142,7 +1150,11 @@ describe("brain driver", () => {
                     requestedResourceName: "people/c1",
                     person: {
                       names: [
-                        { metadata: { source: { type: "CONTACT" } }, displayName: "Ada Fixture" },
+                        {
+                          metadata: { source: { type: "CONTACT" } },
+                          givenName: "Zélie",
+                          displayName: "Ada Fixture",
+                        },
                       ],
                       emailAddresses: [{ value: email }],
                       phoneNumbers: [{ value: "+1 555 0100" }],
@@ -1160,7 +1172,7 @@ describe("brain driver", () => {
                     requestedResourceName: "people/c3",
                     person: {
                       names: [
-                        { metadata: { source: { type: "PROFILE" } }, displayName: "Adam Profile" },
+                        { metadata: { source: { type: "PROFILE" } }, displayName: "Zélie Profile" },
                       ],
                     },
                   },
@@ -1176,10 +1188,12 @@ describe("brain driver", () => {
         },
       );
       const read = {
-        bind: (_expected: typeof scope, isAuthorized: () => boolean) =>
-          adapter.bind("Ada", isAuthorized),
+        bind: (_expected: typeof scope, isAuthorized: () => boolean, prefix?: string) => {
+          if (!prefix) throw new Error("An ordinary task must never bind Contacts");
+          return scenario === "revoked" ? undefined : adapter.bind(prefix, isAuthorized);
+        },
       };
-      const ledger = openLedger("brain");
+      const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
       if (owner === "android") enrollPhone(ledger, deviceId);
       const { portableRead, invocations } = collidingPortable(name);
       const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
@@ -1188,6 +1202,11 @@ describe("brain driver", () => {
       });
       const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
       const expected = { matches: [{ displayName: "Ada Fixture" }], incomplete: false };
+      const selected = {
+        ...task(sessionId, control.epoch, scope.dispatchId, CONTACT_LOOKUP_INSTRUCTION),
+        ingestionPolicy: "exclude",
+        payload: { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: "Zéli" },
+      };
       try {
         if (scenario === "admin") {
           const readonly = runtime.bindOperatorTools(
@@ -1202,14 +1221,39 @@ describe("brain driver", () => {
           });
           expect([tokens, requests.length]).toEqual([0, 0]);
         }
-        const instruction = `call:${name} {}`;
-        control.send({
-          ...task(sessionId, control.epoch, scope.dispatchId, instruction),
-          source: owner,
-        });
+        const sent = scenario === "admin";
+        if (scenario === "revoked") {
+          control.send(selected);
+          await until(() => outcomes(ledger, sessionId).length === 1);
+          expect(outcomes(ledger, sessionId)[0]).toMatchObject({
+            type: "TaskFailed",
+            payload: { message: "Contact lookup is unavailable." },
+          });
+          expect(fixture.requests).toHaveLength(0);
+          expect(tokens).toBe(0);
+          return;
+        }
+        if (scenario === "device" || scenario === "absent" || scenario === "t3") {
+          control.send(selected);
+          await until(() => control.errors.length > 0);
+          expect(control.errors[0]).toMatch(/source does not match|not configured|Brain session/);
+          expect(ledger.commandResult(selected)).toBeNull();
+          expect(tokens).toBe(0);
+          if (scenario === "t3") {
+            expect(t3.actions).toEqual([]);
+            return;
+          }
+        }
+        control.send(
+          sent
+            ? selected
+            : {
+                ...task(sessionId, control.epoch, scope.dispatchId, CONTACT_LOOKUP_INSTRUCTION),
+                source: owner,
+              },
+        );
         await until(() => outcomes(ledger, sessionId).length === 1);
         const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
-        const sent = scenario === "admin";
         expect(offered).toEqual(sent ? [name] : []);
         expect(tokens).toBe(sent ? 1 : 0);
         expect(requests).toHaveLength(sent ? 2 : 0);
@@ -1223,10 +1267,20 @@ describe("brain driver", () => {
           expect(fixture.requests[1]!.toolOutputs).toEqual([
             `<${fence} source="google-contacts">${JSON.stringify(expected)}</${fence}>`,
           ]);
-          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+          expect(captured(ledger, sessionId)).toEqual([]);
+          expect(fixture.requests[0]!.lastUserText).toBe(CONTACT_LOOKUP_INSTRUCTION);
+          const receipt = ledger.database
+            .query("SELECT envelope_json FROM command_receipts WHERE command_id = 'read'")
+            .get();
+          expect(JSON.stringify(receipt)).toContain(CONTACT_LOOKUP_INSTRUCTION);
+          expect(JSON.stringify(receipt)).not.toContain("Zéli");
+          expect(JSON.stringify(ledger.taskDispatchForCommand(scope.dispatchId))).not.toContain(
+            "Zéli",
+          );
+          expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain("Zéli");
         }
         expect(JSON.stringify(fixture.requests)).not.toContain(email);
-        expect(JSON.stringify(fixture.requests)).not.toContain("Adam Profile");
+        expect(JSON.stringify(fixture.requests)).not.toContain("Zéli");
         if (!sent) expect(JSON.stringify(fixture.requests)).not.toContain("Ada Fixture");
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
@@ -1237,15 +1291,27 @@ describe("brain driver", () => {
         ledger.close();
       }
 
-      // The connector is gone on restart, but its result stays in this generation's chat, so
+      // The selection expires even if the connector survives. Its result stays in chat, so
       // later answers that repeat it stay out of automatic memory capture.
       if (scenario !== "admin") return;
       const prior = fixture.requests[1]!.toolOutputs[0]!;
       for (const turn of [1, 2]) {
         const reopened = openLedger("brain");
-        const next = await start(reopened);
+        const next = await start(reopened, undefined, true, undefined, undefined, {
+          googleContactsRead: read,
+        });
         const resumed = await connect(next.runtime.port!, sessionId);
         try {
+          const changed = {
+            ...selected,
+            payload: { ...selected.payload, contactNamePrefix: "Grace" },
+          };
+          expect(reopened.commandResult(selected)?.duplicate).toBe(true);
+          expect(() => reopened.commandResult(changed)).toThrow("command_id_reuse");
+          resumed.send(selected);
+          resumed.send(changed);
+          await until(() => resumed.errors.length === 1);
+          expect(resumed.errors[0]).toContain("command_id_reuse");
           fixture.answer(() => "Ada Fixture");
           resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the contact"));
           await until(() => outcomes(reopened, sessionId).length === turn + 1);
@@ -1257,7 +1323,7 @@ describe("brain driver", () => {
             expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
           );
           expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-            Array(turn + 1).fill("user"),
+            Array(turn).fill("user"),
           );
           expect([tokens, requests.length]).toEqual([1, 2]);
           expect(next.t3.created).toEqual([]);

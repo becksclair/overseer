@@ -1060,6 +1060,16 @@ export const attachmentMetadataSchema = z
   .strict();
 export type AttachmentMetadata = z.infer<typeof attachmentMetadataSchema>;
 
+export const CONTACT_LOOKUP_INSTRUCTION =
+  "Look up the name I selected in Google Contacts. Report matching display names or tell me if the lookup is unavailable.";
+export const contactNamePrefixSchema = z
+  .string()
+  .refine(
+    (value) =>
+      value.trim() !== "" && utf8Length(value) <= 64 && !/[\p{Cc}\p{Surrogate}]/u.test(value),
+    "Enter a name prefix of at most 64 UTF-8 bytes without control characters.",
+  );
+
 const commandPayloadSchemas = {
   PairDevice: z.object({
     deviceId: z.string().min(1),
@@ -1079,6 +1089,7 @@ const commandPayloadSchemas = {
   TaskSteer: z
     .object({
       instruction: z.string().min(1),
+      contactNamePrefix: contactNamePrefixSchema.optional(),
       includeTranscriptTail: z.boolean().optional(),
       attachmentIds: z
         .array(z.string().min(1))
@@ -1291,6 +1302,17 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
   .and(commandSchema)
   .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
   .superRefine((value, context) => {
+    if (
+      value.type === "TaskSteer" &&
+      value.payload.contactNamePrefix !== undefined &&
+      (value.source !== "desktop" ||
+        value.ingestionPolicy !== "exclude" ||
+        value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION ||
+        value.payload.attachmentIds?.length ||
+        value.payload.includeTranscriptTail)
+    )
+      context.addIssue({ code: "custom", message: "Invalid desktop contact lookup" });
+
     if (
       (value.type === "TaskSteer" ||
         value.type === "TaskCancel" ||

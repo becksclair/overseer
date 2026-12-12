@@ -46,6 +46,7 @@ import {
   spokenRichReply,
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
+import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { latestSessionOwner, latestSessionOwnerEventId } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
@@ -605,6 +606,7 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+const CONTACT_UNAVAILABLE = "Contact lookup is unavailable.";
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
 /** The suffixes of the IDs the runtime derives from a task's: its send-backs and their aborts. */
@@ -622,6 +624,7 @@ const closingError = () =>
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   if (result.kind === "indeterminate")
     return "Operator dispatch is indeterminate and requires reconciliation";
+  if (result.reason === CONTACT_UNAVAILABLE) return CONTACT_UNAVAILABLE;
   return result.reason === NOT_SENT.reason
     ? "The operator could not be reached, so nothing was sent"
     : "The operator rejected the dispatch";
@@ -1858,6 +1861,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       foregroundTools?: {
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
+        contactNamePrefix?: string;
         isCurrent?: () => boolean;
       };
     } = {},
@@ -1954,15 +1958,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   !claimed.foregroundToolsClosed &&
                   (foregroundTools.isCurrent?.() ?? true),
                 callWeather,
+                foregroundTools.contactNamePrefix,
               );
-            const effort = taskEffort(claimed, operator);
-            result =
-              tools || effort
-                ? await operator.dispatch(action, {
-                    ...(tools ? { tools } : {}),
-                    ...(effort ? { effort } : {}),
-                  })
-                : await operator.dispatch(action);
+            if (
+              foregroundTools?.contactNamePrefix !== undefined &&
+              !tools?.tools.some((tool) => tool.name === googleContactsReadToolName)
+            ) {
+              result = {
+                kind: "rejected",
+                commandId: claimed.commandId,
+                reason: CONTACT_UNAVAILABLE,
+              };
+            } else {
+              const effort = taskEffort(claimed, operator);
+              result =
+                tools || effort
+                  ? await operator.dispatch(action, {
+                      ...(tools ? { tools } : {}),
+                      ...(effort ? { effort } : {}),
+                    })
+                  : await operator.dispatch(action);
+            }
           } catch {
             result = {
               kind: "indeterminate",
@@ -3305,7 +3321,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
           await dispatchPending(pending, {
-            foregroundTools: foregroundToolScope && { scope: foregroundToolScope, trigger: "user" },
+            foregroundTools: foregroundToolScope && {
+              scope: foregroundToolScope,
+              trigger: "user",
+              contactNamePrefix: command.payload.contactNamePrefix,
+            },
           });
           return;
         }

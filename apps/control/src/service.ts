@@ -196,7 +196,11 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
 
 /** The owner's selected Contacts lookup for one dispatch, or nothing when none is selected. */
 export type GoogleContactsReadBinding = {
-  bind(expected: DaemonToolScope, isAuthorized: () => boolean): OperatorToolBinding | undefined;
+  bind(
+    expected: DaemonToolScope,
+    isAuthorized: () => boolean,
+    selectedPrefix?: string,
+  ): OperatorToolBinding | undefined;
 };
 
 export type ControlServiceOptions = {
@@ -2887,6 +2891,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 { taskId: command.taskId, dispatchId: command.commandId },
                 socket,
               );
+              if (command.payload.contactNamePrefix !== undefined) {
+                if (!foregroundToolScope || !hasDesktopBrainOwner(command.sessionId))
+                  throw new Error(
+                    "Contact lookup requires the current desktop owner and a Brain session.",
+                  );
+                if (!options.googleContactsRead)
+                  throw new Error("Contacts is not configured for this desktop.");
+              }
             }
           }
           const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId);
@@ -2953,6 +2965,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       admissionAccepted: Promise<boolean>,
       isCurrentRun: () => boolean,
       callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
+      selectedPrefix?: string,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -3010,7 +3023,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
             options.googleDriveRead?.bind(expected, desktopBrainCurrent),
-            options.googleContactsRead?.bind(expected, desktopBrainCurrent),
+            selectedPrefix === undefined
+              ? undefined
+              : options.googleContactsRead?.bind(expected, desktopBrainCurrent, selectedPrefix),
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             options.codingWorkers?.bind(expected, desktopBrainCurrent),
           ]

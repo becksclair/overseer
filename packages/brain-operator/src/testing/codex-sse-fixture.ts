@@ -46,6 +46,7 @@ export function startCodexSseFixture() {
   let held: string | undefined;
   let signed = false;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
+  const toolCalls = new Map<string, string>();
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
 
@@ -118,7 +119,7 @@ export function startCodexSseFixture() {
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
       const last = input.findLast((i) => i.type !== "configuration_update");
-      const call = /^call:(\S+) (.*)$/s.exec(lastUserText);
+      const call = /^call:(\S+) (.*)$/s.exec(toolCalls.get(lastUserText) ?? lastUserText);
       // "(no reply)" ends the response without any output text.
       const events =
         last?.type === "function_call_output"
@@ -192,6 +193,10 @@ export function startCodexSseFixture() {
     /** Answers a user turn with the text `answer` returns for it; undefined keeps the echo. */
     answer(answer: (lastUserText: string) => string | undefined) {
       answerWith = answer;
+    },
+    /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
+    callToolFor(prompt: string, name: string) {
+      toolCalls.set(prompt, `call:${name} {}`);
     },
     /** Answers every request with `status` and `body`, as a provider error would. */
     fail(status: number, body: string) {

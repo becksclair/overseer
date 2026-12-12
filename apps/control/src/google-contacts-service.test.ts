@@ -54,7 +54,8 @@ function contactsFixture() {
   );
   // Each binding gets one lookup attempt; per-dispatch limits belong to the startup adapter.
   const binding: GoogleContactsReadBinding = {
-    bind: (_expected, isAuthorized) => adapter.bind("Ada", isAuthorized),
+    bind: (_expected, isAuthorized, prefix) =>
+      prefix ? adapter.bind(prefix, isAuthorized) : undefined,
   };
   return {
     binding,
@@ -179,7 +180,7 @@ test("Control offers the selected Contacts read only to the current admin deskto
   ) => {
     const scope = scopes.get(sessionId);
     expect(scope).toBeDefined();
-    return service.bindOperatorTools(scope!, trigger, accepted, () => true)!;
+    return service.bindOperatorTools(scope!, trigger, accepted, () => true, undefined, "Ada")!;
   };
   const names = (binding: ReturnType<typeof offered>) => binding.tools.map(({ name }) => name);
   const read = (binding: ReturnType<typeof offered>) =>
@@ -203,6 +204,13 @@ test("Control offers the selected Contacts read only to the current admin deskto
     ledger.operatorDriver = "brain";
 
     const epoch = await connect("fixture-admin", "desktop");
+    const ordinary = service.bindOperatorTools(
+      scopes.get("fixture-admin")!,
+      "user",
+      Promise.resolve(true),
+      () => true,
+    )!;
+    expect(names(ordinary)).not.toContain(googleContactsReadToolName);
     const readOnly = offered("fixture-admin", "read-only");
     expect(names(readOnly)).not.toContain(googleContactsReadToolName);
     expect(await read(readOnly)).not.toMatchObject({ kind: "untrusted" });

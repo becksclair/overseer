@@ -266,6 +266,36 @@
         </div>
       </section>
 
+      <dialog class="lifecycle-dialog" id="contact-dialog" aria-labelledby="contact-title">
+        <div class="lifecycle-dialog__content">
+          <h2 id="contact-title">Find a contact</h2>
+          <label>
+            Name starts with
+            <input
+              id="contact-prefix"
+              class="question-custom"
+              autocomplete="off"
+              spellcheck="false"
+              autofocus
+            />
+          </label>
+          <p id="contact-disclosure">
+            Search your configured Google Contacts group once. Matching names are shared with the
+            model and can remain in this conversation.
+          </p>
+          <div class="approval-actions">
+            <button type="button" class="button" id="contact-cancel">Cancel</button>
+            <button
+              type="button"
+              class="button button--primary"
+              id="contact-find"
+              aria-describedby="contact-disclosure"
+            >
+              Find
+            </button>
+          </div>
+        </div>
+      </dialog>
       <dialog class="lifecycle-dialog" id="command-dialog" aria-labelledby="command-title">
         <div class="lifecycle-dialog__content">
           <h2 id="command-title">Imported commands and skills</h2>

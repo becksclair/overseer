@@ -3430,6 +3430,11 @@ export class Ledger {
       .get()?.history_generation;
     if (generation === undefined) throw new Error("Missing authority state");
     const receiptState = outcome.status === "accepted" ? "succeeded" : outcome.status;
+    // The full request hash fences retries. Keep the one-use selection out of durable history.
+    const stored =
+      command.type === "TaskSteer" && command.payload.contactNamePrefix !== undefined
+        ? { ...command, payload: { instruction: command.payload.instruction } }
+        : command;
     this.database
       .query(`
         INSERT INTO command_receipts (
@@ -3444,7 +3449,7 @@ export class Ledger {
         command.protocolVersion,
         command.type,
         hash,
-        JSON.stringify(command),
+        JSON.stringify(stored),
         receiptState,
         JSON.stringify(outcome),
         command.createdAt,

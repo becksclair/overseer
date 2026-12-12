@@ -78,6 +78,7 @@ import {
   expireComposerFiles,
 } from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
+import { contactSelection, opensContactDialog } from "./contact-selection.ts";
 import {
   VoiceOrb,
   type VoiceOrbActivity,
@@ -1588,12 +1589,16 @@ function sendCommand(
   payload: Parameters<typeof createDesktopCommand>[2],
   taskId?: string,
 ): ReturnType<typeof sendCommandNow> {
-  const operation = controlCommandTask.then(() => sendCommandNow(type, payload, taskId));
+  return queueCommand(() => sendCommandNow(type, payload, taskId));
+}
+
+function queueCommand<T>(send: () => Promise<T>) {
+  const operation = controlCommandTask.then(send);
   controlCommandTask = operation.catch(() => {});
   return operation;
 }
 
-async function delegate(instruction: string, attachmentIds: string[]) {
+async function delegate(submit: (taskId: string) => Promise<unknown>) {
   await ensureComposerControl();
   if (activeTaskId) throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
@@ -1602,7 +1607,7 @@ async function delegate(instruction: string, attachmentIds: string[]) {
   updateComposerAvailability();
   chatTimeline.jumpToLatest();
   try {
-    await sendCommand("TaskSteer", { instruction, attachmentIds }, taskId);
+    await submit(taskId);
   } catch (error) {
     if (activeTaskId === taskId) activeTaskId = undefined;
     if (pendingSubmissionTaskId === taskId) pendingSubmissionTaskId = undefined;
@@ -2628,6 +2633,58 @@ cancelButton.addEventListener("click", () => {
     .catch(showError);
 });
 
+const contactDialog = element<HTMLDialogElement>("#contact-dialog");
+const contactPrefix = element<HTMLInputElement>("#contact-prefix");
+let selectContact: ReturnType<typeof contactSelection> | undefined;
+
+async function submitComposer(instruction: string, attachmentIds: string[]) {
+  if (!opensContactDialog(instruction, window.overseer.localCommands, !!attachmentIds.length))
+    return delegate((taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId));
+  if (contactDialog.open) return;
+  const owner = await ensureComposerControl();
+  if (
+    taskInput.value.trim() !== instruction ||
+    composerAttachments.size ||
+    activeTaskId ||
+    contactDialog.open
+  )
+    return;
+  selectContact = contactSelection(owner);
+  contactPrefix.value = "";
+  contactDialog.showModal();
+}
+
+contactDialog.addEventListener("close", () => {
+  selectContact = undefined;
+  contactPrefix.value = "";
+});
+element("#contact-cancel").addEventListener("click", () => contactDialog.close());
+element("#contact-find").addEventListener("click", () => {
+  const select = selectContact;
+  if (!select || !contactDialog.open) return;
+  const prefix = contactPrefix.value;
+  contactDialog.close();
+  void delegate((taskId) =>
+    queueCommand(async () => {
+      const current =
+        !controlLost &&
+        identity?.sessionId === sessionSelection.sessionId &&
+        !composerAttachments.size &&
+        taskInput.value.trim() === "/contact"
+          ? identity
+          : undefined;
+      const command = select(prefix, current, taskId, voiceProvider);
+      // A name selection belongs to this connection only. Never retry across a reconnect.
+      const result = await window.overseer.control.send(command);
+      if (result.uncertain)
+        throw new Error(
+          "Contact lookup delivery is uncertain. Check the conversation before trying again.",
+        );
+      if (!result.sent) throw new Error(result.reason ?? "Contact lookup was not sent.");
+    }),
+  ).catch(showError);
+});
+
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
@@ -2636,7 +2693,7 @@ taskForm.addEventListener("submit", (event) => {
   syncComposerFence();
   const attachmentIds = composerAttachmentIds(composerAttachments.values());
   if (!instruction || !attachmentIds) return;
-  void delegate(instruction, attachmentIds).catch(showError);
+  void submitComposer(instruction, attachmentIds).catch(showError);
 });
 
 taskInput.addEventListener("input", () => {
