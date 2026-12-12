@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger } from "./ledger.ts";
 import { LEARNING_CUTOVER_RUNBOOK } from "./learning-routine.ts";
-import { claimExecution } from "./routine-runs.ts";
+import {
+  claimExecution,
+  RoutineNotStartedError,
+  type RoutineClaim,
+  type RoutineExecutor,
+  type RoutineOutcome,
+} from "./routine-runs.ts";
 import { createControlService } from "./service.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -26,6 +32,23 @@ type Routine = {
   state: "active" | "paused";
   nextDueAt?: string;
   pausedBy?: unknown;
+};
+
+type Runs = {
+  latest?: {
+    occurrence: "run" | "overlap" | "skipped";
+    dueAt: string;
+    slotCount: number;
+    slotCountIsLowerBound?: true;
+    execution?: "unknown";
+  };
+  open?: { dueAt: string; state: string; slotCount: number; interrupted?: true };
+  lastSettled?: {
+    dueAt: string;
+    state: "completed" | "failed";
+    settledAt: string;
+    slotCount: number;
+  };
 };
 
 async function harness() {
@@ -457,5 +480,258 @@ describe("learning routine provisioning", () => {
     expect((await pause({ revision: 2, acknowledgeRun: live })).status).toBe(409);
     expect((await pause({ revision: 2, acknowledgeRun: other })).status).toBe(409);
     expect(state()).toEqual(withOther);
+  });
+});
+
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await Bun.sleep(0);
+};
+
+/** Starts each claimed run and holds it open until the test settles it. */
+class StubLearning implements RoutineExecutor {
+  readonly #finish = new Map<string, (outcome: RoutineOutcome) => void>();
+  refuse = false;
+
+  start(claim: RoutineClaim) {
+    if (this.refuse) return Promise.reject(new RoutineNotStartedError("unsupported selection"));
+    const { promise, resolve } = Promise.withResolvers<RoutineOutcome>();
+    this.#finish.set(claim.runId, resolve);
+    return Promise.resolve({ ref: `ref-${claim.runId}`, settled: promise });
+  }
+
+  finish(outcome: RoutineOutcome = { status: "completed" }) {
+    for (const resolve of this.#finish.values()) resolve(outcome);
+    this.#finish.clear();
+  }
+
+  reconcile() {
+    return Promise.resolve({ status: "unknown" as const });
+  }
+}
+
+const iso = (at: number) => new Date(at).toISOString();
+
+/** An activated learning routine, its clock driven by hand and its runs started by a stub. */
+async function activatedLearning() {
+  const h = await harness();
+  await h.call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+  await h.call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+  const { id, nextDueAt } = (await h.routine())!;
+  const executor = new StubLearning();
+  const runner = h.ledger.reminders.routineRunner({ learning: executor });
+  cleanups.push(() => runner.stop());
+  /** Fires what is due at `now` (missed if before `runningSince`), then starts claimed runs. */
+  const claim = (now: number, runningSince = now - 1_000) =>
+    h.ledger.reminders.fireDue(now, runningSince);
+  const fire = async (now: number, runningSince?: number) => {
+    claim(now, runningSince);
+    runner.drain();
+    await settle();
+  };
+  const finish = async (outcome?: RoutineOutcome) => {
+    executor.finish(outcome);
+    await settle();
+  };
+  const runs = async () =>
+    ((await (await h.call("/v1/routines/learning")).json()) as { runs?: Runs }).runs;
+  const tables = () =>
+    Object.fromEntries(
+      ["routines", "routine_runs", "routine_executions"].map((table) => [
+        table,
+        h.ledger.database.query(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      ]),
+    );
+  return { ...h, id, first: Date.parse(nextDueAt!), executor, claim, fire, finish, runs, tables };
+}
+
+describe("learning routine run status", () => {
+  test("an active routine shows whether its latest review ran, failed or is still open", async () => {
+    const { call, routine, first, executor, claim, fire, finish, runs, tables } =
+      await activatedLearning();
+    expect(await runs()).toEqual({});
+
+    // Claimed, as at startup before the runner starts it, then running.
+    claim(first);
+    const day1 = { dueAt: iso(first), slotCount: 1 };
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...day1 },
+      open: { ...day1, state: "claimed" },
+    });
+    await fire(first);
+    expect(await routine()).toMatchObject({ state: "active", nextDueAt: iso(first + DAY) });
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...day1 },
+      open: { ...day1, state: "running" },
+    });
+    // Reading changes nothing.
+    const before = tables();
+    await call("/v1/routines/learning");
+    expect(tables()).toEqual(before);
+
+    await finish();
+    expect(await routine()).toMatchObject({ state: "active" });
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...day1 },
+      lastSettled: { ...day1, state: "completed", settledAt: expect.any(String) },
+    });
+
+    // A start that certainly never began fails, and the routine stays active.
+    executor.refuse = true;
+    await fire(first + DAY);
+    const day2 = { dueAt: iso(first + DAY), slotCount: 1 };
+    expect(await routine()).toMatchObject({ state: "active", nextDueAt: iso(first + 2 * DAY) });
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...day2 },
+      lastSettled: { ...day2, state: "failed", settledAt: expect.any(String) },
+    });
+
+    // A review that fails keeps its error, like a refused start's, out of the summary.
+    executor.refuse = false;
+    await fire(first + 2 * DAY);
+    await finish({ status: "failed", error: "fixture failure detail" });
+    const body = await (await call("/v1/routines/learning")).text();
+    expect(body).not.toContain("fixture failure detail");
+    expect(body).not.toContain("unsupported selection");
+    const failed = JSON.parse(body) as { routine: Routine; runs: Runs };
+    expect(failed.routine.state).toBe("active");
+    expect(failed.runs.lastSettled).toEqual({
+      dueAt: iso(first + 2 * DAY),
+      slotCount: 1,
+      state: "failed",
+      settledAt: expect.any(String),
+    });
+  });
+
+  test("an overlap is the latest occurrence while the review it skipped for stays open", async () => {
+    const { first, fire, finish, runs } = await activatedLearning();
+    // During the first run, with no previous result.
+    await fire(first);
+    await fire(first + DAY);
+    expect(await runs()).toEqual({
+      latest: { occurrence: "overlap", dueAt: iso(first + DAY), slotCount: 1 },
+      open: { dueAt: iso(first), slotCount: 1, state: "running" },
+    });
+
+    // And again once an earlier review has settled.
+    await finish();
+    await fire(first + 2 * DAY);
+    await fire(first + 3 * DAY);
+    expect(await runs()).toEqual({
+      latest: { occurrence: "overlap", dueAt: iso(first + 3 * DAY), slotCount: 1 },
+      open: { dueAt: iso(first + 2 * DAY), slotCount: 1, state: "running" },
+      lastSettled: {
+        dueAt: iso(first),
+        slotCount: 1,
+        state: "completed",
+        settledAt: expect.any(String),
+      },
+    });
+  });
+
+  test("missed slots coalesce into one review that counts them", async () => {
+    const { first, fire, finish, runs } = await activatedLearning();
+    // The daemon was down across three slots and starts after the third.
+    const restart = first + 2 * DAY + 60_000;
+    await fire(restart, restart);
+    const missed = { dueAt: iso(first), slotCount: 3 };
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...missed },
+      open: { ...missed, state: "running" },
+    });
+    await finish();
+
+    // Too many to count is reported as a lower bound.
+    const later = first + 1_100 * DAY + 60_000;
+    await fire(later, later);
+    const bounded = {
+      dueAt: iso(first + 3 * DAY),
+      slotCount: 1_000,
+      slotCountIsLowerBound: true as const,
+    };
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...bounded },
+      open: { ...bounded, state: "running" },
+      lastSettled: { ...missed, state: "completed", settledAt: expect.any(String) },
+    });
+  });
+
+  test("slots skipped by policy are the latest occurrence, with nothing open", async () => {
+    const { ledger, id, first, fire, runs } = await activatedLearning();
+    ledger.database
+      .query("UPDATE routines SET missed_run_policy = 'skip' WHERE routine_id = ?")
+      .run(id);
+    const restart = first + 2 * DAY + 60_000;
+    await fire(restart, restart);
+    expect(await runs()).toEqual({
+      latest: { occurrence: "skipped", dueAt: iso(first), slotCount: 3 },
+    });
+  });
+
+  test("a run found running again after an interruption is not reported interrupted", async () => {
+    const { ledger, id, first, runs } = await activatedLearning();
+    const runId = interruptedRun(ledger, id, first);
+    // As a later reconcile records it: running, with interrupted_at left behind.
+    ledger.database
+      .query("UPDATE routine_executions SET state = 'running' WHERE run_id = ?")
+      .run(runId);
+    expect((await runs())!.open).toEqual({ dueAt: iso(first), slotCount: 1, state: "running" });
+  });
+
+  test("a claimed run without an execution record is unknown, never open", async () => {
+    const { ledger, id, first, runs } = await activatedLearning();
+    ledger.database
+      .query(
+        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+         VALUES (?, ?, ?, ?, 'claimed', ?)`,
+      )
+      .run(crypto.randomUUID(), id, `slot:${first}`, first, first);
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", dueAt: iso(first), slotCount: 1, execution: "unknown" },
+    });
+  });
+
+  test("a paused routine keeps pausedBy and shows the run that paused it", async () => {
+    const { ledger, call, routine, id, first, fire, finish, runs } = await activatedLearning();
+    await fire(first);
+    await finish();
+    const settled = (await runs())!.lastSettled;
+
+    const later = first + DAY;
+    interruptedRun(ledger, id, later);
+    const paused = (await routine())!;
+    expect(paused).toMatchObject({
+      state: "paused",
+      pausedBy: {
+        dueAt: iso(later),
+        state: "indeterminate",
+        error: "The learning run stopped before it finished",
+        interruptedAt: iso(later),
+      },
+    });
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", dueAt: iso(later), slotCount: 1 },
+      open: { dueAt: iso(later), slotCount: 1, state: "indeterminate", interrupted: true },
+      lastSettled: settled,
+    });
+
+    // Paused by its administrator, the last result is still shown.
+    const { runId } = paused.pausedBy as { runId: string };
+    await call("/v1/routines/learning/pause", "POST", { revision: 2, acknowledgeRun: runId });
+    const acknowledged = (await routine())!;
+    expect(acknowledged).toMatchObject({ state: "paused", pausedBy: null });
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", dueAt: iso(later), slotCount: 1 },
+      lastSettled: {
+        dueAt: iso(later),
+        slotCount: 1,
+        state: "failed",
+        settledAt: expect.any(String),
+      },
+    });
+  });
+
+  test("an unprovisioned routine reads as before", async () => {
+    const { call } = await harness();
+    expect(await (await call("/v1/routines/learning")).json()).toEqual({ routine: null });
   });
 });

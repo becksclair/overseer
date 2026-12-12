@@ -206,6 +206,108 @@ export function closeInterruptedRun(
   return closed > 0;
 }
 
+/** How many slots a run stands for: more than one when missed slots coalesced. */
+type SlotCount = { slotCount: number; slotCountIsLowerBound?: true };
+
+/**
+ * What became of a routine's recent runs, for its administrator: the newest occurrence, the run
+ * still open (at most one), and the newest result. Carries no errors, actions or run IDs.
+ */
+export type RoutineRunSummary = {
+  latest?: SlotCount & {
+    occurrence: "run" | "overlap" | "skipped";
+    dueAt: string;
+    /** A claimed run with no execution record, which the clock never leaves. */
+    execution?: "unknown";
+  };
+  open?: SlotCount & {
+    dueAt: string;
+    state: "claimed" | "starting" | "running" | "indeterminate";
+    /** Still indeterminate after its process was found stopped; only then may it be acknowledged. */
+    interrupted?: true;
+  };
+  lastSettled?: SlotCount & { dueAt: string; state: "completed" | "failed"; settledAt: string };
+};
+
+type SummaryRow = {
+  due_at: number;
+  slot_count: number;
+  slot_count_lower_bound: number;
+};
+
+const slotCount = (row: SummaryRow): SlotCount => ({
+  slotCount: row.slot_count,
+  ...(row.slot_count_lower_bound === 1 && { slotCountIsLowerBound: true as const }),
+});
+
+const NEWEST = "ORDER BY r.due_at DESC, r.claimed_at DESC, r.run_id LIMIT 1";
+
+/**
+ * Reads an executor routine's run summary. Reads only: call it inside a read transaction to see it
+ * with the routine.
+ */
+export function routineRunSummary(database: Database, routineId: string): RoutineRunSummary {
+  const latest = database
+    .query<SummaryRow & { occurrence_key: string; executed: number }, [string]>(
+      `SELECT r.occurrence_key, r.due_at, r.slot_count, r.slot_count_lower_bound,
+              e.run_id IS NOT NULL AS executed
+         FROM routine_runs r LEFT JOIN routine_executions e ON e.run_id = r.run_id
+        WHERE r.routine_id = ? ${NEWEST}`,
+    )
+    .get(routineId);
+  const newestExecution = (states: string) =>
+    database
+      .query<
+        SummaryRow & {
+          state: RoutineExecutionState;
+          settled_at: number | null;
+          interrupted_at: number | null;
+        },
+        [string]
+      >(
+        `SELECT e.due_at, e.state, e.settled_at, e.interrupted_at, r.slot_count,
+                r.slot_count_lower_bound
+           FROM routine_executions e JOIN routine_runs r ON r.run_id = e.run_id
+          WHERE e.routine_id = ? AND e.state IN ${states} ${NEWEST}`,
+      )
+      .get(routineId);
+  const open = newestExecution(OPEN_STATES);
+  const settled = newestExecution("('completed', 'failed')");
+  const occurrence = latest?.occurrence_key.startsWith("overlap:")
+    ? "overlap"
+    : latest?.occurrence_key.startsWith("skip:")
+      ? "skipped"
+      : "run";
+  return {
+    ...(latest && {
+      latest: {
+        occurrence,
+        dueAt: new Date(latest.due_at).toISOString(),
+        ...slotCount(latest),
+        ...(occurrence === "run" && !latest.executed && { execution: "unknown" as const }),
+      },
+    }),
+    ...(open && {
+      open: {
+        dueAt: new Date(open.due_at).toISOString(),
+        state: open.state as NonNullable<RoutineRunSummary["open"]>["state"],
+        ...slotCount(open),
+        // A reconcile that later finds it running leaves interrupted_at behind.
+        ...(open.state === "indeterminate" &&
+          open.interrupted_at !== null && { interrupted: true as const }),
+      },
+    }),
+    ...(settled && {
+      lastSettled: {
+        dueAt: new Date(settled.due_at).toISOString(),
+        state: settled.state as "completed" | "failed",
+        settledAt: new Date(settled.settled_at!).toISOString(),
+        ...slotCount(settled),
+      },
+    }),
+  };
+}
+
 export function hasOpenExecution(database: Database, routineId: string): boolean {
   return !!database
     .query(`SELECT 1 FROM routine_executions WHERE routine_id = ? AND state IN ${OPEN_STATES}`)
