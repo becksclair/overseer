@@ -7904,14 +7904,18 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
     let reconnected = 0;
     let timedOut = false;
     let nextEvent = 0;
+    let instructions = "";
     const sent: Record<string, unknown>[] = [];
+    const commentary = () => sent.filter((frame) => frame.type === "session.commentary.append");
     const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
       apiKey: "fixture",
-      fetch: async () =>
-        Response.json({
+      fetch: async (_, init) => {
+        if (init?.body) instructions = JSON.parse(String(init.body)).session.instructions;
+        return Response.json({
           session: { id: "local-voice-lookup" },
           transport: { sdp: "v=0\r\nanswer" },
-        }),
+        });
+      },
       socketFactory: async () => {
         const attachment = ++attachments;
         return {
@@ -7934,8 +7938,12 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
           close() {},
         };
       },
-      timing: { delegatedTurnGapMs: 5, ackWindowMs: 0, reconnectMinMs: 5 },
-      workingNudges: "off",
+      timing: {
+        delegatedTurnGapMs: 5,
+        ackWindowMs: 0,
+        reconnectMinMs: 5,
+        workingNudgeMs: scenario === "connected" ? [5, 5] : [],
+      },
       classify: async () => "delegate",
       onTurn: (turn) => runtime.recordVoiceTurn(turn),
       activeTask: (sessionId) => runtime.activeTaskInstruction(sessionId),
@@ -7992,7 +8000,8 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
         body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
       });
       expect(offer.status).toBe(200);
-      ask("Which watch rules are active?", 0, "first-lookup");
+      expect(instructions).toContain("until the matching result arrives");
+      ask("Are all my watch rules gone?", 0, "first-lookup");
       expect(await firstLookup.promise).toEqual({ kind: "result", rules: [rule] });
       const foreground = bindings[0]!;
       const admitted = runtime.ledger.delegationForProviderCall(
@@ -8025,8 +8034,18 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "late-voice-read" }),
       ).toMatchObject({ kind: "denied" });
 
+      // Hold the answer through both busy cues. Neither may suggest a finding.
+      if (scenario === "connected") await until(() => commentary().length >= 2);
+      const cues = commentary();
+      expect(cues).toHaveLength(scenario === "connected" ? 2 : 0);
+      for (const cue of cues) {
+        expect(cue.delegation_id).toBe("first-lookup");
+        expect(cue.content).toContain("quiet");
+        expect(cue.content).not.toMatch(/\b(yes|no|none|zero|active|got it)\b/i);
+      }
+
       if (scenario === "sideband-timeout") disconnectSideband!();
-      operatorReply(operator, "watch-result", "The fixture watch is active.");
+      operatorReply(operator, "watch-result", "No. The fixture watch is active.");
       operatorFinish(operator, "watch-completed");
       operatorFinish(operator, "watch-completed");
       const callbackState = () =>
@@ -8034,7 +8053,7 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       if (scenario === "sideband-timeout") {
         await until(() => timedOut);
         expect(callbackState()).toBe("eligible");
-        expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([]);
+        expect(commentary()).toEqual([]);
         await reconnectSideband();
       }
       const expectedState = scenario === "ambiguous-send" ? "indeterminate" : "sent";
@@ -8052,10 +8071,11 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
         commandId: admitted.commandId,
         callbackState: expectedState,
       });
-      expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([
+      expect(commentary()).toEqual([
+        ...cues,
         expect.objectContaining({
           delegation_id: "first-lookup",
-          content: "The fixture watch is active.",
+          content: "No. The fixture watch is active.",
         }),
       ]);
 
