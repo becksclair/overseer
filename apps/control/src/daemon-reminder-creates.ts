@@ -37,6 +37,21 @@ export function namedZone(zone: string) {
   }
 }
 
+/**
+ * A calendar-valid instant with an explicit offset, at most millisecond precision, so the
+ * stored instant is exactly the one requested: nothing is normalized or rounded.
+ */
+export const reminderDueAt = z.iso
+  .datetime({ offset: true })
+  .refine(
+    (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
+    "dueAt must have at most millisecond precision",
+  )
+  .refine(
+    (dueAt) => Date.parse(dueAt) <= LAST_REMINDER_INSTANT,
+    "dueAt must be no later than year 9999",
+  );
+
 const createReminderInput = z.strictObject({
   title: z
     .string()
@@ -50,18 +65,7 @@ const createReminderInput = z.strictObject({
       (title) => !HIDDEN_TEXT.test(title),
       "title must not contain hidden control or formatting characters",
     ),
-  // A calendar-valid instant with an explicit offset, at most millisecond precision, so the
-  // stored instant is exactly the one requested: nothing is normalized or rounded.
-  dueAt: z.iso
-    .datetime({ offset: true })
-    .refine(
-      (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
-      "dueAt must have at most millisecond precision",
-    )
-    .refine(
-      (dueAt) => Date.parse(dueAt) <= LAST_REMINDER_INSTANT,
-      "dueAt must be no later than year 9999",
-    ),
+  dueAt: reminderDueAt,
   timezone: z.string().refine(namedZone, "timezone must be a named IANA time zone"),
 });
 

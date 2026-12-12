@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { ReminderMoveCard, ReminderPause } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { displayableTitle, namedZone } from "./daemon-reminder-creates.ts";
+import { displayableTitle, namedZone, reminderDueAt } from "./daemon-reminder-creates.ts";
 import {
   daemonToolScopeKey,
   type DaemonApprovalCommand,
@@ -26,6 +26,18 @@ export const pauseReminderTool = {
     "changes until the owner presses Pause on a card showing that exact reminder and schedule; " +
     "the result reports what happened.",
   inputSchema: z.strictObject({ reminderId: z.uuid() }),
+} as const;
+
+/** Offered only to a desktop Brain owner whose client shows reminder move cards. */
+export const moveReminderTool = {
+  name: "move_reminder",
+  description:
+    "Ask the owner to move one of their one-off reminders that hasn't fired yet, by an ID from " +
+    "list_reminders, to a new instant given as ISO 8601 with an explicit offset. It keeps its " +
+    "title and time zone. Nothing changes until the owner presses Allow once on a card showing " +
+    "the old and new times; the result reports what happened.",
+  inputSchema: z.strictObject({ reminderId: z.uuid(), dueAt: reminderDueAt }),
+  validateRawArguments: true,
 } as const;
 
 type ChangeAction = "pause" | "move";
