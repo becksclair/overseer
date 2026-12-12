@@ -13,6 +13,7 @@ const stayedOnWebSocket = (counters?: Counters) =>
 /** The first snapshot precedes the mock's intentional failures. Abort uses a separate session. */
 export function sessionAssertions(result: {
   turns?: Turn[];
+  afterFirstTurn?: Counters;
   afterReuse?: Counters;
   abort?: {
     first: Turn;
@@ -26,14 +27,17 @@ export function sessionAssertions(result: {
   heldTimersAfterShutdown?: number;
   statsLeftAfterShutdown?: number;
 }): Record<string, boolean> {
-  const { turns, afterReuse, abort } = result;
+  const { turns, afterFirstTurn, afterReuse, abort } = result;
   return {
     "multi-turn answers": turns?.length === 2 && turns.every(answered),
-    "multi-turn WebSocket reuse and delta":
+    // A single tool turn can supply both reuse and delta requests by itself.
+    "WebSocket reuse and delta on turn two":
+      !!afterFirstTurn &&
+      afterFirstTurn.requests > 0 &&
       !!afterReuse &&
-      afterReuse.requests > 0 &&
-      afterReuse.connectionsReused > 0 &&
-      afterReuse.deltaRequests > 0 &&
+      afterReuse.requests > afterFirstTurn.requests &&
+      afterReuse.connectionsReused > afterFirstTurn.connectionsReused &&
+      afterReuse.deltaRequests > afterFirstTurn.deltaRequests &&
       stayedOnWebSocket(afterReuse),
     "abort warm-up answered on WebSocket":
       !!abort && answered(abort.first) && abort.afterFirst?.requests > 0,

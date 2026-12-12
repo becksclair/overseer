@@ -13,6 +13,7 @@ const counters = (requests: number, connectionsReused: number) => ({
 function cleanRun() {
   return {
     turns: [answer(), answer()],
+    afterFirstTurn: counters(2, 1),
     afterReuse: counters(4, 3),
     abort: {
       first: answer(),
@@ -33,6 +34,17 @@ const passes = (run: ReturnType<typeof cleanRun>) =>
 
 test("the two clean sessions pass with tool calls on the warm-up and follow-up", () => {
   expect(passes(cleanRun())).toBe(true);
+});
+
+test("one tool turn cannot supply WebSocket evidence for both turns", () => {
+  const firstOnSse = cleanRun();
+  firstOnSse.afterFirstTurn = counters(0, 0);
+  firstOnSse.afterReuse = counters(2, 1);
+  expect(passes(firstOnSse)).toBe(false);
+
+  const secondOnSse = cleanRun();
+  secondOnSse.afterReuse = secondOnSse.afterFirstTurn;
+  expect(passes(secondOnSse)).toBe(false);
 });
 
 test("an answered turn over SSE cannot establish WebSocket abort or recovery", () => {
@@ -57,9 +69,9 @@ test("each session must finish cleanly and release its stats", () => {
   const mutations: Array<(run: ReturnType<typeof cleanRun>) => void> = [
     (r) => (r.turns = []),
     (r) => (r.turns[1]!.answered = false),
-    (r) => (r.afterReuse.requests = 0),
-    (r) => (r.afterReuse.connectionsReused = 0),
-    (r) => (r.afterReuse.deltaRequests = 0),
+    (r) => (r.afterReuse.requests = r.afterFirstTurn.requests),
+    (r) => (r.afterReuse.connectionsReused = r.afterFirstTurn.connectionsReused),
+    (r) => (r.afterReuse.deltaRequests = r.afterFirstTurn.deltaRequests),
     (r) => (r.afterReuse.websocketFailures = 1),
     (r) => (r.afterReuse.sseFallbacks = 1),
     (r) => (r.abort.first.answered = false),

@@ -136,6 +136,7 @@ async function liveGate(binary: string, work: string, compileMs: number): GateRe
         bun: Bun.version,
         compileMs,
         turns: r.turns,
+        afterFirstTurn: r.afterFirstTurn,
         counters: r.afterReuse,
         abort: r.abort,
         exitAfterSettledMs: run.exitAfterSettledMs,

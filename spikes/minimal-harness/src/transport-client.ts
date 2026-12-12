@@ -214,6 +214,13 @@ async function raw() {
   };
 }
 
+async function reuseTurns(agent: Agent, session: CodexTransportSession) {
+  const first = await turn(agent);
+  const afterFirstTurn = session.counters();
+  const second = await turn(agent);
+  return { turns: [first, second], afterFirstTurn, afterReuse: session.counters() };
+}
+
 async function wrapper() {
   const result: Record<string, unknown> = {};
   const session = sessions.open("preflight-wrapper");
@@ -223,9 +230,8 @@ async function wrapper() {
 
   // Multi-turn reuse with delta continuation.
   result.reuseWire = await wire(async () => {
-    result.turns = [await turn(agent), await turn(agent)];
+    Object.assign(result, await reuseTurns(agent, session));
   });
-  result.afterReuse = session.counters();
 
   // Transient blip on two sessions: each falls back to SSE and pins itself there.
   await turn(bystanderAgent);
@@ -383,11 +389,10 @@ function shutdown(closing: CodexTransportSession[]) {
 async function live() {
   const session = sessions.open(`preflight-live-${crypto.randomUUID()}`);
   const agent = agentFor(session.sessionId, session);
-  const turns = [await turn(agent), await turn(agent)];
-  const afterReuse = session.counters();
+  const reuse = await reuseTurns(agent, session);
   const abortSession = sessions.open(`preflight-live-abort-${crypto.randomUUID()}`);
   const abort = await abortThenFollowUp(abortSession);
-  return { turns, afterReuse, abort, ...shutdown([session, abortSession]) };
+  return { ...reuse, abort, ...shutdown([session, abortSession]) };
 }
 
 const result = mode === "wrapper" ? await wrapper() : mode === "live" ? await live() : await raw();
