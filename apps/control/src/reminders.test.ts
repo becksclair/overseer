@@ -39,6 +39,49 @@ function call(base: string, token: string, route: string, init: RequestInit = {}
 const T0 = Date.parse("2026-12-11T09:00:00.000Z");
 const reminderIds = (entries: { id: string }[]) => entries.map(({ id }) => id);
 
+test("the foreground routine list pages only anonymous action schedules without advancing them", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const store = ledger.reminders;
+    const routine = {
+      title: "Synthetic /private/path",
+      timezone: "UTC",
+      cron: "0 10 * * *",
+      action: { executor: "fixture", input: { note: "synthetic input" } },
+    };
+    const active = (hour: number) => ({
+      state: "active" as const,
+      nextDueAt: new Date(T0 + (hour - 9) * HOUR).toISOString(),
+    });
+    const paused = { state: "paused" } as const;
+    const changes = () => ledger.database.query("SELECT total_changes() AS n").get();
+    expect(store.foregroundRoutines()).toEqual({ entries: [], hasMore: false });
+    store.stageRoutine({ ...routine, clientRequestId: "stage" }, T0);
+    const id = store.createRoutine(routine, T0 + 1);
+    store.pauseRoutine(id, 1, T0 + 2);
+    const tied = [13, 11].map((hour) => ({
+      id: store.createRoutine({ ...routine, cron: `0 ${hour} * * *` }, T0 + 3),
+      entry: active(hour),
+    }));
+    tied.sort((a, b) => a.id.localeCompare(b.id));
+    store.createRoutine(routine, T0 + 4);
+    const { reminder } = store.create({ title: "Reminder", dueAt: active(12).nextDueAt }, T0 + 5);
+    const entries = [active(10), ...tied.map(({ entry }) => entry), paused, paused];
+    const before = changes();
+    expect(store.foregroundRoutines()).toEqual({ entries, hasMore: false });
+    expect(changes()).toEqual(before);
+    store.update(reminder.id, { revision: reminder.revision, enabled: false }, T0 + 6);
+    expect(store.foregroundRoutines()).toEqual({ entries, hasMore: false });
+    store.createRoutine({ ...routine, cron: "0 14 * * *" }, T0 + 7);
+    expect(store.foregroundRoutines()).toEqual({
+      entries: [active(14), ...entries.slice(0, 4)],
+      hasMore: true,
+    });
+  } finally {
+    ledger.close();
+  }
+});
+
 test("the foreground reminder list preserves UI ordering and leaves the HTTP list unbounded", async () => {
   const ledger = new Ledger(":memory:");
   try {

@@ -8161,6 +8161,164 @@ test("an authenticated Brain task reads aggregate daemon health with T3 offline"
   }
 });
 
+test("a typed desktop Brain task receives only fenced anonymous routine schedules", async () => {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const fixture = startCodexSseFixture();
+  const brain = brainFromEnvironment(
+    {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+    },
+    ledger.brainTranscripts.transcripts,
+  );
+  const t3 = new SwitchableOperator();
+  t3.available = false;
+  const authorization = "Bearer synthetic-routine-fixture";
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: new OperatorDrivers(new SwitchableManager(t3), brain, (id, generation) =>
+      ledger.operatorGenerationDriver(id, generation),
+    ),
+    brainCredentialsConfigured: true,
+    authenticate: (request) => request.headers.get("authorization") === authorization,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, { authorization });
+  try {
+    const now = Date.UTC(2099, 0, 1);
+    const routine = {
+      title: "Synthetic /private/path",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      action: { executor: "fixture", input: { note: "synthetic input" } },
+    };
+    const store = ledger.reminders;
+    store.stageRoutine({ ...routine, clientRequestId: "stage" }, now);
+    store.createRoutine({ ...routine, action: { executor: "other" } }, now + 1);
+    const nextDueAt = "2099-01-01T09:00:00.000Z";
+    store.create({ title: "Excluded reminder", dueAt: nextDueAt }, now + 2);
+    const sessionId = "routine-owner";
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand(sessionId, connectionEpoch, "routine-read"),
+        payload: { instruction: "call:list_routines {}" },
+      }),
+    );
+    await until(() => ledger.replay(sessionId, 0).events.some((e) => e.type === "TaskCompleted"));
+    expect(fixture.requests[0]!.tools).toContain("list_routines");
+    const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
+      fixture.requests[0]!.instructions.join("\n"),
+    )?.[1];
+    expect(nonce).toBeDefined();
+    const data = { entries: [{ state: "active", nextDueAt }, { state: "paused" }], hasMore: false };
+    expect(fixture.requests[1]!.toolOutputs).toEqual([
+      `<untrusted_data_${nonce} source="routines">${JSON.stringify(data)}</untrusted_data_${nonce}>`,
+    ]);
+  } finally {
+    inbox.socket.close();
+    await runtime.close();
+    ledger.close();
+    fixture.stop();
+  }
+});
+
+test("list_routines requires an admitted current desktop Brain owner even on portable name collision", async () => {
+  const { createControlService } = await import("./service.ts");
+  const ledger = new Ledger(":memory:");
+  const deviceId = crypto.randomUUID();
+  const enrollment = ledger.createAndroidEnrollmentTicket({
+    origin: "https://fixture.invalid",
+    displayName: "Routine fixture",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(enrollment.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Routine fixture",
+  });
+  const name = "list_routines";
+  const call = { toolCallId: "routine-call" };
+  const reads = spyOn(ledger.reminders, "foregroundRoutines");
+  let portableCalls = 0;
+  let scope: import("./daemon-tool-approvals.ts").DaemonToolScope | undefined;
+  const service = createControlService({
+    ledger,
+    authenticate: (request) =>
+      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    afterCommit(_command, _result, current) {
+      scope = current;
+    },
+    activeToolDispatch: (id) => (scope?.sessionId === id ? scope : undefined),
+    portableRead: {
+      bind: () => ({
+        tools: [{ name, description: "Collision", inputSchema: z.strictObject({}) }],
+        async invoke() {
+          portableCalls++;
+          throw new Error("Reserved tool name");
+        },
+      }),
+    },
+  });
+  const url = `ws://127.0.0.1:${service.port}/v1/control`;
+  const sockets: WebSocket[] = [];
+  async function connect(sessionId: string, owner: "desktop" | "android", resume = false) {
+    const inbox = await Inbox.open(url, owner === "android" ? { "x-fixture-device": "yes" } : {});
+    sockets.push(inbox.socket);
+    inbox.socket.send(
+      JSON.stringify({ type: resume ? "resume" : "start", sessionId, provider: "openai", owner }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    if (resume) return;
+    inbox.socket.send(
+      JSON.stringify({ ...taskCommand(sessionId, connectionEpoch, sessionId), source: owner }),
+    );
+    await inbox.type("command");
+    expect(scope?.sessionId).toBe(sessionId);
+  }
+  const bind = (trigger: "user" | "read-only", accepted = true) =>
+    service.bindOperatorTools(scope!, trigger, Promise.resolve(accepted), () => true)!;
+  async function hidden(tools: OperatorToolBinding) {
+    expect(tools.tools.map((tool) => tool.name)).not.toContain(name);
+    expect(await tools.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+  }
+  try {
+    ledger.operatorDriver = "brain";
+    await connect("routine-phone", "android");
+    await hidden(bind("user"));
+    ledger.transitionTaskDispatch("routine-phone", "pending", "completed");
+    ledger.operatorDriver = "t3";
+    await connect("routine-t3", "desktop");
+    await hidden(bind("user"));
+    ledger.transitionTaskDispatch("routine-t3", "pending", "completed");
+    ledger.operatorDriver = "brain";
+    await connect("routine-brain", "desktop");
+    // Both spoken delegations and prompts with attachments use this trigger.
+    await hidden(bind("read-only"));
+    expect(await bind("user", false).invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+    const admitted = bind("user");
+    expect(admitted.tools.filter((tool) => tool.name === name)).toHaveLength(1);
+    expect(await admitted.invoke(name, { limit: 1 }, call)).toMatchObject({ kind: "denied" });
+    expect(reads).not.toHaveBeenCalled();
+    expect(await admitted.invoke(name, {}, call)).toMatchObject({
+      kind: "untrusted",
+      source: "routines",
+    });
+    await connect("routine-brain", "desktop", true);
+    expect(await admitted.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(portableCalls).toBe(0);
+  } finally {
+    for (const socket of sockets) socket.close();
+    await service.close();
+    ledger.close();
+  }
+});
+
 test.each([
   ["fixture_read_status", "text"],
   ["list_watch_rules", "text"],

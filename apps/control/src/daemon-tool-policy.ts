@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
+import {
+  operatorAvailabilitySchema,
+  type OperatorAvailability,
+  type OperatorToolBinding,
+} from "@overseer/operator-contract";
 import {
   DaemonToolApprovals,
   daemonToolScopeKey,
@@ -25,6 +29,14 @@ const listReminders = {
   risk: "read-only",
   inputSchema: z.strictObject({}),
 } as const;
+const listRoutines = {
+  name: "list_routines",
+  description:
+    "List up to five anonymous action schedules, newest first. Shows paused or active with the next due time. Never infer identity or successful execution from schedule state.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true,
+} as const;
 const getDaemonHealth = {
   name: "get_daemon_health",
   description:
@@ -44,6 +56,7 @@ export const daemonPolicyToolNames: readonly string[] = [
   listWatchRules.name,
   removeWatchRule.name,
   listReminders.name,
+  listRoutines.name,
   getDaemonHealth.name,
 ];
 
@@ -83,6 +96,22 @@ export class DaemonToolPolicy {
   private isLiveOwner(scope: DaemonToolScope): boolean {
     // actionSession checks the current Android enrollment as well as release and handoff.
     return this.ledger.actionSession(scope.sessionId)?.epoch === scope.connectionEpoch;
+  }
+
+  /** Only the service's desktop Brain registry can establish this narrower authority. */
+  bindRoutineRead(): OperatorToolBinding {
+    return {
+      tools: [listRoutines],
+      invoke: async (name, args) => {
+        if (name !== listRoutines.name || !listRoutines.inputSchema.safeParse(args).success)
+          return { kind: "denied", reason: "Invalid routine lookup arguments" };
+        return {
+          kind: "untrusted",
+          source: "routines",
+          data: this.ledger.reminders.foregroundRoutines(),
+        };
+      },
+    };
   }
 
   bind(
