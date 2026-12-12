@@ -127,7 +127,11 @@ if (signal) {
   // Fail fast instead of waiting out the default busy timeout on the uploader's write.
   ledger.database.exec("PRAGMA busy_timeout = 200");
   writeFileSync(signal + ".ready", "");
-  while (!existsSync(signal + ".go")) await Bun.sleep(5);
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(signal + ".go")) {
+    if (Date.now() > deadline) process.exit(2);
+    await Bun.sleep(5);
+  }
 }
 const store = new AttachmentStore(spool, ledger);
 let outcome = "swept";
@@ -608,7 +612,12 @@ describe("daemon attachment spool", () => {
         waitForFileSync(`${signal}.done`);
       });
     try {
-      while (!existsSync(`${signal}.ready`)) await Bun.sleep(5);
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(`${signal}.ready`)) {
+        if (peer.exitCode !== null) throw new Error(`Peer exited early with ${peer.exitCode}`);
+        if (Date.now() > deadline) throw new Error("Peer never became ready");
+        await Bun.sleep(5);
+      }
       const uploaded = await store.upload({
         sessionId: "session-1",
         ownerId: "desktop-client",
@@ -667,28 +676,39 @@ describe("daemon attachment spool", () => {
       const { ledger, epoch, store } = setup();
       const register = ledger.registerAttachment.bind(ledger);
       let blocker = "";
+      let injected: unknown;
+      let publishedBeforeRollback = false;
       ledger.registerAttachment = (record, publish) =>
         register(record, () => {
           if (failure === "rename fails") {
             // Occupy the final name with a non-empty directory so the rename itself fails.
             blocker = join(store.root, record.id);
             mkdirSync(join(blocker, "occupied"), { recursive: true });
-            publish?.();
+            try {
+              publish?.();
+            } catch (error) {
+              injected = error;
+              throw error;
+            }
           } else {
             publish?.();
-            throw new Error("Registration failed after publishing");
+            publishedBeforeRollback = existsSync(join(store.root, record.id));
+            injected = new Error("Registration failed after publishing");
+            throw injected;
           }
         });
       try {
-        await expect(
-          store.upload({
-            sessionId: "session-1",
-            ownerId: "desktop-client",
-            epoch,
-            filename: "notes.txt",
-            body: body(new TextEncoder().encode("never kept")),
-          }),
-        ).rejects.toThrow();
+        const upload = store.upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "notes.txt",
+          body: body(new TextEncoder().encode("never kept")),
+        });
+        // Only the failure injected at publication may reject the upload.
+        expect(await upload.catch((error: unknown) => error)).toBe(injected);
+        expect(injected).toBeDefined();
+        if (failure !== "rename fails") expect(publishedBeforeRollback).toBeTrue();
         expect(ledger.attachmentIds()).toEqual([]);
         const left = readdirSync(store.root).filter((name) => !name.startsWith(".overseer"));
         expect(left).toEqual(failure === "rename fails" ? [basename(blocker)] : []);
