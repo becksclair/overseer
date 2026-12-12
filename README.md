@@ -176,7 +176,17 @@ To move the review to the daemon again later, activate the same routine. The rev
 and learned skills are kept, so neither scheduler repeats a reviewed record. Pausing never
 replays or resumes a run.
 
-`GET /v1/routines/learning` shows the routine's state. The device-facing
+`GET /v1/routines/learning` shows the routine's state. Once it is provisioned, the response also
+carries `runs`, read together with the routine:
+
+- `latest` is the newest occurrence. It is a `run`, an `overlap` (skipped because a review was
+  still open) or `skipped`, with its due time and how many slots it covers (`slotCountIsLowerBound`
+  when too many to count). A run with no execution record shows `execution: "unknown"`.
+- `open` is the review still open, if any: claimed, starting, running or indeterminate, and
+  `interrupted` once its process is known to have stopped.
+- `lastSettled` is the newest review that completed or failed, and when it settled.
+
+Error text stays out of this summary. The device-facing
 `/v1/routines/:id/enable` cannot resume a routine its administrator paused.
 
 #### Choose a model and effort for scheduled learning

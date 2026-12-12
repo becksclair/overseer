@@ -43,7 +43,7 @@ import {
   LEARNING_ROUTINE_TITLE,
   learningRoutineAction,
 } from "./learning-routine.ts";
-import type { RoutineExecutor, RoutineTandems } from "./routine-runs.ts";
+import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
@@ -1569,7 +1569,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const step = learningRoutineMatch[1];
         try {
           if (!step && request.method === "GET")
-            return json({ routine: reminders.executorRoutine(LEARNING_EXECUTOR) });
+            // One read, so the routine and its runs agree.
+            return json(
+              ledger.database.transaction(() => {
+                const routine = reminders.executorRoutine(LEARNING_EXECUTOR);
+                return routine
+                  ? { routine, runs: routineRunSummary(ledger.database, routine.id) }
+                  : { routine };
+              })(),
+            );
           if (request.method !== (step ? "POST" : "PUT"))
             return errorResponse("method_not_allowed", "Method not allowed", 405);
           const body = JSON.parse(await readBoundedRequestBody(request, 8_192)) as Record<
