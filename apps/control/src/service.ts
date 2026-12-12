@@ -63,8 +63,10 @@ import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
 import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
+  getCallWeather,
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
+import type { callWeatherData } from "./local-weather.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -2721,6 +2723,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       trigger: DaemonToolTrigger,
       admissionAccepted: Promise<boolean>,
       isCurrentRun: () => boolean,
+      callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -2763,14 +2766,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       };
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner();
-      const desktopBrainReads =
-        trigger === "user" && hasDesktopBrainOwner()
-          ? [
-              daemonTools.bindRoutineRead(),
-              options.obsidianRead?.()?.bind(desktopBrainCurrent),
-              options.fastmailRead?.bind(desktopBrainCurrent),
-            ]
-          : [];
+      const desktopBrain = trigger === "user" && hasDesktopBrainOwner();
+      const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
+      const desktopBrainReads = desktopBrain
+        ? [
+            daemonTools.bindRoutineRead(),
+            options.obsidianRead?.()?.bind(desktopBrainCurrent),
+            options.fastmailRead?.bind(desktopBrainCurrent),
+          ]
+        : [];
       const offered = options.portableRead?.bind({ isCurrent });
       const portable = offered?.tools.some(
         ({ name }) =>
@@ -2791,6 +2795,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         tools: [
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
+          ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
           ...(portable?.tools ?? []),
@@ -2798,6 +2803,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         async invoke(name, args, call) {
           if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) return denied;
+          if (name === getCallWeather.name) {
+            if (!weather || !desktopBrainCurrent() || !weather.isCurrent()) return denied;
+            if (!getCallWeather.inputSchema.safeParse(args).success)
+              return { kind: "denied", reason: "Invalid weather arguments" };
+            return { kind: "untrusted", source: "weather", data: weather.read() };
+          }
           if (draftTool && name === draftTool.name) {
             const scope = isCurrent() && ownerShowsDrafts() && daemonToolScope(sessionId);
             if (!scope) return denied;
