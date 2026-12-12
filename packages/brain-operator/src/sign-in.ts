@@ -31,11 +31,24 @@ export function brainSignInDisclosure(destination: string): string {
 /** The owner's steps to have new conversations use the stored sign-in; nothing does them for them. */
 export function brainOptInSteps(destination: string): string[] {
   return [
-    `1. Make sure ~/.overseer/daemon.env sets OVERSEER_BRAIN_CREDENTIALS=${destination}, then restart Overseer.`,
+    "1. Make sure ~/.overseer/daemon.env has this line, then restart Overseer:",
+    `   OVERSEER_BRAIN_CREDENTIALS=${daemonEnvValue(destination)}`,
     "2. Choose Brain under Settings > Operator driver and click Save driver.",
     "   OVERSEER_OPERATOR_DRIVER=brain applies only while that setting is Environment.",
     "3. Existing conversations keep their driver until you Reset them.",
   ];
+}
+
+/**
+ * `path` as a daemon.env value that reads back unchanged: bare when plain, otherwise in the one
+ * quote it does not contain (daemon.env has no escapes). Undefined when no form can hold it.
+ */
+function daemonEnvValue(path: string): string | undefined {
+  if (/^[\w./@%+,:-]+$/u.test(path)) return path;
+  if (path.includes("\n")) return undefined;
+  if (!path.includes("'")) return `'${path}'`;
+  if (!path.includes('"')) return `"${path}"`;
+  return undefined;
 }
 
 export type BrainSignInOptions = {
@@ -127,6 +140,10 @@ async function checkDestination(destination: string, codexDirectory: string): Pr
     },
   );
   if (exists) throw new BrainSignInError(`${destination} already exists; choose a new file`);
+  if (daemonEnvValue(destination) === undefined)
+    throw new BrainSignInError(
+      "That path cannot be set in daemon.env; choose one without quotes or line breaks",
+    );
   const parent = dirname(destination);
   // Checked through any links before a directory is created, so none is ever made inside it.
   const codex = await realpath(codexDirectory).catch(() => resolve(codexDirectory));

@@ -12,9 +12,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseEnv } from "node:util";
 import type { OAuthCredential, Provider, ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
-import { BrainSignInError, signInToBrain } from "./sign-in.ts";
+import { BrainSignInError, brainOptInSteps, signInToBrain } from "./sign-in.ts";
 
 const CREDENTIAL: OAuthCredential = {
   type: "oauth",
@@ -97,7 +98,7 @@ describe("brain sign-in", () => {
     ]);
     expect(shown[0]).toContain("same OAuth client the Codex CLI uses");
     expect(shown[0]).toContain(destination);
-    expect(shown[0]).toContain(`OVERSEER_BRAIN_CREDENTIALS=${destination}`);
+    expect(shown[0]).toContain(`   OVERSEER_BRAIN_CREDENTIALS=${destination}\n`);
     expect(shown[0]).toContain("click Save driver");
     expect(JSON.parse(await readFile(destination, "utf8"))).toEqual({ "openai-codex": CREDENTIAL });
     expect((await stat(destination)).mode & 0o777).toBe(0o600);
@@ -177,6 +178,28 @@ describe("brain sign-in", () => {
       expect(calls).toEqual([]);
     }
     expect(await readdir(codex)).toEqual([]);
+  });
+
+  test("the daemon.env line it shows reads back as the exact path, or the path is refused", async () => {
+    const { home } = await setup();
+    for (const name of ["Team #2", "two  spaces ", "it's", 'say "hi"', "plain-name"]) {
+      const destination = join(home, name, "brain.json");
+      const line = brainOptInSteps(destination).find((step) =>
+        step.trimStart().startsWith("OVERSEER_BRAIN_CREDENTIALS="),
+      );
+      expect(parseEnv(line!.trim()).OVERSEER_BRAIN_CREDENTIALS).toBe(destination);
+    }
+    const { provider, calls } = synthetic();
+    await expect(
+      signInToBrain({
+        destination: join(home, `it's "both"`, "brain.json"),
+        codexDirectory: join(home, ".codex"),
+        confirm: accept,
+        onDeviceCode: ignore,
+        provider,
+      }),
+    ).rejects.toThrow("cannot be set in daemon.env");
+    expect(calls).toEqual([]);
   });
 
   test("a directory others can write to is refused", async () => {
