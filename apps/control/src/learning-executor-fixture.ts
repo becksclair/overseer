@@ -8,7 +8,6 @@ import type { Ledger } from "./ledger.ts";
 import { learningExecutor } from "./learning-executor.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
-import type { RoutineExecutor } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { startBoundSession } from "./test-support.ts";
 
@@ -146,8 +145,6 @@ export function learningParts(
   options: {
     prompt?: string;
     serveFirst?: boolean;
-    /** Holds each start's answer this long, as a slow start would. */
-    holdStartMs?: number;
     transcripts?: Pick<Ledger["routineTranscripts"], "records">;
     onOperator?: (operator: OperatorContract) => void;
   } = {},
@@ -193,16 +190,5 @@ export function learningParts(
     owner,
     ...(options.prompt && { prompt: options.prompt }),
   });
-  const hold = options.holdStartMs;
-  const executor: RoutineExecutor = hold
-    ? {
-        async start(claim, run) {
-          const started = await learning.start(claim, run);
-          await Bun.sleep(hold);
-          return started;
-        },
-        reconcile: (claim, ref, runOwner) => learning.reconcile(claim, ref, runOwner),
-      }
-    : learning;
-  return { manager: brain.manager, executor };
+  return { manager: brain.manager, executor: learning };
 }

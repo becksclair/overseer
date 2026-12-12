@@ -139,6 +139,7 @@ function daemon(
     {
       cwd: import.meta.dir,
       env: { PATH: process.env.PATH, LEARNING_PATHS: JSON.stringify(h.paths), ...env },
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     },
@@ -157,6 +158,11 @@ function daemon(
   })();
   return {
     child,
+    /** Lets a start held by `LEARNING_HOLD_START` answer. */
+    release() {
+      child.stdin.write("release\n");
+      child.stdin.flush();
+    },
     async next() {
       const line = await lines.next();
       if (line.done)
@@ -634,7 +640,8 @@ describe("scheduled learning runs across processes", () => {
 
   test("a peer booting while a live owner is still starting leaves its run alone", async () => {
     const h = await harness();
-    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT, LEARNING_HOLD_START_MS: "3000" });
+    // The owner's start answers only once the peer has finished recovering beside it.
+    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT, LEARNING_HOLD_START: "1" });
     expect(await owner.next()).toMatchObject({ event: "starting", state: "starting" });
 
     const peer = daemon(h, "recover");
@@ -646,7 +653,9 @@ describe("scheduled learning runs across processes", () => {
       notices: 0,
     });
     expect(await peer.child.exited).toBe(0);
+    expect(owner.child.exitCode).toBeNull();
 
+    owner.release();
     expect(await owner.next()).toMatchObject({ event: "running", state: "running" });
     expect(await owner.next()).toMatchObject({
       event: "settled",

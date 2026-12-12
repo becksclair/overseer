@@ -2,7 +2,8 @@
  * A daemon process for scheduled learning tests that need separate OS processes: `run` starts the
  * claimed run and reports as it starts, runs and settles; `recover` boots beside it, and
  * `reconcile` reconciles once.
- * Each line on stdout is one JSON report. Test support only; the daemon never imports it.
+ * Each line on stdout is one JSON report. With `LEARNING_HOLD_START`, `run` holds the start's answer
+ * until the test writes a line to stdin. Test support only; the daemon never imports it.
  */
 import { Database } from "bun:sqlite";
 import { Ledger } from "./ledger.ts";
@@ -35,18 +36,36 @@ const trace = (message: string, detail?: unknown) =>
 const { manager, executor: learning } = learningParts(ledger, paths, owner, {
   ...(process.env.LEARNING_PROMPT && { prompt: process.env.LEARNING_PROMPT }),
   serveFirst: true,
-  ...(process.env.LEARNING_HOLD_START_MS && {
-    holdStartMs: Number(process.env.LEARNING_HOLD_START_MS),
-  }),
 });
+
+/** Resolves on the test's first stdin line, so a start can be held for exactly as long as it needs. */
+async function released() {
+  const reader = Bun.stdin.stream().getReader();
+  const timeout = setTimeout(() => {
+    trace("timed out waiting for the test to release the start");
+    process.exit(1);
+  }, 20_000);
+  await reader.read();
+  clearTimeout(timeout);
+  reader.releaseLock();
+}
+
+// The runner records running only after the start answers, and admission then lets the run finish
+// at once. Its outcome is passed on only after this process has seen it running, so `run` always
+// reports that state however slowly it polls.
+const { promise: sawRunning, resolve: seeRunning } = Promise.withResolvers<void>();
 // Traces each start's answer, so a run that never records running shows how far it got.
 const executor: RoutineExecutor = {
   async start(claim, run) {
     trace("executor start");
     try {
       const started = await learning.start(claim, run);
+      if (process.env.LEARNING_HOLD_START) await released();
       trace("executor start returned");
-      return started;
+      return {
+        ...started,
+        settled: started.settled.then((outcome) => sawRunning.then(() => outcome)),
+      };
     } catch (error) {
       trace("executor start threw", error);
       throw error;
@@ -91,6 +110,7 @@ if (mode === "run") {
   runner.drain();
   report("starting");
   await until("running", () => read.get()!.state === "running");
+  seeRunning();
   report("running");
   await until("settled", () => read.get()!.state !== "running");
   report("settled");
