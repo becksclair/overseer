@@ -1353,12 +1353,16 @@ describe("brain tools", () => {
 
     expect((await run(before.operator, "read", CALL)).join("")).toContain("Private event");
     expect(toolResults(transcripts).at(-1)?.details).toBe("exclude-from-memory");
+    const result = fixture.requests.at(-1)?.toolOutputs.at(-1);
+    expect(result).toContain("Private event");
     const target = before.operator.target;
     await before.manager.close();
 
     const { manager } = await setup({ fixture, transcripts: transcripts.store });
     fixture.answer(() => "Private event");
-    await run(await manager.bind(target), "follow-up", "Repeat the title");
+    const reply = await run(await manager.bind(target), "follow-up", "Repeat the title");
+    expect(reply.join("")).toBe("Private event");
+    expect(fixture.requests.at(-1)?.toolOutputs).toContain(result);
     expect(roles().slice(4)).toEqual(["user", "user"]);
 
     fixture.answer(() => "Clean");
