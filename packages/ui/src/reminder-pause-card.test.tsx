@@ -38,3 +38,17 @@ test("a resolved pause shows only its outcome", () => {
   expect(html).toContain("changed or came due");
   expect(html).not.toContain("<button");
 });
+
+const render = (nextDueAt: string) =>
+  renderToStaticMarkup(
+    <ReminderPauseCard pause={{ ...pending, nextDueAt }} respond={async () => {}} />,
+  );
+
+test("the slot keeps its UTC offset across a clock change and any seconds it was set to", () => {
+  // Both are 02:30 in Madrid on the night clocks go back.
+  const summer = render("2026-10-25T00:30:00.000Z");
+  const winter = render("2026-10-25T01:30:00.000Z");
+  expect(summer).toContain("GMT+2");
+  expect(winter).toContain("GMT+1");
+  expect(render("2026-12-11T08:00:05.250Z")).toContain("9:00:05.250");
+});

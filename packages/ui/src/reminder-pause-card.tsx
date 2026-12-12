@@ -15,14 +15,35 @@ const outcomeText: Record<Extract<ReminderPause, { state: "resolved" }>["outcome
   indeterminate: "Pause outcome unknown. Check the reminder before trying again.",
 };
 
-/** Shows an instant in the reminder's own zone, so the owner sees the slot it will actually fire. */
-function inZone(instant: string, timeZone: string) {
+/**
+ * Shows the exact slot in the reminder's own zone, with its UTC offset (so the two 02:30s of a
+ * clock change differ) and any seconds a one-off reminder was set to.
+ */
+function slotInZone(instant: string, timeZone: string) {
+  const date = new Date(instant);
+  const withinMinute = date.getUTCSeconds() * 1000 + date.getUTCMilliseconds();
   try {
     return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      ...(withinMinute ? { second: "2-digit" } : {}),
+      ...(withinMinute % 1000 ? { fractionalSecondDigits: 3 } : {}),
       timeZone,
-    }).format(new Date(instant));
+      timeZoneName: "shortOffset",
+    }).format(date);
+  } catch {
+    return instant;
+  }
+}
+
+function dateInZone(instant: string, timeZone: string) {
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone }).format(
+      new Date(instant),
+    );
   } catch {
     return instant;
   }
@@ -78,7 +99,7 @@ export function ReminderPauseCard({
         <dd>{pause.title}</dd>
         <dt>Next</dt>
         <dd>
-          {inZone(pause.nextDueAt, pause.timezone)} ({pause.timezone})
+          {slotInZone(pause.nextDueAt, pause.timezone)} ({pause.timezone})
         </dd>
         {pause.cron && (
           <>
@@ -89,7 +110,7 @@ export function ReminderPauseCard({
           </>
         )}
         <dt>Created</dt>
-        <dd>{inZone(pause.createdAt, pause.timezone)}</dd>
+        <dd>{dateInZone(pause.createdAt, pause.timezone)}</dd>
       </dl>
       {pause.sameTitleCount > 0 && (
         <p>

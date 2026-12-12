@@ -2618,9 +2618,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       ? daemonToolScope(command.sessionId, socket)
                       : undefined,
                   );
+              // Only a fresh approved pause moves a due time, so only it re-arms the clock.
+              if (
+                !lookup &&
+                !result.duplicate &&
+                command.payload.decision === "approve" &&
+                result.outcome.status === "succeeded"
+              )
+                reminders.changed();
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));
             } finally {
-              reminders.changed();
               sendApprovalCards(socket);
             }
             return;
@@ -2916,7 +2923,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
               });
             } finally {
-              reminders.changed();
               refreshCards();
             }
           }

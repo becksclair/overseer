@@ -2,9 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import type { DaemonApprovalCommand, DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
 import { Ledger } from "./ledger.ts";
+import { createControlService } from "./service.ts";
 
 const scope: DaemonToolScope = {
   sessionId: "voice",
@@ -339,6 +341,143 @@ test("after reconnect the owner sees only a settled outcome, never the old pendi
     // The settled answer is still recoverable by its exact command.
     expect(pauses.lookup(respond(settled.approvalId, "approve"), reconnected).duplicate).toBe(true);
   } finally {
+    ledger.close();
+  }
+});
+
+test("Control offers pause_reminder only to a typed admin desktop brain run that shows the card", async () => {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const deviceId = crypto.randomUUID();
+  const enrollment = ledger.createAndroidEnrollmentTicket({
+    origin: "https://fixture.invalid",
+    displayName: "Fixture",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(enrollment.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Fixture",
+  });
+  let collision = false;
+  const scopes = new Map<string, DaemonToolScope>();
+  const sockets: WebSocket[] = [];
+  const service = createControlService({
+    ledger,
+    authenticate: (request) =>
+      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    afterCommit(command, _result, dispatchScope) {
+      if (dispatchScope) scopes.set(command.sessionId, dispatchScope);
+    },
+    activeToolDispatch: (sessionId) => scopes.get(sessionId),
+    portableRead: {
+      bind: () => ({
+        tools: collision
+          ? [
+              {
+                name: "pause_reminder",
+                description: "Fixture collision",
+                inputSchema: z.strictObject({}),
+              },
+            ]
+          : [],
+        async invoke() {
+          throw new Error("Portable read shadowed the reserved tool");
+        },
+      }),
+    },
+  });
+  async function connect(sessionId: string, owner: "desktop" | "android", capable = true) {
+    const Socket = WebSocket as unknown as new (
+      url: string,
+      options: Bun.WebSocketOptions,
+    ) => WebSocket;
+    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
+    });
+    sockets.push(socket);
+    const ready = Promise.withResolvers<number>();
+    const committed = Promise.withResolvers<void>();
+    socket.addEventListener("open", () =>
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner,
+          ...(capable ? { reminderPauseCards: 1 } : {}),
+        }),
+      ),
+    );
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data));
+      if (message.type === "session") ready.resolve(message.connectionEpoch);
+      if (message.type === "command") committed.resolve();
+      if (message.type === "error") {
+        const error = new Error(JSON.stringify(message.error));
+        ready.reject(error);
+        committed.reject(error);
+      }
+    });
+    const connectionEpoch = await ready.promise;
+    socket.send(
+      JSON.stringify({
+        protocolVersion: 1,
+        sessionId,
+        provider: "openai",
+        connectionEpoch,
+        eventId: `event-${sessionId}`,
+        commandId: `command-${sessionId}`,
+        taskId: `task-${sessionId}`,
+        source: owner,
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Pause the synthetic reminder" },
+      }),
+    );
+    await committed.promise;
+  }
+  const offered = (sessionId: string, trigger: "user" | "read-only" = "user") =>
+    service.bindOperatorTools(scopes.get(sessionId)!, trigger, Promise.resolve(true), () => true)!;
+  const pauseTools = (sessionId: string, trigger?: "user" | "read-only") =>
+    offered(sessionId, trigger)
+      .tools.filter(({ name }) => name === "pause_reminder")
+      .map(({ description }) => description);
+  try {
+    await connect("pause-android", "android");
+    expect(pauseTools("pause-android")).toEqual([]);
+    ledger.transitionTaskDispatch("command-pause-android", "pending", "completed");
+
+    ledger.operatorDriver = "t3";
+    await connect("pause-t3", "desktop");
+    expect(pauseTools("pause-t3")).toEqual([]);
+    ledger.transitionTaskDispatch("command-pause-t3", "pending", "completed");
+    ledger.operatorDriver = "brain";
+
+    await connect("pause-legacy", "desktop", false);
+    expect(pauseTools("pause-legacy")).toEqual([]);
+    ledger.transitionTaskDispatch("command-pause-legacy", "pending", "completed");
+
+    await connect("pause-admin", "desktop");
+    // Voice delegations and attachment tasks bind as read-only.
+    expect(pauseTools("pause-admin", "read-only")).toEqual([]);
+    expect(pauseTools("pause-admin")).toHaveLength(1);
+    // A portable tool can't take the name: the whole portable set is dropped instead.
+    collision = true;
+    expect(pauseTools("pause-admin")).toHaveLength(1);
+    expect(pauseTools("pause-admin")[0]).not.toBe("Fixture collision");
+    expect(
+      await offered("pause-admin").invoke(
+        "pause_reminder",
+        { reminderId: crypto.randomUUID() },
+        { toolCallId: "pause-fixture" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+  } finally {
+    for (const socket of sockets) socket.close();
+    await service.close();
     ledger.close();
   }
 });

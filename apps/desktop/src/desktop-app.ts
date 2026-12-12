@@ -1454,11 +1454,15 @@ async function sendCommandNow(
       command,
     });
     if (receipt.sent) return receipt;
+    const pause = command.payload.approvalId.startsWith("daemon:reminder:");
+    const subject = pause ? "Reminder pause" : "Tool approval";
     throw new Error(
-      receipt.reason === "Tool approval has no committed receipt" ||
-        receipt.reason === "Tool approval is stale or unavailable"
+      receipt.reason === `${subject} has no committed receipt` ||
+        receipt.reason === `${subject} is stale or unavailable`
         ? "No approval decision was recorded. Ask for a fresh approval."
-        : "Could not verify the approval decision. Check the watch rule before trying again.",
+        : pause
+          ? "Could not verify the pause. Check the reminder before trying again."
+          : "Could not verify the approval decision. Check the watch rule before trying again.",
     );
   }
   if (command.type === "DraftRespond" || command.type === "DraftEdit") {
