@@ -37,6 +37,14 @@ const listRoutines = {
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
 } as const;
+export const getCallWeather = {
+  name: "get_call_weather",
+  description:
+    "Read this call's current weather measurement, if available. Does not request a location or refresh the weather.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true,
+} as const;
 const getDaemonHealth = {
   name: "get_daemon_health",
   description:
@@ -57,6 +65,7 @@ export const daemonPolicyToolNames: readonly string[] = [
   removeWatchRule.name,
   listReminders.name,
   listRoutines.name,
+  getCallWeather.name,
   getDaemonHealth.name,
 ];
 

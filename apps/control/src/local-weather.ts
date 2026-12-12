@@ -32,10 +32,41 @@ const conditions: Record<number, string> = {
   99: "thunderstorms with heavy hail",
 };
 
-export type WeatherObservation = { brief: string; observedAt: number };
+export const WEATHER_TTL_MS = 30 * 60_000;
+const MAX_OBSERVATION_AGE_MS = 60 * 60_000;
+export type WeatherObservation = {
+  brief: string;
+  observedAt: number;
+  readings?: { temperatureC: number; apparentTemperatureC: number; wmoCode: number };
+};
+export type CallWeatherSample = Omit<WeatherObservation, "brief"> & { fetchedAt: number };
+
+/** Project the measurement explicitly. Never expose a device or operator's description. */
+export function callWeatherData(sample?: CallWeatherSample, now = Date.now()) {
+  const unavailable = { status: "unavailable" } as const;
+  if (!sample?.readings) return unavailable;
+  const { fetchedAt, observedAt, readings } = sample;
+  const { temperatureC, apparentTemperatureC, wmoCode } = readings;
+  if (
+    !Number.isSafeInteger(fetchedAt) ||
+    fetchedAt > now ||
+    now - fetchedAt >= WEATHER_TTL_MS ||
+    !Number.isSafeInteger(observedAt) ||
+    observedAt > now ||
+    now - observedAt >= MAX_OBSERVATION_AGE_MS ||
+    ![temperatureC, apparentTemperatureC].every((c) => Number.isFinite(c) && c >= -120 && c <= 100)
+  )
+    return unavailable;
+  return {
+    observedAt: new Date(observedAt).toISOString(),
+    temperatureC,
+    apparentTemperatureC,
+    ...(Number.isInteger(wmoCode) && conditions[wmoCode] ? { wmoCode } : {}),
+  };
+}
 
 export function isCurrentObservation(observedAt: number, now = Date.now()) {
-  return Math.abs(now - observedAt) <= 60 * 60_000;
+  return Math.abs(now - observedAt) <= MAX_OBSERVATION_AGE_MS;
 }
 
 /** Current model estimate for a coarse area. The summary contains no coordinates. */
@@ -70,6 +101,11 @@ export async function fetchLocalWeather(
     const condition = conditions[current.weather_code];
     return {
       observedAt: time,
+      readings: {
+        temperatureC: current.temperature_2m,
+        apparentTemperatureC: current.apparent_temperature,
+        wmoCode: current.weather_code,
+      },
       brief: `Open-Meteo current conditions at ${new Date(time).toISOString()}: ${current.temperature_2m} °C (feels like ${current.apparent_temperature} °C)${condition ? ", " + condition : ""}.`,
     };
   } catch {

@@ -44,7 +44,7 @@ import {
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
+import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
   QUIET_PREP_BACKGROUND_LEAD,
@@ -8169,6 +8169,271 @@ test("an authenticated Brain task reads aggregate daemon health with T3 offline"
   }
 });
 
+async function desktopWeatherCall(
+  ledger: Ledger,
+  operators: OperatorManagerContract,
+  backgroundInstance?: string,
+) {
+  ledger.operatorDriver = "brain";
+  const gateway = new FakeOpenAiRealtime();
+  const measured = Promise.withResolvers<WeatherObservation>();
+  let lookups = 0;
+  let locations = 0;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators,
+    openAiRealtime: gateway,
+    backgroundInstance,
+    brainCredentialsConfigured: true,
+    authenticate: () => ({ kind: "admin" }),
+    fetchLocalWeather: async () => {
+      lookups++;
+      return measured.promise;
+    },
+  });
+  const sessionId = "voice-1";
+  const session = {
+    sessionId,
+    provider: "openai",
+    owner: "desktop",
+    desktopMapActions: 1,
+    callLocality: 1,
+  };
+  const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
+  let inbox = await Inbox.open(url);
+  inbox.socket.send(JSON.stringify({ type: "start", ...session }));
+  let { connectionEpoch } = await inbox.type("session");
+  async function signal(method: "POST" | "DELETE") {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+    });
+    expect(response.status).toBe(200);
+    if (method === "DELETE") return;
+    const action = await inbox.type("phone.action");
+    expect(action.action.kind).toBe("local_context");
+    locations++;
+    const backgrounds = gateway.backgrounds.length;
+    inbox.socket.send(
+      JSON.stringify({
+        type: "phone.result",
+        requestId: action.requestId,
+        sessionId,
+        connectionEpoch,
+        result: {
+          status: "local_context",
+          locality: "Test Borough",
+          observedAt: new Date().toISOString(),
+          weatherCenter: { latitude: 12.3, longitude: -4.6 },
+        },
+      }),
+    );
+    await until(() => gateway.backgrounds.length > backgrounds);
+  }
+  const sample = {
+    brief: "Private weather prose",
+    observedAt: Date.now() - 1_000,
+    readings: { temperatureC: 17, apparentTemperatureC: 16, wmoCode: 61 },
+  };
+  return {
+    gateway,
+    runtime,
+    signal,
+    sample,
+    counts: () => [
+      locations + inbox.drain().filter((m) => m.type === "phone.action").length,
+      lookups,
+    ],
+    measure: () => measured.resolve(sample),
+    async resume() {
+      inbox.socket.close();
+      inbox = await Inbox.open(url);
+      inbox.socket.send(JSON.stringify({ type: "resume", ...session }));
+      connectionEpoch = (await inbox.type("session")).connectionEpoch;
+    },
+    async command(type: "TaskSteer" | "SessionReset" | "SessionRelease") {
+      const command = taskCommand(sessionId, connectionEpoch, type);
+      inbox.socket.send(
+        JSON.stringify(
+          type === "SessionReset"
+            ? resetCommand(sessionId, connectionEpoch)
+            : {
+                ...command,
+                type,
+                payload: type === "TaskSteer" ? { instruction: "call:get_call_weather {}" } : {},
+              },
+        ),
+      );
+      await inbox.type("command");
+    },
+    async close() {
+      measured.resolve(sample);
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
+    },
+  };
+}
+
+test("get_call_weather reads a measurement arriving after the typed Brain request without a second lookup", async () => {
+  const ledger = new Ledger(":memory:");
+  const fixture = startCodexSseFixture();
+  const brain = brainFromEnvironment(
+    {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+    },
+    ledger.brainTranscripts.transcripts,
+  );
+  const call = await desktopWeatherCall(
+    ledger,
+    new OperatorDrivers(new FakeOperatorManager(new FakeOperator()), brain, (id, generation) =>
+      ledger.operatorGenerationDriver(id, generation),
+    ),
+  );
+  try {
+    await call.signal("POST");
+    expect(call.counts()).toEqual([1, 1]);
+    const incoming = fixture.nextRequest().then(call.measure);
+    await call.command("TaskSteer");
+    await incoming;
+    await until(() => fixture.requests.length === 2);
+    const [first, second] = fixture.requests;
+    expect(first!.tools).toContain("get_call_weather");
+    expect(first!.userTexts.join(" ")).not.toContain(call.sample.brief);
+    const nonce = /untrusted_data_([0-9a-f]{32})/.exec(first!.instructions.join("\n"))?.[1];
+    expect(nonce).toBeDefined();
+    const data = {
+      observedAt: new Date(call.sample.observedAt).toISOString(),
+      ...call.sample.readings,
+    };
+    expect(second!.toolOutputs).toEqual([
+      `<untrusted_data_${nonce} source="weather">${JSON.stringify(data)}</untrusted_data_${nonce}>`,
+    ]);
+    expect(call.counts()).toEqual([1, 1]);
+    expect(call.gateway.backgrounds.at(-1)?.brief).toContain(call.sample.brief);
+  } finally {
+    await call.close();
+    fixture.stop();
+  }
+});
+
+test.each([
+  "pending",
+  "warm",
+  "ended",
+  "no live evidence",
+  "released",
+  "handoff",
+  "handoff before dispatch",
+  "resumed",
+  "reset",
+  "replacement at create",
+  "replacement at admission",
+] as const)("get_call_weather keeps the original measured call only: %s", async (scenario) => {
+  const captured = Promise.withResolvers<OperatorToolBinding>();
+  const admission = Promise.withResolvers<void>();
+  class WeatherOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+      captured.resolve(context!.tools!);
+      await admission.promise;
+      return super.dispatch(action);
+    }
+  }
+  const operator = new WeatherOperator();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const manager = new GatedCreateManager(operator);
+  const call = await desktopWeatherCall(
+    new Ledger(":memory:"),
+    manager,
+    scenario === "ended" ? "fixture" : undefined,
+  );
+  const replace = async () => {
+    await call.signal("DELETE");
+    await call.signal("POST");
+  };
+  const handOffAndBack = () => {
+    for (const owner of ["operator", "desktop"] as const)
+      call.runtime.appendEvent("voice-1", 1, {
+        type: "SessionOwnerChanged",
+        source: "system",
+        ingestionPolicy: "eligible",
+        eventId: crypto.randomUUID(),
+        payload: { owner },
+      });
+  };
+  const unavailable = { kind: "untrusted", source: "weather", data: { status: "unavailable" } };
+  try {
+    await call.signal("POST");
+    if (scenario !== "pending") {
+      call.measure();
+      await until(() => call.gateway.backgrounds.length === 2);
+    }
+    if (scenario === "ended") {
+      // The legacy foreground context gets the rewrite. The tool must still return 17 °C.
+      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+      operatorReply(worker, "unread", "Nothing relevant");
+      operatorFinish(worker, "unread-done");
+      await until(() => worker.actions.length === 2);
+      operatorReply(worker, "weather", "Synthetic rewrite: 88 °C.");
+      operatorFinish(worker, "weather-done");
+      await Bun.sleep(0);
+    }
+    if (scenario === "warm") await replace();
+    if (scenario === "handoff before dispatch") handOffAndBack();
+    if (scenario === "resumed") await call.resume();
+    if (scenario === "no live evidence") spyOn(call.gateway, "isCallActive").mockReturnValue(false);
+    if (scenario === "reset") await call.command("SessionReset");
+    if (scenario === "replacement at create") manager.gate = Promise.withResolvers<void>();
+    await call.command("TaskSteer");
+    if (manager.gate) {
+      await until(() => manager.creating === 1);
+      await replace();
+      manager.gate.resolve();
+    }
+    const tools = await captured.promise;
+    const hidden =
+      scenario === "replacement at create" ||
+      scenario === "handoff before dispatch" ||
+      scenario === "resumed" ||
+      scenario === "reset" ||
+      scenario === "no live evidence";
+    expect(tools.tools.some((t) => t.name === "get_call_weather")).toBe(!hidden);
+    const read = (args: unknown = {}) =>
+      tools.invoke("get_call_weather", args, { toolCallId: crypto.randomUUID() });
+    const result = read();
+    if (scenario === "replacement at admission") await replace();
+    admission.resolve();
+    if (hidden || scenario === "replacement at admission") {
+      expect(await result).toMatchObject({ kind: "denied" });
+      return;
+    }
+    if (scenario === "pending" || scenario === "warm") {
+      expect(await result).toEqual(unavailable);
+      expect(call.counts()).toEqual([scenario === "warm" ? 2 : 1, 1]);
+      if (scenario === "warm")
+        expect(call.gateway.backgrounds.at(-1)?.brief).toContain(call.sample.brief);
+      return;
+    }
+    expect(await result).toMatchObject({ data: { temperatureC: 17 } });
+    expect(await read({ location: "other" })).toMatchObject({ kind: "denied" });
+    if (scenario === "ended") {
+      expect(operator.actions[0]).toMatchObject({
+        deviceContext: expect.stringContaining("Synthetic rewrite: 88"),
+      });
+      call.gateway.closeCall("voice-1");
+    }
+    if (scenario === "released") await call.command("SessionRelease");
+    if (scenario === "handoff") handOffAndBack();
+    expect(await read()).toMatchObject({ kind: "denied" });
+  } finally {
+    manager.gate?.resolve();
+    admission.resolve();
+    await call.close();
+  }
+});
+
 test("a typed desktop Brain task receives only fenced anonymous routine schedules", async () => {
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
@@ -8234,7 +8499,12 @@ test("a typed desktop Brain task receives only fenced anonymous routine schedule
   }
 });
 
-test("list_routines requires an admitted current desktop Brain owner even on portable name collision", async () => {
+test.each(["list_routines", "get_call_weather"])(
+  "%s requires an admitted current desktop Brain owner even on portable name collision",
+  checkDesktopBrainRead,
+);
+
+async function checkDesktopBrainRead(name: string) {
   const { createControlService } = await import("./service.ts");
   const ledger = new Ledger(":memory:");
   const deviceId = crypto.randomUUID();
@@ -8248,9 +8518,12 @@ test("list_routines requires an admitted current desktop Brain owner even on por
     credential: "a".repeat(43),
     displayName: "Routine fixture",
   });
-  const name = "list_routines";
   const call = { toolCallId: "routine-call" };
-  const reads = spyOn(ledger.reminders, "foregroundRoutines");
+  const weather = { isCurrent: () => true, read: () => ({ status: "unavailable" }) as const };
+  const reads =
+    name === "list_routines"
+      ? spyOn(ledger.reminders, "foregroundRoutines")
+      : spyOn(weather, "read");
   let portableCalls = 0;
   let scope: import("./daemon-tool-approvals.ts").DaemonToolScope | undefined;
   const service = createControlService({
@@ -8289,7 +8562,7 @@ test("list_routines requires an admitted current desktop Brain owner even on por
     expect(scope?.sessionId).toBe(sessionId);
   }
   const bind = (trigger: "user" | "read-only", accepted = true) =>
-    service.bindOperatorTools(scope!, trigger, Promise.resolve(accepted), () => true)!;
+    service.bindOperatorTools(scope!, trigger, Promise.resolve(accepted), () => true, weather)!;
   async function hidden(tools: OperatorToolBinding) {
     expect(tools.tools.map((tool) => tool.name)).not.toContain(name);
     expect(await tools.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
@@ -8314,7 +8587,7 @@ test("list_routines requires an admitted current desktop Brain owner even on por
     expect(reads).not.toHaveBeenCalled();
     expect(await admitted.invoke(name, {}, call)).toMatchObject({
       kind: "untrusted",
-      source: "routines",
+      source: name === "list_routines" ? "routines" : "weather",
     });
     await connect("routine-brain", "desktop", true);
     expect(await admitted.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
@@ -8325,7 +8598,7 @@ test("list_routines requires an admitted current desktop Brain owner even on por
     await service.close();
     ledger.close();
   }
-});
+}
 
 test.each([
   ["fixture_read_status", "text"],
@@ -8334,6 +8607,7 @@ test.each([
   ["list_reminders", "attachment"],
   ["get_daemon_health", "text"],
   ["get_daemon_health", "attachment"],
+  ["get_call_weather", "attachment"],
   ["draft_message", "attachment"],
 ] as const)(
   "the foreground registry scopes portable reads offered as %s with %s",

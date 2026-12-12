@@ -58,8 +58,11 @@ import {
   runQuietPrepChild,
 } from "./quiet-prep.ts";
 import {
+  callWeatherData,
   fetchLocalWeather,
   isCurrentObservation,
+  WEATHER_TTL_MS,
+  type CallWeatherSample,
   type WeatherObservation,
 } from "./local-weather.ts";
 import {
@@ -157,15 +160,18 @@ function narrationAsResult(task: ActiveTask) {
 /** Background checks allowed per call, and how long one may take. */
 const MAX_QUIET_PREPS = 5;
 const QUIET_PREP_TIMEOUT_MS = 120_000;
-const WEATHER_TTL_MS = 30 * 60_000;
 
 type CallLocality = {
   locality: string;
   observedAt: string;
   weatherCenter?: { latitude: number; longitude: number };
 };
-type WeatherBrief = WeatherObservation & { fetchedAt: number };
-type CallSurroundings = { location?: CallLocality; weather?: WeatherBrief };
+type WeatherBrief = Pick<WeatherObservation, "brief" | "observedAt"> & { fetchedAt: number };
+type CallSurroundings = {
+  location?: CallLocality;
+  weather?: WeatherBrief;
+  measured?: CallWeatherSample;
+};
 
 const weatherKey = (fix: CallLocality) =>
   JSON.stringify([
@@ -937,6 +943,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connectionEpoch: number;
     providerSessionId: string;
     toolContext?: OpenAiCallRequest["toolContext"];
+    ownerEventId: string | null;
     owner: "desktop" | "android";
     state: "ready" | "closed";
     pendingMediaReplacement?: boolean;
@@ -974,6 +981,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       latestSessionOwner(ledger.database, sessionId) === connection.owner
     )
       return connection.surroundings;
+  };
+  // Pin the media and its original signaling owner before dispatch can wait for an operator.
+  const weatherForDispatch = (scope: DaemonToolScope) => {
+    const { sessionId } = scope;
+    const connection = openAiConnections.get(sessionId);
+    if (!connection?.surroundings || connection.owner !== "desktop") return;
+    const { providerSessionId, surroundings, toolContext, ownerEventId } = connection;
+    if (
+      !ownerEventId ||
+      toolContext?.connectionEpoch !== scope.connectionEpoch ||
+      toolContext.ownerId !== scope.ownerId ||
+      toolContext.threadGeneration !== scope.threadGeneration ||
+      toolContext.contextEpoch !== scope.contextEpoch
+    )
+      return;
+    const isCurrent = () =>
+      openAiConnections.get(sessionId) === connection &&
+      connection.state === "ready" &&
+      connection.connectionEpoch === scope.connectionEpoch &&
+      connection.surroundings === surroundings &&
+      latestSessionOwnerEventId(ledger.database, sessionId) === ownerEventId &&
+      options.openAiRealtime?.isCallActive?.({ voiceSessionId: sessionId, providerSessionId }) ===
+        true;
+    if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
   const deviceContext = (sessionId: string) =>
     localDeviceContext(
@@ -1698,6 +1729,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
     if (!claimed) return;
     slot.claim(claimed);
+    const callWeather =
+      foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
     try {
@@ -1755,6 +1788,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   !claimed.cancelledBy &&
                   !claimed.foregroundToolsClosed &&
                   (foregroundTools.isCurrent?.() ?? true),
+                callWeather,
               );
             result = tools
               ? await operator.dispatch(action, { tools })
@@ -2812,6 +2846,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brainCredentialsConfigured: options.brainCredentialsConfigured,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
+            const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
             const assertOwner = () => {
               ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
               const intent = androidCallIntents.get(sessionId);
@@ -2899,6 +2934,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   connectionEpoch: owner.connectionEpoch,
                   providerSessionId: call.providerSessionId,
                   toolContext,
+                  ownerEventId,
                   voiceCallId,
                   owner: ledger.sessionOwner(sessionId),
                   state: "ready",
@@ -4018,6 +4054,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(location.weatherCenter);
     if (!measured || !current()) return;
     const fetchedAt = Date.now();
+    if (connection.owner === "desktop" && connection.toolContext && measured.readings)
+      surroundings.measured = {
+        fetchedAt,
+        observedAt: measured.observedAt,
+        readings: measured.readings,
+      };
     const prefix = `Weather for ${location.locality} (checked ${new Date(fetchedAt).toISOString()}): `;
     const weather = { fetchedAt, observedAt: measured.observedAt, brief: prefix + measured.brief };
     surroundings.weather = weather;
