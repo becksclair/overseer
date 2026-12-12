@@ -12271,7 +12271,7 @@ async function quietPrepCall(
      * Builds the route from a subagents file as the daemon does, with `createTandemPicker` on this
      * Decisions fetch when the file is adaptive.
      */
-    decisions?: { config: string; fetch: typeof fetch };
+    decisions?: { config: string; fetch: typeof fetch; pickTimeoutMs?: number };
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -12354,6 +12354,7 @@ async function quietPrepCall(
           adaptive: {
             selection: configured.quietPrep.adaptive,
             pick: createTandemPicker({ apiKey: "fixture-key", fetch: decisions.fetch }),
+            ...(decisions.pickTimeoutMs !== undefined && { timeoutMs: decisions.pickTimeoutMs }),
           },
         }),
       }
@@ -12981,8 +12982,9 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
 
   test("a hang-up during the pick cancels the request and starts no child", async () => {
     const decisions = fakeDecisions(hanging);
+    // A deadline well past the wait below, so only the hang-up can cancel the request.
     const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher, pickTimeoutMs: 10_000 },
     });
     try {
       await call.prepare();
