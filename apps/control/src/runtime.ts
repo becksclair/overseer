@@ -1,3 +1,4 @@
+import { SQLiteError } from "bun:sqlite";
 import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
 import type {
@@ -821,13 +822,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
   }
   const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
-  /** Only the oldest held request owns a probe or retry. Cancellation can replace it mid-probe. */
+  // The first read can be blocked before we even know which request is oldest.
+  let queueRetry: ReturnType<typeof setTimeout> | undefined;
+  let queueRetryMs = firstQueueRetryMs;
+  /** Only the oldest held request owns a probe. Cancellation can replace it mid-probe. */
   type QueueHead = {
     task: TaskDispatch;
     threadGeneration: number;
     probing: boolean;
-    retry?: ReturnType<typeof setTimeout>;
-    retryMs: number;
   };
   let queueHead: QueueHead | undefined;
   let coordinatorReportDelivery = Promise.resolve();
@@ -1860,7 +1862,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       };
     } = {},
   ) => {
-    const claimed: ActiveTask | null = ledger.claimTaskDispatch(pending.commandId);
+    const claim = () => ledger.claimTaskDispatch(pending.commandId);
+    const claimed: ActiveTask | null =
+      pending.state === "queued" ? queueLedgerAccess(claim) : claim();
     if (!claimed) return;
     slot.claim(claimed);
     const callWeather =
@@ -1999,7 +2003,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Keep this head's backoff even if its probe answered. The idle wake must respect it.
       ledger.requeueTaskDispatch(claimed.commandId);
       slot.endTask(claimed);
-      if (queueHead?.task.commandId === claimed.commandId) retryQueue(queueHead);
+      if (queueHead?.task.commandId === claimed.commandId) retryQueue();
       return;
     }
     // A held task leaves the queue for good once T3 may have it: now it holds the operator.
@@ -3861,6 +3865,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovery.retry.unref?.();
   };
 
+  /** Only the synchronous reads and claim can be retried. Never wrap a send or its receipt. */
+  function queueLedgerAccess<T>(operation: () => T): T {
+    try {
+      return operation();
+    } catch (error) {
+      if (
+        error instanceof SQLiteError &&
+        /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "")
+      )
+        retryQueue();
+      throw error;
+    }
+  }
+
   function currentQueueHead(): QueueHead | undefined {
     const task = ledger.queuedTaskDispatches()[0];
     const generation = task && ledger.operatorGeneration(task.sessionId);
@@ -3870,7 +3888,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       queueHead.threadGeneration === generation?.threadGeneration
     )
       return queueHead;
-    clearTimeout(queueHead?.retry);
+    clearTimeout(queueRetry);
+    queueRetry = undefined;
+    queueRetryMs = firstQueueRetryMs;
     queueHead = undefined;
     if (!task) return;
     if (!generation) throw new Error("Queued task has no active operator generation");
@@ -3878,7 +3898,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task,
       threadGeneration: generation.threadGeneration,
       probing: false,
-      retryMs: firstQueueRetryMs,
     };
     return queueHead;
   }
@@ -3886,8 +3905,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** Probe only the FIFO head. A different head need never wait for an old probe to finish. */
   async function drainQueue(): Promise<void> {
     if (closing || !slot.free) return;
-    const head = currentQueueHead();
-    if (!head || head.probing || head.retry) return;
+    const head = queueLedgerAccess(currentQueueHead);
+    if (!head || head.probing || queueRetry) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
     try {
@@ -3901,23 +3920,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     // Cancel may already be committed even if its idle wake hasn't run yet.
     if (closing || queueHead !== head) return;
-    if (currentQueueHead() !== head) return drainSoon();
+    if (queueLedgerAccess(currentQueueHead) !== head) return drainSoon();
+    if (queueRetry) return;
     if (failure) {
       if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
-      return retryQueue(head);
+      return retryQueue();
     }
     if (slot.free) await dispatchPending(head.task);
   }
 
   /** Double the delay until this request leaves the queue, up to 30 seconds. */
-  function retryQueue(head: QueueHead): void {
-    if (closing || head.retry) return;
-    head.retry = setTimeout(() => {
-      head.retry = undefined;
+  function retryQueue(): void {
+    if (closing || queueRetry) return;
+    queueRetry = setTimeout(() => {
+      queueRetry = undefined;
       drainQueue().catch((error: unknown) => options.onError?.(error));
-    }, head.retryMs);
-    head.retry.unref?.();
-    head.retryMs = Math.min(head.retryMs * 2, 30_000);
+    }, queueRetryMs);
+    queueRetry.unref?.();
+    queueRetryMs = Math.min(queueRetryMs * 2, 30_000);
   }
 
   let abortRetry: ReturnType<typeof setTimeout> | undefined;
@@ -4957,7 +4977,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       closing = true;
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);
-      clearTimeout(queueHead?.retry);
+      clearTimeout(queueRetry);
       queueHead = undefined;
       clearTimeout(abortRetry);
       if (slot.task) clearTimeout(slot.task.partialTimer);
