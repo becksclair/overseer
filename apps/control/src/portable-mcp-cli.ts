@@ -3,7 +3,8 @@ import { constants, lstatSync } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
+import type { Ledger } from "./ledger.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { PortableMcpGrants, savedPortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
 import { cliLedgerPath, overseerLedgerPath } from "./project-directory.ts";
@@ -80,6 +81,7 @@ export async function portableMcpCommand(args: string[]) {
     )
       throw new PortableMcpError(usage);
 
+    const { Ledger } = await import("./ledger.ts");
     const { PortableMcp } = await import("./portable-mcp.ts");
     const databasePath = await overseerLedgerPath(process.env, false);
     ledger = new Ledger(databasePath);
