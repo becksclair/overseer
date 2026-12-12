@@ -59,3 +59,21 @@ test("cancel, session changes and a busy or populated composer invalidate a sele
     }
   }
 });
+
+test("a late skill preview cannot replace a command after the owner changes", async () => {
+  const skill = { label: "Skill · " + entry.label, id: "b".repeat(64) };
+  const { chooser, views, inserts, preview, change } = setup();
+  await chooser.load();
+  const pending = chooser.load(skill);
+  expect(views.at(-1)).toEqual({ status: "Checking draft…" });
+  change("another owner");
+  expect(chooser.current()).toBe(false);
+  expect(views.at(-1)).toBe("closed");
+  change("active");
+  await chooser.load();
+  preview.resolve("Stale skill");
+  await pending;
+  chooser.insert();
+  expect(views.at(-1)).toEqual({ choices: [entry] });
+  expect(inserts).toEqual([]);
+});

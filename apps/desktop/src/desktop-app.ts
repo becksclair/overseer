@@ -951,7 +951,9 @@ const chooser = commandChooser({
     const review = "text" in view;
     commandInsert.disabled = !review;
     element<HTMLElement>("#command-disclosure").hidden = !review;
-    element<HTMLElement>("#command-title").textContent = review ? view.label : "Imported commands";
+    element<HTMLElement>("#command-title").textContent = review
+      ? view.label
+      : "Imported commands and skills";
     commandContent.replaceChildren();
     if ("status" in view) {
       commandContent.textContent = view.status;
@@ -1579,6 +1581,7 @@ function clearTaskState(taskId: string | undefined) {
 
 function handleControlEvent(event: EventEnvelope) {
   if (identity && event.sessionId !== identity.sessionId) return;
+  if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
@@ -1757,6 +1760,7 @@ window.overseer.control.onMessage((raw) => {
 });
 
 window.overseer.control.onStatus(() => {
+  if (commandDialog.open) chooser.cancel();
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;

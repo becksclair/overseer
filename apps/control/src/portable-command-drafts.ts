@@ -1,65 +1,29 @@
-import { createHash } from "node:crypto";
 import { mkdir, opendir, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { ContainedDirectory, ContainedFileError as ImportError } from "./contained-directory.ts";
+import {
+  desktopPluginName,
+  digest,
+  draftDecoder,
+  draftText,
+  readDraftFile,
+} from "./portable-draft-text.ts";
+import { installedSkill, skillDraft } from "./portable-skill-drafts.ts";
 
 const receiptFile = ".overseer-commands.json";
 const commandPath = /^commands\/([a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})\.md$/;
-const plugin = z
-  .string()
-  .max(64)
-  .regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/);
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const receiptSchema = z.strictObject({
   version: z.literal(1),
-  plugin,
+  plugin: desktopPluginName,
   commands: z.array(z.strictObject({ path: z.string().regex(commandPath), digest: hash })).max(64),
 });
-const digest = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
-
-async function read(
-  directory: ContainedDirectory,
-  path: string,
-  limit: number,
-  installed: boolean,
-) {
-  await using file = await directory.openFile(path);
-  const before = await file.stat();
-  if (
-    before.size > limit ||
-    before.nlink !== 1 ||
-    (installed && (before.uid !== process.getuid!() || (before.mode & 0o077) !== 0))
-  )
-    throw new Error("Invalid command file");
-  const buffer = Buffer.alloc(limit + 1);
-  let length = 0;
-  while (length < buffer.length) {
-    const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-    if (!bytesRead) break;
-    length += bytesRead;
-  }
-  const after = await file.stat();
-  if (length !== before.size || after.nlink !== 1 || after.ctimeMs !== before.ctimeMs)
-    throw new Error("Changed command file");
-  return buffer.subarray(0, length);
-}
 
 async function draft(directory: ContainedDirectory, path: string, installed: boolean) {
-  const bytes = await read(directory, path, 4096, installed);
-  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  if (
-    !text.trim() ||
-    /^(?:---|\+\+\+|;;;|\{)/u.test(text.trimStart()) ||
-    /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/u.test(
-      text.replaceAll("\n", "").replaceAll("\t", ""),
-    ) ||
-    /untrusted_data/iu.test(text)
-  )
-    throw new Error("Expected plain text");
-  // The desktop composer trims the submitted instruction.
-  return { text: text.trim(), digest: digest(bytes) };
+  const bytes = await readDraftFile(directory, path, 4096, installed);
+  return { text: draftText(draftDecoder.decode(bytes)), digest: digest(bytes) };
 }
 
 export async function desktopReceipt(directory: ContainedDirectory, name: string, files: string[]) {
@@ -84,7 +48,7 @@ export async function stageDesktopReceipt(root: string, receipt: z.infer<typeof 
 }
 
 async function readReceipt(directory: ContainedDirectory) {
-  const bytes = await read(directory, receiptFile, 16384, true);
+  const bytes = await readDraftFile(directory, receiptFile, 16384, true);
   return receiptSchema.parse(JSON.parse(bytes.toString("utf8")));
 }
 
@@ -99,10 +63,10 @@ export function checkDesktopRoot(root: string) {
 }
 
 const capacityError =
-  "Desktop imports allow up to 256 packages and 256 commands. Move unused desktop packages out of the plugins directory first.";
+  "Desktop imports allow up to 256 packages and 256 commands and skills combined. Move unused desktop packages out of the plugins directory first.";
 
 // Never run general plugin discovery or take a path from the renderer.
-async function installedCommands(root: string, selection?: string, incoming?: number) {
+async function installedDrafts(root: string, selection?: string, incoming?: number) {
   checkDesktopRoot(root);
   const entries = [];
   let children;
@@ -114,20 +78,28 @@ async function installedCommands(root: string, selection?: string, incoming?: nu
   }
   let packages = incoming === undefined ? 0 : 1;
   for await (const child of children) {
-    if (!child.isDirectory() || !plugin.safeParse(child.name).success) continue;
+    if (!child.isDirectory() || !desktopPluginName.safeParse(child.name).success) continue;
     try {
       using directory = new ContainedDirectory(join(root, child.name));
       directory.requirePrivate();
-      const receipt = await readReceipt(directory);
-      if (receipt.plugin !== child.name) continue;
+      const receipt = await readReceipt(directory).catch(() => undefined);
+      const commands = receipt?.plugin === child.name ? receipt.commands : undefined;
+      const skill = await installedSkill(directory, child.name).catch(() => undefined);
+      if (!commands && !skill) continue;
       packages++;
-      for (const { path, digest: pin } of receipt.commands) {
+      for (const { path, digest: pin } of commands ?? []) {
         const label = child.name + " / " + commandPath.exec(path)![1];
         const id = digest(label + ":" + pin);
         if (selection === id) {
           const value = await draft(directory, path, true);
           if (value.digest === pin) return value.text;
         }
+        entries.push({ label, id });
+      }
+      if (skill) {
+        const label = "Skill · " + child.name + " / " + skill.path.split("/")[1];
+        const id = digest(label + ":" + skill.digest);
+        if (selection === id) return await skillDraft(directory, skill);
         entries.push({ label, id });
       }
     } catch {
@@ -141,7 +113,7 @@ async function installedCommands(root: string, selection?: string, incoming?: nu
 }
 
 export async function checkDesktopCapacity(root: string, count: number) {
-  await installedCommands(root, undefined, count);
+  await installedDrafts(root, undefined, count);
 }
 
 // Serialize the final capacity check and no-replace rename across concurrent imports.
@@ -165,7 +137,7 @@ export async function desktopCommandsCommand(args: string[]) {
   try {
     const [selection] = z.array(hash).max(1).parse(args);
     console.log(
-      JSON.stringify(await installedCommands(join(homedir(), ".overseer", "plugins"), selection)),
+      JSON.stringify(await installedDrafts(join(homedir(), ".overseer", "plugins"), selection)),
     );
   } catch {
     console.error("Could not verify local desktop commands.");

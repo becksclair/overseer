@@ -28,7 +28,7 @@ export function commandChooser(io: {
     if (!current()) return;
     const pending = ++request;
     reviewed = undefined;
-    io.render({ status: entry ? "Checking command…" : "Looking for imported commands…" });
+    io.render({ status: entry ? "Checking draft…" : "Looking for commands and skills…" });
     try {
       if (entry) {
         const text = await io.api.preview(entry.id);
@@ -44,13 +44,14 @@ export function commandChooser(io: {
           choices.length
             ? { choices }
             : {
-                status: "No desktop commands. Import a plugin with --desktop-commands to add one.",
+                status:
+                  "No drafts yet. Import a plugin with --desktop-commands or --desktop-skill.",
               },
         );
       }
     } catch {
       if (pending === request && current())
-        io.render({ status: "Could not verify local commands. Check your import and try again." });
+        io.render({ status: "Could not verify this import. Check your import and try again." });
     }
   }
   function insert() {
