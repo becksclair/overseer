@@ -3981,7 +3981,12 @@ export class Ledger {
     return committed;
   }
 
-  registerAttachment(record: AttachmentRecord): void {
+  /**
+   * Records a ready upload. `publish` runs inside the same IMMEDIATE transaction after the row is
+   * written, so a sweep that lists the published file waits on this write and then sees the row.
+   * It must finish synchronously: an async callback would publish after the commit.
+   */
+  registerAttachment(record: AttachmentRecord, publish?: () => undefined): void {
     this.transaction(() => {
       const session = this.session(record.sessionId);
       if (session.connection_epoch !== record.connectionEpoch)
@@ -4013,6 +4018,7 @@ export class Ledger {
           record.sha256,
           record.createdAt,
         );
+      publish?.();
     });
   }
 

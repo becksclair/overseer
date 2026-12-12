@@ -8,13 +8,14 @@ import {
   rmSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { AttachmentStore } from "./attachments.ts";
 import { Ledger, type EventDraft } from "./ledger.ts";
@@ -109,6 +110,64 @@ function writeRegisteredAttachment(
     createdAt,
   });
   return id;
+}
+
+/** A second daemon process opening the same ledger and spool, which sweeps on startup. */
+function peerScript(): string {
+  const path = join(roots.at(-1)!, "peer.ts");
+  writeFileSync(
+    path,
+    `
+import { existsSync, writeFileSync } from "node:fs";
+import { AttachmentStore } from ${JSON.stringify(join(import.meta.dir, "attachments.ts"))};
+import { Ledger } from ${JSON.stringify(join(import.meta.dir, "ledger.ts"))};
+const [database, spool, signal] = process.argv.slice(2);
+const ledger = new Ledger(database);
+if (signal) {
+  // Fail fast instead of waiting out the default busy timeout on the uploader's write.
+  ledger.database.exec("PRAGMA busy_timeout = 200");
+  writeFileSync(signal + ".ready", "");
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(signal + ".go")) {
+    if (Date.now() > deadline) process.exit(2);
+    await Bun.sleep(5);
+  }
+}
+const store = new AttachmentStore(spool, ledger);
+let outcome = "swept";
+try {
+  await store.sweep();
+} catch (error) {
+  outcome = (error as { code?: string }).code ?? "failed";
+}
+// Closing retries the startup sweep, which can fail the same way.
+await store.close().catch(() => {});
+ledger.close();
+if (signal) writeFileSync(signal + ".done", outcome);
+else process.stdout.write(outcome);
+`,
+  );
+  return path;
+}
+
+function waitForFileSync(path: string, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${path}`);
+    Bun.sleepSync(5);
+  }
+}
+
+async function bindAndResolve(ledger: Ledger, store: AttachmentStore, epoch: number, id: string) {
+  const command = task(epoch, [id]);
+  ledger.commitCommand(
+    command,
+    () => [accepted(command.commandId)],
+    undefined,
+    undefined,
+    "desktop-client",
+  );
+  return store.resolve(command.commandId);
 }
 
 describe("daemon attachment spool", () => {
@@ -507,6 +566,159 @@ describe("daemon attachment spool", () => {
     await store.close();
     ledger.close();
   });
+
+  test("a peer daemon's startup sweep while an upload finishes cannot remove it", async () => {
+    const { ledger, epoch, store } = setup();
+    const script = peerScript();
+    const database = join(roots.at(-1)!, "ledger.sqlite");
+    let peer = "";
+    const uploaded = await store.upload({
+      sessionId: "session-1",
+      ownerId: "desktop-client",
+      epoch,
+      filename: "notes.txt",
+      body: body(new TextEncoder().encode("keep me")),
+      // The last step before registration: another daemon starts and sweeps the shared spool.
+      assertLive: () => {
+        const run = Bun.spawnSync([process.execPath, script, database, store.root]);
+        peer = run.stdout.toString();
+      },
+    });
+    try {
+      expect(peer).toBe("swept");
+      expect(ledger.attachmentRecord(uploaded.id)?.id).toBe(uploaded.id);
+      const [resolved] = await bindAndResolve(ledger, store, epoch, uploaded.id);
+      expect(Buffer.from(resolved!.dataBase64, "base64").toString()).toBe("keep me");
+    } finally {
+      await store.close();
+      ledger.close();
+    }
+  });
+
+  test("a peer sweep that lists the published file waits for its row", async () => {
+    const { ledger, epoch, store } = setup();
+    const script = peerScript();
+    const database = join(roots.at(-1)!, "ledger.sqlite");
+    const signal = join(roots.at(-1)!, "peer-signal");
+    const peer = Bun.spawn([process.execPath, script, database, store.root, signal]);
+    const register = ledger.registerAttachment.bind(ledger);
+    let listed = false;
+    // Only this ledger instance: pause inside the registering transaction, after publication.
+    ledger.registerAttachment = (record, publish) =>
+      register(record, () => {
+        publish?.();
+        listed = existsSync(join(store.root, record.id));
+        writeFileSync(`${signal}.go`, "");
+        waitForFileSync(`${signal}.done`);
+      });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(`${signal}.ready`)) {
+        if (peer.exitCode !== null) throw new Error(`Peer exited early with ${peer.exitCode}`);
+        if (Date.now() > deadline) throw new Error("Peer never became ready");
+        await Bun.sleep(5);
+      }
+      const uploaded = await store.upload({
+        sessionId: "session-1",
+        ownerId: "desktop-client",
+        epoch,
+        filename: "notes.txt",
+        body: body(new TextEncoder().encode("keep me too")),
+      });
+      expect(await peer.exited).toBe(0);
+      expect(listed).toBeTrue();
+      // The peer listed the file, then could not take the write lock to expire and compare.
+      expect(readFileSync(`${signal}.done`, "utf8")).toBe("SQLITE_BUSY");
+      const [resolved] = await bindAndResolve(ledger, store, epoch, uploaded.id);
+      expect(Buffer.from(resolved!.dataBase64, "base64").toString()).toBe("keep me too");
+    } finally {
+      peer.kill();
+      await peer.exited;
+      await store.close();
+      ledger.close();
+    }
+  });
+
+  test("a sweep in the same process during publication keeps the upload", async () => {
+    const { ledger, epoch, store } = setup();
+    const reopened = new Ledger(join(roots.at(-1)!, "ledger.sqlite"));
+    const peer = new AttachmentStore(store.root, reopened);
+    const register = ledger.registerAttachment.bind(ledger);
+    const sweeps: Promise<void>[] = [];
+    ledger.registerAttachment = (record, publish) =>
+      register(record, () => {
+        publish?.();
+        sweeps.push(store.sweep(), peer.sweep());
+      });
+    try {
+      const uploaded = await store.upload({
+        sessionId: "session-1",
+        ownerId: "desktop-client",
+        epoch,
+        filename: "notes.txt",
+        body: body(new TextEncoder().encode("same process")),
+        assertLive: () => void sweeps.push(store.sweep(), peer.sweep()),
+      });
+      await Promise.all(sweeps);
+      expect(sweeps).toHaveLength(4);
+      const [resolved] = await bindAndResolve(ledger, store, epoch, uploaded.id);
+      expect(Buffer.from(resolved!.dataBase64, "base64").toString()).toBe("same process");
+    } finally {
+      await Promise.all([store.close(), peer.close()]);
+      reopened.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["rename fails", "registration rolls back after publishing"] as const)(
+    "leaves neither a row nor a file when %s",
+    async (failure) => {
+      const { ledger, epoch, store } = setup();
+      const register = ledger.registerAttachment.bind(ledger);
+      let blocker = "";
+      let injected: unknown;
+      let publishedBeforeRollback = false;
+      ledger.registerAttachment = (record, publish) =>
+        register(record, () => {
+          if (failure === "rename fails") {
+            // Occupy the final name with a non-empty directory so the rename itself fails.
+            blocker = join(store.root, record.id);
+            mkdirSync(join(blocker, "occupied"), { recursive: true });
+            try {
+              publish?.();
+            } catch (error) {
+              injected = error;
+              throw error;
+            }
+          } else {
+            publish?.();
+            publishedBeforeRollback = existsSync(join(store.root, record.id));
+            injected = new Error("Registration failed after publishing");
+            throw injected;
+          }
+        });
+      try {
+        const upload = store.upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "notes.txt",
+          body: body(new TextEncoder().encode("never kept")),
+        });
+        // Only the failure injected at publication may reject the upload.
+        expect(await upload.catch((error: unknown) => error)).toBe(injected);
+        expect(injected).toBeDefined();
+        if (failure !== "rename fails") expect(publishedBeforeRollback).toBeTrue();
+        expect(ledger.attachmentIds()).toEqual([]);
+        const left = readdirSync(store.root).filter((name) => !name.startsWith(".overseer"));
+        expect(left).toEqual(failure === "rename fails" ? [basename(blocker)] : []);
+        if (blocker) expect(existsSync(join(blocker, "occupied"))).toBeTrue();
+      } finally {
+        await store.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("streams, sniffs, atomically binds in order, and resolves verified bytes", async () => {
     const { ledger, epoch, store } = setup();

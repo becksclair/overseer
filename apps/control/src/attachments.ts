@@ -1,16 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
-import {
-  lstat,
-  open,
-  mkdir,
-  readFile,
-  readdir,
-  readlink,
-  rename,
-  rm,
-  symlink,
-} from "node:fs/promises";
+import { renameSync, statSync } from "node:fs";
+import { lstat, open, mkdir, readFile, readdir, readlink, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { OperatorAssetSource } from "@overseer/operator-contract";
 import {
@@ -187,7 +177,7 @@ export class AttachmentStore {
     let prefixLength = 0;
     let sizeBytes = 0;
     let validText = true;
-    let promoted = false;
+    let published = false;
     const reader = input.body.getReader();
     try {
       for (;;) {
@@ -222,8 +212,6 @@ export class AttachmentStore {
       if (!mime) throw new Error("Unsupported attachment type");
       await handle.sync();
       await handle.close();
-      await rename(temporaryPath, finalPath);
-      promoted = true;
       input.assertLive?.();
       const metadata: AttachmentRecord = {
         id,
@@ -236,7 +224,12 @@ export class AttachmentStore {
         connectionEpoch: input.epoch,
         createdAt: Date.now(),
       };
-      this.ledger.registerAttachment(metadata);
+      // Publish only inside the registering transaction: a sweep that lists the final name
+      // then waits for this write, and finds the row instead of an orphan to remove.
+      this.ledger.registerAttachment(metadata, () => {
+        renameSync(temporaryPath, finalPath);
+        published = true;
+      });
       return {
         id: metadata.id,
         filename: metadata.filename,
@@ -250,7 +243,8 @@ export class AttachmentStore {
       } catch {
         // Already closed after a successful stream.
       }
-      await rm(promoted ? finalPath : temporaryPath, { force: true });
+      // A rename that ran before the transaction rolled back leaves only the final name.
+      await rm(published ? finalPath : temporaryPath, { force: true });
       throw error;
     }
   }
