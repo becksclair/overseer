@@ -30,6 +30,8 @@ export type FixtureRequest = {
   /** The model and reasoning effort the request asked for. */
   model: string | undefined;
   reasoningEffort: string | undefined;
+  /** Signed reasoning items replayed in the input, by their encrypted content, oldest first. */
+  signedReasoning: string[];
 };
 
 export function startCodexSseFixture() {
@@ -42,6 +44,7 @@ export function startCodexSseFixture() {
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let held: string | undefined;
+  let signed = false;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
@@ -105,6 +108,9 @@ export function startCodexSseFixture() {
               | { effort?: string }
               | undefined
           )?.effort ?? body.reasoning?.effort,
+        signedReasoning: input
+          .filter((i) => i.type === "reasoning" && typeof i.encrypted_content === "string")
+          .map((i) => i.encrypted_content as string),
       });
       // Recorded first, so a request the provider refuses still shows what it asked for.
       if (failure) return new Response(failure.body, { status: failure.status });
@@ -123,6 +129,7 @@ export function startCodexSseFixture() {
                 id,
                 answerWith?.(lastUserText) ??
                   (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
+                signed,
               );
       const pace = delayMs;
       const hold = held === lastUserText;
@@ -197,6 +204,10 @@ export function startCodexSseFixture() {
     holdUntilDisconnect(text: string) {
       held = text;
     },
+    /** Leads each answer with a signed reasoning item, `signed-<response number>`. */
+    sign() {
+      signed = true;
+    },
     /** Milliseconds between streamed events. */
     pace(ms: number) {
       delayMs = ms;
@@ -254,22 +265,35 @@ function callScript(id: string, name: string, args: string): Item[] {
   ];
 }
 
-function script(id: string, text: string): Item[] {
+function script(id: string, text: string, signed = false): Item[] {
+  const reasoning = { type: "reasoning", id: `rs_${id}`, summary: [] };
+  // The answer follows the signed reasoning item when there is one.
+  const at = signed ? 1 : 0;
   return [
     { type: "response.created", response: { id: `resp_${id}` } },
+    ...(signed
+      ? [
+          { type: "response.output_item.added", output_index: 0, item: reasoning },
+          {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { ...reasoning, encrypted_content: `signed-${id}` },
+          },
+        ]
+      : []),
     {
       type: "response.output_item.added",
-      output_index: 0,
+      output_index: at,
       item: { type: "message", id: `msg_${id}`, role: "assistant", content: [] },
     },
     ...(text.match(/.{1,6}/gs) ?? []).map((delta) => ({
       type: "response.output_text.delta",
-      output_index: 0,
+      output_index: at,
       delta,
     })),
     {
       type: "response.output_item.done",
-      output_index: 0,
+      output_index: at,
       item: {
         type: "message",
         id: `msg_${id}`,

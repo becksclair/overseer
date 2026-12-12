@@ -377,7 +377,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
             id: m.id,
             label: m.name,
             options: m.reasoning
-              ? [{ id: "reasoningEffort", values: ["low", "medium", "high"], default: "medium" }]
+              ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
               : [],
           })),
         },
@@ -701,6 +701,10 @@ class BrainOperator implements OperatorContract {
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
   #steered: AgentMessage[] = [];
+  /** The generation's effort, which every run without its own returns to. */
+  readonly #defaultEffort: ThinkingLevel;
+  /** The current run's own effort, if its first prompt brought one. */
+  #runEffort: OperatorDispatchContext["effort"];
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
@@ -762,6 +766,7 @@ class BrainOperator implements OperatorContract {
         } as typeof options);
       },
     });
+    this.#defaultEffort = this.#agent.state.thinkingLevel;
     // A restored transcript keeps the nonce its recorded system message was given, and only that.
     this.#nonce = restored?.messages.length ? recordedNonce(restored.messages[0]) : fresh;
     this.#agent.subscribe((event) => this.#onAgentEvent(event));
@@ -796,7 +801,9 @@ class BrainOperator implements OperatorContract {
     } else {
       // One action at a time, so two prompts cannot both find the agent idle.
       const epoch = this.#aborts;
-      result = this.#dispatching.then(() => this.#attempt(action, epoch, context?.tools));
+      result = this.#dispatching.then(() =>
+        this.#attempt(action, epoch, context?.tools, context?.effort),
+      );
       this.#dispatching = result.catch(() => undefined);
     }
     this.#results.set(action.commandId, result);
@@ -914,13 +921,14 @@ class BrainOperator implements OperatorContract {
   }
 
   /**
-   * `epoch` is the abort count when the action was dispatched. `tools` serve only a run this
-   * prompt starts; a steer joins a run that already has its tools.
+   * `epoch` is the abort count when the action was dispatched. `tools` and `effort` serve only a
+   * run this prompt starts; a steer joins a run that already has its own.
    */
   async #attempt(
     action: OperatorAction,
     epoch: number,
     tools?: OperatorToolBinding,
+    effort?: OperatorDispatchContext["effort"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -931,6 +939,10 @@ class BrainOperator implements OperatorContract {
         }
         if (tools && this.#deps.toolless) {
           return { kind: "rejected", commandId, reason: "this brain thread takes no tools" };
+        }
+        // Checked before anything is recorded: only the bound model's own efforts, never another model.
+        if (effort !== undefined && !(this.#deps.model.reasoning && RUN_EFFORTS.has(effort))) {
+          return { kind: "rejected", commandId, reason: "this brain model takes no such effort" };
         }
         const message = userMessage(action.text, action.deviceContext);
         // Every prompt is admitted against a usable credential, including steers and queued ones.
@@ -981,13 +993,13 @@ class BrainOperator implements OperatorContract {
         }
         this.#commands.set(message, commandId);
         if (eligible) this.#eligible.add(commandId);
-        if (idle) this.#begin({ messages: [message], tools: runTools });
+        if (idle) this.#begin({ messages: [message], tools: runTools, effort });
         else if (action.delivery === "steer" && this.#piRun) {
           // From here on the run's answers may draw on this prompt.
           if (!eligible) this.#excluded = true;
           this.#agent.steer(message);
           this.#steered.push(message);
-        } else this.#queued.push({ messages: [message], tools: runTools });
+        } else this.#queued.push({ messages: [message], tools: runTools, effort });
         return { kind: "accepted", commandId };
       }
       case "abort": {
@@ -1032,9 +1044,11 @@ class BrainOperator implements OperatorContract {
     return true;
   }
 
-  /** Hands a recorded run to Pi, with exactly the tools its batch brought. */
-  #begin({ messages, tools }: Batch) {
+  /** Hands a recorded run to Pi, with exactly the tools and effort its batch brought. */
+  #begin({ messages, tools, effort }: Batch) {
     this.#agent.state.tools = tools ?? [];
+    this.#runEffort = effort;
+    this.#agent.state.thinkingLevel = effort ?? this.#defaultEffort;
     this.#running = true;
     this.#piRun = true;
     if (messages.some((m) => !this.#isEligible(m))) this.#excluded = true;
@@ -1054,15 +1068,19 @@ class BrainOperator implements OperatorContract {
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
     this.#piRun = false;
-    // A dispatch's tools end with its run.
+    // A dispatch's tools and effort end with its run.
     this.#agent.state.tools = [];
+    this.#agent.state.thinkingLevel = this.#defaultEffort;
+    const effort = this.#runEffort;
+    this.#runEffort = undefined;
     if (!this.#storageLost) {
       const transcript = new Set(this.#agent.state.messages);
       const missed = this.#steered.filter((m) => !transcript.has(m));
       this.#steered = [];
       this.#agent.clearAllQueues();
-      // Steers that missed the last turn go first; queued prompts follow one run at a time.
-      if (missed.length) this.#queued.unshift({ messages: missed });
+      // Steers that missed the last turn go first, at their run's effort; queued prompts follow
+      // one run at a time.
+      if (missed.length) this.#queued.unshift({ messages: missed, effort });
       if (this.#terminal) this.#emit(this.#terminal);
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
@@ -1316,7 +1334,15 @@ class BrainOperator implements OperatorContract {
 }
 
 /** Prompts that start one run together, and the tools that run may call. */
-type Batch = { messages: AgentMessage[]; tools?: AgentTool[] };
+type Batch = {
+  messages: AgentMessage[];
+  tools?: AgentTool[];
+  /** The host's effort for this run; without one it runs at the generation's default. */
+  effort?: OperatorDispatchContext["effort"];
+};
+
+/** The efforts a reasoning brain model offers, in the catalog and for a run of its own. */
+const RUN_EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high"]);
 
 const NONCE = /untrusted_data_([0-9a-f]{32})/g;
 
