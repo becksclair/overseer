@@ -62,7 +62,7 @@ export function ReminderCreateCard({
       <h2>Create reminder</h2>
       <dl>
         <dt>Reminder</dt>
-        <dd>{create.title}</dd>
+        <dd className="action-approval-card__verbatim">{create.title}</dd>
         <dt>When</dt>
         <dd>
           {slotInZone(create.dueAt, create.timezone)} ({create.timezone})

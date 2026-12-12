@@ -23,6 +23,9 @@ export const REMINDER_CREATE_PREFIX = "daemon:reminder-create:";
 const HIDDEN_TEXT =
   /[\p{Cc}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\u034F\u115F\u1160\u3164\uFFA0]|(?![\u200C\u200D])\p{Cf}/u;
 
+/** Something that draws: joiners and variation selectors alone render as an empty title. */
+const VISIBLE_TEXT = /[^\s\p{Default_Ignorable_Code_Point}]/u;
+
 /** The last instant whose ISO string keeps a four-digit year the card schema accepts. */
 const LAST_DUE_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
@@ -44,6 +47,7 @@ const createReminderInput = z.strictObject({
     // The store counts UTF-16 units, so astral characters count twice there.
     .refine((title) => title.length <= 500, "title must be at most 500 UTF-16 code units")
     .refine((title) => title === title.trim(), "title must not start or end with spaces")
+    .refine((title) => VISIBLE_TEXT.test(title), "title must contain visible text")
     .refine(
       (title) => !HIDDEN_TEXT.test(title),
       "title must not contain hidden control or formatting characters",

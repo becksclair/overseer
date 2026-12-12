@@ -287,6 +287,8 @@ test("only an exact instant, a named zone and visible title text are accepted", 
 
   expect(parse({ title: "Call 👨‍👩‍👧 back" })).toBe(true);
   expect(parse({ title: "\u{1F600}".repeat(250) })).toBe(true);
+  expect(parse({ title: "Check on \u{1F469}‍⚕️" })).toBe(true);
+  expect(parse({ title: "Gate  B  then  C" })).toBe(true);
   for (const title of [
     "",
     " padded",
@@ -302,6 +304,10 @@ test("only an exact instant, a named zone and visible title text are accepted", 
     "unassigned\u0378code",
     "hangul\u3164filler",
     "grapheme\u034Fjoiner",
+    "\u200D",
+    "\uFE0F",
+    "\u200D\uFE0F\u200C",
+    " \u200D ",
   ])
     expect([title, parse({ title })]).toEqual([title, false]);
   expect(createReminderTool.inputSchema.safeParse({ ...request, cron: "0 9 * * *" }).success).toBe(

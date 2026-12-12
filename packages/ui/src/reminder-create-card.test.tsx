@@ -38,6 +38,12 @@ test("a long title is shown whole", () => {
   expect(render({ title })).toContain(title);
 });
 
+test("a title keeps its internal spacing", () => {
+  expect(render({ title: "Gate  B  then  C" })).toContain(
+    '<dd class="action-approval-card__verbatim">Gate  B  then  C</dd>',
+  );
+});
+
 test("a resolved reminder shows only its outcome", () => {
   const html = renderToStaticMarkup(
     <ReminderCreateCard
