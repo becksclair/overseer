@@ -209,8 +209,8 @@ tandem = "quiet-fast"
 ```
 
 - **What changes.** Opting in sends the most recent 4 KiB (UTF-8) of the conversation the voice model supplied to the tandem's model. A fresh brain thread with no tools picks exact quotes from it. The daemon keeps only quotes it finds in that excerpt and passes them to the voice model as untrusted background, labelled as coming from the conversation. The check no longer searches anything. If nothing qualifies, nothing is added.
-- **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`) and never sees the operator's transcript, persona or tools. Without that credential the check is skipped; it never falls back to T3. Nothing about the child is stored.
-- **Strict.** The tandem's provider is `openai-codex` or `ollama-cloud`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key, subagent type or fallback stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
+- **What stays.** Weather and unread-message checks still run on T3, and the foreground operator is unchanged. The child never sees the operator's transcript, persona or tools. On `openai-codex` it shares the brain's credential (`OVERSEER_BRAIN_CREDENTIALS`); on Ollama Cloud or Anthropic it uses only that route's own key file, described below. Without its credential the check is skipped; it never falls back to T3 or another provider. Nothing about the child is stored.
+- **Strict.** The tandem's provider is `openai-codex`, `ollama-cloud` or `anthropic`, with one static tandem for `quietPrep`, or the candidates of a [picked](#picked-per-check) route. The model must be one that provider offers here, and the effort one that model takes. An unknown key, subagent type or fallback stops startup. Unset or empty (`OVERSEER_SUBAGENTS_CONFIG=`) keeps the default, as with `OVERSEER_OPERATOR_DRIVER`; a path that cannot be read stops startup.
 
 #### On Ollama Cloud
 
@@ -227,6 +227,22 @@ description = "Picks quotes from the conversation"
 - **New recipient.** Opting in sends the same conversation excerpt to Ollama Cloud. The daemon says so on stdout at startup.
 - **Its own key only.** Put the key in a file named by `OVERSEER_OLLAMA_CREDENTIALS` as `{"ollama-cloud": {"type": "api_key", "key": "..."}}`. The file must be a regular file (not a link) owned by the daemon's user, mode `0600` or stricter, with no second name. Startup refuses the brain's credential file under any name. The daemon reads it before every child and never rewrites, repairs or refreshes it, so a file that fails these checks makes the check unavailable until you fix it, and removing it stops the next child.
 - **Fails closed.** Without a usable key, the check is skipped before anything is sent. It never uses `OLLAMA_API_KEY` or any other environment variable, the brain's credential or T3. Requests go only to the pinned endpoint and never follow a redirect. The foreground operator, routines and the brain are unchanged.
+
+#### On Anthropic
+
+With `provider = "anthropic"`, the child runs on Anthropic's Messages API (`https://api.anthropic.com/v1/messages`) instead of the brain's provider, billed to your Anthropic API key. The models are `claude-haiku-5-5` and `claude-sonnet-5-5`, with effort `low`, `medium` or `high`:
+
+```toml
+[tandems.quiet-fast]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+effort = "low"
+description = "Picks quotes from the conversation"
+```
+
+- **New recipient.** Opting in sends the same conversation excerpt to Anthropic. The daemon says so on stdout at startup.
+- **An API key in its own file.** Put the key in a file named by `OVERSEER_ANTHROPIC_CREDENTIALS` as `{"anthropic": {"type": "api_key", "key": "sk-ant-api..."}}`, with the same file rules as Ollama Cloud's. Only an Anthropic API key is accepted; a Claude subscription token is refused. The variable is required, and startup checks the file and refuses the brain's or Ollama Cloud's credential file under any name. The daemon reads it again before every child, so removing it stops the next child.
+- **Fails closed.** Startup stops, and later children are refused, while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, federation settings, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG`, `PI_CACHE_RETENTION` or `BUN_CONFIG_VERBOSE_FETCH` is set; the error names only the variable. Each child sends one request with no tools, betas, prompt caching or retries, up to 2,048 output tokens; an answer that calls a tool fails the check without another request. Requests go only to the pinned endpoint and never follow a redirect. An error response is reported by status alone. The route can't be a [picked](#picked-per-check) candidate.
 
 #### Picked per check
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ollamaCloudCatalog } from "@overseer/brain-operator";
+import { anthropicCatalog, ollamaCloudCatalog } from "@overseer/brain-operator";
 import type { OperatorCatalog } from "@overseer/operator-contract";
 import {
   parseSubagentsConfig,
@@ -64,7 +64,12 @@ describe("subagents config", () => {
       valid.replace('effort = "low"', 'effort = "low"\nfallbackTandem = "other"'),
       "invalid",
     ],
-    ["an unknown provider", valid.replace('"openai-codex"', '"anthropic"'), "invalid"],
+    ["an unknown provider", valid.replace('"openai-codex"', '"openrouter"'), "invalid"],
+    [
+      "Anthropic when the route is not offered",
+      valid.replace('"openai-codex"', '"anthropic"'),
+      "unknown model",
+    ],
     [
       "Ollama Cloud when the route is not offered",
       valid.replace('"openai-codex"', '"ollama-cloud"'),
@@ -115,6 +120,23 @@ describe("subagents config", () => {
     expect(() =>
       parseSubagentsConfig(ollama.replace("gpt-oss:120b", "fixture-reasoner"), withOllama),
     ).toThrow("unknown model fixture-reasoner");
+  });
+
+  test("the static tandem may run on Anthropic, on a model and effort it offers", () => {
+    const withAnthropic = { providers: [...catalog.providers, ...anthropicCatalog().providers] };
+    const anthropic = valid
+      .replace('"openai-codex"', '"anthropic"')
+      .replace("fixture-reasoner", "claude-haiku-5-5");
+    expect(parseSubagentsConfig(anthropic, withAnthropic).quietPrep.model).toEqual({
+      instanceId: "anthropic",
+      model: "claude-haiku-5-5",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    });
+    for (const model of ["claude-opus-5-5", "fixture-reasoner"]) {
+      expect(() =>
+        parseSubagentsConfig(anthropic.replace("claude-haiku-5-5", model), withAnthropic),
+      ).toThrow(`unknown model ${model}`);
+    }
   });
 
   test("unset configures nothing, and an unreadable path stops startup", async () => {
@@ -319,6 +341,14 @@ candidates = ["fast", "deep"]
       "invalid",
     ],
     [
+      "an Anthropic candidate",
+      adaptive.replace(
+        'provider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "high"',
+        'provider = "anthropic"\nmodel = "claude-haiku-5-5"\neffort = "high"',
+      ),
+      "invalid",
+    ],
+    [
       "a candidate effort the model lacks",
       adaptive.replace(
         'model = "fixture-reasoner"\neffort = "high"',
@@ -327,7 +357,13 @@ candidates = ["fast", "deep"]
       "does not take effort high",
     ],
   ])("refuses %s", (_case, text, message) => {
-    const withOllama = { providers: [...catalog.providers, ...ollamaCloudCatalog().providers] };
-    expect(() => parseSubagentsConfig(text, withOllama)).toThrow(message);
+    const withRoutes = {
+      providers: [
+        ...catalog.providers,
+        ...ollamaCloudCatalog().providers,
+        ...anthropicCatalog().providers,
+      ],
+    };
+    expect(() => parseSubagentsConfig(text, withRoutes)).toThrow(message);
   });
 });

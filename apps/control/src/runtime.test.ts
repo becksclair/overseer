@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -52,11 +53,18 @@ import {
 } from "./quiet-prep.ts";
 import { parseSubagentsConfig, quietPrepCandidates } from "./subagents-config.ts";
 import {
+  ANTHROPIC_PROVIDER,
+  AnthropicChildManager,
   BRAIN_PROVIDER,
   BrainOperatorManager,
   OLLAMA_CLOUD_PROVIDER,
   OllamaCloudChildManager,
 } from "@overseer/brain-operator";
+import {
+  FIXTURE_ANTHROPIC_KEY,
+  fixtureAnthropicCredentials,
+  startAnthropicFixture,
+} from "@overseer/brain-operator/testing/anthropic";
 import {
   fixtureOllamaCredentials,
   startCompletionsFixture,
@@ -12415,6 +12423,12 @@ const OLLAMA_QUIET_MODEL = {
   options: [{ id: "reasoningEffort", value: "low" }],
 };
 
+const ANTHROPIC_QUIET_MODEL = {
+  instanceId: ANTHROPIC_PROVIDER,
+  model: "claude-haiku-5-5",
+  options: [{ id: "reasoningEffort", value: "low" }],
+};
+
 /** An OpenAI call whose prepare_context runs the opt-in quietPrep child on a fixture brain. */
 async function quietPrepCall(
   options: {
@@ -12425,6 +12439,8 @@ async function quietPrepCall(
     pick?: QuietPrepPicker;
     /** Runs the child on Ollama Cloud, with or without its own key; the brain keeps its own. */
     ollama?: { withKey: boolean };
+    /** Runs the child on Anthropic with its own key file; the brain keeps its own. */
+    anthropic?: true;
     /**
      * Builds the route from a subagents file as the daemon does, with `createTandemPicker` on this
      * Decisions fetch when the file is adaptive.
@@ -12440,6 +12456,11 @@ async function quietPrepCall(
       ...(options.ollama.withKey && { credentialsFile: await fixtureOllamaCredentials() }),
       baseUrl: completions.baseUrl,
     });
+  const messages = startAnthropicFixture();
+  const anthropicKeyFile = options.anthropic && (await fixtureAnthropicCredentials());
+  const anthropic = anthropicKeyFile
+    ? new AnthropicChildManager({ credentialsFile: anthropicKeyFile, baseUrl: messages.baseUrl })
+    : undefined;
   const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
   if (options.expiring) {
     const stored = JSON.parse(await Bun.file(credentialsFile).text());
@@ -12500,7 +12521,9 @@ async function quietPrepCall(
       }
     : ollama
       ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
-      : { brain, model: QUIET_MODEL };
+      : anthropic
+        ? { brain: anthropic, model: ANTHROPIC_QUIET_MODEL }
+        : { brain, model: QUIET_MODEL };
   // Composed as main.ts does from the file; it replaces the scripted route above.
   const { decisions } = options;
   const configured = decisions && parseSubagentsConfig(decisions.config, await brain.catalog());
@@ -12568,12 +12591,16 @@ async function quietPrepCall(
     await runtime.close();
     await brain.close();
     await ollama?.close();
+    await anthropic?.close();
     fixture.stop();
     completions.stop();
+    messages.stop();
   };
   return {
     fixture,
     completions,
+    messages,
+    anthropicKeyFile,
     picks,
     children,
     manager,
@@ -12864,6 +12891,88 @@ describe("a quietPrep child on Ollama Cloud", () => {
       await until(() => call.completions.cancelled === 1);
       await Bun.sleep(100);
       expect(call.completions.completed).toBe(0);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+describe("a quietPrep child on Anthropic", () => {
+  test("prepare_context sends only the fenced excerpt to Anthropic, under the quietPrep prompt, with its own key", async () => {
+    const call = await quietPrepCall({ anthropic: true });
+    call.messages.answer((text) =>
+      text.includes("<conversation_excerpt_")
+        ? '"Inma\'s birthday is on Saturday the 29th."\nHer calendar says dinner (calendar)'
+        : undefined,
+    );
+    try {
+      await call.prepare();
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+        'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      );
+      expect(call.messages.requests).toHaveLength(1);
+      const [request] = call.messages.requests;
+      expect(request).toMatchObject({
+        model: "claude-haiku-5-5",
+        outputConfig: { effort: "low" },
+        apiKey: FIXTURE_ANTHROPIC_KEY,
+        authorization: null,
+        beta: null,
+        roles: ["user"],
+        fields: [
+          "max_tokens",
+          "messages",
+          "model",
+          "output_config",
+          "stream",
+          "system",
+          "thinking",
+        ],
+      });
+      const system = request!.system as Array<{ text: string }>;
+      expect(system).toHaveLength(1);
+      expect(system[0]!.text.startsWith(QUIET_PREP_SYSTEM_PROMPT)).toBe(true);
+      expect(system[0]!.text).not.toContain("Foreground brain prompt.");
+      expect(request!.lastUserText).toContain(CONVERSATION);
+      // Neither the brain's provider, Ollama Cloud nor T3 was asked.
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.completions.requests).toEqual([]);
+      expect(call.manager.created).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("once its key file is gone nothing is sent to any provider, even with the brain's credential", async () => {
+    const call = await quietPrepCall({ anthropic: true });
+    try {
+      await rm(call.anthropicKeyFile!);
+      await call.prepare();
+      await Bun.sleep(100);
+      expect(call.messages.requests).toEqual([]);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.completions.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a hang-up while the child streams aborts it, once, and adds nothing", async () => {
+    const call = await quietPrepCall({ anthropic: true });
+    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    call.messages.pace(100);
+    try {
+      const started = call.messages.nextRequest();
+      await call.prepare();
+      await started;
+      call.release();
+      await until(() => call.messages.cancelled === 1);
+      await Bun.sleep(100);
+      expect(call.messages.completed).toBe(0);
+      expect(call.messages.requests).toHaveLength(1);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
     } finally {
       await call.close();

@@ -13,7 +13,17 @@ import {
   type AgentToolResult,
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { createModels, type Model, type MutableModels } from "@earendil-works/pi-ai";
+import { createModels, type Model, type MutableModels, type Provider } from "@earendil-works/pi-ai";
+import {
+  ANTHROPIC_API_KEY,
+  ANTHROPIC_BASE_URL,
+  ANTHROPIC_MAX_OUTPUT_TOKENS,
+  ANTHROPIC_PROVIDER,
+  anthropicAmbientSettings,
+  anthropicProvider,
+  anthropicStreamGuards,
+  pinnedMessagesFetch,
+} from "./anthropic.ts";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
@@ -52,6 +62,7 @@ export {
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
 } from "./ollama-cloud.ts";
+export { ANTHROPIC_PROVIDER, anthropicAmbientSettings, anthropicCatalog } from "./anthropic.ts";
 
 /** The provider instance id a model selection must name. */
 export const BRAIN_PROVIDER = "openai-codex";
@@ -387,9 +398,10 @@ async function checkProviderAuth(
   }
 }
 
-export type OllamaCloudChildOptions = {
+/** A key file for an API-key child route, and where its requests go. */
+export type ApiKeyChildOptions = {
   /**
-   * The Ollama Cloud key file (see `PrivateApiKeyFile`). Never the brain's credential file.
+   * The route's own key file (see `PrivateApiKeyFile`). Never the brain's credential file.
    * Without one, every child is refused as unavailable before anything is sent.
    */
   credentialsFile?: string;
@@ -399,13 +411,34 @@ export type OllamaCloudChildOptions = {
   excludedCredentialFiles?: readonly string[];
 };
 
+export type OllamaCloudChildOptions = ApiKeyChildOptions;
+
+/** What sets one API-key route apart: its provider, endpoint pin, key shape and ambient settings. */
+type ApiKeyRoute = {
+  providerId: string;
+  label: string;
+  baseUrl: string;
+  provider: () => Provider;
+  efforts: (model: Model<any>) => string[];
+  ambientSettings: () => string[];
+  pinnedFetch: (
+    baseUrl: string,
+    apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+  ) => typeof fetch;
+  /** Omitted for the store's default key shape. */
+  keyPattern?: RegExp;
+  /** Request options fixed for every child on the route. */
+  streamOptions?: Record<string, unknown>;
+};
+
 /**
- * Toolless ephemeral children on Ollama Cloud (ADR 0002 §3), and nothing else: it has no
+ * Toolless ephemeral children on one API-key route (ADR 0002 §3), and nothing else: it has no
  * foreground, routine or bind path, so no session thread can ever run here. It owns its own
  * provider registry and credential file, apart from the brain's, and no other provider or
  * credential can answer for it. Every request must go to the pinned endpoint without redirects.
  */
-export class OllamaCloudChildManager {
+class ApiKeyChildManager {
+  readonly #route: ApiKeyRoute;
   readonly #models: MutableModels;
   readonly #baseUrl: string;
   readonly #fetch: typeof fetch;
@@ -413,27 +446,29 @@ export class OllamaCloudChildManager {
   readonly #created = new WeakSet<BrainOperator>();
   #closed = false;
 
-  constructor(options: OllamaCloudChildOptions = {}) {
+  constructor(route: ApiKeyRoute, options: ApiKeyChildOptions) {
     if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
-    this.#baseUrl = options.baseUrl ?? OLLAMA_CLOUD_BASE_URL;
+    this.#route = route;
+    this.#baseUrl = options.baseUrl ?? route.baseUrl;
     this.#models = createModels(
       options.credentialsFile
         ? {
             credentials: new PrivateApiKeyFile(
               options.credentialsFile,
-              OLLAMA_CLOUD_PROVIDER,
+              route.providerId,
               options.excludedCredentialFiles,
+              ...(route.keyPattern ? [{ keyPattern: route.keyPattern, label: route.label }] : []),
             ),
           }
         : {},
     );
     // The key is resolved again at send time, from the same store, for the rebuilt headers.
-    this.#fetch = pinnedCompletionsFetch(
+    this.#fetch = route.pinnedFetch(
       this.#baseUrl,
       async (signal) =>
-        (await this.#models.getAuth(OLLAMA_CLOUD_PROVIDER, signal && { signal }))?.auth.apiKey,
+        (await this.#models.getAuth(route.providerId, signal && { signal }))?.auth.apiKey,
     );
-    this.#models.setProvider(ollamaCloudProvider());
+    this.#models.setProvider(route.provider());
   }
 
   /** A fresh toolless thread for one child run, with its own system prompt and no transcript. */
@@ -442,21 +477,22 @@ export class OllamaCloudChildManager {
     selection: OperatorModelSelection,
     systemPrompt: string,
   ): Promise<OperatorContract> {
-    if (this.#closed) throw new OperatorBackendError("Ollama Cloud child manager is closed");
+    const { providerId, label } = this.#route;
+    if (this.#closed) throw new OperatorBackendError(`${label} child manager is closed`);
     const threadId = `ephemeral:${childId}`;
     if (!EPHEMERAL_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
-    if (selection.instanceId !== OLLAMA_CLOUD_PROVIDER)
-      throw new OperatorBackendError(`Ollama Cloud cannot run ${selection.instanceId} models`);
-    const model = this.#models.getModel(OLLAMA_CLOUD_PROVIDER, selection.model);
-    if (!model) throw new OperatorBackendError(`unknown Ollama Cloud model ${selection.model}`);
+    if (selection.instanceId !== providerId)
+      throw new OperatorBackendError(`${label} cannot run ${selection.instanceId} models`);
+    const model = this.#models.getModel(providerId, selection.model);
+    if (!model) throw new OperatorBackendError(`unknown ${label} model ${selection.model}`);
     const level = thinkingLevel(selection);
-    if (!level || !ollamaCloudEfforts(model).includes(level))
+    if (!level || !this.#route.efforts(model).includes(level))
       throw new OperatorBackendError(`${selection.model} needs a supported effort`);
     const operator = new BrainOperator(
-      { projectId: OLLAMA_CLOUD_PROVIDER, threadId, model: selection },
+      { projectId: providerId, threadId, model: selection },
       {
         models: this.#models,
         model: { ...model, baseUrl: this.#baseUrl },
@@ -465,6 +501,7 @@ export class OllamaCloudChildManager {
         toolless: true,
         checkAuth: () => this.#checkAuth(),
         fetch: this.#fetch,
+        ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
         transcripts: undefined,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
@@ -488,15 +525,62 @@ export class OllamaCloudChildManager {
     if (unavailable) throw new OperatorUnavailableError(unavailable);
   }
 
-  /** Unusable while a process setting could change the request (`ollamaCloudAmbientSettings`). */
+  /** Unusable while a process setting could change the request. */
   async #checkAuth(): Promise<OperatorUnavailableReason | undefined> {
-    if (ollamaCloudAmbientSettings().length > 0) return "credential-invalid";
-    return checkProviderAuth(this.#models, OLLAMA_CLOUD_PROVIDER);
+    if (this.#route.ambientSettings().length > 0) return "credential-invalid";
+    return checkProviderAuth(this.#models, this.#route.providerId);
   }
 
   async close(): Promise<void> {
     this.#closed = true;
     await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
+  }
+}
+
+/** quietPrep children on Ollama Cloud, with their own key (`ollamaCloudAmbientSettings`). */
+export class OllamaCloudChildManager extends ApiKeyChildManager {
+  constructor(options: OllamaCloudChildOptions = {}) {
+    super(
+      {
+        providerId: OLLAMA_CLOUD_PROVIDER,
+        label: "Ollama Cloud",
+        baseUrl: OLLAMA_CLOUD_BASE_URL,
+        provider: ollamaCloudProvider,
+        efforts: ollamaCloudEfforts,
+        ambientSettings: ollamaCloudAmbientSettings,
+        pinnedFetch: pinnedCompletionsFetch,
+      },
+      options,
+    );
+  }
+}
+
+/**
+ * quietPrep children on Anthropic's Messages API, billed to their own key file. Never a Claude
+ * subscription or the environment's key (`anthropicAmbientSettings`). Each request is capped,
+ * uncached and sent once, and an answer that calls a tool fails (`anthropicStreamGuards`).
+ */
+export class AnthropicChildManager extends ApiKeyChildManager {
+  constructor(options: ApiKeyChildOptions = {}) {
+    super(
+      {
+        providerId: ANTHROPIC_PROVIDER,
+        label: "Anthropic",
+        baseUrl: ANTHROPIC_BASE_URL,
+        provider: anthropicProvider,
+        efforts: ollamaCloudEfforts,
+        ambientSettings: anthropicAmbientSettings,
+        pinnedFetch: pinnedMessagesFetch,
+        keyPattern: ANTHROPIC_API_KEY,
+        streamOptions: {
+          maxTokens: ANTHROPIC_MAX_OUTPUT_TOKENS,
+          cacheRetention: "none",
+          maxRetries: 0,
+          ...anthropicStreamGuards,
+        },
+      },
+      options,
+    );
   }
 }
 
@@ -515,6 +599,8 @@ type OperatorDeps = {
   toolless?: boolean;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   fetch: typeof globalThis.fetch | undefined;
+  /** Request options fixed by the route, applied over the agent's own. */
+  streamOptions?: Record<string, unknown>;
   transcripts: BrainTranscripts | undefined;
   onClose: (operator: BrainOperator) => void;
 };
@@ -620,6 +706,7 @@ class BrainOperator implements OperatorContract {
           ...options,
           transport: "sse",
           ...(deps.fetch && { fetch: deps.fetch }),
+          ...deps.streamOptions,
         } as typeof options),
     });
     // A restored transcript keeps the nonce its recorded system message was given, and only that.

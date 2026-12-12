@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  AnthropicChildManager,
+  anthropicAmbientSettings,
   BRAIN_PROVIDER,
   BrainOperatorManager,
   type BrainTranscripts,
@@ -140,6 +142,39 @@ export function ollamaCloudFromEnvironment(
       ? { credentialsFile, ...(brainFile && { excludedCredentialFiles: [brainFile] }) }
       : {},
   );
+}
+
+/**
+ * The Anthropic manager for a `quietPrep` tandem that names it, built only then. Its key comes
+ * only from `OVERSEER_ANTHROPIC_CREDENTIALS`, which is required and must not be the brain's or
+ * Ollama Cloud's credential file under any name. Startup stops, naming only the variable, while an
+ * ambient Anthropic credential or a setting that would change or log the request is set
+ * (`anthropicAmbientSettings`, checked again before every child and send). It has
+ * no endpoint override.
+ */
+export function anthropicFromEnvironment(environment: NodeJS.ProcessEnv): AnthropicChildManager {
+  const ambient = anthropicAmbientSettings(environment);
+  if (ambient.length > 0) {
+    throw new Error(
+      `The Anthropic quietPrep route cannot run while ${ambient.join(", ")} is set; it uses only OVERSEER_ANTHROPIC_CREDENTIALS and sends a fixed request`,
+    );
+  }
+  const credentialsFile = environment.OVERSEER_ANTHROPIC_CREDENTIALS || undefined;
+  if (!credentialsFile) {
+    throw new Error("The Anthropic quietPrep tandem needs OVERSEER_ANTHROPIC_CREDENTIALS");
+  }
+  const others = [
+    ["the brain's", environment.OVERSEER_BRAIN_CREDENTIALS],
+    ["Ollama Cloud's", environment.OVERSEER_OLLAMA_CREDENTIALS],
+  ].flatMap(([owner, file]) => (file ? [[owner!, file] as const] : []));
+  for (const [owner, file] of others) {
+    if (sameFile(credentialsFile, file))
+      throw new Error(`OVERSEER_ANTHROPIC_CREDENTIALS must not be ${owner} credential file`);
+  }
+  return new AnthropicChildManager({
+    credentialsFile,
+    excludedCredentialFiles: others.map(([, file]) => file),
+  });
 }
 
 /** The same path, or two names for one file. */
