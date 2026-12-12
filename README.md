@@ -895,17 +895,17 @@ HTTP accepts HTTPS or loopback HTTP and connects directly without redirects. A t
 invocation requires the daemon's authorization for its exact capability, revision,
 and validated arguments.
 
-### Offer a portable status read
+### Offer portable status reads
 
 `OVERSEER_PORTABLE_READ_CONFIG` can point to an absolute path to a JSON file that
-selects one enabled tool for admitted foreground requests on the brain driver. The
-daemon offers it as `portable_status` with empty arguments. Choose a trusted tool whose
+selects enabled tools for admitted foreground requests on the brain driver. The
+single-tool format below offers `portable_status`. Choose a trusted tool whose
 call with `{}` only reads status and returns structured content with one `status`
 string of 1–256 characters. The operator makes this determination from the tool's
 actual behavior. A plugin's `readOnlyHint` does not grant permission.
 
 Run `overseerd plugins mcp tools example tools` against the daemon's database and
-copy the selected tool's `revision` into the file:
+copy the selected tool's `revision` into the file.
 
 ```json
 {
@@ -916,7 +916,37 @@ copy the selected tool's `revision` into the file:
 }
 ```
 
-For a custom plugin directory, add `"roots": ["/absolute/plugin-directory"]` and
+To offer several reads together, give each selection a name. This example offers
+`portable_status_build` and `portable_status_deploy`. Both take empty arguments.
+
+```json
+{
+  "sources": [
+    {
+      "name": "build",
+      "plugin": "example",
+      "server": "ci",
+      "tool": "read_status",
+      "revision": "<ci revision>"
+    },
+    {
+      "name": "deploy",
+      "plugin": "example",
+      "server": "cd",
+      "tool": "read_status",
+      "revision": "<cd revision>"
+    }
+  ]
+}
+```
+
+List one to eight distinct plugin, server and tool combinations. Use unique names of
+up to 32 characters, starting with a lowercase ASCII letter and continuing with
+lowercase ASCII letters, digits or underscores. Disabling a server removes its
+reads from future tasks and discards results still in flight. Reads on other
+servers remain available.
+
+For a custom plugin directory, add `"roots": ["/absolute/plugin-directory"]` at the top level and
 pass the same directories in order as `--root` options to `enable` and `tools`.
 Start the daemon with `OVERSEER_PORTABLE_READ_CONFIG=/absolute/read.json`. Startup
 checks the stored grant without contacting the plugin. The daemon stays available

@@ -1,3 +1,4 @@
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { Database } from "bun:sqlite";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -7,13 +8,29 @@ import { portableMcpRead } from "./portable-mcp-registry.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 
 const capabilityName = z.string().refine((value) => value.trim().length > 0);
-const selectionSchema = z.strictObject({
+const capabilitySchema = z.strictObject({
   plugin: capabilityName,
   server: capabilityName,
   tool: capabilityName,
   revision: z.string().regex(/^[a-f0-9]{64}$/),
-  roots: z.array(z.string().refine(isAbsolute)).min(1).optional(),
 });
+const roots = z.array(z.string().refine(isAbsolute)).min(1).optional();
+const namedSource = capabilitySchema.extend({ name: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/) });
+const sources = z
+  .array(namedSource)
+  .min(1)
+  .max(8)
+  .refine((list) => {
+    const names = new Set(list.map(({ name }) => name));
+    const targets = new Set(
+      list.map(({ plugin, server, tool }) => JSON.stringify([plugin, server, tool])),
+    );
+    return names.size === list.length && targets.size === list.length;
+  });
+const selectionSchema = z.union([
+  capabilitySchema.extend({ roots }),
+  z.strictObject({ sources, roots }),
+]);
 type PortableMcpSelection = z.infer<typeof selectionSchema>;
 
 export async function readPortableMcpSelection(
@@ -34,19 +51,57 @@ export function configuredPortableMcpRead(
   databasePath: string,
 ) {
   if (!selection) return;
-  const { plugin, server, tool, revision, roots } = selection;
-  const capability = { plugin, server, tool };
   const loader = new PortableMcp(
     new PortableMcpGrants(database),
     join(dirname(databasePath), "plugin-state"),
-    roots,
+    selection.roots,
   );
 
-  const pinned = () => loader.hasPinnedCapability(capability, revision);
-  if (!pinned()) return;
+  const selected = "sources" in selection ? selection.sources : [selection];
+  const reads = selected
+    .map((source) => statusRead(loader, source))
+    .filter(({ pinned }) => pinned());
+  if (!reads.length) return;
+
+  return {
+    bind({ isCurrent }: { isCurrent: () => boolean }) {
+      const active = new Map(
+        reads
+          .filter(({ pinned }) => pinned())
+          .map(({ name, read, pinned }) => [
+            name,
+            read.bind({ isCurrent: () => isCurrent() && pinned() }),
+          ]),
+      );
+      return {
+        tools: Array.from(active.values()).flatMap(({ tools }) => tools),
+        async invoke(
+          name: string,
+          args: unknown,
+          call: Parameters<OperatorToolBinding["invoke"]>[2],
+        ) {
+          const binding = active.get(name);
+          if (!binding)
+            return { kind: "denied", reason: "This portable MCP tool is unavailable" } as const;
+          return binding.invoke(name, args, call);
+        },
+      };
+    },
+  };
+}
+
+function statusRead(
+  loader: PortableMcp,
+  source: z.infer<typeof capabilitySchema> & { name?: string },
+) {
+  const { plugin, server, tool, revision, name: alias } = source;
+  const name = alias ? `portable_status_${alias}` : "portable_status";
+  const capability = { plugin, server, tool };
   const read = portableMcpRead(loader, {
-    name: "portable_status",
-    description: "Read the configured status source.",
+    name,
+    description: alias
+      ? `Read the configured ${alias} status.`
+      : "Read the configured status source.",
     inputSchema: z.strictObject({}),
     outputSchema: z.strictObject({ status: z.string().min(1).max(256) }),
     capability,
@@ -62,10 +117,5 @@ export function configuredPortableMcpRead(
     },
   });
 
-  return {
-    bind({ isCurrent }: { isCurrent: () => boolean }) {
-      const binding = read.bind({ isCurrent: () => isCurrent() && pinned() });
-      return pinned() ? binding : { ...binding, tools: [] };
-    },
-  };
+  return { name, read, pinned: () => loader.hasPinnedCapability(capability, revision) };
 }
