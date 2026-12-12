@@ -7,6 +7,7 @@ import {
 import {
   attachmentSelectionError,
   attachmentUploadHeaders,
+  composerAttachmentIds,
   composerSendBlock,
 } from "./attachment-policy.ts";
 
@@ -81,7 +82,20 @@ describe("desktop composer send block", () => {
   });
 
   test("blocks a failed or stale file instead of sending without it", () => {
-    for (const item of [{ state: "failed" as const }, { state: "ready" as const }])
+    for (const item of [{ state: "failed" as const }, { state: "ready" as const }]) {
       expect(composerSendBlock([ready, item])).toContain("Remove");
+      expect(composerAttachmentIds([ready, item])).toBeUndefined();
+    }
+    expect(composerAttachmentIds([ready, { state: "uploading" }])).toBeUndefined();
+  });
+
+  test("submits every shown file in order", () => {
+    expect(composerAttachmentIds([])).toEqual([]);
+    expect(
+      composerAttachmentIds([
+        { state: "ready", attachment: { id: "b" } },
+        { state: "ready", attachment: { id: "a" } },
+      ]),
+    ).toEqual(["b", "a"]);
   });
 });

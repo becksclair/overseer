@@ -37,14 +37,22 @@ export function attachmentUploadHeaders(upload: {
   };
 }
 
+type ComposerFile = { state: "uploading" | "ready" | "failed"; attachment?: { id: string } };
+
 /** Why the composer can't send yet; a draft never goes out without a file it shows. */
-export function composerSendBlock(
-  items: Iterable<{ state: "uploading" | "ready" | "failed"; attachment?: unknown }>,
-): string | undefined {
+export function composerSendBlock(items: Iterable<ComposerFile>): string | undefined {
   let uploading = false;
   for (const item of items) {
     if (item.state === "uploading") uploading = true;
-    else if (!item.attachment) return "Remove the failed attachment to send, or add it again";
+    else if (!item.attachment)
+      return "Remove failed attachments to send. Add them again if you still need them.";
   }
   return uploading ? "Wait for attachments to finish uploading" : undefined;
+}
+
+/** Every shown file's ID in order, or undefined while any of them would be left out. */
+export function composerAttachmentIds(items: Iterable<ComposerFile>): string[] | undefined {
+  const files = [...items];
+  if (composerSendBlock(files)) return undefined;
+  return files.map((item) => item.attachment!.id);
 }

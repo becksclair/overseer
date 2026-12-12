@@ -70,7 +70,7 @@ import {
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { composerSendBlock } from "./attachment-policy.ts";
+import { composerAttachmentIds, composerSendBlock } from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import {
   VoiceOrb,
@@ -1041,7 +1041,8 @@ function updateComposerAvailability() {
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
   sendTaskButton.disabled = !canCompose || !hasText || !!sendBlock;
-  sendTaskButton.title = sendBlock ?? "";
+  if (sendBlock) sendTaskButton.title = sendBlock;
+  else sendTaskButton.removeAttribute("title");
 }
 
 function renderAttachments() {
@@ -2615,10 +2616,8 @@ taskForm.addEventListener("submit", (event) => {
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
   // The button may be stale; never send while a shown file would be left out.
-  if (!instruction || composerSendBlock(composerAttachments.values())) return;
-  const attachmentIds = [...composerAttachments.values()].flatMap((item) =>
-    item.state === "ready" && item.attachment ? [item.attachment.id] : [],
-  );
+  const attachmentIds = composerAttachmentIds(composerAttachments.values());
+  if (!instruction || !attachmentIds) return;
   void delegate(instruction, attachmentIds).catch(showError);
 });
 
