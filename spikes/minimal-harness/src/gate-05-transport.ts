@@ -139,6 +139,8 @@ async function liveGate(binary: string, work: string, compileMs: number): GateRe
         afterFirstTurn: r.afterFirstTurn,
         counters: r.afterReuse,
         abort: r.abort,
+        heldTimersAfterShutdown: r.heldTimersAfterShutdown,
+        statsLeftAfterShutdown: r.statsLeftAfterShutdown,
         exitAfterSettledMs: run.exitAfterSettledMs,
         assertions,
         // Provider error text stays out of the output; rerun locally to inspect a failure.

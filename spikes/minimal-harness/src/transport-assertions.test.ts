@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { sessionAssertions } from "./transport-assertions.ts";
 
-const answer = () => ({ stopReason: "stop", answered: true });
+const answer = () => ({ stopReason: "stop", answered: true, lookedUp: true });
 const counters = (requests: number, connectionsReused: number) => ({
   requests,
   connectionsReused,
@@ -34,6 +34,21 @@ const passes = (run: ReturnType<typeof cleanRun>) =>
 
 test("the two clean sessions pass with tool calls on the warm-up and follow-up", () => {
   expect(passes(cleanRun())).toBe(true);
+});
+
+test("the first turn must look up the fact and send it back over WebSocket", () => {
+  const laterOnly = cleanRun();
+  laterOnly.turns[0]!.lookedUp = false;
+  expect(passes(laterOnly)).toBe(false);
+
+  const partial = cleanRun();
+  partial.afterFirstTurn = counters(1, 0);
+  expect(passes(partial)).toBe(false);
+
+  const recalled = cleanRun();
+  recalled.turns[1]!.lookedUp = false;
+  recalled.afterReuse = counters(3, 2);
+  expect(passes(recalled)).toBe(true);
 });
 
 test("one tool turn cannot supply WebSocket evidence for both turns", () => {

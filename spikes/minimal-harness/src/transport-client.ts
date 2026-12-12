@@ -171,11 +171,21 @@ function agentFor(sessionId: string, session?: CodexTransportSession) {
 }
 
 async function turn(agent: Agent, prompt = "When does the pharmacy close? Check the notebook.") {
+  const start = agent.state.messages.length;
   await agent.prompt(prompt);
   const last = agent.state.messages.at(-1);
   return {
     stopReason: last?.role === "assistant" ? last.stopReason : undefined,
     answered: textOf(last).includes(PHARMACY_FACT) || saysPharmacyCloses(textOf(last)),
+    lookedUp: agent.state.messages
+      .slice(start)
+      .some(
+        (m) =>
+          m.role === "toolResult" &&
+          m.toolName === "lookup_fact" &&
+          !m.isError &&
+          m.content.some((part) => part.type === "text" && part.text === PHARMACY_FACT),
+      ),
   };
 }
 

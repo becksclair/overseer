@@ -41,7 +41,7 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 | [Text timing](../../scripts/trial-text-timing.ts) and [voice timing](../../scripts/trial-voice-timing.ts)                                                | Client time to a matching final text answer and daemon time to mark a callback sent                                   | These intervals alone cannot establish first-token latency, audible playout or spoken accuracy.               |
 | [Archived helper check](../../scripts/smoke-brain-recall.ts)                                                                                             | Offline admission, grant re-read, Hindsight recall and cancellation using local fixtures                              | OAuth refresh and an Ollama Cloud routine turn in the shipped helper                                          |
 | [Compiled routine fixture](../../apps/control/src/ollama-routine-compiled.test.ts) and [quiet-prep comparison](../../scripts/trial-ollama-quiet-prep.ts) | A separate test executable exercises run recovery. The comparison measures completion of a fixed quote at low effort. | The daemon has no registered Ollama routine. Live usage reporting and the model comparison remain unverified. |
-| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md)                                                                                  | A local mock checks WebSocket reuse, continuation, cancellation and teardown                                          | Live WebSocket turns                                                                                          |
+| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12)                                                        | Live WebSocket tool turns, reuse, continuation, cancellation and teardown passed                                      | Production routing and comparative latency                                                                    |
 
 The lazy T3 `WorkerLane` still needs enforced worker exclusions in the T3 launch contract. Brain does not yet offer `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel` or `codex_lookup`. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts, executable hooks and the full injection test suite. Only scoped policy tests cover that last gate.
 
@@ -114,7 +114,7 @@ flowchart LR
 
 ### Pre-Stage-3 Technical Findings (Verified) & Remaining Live Checks
 
-1. **Responses WebSocket transport (Verified in Pi `1.6.0`):** `openai-codex` already ships full WebSocket support (`wss://chatgpt.com/backend-api/codex/responses`), connection pooling (5 min idle / 45 min max age), and `previous_response_id` delta continuation on `transport: "auto"` with zero extra deps (plain `openai` `/v1/responses` is SSE-only). Remaining live gate: one compiled-binary WebSocket turn + multi-turn tool call confirming `connectionsReused >= 1`, `deltaRequests >= 1`, and `cleanupSessionResources(sessionId)` teardown.
+1. **Responses WebSocket transport (Verified in Pi `1.6.0`):** `openai-codex` already ships full WebSocket support (`wss://chatgpt.com/backend-api/codex/responses`), connection pooling (5 min idle / 45 min max age), and `previous_response_id` delta continuation on `transport: "auto"` with zero extra deps (plain `openai` `/v1/responses` is SSE-only). The compiled live client completed two tool turns on one connection with three reuses and three delta requests.
 2. **Claude & Direct Ollama Cloud HTTPS (Verified in Pi `1.6.0` & live `/v1/models`):**
    - Direct Ollama Cloud lives at `https://ollama.com/v1` with Bearer `OLLAMA_API_KEY` and bare model slugs (`glm-5.3`, `deepseek-v4.1-flash`, `gpt-oss:120b` — no `:cloud` suffix). Remaining live check: latency/tool benchmark comparing `glm-5.3` (`low`) vs. `deepseek-v4.1-flash` (`none`/`low`) for `quietPrep`/routines.
    - Claude has two candidate routes. Validate direct API credentials and prove the CLI worker's tool, hook and credential boundaries before enabling either route. See ADR 0002.
@@ -184,9 +184,9 @@ Before building `@overseer/brain-operator` on top of Pi `1.6.0`, resolve all thr
 2. **Recoverable SSE fallback:** Replace Pi's permanent per-session `websocketSseFallbackSessions` pin with bounded backoff/reset + debug stats telemetry.
 3. **Upgrade header and compiled WebSocket check:** Capture the expected upgrade header and verify its value on the wire before changing Pi. Prove live + CI-mocked compiled-binary WebSocket turns (`connectionsReused >= 1`, `deltaRequests >= 1`, clean abort).
 
-The first opt-in trial uses the proven SSE route. Enable WebSocket after the compiled upgrade, reuse, recovery and teardown checks pass.
+The first opt-in trial used SSE. Switching the daemon to WebSocket remains a separate decision.
 
-**Status (2026-12-11):** The deterministic compiled gate passes, and no Pi patch is needed. The upgrade header already reaches the wire. Unref'ing the idle timer would not stop an idle socket from holding the process open. Teardown and bounded SSE recovery live in the wrapper. CI runs `bun run spike:pi-transport` on Linux. The live WebSocket turn is still unverified. See [Pi transport preflight](../spikes/pi-transport-preflight-2026-12-11.md).
+**Status (2026-12-12)** — Both compiled checks passed. The local mock verified the upgrade header, socket closure and bounded SSE recovery. The [live WebSocket check](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12) verified reuse, delta continuation, cancellation, a successful follow-up and natural exit. CI runs the deterministic `bun run spike:pi-transport` on Linux. The wrapper handles teardown and recovery without a Pi patch.
 
 ### Parallel Track A — Brain Runtime & Routing (`@overseer/brain-operator`)
 
@@ -233,7 +233,7 @@ On `8b79a861`, the macOS desktop used a fresh profile and a separate `overseerd`
 
 All five tasks completed on generation 1 across two restarts. Two early attempts stopped before voice because the transport observer assumed a response content type and an uncompressed request. The desktop needed cleanup on both attempts. The final desktop and daemon exited normally.
 
-The callback arrived 8.48 seconds after the test question ended. The voice transcript included a brief “No” before the callback and the explicit count afterward. Treat this as one observed result. The trial disabled metered Decisions for typed turns and left it enabled for voice. Broader A/B comparisons, live WebSocket verification and the compiled release gate remain separate.
+The callback arrived 8.48 seconds after the test question ended. The voice transcript included a brief “No” before the callback and the explicit count afterward. Treat this as one observed result. The trial disabled metered Decisions for typed turns and left it enabled for voice. Broader A/B comparisons and the compiled release gate remain separate.
 
 ---
 
