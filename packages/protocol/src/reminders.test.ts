@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { reminderAckPath, reminderListResponseSchema } from "./index.ts";
+import { reminderAckPath, reminderListResponseSchema, reminderResumeRequest } from "./index.ts";
 
 const item = {
   id: "0b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d",
@@ -101,4 +101,15 @@ test("keeps paused reminders apart, with a due time only on one-shots", () => {
 test("acknowledges an item by its lowercase ID only", () => {
   expect(reminderAckPath(item.id.toUpperCase())).toBe(`/v1/reminder-items/${item.id}/ack`);
   expect(() => reminderAckPath("../v1/reminders")).toThrow();
+});
+
+test("resumes exactly the shown reminder at its shown revision", () => {
+  const id = "6f1c2d3e-4a5b-4c6d-8e7f-90a1b2c3d4e5";
+  expect(reminderResumeRequest(id.toUpperCase(), 3)).toEqual({
+    path: `/v1/reminders/${id}`,
+    body: { revision: 3, enabled: true },
+  });
+  expect(() => reminderResumeRequest("../v1/reminders", 3)).toThrow();
+  for (const revision of [0, -1, 1.5, Number.NaN])
+    expect(() => reminderResumeRequest(id, revision)).toThrow();
 });

@@ -57,6 +57,7 @@ import {
   mountActionApprovalCard,
   mountDraftCard,
   mountReminderPauseCard,
+  mountPausedReminders,
   mountProblemReporter,
   mountReminderStrip,
 } from "@overseer/ui";
@@ -741,10 +742,22 @@ mountProblemReporter({
   openThread: (link) => window.overseer.openLink(link),
   platform: "desktop",
 });
+const pausedReminders = mountPausedReminders(element("#paused-reminders-root"), {
+  async resume(reminderId, revision) {
+    const result = await window.overseer.reminders.resume(reminderId, revision);
+    return result.available
+      ? { ok: true }
+      : { ok: false, status: result.status, message: result.reason };
+  },
+  refresh: () => reminderStrip.refresh(),
+});
 const reminderStrip = mountReminderStrip(element("#reminders-root"), {
   load: async () => {
+    const read = pausedReminders.beginRead();
     const result = await window.overseer.reminders.list();
     if (!result.available) throw new Error(result.reason);
+    // The same read shows paused reminders, so the panel adds no polling of its own.
+    pausedReminders.update(result.body, read);
     return result.body;
   },
   acknowledge: async (itemId) => {

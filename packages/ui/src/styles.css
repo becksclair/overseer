@@ -1014,6 +1014,71 @@
   color: var(--t3-danger-foreground);
 }
 
+.paused-reminders {
+  width: min(100%, 420px);
+  border: 1px solid var(--t3-border);
+  border-radius: var(--ui-radius);
+  color: var(--t3-foreground);
+  background: var(--t3-card);
+  font-size: 0.82rem;
+}
+
+.paused-reminders__notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 4px 4px 10px;
+}
+
+.paused-reminders__notice[role="alert"] {
+  color: var(--t3-danger-foreground);
+}
+
+.paused-reminders summary {
+  padding: 6px 10px;
+  color: var(--t3-foreground-secondary);
+  cursor: pointer;
+}
+
+.paused-reminders ul {
+  display: grid;
+  gap: 6px;
+  max-height: 30vh;
+  margin: 0;
+  padding: 0 8px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.paused-reminder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--t3-border);
+  padding-top: 6px;
+}
+
+.paused-reminder__copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  color: var(--t3-foreground-secondary);
+  overflow-wrap: anywhere;
+}
+
+.paused-reminder__copy strong {
+  color: var(--t3-foreground);
+  font-size: 0.9rem;
+}
+
+.paused-reminder__copy [role="alert"] {
+  color: var(--t3-danger-foreground);
+}
+
 .draft-card__body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

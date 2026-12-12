@@ -73,3 +73,13 @@ test("namesakes with the same schedule are told apart by creation instant and ID
   expect(alone).not.toContain(pending.reminderId);
   expect(alone).toContain("Dec 1, 2026</dd>");
 });
+
+test("a one-off pause warns that it can't be resumed after its time", () => {
+  const html = renderToStaticMarkup(
+    <ReminderPauseCard
+      pause={{ ...pending, kind: "once", cron: undefined, sameTitleCount: 0 }}
+      respond={async () => {}}
+    />,
+  );
+  expect(html).toContain("until its time passes; after that, create a new one.");
+});

@@ -108,3 +108,16 @@ export type PausedReminder = z.infer<typeof pausedReminderSchema>;
 /** `POST /v1/reminder-items/:id/ack`; the daemon accepts only lowercase UUIDs in the path. */
 export const reminderAckPath = (itemId: string) =>
   `/v1/reminder-items/${encodeURIComponent(z.uuid().parse(itemId).toLowerCase())}/ack`;
+
+/**
+ * `PATCH /v1/reminders/:id` that resumes exactly the paused reminder the owner saw: its ID and the
+ * revision shown. A reminder edited or resumed since then is refused as a conflict, never resent.
+ */
+export const reminderResumeRequest = (reminderId: string, revision: number) => {
+  if (!Number.isSafeInteger(revision) || revision < 1)
+    throw new Error("A reminder revision is required");
+  return {
+    path: `/v1/reminders/${encodeURIComponent(z.uuid().parse(reminderId).toLowerCase())}`,
+    body: { revision, enabled: true as const },
+  };
+};
