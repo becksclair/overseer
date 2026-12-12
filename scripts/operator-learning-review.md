@@ -18,6 +18,7 @@ automatically. Each save should help the next operator finish a concrete user re
    retirement for an interactive request.
 4. After a verified write or a deliberate skip, run `bun .overseer-learning/history.js done <source-ref>`
    with the exact reference from the record. Do not acknowledge a failed or incomplete write.
+   If a write returns `busy`, stop and leave the record pending for the next run.
    Process at most twelve records per run. The next run can resume from there.
 
 Report which skills changed and the detour each now avoids, or report that nothing warranted
