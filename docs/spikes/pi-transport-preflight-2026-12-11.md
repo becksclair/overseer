@@ -2,7 +2,7 @@
 
 Goal: settle the three Pi `1.6.0` WebSocket gotchas from [ADR 0001](../adr/0001-owned-brain-on-pi-and-bun.md) before `@overseer/brain-operator` builds on them. The roadmap calls this the [Stage 3 pre-flight gate](../architecture/harness-migration-roadmap.md#stage-3-pre-flight-gate--pi-websocket-foundation-hardening). First, observe each defect on the pinned version. Patch Pi only when a wrapper cannot fix it.
 
-**Verdict: no Pi patch is needed.** The wrapper passed the compiled lifecycle and recovery checks against a local Codex mock. The preflight skipped the live WebSocket turn because the credential expired on 2026-12-09 and the check opens the store read-only.
+**No Pi patch is needed.** The compiled wrapper passed the local lifecycle and recovery checks on December 11. The grant had expired then. The [live check on December 12](#live-check-on-december-12) confirmed WebSocket reuse, tool calls, cancellation and cleanup. Production Brain still uses SSE.
 
 ## Environment
 
@@ -16,7 +16,7 @@ Goal: settle the three Pi `1.6.0` WebSocket gotchas from [ADR 0001](../adr/0001-
 ```sh
 bun install --frozen-lockfile --cwd spikes/minimal-harness
 bun run spike:pi-transport                                     # deterministic, CI runs this on Linux
-bun spikes/minimal-harness/src/gate-05-transport.ts --live     # opt-in real Codex turn
+bun spikes/minimal-harness/src/gate-05-transport.ts --live     # opt-in, five real Codex prompts
 ```
 
 `--live` exits non-zero with `LIVE_AUTH_EXPIRED` or `LIVE_AUTH_MISSING` before any request when the spike credential is missing or within five minutes of expiry, the window in which Pi would refresh and rewrite it. To refresh it, run `gate-03-codex.ts refresh` (or `login`) first.
@@ -66,8 +66,24 @@ Every assertion passed five times in a row. Each wrapper assertion below was als
 
 Compile time was about 150 ms.
 
+## Live check on December 12
+
+The compiled client ran once on macOS arm64 with Bun 1.4.5, Pi 1.6.0 and `gpt-6.1-terra`. It used the existing Overseer grant read-only, two fresh session IDs and a synthetic notebook. The five prompts produced nine WebSocket requests. All ten live checks passed.
+
+| Session and checkpoint       | Requests | Connections created | Reuses | Delta requests | Result                                        |
+| ---------------------------- | -------: | ------------------: | -----: | -------------: | --------------------------------------------- |
+| First, initial turn          |        2 |                   1 |      1 |              1 | Notebook lookup and correct answer            |
+| First, second turn           |        4 |                   1 |      3 |              3 | Another lookup and correct answer             |
+| Second, warm-up              |        2 |                   1 |      1 |              1 | Lookup and correct answer                     |
+| Second, first streamed delta |        3 |                   1 |      2 |              2 | Aborted on the reused connection              |
+| Second, follow-up            |        5 |                   2 |      3 |              3 | Lookup and correct answer on a new connection |
+
+Counters are cumulative within each session. The first turn must return the expected fact from a successful `lookup_fact` call and make at least two WebSocket requests. A correct answer alone used to pass. The second turn must increase requests, reuses and deltas beyond that first snapshot, even when it can answer from context.
+
+Pi recorded zero WebSocket failures and zero SSE fallbacks. After shutdown the client reported zero referenced timers and zero remaining session stats. It exited naturally 118 ms after settling, within the three-second deadline. The live evidence comes from Pi's counters and the compiled process. The local mock separately observed the upgrade header, socket closure and forced fallback recovery. Its updated gate passed all 23 checks.
+
 ## Not covered
 
-- **Live WebSocket turn: unverified.** The spike credential had expired at the time of this preflight. The [first opt-in trial](../architecture/harness-migration-roadmap.md#first-opt-in-trial) subsequently passed over SSE. Run the separate live transport check above before offering WebSocket.
+- **Production routing and comparative latency.** The [first opt-in Brain trial](../architecture/harness-migration-roadmap.md#first-opt-in-trial) used SSE. This separate transport run did not switch the daemon or compare either route's performance.
 - **macOS packaging:** run locally on this Mac. CI runs only the Linux deterministic gate.
 - **Proxies:** Pi subclasses `WebSocket` to pass a `proxy` option. This gate does not set a proxy.

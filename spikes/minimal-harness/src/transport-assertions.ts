@@ -1,6 +1,6 @@
 import type { TransportCounters } from "./codex-transport.ts";
 
-type Turn = { stopReason?: string; answered: boolean };
+type Turn = { stopReason?: string; answered: boolean; lookedUp?: boolean };
 type Counters = Pick<
   TransportCounters,
   "requests" | "connectionsReused" | "deltaRequests" | "websocketFailures" | "sseFallbacks"
@@ -30,10 +30,11 @@ export function sessionAssertions(result: {
   const { turns, afterFirstTurn, afterReuse, abort } = result;
   return {
     "multi-turn answers": turns?.length === 2 && turns.every(answered),
+    "first turn looked up the fact over WebSocket":
+      turns?.[0]?.lookedUp === true && !!afterFirstTurn && afterFirstTurn.requests >= 2,
     // A single tool turn can supply both reuse and delta requests by itself.
     "WebSocket reuse and delta on turn two":
       !!afterFirstTurn &&
-      afterFirstTurn.requests > 0 &&
       !!afterReuse &&
       afterReuse.requests > afterFirstTurn.requests &&
       afterReuse.connectionsReused > afterFirstTurn.connectionsReused &&
