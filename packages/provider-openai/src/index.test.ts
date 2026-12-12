@@ -1578,6 +1578,27 @@ describe("Decisions judges", () => {
     ).toBeUndefined();
   });
 
+  test("a failed watch triage request throws instead of reading as unsure", async () => {
+    const build = { source: "build", kind: "log", title: "CI", summary: "Cache warmed." };
+    const refused = (async () => {
+      throw new TypeError("connection refused");
+    }) as unknown as typeof fetch;
+    for (const fetcher of [answering([], 503).fetcher, refused]) {
+      const errors: unknown[] = [];
+      const triage = createWatchTriage({
+        apiKey: "key",
+        fetch: fetcher,
+        onError: (error) => errors.push(error),
+      });
+      await expect(triage(build)).rejects.toThrow();
+      // The caller reports it; reporting here too would log it twice.
+      expect(errors).toEqual([]);
+    }
+    // No request is made for a T3 kind, so a failing transport cannot affect it.
+    const t3 = { source: "t3", kind: "failed", title: "Fix", summary: "Failed." };
+    expect(await createWatchTriage({ apiKey: "key", fetch: refused })(t3)).toBe("nudge");
+  });
+
   test("a reply is partial only on a confident verdict", async () => {
     const input = { asked: ["Count the files", "And name the branch"], reply: "Two hundred" };
     const partial = answering([{ choice: "partial", confidence: 0.9 }]);
