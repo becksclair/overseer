@@ -90,6 +90,11 @@ export async function main(): Promise<void> {
     return;
   }
   if (args[0] === "plugins") {
+    if (args[1] === "rule") {
+      const { portableRuleCommand } = await import("./portable-rule.ts");
+      await portableRuleCommand(args.slice(2));
+      return;
+    }
     if (args[1] === "import") {
       const { portablePluginImportCommand } = await import("./portable-plugin-import.ts");
       await portablePluginImportCommand(args.slice(2));
@@ -101,7 +106,7 @@ export async function main(): Promise<void> {
       return;
     }
     const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
-    if (args[1] !== "list") throw new StartupError("Usage: overseerd plugins list|import|mcp");
+    if (args[1] !== "list") throw new StartupError("Usage: overseerd plugins list|import|rule|mcp");
     if (args.length === 3 && args[2] === "--help") {
       console.log(usage);
       return;
@@ -191,6 +196,14 @@ async function startDaemon(
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
 ) {
+  const selection = process.env.OVERSEER_BRAIN_RULE;
+  let brainRule: string | undefined;
+  if (selection !== undefined) {
+    const { readBrainRule } = await import("./portable-rule.ts");
+    brainRule = await readBrainRule(selection).catch(() => {
+      throw new StartupError("Invalid OVERSEER_BRAIN_RULE snapshot.");
+    });
+  }
   const portableReadConfig = process.env.OVERSEER_PORTABLE_READ_CONFIG;
   const portableMcp =
     portableReadConfig === undefined ? undefined : await import("./portable-mcp-startup.ts");
@@ -236,6 +249,7 @@ async function startDaemon(
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
     (sessionId) => ledger.personaSnapshot(sessionId),
+    brainRule,
   );
   // Unset keeps every lane as it was; a file that names what the brain cannot run stops startup.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({

@@ -70,6 +70,12 @@ export class ContainedDirectory {
     return { dev, ino };
   }
 
+  requirePrivate() {
+    const info = fstatSync(this.#fd);
+    if (info.uid !== process.getuid!() || (info.mode & 0o077) !== 0)
+      throw new ContainedFileError("Expected an owner-private directory.");
+  }
+
   async openFile(path: string) {
     const fd = this.#openBelow(this.#fd, path, fileFlags);
     try {
