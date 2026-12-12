@@ -1,4 +1,5 @@
 import { Database, constants } from "bun:sqlite";
+import { lstat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
@@ -454,19 +455,37 @@ export async function recoverSkillWrites(db: Database) {
   for (const write of pending) {
     const intent = [write.sourceRef, write.workspace, write.skill, write.sha256] as const;
     const settle = () => db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    // A workspace that no longer exists cannot hold the write.
+    const exists = await lstat(write.workspace).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (!exists) {
+      settle();
+      continue;
+    }
     // Hold the write lock, so a writer that is still publishing this intent finishes first.
     await withWriteLock(write.workspace, 0, async () => {
       // A writer that held the lock may have withdrawn or settled this intent since it was listed.
       if (!db.query(`SELECT 1 FROM skill_writes WHERE ${exactIntent}`).get(...intent)) return;
-      // A skill that cannot be read as a learned skill does not hold the write.
-      const skill = await readSkill(write.workspace, write.skill).catch((error: unknown) => {
-        if (error instanceof SkillWriteError) return null;
-        throw error;
-      });
       const eligible = db
         .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
         .get(write.sourceRef);
-      if (eligible && skill?.learned && skill.sha256 === write.sha256)
+      if (!eligible) {
+        settle();
+        return;
+      }
+      // A skill that cannot be read as a learned skill, or whose path is not a directory, does not
+      // hold the write.
+      const skill = await readSkill(write.workspace, write.skill).catch((error: unknown) => {
+        if (error instanceof SkillWriteError || (error as NodeJS.ErrnoException).code === "ENOTDIR")
+          return null;
+        throw error;
+      });
+      if (skill?.learned && skill.sha256 === write.sha256)
         await acknowledge(db, write.workspace, write.sourceRef, {
           wrote: { skill: write.skill, sha256: write.sha256 },
         });
@@ -474,10 +493,8 @@ export async function recoverSkillWrites(db: Database) {
     }).catch((error: unknown) => {
       // A live writer holds the lock; its intent stays for it or a later run to settle.
       if (error instanceof SkillWriteError && error.code === "busy") return;
-      // Anything else is inconclusive, so the intent stays and the review stops here, unless the
-      // workspace no longer exists and so cannot hold the write.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      settle();
+      // Anything else is inconclusive, so the intent stays and the review stops here.
+      throw error;
     });
   }
 }
