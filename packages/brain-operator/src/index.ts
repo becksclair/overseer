@@ -65,6 +65,7 @@ export {
 export { ANTHROPIC_PROVIDER, anthropicAmbientSettings, anthropicCatalog } from "./anthropic.ts";
 export {
   BrainSignInError,
+  brainOptInSteps,
   brainSignInDisclosure,
   type BrainSignInOptions,
   type BrainSignInResult,

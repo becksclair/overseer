@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import {
@@ -23,8 +23,19 @@ export function brainSignInDisclosure(destination: string): string {
     "- You approve it in your browser with a one-time device code; nothing is pasted back here.",
     "- OpenAI's sign-in service receives the device-code request and token exchange.",
     `- The tokens are stored only at ${destination} (mode 0600), for overseerd's brain.`,
-    "- Nothing else changes: the daemon uses the file only once you opt in, as printed after.",
+    "- Nothing else changes: the daemon uses the file only once you opt in:",
+    ...brainOptInSteps(destination).map((step) => `  ${step}`),
   ].join("\n");
+}
+
+/** The owner's steps to have new conversations use the stored sign-in; nothing does them for them. */
+export function brainOptInSteps(destination: string): string[] {
+  return [
+    `1. Make sure ~/.overseer/daemon.env sets OVERSEER_BRAIN_CREDENTIALS=${destination}, then restart Overseer.`,
+    "2. Choose Brain under Settings > Operator driver and click Save driver.",
+    "   OVERSEER_OPERATOR_DRIVER=brain applies only while that setting is Environment.",
+    "3. Existing conversations keep their driver until you Reset them.",
+  ];
 }
 
 export type BrainSignInOptions = {
@@ -61,8 +72,12 @@ export class BrainSignInError extends Error {
 export async function signInToBrain(options: BrainSignInOptions): Promise<BrainSignInResult> {
   const destination = resolve(options.destination);
   await checkDestination(destination, options.codexDirectory ?? join(homedir(), ".codex"));
-  if (!(await options.confirm(brainSignInDisclosure(destination)))) return { status: "declined" };
-  options.signal?.throwIfAborted();
+  const accepted = await options.confirm(brainSignInDisclosure(destination)).catch((error) => {
+    throwIfCancelled(options.signal);
+    throw error;
+  });
+  throwIfCancelled(options.signal);
+  if (!accepted) return { status: "declined" };
   await preparePrivateDirectory(dirname(destination));
 
   // A compiled binary cannot resolve Pi's lazy OAuth import without this (ADR 0001).
@@ -90,14 +105,17 @@ export async function signInToBrain(options: BrainSignInOptions): Promise<BrainS
   } catch (error) {
     if (error instanceof BrainSignInError) throw error;
     // Pi's messages can quote a server response; only the kind of failure is reported.
-    throw new BrainSignInError(
-      options.signal?.aborted ? "Sign-in cancelled" : "Sign-in did not complete",
-    );
+    throwIfCancelled(options.signal);
+    throw new BrainSignInError("Sign-in did not complete");
   }
   const credential = held.value;
   if (credential?.type !== "oauth") throw new BrainSignInError("Sign-in did not complete");
-  await publish(destination, { [PROVIDER_ID]: credential });
+  await publish(destination, { [PROVIDER_ID]: credential }, options.signal);
   return { status: "signed-in", destination };
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new BrainSignInError("Sign-in cancelled");
 }
 
 async function checkDestination(destination: string, codexDirectory: string): Promise<void> {
@@ -139,10 +157,19 @@ async function realPathOf(path: string): Promise<string> {
   }
 }
 
-async function publish(destination: string, contents: Record<string, Credential>): Promise<void> {
+async function publish(
+  destination: string,
+  contents: Record<string, Credential>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
   const temp = join(dirname(destination), `.${basename(destination)}.${randomUUID()}.tmp`);
   try {
+    throwIfCancelled(signal);
     await writeFile(temp, JSON.stringify(contents, null, 2), { mode: 0o600, flag: "wx" });
+    // The creation mode is subject to umask, which could leave the daemon unable to read it.
+    await chmod(temp, 0o600);
+    // A cancellation that arrives during the write still leaves no file.
+    throwIfCancelled(signal);
     await link(temp, destination);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST")

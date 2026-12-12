@@ -97,6 +97,8 @@ describe("brain sign-in", () => {
     ]);
     expect(shown[0]).toContain("same OAuth client the Codex CLI uses");
     expect(shown[0]).toContain(destination);
+    expect(shown[0]).toContain(`OVERSEER_BRAIN_CREDENTIALS=${destination}`);
+    expect(shown[0]).toContain("click Save driver");
     expect(JSON.parse(await readFile(destination, "utf8"))).toEqual({ "openai-codex": CREDENTIAL });
     expect((await stat(destination)).mode & 0o777).toBe(0o600);
     expect((await stat(join(home, ".overseer"))).mode & 0o777).toBe(0o700);
@@ -234,6 +236,67 @@ describe("brain sign-in", () => {
       }),
     ).rejects.toThrow("Sign-in cancelled");
     expect(await Bun.file(destination).exists()).toBe(false);
+  });
+
+  test("cancelling after Pi returns, while the file is written, stores nothing", async () => {
+    const { home, destination } = await setup();
+    const controller = new AbortController();
+    // Pi notices an abort during its own login; this one lands after it returns, as the file's
+    // contents are serialized, past the check made before writing.
+    const { provider } = synthetic(async () => ({
+      ...CREDENTIAL,
+      toJSON: () => (controller.abort(), CREDENTIAL),
+    }));
+    await expect(
+      signInToBrain({
+        destination,
+        codexDirectory: join(home, ".codex"),
+        confirm: accept,
+        onDeviceCode: ignore,
+        provider,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Sign-in cancelled");
+    expect(await readdir(join(home, ".overseer"))).toEqual([]);
+  });
+
+  test("cancelling at the question is reported as cancelled, and sends nothing", async () => {
+    const { home, destination } = await setup();
+    const controller = new AbortController();
+    const { provider, calls } = synthetic();
+    await expect(
+      signInToBrain({
+        destination,
+        codexDirectory: join(home, ".codex"),
+        confirm: async () => {
+          controller.abort();
+          throw controller.signal.reason;
+        },
+        onDeviceCode: ignore,
+        provider,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Sign-in cancelled");
+    expect(calls).toEqual([]);
+  });
+
+  test("the published file is 0600 whatever the umask", async () => {
+    const { home, destination } = await setup();
+    const previous = process.umask(0o477);
+    try {
+      await signInToBrain({
+        destination,
+        codexDirectory: join(home, ".codex"),
+        confirm: accept,
+        onDeviceCode: ignore,
+        provider: synthetic().provider,
+      });
+    } finally {
+      process.umask(previous);
+      // The umask also narrowed the new directory; reopen it so it can be removed.
+      await chmod(join(home, ".overseer"), 0o700).catch(() => {});
+    }
+    expect((await stat(destination)).mode & 0o777).toBe(0o600);
   });
 
   test("a failed sign-in reports no server text, and asks no other question", async () => {

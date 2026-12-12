@@ -51,10 +51,42 @@ describe("overseerd --brain-sign-in", () => {
     expect({ stderr, status }).toEqual({ stderr: "", status: 0 });
     expect(stdout).toContain("same OAuth client the Codex CLI uses");
     expect(stdout).toContain(join(dir, ".overseer", "brain-credentials.json"));
+    // The opt-in steps are shown before the question, not only after a sign-in.
+    const asked = stdout.indexOf("Sign in now?");
+    expect(stdout.indexOf("click Save driver")).toBeGreaterThan(0);
+    expect(stdout.indexOf("click Save driver")).toBeLessThan(asked);
     expect(stdout).toContain("Not signed in. Nothing was sent or stored.");
     // Not even the destination's directory is created.
     expect(await readdir(dir)).not.toContain(".overseer");
     await codexUntouched(dir);
+  });
+
+  test("Ctrl-C at the question cancels at once, with the input still open", async () => {
+    const dir = await privateHome();
+    const child = Bun.spawn([process.execPath, MAIN, "--brain-sign-in"], {
+      cwd: root,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    try {
+      const stderr = new Response(child.stderr).text();
+      let stdout = "";
+      const decoder = new TextDecoder();
+      for await (const chunk of child.stdout) {
+        stdout += decoder.decode(chunk);
+        if (stdout.includes("Sign in now?")) break;
+      }
+      child.kill("SIGINT");
+      expect(await child.exited).toBe(1);
+      expect(await stderr).toBe("Brain sign-in failed: Sign-in cancelled\n");
+      expect(await readdir(dir)).not.toContain(".overseer");
+      await codexUntouched(dir);
+    } finally {
+      clearTimeout(killer);
+    }
   });
 
   test("an existing credential file is refused before any question, unread and unchanged", async () => {
