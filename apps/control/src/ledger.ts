@@ -131,10 +131,11 @@ import {
   purgeDaemonReminderCreates,
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 48;
+const SCHEMA_VERSION = 49;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1124,6 +1125,12 @@ export class Ledger {
       this.transaction(() => {
         migrateDaemonReminderCreates(this.database);
         this.database.exec("PRAGMA user_version = 48");
+      });
+    // A task's choices go with its dispatch, so a session's deletion removes them too.
+    if (version < 49)
+      this.transaction(() => {
+        migrateTaskEffortChoices(this.database);
+        this.database.exec("PRAGMA user_version = 49");
       });
   }
 

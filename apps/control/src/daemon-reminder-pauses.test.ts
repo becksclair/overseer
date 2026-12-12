@@ -303,7 +303,7 @@ test("schema 46 adds the pause table to an existing ledger and keeps its reminde
   const upgraded = open(path);
   try {
     expect(upgraded.ledger.database.query("PRAGMA user_version").get()).toEqual({
-      user_version: 48,
+      user_version: 49,
     });
     expect(upgraded.row(id).next_due_at).toBe(DUE);
     const pause = upgraded.proposed(id);

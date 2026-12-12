@@ -1,8 +1,12 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import type { TandemPicker } from "@overseer/provider-openai";
+import { Ledger } from "./ledger.ts";
 import { DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
 import { quietPrepCandidates, type ResolvedTandem } from "./subagents-config.ts";
 import {
@@ -326,5 +330,93 @@ describe("choosing a tandem", () => {
       { stillWanted: () => wanted },
     );
     expect(await afterPick.outcome).toEqual({ state: "none", reason: "cancelled" });
+  });
+});
+
+const steer = (sessionId: string, connectionEpoch: number, commandId: string) => ({
+  protocolVersion: 1,
+  sessionId,
+  provider: "openai",
+  connectionEpoch,
+  eventId: `event-${commandId}`,
+  commandId,
+  taskId: `task-${commandId}`,
+  source: "desktop",
+  ingestionPolicy: "eligible",
+  createdAt: "2026-12-12T00:00:00.000Z",
+  type: "TaskSteer",
+  payload: { instruction: "Plan the trip" },
+});
+
+describe("schema 49", () => {
+  test("adds the table to a populated ledger; old tasks have no choice, new ones get one, deletion takes them", () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-task-effort-"));
+    const path = join(root, "overseer.sqlite");
+    let ledger = new Ledger(path);
+    try {
+      const first = ledger.beginConnection("session-1", "openai", "desktop");
+      ledger.commitCommand(steer("session-1", first, "before"));
+      ledger.database.exec("DROP TABLE task_effort_choices; PRAGMA user_version = 48");
+      ledger.close();
+
+      ledger = new Ledger(path);
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+      expect(ledger.taskDispatchForCommand("before")?.state).toBe("pending");
+      let choices = new TaskEffortChoices(ledger.database);
+      // A task from before the upgrade has no choice, and none is invented for it.
+      expect(choices.lookup("before")).toBeUndefined();
+      expect(choices.abandonUnsettled()).toBe(0);
+
+      const deep = { state: "chosen", name: "deep", modelId: "gpt-brain", effort: "high" } as const;
+      expect(
+        choices.reserve({ commandId: "before", sessionId: "session-1", taskId: "task-before" }),
+      ).toBe(true);
+      expect(choices.settle("before", deep)).toBe(true);
+      // One task is open at a time: the first ends before the next is submitted.
+      ledger.appendTaskEvent(
+        "before",
+        {
+          eventId: "before-failed",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskFailed",
+          payload: { code: "operator_unavailable", message: "Not sent", retryable: true },
+        },
+        "failed",
+      );
+      const second = ledger.beginConnection("session-2", "openai", "desktop");
+      ledger.commitCommand(steer("session-2", second, "other"));
+      expect(
+        choices.reserve({ commandId: "other", sessionId: "session-2", taskId: "task-other" }),
+      ).toBe(true);
+      ledger.close();
+
+      // Reopening at 49 is a no-op that keeps every row.
+      ledger = new Ledger(path);
+      choices = new TaskEffortChoices(ledger.database);
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+      expect(choices.lookup("before")).toEqual(deep);
+      expect(choices.lookup("other")).toEqual({ state: "reserved" });
+
+      const preview = ledger.createDeletionPreview("owner", {
+        scope: { kind: "session", sessionId: "session-1" },
+      });
+      const { operation } = ledger.prepareDeletion(
+        {
+          ...steer("session-1", first, "delete-session"),
+          ingestionPolicy: "exclude",
+          type: "HistoryDeleteSession",
+          payload: { targetSessionId: "session-1", confirmationToken: preview.confirmationToken },
+        },
+        "owner",
+      );
+      ledger.finalizeDeletion(operation.deletionOperationId);
+      expect(ledger.database.query("SELECT command_id FROM task_effort_choices").all()).toEqual([
+        { command_id: "other" },
+      ]);
+    } finally {
+      ledger.close();
+      rmSync(root, { force: true, recursive: true });
+    }
   });
 });

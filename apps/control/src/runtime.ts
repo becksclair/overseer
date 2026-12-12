@@ -91,7 +91,6 @@ import {
   applicableCandidates,
   chooseTandem,
   effortOfTandem,
-  migrateTaskEffortChoices,
   storedEffort,
   TaskEffortChoices,
   type TaskEffortOptions,
@@ -699,7 +698,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let recoveredSteers: DurableDelegationSteer[];
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
-    migrateTaskEffortChoices(ledger.database);
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
     // Ended first, then abandoned, so a stop between the two repeats only what is left.

@@ -126,7 +126,7 @@ describe("quietPrep failover receipts", () => {
       ledger.database.exec("DROP TABLE quiet_prep_failovers; PRAGMA user_version = 45");
       ledger.close();
       ledger = new Ledger(path);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 48 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
       const claims = new QuietPrepFailovers(ledger.database);
       claims.claim(invocation(), "openai-codex");
       claims.claim({ ...invocation(), sessionId: "session-2" }, "openai-codex");
