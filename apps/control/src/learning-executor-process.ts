@@ -4,8 +4,9 @@
  * `reconcile` reconciles once.
  * Each line on stdout is one JSON report. With `LEARNING_HOLD_START`, `run` holds the start's answer,
  * and with `LEARNING_HOLD_RUN` the admitted run's first tool call, until the test writes a line to
- * stdin. With `LEARNING_CRASH_BEFORE_RECEIPT` set to a skill name, the process dies once that skill is
- * published, before its record is acknowledged. Test support only; the daemon never imports it.
+ * stdin. With `LEARNING_CRASH_BEFORE_RECEIPT` set to the name of a skill the run creates, the
+ * process dies once that skill is published, before its record is acknowledged. Test support only;
+ * the daemon never imports it.
  */
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";

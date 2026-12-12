@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { T3McpError } from "@overseer/t3-operator";
 import {
@@ -772,4 +772,121 @@ test("the production ledger keeps the review's snapshot from letting another pro
   } finally {
     ledger.close();
   }
+});
+
+const skillFile = (workspace: string) => join(workspace, ".agents/skills/retry-playback/SKILL.md");
+const intents = (db: Database) => db.query("SELECT sha256 FROM skill_writes").all();
+const receipts = (db: Database) => db.query("SELECT COUNT(*) AS n FROM reviewed").get();
+
+test("a refused write withdraws its intent before it releases the write lock", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  let whileLocked: unknown;
+  // A foreground agent creates the same bytes once the write is validated. The refusal's first
+  // await is still under the lock.
+  const foreground = () => {
+    writeFileSync(skillFile(workspace), content);
+    queueMicrotask(() => (whileLocked = intents(db)));
+  };
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent", foreground),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect(whileLocked).toEqual([]);
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test.each(["withdrawn", "replaced"])(
+  "recovery leaves an intent %s after it was listed to the writer that holds it",
+  async (change) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    // A published write recovery would acknowledge, if the intent were still the one it listed.
+    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+    const insert = db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)");
+    insert.run(ref, workspace, written.sha256);
+    const recovering = nextEvidence(db, "local");
+    db.exec("DELETE FROM skill_writes");
+    if (change === "replaced") insert.run(ref, workspace, sha256(learnedSkill("Retry twice.")));
+    expect((await recovering)?.sourceRef).toBe(ref);
+    expect(receipts(db)).toEqual({ n: 0 });
+    expect(intents(db)).toEqual(
+      change === "replaced" ? [{ sha256: sha256(learnedSkill("Retry twice.")) }] : [],
+    );
+  },
+);
+
+test("a write that fails after publishing keeps its intent for recovery and is not a refusal", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  // A foreground agent edits the skill once it is published, before it is read back or
+  // acknowledged.
+  const edit = () =>
+    queueMicrotask(() => writeFileSync(skillFile(workspace), learnedSkill("Edited.")));
+  const error = await writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    content,
+    "absent",
+    edit,
+  ).catch((caught: unknown) => caught);
+  expect(error).toMatchObject({
+    name: "SkillPublishedUnacknowledged",
+    written: { name: "retry-playback", sha256: sha256(content) },
+  });
+  expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+  // The skill no longer holds the write, so recovery withdraws it and the record stays pending.
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("a replacement rechecks the skill just before it is published", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const before = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  const patched = learnedSkill("Patched by hand.");
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry twice."),
+      before.sha256,
+      () => writeFileSync(skillFile(workspace), patched),
+    ),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(sha256(patched));
+  expect(intents(db)).toEqual([]);
+});
+
+test("a skill write refuses malformed Unicode and an already ineligible record", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry \ud800."),
+      "absent",
+    ),
+  ).rejects.toMatchObject({ code: "invalid" });
+  sourceChanges.reset(ledger);
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBeNull();
+  expect(intents(db)).toEqual([]);
 });

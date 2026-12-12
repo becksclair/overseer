@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, renameSync } from "node:fs";
+import { linkSync, readFileSync, renameSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { operatorSkillsDirectory } from "@overseer/t3-operator";
@@ -137,6 +137,9 @@ export async function writeSkill(
     publish?: (place: () => undefined) => void;
   } = {},
 ) {
+  // A lone surrogate would be written as U+FFFD, so the file could never hold this content.
+  if (/\p{Cs}/u.test(content))
+    throw new SkillWriteError("Learned skills must be valid Unicode text", "invalid");
   if (Buffer.byteLength(content) > MAX_BYTES)
     throw new SkillWriteError("Learned skills are limited to 64 KiB", "invalid");
   const fields = frontmatter(content);
@@ -171,8 +174,15 @@ export async function writeSkill(
       // Nothing awaits from here until the file is in place.
       onValidated?.();
       publish(() => {
-        // A foreground agent creates skills without this lock; creating never replaces its file.
+        // A foreground agent edits skills without this lock. Replacing rechecks the file at the
+        // last moment, which narrows that race; creating never replaces its file.
         if (current !== null) {
+          let now: string | null = null;
+          try {
+            now = readFileSync(target, "utf8");
+          } catch {}
+          if (now === null || sha256(now) !== expected)
+            throw new SkillWriteError(`${name} changed since it was read`, "conflict");
           renameSync(temporary, target);
           return;
         }

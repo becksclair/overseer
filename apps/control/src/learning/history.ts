@@ -341,13 +341,25 @@ export async function acknowledge(
   })();
 }
 
-/** A learned skill that was published, but whose record could not be acknowledged. */
+/** A learned skill that was published, but whose record was not acknowledged. */
 export class SkillPublishedUnacknowledged extends Error {
   override name = "SkillPublishedUnacknowledged";
-  constructor(readonly written: { name: string; sha256: string }) {
-    super(`${written.name} was written, but its completed operator task is no longer eligible`);
+  constructor(
+    readonly written: { name: string; sha256: string },
+    options?: ErrorOptions,
+  ) {
+    super(
+      `${written.name} was written, but its completed operator task was not acknowledged`,
+      options,
+    );
   }
 }
+
+/** One write's own intent, so settling it never touches another write's. */
+const exactIntent = "source_ref = ? AND workspace = ? AND skill = ? AND sha256 = ?";
+
+const ineligible = () =>
+  new SkillWriteError("The completed operator task is no longer eligible", "conflict");
 
 /** Still a completed eligible task, not yet reviewed, and not being deleted. */
 const unreviewed = (db: Database, sourceRef: string) =>
@@ -372,49 +384,53 @@ export async function writeLearnedSkill(
   /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
   beforeWrite?: () => void,
 ) {
-  if (!unreviewed(db, sourceRef))
-    throw new Error("The completed operator task is no longer eligible");
+  if (!unreviewed(db, sourceRef)) throw ineligible();
   if (expected === sha256(content))
     throw new SkillWriteError(`${name} already holds this content; skip instead`, "invalid");
   const intent = [sourceRef, workspace, name, sha256(content)] as const;
-  const ownIntent = "source_ref = ? AND workspace = ? AND skill = ? AND sha256 = ?";
-  // The intent is recorded under the write lock only once the write passed its checks, so a
-  // refused or still-waiting write never leaves an intent that recovery could acknowledge.
-  let recorded = false;
+  let placed = false;
   const written = await writeSkill(workspace, name, content, expected, {
+    // The intent is recorded under the write lock only once the write passed its checks, so a
+    // refused or still-waiting write never leaves an intent that recovery could acknowledge.
     onValidated: () => {
       beforeWrite?.();
-      db.transaction(() => {
-        // An earlier run's write is settled by recovery, never replaced.
-        if (db.query("SELECT 1 FROM skill_writes WHERE source_ref = ?").get(sourceRef))
-          throw new SkillWriteError("An earlier write for this record has not settled", "busy");
-        db.query("INSERT INTO skill_writes VALUES (?, ?, ?, ?)").run(...intent);
-      })();
-      recorded = true;
+      // An earlier run's write is settled by recovery, never replaced.
+      const recorded = db
+        .query("INSERT INTO skill_writes VALUES (?, ?, ?, ?) ON CONFLICT (source_ref) DO NOTHING")
+        .run(...intent);
+      if (!recorded.changes)
+        throw new SkillWriteError("An earlier write for this record has not settled", "busy");
     },
     // The ledger is in rollback-journal mode, so this read snapshot keeps another process's reset
     // or deletion from committing until the skill is in place.
-    publish: (place) =>
-      db.transaction(() => {
-        if (!unreviewed(db, sourceRef))
-          throw new SkillWriteError(
-            "The completed operator task is no longer eligible",
-            "conflict",
-          );
-        place();
-      })(),
+    publish: (place) => {
+      try {
+        db.transaction(() => {
+          if (!unreviewed(db, sourceRef)) throw ineligible();
+          place();
+          placed = true;
+        })();
+      } catch (error) {
+        // A refusal withdraws this write's own intent while it still holds the lock, so recovery
+        // never sees it; an earlier run's published write stays recoverable.
+        if (!placed) db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+        throw error;
+      }
+    },
   }).catch((error: unknown) => {
-    // Only this write's own intent: an earlier run's published write stays recoverable.
-    if (recorded) db.query(`DELETE FROM skill_writes WHERE ${ownIntent}`).run(...intent);
+    // Once placed, the skill is published: its intent stays for recovery to settle.
+    if (placed)
+      throw new SkillPublishedUnacknowledged({ name, sha256: intent[3] }, { cause: error });
     throw error;
   });
   try {
     await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
   } catch (error) {
-    if (db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef)) throw error;
-    // The published skill stays; its record is gone, so this write is never acknowledged.
-    db.query(`DELETE FROM skill_writes WHERE ${ownIntent}`).run(...intent);
-    throw new SkillPublishedUnacknowledged(written);
+    // The published skill stays. While its record remains, recovery settles the intent; once the
+    // record is gone, this write is never acknowledged.
+    if (!db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef))
+      db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    throw new SkillPublishedUnacknowledged(written, { cause: error });
   }
   return written;
 }
@@ -427,8 +443,12 @@ export async function recoverSkillWrites(db: Database) {
     )
     .all();
   for (const write of pending) {
+    const intent = [write.sourceRef, write.workspace, write.skill, write.sha256] as const;
+    const settle = () => db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
     // Hold the write lock, so a writer that is still publishing this intent finishes first.
     await withWriteLock(write.workspace, 0, async () => {
+      // A writer that held the lock may have withdrawn or settled this intent since it was listed.
+      if (!db.query(`SELECT 1 FROM skill_writes WHERE ${exactIntent}`).get(...intent)) return;
       const skill = await readSkill(write.workspace, write.skill).catch(() => null);
       const eligible = db
         .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
@@ -437,12 +457,12 @@ export async function recoverSkillWrites(db: Database) {
         await acknowledge(db, write.workspace, write.sourceRef, {
           wrote: { skill: write.skill, sha256: write.sha256 },
         });
-      else db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+      else settle();
     }).catch((error: unknown) => {
       // A live writer holds the lock; its intent stays for it or a later run to settle.
       if (error instanceof SkillWriteError && error.code === "busy") return;
       // Anything else leaves the record pending.
-      db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+      settle();
     });
   }
 }
