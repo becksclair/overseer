@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,9 +65,16 @@ describe("nextConnectionPreference", () => {
   });
 });
 
+/** A fresh private directory that is removed when the current test finishes. */
+function ownedDirectory() {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-connection-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 describe("stored preference", () => {
   test("round-trips through an owner-only file", () => {
-    const directory = mkdtempSync(join(tmpdir(), "overseer-connection-"));
+    const directory = ownedDirectory();
     expect(readConnectionPreference(directory)).toEqual({ mode: "local" });
     writeConnectionPreference(directory, remote);
     expect(readConnectionPreference(directory)).toEqual(remote);
@@ -75,7 +82,7 @@ describe("stored preference", () => {
   });
 
   test("only a missing file or an explicit Local choice selects the bundled service", () => {
-    const directory = mkdtempSync(join(tmpdir(), "overseer-connection-"));
+    const directory = ownedDirectory();
     expect(readConnectionPreference(directory)).toEqual({ mode: "local" });
     writeConnectionPreference(directory, { mode: "local" });
     expect(readConnectionPreference(directory)).toEqual({ mode: "local" });

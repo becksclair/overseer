@@ -5,9 +5,9 @@
  * request carrying its output with `Echo: <output>`.
  * Exported as `@overseer/brain-operator/testing` for tests only; the daemon never imports it.
  */
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { freshTestDirectory } from "./test-directory.ts";
 
 type Item = Record<string, unknown>;
 
@@ -298,7 +298,7 @@ export async function fixtureCredentials(
   withCredential = true,
   { expired = false } = {},
 ): Promise<string> {
-  const path = join(await mkdtemp(join(tmpdir(), "brain-operator-")), "credentials.json");
+  const path = join(await freshTestDirectory("brain-operator-"), "credentials.json");
   const credentials = withCredential
     ? {
         "openai-codex": {
