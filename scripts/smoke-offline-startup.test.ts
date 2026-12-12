@@ -102,17 +102,17 @@ test("a helper that cannot start fails the check and leaves no temporary directo
   expect(await readdir(temporary)).toEqual([]);
 }, 60_000);
 
-test("a helper that starts and resumes but cannot recall memory fails the offline check", async () => {
+/** Run the real daemon with one fault in its Brain boot. The default session still works. */
+async function checkBrokenBrain(setup: string, reason: string) {
   const home = await root();
   const temporary = await mkdtemp(join(home, "tmp-"));
   const daemon = join(import.meta.dir, "../apps/control/src/main.ts");
   const smoke = join(import.meta.dir, "smoke-offline-startup.ts");
-  // Run the real daemon without its MCP URL. It can still serve the default session.
   const command = [
     process.execPath,
     "--no-env-file",
     "-e",
-    `delete process.env.OVERSEER_HINDSIGHT_MCP_URL;
+    `${setup}
      const { main } = await import(${JSON.stringify(daemon)});
      await main();`,
   ];
@@ -128,8 +128,27 @@ test("a helper that starts and resumes but cannot recall memory fails the offlin
   );
   expect(checked.stdout.toString()).toContain("voice session started and resumed");
   expect(checked.exitCode).not.toBe(0);
-  expect(checked.stderr.toString()).toContain("The Brain did not offer memory_recall");
+  expect(checked.stderr.toString()).toContain(reason);
   expect(await readdir(temporary)).toEqual([]);
+}
+
+test("a helper that starts and resumes but cannot recall memory fails the offline check", async () => {
+  await checkBrokenBrain(
+    "delete process.env.OVERSEER_HINDSIGHT_MCP_URL;",
+    "The Brain did not offer memory_recall",
+  );
+}, 45_000);
+
+test("the offline check rejects a helper that only sees the grant at startup", async () => {
+  await checkBrokenBrain(
+    `const file = process.env.OVERSEER_BRAIN_CREDENTIALS;
+     if (file) {
+       const { copyFileSync } = await import("node:fs");
+       copyFileSync(file, file + ".snapshot");
+       process.env.OVERSEER_BRAIN_CREDENTIALS = file + ".snapshot";
+     }`,
+    "The Brain did not admit the task after the grant appeared",
+  );
 }, 45_000);
 
 test("the build checks the helper extracted from its ZIP, and removes a ZIP that fails", async () => {

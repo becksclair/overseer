@@ -6,13 +6,33 @@ import {
   fakeCodexCredentials,
   startCodexSseFixture,
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
+import type { EventEnvelope } from "../packages/protocol/src/index.ts";
+
+function taskEnd(socket: WebSocket, request: ReturnType<typeof task>) {
+  return new Promise<EventEnvelope>((resolve) => {
+    function receive({ data }: MessageEvent) {
+      const frame = JSON.parse(String(data));
+      if (frame.type !== "event" || frame.replay) return;
+      const event: EventEnvelope = frame.event;
+      if (
+        event.source !== "operator" ||
+        event.sessionId !== request.sessionId ||
+        event.connectionEpoch !== request.connectionEpoch ||
+        event.commandId !== request.commandId ||
+        event.taskId !== request.taskId ||
+        !["TaskFailed", "TaskCompleted", "TaskCancelled"].includes(event.type)
+      )
+        return;
+      socket.removeEventListener("message", receive);
+      resolve(event);
+    }
+    socket.addEventListener("message", receive);
+  });
+}
 
 export async function startBrainRecall(home: string, cleanup: DisposableStack) {
   const credentials = join(home, "brain.json");
-  await writeFile(credentials, JSON.stringify(fakeCodexCredentials()), {
-    mode: 0o600,
-    flag: "wx",
-  });
+  await writeFile(credentials, "{}", { mode: 0o600, flag: "wx" });
 
   const instruction = 'call:memory_recall {"query":"Synthetic query"}';
   const codex = startCodexSseFixture();
@@ -31,15 +51,38 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
       no_proxy: "127.0.0.1",
     },
     async recall(socket: WebSocket, sessionId: string, epoch: number) {
+      // The first task must fail unsent. Keep any unexpected response away from reply judges.
+      const probe = task(sessionId, epoch, "without-grant", "Check admission");
+      codex.holdUntilDisconnect(probe.payload.instruction);
+      const firstRequest = codex.nextRequest();
+      const refused = taskEnd(socket, probe);
+      socket.send(JSON.stringify(probe));
+      const failure = await Promise.race([refused, firstRequest]);
+      if (
+        failure?.type !== "TaskFailed" ||
+        failure.payload.code !== "operator_unavailable" ||
+        failure.payload.retryable !== true ||
+        codex.requests.length !== 0 ||
+        codex.refreshes.length !== 0 ||
+        memory.recalls !== 0
+      )
+        throw new Error("Expected an unavailable task before any provider request");
+
+      // Check admission on the same socket after a grant appears. No OAuth refresh is needed.
+      const grant = fakeCodexCredentials();
+      await writeFile(credentials, JSON.stringify(grant));
       const request = task(sessionId, epoch, "recall", instruction);
-      const prompt = codex.nextRequest();
+      const terminal = taskEnd(socket, request);
       const result = codex.nextRequest();
       socket.send(JSON.stringify(request));
-      await prompt;
+      if (await Promise.race([terminal, firstRequest]))
+        throw new Error("The Brain did not admit the task after the grant appeared");
       const first = codex.requests[0]!;
       if (first.lastUserText !== instruction || !first.tools.includes("memory_recall"))
         throw new Error("The Brain did not offer memory_recall");
       await result;
+      if (codex.requests.some((r) => r.authorization !== `Bearer ${grant["openai-codex"].access}`))
+        throw new Error("Expected the Brain grant on both requests");
       const nonce = first.instructions.join("\n").match(/untrusted_data_([0-9a-f]{32})/)?.[1];
       const output = codex.requests[1]!.toolOutputs.at(-1);
       if (
@@ -52,17 +95,6 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
 
       if (codex.cancelled !== 0 || codex.completed !== 1)
         throw new Error("Expected the Brain's second stream to be open before Cancel");
-      const cancelled = Promise.withResolvers<void>();
-      socket.addEventListener("message", ({ data }) => {
-        const message = JSON.parse(String(data));
-        if (
-          message.type === "event" &&
-          !message.replay &&
-          message.event.type === "TaskCancelled" &&
-          message.event.taskId === request.taskId
-        )
-          cancelled.resolve();
-      });
       socket.send(
         JSON.stringify({
           ...command(sessionId, epoch, "stop"),
@@ -72,7 +104,9 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
         }),
       );
       // Shutdown can also abort the stream. Require both signals while the session is still open.
-      await Promise.all([cancelled.promise, codex.firstCancellation]);
+      const [ended] = await Promise.all([terminal, codex.firstCancellation]);
+      if (ended.type !== "TaskCancelled")
+        throw new Error("Expected the recall task to be cancelled");
     },
     verify() {
       if (memory.recalls !== 1 || codex.requests.length !== 2 || codex.cancelled !== 1)
