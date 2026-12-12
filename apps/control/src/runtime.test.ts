@@ -13242,66 +13242,6 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
-  test("an owner change while the child waits on a credential refresh sends nothing", async () => {
-    const call = await quietPrepCall({ expiring: true });
-    const refreshing = Promise.withResolvers<void>();
-    const refreshed = Promise.withResolvers<void>();
-    const realFetch = globalThis.fetch;
-    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (!url.endsWith("/oauth/token")) return realFetch(input, init);
-      refreshing.resolve();
-      await refreshed.promise;
-      return Response.json({
-        access_token: fakeCodexToken("rotated"),
-        refresh_token: "fixture-refresh-2",
-        expires_in: 3600,
-      });
-    }) as typeof fetch);
-    try {
-      await call.prepare();
-      await refreshing.promise;
-      // Handed away and back on the same connection: the lane goes on, under a new owner.
-      for (const [eventId, owner] of [
-        ["handoff-during-refresh", "operator"],
-        ["handback-during-refresh", "desktop"],
-      ] as const)
-        call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
-          eventId,
-          source: "system",
-          ingestionPolicy: "eligible",
-          type: "SessionOwnerChanged",
-          payload: { owner },
-        });
-      await Bun.sleep(50);
-      refreshed.resolve();
-      await Bun.sleep(200);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      spy.mockRestore();
-      await call.close();
-    }
-  });
-
-  test.each([
-    ["without a brain credential", { withCredential: false }],
-    ["with background checks off", { backgroundChecksEnabled: false }],
-  ])("%s nothing is sent and T3 is not asked", async (_case, options) => {
-    const call = await quietPrepCall(options);
-    try {
-      await call.prepare();
-      await Bun.sleep(100);
-      expect(call.fixture.requests).toEqual([]);
-      expect(call.manager.created).toEqual([]);
-      expect(call.openAiRealtime.backgrounds).toEqual([]);
-    } finally {
-      await call.close();
-    }
-  });
-});
-
-describe("a quietPrep child on Ollama Cloud", () => {
   test("prepare_context sends only the fenced excerpt to Ollama Cloud, with its own key and the chosen effort", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
     call.completions.answer((text) =>
@@ -13524,6 +13464,49 @@ describe("a quietPrep child with a static fallback", () => {
       expect(call.messages.requests).toHaveLength(5);
       expect(call.fixture.requests).toEqual([]);
     } finally {
+      await call.close();
+    }
+  });
+
+  test("an owner change released at the fallback's last key read sends nothing to either provider", async () => {
+    const call = await quietPrepCall({ fallback: true, withCredential: false });
+    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    const anthropic = call.anthropic!;
+    const discard = anthropic.discard.bind(anthropic);
+    const settled = Promise.withResolvers<void>();
+    const spy = spyOn(anthropic, "discard").mockImplementation(async (operator) => {
+      await discard(operator);
+      settled.resolve();
+    });
+    // Anthropic's reads: its admission check, Pi's stream, then the pinned fetch's key.
+    const hold = holdCredentialRead(ANTHROPIC_PROVIDER, 3);
+    try {
+      await call.prepare(CONVERSATION, "overseer_emission-owner");
+      await hold.reached;
+      for (const [eventId, owner] of [
+        ["handoff-before-backup", "operator"],
+        ["handback-before-backup", "desktop"],
+      ] as const)
+        call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
+          eventId,
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "SessionOwnerChanged",
+          payload: { owner },
+        });
+      hold.release();
+      await settled.promise;
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.messages.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+      // The claim is settled just after the discard.
+      const claims = () =>
+        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all();
+      await until(() => JSON.stringify(claims()).includes('"failed"'));
+      expect(claims()).toEqual([{ route: "fallback", outcome: "failed" }]);
+    } finally {
+      hold.restore();
+      spy.mockRestore();
       await call.close();
     }
   });

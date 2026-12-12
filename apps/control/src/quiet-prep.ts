@@ -2,7 +2,6 @@ import type {
   OperatorContract,
   OperatorModelSelection,
   OperatorEvent,
-  OperatorResult,
   OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import {
@@ -208,9 +207,6 @@ const NOT_COMPLETED = { completed: false } as const;
 /** A fallback child held before its claim reached no provider: not one of the call's checks. */
 const UNSENT = { completed: false, unsent: true } as const;
 
-/** How often a child waiting to be admitted checks that its call is still current. */
-const ADMISSION_WATCH_MS = 10;
-
 /**
  * Runs one child for one `prepare_context`. The signal ends it at any point: the thread is
  * discarded, which aborts its run and releases it, and nothing it says afterwards is used.
@@ -335,9 +331,10 @@ async function attemptChild(
   const childId = crypto.randomUUID();
   // The selection is fixed for this child: it is never picked again, or tried on another tandem.
   // Asked synchronously after the brain's last credential read and before anything leaves: an
-  // owner change or a hang-up while a credential refresh is awaited sends nothing.
+  // owner change, a hang-up or, with a fallback, a blocked setting while a credential read is
+  // awaited sends nothing.
   const operator = await brain.createEphemeral(childId, model, QUIET_PREP_SYSTEM_PROMPT, {
-    admit: () => !signal.aborted && options.current(),
+    admit: () => !signal.aborted && options.current() && !hooks.policyBlocked?.(),
   });
   // Closed as soon as the lane aborts, so a prompt still waiting on a shared credential refresh is
   // refused at admission instead of sending the excerpt after the call ended.
@@ -349,22 +346,12 @@ async function attemptChild(
     // sent, with nothing awaited in between.
     if (signal.aborted || !options.current()) return NOT_COMPLETED;
     const nonce = crypto.randomUUID().replaceAll("-", "");
-    // Admission can wait on a credential refresh while the owner changes without ending the
-    // lane; the thread is closed then, which refuses the prompt once the check returns.
-    const watch = setInterval(() => {
-      if (!options.current()) close();
-    }, ADMISSION_WATCH_MS);
-    let sent: OperatorResult;
-    try {
-      sent = await operator.dispatch({
-        kind: "prompt",
-        text: quietPrepChildPrompt(excerpt, nonce),
-        commandId: childId,
-        ingestionPolicy: "exclude",
-      });
-    } finally {
-      clearInterval(watch);
-    }
+    const sent = await operator.dispatch({
+      kind: "prompt",
+      text: quietPrepChildPrompt(excerpt, nonce),
+      commandId: childId,
+      ingestionPolicy: "exclude",
+    });
     if (sent.kind !== "accepted") {
       // Only an admission refusal for a credential, on a lane that is still this call's, can
       // move the child; a closed thread, an ended lane or any other rejection cannot.
