@@ -295,3 +295,20 @@ test("the owner's prefix appears in no denial or failure", async () => {
   ];
   for (const result of results) expect(JSON.stringify(result)).not.toContain(prefix);
 });
+
+test("a requeued run keeps a spent dispatch closed past the cap", async () => {
+  const { configure, state } = await fixture();
+  state.peopleFail = true;
+  const read = configure()!;
+  const firstRun = { current: true };
+  await read
+    .bind(scopeOf("held"), () => firstRun.current, "Ada")!
+    .invoke(googleContactsReadToolName, {}, call);
+  firstRun.current = false;
+  expect(read.bind(scopeOf("held"), () => true, "Ada")).toBeUndefined();
+  for (let index = 0; index < 1100; index++)
+    await read
+      .bind(scopeOf(`done-${index}`), () => false, "Ada")!
+      .invoke(googleContactsReadToolName, {}, call);
+  expect(read.bind(scopeOf("held"), () => true, "Ada")).toBeUndefined();
+});

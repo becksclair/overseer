@@ -10,15 +10,20 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
+import { gmailLabelRead, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 
 const fastmailVariable = "OVERSEER_FASTMAIL_READ_CONFIG";
 const calendarVariable = "OVERSEER_GOOGLE_CALENDAR_READ_CONFIG";
 const contactsVariable = "OVERSEER_GOOGLE_CONTACTS_READ_CONFIG";
+const gmailVariable = "OVERSEER_GOOGLE_GMAIL_READ_CONFIG";
+/** Each Google read holds its own grant; no two may share a refresh token. */
+const googleVariables = [calendarVariable, contactsVariable, gmailVariable] as const;
 /** Files that hold a route's grant. Each personal read's grant must be its own file. */
 const credentialVariables = [
   fastmailVariable,
   calendarVariable,
   contactsVariable,
+  gmailVariable,
   "OVERSEER_BRAIN_CREDENTIALS",
   "OVERSEER_OLLAMA_CREDENTIALS",
   "OVERSEER_ANTHROPIC_CREDENTIALS",
@@ -55,12 +60,18 @@ const contactsSchema = z.strictObject({
   ...googleGrant,
   groupResourceName: z.string().regex(/^contactGroups\/[A-Za-z0-9_-]{1,128}$/u),
 });
+// The adapter accepts only a user label in the reply; this bounds the configured id.
+const gmailSchema = z.strictObject({
+  ...googleGrant,
+  labelId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u),
+});
 const maxGoogleConfigBytes = 8192;
 
 /** The one Google endpoint for the refresh exchange, and the one scope each grant may hold. */
 const tokenUrl = "https://oauth2.googleapis.com/token";
 const calendarScope = "https://www.googleapis.com/auth/calendar.events.readonly";
 const contactsScope = "https://www.googleapis.com/auth/contacts.readonly";
+const gmailScope = "https://www.googleapis.com/auth/gmail.metadata";
 const maxTokenReplyBytes = 8192;
 const tokenDeadlineMs = 5_000;
 /** Refresh this long before Google's stated expiry, so a token never lapses during one read. */
@@ -363,8 +374,56 @@ export function configureGoogleCalendarRead(
   };
 }
 
-/** Past this many attempted dispatches, those no longer authorized are forgotten. */
+/** Past this many remembered dispatches, those no longer authorized are forgotten. */
 const maxRememberedDispatches = 1024;
+
+/**
+ * Per-dispatch state keyed by scope. A still-authorized scope is never forgotten, so it cannot
+ * regain a read; past the cap, scopes that are no longer authorized are dropped oldest first.
+ * A scope stays authorized while any run that bound it is, since a requeued run keeps the key.
+ */
+function dispatchRegistry<T>() {
+  const entries = new Map<string, { value: T; isAuthorized: () => boolean }>();
+  return {
+    get: (key: string) => entries.get(key)?.value,
+    set(key: string, value: T, isAuthorized: () => boolean) {
+      const previous = entries.get(key)?.isAuthorized;
+      entries.set(key, {
+        value,
+        isAuthorized: previous ? () => previous() || isAuthorized() : isAuthorized,
+      });
+      if (entries.size <= maxRememberedDispatches) return;
+      for (const [old, entry] of entries)
+        if (!entry.isAuthorized()) {
+          entries.delete(old);
+          if (entries.size <= maxRememberedDispatches) return;
+        }
+    },
+  };
+}
+
+/**
+ * Refuses a refresh token another Google read's file also holds. Checked against those files at
+ * startup; afterwards a changed refresh token in any file revokes that route.
+ */
+function refuseSharedGrant(
+  environment: NodeJS.ProcessEnv,
+  variable: (typeof googleVariables)[number],
+  refreshToken: string,
+) {
+  for (const other of googleVariables) {
+    const path = environment[other];
+    if (other === variable || !path) continue;
+    let held: string | undefined;
+    try {
+      held = configReader(path, z.object({ refreshToken: z.string() }), maxGoogleConfigBytes)()
+        .refreshToken;
+    } catch {
+      // That route's startup reports its own file; an unusable one holds no grant to share.
+    }
+    if (held === refreshToken) throw new Error(`${variable} must not reuse the ${other} grant`);
+  }
+}
 
 /** The startup Contacts read: a binding only for the owner's prefix, once per dispatch scope. */
 export type GoogleContactsStartupBinding = {
@@ -377,12 +436,10 @@ export type GoogleContactsStartupBinding = {
 
 /**
  * The selected-group Contacts read, only when the owner names a private config file holding an
- * Overseer-owned OAuth client, a refresh token granted only contacts.readonly (not the Calendar
- * grant's), and the selected group. A binding exists only for a valid name prefix the owner chose
+ * Overseer-owned OAuth client, a refresh token granted only contacts.readonly (no other Google
+ * read's), and the selected group. A binding exists only for a valid name prefix the owner chose
  * for that dispatch, and each dispatch gets one read however often it is bound. While the file is
  * unusable or differs from its startup grant and group, the read is revoked up to delivery.
- * Reuse of the Calendar grant is checked against the Calendar file at startup; afterwards a changed
- * refresh token in either file revokes that route.
  */
 export function configureGoogleContactsRead(
   environment: NodeJS.ProcessEnv,
@@ -397,17 +454,7 @@ export function configureGoogleContactsRead(
       sameGoogleGrant(initial, current) && current.groupResourceName === initial.groupResourceName,
   );
   if (!config) return;
-  const calendarPath = environment[calendarVariable];
-  if (calendarPath) {
-    let calendar: z.infer<typeof calendarSchema> | undefined;
-    try {
-      calendar = configReader(calendarPath, calendarSchema, maxGoogleConfigBytes)();
-    } catch {
-      // Calendar startup reports its own file; an unusable one holds no grant to share.
-    }
-    if (calendar?.refreshToken === config.initial.refreshToken)
-      throw new Error(`${contactsVariable} must not reuse the ${calendarVariable} grant`);
-  }
+  refuseSharedGrant(environment, contactsVariable, config.initial.refreshToken);
   const { current } = config;
   const tokens = googleTokens(current, contactsScope, dependencies);
   let read: ReturnType<typeof googleContactsRead>;
@@ -420,18 +467,7 @@ export function configureGoogleContactsRead(
     // The adapter refuses system groups such as myContacts.
     throw new Error(`${contactsVariable} has invalid settings`, { cause: error });
   }
-  /** Each attempted dispatch scope, with whether it is still authorized. */
-  const attempted = new Map<string, () => boolean>();
-  const remember = (key: string, isAuthorized: () => boolean) => {
-    attempted.set(key, isAuthorized);
-    if (attempted.size <= maxRememberedDispatches) return;
-    // A still-authorized scope is never forgotten, so it cannot regain its read.
-    for (const [old, authorized] of attempted)
-      if (!authorized()) {
-        attempted.delete(old);
-        if (attempted.size <= maxRememberedDispatches) return;
-      }
-  };
+  const attempted = dispatchRegistry<true>();
   return {
     bind(
       expected: DaemonToolScope,
@@ -439,7 +475,11 @@ export function configureGoogleContactsRead(
       selectedPrefix?: string,
     ): OperatorToolBinding | undefined {
       const key = daemonToolScopeKey(expected);
-      if (selectedPrefix === undefined || attempted.has(key)) return;
+      if (selectedPrefix === undefined) return;
+      if (attempted.get(key)) {
+        attempted.set(key, true, isAuthorized);
+        return;
+      }
       let binding: OperatorToolBinding;
       try {
         binding = read.bind(
@@ -455,9 +495,68 @@ export function configureGoogleContactsRead(
           // A malformed request is refused by the adapter without using this dispatch's read.
           const request = name === googleContactsReadToolName && emptyArguments.safeParse(args);
           if (!request || !request.success) return binding.invoke(name, args, call);
-          if (attempted.has(key))
+          if (attempted.get(key))
             return { kind: "denied", reason: "Contacts read already attempted" };
-          remember(key, isAuthorized);
+          attempted.set(key, true, isAuthorized);
+          const result = await binding.invoke(name, args, call);
+          // The adapter is typed as a generic tool binding; its results are tagged by kind.
+          if ((result as { kind?: unknown }).kind === "unavailable") tokens.drop();
+          return result;
+        },
+      };
+    },
+  };
+}
+
+/**
+ * The selected Gmail label's message counts, only when the owner names a private config file
+ * holding an Overseer-owned OAuth client, a refresh token granted only gmail.metadata (no other
+ * Google read's), and one user label. Each dispatch scope gets its own adapter instance, so it has
+ * one read however often it is bound. While the file is unusable or differs from its startup grant
+ * and label, the read is revoked up to delivery.
+ */
+export function configureGmailLabelRead(
+  environment: NodeJS.ProcessEnv,
+  dependencies: GoogleDependencies = {},
+): GmailLabelReadBinding | undefined {
+  const config = ownerConfig(
+    environment,
+    gmailVariable,
+    gmailSchema,
+    maxGoogleConfigBytes,
+    (initial, current) => sameGoogleGrant(initial, current) && current.labelId === initial.labelId,
+  );
+  if (!config) return;
+  refuseSharedGrant(environment, gmailVariable, config.initial.refreshToken);
+  const { current } = config;
+  const { labelId } = config.initial;
+  const tokens = googleTokens(current, gmailScope, dependencies);
+  // The label is fixed for the process, so the selection revision never changes; a changed file
+  // revokes it instead, and restoring the startup contents restores it, as for Calendar.
+  const selection = () => (current() ? { labelId, revision: 1 } : undefined);
+  const reads = dispatchRegistry<ReturnType<typeof gmailLabelRead>>();
+  return {
+    bind(expected, isAuthorized) {
+      const key = daemonToolScopeKey(expected);
+      let read = reads.get(key);
+      if (!read) {
+        try {
+          // The adapter reads the selection again and throws if the file changed in between.
+          read = gmailLabelRead(expected, {
+            selection,
+            accessToken: tokens.accessToken,
+            fetch: dependencies.fetch ?? fetch,
+          });
+        } catch {
+          return;
+        }
+      }
+      reads.set(key, read, isAuthorized);
+      const binding = read.bind(expected, () => isAuthorized() === true && current() !== undefined);
+      if (!binding) return;
+      return {
+        tools: binding.tools,
+        async invoke(name, args, call) {
           const result = await binding.invoke(name, args, call);
           // The adapter is typed as a generic tool binding; its results are tagged by kind.
           if ((result as { kind?: unknown }).kind === "unavailable") tokens.drop();

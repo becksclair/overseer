@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { fastmailReadToolName } from "./fastmail-read.ts";
+import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 
 const token = "fixture-control-token";
@@ -31,13 +32,27 @@ const calendar = {
     calendarId: "fixture-calendar@example.invalid",
   },
 };
-const sources = [fastmail, calendar];
+const gmail = {
+  variable: "OVERSEER_GOOGLE_GMAIL_READ_CONFIG",
+  file: "gmail.json",
+  tool: gmailLabelReadToolName,
+  disclosure: "selected Gmail label",
+  config: {
+    clientId: "fixture-client.apps.googleusercontent.com",
+    clientSecret: "fixture-daemon-gmail-secret",
+    refreshToken: "1//fixture-daemon-gmail-refresh",
+    labelId: "Label_fixture",
+  },
+};
+const sources = [fastmail, calendar, gmail];
 const secrets = [
   fastmail.config.token,
   fastmail.config.mailboxId,
   calendar.config.clientSecret,
   calendar.config.refreshToken,
   calendar.config.calendarId,
+  gmail.config.clientSecret,
+  gmail.config.refreshToken,
 ];
 
 type ModelRequest = { tools?: { name: string }[]; input: { tools?: { name: string }[] }[] };
@@ -88,17 +103,16 @@ async function readUntil(stdout: ReadableStream<Uint8Array>, line: string) {
   return { output, found: true, rest };
 }
 
-test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar"] as const)(
+test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar", "unsafe Gmail"] as const)(
   "a fresh daemon with %s personal read startup",
   async (configuration) => {
     const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
     const credentials = await fixtureCredentials();
-    const unsafeSource =
-      configuration === "unsafe Fastmail"
-        ? fastmail
-        : configuration === "unsafe Calendar"
-          ? calendar
-          : undefined;
+    const unsafeSource = {
+      "unsafe Fastmail": fastmail,
+      "unsafe Calendar": calendar,
+      "unsafe Gmail": gmail,
+    }[configuration as string];
     for (const source of sources) {
       const path = join(home, source.file);
       await writeFile(path, JSON.stringify(source.config), { mode: 0o600 });
