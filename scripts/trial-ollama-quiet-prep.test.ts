@@ -157,12 +157,17 @@ for (const [label, end] of [
 ] as const)
   test(`a leg waiting on its credential ends at ${label}, and the child sends nothing after`, async () => {
     const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE)]);
-    const discarded = Promise.withResolvers<void>();
+    // The first child is discarded once when its leg ends and again when its own run settles.
+    const settled = Promise.withResolvers<void>();
     const discard = h.manager.discard.bind(h.manager);
-    spyOn(h.manager, "discard").mockImplementation(async (operator) => {
+    let first: unknown;
+    let discards = 0;
+    const spy = spyOn(h.manager, "discard").mockImplementation(async (operator) => {
+      first ??= operator;
       await discard(operator);
-      discarded.resolve();
+      if (operator === first && ++discards === 2) settled.resolve();
     });
+    cleanups.push(() => spy.mockRestore());
     const hold = holdCredentialRead(OLLAMA_CLOUD_PROVIDER, 1);
     cleanups.push(() => hold.restore());
     const controller = new AbortController();
@@ -174,9 +179,12 @@ for (const [label, end] of [
     });
     expect(legs[0]).toEqual({ model: "glm-5.3", outcome: end });
     // The first leg ended while its credential read was still held.
+    await hold.reached;
+    const glm = () => h.fixture.requests.filter((request) => request.model === "glm-5.3");
+    expect(glm()).toHaveLength(0);
     hold.release();
-    await discarded.promise;
-    expect(h.fixture.requests.map((request) => request.model)).not.toContain("glm-5.3");
+    await settled.promise;
+    expect(glm()).toHaveLength(0);
   });
 
 test("the order is fixed when the trial starts", async () => {

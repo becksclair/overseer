@@ -81,10 +81,10 @@ async function timeLeg(
   const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
   // The child can wait on a credential read that `signal` does not reach; the leg ends at the
   // signal regardless, and the child, refused at admission, settles on its own.
+  const start = now();
   const ended = Promise.withResolvers<"ended">();
   const end = () => ended.resolve("ended");
   signal.addEventListener("abort", end, { once: true });
-  const start = now();
   let result: Awaited<ReturnType<typeof runQuietPrepChild>> | "ended";
   try {
     const child = runQuietPrepChild({
