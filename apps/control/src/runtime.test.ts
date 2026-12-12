@@ -60,10 +60,11 @@ import {
 import { type QuietPrepClaims, QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import {
   parseSubagentsConfig,
-  quietPrepCandidates,
+  adaptiveCandidates,
   type ResolvedTandem,
+  type TandemSelection,
 } from "./subagents-config.ts";
-import { TaskEffortChoices, type TaskEffortSelection } from "./task-effort-choice.ts";
+import { TaskEffortChoices } from "./task-effort-choice.ts";
 import {
   ANTHROPIC_PROVIDER,
   anthropicAmbientSettings,
@@ -12878,7 +12879,7 @@ async function quietPrepCall(
         brain: recordingBrain,
         model: QUIET_MODEL,
         adaptive: {
-          selection: quietPrepCandidates(
+          selection: adaptiveCandidates(
             {
               tandems: {
                 "quiet-fast": {
@@ -12930,20 +12931,22 @@ async function quietPrepCall(
           : { brain, model: QUIET_MODEL };
   // Composed as main.ts does from the file; it replaces the scripted route above.
   const { decisions } = options;
-  const configured = decisions && parseSubagentsConfig(decisions.config, await brain.catalog());
-  const quietPrep = configured
-    ? {
-        brain: recordingBrain,
-        model: configured.quietPrep.model,
-        ...(configured.quietPrep.adaptive && {
-          adaptive: {
-            selection: configured.quietPrep.adaptive,
-            pick: createTandemPicker({ apiKey: "fixture-key", fetch: decisions.fetch }),
-            ...(decisions.pickTimeoutMs !== undefined && { timeoutMs: decisions.pickTimeoutMs }),
-          },
-        }),
-      }
-    : scripted;
+  const configured =
+    decisions && parseSubagentsConfig(decisions.config, await brain.catalog()).quietPrep;
+  const quietPrep =
+    decisions && configured
+      ? {
+          brain: recordingBrain,
+          model: configured.model,
+          ...(configured.adaptive && {
+            adaptive: {
+              selection: configured.adaptive,
+              pick: createTandemPicker({ apiKey: "fixture-key", fetch: decisions.fetch }),
+              ...(decisions.pickTimeoutMs !== undefined && { timeoutMs: decisions.pickTimeoutMs }),
+            },
+          }),
+        }
+      : scripted;
   const runtime = await createOperatorRuntime({
     operators: manager,
     openAiRealtime,
@@ -13941,7 +13944,7 @@ describe("a typed task's effort choice", () => {
   // Sessions start the brain at low effort, so the static tandem matches an untouched setting.
   // As the subagents file resolves it: the static tandem is one of the candidates.
   const STEADY = brainTandem("steady", "low");
-  const SELECTION: TaskEffortSelection = {
+  const SELECTION: TandemSelection = {
     static: STEADY,
     candidates: [STEADY, brainTandem("careful", "medium"), brainTandem("deep", "high")],
   };
@@ -13953,7 +13956,7 @@ describe("a typed task's effort choice", () => {
       pick?: TandemPicker;
       probe?: (signal: AbortSignal) => Promise<void>;
       principal?: "admin" | "device";
-      selection?: TaskEffortSelection | null;
+      selection?: TandemSelection | null;
       timeoutMs?: number;
       fixture?: ReturnType<typeof startCodexSseFixture>;
     } = {},
@@ -13991,7 +13994,8 @@ describe("a typed task's effort choice", () => {
           selection,
           probe: async (signal) => {
             calls.probes++;
-            await (options.probe ?? (() => brain.manager.probe()))(signal);
+            if (options.probe) await options.probe(signal);
+            else await brain.manager.probe(signal);
           },
           pick: (request) => {
             calls.picks.push(request);

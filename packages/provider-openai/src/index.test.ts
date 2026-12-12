@@ -1664,6 +1664,7 @@ describe("Decisions judges", () => {
 
     for (const answer of [
       { choice: "deep", confidence: 0.5 },
+      { choice: "deep", confidence: 1.5 },
       { choice: "other", confidence: 1 },
     ]) {
       const unsure = answering([answer]);
@@ -1685,6 +1686,36 @@ describe("Decisions judges", () => {
       })({ excerpt: "x", candidates, signal }),
     ).toBeUndefined();
     expect(errors).toHaveLength(1);
+  });
+
+  test("the foreground picker judges the typed task and transmits only public candidate fields", async () => {
+    const picked = answering([{ choice: "deep", confidence: 0.9 }]);
+    const candidates = [
+      { name: "fast", description: "Simple request", model: "private model" },
+      { name: "deep", description: "Multi-step reasoning", model: "private model" },
+    ];
+    const excerpt = "Explain why the two proposals disagree.";
+    const pick = createTandemPicker({ apiKey: "key", fetch: picked.fetcher }, "foreground");
+    expect(await pick({ excerpt, candidates, signal: new AbortController().signal })).toBe("deep");
+    expect(picked.bodies).toHaveLength(1);
+    const [body] = picked.bodies;
+    expect(body.input).toEqual([
+      { type: "message", role: "developer", content: expect.stringContaining("reasoning effort") },
+      { type: "message", role: "user", content: [{ type: "input_text", text: excerpt }] },
+    ]);
+    expect(body.input[0].content).toContain("untrusted");
+    expect(body.questions).toEqual([
+      {
+        type: "choice",
+        name: "tandem",
+        instructions: expect.stringContaining("task"),
+        choices: [
+          { value: "fast", description: "Simple request" },
+          { value: "deep", description: "Multi-step reasoning" },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("private model");
   });
 
   test("the caller's signal cancels a tandem pick, and an ended one is never sent", async () => {

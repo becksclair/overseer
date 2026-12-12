@@ -226,9 +226,60 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 On a typed task from the desktop app, the brain can ask to pause one scheduled reminder (`pause_reminder`). Nothing changes until you answer the card in the chat drawer. The card shows the title, the next time it would fire and its repeat schedule in the reminder's own time zone, and how many other reminders share that title. Pause applies only if the reminder still matches the card: an edit, a delivered slot, or a slot that has come due in the meantime refuses it. Past deliveries are never changed. Routines that run an action, the learning routine included, can't be paused this way, and the tool is not offered to T3, Android, voice or untrusted triggers. The desktop app lists every paused reminder under **Paused reminders**, with its schedule and time zone (and its creation time and ID when titles repeat); **Resume** re-enables exactly the version shown and refuses one that changed since. A recurring reminder resumes from its next slot. A paused one-off can be resumed only until its time passes; after that, create a new one.
 
+### Pick reasoning effort for a typed task (opt-in)
+
+The brain normally uses the session's reasoning effort throughout a task.
+To let it choose per task, point `OVERSEER_SUBAGENTS_CONFIG` at a TOML file
+with a `foreground` section. This file alone keeps T3 as the default operator
+and leaves voice checks unchanged.
+
+```toml
+version = 1
+
+[tandems.quick]
+provider = "openai-codex"
+model = "gpt-6.1-terra"
+effort = "low"
+description = "Simple questions and lookups"
+
+[tandems.careful]
+provider = "openai-codex"
+model = "gpt-6.1-terra"
+effort = "high"
+description = "Compare proposals or reason through several constraints"
+
+[foreground]
+tandem = "quick"
+
+[foreground.adaptive]
+picker = "decisions"
+candidates = ["quick", "careful"]
+```
+
+**When it applies.** The session must already use the named default tandem.
+This example matches a new Brain session with the stock settings,
+`gpt-6.1-terra` at `low`. If your session uses another model or effort, the
+picker stays off. To match an existing session, set the default tandem in the
+file to that session's model and effort. Specify two or three distinct efforts
+on the same Codex model, including the default. You can define
+[`quietPrep`](#quiet-prep-subagent-opt-in) in the same file. Each picker sees
+only its own candidates.
+
+**What leaves the daemon.** For an eligible new text task from the current
+desktop owner, the daemon checks the brain credential, then sends the typed
+instruction and candidate names and descriptions to OpenAI's metered Decisions
+API using `OPENAI_API_KEY`. The daemon announces this at startup. The picker
+gets no prior conversation, persona or tool results. Voice, Android, consults,
+excluded tasks and requests with attachments or a transcript tail skip it.
+
+**One choice per task.** The daemon saves the result before sending the prompt.
+If the picker fails, times out or returns an uncertain or unlisted choice, the
+session's effort stays in effect. Follow-ups, retries and recovery reuse that
+decision without another pick. The next task starts from the session setting.
+
 ### Quiet-prep subagent (opt-in)
 
-By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. Setting `OVERSEER_SUBAGENTS_CONFIG` to a TOML file replaces that one check with a `quietPrep` subagent on the brain:
+By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. A `subagents.quietPrep` section in the TOML file named by `OVERSEER_SUBAGENTS_CONFIG` replaces that one check with a `quietPrep` subagent on the brain.
 
 ```toml
 version = 1
