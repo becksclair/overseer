@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
@@ -99,10 +99,12 @@ test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar"] as const
         : configuration === "unsafe Calendar"
           ? calendar
           : undefined;
-    for (const source of sources)
-      await writeFile(join(home, source.file), JSON.stringify(source.config), {
-        mode: source === unsafeSource ? 0o644 : 0o600,
-      });
+    for (const source of sources) {
+      const path = join(home, source.file);
+      await writeFile(path, JSON.stringify(source.config), { mode: 0o600 });
+      // Explicit, so the process umask cannot turn the unsafe fixture into a private one.
+      await chmod(path, source === unsafeSource ? 0o644 : 0o600);
+    }
     const requests: ModelRequest[] = [];
     const model = Bun.serve({
       hostname: "127.0.0.1",
