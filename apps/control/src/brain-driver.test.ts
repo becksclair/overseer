@@ -23,6 +23,7 @@ import { command, startHindsightStub, task } from "./brain-driver-fixture.ts";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
@@ -1099,6 +1100,175 @@ describe("brain driver", () => {
       }
     }
   });
+
+  test.each(["admin", "device", "absent"] as const)(
+    "selected Contacts names through TaskSteer and Pi (%s)",
+    async (scenario) => {
+      const deviceId = crypto.randomUUID();
+      const owner = scenario === "device" ? "android" : "desktop";
+      const { fixture, openLedger, start } = await daemonParts(() =>
+        owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
+      );
+      const sessionId = "contacts";
+      const ownerId = owner === "android" ? `android:${deviceId}` : "fixture-owner";
+      const scope = {
+        sessionId,
+        ownerId,
+        taskId: "task-read",
+        dispatchId: "read",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        connectionEpoch: 1,
+      };
+      const name = googleContactsReadToolName;
+      const group = "contactGroups/fixtureGroup";
+      const email = "contact-fixture@example.invalid";
+      let tokens = 0;
+      const requests: string[] = [];
+      const adapter = googleContactsRead(
+        { groupResourceName: group },
+        {
+          async accessToken() {
+            tokens++;
+            return "contacts-fixture-token";
+          },
+          async fetch(url) {
+            requests.push(url);
+            if (url.includes("people:batchGet"))
+              return Response.json({
+                responses: [
+                  {
+                    requestedResourceName: "people/c1",
+                    person: {
+                      names: [
+                        { metadata: { source: { type: "CONTACT" } }, displayName: "Ada Fixture" },
+                      ],
+                      emailAddresses: [{ value: email }],
+                      phoneNumbers: [{ value: "+1 555 0100" }],
+                    },
+                  },
+                  {
+                    requestedResourceName: "people/c2",
+                    person: {
+                      names: [
+                        { metadata: { source: { type: "CONTACT" } }, displayName: "Grace Fixture" },
+                      ],
+                    },
+                  },
+                  {
+                    requestedResourceName: "people/c3",
+                    person: {
+                      names: [
+                        { metadata: { source: { type: "PROFILE" } }, displayName: "Adam Profile" },
+                      ],
+                    },
+                  },
+                ],
+              });
+            return Response.json({
+              resourceName: group,
+              groupType: "USER_CONTACT_GROUP",
+              memberCount: 3,
+              memberResourceNames: ["people/c1", "people/c2", "people/c3"],
+            });
+          },
+        },
+      );
+      const read = {
+        bind: (_expected: typeof scope, isAuthorized: () => boolean) =>
+          adapter.bind("Ada", isAuthorized),
+      };
+      const ledger = openLedger("brain");
+      if (owner === "android") enrollPhone(ledger, deviceId);
+      const { portableRead, invocations } = collidingPortable(name);
+      const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
+        portableRead,
+        googleContactsRead: scenario === "absent" ? undefined : read,
+      });
+      const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
+      const expected = { matches: [{ displayName: "Ada Fixture" }], incomplete: false };
+      try {
+        if (scenario === "admin") {
+          const readonly = runtime.bindOperatorTools(
+            scope,
+            "read-only",
+            Promise.resolve(true),
+            () => true,
+          )!;
+          expect(readonly.tools.map((tool) => tool.name)).not.toContain(name);
+          expect(await readonly.invoke(name, {}, { toolCallId: "read-only" })).not.toMatchObject({
+            kind: "untrusted",
+          });
+          expect([tokens, requests.length]).toEqual([0, 0]);
+        }
+        const instruction = `call:${name} {}`;
+        control.send({
+          ...task(sessionId, control.epoch, scope.dispatchId, instruction),
+          source: owner,
+        });
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
+        const sent = scenario === "admin";
+        expect(offered).toEqual(sent ? [name] : []);
+        expect(tokens).toBe(sent ? 1 : 0);
+        expect(requests).toHaveLength(sent ? 2 : 0);
+        if (sent) {
+          expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+          const fence = /untrusted_data_[0-9a-f]{32}/.exec(
+            fixture.requests[0]!.instructions.join("\n"),
+          )?.[0];
+          expect(fence).toBeDefined();
+          // Only the matching contact's display name crosses; email, phone and profile names do not.
+          expect(fixture.requests[1]!.toolOutputs).toEqual([
+            `<${fence} source="google-contacts">${JSON.stringify(expected)}</${fence}>`,
+          ]);
+          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+        }
+        expect(JSON.stringify(fixture.requests)).not.toContain(email);
+        expect(JSON.stringify(fixture.requests)).not.toContain("Adam Profile");
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toContain("Ada Fixture");
+        expect(invocations()).toBe(0);
+        expect(t3.created).toEqual([]);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+        await runtime.close();
+        ledger.close();
+      }
+
+      // The connector is gone on restart, but its result stays in this generation's chat, so
+      // later answers that repeat it stay out of automatic memory capture.
+      if (scenario !== "admin") return;
+      const prior = fixture.requests[1]!.toolOutputs[0]!;
+      for (const turn of [1, 2]) {
+        const reopened = openLedger("brain");
+        const next = await start(reopened);
+        const resumed = await connect(next.runtime.port!, sessionId);
+        try {
+          fixture.answer(() => "Ada Fixture");
+          resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the contact"));
+          await until(() => outcomes(reopened, sessionId).length === turn + 1);
+          expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
+          const request = fixture.requests.at(-1)!;
+          expect(request.tools).not.toContain(name);
+          expect(request.toolOutputs).toContain(prior);
+          expect(captured(reopened, sessionId)).not.toContainEqual(
+            expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
+          );
+          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
+            Array(turn + 1).fill("user"),
+          );
+          expect([tokens, requests.length]).toEqual([1, 2]);
+          expect(next.t3.created).toEqual([]);
+          expect(next.t3.actions).toEqual([]);
+        } finally {
+          resumed.close();
+          await next.runtime.close();
+          reopened.close();
+        }
+      }
+    },
+  );
 
   test("an Obsidian note reaches the brain as fenced untrusted text, its inert marker escaped", async () => {
     const authorization = "Bearer synthetic-obsidian-fixture";
