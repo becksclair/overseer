@@ -1,5 +1,9 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "@overseer/t3-operator";
 import {
@@ -9,6 +13,7 @@ import {
   openHistory,
   writeLearnedSkill,
 } from "./history.ts";
+import { Ledger } from "../ledger.ts";
 import { readSkill, sha256, writeSkill } from "./skill.ts";
 import { cleanup, databases, fixture, learnedSkill, project, recordStep } from "./test-fixture.ts";
 
@@ -589,3 +594,776 @@ test("recovery never acknowledges a write that is waiting, refused or never publ
   expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
   expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
 });
+
+const sourceChanges = {
+  reset: (ledger: Database) =>
+    ledger.exec("UPDATE operator_thread_bindings SET status = 'superseded'"),
+  deletion: (ledger: Database) =>
+    ledger.exec("INSERT INTO deletion_operation_sessions VALUES ('session')"),
+  acknowledged: (_: Database, db: Database, ref: string) => markReviewed(db, ref),
+};
+
+test.each([
+  ["creating", "before", "eligible"],
+  ["replacing", "before", "eligible"],
+  ["creating", "before", "reset"],
+  ["replacing", "before", "reset"],
+  ["creating", "after", "reset"],
+  ["replacing", "after", "reset"],
+])(
+  "recovery of a run that died %s a skill %s publishing, with its source %s, acknowledges nothing",
+  async (mode, crashed, source) => {
+    const { db, add, ledger } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    const before =
+      mode === "replacing"
+        ? await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")
+        : null;
+    // The run recorded its intent, then died either before or after publishing it.
+    const content = learnedSkill("Retry twice.");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256(content),
+    );
+    const after =
+      crashed === "after"
+        ? await writeSkill(workspace, "retry-playback", content, before?.sha256 ?? "absent")
+        : before;
+    if (source === "reset") sourceChanges.reset(ledger);
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(
+      source === "eligible" ? ref : undefined,
+    );
+    expect((await readSkill(workspace, "retry-playback")).sha256).toBe(after?.sha256 ?? null);
+    expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
+  },
+);
+
+test.each(
+  Object.keys(sourceChanges).flatMap((change) => [
+    [change, "creating"],
+    [change, "replacing"],
+  ]) as [keyof typeof sourceChanges, string][],
+)("a skill write %s while it waited for the lock is refused when %s", async (change, mode) => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const before =
+    mode === "replacing"
+      ? await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")
+      : null;
+  mkdirSync(join(workspace, ".overseer-learning"), { recursive: true });
+  const holder = new Database(join(workspace, ".overseer-learning/skill-writes.sqlite"));
+  databases.push(holder);
+  holder.exec("BEGIN IMMEDIATE");
+  const writing = writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    learnedSkill("Retry twice."),
+    before?.sha256 ?? "absent",
+  );
+  await Bun.sleep(50);
+  sourceChanges[change](ledger, db, ref);
+  holder.exec("ROLLBACK");
+  await expect(writing).rejects.toMatchObject({
+    code: "conflict",
+    message: "The completed operator task is no longer eligible",
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(before?.sha256 ?? null);
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({
+    n: change === "acknowledged" ? 1 : 0,
+  });
+});
+
+test("a skill write rechecks its source in the snapshot that publishes it", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  // A peer acknowledges the record in the same commit as this write's intent, so only the
+  // check made while publishing can see it.
+  db.exec(`CREATE TEMP TRIGGER peer AFTER INSERT ON main.skill_writes
+    BEGIN INSERT INTO main.reviewed VALUES (NEW.source_ref); END`);
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({
+    code: "conflict",
+    message: "The completed operator task is no longer eligible",
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBeNull();
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+});
+
+test("a skill published before its source was reset stays published and is never acknowledged", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  // The reset commits once the write is published, before it is acknowledged.
+  const reset = () =>
+    queueMicrotask(() => ledger.exec("UPDATE operator_thread_bindings SET status = 'superseded'"));
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent", reset),
+  ).rejects.toMatchObject({
+    name: "SkillPublishedUnacknowledged",
+    written: { name: "retry-playback", sha256: sha256(content) },
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(sha256(content));
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
+});
+
+test("a skill write never replaces an earlier run's unsettled write for the same record", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  // A run died after publishing, before its acknowledgement.
+  const earlier = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    earlier.sha256,
+  );
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry twice."),
+      earlier.sha256,
+    ),
+  ).rejects.toMatchObject({ code: "busy" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(earlier.sha256);
+  expect(db.query("SELECT sha256 FROM skill_writes").all()).toEqual([{ sha256: earlier.sha256 }]);
+  // Recovery then settles the earlier run's write.
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 1 });
+});
+
+test("the production ledger keeps the review's snapshot from letting another process reset", () => {
+  // Skill publication relies on this: in rollback-journal mode a read transaction holds off a
+  // writer in another process, which waits instead of committing.
+  const directory = project();
+  const file = join(directory, "ledger.sqlite");
+  const ledger = new Ledger(file);
+  try {
+    expect(ledger.database.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
+    const review = openHistory(file, join(directory, "reviewed.sqlite"));
+    databases.push(review);
+    const reset = () =>
+      Bun.spawnSync([
+        process.execPath,
+        "-e",
+        `const { Database } = require("bun:sqlite");
+        const writer = new Database(${JSON.stringify(file)});
+        writer.exec("PRAGMA busy_timeout = 0");
+        try { writer.exec("UPDATE operator_thread_bindings SET status = 'superseded'"); console.log("committed"); }
+        catch (error) { console.log(error.code); }`,
+      ])
+        .stdout.toString()
+        .trim();
+    review.exec("BEGIN");
+    review.query("SELECT COUNT(*) FROM tasks").get();
+    expect(reset()).toBe("SQLITE_BUSY");
+    review.exec("COMMIT");
+    expect(reset()).toBe("committed");
+  } finally {
+    ledger.close();
+  }
+});
+
+const skillFile = (workspace: string) => join(workspace, ".agents/skills/retry-playback/SKILL.md");
+const intents = (db: Database) => db.query("SELECT sha256 FROM skill_writes").all();
+const receipts = (db: Database) => db.query("SELECT COUNT(*) AS n FROM reviewed").get();
+const otherSkill = (step: string) =>
+  learnedSkill(step).replace("name: retry-playback", "name: other-skill");
+
+test("a refused write withdraws its intent before it releases the write lock", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  let whileLocked: unknown;
+  // A foreground agent creates the same bytes once the write is validated. The refusal's first
+  // await is still under the lock.
+  const foreground = () => {
+    writeFileSync(skillFile(workspace), content);
+    queueMicrotask(() => (whileLocked = intents(db)));
+  };
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent", foreground),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect(whileLocked).toEqual([]);
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test.each([
+  ["withdrawn", "present"],
+  ["withdrawn", "absent"],
+  ["replaced", "present"],
+  ["replaced", "absent"],
+  ["redigested", "present"],
+  ["redigested", "absent"],
+])(
+  "recovery leaves an intent %s after it was listed to its own writer, with the old skill %s",
+  async (change, old) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    // The listed write is published when its skill is present, so a stale listing would
+    // acknowledge it; otherwise a stale listing would delete whatever intent is there.
+    const listed =
+      old === "present"
+        ? (await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")).sha256
+        : sha256(learnedSkill("Retry."));
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      listed,
+    );
+    const recovering = nextEvidence(db, "local");
+    // Replaced by the same record writing another skill, or the same skill with other bytes.
+    const [skill, replacement] =
+      change === "replaced"
+        ? ["other-skill", sha256(otherSkill("Other."))]
+        : ["retry-playback", sha256(learnedSkill("Retry twice."))];
+    db.transaction(() => {
+      db.exec("DELETE FROM skill_writes");
+      if (change !== "withdrawn")
+        db.query("INSERT INTO skill_writes VALUES (?, ?, ?, ?)").run(
+          ref,
+          workspace,
+          skill,
+          replacement,
+        );
+    })();
+    expect((await recovering)?.sourceRef).toBe(ref);
+    expect(receipts(db)).toEqual({ n: 0 });
+    expect(intents(db)).toEqual(change === "withdrawn" ? [] : [{ sha256: replacement }]);
+    // The next recovery settles the replacement on its own merits: it was never written.
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
+
+test.each(["before", "after"])(
+  "a write for another record waits for an unsettled write of the same skill that died %s publishing",
+  async (crashed) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const [a, b] = [add(9), add(10)];
+    const content = learnedSkill("Retry.");
+    // A recorded its intent, then died before or after publishing it.
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      a,
+      workspace,
+      sha256(content),
+    );
+    const current =
+      crashed === "after"
+        ? (await writeSkill(workspace, "retry-playback", content, "absent")).sha256
+        : "absent";
+    // B proposes a change to the skill as it currently stands, through another spelling of the
+    // same workspace: identical bytes before A published, different bytes after.
+    const proposed = crashed === "after" ? learnedSkill("Retry twice.") : content;
+    const write = () =>
+      writeLearnedSkill(db, `${workspace}/.`, b, "retry-playback", proposed, current);
+    await expect(write()).rejects.toMatchObject({ code: "busy" });
+    expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+    expect((await readSkill(workspace, "retry-playback")).sha256).toBe(
+      current === "absent" ? null : current,
+    );
+    // Recovery settles A on its own merits, acknowledging it only if A's write was published.
+    await nextEvidence(db, "local");
+    expect(db.query("SELECT source_ref AS ref FROM reviewed").all()).toEqual(
+      crashed === "after" ? [{ ref: a }] : [],
+    );
+    expect(intents(db)).toEqual([]);
+    // Then B's write goes ahead.
+    expect((await write()).sha256).toBe(sha256(proposed));
+    expect(db.query("SELECT source_ref AS ref FROM reviewed ORDER BY ref").all()).toEqual(
+      (crashed === "after" ? [a, b] : [b]).toSorted().map((ref) => ({ ref })),
+    );
+  },
+);
+
+test("an unsettled write of one skill does not hold up a write of another", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const [a, b] = [add(9), add(10)];
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    a,
+    workspace,
+    sha256(learnedSkill("Retry.")),
+  );
+  const content = otherSkill("Other.");
+  expect((await writeLearnedSkill(db, workspace, b, "other-skill", content, "absent")).sha256).toBe(
+    sha256(content),
+  );
+  expect(intents(db)).toEqual([{ sha256: sha256(learnedSkill("Retry.")) }]);
+});
+
+// Type-level: an async callback could await while it holds the review snapshot. Never called.
+const asyncCallbacks = (workspace: string) => [
+  // @ts-expect-error -- publish must place the file synchronously.
+  writeSkill(workspace, "x", "", "absent", { publish: async (place) => place() }),
+  // @ts-expect-error -- onValidated must finish synchronously.
+  writeSkill(workspace, "x", "", "absent", { onValidated: async () => {} }),
+];
+
+test("skill publication accepts only synchronous callbacks", () => {
+  expect(asyncCallbacks).toBeFunction();
+});
+
+test("a write that fails after publishing keeps its intent for recovery and is not a refusal", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  // A foreground agent edits the skill once it is published, before it is read back or
+  // acknowledged.
+  const edit = () =>
+    queueMicrotask(() => writeFileSync(skillFile(workspace), learnedSkill("Edited.")));
+  const error = await writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    content,
+    "absent",
+    edit,
+  ).catch((caught: unknown) => caught);
+  expect(error).toMatchObject({
+    name: "SkillPublishedUnacknowledged",
+    written: { name: "retry-playback", sha256: sha256(content) },
+  });
+  expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+  // The skill no longer holds the write, so recovery withdraws it and the record stays pending.
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("a replacement rechecks the skill just before it is published", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const before = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  const patched = learnedSkill("Patched by hand.");
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry twice."),
+      before.sha256,
+      () => writeFileSync(skillFile(workspace), patched),
+    ),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(sha256(patched));
+  expect(intents(db)).toEqual([]);
+});
+
+test("a skill write refuses malformed Unicode and an already ineligible record", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry \ud800."),
+      "absent",
+    ),
+  ).rejects.toMatchObject({ code: "invalid" });
+  sourceChanges.reset(ledger);
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBeNull();
+  expect(intents(db)).toEqual([]);
+});
+
+test("recovery keeps an intent it cannot settle and stops the review until it can", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    written.sha256,
+  );
+  db.exec("PRAGMA busy_timeout = 0");
+  ledger.exec("BEGIN EXCLUSIVE");
+  try {
+    await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code: "SQLITE_BUSY" });
+  } finally {
+    ledger.exec("ROLLBACK");
+  }
+  expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+  // Once the ledger is free, the published write is acknowledged.
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+test("recovery withdraws an intent whose workspace no longer exists", async () => {
+  const { db, add } = fixture();
+  const ref = add(9);
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    join(project(), "removed"),
+    sha256(learnedSkill("Retry.")),
+  );
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("a write whose acknowledgement cannot reach the ledger still reports its published skill", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  db.exec("PRAGMA busy_timeout = 0");
+  // Another connection locks the ledger once the skill is published.
+  const lock = () => queueMicrotask(() => ledger.exec("BEGIN EXCLUSIVE"));
+  try {
+    const error = await writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      content,
+      "absent",
+      lock,
+    ).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      name: "SkillPublishedUnacknowledged",
+      written: { name: "retry-playback", sha256: sha256(content) },
+      cause: { code: "SQLITE_BUSY" },
+    });
+  } finally {
+    if (ledger.inTransaction) ledger.exec("ROLLBACK");
+  }
+  expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+/** Makes the home directory the skill lookup resolves fail, while the workspace stays intact. */
+const homeFails = (code: string) => {
+  const resolve = fs.realpath;
+  return spyOn(fs, "realpath").mockImplementation((async (path: string) => {
+    if (path === homedir()) throw Object.assign(new Error(`${code}: ${path}`), { code });
+    return resolve(path);
+  }) as typeof fs.realpath);
+};
+
+test.each(["ENOENT", "ENOTDIR"])(
+  "recovery keeps an intent when a path other than its workspace fails with %s",
+  async (code) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      written.sha256,
+    );
+    const home = homeFails(code);
+    try {
+      await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code });
+    } finally {
+      home.mockRestore();
+    }
+    expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+    expect(await nextEvidence(db, "local")).toBeNull();
+    expect(receipts(db)).toEqual({ n: 1 });
+  },
+);
+
+test("recovery withdraws an intent for an ineligible record without reading its skill", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const [ref, next] = [add(9), add(10)];
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    written.sha256,
+  );
+  ledger.query("DELETE FROM session_events WHERE event_id = ?").run(ref);
+  // Reading the skill would fail inconclusively, so only checking the record first settles it.
+  const home = homeFails("ENOENT");
+  try {
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(next);
+  } finally {
+    home.mockRestore();
+  }
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery withdraws an intent whose skill path is a file", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    sha256(learnedSkill("Retry.")),
+  );
+  mkdirSync(join(workspace, ".agents/skills"), { recursive: true });
+  writeFileSync(join(workspace, ".agents/skills/retry-playback"), "not a directory");
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery withdraws an intent whose workspace link no longer leads anywhere", async () => {
+  const { db, add } = fixture();
+  const target = project();
+  const link = join(project(), "workspace");
+  symlinkSync(target, link);
+  const ref = add(9);
+  const written = await writeSkill(link, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    link,
+    written.sha256,
+  );
+  renameSync(target, `${target}-moved`);
+  try {
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  } finally {
+    renameSync(`${target}-moved`, target);
+  }
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+/** Ways a published write's workspace or skill path can stop being a directory after the write. */
+const replacedByFile: [string, (paths: { root: string; workspace: string }) => void][] = [
+  [
+    "the workspace is now a file",
+    ({ workspace }) => {
+      renameSync(workspace, `${workspace}-moved`);
+      writeFileSync(workspace, "not a directory");
+    },
+  ],
+  [
+    "a parent of the workspace is now a file",
+    ({ root }) => {
+      renameSync(join(root, "parent"), join(root, "parent-moved"));
+      writeFileSync(join(root, "parent"), "not a directory");
+    },
+  ],
+  [
+    "the workspace link now leads to a file",
+    ({ root }) => {
+      const link = join(root, "link");
+      rmSync(link);
+      writeFileSync(join(root, "file"), "not a directory");
+      symlinkSync(join(root, "file"), link);
+    },
+  ],
+  [
+    ".agents is now a file",
+    ({ workspace }) => {
+      renameSync(join(workspace, ".agents"), join(workspace, ".agents-moved"));
+      writeFileSync(join(workspace, ".agents"), "not a directory");
+    },
+  ],
+  [
+    ".agents/skills is now a file",
+    ({ workspace }) => {
+      const skills = join(workspace, ".agents/skills");
+      renameSync(skills, `${skills}-moved`);
+      writeFileSync(skills, "not a directory");
+    },
+  ],
+];
+
+test.each(replacedByFile)("recovery withdraws an intent when %s", async (name, replace) => {
+  const { db, add } = fixture();
+  const root = project();
+  const workspace = join(root, "parent", "workspace");
+  mkdirSync(workspace, { recursive: true });
+  // The link case records the write through a link to the workspace.
+  const recorded = name.includes("link") ? join(root, "link") : workspace;
+  if (recorded !== workspace) symlinkSync(workspace, recorded);
+  const ref = add(9);
+  const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    recorded,
+    written.sha256,
+  );
+  replace({ root, workspace });
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery keeps an intent whose skill cannot be inspected, and acknowledges it once readable", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    written.sha256,
+  );
+  const skill = join(workspace, ".agents/skills/retry-playback");
+  chmodSync(skill, 0o000);
+  try {
+    await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code: "EACCES" });
+  } finally {
+    chmodSync(skill, 0o700);
+  }
+  expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(receipts(db)).toEqual({ n: 1 });
+});
+
+test.each(["a link", "a link and a parent step"])(
+  "recovery acknowledges a write recorded through %s",
+  async (through) => {
+    const { db, add } = fixture();
+    const root = project();
+    const real = join(root, "parent", "real");
+    mkdirSync(join(real, "child"), { recursive: true });
+    const link = join(root, "link");
+    symlinkSync(join(real, "child"), link);
+    // A link resolves before a parent step, so `${link}/..` names `real`, not the root.
+    const recorded = through === "a link" ? link : `${link}/..`;
+    const ref = add(9);
+    const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      recorded,
+      written.sha256,
+    );
+    expect(await nextEvidence(db, "local")).toBeNull();
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 1 });
+  },
+);
+
+test.each([
+  ["readable", 0o700],
+  ["inaccessible", 0o000],
+])(
+  "recovery withdraws an intent whose skill directory links to another project's %s copy",
+  async (_, mode) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    // The intent is recorded, but the write never published here.
+    const content = learnedSkill("Retry.");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256(content),
+    );
+    const other = project();
+    await writeSkill(other, "retry-playback", content, "absent");
+    const copy = join(other, ".agents/skills/retry-playback");
+    mkdirSync(join(workspace, ".agents/skills"), { recursive: true });
+    symlinkSync(copy, join(workspace, ".agents/skills/retry-playback"));
+    chmodSync(copy, mode);
+    try {
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      chmodSync(copy, 0o700);
+    }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
+
+/** An inaccessible skill outside the project, reached through a link or as the home directory. */
+const sharedSkill = (root: string) => {
+  const skill = join(root, ".agents/skills/retry-playback");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), learnedSkill("Retry."));
+  chmodSync(skill, 0o000);
+  return () => chmodSync(skill, 0o700);
+};
+
+test.each(["a linked skills directory", "the home directory"])(
+  "recovery withdraws an intent whose skill is in %s without reading it",
+  async (where) => {
+    const { db, add } = fixture();
+    const shared = project();
+    const restore = sharedSkill(shared);
+    let home: ReturnType<typeof spyOn> | undefined;
+    try {
+      let workspace = shared;
+      if (where === "the home directory") home = spyOn(os, "homedir").mockReturnValue(shared);
+      else {
+        workspace = project();
+        mkdirSync(join(workspace, ".agents"));
+        symlinkSync(join(shared, ".agents/skills"), join(workspace, ".agents/skills"));
+      }
+      const ref = add(9);
+      db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+        ref,
+        workspace,
+        sha256(learnedSkill("Retry.")),
+      );
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      home?.mockRestore();
+      restore();
+    }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
+
+test.each([
+  [".AGENTS", 0o000],
+  [".agents/SKILLS", 0o000],
+  [".agents/skills/RETRY-PLAYBACK", 0o700],
+  [".agents/skills/RETRY-PLAYBACK", 0o000],
+])(
+  "recovery withdraws an intent whose skill path is now spelled %s (mode %o)",
+  async (renamed, mode) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      written.sha256,
+    );
+    // On a case-insensitive file system the original spelling still finds the renamed directory.
+    renameSync(join(workspace, renamed.toLowerCase()), join(workspace, renamed));
+    // The skill's directory under its new spelling.
+    const original = ".agents/skills/retry-playback";
+    const skill = join(workspace, renamed + original.slice(renamed.length));
+    chmodSync(skill, mode);
+    try {
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      chmodSync(skill, 0o700);
+    }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);

@@ -4,9 +4,13 @@
  * `reconcile` reconciles once.
  * Each line on stdout is one JSON report. With `LEARNING_HOLD_START`, `run` holds the start's answer,
  * and with `LEARNING_HOLD_RUN` the admitted run's first tool call, until the test writes a line to
- * stdin. Test support only; the daemon never imports it.
+ * stdin. With `LEARNING_CRASH_BEFORE_RECEIPT` set to the name of a skill the run creates, the
+ * process dies once that skill is published, before its record is acknowledged. Test support only;
+ * the daemon never imports it.
  */
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Ledger } from "./ledger.ts";
 import { learningParts, type LearningPaths } from "./learning-executor-fixture.ts";
 import type { RoutineExecutor } from "./routine-runs.ts";
@@ -15,12 +19,15 @@ import { currentOwner } from "./routine-transcripts.ts";
 const paths = JSON.parse(process.env.LEARNING_PATHS!) as LearningPaths;
 const mode = process.argv[2];
 
-if (process.env.LEARNING_CRASH_BEFORE_RECEIPT) {
-  // The review state's only transaction is a record's acknowledgement, which a skill write makes
-  // after publishing the skill. Dying there leaves the write without its receipt.
+const crashAfter = process.env.LEARNING_CRASH_BEFORE_RECEIPT;
+if (crashAfter) {
+  // The first review state transaction once the named skill is published is the record's
+  // acknowledgement. Dying there leaves the write without its receipt.
+  const published = join(paths.workspace, ".agents/skills", crashAfter, "SKILL.md");
   const transaction = Database.prototype.transaction;
   Database.prototype.transaction = function (this: Database, ...args) {
-    if (this.filename === paths.state) process.kill(process.pid, "SIGKILL");
+    if (this.filename === paths.state && existsSync(published))
+      process.kill(process.pid, "SIGKILL");
     return transaction.apply(this, args);
   } as typeof transaction;
 }

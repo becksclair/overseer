@@ -1,16 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  link,
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  realpath,
-  rename,
-  rm,
-} from "node:fs/promises";
+import { linkSync, readFileSync, renameSync } from "node:fs";
+import { lstat, mkdir, open, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { operatorSkillsDirectory } from "@overseer/t3-operator";
 
@@ -59,8 +50,10 @@ async function skillDirectory(workspace: string, name: string, write = false) {
 }
 
 async function absentOrRead(path: string) {
+  // ENOTDIR here means some component of the skill's path is not a directory, so no skill file
+  // is at this path.
   const stats = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
   });
   if (!stats) return null;
@@ -137,12 +130,18 @@ export async function writeSkill(
   {
     waitMs = 2_000,
     onValidated,
+    publish = (place) => place(),
   }: {
     waitMs?: number;
-    /** Runs under the lock once the write is certain to be attempted, before it is published. */
-    onValidated?: () => void;
+    /** Runs synchronously under the lock once the new file is written and synced, before it is published. */
+    onValidated?: () => undefined;
+    /** Puts the file in place by calling `place`, synchronously, or throws to refuse. */
+    publish?: (place: () => undefined) => undefined;
   } = {},
 ) {
+  // A lone surrogate would be written as U+FFFD, so the file could never hold this content.
+  if (/\p{Cs}/u.test(content))
+    throw new SkillWriteError("Learned skills must be valid Unicode text", "invalid");
   if (Buffer.byteLength(content) > MAX_BYTES)
     throw new SkillWriteError("Learned skills are limited to 64 KiB", "invalid");
   const fields = frontmatter(content);
@@ -167,7 +166,6 @@ export async function writeSkill(
           `${name} is not a learned skill; leave it to its owner`,
           "protected",
         );
-      onValidated?.();
       const file = await open(temporary, "wx", 0o600);
       try {
         await file.writeFile(content);
@@ -175,13 +173,28 @@ export async function writeSkill(
       } finally {
         await file.close();
       }
-      // A foreground agent creates skills without this lock; creating never replaces its file.
-      if (current === null)
-        await link(temporary, target).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") throw error;
+      // Nothing awaits from here until the file is in place.
+      onValidated?.();
+      publish(() => {
+        // A foreground agent edits skills without this lock. Replacing rechecks the file at the
+        // last moment, which narrows that race; creating never replaces its file.
+        if (current !== null) {
+          let now: string | null = null;
+          try {
+            now = readFileSync(target, "utf8");
+          } catch {}
+          if (now === null || sha256(now) !== expected)
+            throw new SkillWriteError(`${name} changed since it was read`, "conflict");
+          renameSync(temporary, target);
+          return;
+        }
+        try {
+          linkSync(temporary, target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           throw new SkillWriteError(`${name} changed since it was read`, "conflict");
-        });
-      else await rename(temporary, target);
+        }
+      });
       const written = await readFile(target, "utf8");
       if (written !== content)
         throw new SkillWriteError(`${name} changed while it was written`, "conflict");

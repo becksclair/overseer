@@ -1,4 +1,7 @@
 import { Database, constants } from "bun:sqlite";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
@@ -341,9 +344,38 @@ export async function acknowledge(
   })();
 }
 
+/** A learned skill that was published, but whose record was not acknowledged. */
+export class SkillPublishedUnacknowledged extends Error {
+  override name = "SkillPublishedUnacknowledged";
+  constructor(
+    readonly written: { name: string; sha256: string },
+    options?: ErrorOptions,
+  ) {
+    super(
+      `${written.name} was written, but its completed operator task was not acknowledged`,
+      options,
+    );
+  }
+}
+
+/** One write's own intent, so settling it never touches another write's. */
+const exactIntent = "source_ref = ? AND workspace = ? AND skill = ? AND sha256 = ?";
+
+const ineligible = () =>
+  new SkillWriteError("The completed operator task is no longer eligible", "conflict");
+
+/** Still a completed eligible task, not yet reviewed, and not being deleted. */
+const unreviewed = (db: Database, sourceRef: string) =>
+  db
+    .query(`SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'
+      AND sourceRef NOT IN (SELECT source_ref FROM reviewed)`)
+    .get(sourceRef) !== null;
+
 /**
  * Save a learned skill for a record and acknowledge it. The intent is recorded first, so a run
  * that dies after the write is acknowledged by the next run if the skill still holds that write.
+ * The record is checked again in the read snapshot that publishes the skill, so a reset, deletion
+ * or other acknowledgement that commits while the write waits leaves the skill untouched.
  */
 export async function writeLearnedSkill(
   db: Database,
@@ -355,35 +387,95 @@ export async function writeLearnedSkill(
   /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
   beforeWrite?: () => void,
 ) {
-  if (
-    !db
-      .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
-      .get(sourceRef)
-  )
-    throw new Error("The completed operator task is no longer eligible");
+  if (!unreviewed(db, sourceRef)) throw ineligible();
   if (expected === sha256(content))
     throw new SkillWriteError(`${name} already holds this content; skip instead`, "invalid");
-  // The intent is recorded under the write lock only once the write passed its checks, so a
-  // refused or still-waiting write never leaves an intent that recovery could acknowledge.
-  let recorded = false;
+  const intent = [sourceRef, workspace, name, sha256(content)] as const;
+  let placed = false;
   const written = await writeSkill(workspace, name, content, expected, {
+    // The intent is recorded under the write lock only once the write passed its checks, so a
+    // refused or still-waiting write never leaves an intent that recovery could acknowledge.
     onValidated: () => {
       beforeWrite?.();
-      db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
-        sourceRef,
-        workspace,
-        name,
-        sha256(content),
-      );
-      recorded = true;
+      // An earlier run's write, for this record or for any skill of this name, is settled by
+      // recovery, never replaced. Matching the name alone also covers another spelling of the
+      // same workspace.
+      const recorded = db
+        .query(`INSERT INTO skill_writes SELECT ?, ?, ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM skill_writes WHERE skill = ?)
+          ON CONFLICT (source_ref) DO NOTHING`)
+        .run(...intent, name);
+      if (!recorded.changes)
+        throw new SkillWriteError(
+          "An earlier write for this record or skill has not settled",
+          "busy",
+        );
+    },
+    // The ledger is in rollback-journal mode, so this read snapshot keeps another process's reset
+    // or deletion from committing until the skill is in place.
+    publish: (place) => {
+      try {
+        db.transaction(() => {
+          if (!unreviewed(db, sourceRef)) throw ineligible();
+          place();
+          placed = true;
+        })();
+      } catch (error) {
+        // A refusal withdraws this write's own intent while it still holds the lock, so recovery
+        // never sees it; an earlier run's published write stays recoverable.
+        if (!placed) db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+        throw error;
+      }
     },
   }).catch((error: unknown) => {
-    // Only this write's own intent: an earlier run's published write stays recoverable.
-    if (recorded) db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+    // Once placed, the skill is published: its intent stays for recovery to settle.
+    if (placed)
+      throw new SkillPublishedUnacknowledged({ name, sha256: intent[3] }, { cause: error });
     throw error;
   });
-  await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
+  try {
+    await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
+  } catch (error) {
+    // The published skill stays. While its record remains, or if that cannot be told, recovery
+    // settles the intent; once the record is gone, this write is never acknowledged.
+    try {
+      if (!db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef))
+        db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    } catch {}
+    throw new SkillPublishedUnacknowledged(written, { cause: error });
+  }
   return written;
+}
+
+/** A path that is missing, or that crosses a file, holds nothing. */
+const absent = (error: NodeJS.ErrnoException) => {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+  throw error;
+};
+
+/**
+ * Whether the workspace may still hold a project-local file for this skill, checked without
+ * creating anything, since reading the skill creates its skills directories. Like
+ * `operatorSkillsDirectory`, it resolves the workspace first and treats the home directory, or a
+ * linked or differently spelled `.agents`, `skills` or skill directory, as holding no project
+ * skill. A missing component, or a file in place of a directory, holds none either. Any other
+ * failure is left to the caller.
+ */
+async function mayHoldSkill(workspace: string, skill: string) {
+  const root = await realpath(workspace);
+  if (root === (await realpath(homedir()))) return false;
+  let directory = root;
+  // As the writer requires, the skill's own directory must be project-local too.
+  for (const name of [".agents", "skills", skill]) {
+    const parent = directory;
+    directory = join(parent, name);
+    // A link is not a project-local directory; anything else that is not a directory holds none.
+    if (!(await lstat(directory).catch(absent))?.isDirectory()) return false;
+    // Nor is a directory spelled differently, which a case-insensitive file system still finds.
+    // Its parent lists the exact spelling even when the directory itself cannot be read.
+    if (!(await readdir(parent)).includes(name)) return false;
+  }
+  return !!(await lstat(join(directory, "SKILL.md")).catch(absent));
 }
 
 /** Finish writes a dead run left unacknowledged; a changed or missing skill leaves the record pending. */
@@ -394,22 +486,45 @@ export async function recoverSkillWrites(db: Database) {
     )
     .all();
   for (const write of pending) {
+    const intent = [write.sourceRef, write.workspace, write.skill, write.sha256] as const;
+    const settle = () => db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
+    // A workspace that no longer exists or is no longer a directory, even behind a link, cannot
+    // hold the write. ENOTDIR here means a parent of the workspace is not a directory.
+    const workspace = await stat(write.workspace).catch(absent);
+    if (!workspace?.isDirectory()) {
+      settle();
+      continue;
+    }
     // Hold the write lock, so a writer that is still publishing this intent finishes first.
     await withWriteLock(write.workspace, 0, async () => {
-      const skill = await readSkill(write.workspace, write.skill).catch(() => null);
+      // A writer that held the lock may have withdrawn or settled this intent since it was listed.
+      if (!db.query(`SELECT 1 FROM skill_writes WHERE ${exactIntent}`).get(...intent)) return;
       const eligible = db
         .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
         .get(write.sourceRef);
-      if (eligible && skill?.learned && skill.sha256 === write.sha256)
+      if (!eligible) {
+        settle();
+        return;
+      }
+      if (!(await mayHoldSkill(write.workspace, write.skill))) {
+        settle();
+        return;
+      }
+      // A skill that cannot be read as a learned skill does not hold the write.
+      const skill = await readSkill(write.workspace, write.skill).catch((error: unknown) => {
+        if (error instanceof SkillWriteError) return null;
+        throw error;
+      });
+      if (skill?.learned && skill.sha256 === write.sha256)
         await acknowledge(db, write.workspace, write.sourceRef, {
           wrote: { skill: write.skill, sha256: write.sha256 },
         });
-      else db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+      else settle();
     }).catch((error: unknown) => {
       // A live writer holds the lock; its intent stays for it or a later run to settle.
       if (error instanceof SkillWriteError && error.code === "busy") return;
-      // Anything else leaves the record pending.
-      db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(write.sourceRef);
+      // Anything else is inconclusive, so the intent stays and the review stops here.
+      throw error;
     });
   }
 }
