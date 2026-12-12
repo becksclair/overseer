@@ -11,29 +11,45 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
 4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
 
-## Progress at `2e77344e`
+## Progress through `68e2995c`
 
-The stage sections below keep their original plans and evidence. This list records where `main` stands.
+**T3 remains the default.** The first isolated Brain session passed its four checks. A change of default still needs a review of real use across both drivers. Choose a driver for new generations in Settings or with `OVERSEER_OPERATOR_DRIVER`. Resuming a generation keeps its original driver.
 
-- **Stage 1: done.** The exit gate passed, including the live reconnect evidence.
-- **Stage 2: exit gate passed on merged work.** One-shot reminder (`f6d8467e`), persistent watch rules (`c9bbd294`), desktop and Android reminder clients in both directions (`670139ab`) and the remote daemon setting (`b704d8ad`). Reconfirmed on `a5ee8762` with T3 offline, both from source and from an extracted macOS helper: a reminder stopped before due and restarted late surfaced as one overdue item at its original time, acknowledgement cleared it across two authenticated clients in each direction, it did not repeat after a later restart, and watch dedup persisted after clearing.
-  - Desktop owners can approve a pause or create a one-off reminder. They can also approve moving an active one-off reminder to a different future time (`51811615`).
-  - Desktop and Android share the **Paused reminders** list and **Resume** control (`541da9b0`). Android host and JVM tests passed. The UI remains unverified on a device or emulator.
-  - On 2026-12-12, the ad hoc macOS build of `de0fda9e` kept the bundled daemon running with the window closed. The ledger first showed one reminder 177 ms after its due time, 26 seconds before reopening from the Dock. The same single item remained after reopen and after **Quit Overseer**. One Quit stopped both processes within a second.
-  - Admin senders can [retry watch events](operator-control-runtime.md#retrying-a-watch-event) with a stable ID. A retry after interrupted classification can recover an unread badge without a second Decisions request while the pending claim is retained.
-  - Scheduled learning can pin an optional `openai-codex` model and effort when the daemon claims each run (`2cccb0d8`). Later configuration changes affect future claims only. Startup creates no routine. The administrator can provision and activate one, but live cutover from the T3 scheduled task remains unverified.
-- **Stage 3: first opt-in trial passed; T3 stays the default.** The driver is pinned per session generation and chosen by `OVERSEER_OPERATOR_DRIVER` or Settings.
-  - Brain tools include weather, daemon health, routine and reminder reads, the reminder cards above, watch-rule listing and approved removal, and `memory_recall`. Automatic memory capture is a separate opt-in.
-  - On typed desktop tasks, `get_current_model` reports the model and reasoning effort Overseer requested for the current turn (`a9d0f7a2`). The provider's internal choices remain unknown.
-  - The desktop brain can read routines and configured Obsidian notes. Only tests supply the Fastmail, Google Calendar and Google Drive bindings. Google Contacts has a tested adapter for looking up names in a selected group but no daemon binding.
-  - Portable plugin discovery is inert. The brain can use one reviewed rule. On a Mac using the bundled daemon, imported commands and one explicitly selected skill per package can produce editable drafts.
-  - Foreground brain tasks can use a single `portable_status` read or up to eight named `portable_status_<name>` reads (`2e77344e`). Each requires an enabled MCP server and a pinned tool revision. Disabling one server discards its pending results and leaves other servers' reads available.
-  - The only automatic failover is the quiet-prep `fallbackTandem`, for a missing or expired credential before sending.
-  - The Ollama Cloud routine runner has only been tested with fixtures (`3677212b`). The daemon does not register it.
-  - The compiled gate covers archived-brain admission, a grant re-read, cancellation and the Hindsight connection (`8d1c96f1`). Typed-task effort selection is durable and opt-in through configuration (`a5ee8762`).
-  - Remaining: the lazy T3 `WorkerLane` (no `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel` or `codex_lookup` yet), enforced worker exclusions in the T3 launch contract, display assets and phone tools, broader portable MCP tools, plugin skill and command support beyond editable drafts, and explicitly enabled hooks, the ~15-attack injection suite (only scoped policy tests so far), the A/B parity gate, live WebSocket turns, and the compiled gate's OAuth refresh and Ollama Cloud routine turn.
-- **Stage 4: early.** `overseerd plugins import` copies packages into `~/.overseer/plugins`, and the OpenCode operator adapter is retired; legacy snapshot compatibility remains.
-  - Remaining: OS automation tools and the Google App and personal connector migration.
+### Stages 1 and 2 passed their exit checks
+
+Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-dependency). Stage 2 delivered the one-shot reminder (`f6d8467e`), persistent watch rules (`c9bbd294`), desktop and Android reminder clients (`670139ab`) and the remote daemon setting (`b704d8ad`).
+
+- On `a5ee8762` with T3 offline, both the source daemon and an extracted macOS helper restarted after a reminder was due. Each showed one overdue item with its original due time. Acknowledging it on either authenticated client cleared it on the other. A later restart produced no repeat reminder or duplicate watch alert.
+- On 2026-12-12, the ad hoc macOS build of `de0fda9e` kept the bundled daemon running with the window closed. The ledger first showed one reminder 177 ms after its due time, 26 seconds before reopening from the Dock. The same single item remained after reopen and after **Quit Overseer**. One Quit stopped both processes within a second.
+- Desktop owners can approve a pause or create a one-off reminder. They can also approve moving an active one-off reminder to a different future time (`51811615`). Desktop and Android share the **Paused reminders** list and **Resume** control (`541da9b0`). Android host and JVM tests passed. The UI remains unverified on a device or emulator.
+- Admin senders can [retry watch events](operator-control-runtime.md#retrying-a-watch-event) with a stable ID. A retry after interrupted classification can recover an unread badge without a second Decisions request while the pending claim is retained.
+- Scheduled learning reviews eligible tasks on current T3 bindings, even when Brain runs the review. The daemon can pin an `openai-codex` model and effort at claim time (`2cccb0d8`). Later configuration changes affect future claims only. Desktop Settings shows the schedule, any open run and the last settled outcome when available (`93108212`). Startup creates no routine. The [administrator handoff](../../README.md#moving-the-schedule-into-the-daemon) from the T3 scheduled task still awaits a live cutover.
+
+### Stage 3 is available for opt-in trials
+
+- Brain tools include weather, daemon health, routine and reminder reads, the reminder cards above, watch-rule listing and approved removal, and `memory_recall`. Automatic memory capture is a separate opt-in.
+- On typed tasks from the desktop owner, `get_current_model` reports the requested model and effort (`a9d0f7a2`). `get_session_voice` reports the conversation's saved provider and voice, even outside a call (`d66195ea`).
+- Brain rejects attachments before accepting a new task (`b0ca1686`). Desktop keeps the draft and blocks sending until every attachment is ready. After losing a connection, remove failed attachments and select any files you still want to send (`68e2995c`).
+- Portable plugin discovery is inert. Brain can use one reviewed rule. On a Mac using the bundled daemon, imported commands and one explicitly selected skill per package can produce editable drafts.
+- Brain can use `portable_status` or up to eight named reads, each pinned to a tool revision on an enabled MCP server (`2e77344e`). Each named source can have an owner-defined key (`03dc22e1`). Disabling a server discards its pending results. Owners can [inspect saved grants offline](../../README.md#enable-a-portable-mcp-server) even after removing a plugin (`06e85abc`).
+- The daemon validates the configured routes before creating or migrating the ledger (`51e3422e`). Typed-task effort selection is durable and opt-in (`a5ee8762`).
+- Adaptive `quietPrep` selects within one configured provider and sends the excerpt to the metered Decisions API (`2565f234`). Only a static route can fail over, and only for a missing or expired credential before sending. An incomplete or tool-bearing child answer ends the check without a second send (`5cfa1cf3`).
+
+| Evidence                                                                                                                                                 | What it establishes                                                                                                   | What remains open                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| [First opt-in trial](#first-opt-in-trial)                                                                                                                | One live SSE session with a read, approved effect, memory recall and voice callback                                   | Broader voice and text comparison with T3, including first-token latency and accuracy                         |
+| [Text timing](../../scripts/trial-text-timing.ts) and [voice timing](../../scripts/trial-voice-timing.ts)                                                | Client time to a matching final text answer and daemon time to mark a callback sent                                   | These intervals alone cannot establish first-token latency, audible playout or spoken accuracy.               |
+| [Archived helper check](../../scripts/smoke-brain-recall.ts)                                                                                             | Offline admission, grant re-read, Hindsight recall and cancellation using local fixtures                              | OAuth refresh and an Ollama Cloud routine turn in the shipped helper                                          |
+| [Compiled routine fixture](../../apps/control/src/ollama-routine-compiled.test.ts) and [quiet-prep comparison](../../scripts/trial-ollama-quiet-prep.ts) | A separate test executable exercises run recovery. The comparison measures completion of a fixed quote at low effort. | The daemon has no registered Ollama routine. Live usage reporting and the model comparison remain unverified. |
+| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md)                                                                                  | A local mock checks WebSocket reuse, continuation, cancellation and teardown                                          | Live WebSocket turns                                                                                          |
+
+The lazy T3 `WorkerLane` still needs enforced worker exclusions in the T3 launch contract. Brain does not yet offer `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel` or `codex_lookup`. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts, executable hooks and the full injection test suite. Only scoped policy tests cover that last gate.
+
+### Stage 4 is underway
+
+`overseerd plugins import` copies packages into `~/.overseer/plugins`. The OpenCode operator adapter is retired. Legacy snapshot compatibility remains.
+
+The desktop Brain can read configured Obsidian notes. Only tests supply the Fastmail, Google Calendar and Google Drive bindings. Google Contacts has a tested adapter for looking up names in a selected group but no daemon binding. OS automation, Google App verification and the wider personal connector migration remain open.
 
 ## Governing ADRs and Evidence
 
