@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -1310,24 +1310,55 @@ test.each(["a linked skills directory", "the home directory"])(
     const { db, add } = fixture();
     const shared = project();
     const restore = sharedSkill(shared);
-    let workspace = shared;
-    if (where === "the home directory") spyOn(os, "homedir").mockReturnValue(shared);
-    else {
-      workspace = project();
-      mkdirSync(join(workspace, ".agents"));
-      symlinkSync(join(shared, ".agents/skills"), join(workspace, ".agents/skills"));
+    let home: ReturnType<typeof spyOn> | undefined;
+    try {
+      let workspace = shared;
+      if (where === "the home directory") home = spyOn(os, "homedir").mockReturnValue(shared);
+      else {
+        workspace = project();
+        mkdirSync(join(workspace, ".agents"));
+        symlinkSync(join(shared, ".agents/skills"), join(workspace, ".agents/skills"));
+      }
+      const ref = add(9);
+      db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+        ref,
+        workspace,
+        sha256(learnedSkill("Retry.")),
+      );
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      home?.mockRestore();
+      restore();
     }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
+
+test.each([".AGENTS", ".agents/SKILLS"])(
+  "recovery withdraws an intent whose skills path is now spelled %s, without reading it",
+  async (renamed) => {
+    const { db, add } = fixture();
+    const workspace = project();
     const ref = add(9);
+    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
     db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
       ref,
       workspace,
-      sha256(learnedSkill("Retry.")),
+      written.sha256,
     );
+    // On a case-insensitive file system the original spelling still finds the renamed directory.
+    renameSync(join(workspace, renamed.toLowerCase()), join(workspace, renamed));
+    const skill = join(
+      workspace,
+      renamed.includes("SKILLS") ? renamed : `${renamed}/skills`,
+      "retry-playback",
+    );
+    chmodSync(skill, 0o000);
     try {
       expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
     } finally {
-      mock.restore();
-      restore();
+      chmodSync(skill, 0o700);
     }
     expect(intents(db)).toEqual([]);
     expect(receipts(db)).toEqual({ n: 0 });

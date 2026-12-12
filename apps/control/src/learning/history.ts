@@ -464,12 +464,16 @@ async function mayHoldSkill(workspace: string, skill: string) {
   const root = await realpath(workspace);
   if (root === (await realpath(homedir()))) return false;
   let directory = root;
-  // As the writer requires, the skill's own directory must be project-local too.
-  for (const name of [".agents", "skills", skill]) {
+  for (const name of [".agents", "skills"]) {
     directory = join(directory, name);
     // A link is not a project-local directory; anything else that is not a directory holds none.
     if (!(await lstat(directory).catch(absent))?.isDirectory()) return false;
+    // Nor is a directory spelled differently, as a case-insensitive file system allows.
+    if ((await realpath(directory)) !== directory) return false;
   }
+  // As the writer requires, the skill's own directory must be a project-local directory too.
+  directory = join(directory, skill);
+  if (!(await lstat(directory).catch(absent))?.isDirectory()) return false;
   return !!(await lstat(join(directory, "SKILL.md")).catch(absent));
 }
 
