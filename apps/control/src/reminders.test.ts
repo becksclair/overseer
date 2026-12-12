@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { androidEnrollmentQrSchema, reminderListResponseSchema } from "@overseer/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -183,6 +183,87 @@ function seedSchema35(ledger: Ledger) {
     PRAGMA user_version = 35;
   `);
 }
+
+async function contendedClock() {
+  const path = await ledgerPath();
+  const ledger = new Ledger(path);
+  ledger.database.exec("PRAGMA busy_timeout = 0");
+  const peer = new Database(path);
+  const store = ledger.reminders;
+  const fired: ReminderItem[] = [];
+  const errors: unknown[] = [];
+  const settled = jest.fn();
+  const clock = new ReminderClock(store, {
+    onFired: (items) => fired.push(...items),
+    onSettled: settled,
+    onError: (error) => errors.push(error),
+  });
+  cleanups.push(() => {
+    clock.stop();
+    jest.useRealTimers();
+    peer.close();
+    ledger.close();
+  });
+  jest.useFakeTimers({ now: T0 });
+  return { clock, peer, store, fired, errors, settled };
+}
+
+describe("reminder clock refresh retries", () => {
+  test.each(["empty", "later"])(
+    "replaces a stale %s hint after a committed create",
+    async (hint) => {
+      const { clock, peer, store, fired, errors, settled } = await contendedClock();
+      if (hint === "later")
+        store.create({ title: "Later", dueAt: new Date(T0 + HOUR).toISOString() }, T0);
+      clock.start();
+      // Take the writer lock between the committed insert and the clock's immediate refresh.
+      const create = store.create.bind(store);
+      store.create = (input, now) => {
+        const result = create(input, now);
+        peer.exec("BEGIN IMMEDIATE");
+        return result;
+      };
+      const dueAt = new Date(T0 + 2500).toISOString();
+      const { reminder } = clock.create({ title: "Soon", dueAt });
+      peer.exec("ROLLBACK");
+      expect(errors).toMatchObject([{ code: "SQLITE_BUSY" }]);
+      jest.advanceTimersByTime(2499);
+      expect(fired).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(fired).toMatchObject([
+        { reminderId: reminder.id, dueAt, firedAt: dueAt, overdue: false },
+      ]);
+      expect(settled).toHaveBeenCalledTimes(3);
+      // Successful recovery restores the normal idle backstop.
+      jest.advanceTimersByTime(599_999);
+      expect(settled).toHaveBeenCalledTimes(3);
+      jest.advanceTimersByTime(1);
+      expect(settled).toHaveBeenCalledTimes(4);
+      expect(fired).toHaveLength(1);
+      expect(store.unacknowledged()).toEqual(fired);
+    },
+  );
+
+  test("spaces retries when a due item stays locked and cancels them on stop", async () => {
+    const { clock, peer, store, fired, errors } = await contendedClock();
+    store.create({ title: "Locked", dueAt: new Date(T0 + 2500).toISOString() }, T0);
+    clock.start();
+    peer.exec("BEGIN IMMEDIATE");
+    jest.advanceTimersByTime(2500);
+    expect(errors).toMatchObject([{ code: "SQLITE_BUSY" }]);
+    jest.advanceTimersByTime(999);
+    expect(errors).toHaveLength(1);
+    jest.advanceTimersByTime(1);
+    expect(errors).toHaveLength(2);
+    jest.advanceTimersByTime(999);
+    expect(errors).toHaveLength(2);
+    clock.stop();
+    peer.exec("ROLLBACK");
+    expect(jest.getTimerCount()).toBe(0);
+    jest.advanceTimersByTime(30_000);
+    expect(fired).toHaveLength(0);
+  });
+});
 
 describe("one-shot reminders", () => {
   test("a reminder due while the daemon was stopped is delivered once on restart as overdue", async () => {

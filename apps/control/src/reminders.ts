@@ -32,6 +32,8 @@ const FOREGROUND_TITLE_LIMIT = 120;
 const FOREGROUND_LIST_BYTES = 16 * 1024;
 /** Re-check the clock at least this often so a sleeping host catches up soon after waking. */
 const WAKE_CHECK_MS = 30_000;
+/** A failed settle leaves the cached due time unreliable, even when it was empty. */
+const SETTLE_RETRY_MS = 1_000;
 /** Re-read the next due time this often even when nothing changed through this process. */
 const DUE_HINT_BACKSTOP_MS = 10 * 60_000;
 /** Missed recurring slots counted at most in one catch-up; past it the count is a lower bound. */
@@ -1528,12 +1530,20 @@ export class ReminderClock {
       }
     } catch (error) {
       this.#onError?.(error);
+      this.#arm(SETTLE_RETRY_MS, true);
+      return;
     }
     const delay =
       this.#nextDueAt === undefined
         ? WAKE_CHECK_MS
         : Math.min(Math.max(this.#nextDueAt - now, 0), WAKE_CHECK_MS);
-    this.#timer = setTimeout(() => this.#tick(false), delay);
+    this.#arm(delay, false);
+  }
+
+  #arm(delay: number, readHint: boolean): void {
+    // A callback may already have stopped or rescheduled the clock.
+    if (!this.#running || this.#timer !== undefined) return;
+    this.#timer = setTimeout(() => this.#tick(readHint), delay);
     this.#timer.unref?.();
   }
 }
