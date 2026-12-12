@@ -128,6 +128,10 @@ It skips tasks with a delivered or possibly delivered mid-task correction becaus
 stores that correction without an ingestion policy. A failed review resumes from the last
 acknowledged record within the review window. The schedule reports changes in its own T3 thread.
 
+Both schedules review eligible tasks from current T3 operator bindings only, including when the
+daemon runs the review on the brain driver. Tasks from a Brain session generation are not
+reviewed. A Reset removes the earlier generation's tasks from consideration.
+
 #### Moving the schedule into the daemon
 
 The daemon can run the same review as its own routine on the brain driver. Only one scheduler

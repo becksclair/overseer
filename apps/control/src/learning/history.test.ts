@@ -167,6 +167,27 @@ test("excludes superseded, pending-deletion, ineligible, old and reset history b
   expect(events()).toEqual(before);
 });
 
+test("both readers review only current T3 bindings, never a Brain generation's tasks", async () => {
+  const { db, add, ledger } = fixture();
+  ledger.exec(
+    "INSERT INTO operator_thread_bindings VALUES ('brain-session','brain-thread','brain',0,'active','brain')",
+  );
+  // The ledger records a Brain task as eligible, yet its own transcript alone marks personal reads.
+  add(1, "brain-session");
+  const t3Task = add(2);
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(t3Task);
+  const reads: string[] = [];
+  const packet = await nextEvidence(db, (threadId) => {
+    reads.push(threadId);
+    return empty();
+  });
+  expect(packet?.sourceRef).toBe(t3Task);
+  expect(reads).toEqual(["thread"]);
+  markReviewed(db, t3Task);
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(await nextEvidence(db, unexpected)).toBeNull();
+});
+
 test("rechecks deletion after pagination, and never marks a failed read complete", async () => {
   const { db, add, ledger } = fixture();
   const ref = add(1);
