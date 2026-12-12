@@ -20,6 +20,7 @@ import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { configureFastmailRead } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
@@ -175,6 +176,15 @@ async function startDaemon(
     .catch((error: unknown) => {
       throw new StartupError(errorMessage(error), { cause: error });
     });
+  // Opt-in only: an owner-named private file, refused at startup when unsafe or invalid.
+  let fastmailRead: ReturnType<typeof configureFastmailRead>;
+  try {
+    fastmailRead = configureFastmailRead(process.env);
+  } catch (error) {
+    throw new StartupError(errorMessage(error), { cause: error });
+  }
+  if (fastmailRead)
+    console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
@@ -470,6 +480,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
     obsidianRead: () => obsidian,
+    fastmailRead,
     codingWorkers,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
