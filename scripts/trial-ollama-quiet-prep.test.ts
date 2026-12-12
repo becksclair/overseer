@@ -1,0 +1,155 @@
+import { afterEach, expect, test } from "bun:test";
+import { OllamaCloudChildManager } from "../packages/brain-operator/src/index.ts";
+import {
+  fixtureOllamaCredentials,
+  startCompletionsFixture,
+} from "../packages/brain-operator/src/testing/completions-fixture.ts";
+import {
+  compareQuietPrep,
+  QUIET_PREP_TRIAL_CONVERSATION,
+  QUIET_PREP_TRIAL_QUOTE,
+} from "./trial-ollama-quiet-prep.ts";
+
+let cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.toReversed()) await cleanup();
+  cleanups = [];
+});
+
+/** A real Ollama Cloud manager on a fresh loopback fixture, answering each request in turn. */
+async function harness(answers: string[] = []) {
+  const fixture = startCompletionsFixture();
+  cleanups.push(() => fixture.stop());
+  const manager = new OllamaCloudChildManager({
+    credentialsFile: await fixtureOllamaCredentials(),
+    baseUrl: fixture.baseUrl,
+  });
+  cleanups.push(() => manager.close());
+  fixture.answer(() => answers[fixture.requests.length - 1]);
+  return { fixture, manager };
+}
+
+/** A clock that advances 25 ms on each read. */
+function steppingClock() {
+  let at = 0;
+  return () => (at += 25);
+}
+
+const quote = (text: string) => `"${text}"`;
+
+test("times each model once at low effort, in the order given, on the same excerpt", async () => {
+  const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
+  const legs = await compareQuietPrep(
+    h.manager,
+    { order: ["deepseek-v4.1-flash", "glm-5.3"], timeoutMs: 5_000 },
+    steppingClock(),
+  );
+
+  expect(legs).toEqual([
+    { model: "deepseek-v4.1-flash", outcome: "matched", completeMs: 25 },
+    { model: "glm-5.3", outcome: "matched", completeMs: 25 },
+  ]);
+  expect(
+    h.fixture.requests.map(({ model, reasoningEffort, tools }) => ({
+      model,
+      reasoningEffort,
+      tools,
+    })),
+  ).toEqual([
+    { model: "deepseek-v4.1-flash", reasoningEffort: "low", tools: 0 },
+    { model: "glm-5.3", reasoningEffort: "low", tools: 0 },
+  ]);
+  for (const request of h.fixture.requests)
+    expect(request.lastUserText).toContain(QUIET_PREP_TRIAL_CONVERSATION);
+  // Results name the model and timing only, never the excerpt or the answer.
+  expect(JSON.stringify(legs)).not.toContain("B12");
+});
+
+test("an answer without the expected quote, or with none, is not timed", async () => {
+  const h = await harness([quote("User: Can you help me plan the week?"), "Nothing relevant"]);
+  expect(
+    await compareQuietPrep(h.manager, {
+      order: ["glm-5.3", "deepseek-v4.1-flash"],
+      timeoutMs: 5_000,
+    }),
+  ).toEqual([
+    { model: "glm-5.3", outcome: "mismatch" },
+    { model: "deepseek-v4.1-flash", outcome: "empty" },
+  ]);
+  expect(h.fixture.requests).toHaveLength(2);
+});
+
+test("a provider error fails the leg without exposing it, and the next model still runs", async () => {
+  const h = await harness();
+  h.fixture.fail(500, "provider detail 7f3a");
+  const legs = await compareQuietPrep(h.manager, {
+    order: ["glm-5.3", "deepseek-v4.1-flash"],
+    timeoutMs: 5_000,
+  });
+  expect(legs).toEqual([
+    { model: "glm-5.3", outcome: "failed" },
+    { model: "deepseek-v4.1-flash", outcome: "failed" },
+  ]);
+  expect(JSON.stringify(legs)).not.toContain("7f3a");
+  // Never retried: one request per model.
+  expect(h.fixture.requests.map((request) => request.model)).toEqual([
+    "glm-5.3",
+    "deepseek-v4.1-flash",
+  ]);
+});
+
+test("a leg past its timeout is abandoned and its answer ignored", async () => {
+  const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
+  h.fixture.hold();
+  expect(
+    await compareQuietPrep(h.manager, {
+      order: ["glm-5.3", "deepseek-v4.1-flash"],
+      timeoutMs: 200,
+    }),
+  ).toEqual([
+    { model: "glm-5.3", outcome: "timeout" },
+    { model: "deepseek-v4.1-flash", outcome: "timeout" },
+  ]);
+  expect(h.fixture.requests).toHaveLength(2);
+  expect(h.fixture.completed).toBe(0);
+});
+
+test("a caller abort cancels the current leg and starts no other", async () => {
+  const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE)]);
+  h.fixture.hold();
+  const controller = new AbortController();
+  void h.fixture.nextRequest().then(() => controller.abort());
+  expect(
+    await compareQuietPrep(h.manager, {
+      order: ["glm-5.3", "deepseek-v4.1-flash"],
+      timeoutMs: 5_000,
+      signal: controller.signal,
+    }),
+  ).toEqual([{ model: "glm-5.3", outcome: "cancelled" }]);
+  await Bun.sleep(50);
+  expect(h.fixture.requests.map((request) => request.model)).toEqual(["glm-5.3"]);
+});
+
+test("an already aborted trial sends nothing", async () => {
+  const h = await harness();
+  expect(
+    await compareQuietPrep(h.manager, {
+      order: ["glm-5.3", "deepseek-v4.1-flash"],
+      timeoutMs: 5_000,
+      signal: AbortSignal.abort(),
+    }),
+  ).toEqual([]);
+  expect(h.fixture.requests).toHaveLength(0);
+});
+
+test("a trial that names a model twice, another model or a bad timeout is refused unsent", async () => {
+  const h = await harness();
+  for (const trial of [
+    { order: ["glm-5.3", "glm-5.3"], timeoutMs: 5_000 },
+    { order: ["glm-5.3", "gpt-oss:120b"], timeoutMs: 5_000 },
+    { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 0 },
+    { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 1.5 },
+  ])
+    await expect(compareQuietPrep(h.manager, trial as never)).rejects.toThrow("times each model");
+  expect(h.fixture.requests).toHaveLength(0);
+});
