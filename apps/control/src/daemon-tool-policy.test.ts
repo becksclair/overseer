@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { OperatorAvailability } from "@overseer/operator-contract";
 import { type DaemonApprovalCommand, type DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { DaemonToolPolicy, type DaemonToolResult } from "./daemon-tool-policy.ts";
 import { Ledger } from "./ledger.ts";
@@ -19,7 +20,7 @@ const originalScope: DaemonToolScope = {
   ownerId: "owner",
 };
 
-test("reminder reads require a live enrolled owner at offer and invoke", () => {
+test("reminders and daemon health require a live enrolled owner at offer and invoke", () => {
   const ledger = new Ledger(":memory:");
   try {
     const deviceId = crypto.randomUUID();
@@ -42,16 +43,36 @@ test("reminder reads require a live enrolled owner at offer and invoke", () => {
       payload: { owner: "android", resumed: false },
     });
     const scope = { ...originalScope, connectionEpoch: epoch };
-    const policy = new DaemonToolPolicy(ledger);
+    let operator: OperatorAvailability = { status: "unavailable", reason: "credential-missing" };
+    let snapshots = 0;
+    const policy = new DaemonToolPolicy(ledger, {
+      availabilitySnapshot: () => {
+        snapshots++;
+        return operator;
+      },
+    });
     const reads = spyOn(ledger.reminders, "foregroundList");
     const active = policy.bind("user", () => scope);
     const restricted = policy.bind("read-only", () => scope);
 
-    expect(active.tools.map(({ name }) => name)).toContain("list_reminders");
-    expect(restricted.tools.map(({ name }) => name)).not.toContain("list_reminders");
-    expect(restricted.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
-    expect(active.invoke("list_reminders", { ownerId: "forged" })).toMatchObject({
-      kind: "denied",
+    const ownerReads = ["list_reminders", "get_daemon_health"] as const;
+    for (const name of ownerReads) {
+      expect(active.tools.map((tool) => tool.name)).toContain(name);
+      expect(restricted.tools.map((tool) => tool.name)).not.toContain(name);
+      expect(restricted.invoke(name, {})).toMatchObject({ kind: "denied" });
+      expect(active.invoke(name, { ownerId: "forged" })).toMatchObject({ kind: "denied" });
+    }
+    expect(snapshots).toBe(0);
+    expect(active.invoke("get_daemon_health", {})).toEqual({
+      kind: "result",
+      ok: true,
+      operator: { status: "unavailable" },
+    });
+    operator = { status: "failed" };
+    expect(active.invoke("get_daemon_health", {})).toEqual({
+      kind: "result",
+      ok: true,
+      operator: { status: "failed" },
     });
     expect(reads).not.toHaveBeenCalled();
     expect(active.invoke("list_reminders", {})).toMatchObject({
@@ -61,10 +82,13 @@ test("reminder reads require a live enrolled owner at offer and invoke", () => {
     expect(reads).toHaveBeenCalledTimes(1);
 
     ledger.revokeAndroidDevice(deviceId);
-    expect(active.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
     const stale = policy.bind("user", () => scope);
-    expect(stale.tools.map(({ name }) => name)).not.toContain("list_reminders");
-    expect(stale.invoke("list_reminders", {})).toMatchObject({ kind: "denied" });
+    for (const name of ownerReads) {
+      expect(active.invoke(name, {})).toMatchObject({ kind: "denied" });
+      expect(stale.tools.map((tool) => tool.name)).not.toContain(name);
+      expect(stale.invoke(name, {})).toMatchObject({ kind: "denied" });
+    }
+    expect(snapshots).toBe(2);
     expect(reads).toHaveBeenCalledTimes(1);
   } finally {
     ledger.close();

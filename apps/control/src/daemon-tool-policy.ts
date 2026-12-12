@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { operatorAvailabilitySchema, type OperatorAvailability } from "@overseer/operator-contract";
 import {
   DaemonToolApprovals,
   daemonToolScopeKey,
@@ -24,6 +25,13 @@ const listReminders = {
   risk: "read-only",
   inputSchema: z.strictObject({}),
 } as const;
+const getDaemonHealth = {
+  name: "get_daemon_health",
+  description:
+    "Read daemon health and last known aggregate operator status. Available means at least one operator is available, even if T3 is offline.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+} as const;
 const removeWatchRule = {
   name: "remove_watch_rule",
   description: "Ask for approval to remove a watch rule by ID.",
@@ -36,11 +44,13 @@ export const daemonPolicyToolNames: readonly string[] = [
   listWatchRules.name,
   removeWatchRule.name,
   listReminders.name,
+  getDaemonHealth.name,
 ];
 
 export type DaemonToolTrigger = "user" | "read-only";
 export type DaemonToolResult =
   | { kind: "result"; rules: WatchRule[] }
+  | { kind: "result"; ok: true; operator?: Pick<OperatorAvailability, "status"> }
   | {
       kind: "untrusted";
       source: "reminders";
@@ -52,19 +62,25 @@ export type DaemonToolResult =
 export class DaemonToolPolicy {
   private readonly watchRules: WatchRulesBroker;
   private readonly approvals: DaemonToolApprovals;
+  private readonly availabilitySnapshot?: () => OperatorAvailability | undefined;
 
   constructor(
     private readonly ledger: Ledger,
-    options: { watchRules?: WatchRulesBroker; now?: () => number } = {},
+    options: {
+      watchRules?: WatchRulesBroker;
+      now?: () => number;
+      availabilitySnapshot?: () => OperatorAvailability | undefined;
+    } = {},
   ) {
     this.watchRules =
       options.watchRules ?? new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     if (!this.watchRules.usesDatabase(ledger.database))
       throw new Error("Watch rules must share the ledger connection with daemon tool approvals");
     this.approvals = new DaemonToolApprovals(ledger, this.watchRules, options.now);
+    this.availabilitySnapshot = options.availabilitySnapshot;
   }
 
-  private isReminderOwner(scope: DaemonToolScope): boolean {
+  private isLiveOwner(scope: DaemonToolScope): boolean {
     // actionSession checks the current Android enrollment as well as release and handoff.
     return this.ledger.actionSession(scope.sessionId)?.epoch === scope.connectionEpoch;
   }
@@ -76,11 +92,11 @@ export class DaemonToolPolicy {
   ) {
     if (!expectedScope) throw new Error("An active task and authenticated owner are required");
     const key = daemonToolScopeKey(expectedScope);
-    const offerReminders = trigger === "user" && this.isReminderOwner(expectedScope);
+    const offerOwnerReads = trigger === "user" && this.isLiveOwner(expectedScope);
     const tools = [
       listWatchRules,
       ...(trigger === "user" ? [removeWatchRule] : []),
-      ...(offerReminders ? [listReminders] : []),
+      ...(offerOwnerReads ? [listReminders, getDaemonHealth] : []),
     ];
     return {
       tools,
@@ -93,9 +109,19 @@ export class DaemonToolPolicy {
             return { kind: "denied", reason: "Invalid watch rule lookup arguments" };
           return { kind: "result", rules: this.watchRules.listRules() };
         }
-        if (name === listReminders.name) {
-          if (!offerReminders || !this.isReminderOwner(current))
+        if (name === listReminders.name || name === getDaemonHealth.name) {
+          if (!offerOwnerReads || !this.isLiveOwner(current))
             return { kind: "denied", reason: "Tool is unavailable for this trigger or owner" };
+          if (name === getDaemonHealth.name) {
+            if (!getDaemonHealth.inputSchema.safeParse(args).success)
+              return { kind: "denied", reason: "Invalid daemon health arguments" };
+            const operator = operatorAvailabilitySchema.safeParse(this.availabilitySnapshot?.());
+            return {
+              kind: "result",
+              ok: true,
+              ...(operator.success && { operator: { status: operator.data.status } }),
+            };
+          }
           if (!listReminders.inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid reminder lookup arguments" };
           return {

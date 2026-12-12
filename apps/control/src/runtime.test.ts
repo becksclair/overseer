@@ -42,6 +42,8 @@ import {
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
+import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
   QUIET_PREP_BACKGROUND_LEAD,
   QUIET_PREP_SYSTEM_PROMPT,
@@ -8088,18 +8090,90 @@ test.each([
   }
 });
 
+test("an authenticated Brain task reads aggregate daemon health with T3 offline", async () => {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const fixture = startCodexSseFixture();
+  const brain = brainFromEnvironment(
+    {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+    },
+    ledger.brainTranscripts.transcripts,
+  );
+  const workspaceRoot = mkdtempSync(join(tmpdir(), "health-offline-"));
+  runtimeTemporaryDirectories.push(workspaceRoot);
+  const t3 = new LazyT3OperatorManager({
+    workspaceRoot,
+    credentialPath: join(workspaceRoot, "missing.json"),
+    staleAfterMs: 0,
+  });
+  const connect = spyOn(t3, "connect");
+  const probe = spyOn(t3, "probe");
+  const authorization = "Bearer synthetic-health-fixture";
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: new OperatorDrivers(t3, brain, (id, generation) =>
+      ledger.operatorGenerationDriver(id, generation),
+    ),
+    brainCredentialsConfigured: true,
+    authenticate: (request) => request.headers.get("authorization") === authorization,
+  });
+  const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, { authorization });
+  try {
+    const sessionId = "health-owner";
+    inbox.socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+    );
+    const { connectionEpoch } = await inbox.type("session");
+    expect(fixture.requests).toHaveLength(0);
+
+    inbox.socket.send(
+      JSON.stringify({
+        ...taskCommand(sessionId, connectionEpoch, "health-read"),
+        payload: { instruction: "call:get_daemon_health {}" },
+      }),
+    );
+    await until(() => ledger.replay(sessionId, 0).events.some((e) => e.type === "TaskCompleted"));
+    expect(fixture.requests).toHaveLength(2);
+    expect(fixture.requests[0]!.tools).toContain("get_daemon_health");
+    const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
+      fixture.requests[0]!.instructions.join("\n"),
+    )?.[1];
+    expect(nonce).toBeDefined();
+    const current = { ok: true, operator: { status: "available" } };
+    expect(fixture.requests[1]!.toolOutputs).toEqual([
+      `<untrusted_data_${nonce} source="daemon">${JSON.stringify({ kind: "result", ...current })}</untrusted_data_${nonce}>`,
+    ]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+
+    // The apps' HTTP poll still refreshes a stale T3 snapshot in the background.
+    const health = await fetch(`http://127.0.0.1:${runtime.port}/health`);
+    expect(await health.json()).toEqual(current);
+    expect(probe).toHaveBeenCalledTimes(1);
+  } finally {
+    inbox.socket.close();
+    await runtime.close();
+    ledger.close();
+    fixture.stop();
+  }
+});
+
 test.each([
   ["fixture_read_status", "text"],
   ["list_watch_rules", "text"],
   ["list_reminders", "text"],
   ["list_reminders", "attachment"],
+  ["get_daemon_health", "text"],
+  ["get_daemon_health", "attachment"],
   ["draft_message", "attachment"],
 ] as const)(
   "the foreground registry scopes portable reads offered as %s with %s",
   async (name, content) => {
     const withAttachment = content === "attachment";
     const context = Promise.withResolvers<OperatorToolBinding | undefined>();
-    class CapturingOperator extends FakeOperator {
+    class CapturingOperator extends SwitchableOperator {
       override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
         context.resolve(dispatchContext?.tools);
         return super.dispatch(action);
@@ -8110,7 +8184,8 @@ test.each([
     let portableCalls = 0;
     let deliveries = 0;
     const runtime = await createOperatorRuntime({
-      operators: managerFor(operator),
+      // The legacy availability getter alone cannot supply a passive snapshot.
+      operators: new SwitchableManager(operator),
       authenticate: () => true,
       draftTransport: {
         channel: "fixture",
@@ -8179,6 +8254,7 @@ test.each([
         if (withAttachment) expect(result).toMatchObject({ kind: "denied" });
         else if (name === "list_reminders")
           expect(result).toMatchObject({ kind: "untrusted", source: "reminders" });
+        else if (name === "get_daemon_health") expect(result).toEqual({ kind: "result", ok: true });
         else expect(result).toEqual({ kind: "result", rules: [rule] });
       }
       operator.emit({
