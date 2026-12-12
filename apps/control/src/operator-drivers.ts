@@ -52,15 +52,16 @@ const BRAIN_OPERATOR_CONTRACT = [
 /**
  * A session generation's system prompt: the brain's own, the operator projection frozen with the
  * session, and the brain's contract. Never the effective operator prompt, which ends in another
- * operator's contract. A snapshot whose projection is missing or does not match its hash is refused.
+ * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
+ * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
  */
 export function brainForegroundPrompt(persona: PersonaSnapshot): string {
-  const operator: unknown = persona.raw?.operator;
+  const operator: unknown = persona?.raw?.operator;
   if (
-    persona.schemaVersion !== 1 ||
+    persona?.schemaVersion !== 1 ||
     typeof operator !== "string" ||
     !operator.trim() ||
-    createHash("sha256").update(operator, "utf8").digest("hex") !== persona.hashes?.operator
+    createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
   return [BRAIN_SYSTEM_PROMPT, operator, BRAIN_OPERATOR_CONTRACT].join("\n\n");

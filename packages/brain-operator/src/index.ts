@@ -65,7 +65,7 @@ export type BrainOperatorOptions = {
   systemPrompt: string;
   /**
    * The system prompt of a new session thread, by thread ID, in place of `systemPrompt`. Read only
-   * when the thread has no committed records; a resumed thread keeps its recorded system message.
+   * when the thread has no recorded messages; a resumed thread keeps its recorded system message.
    * If it throws, the thread does not open and nothing is recorded.
    */
   foregroundSystemPrompt?: (threadId: string) => string;
@@ -233,7 +233,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     );
   }
 
-  /** A session thread's system prompt, read only if the thread has no committed records. */
+  /** A session thread's system prompt, read only if the thread has no recorded messages. */
   #sessionPrompt(threadId: string): () => string {
     const foreground = this.#options.foregroundSystemPrompt;
     return foreground ? () => foreground(threadId) : () => this.#options.systemPrompt;
@@ -509,7 +509,7 @@ type OperatorDeps = {
   models: MutableModels;
   model: Model<any>;
   thinkingLevel: ThinkingLevel | undefined;
-  /** Read only for a thread with no committed records, before anything is recorded. */
+  /** Read only for a thread with no recorded messages, before anything is recorded. */
   systemPrompt: () => string;
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
