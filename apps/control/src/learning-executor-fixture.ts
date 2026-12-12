@@ -8,7 +8,6 @@ import type { Ledger } from "./ledger.ts";
 import { learningExecutor } from "./learning-executor.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
-import type { RoutineExecutor } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { startBoundSession } from "./test-support.ts";
 
@@ -146,8 +145,8 @@ export function learningParts(
   options: {
     prompt?: string;
     serveFirst?: boolean;
-    /** Holds each start's answer this long, as a slow start would. */
-    holdStartMs?: number;
+    /** Awaited before each tool call, so a test can hold an admitted run in flight. */
+    beforeTool?: () => Promise<void>;
     transcripts?: Pick<Ledger["routineTranscripts"], "records">;
     onOperator?: (operator: OperatorContract) => void;
   } = {},
@@ -162,21 +161,24 @@ export function learningParts(
     statePath: paths.state,
     workspace: paths.workspace,
   });
-  const tools: typeof routine = options.serveFirst
-    ? {
-        bind(run) {
-          const binding = routine.bind(run);
-          return {
-            ...binding,
-            async invoke(name, args, call) {
-              if (name === "learning_write_skill")
-                await binding.invoke("learning_next_evidence", {}, call);
-              return binding.invoke(name, args, call);
-            },
-          };
-        },
-      }
-    : routine;
+  const { serveFirst, beforeTool } = options;
+  const tools: typeof routine =
+    serveFirst || beforeTool
+      ? {
+          bind(run) {
+            const binding = routine.bind(run);
+            return {
+              ...binding,
+              async invoke(name, args, call) {
+                await beforeTool?.();
+                if (serveFirst && name === "learning_write_skill")
+                  await binding.invoke("learning_next_evidence", {}, call);
+                return binding.invoke(name, args, call);
+              },
+            };
+          },
+        }
+      : routine;
   const learning = learningExecutor({
     brain: {
       async createRoutine(runId, model, maxToolCalls) {
@@ -193,16 +195,5 @@ export function learningParts(
     owner,
     ...(options.prompt && { prompt: options.prompt }),
   });
-  const hold = options.holdStartMs;
-  const executor: RoutineExecutor = hold
-    ? {
-        async start(claim, run) {
-          const started = await learning.start(claim, run);
-          await Bun.sleep(hold);
-          return started;
-        },
-        reconcile: (claim, ref, runOwner) => learning.reconcile(claim, ref, runOwner),
-      }
-    : learning;
-  return { manager: brain.manager, executor };
+  return { manager: brain.manager, executor: learning };
 }
