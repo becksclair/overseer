@@ -1980,7 +1980,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           reason: "The operator answered for a different command",
         };
       if (isActive(claimed)) {
-        recordDispatch(claimed, result, unavailable);
+        recordDispatch(claimed, result, unavailable, operator);
         accepted = result.kind === "accepted" && claimed.state === "active";
       }
     } finally {
@@ -1990,8 +1990,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
-  /** Records T3's answer to the task's prompt. */
-  const recordDispatch = (claimed: ActiveTask, result: OperatorResult, unavailable: boolean) => {
+  /** Records the operator's answer to the task's prompt. */
+  const recordDispatch = (
+    claimed: ActiveTask,
+    result: OperatorResult,
+    unavailable: boolean,
+    operator: OperatorContract | undefined,
+  ) => {
     // T3 that stopped answering after the thread was resolved never received the send either.
     const unreached =
       unavailable || (result.kind === "rejected" && result.unavailable !== undefined);
@@ -2006,14 +2011,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (queueHead?.task.commandId === claimed.commandId) retryQueue();
       return;
     }
-    // A held task leaves the queue for good once T3 may have it: now it holds the operator.
+    // A held task leaves the queue for good once the operator may have it.
     if (claimed.queuedAt && result.kind !== "rejected")
       append(claimed, {
         eventId: `started:${claimed.commandId}`,
         source: "operator",
         ingestionPolicy: "eligible",
         type: "TaskProgress",
-        payload: { message: "Sent to T3 Code", started: true },
+        payload: {
+          message:
+            operator && driverOf(operator.target) === "brain" ? "Sent to Brain" : "Sent to T3 Code",
+          started: true,
+        },
       });
     if (result.kind === "accepted") {
       // Events and imports can already be using this object while the send is awaiting its ack.
@@ -4435,7 +4444,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ingestionPolicy: "eligible",
           taskId: delegatedTaskId,
           type: "TaskProgress",
-          payload: { message: "Waiting for T3 Code to be available" },
+          payload: {
+            message:
+              ledger.operatorGeneration(command.sessionId)?.driver === "brain"
+                ? "Waiting for Brain to be available"
+                : "Waiting for T3 Code to be available",
+          },
         },
       ],
       service.publish,
@@ -4453,7 +4467,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
       },
     );
-    // It is stored now, so it is sent once T3 answers whether or not the call hears it was held.
+    // Once the operator answers, send it even if the call never heard it was held.
     drainSoon();
   };
 
