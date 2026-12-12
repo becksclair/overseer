@@ -7,6 +7,10 @@ import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
+  googleCalendarReadToolName,
+  type GoogleCalendarReadBinding,
+} from "./google-calendar-read.ts";
+import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
   type ObsidianReadBinding,
@@ -190,6 +194,7 @@ export type ControlServiceOptions = {
   hindsight?: Pick<HindsightIntegration, "bind">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   fastmailRead?: FastmailReadBinding;
+  googleCalendarRead?: GoogleCalendarReadBinding;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2845,6 +2850,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             daemonTools.bindRoutineRead(),
             options.obsidianRead?.()?.bind(desktopBrainCurrent),
             options.fastmailRead?.bind(desktopBrainCurrent),
+            options.googleCalendarRead?.bind(desktopBrainCurrent),
           ]
         : [];
       const offered = options.portableRead?.bind({ isCurrent });
@@ -2855,6 +2861,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === fastmailReadToolName ||
+          name === googleCalendarReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )

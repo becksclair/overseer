@@ -175,3 +175,5 @@ export function googleCalendarRead(
     },
   };
 }
+
+export type GoogleCalendarReadBinding = Pick<ReturnType<typeof googleCalendarRead>, "bind">;
