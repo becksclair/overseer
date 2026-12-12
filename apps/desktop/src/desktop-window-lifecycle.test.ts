@@ -1,5 +1,10 @@
-import { describe, expect, test } from "bun:test";
-import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle";
+import { describe, expect, jest, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import {
+  installBubbleFocusSync,
+  installCloseToTray,
+  showDesktopWindow,
+} from "./desktop-window-lifecycle";
 
 function harness() {
   let beforeQuit: (() => void) | undefined;
@@ -35,6 +40,39 @@ function harness() {
 }
 
 describe("desktop close-to-tray lifecycle", () => {
+  test.each(["desktop", "bubble"])("stops pending hide work when the %s closes first", (first) => {
+    jest.useFakeTimers();
+    try {
+      const desktop = Object.assign(new EventEmitter(), {
+        webContents: new EventEmitter(),
+        isFocused: jest.fn(() => false),
+      });
+      const bubble = { webContents: new EventEmitter() };
+      const update = jest.fn();
+      installBubbleFocusSync(desktop, bubble, update);
+
+      desktop.emit("hide");
+      jest.advanceTimersByTime(150);
+      expect(update).toHaveBeenCalledWith(false);
+      desktop.emit("blur");
+      desktop.emit("focus");
+      jest.advanceTimersByTime(150);
+      expect(update.mock.calls).toEqual([[false], [true]]);
+
+      desktop.emit("hide");
+      jest.advanceTimersByTime(119);
+      (first === "bubble" ? bubble : desktop).webContents.emit("destroyed");
+      jest.advanceTimersByTime(150);
+      desktop.emit("show");
+      desktop.emit("blur");
+      jest.advanceTimersByTime(150);
+      expect(desktop.isFocused).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("hides instead of closing until the application explicitly quits", () => {
     const state = harness();
     installCloseToTray(state.application, state.window);
