@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { verifyArchivedHelper } from "./build-mac-app.ts";
-import { builtHelper } from "./smoke-offline-startup.ts";
+import { builtHelper, loopbackJson } from "./smoke-offline-startup.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -261,3 +261,45 @@ Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.OVERSEER_PORT), fetc
     daemon.stop(true);
   }
 }, 60_000);
+
+test("a loopback read ends at its deadline even while the body keeps arriving", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/json") return Response.json({ ok: true });
+      if (url.pathname === "/status") return new Response("{}", { status: 503 });
+      // "[", then a space every 35 ms, completing as valid JSON after about 630 ms.
+      let sent = 0;
+      let timer: ReturnType<typeof setInterval> | undefined;
+      const body = new ReadableStream<string>({
+        start(controller) {
+          controller.enqueue("[");
+          timer = setInterval(() => {
+            if (++sent < 18) return controller.enqueue(" ");
+            clearInterval(timer);
+            controller.enqueue("1]");
+            controller.close();
+          }, 35);
+        },
+        cancel: () => clearInterval(timer),
+      });
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    expect(await loopbackJson(`${base}/json`, 1_000)).toEqual({ ok: true });
+    expect(await loopbackJson(`${base}/status`, 1_000)).toBeUndefined();
+    const started = performance.now();
+    expect(await loopbackJson(`${base}/trickle`, 170)).toBeUndefined();
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(160);
+    expect(elapsed).toBeLessThan(450);
+    // With room to finish, the same reply is read whole.
+    expect(await loopbackJson(`${base}/trickle`, 3_000)).toEqual([1]);
+  } finally {
+    server.stop(true);
+  }
+});

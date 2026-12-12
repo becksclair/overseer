@@ -74,26 +74,38 @@ async function within<T>(milliseconds: number, what: string, work: Promise<T>): 
  */
 export function loopbackJson(url: string, timeoutMs: number): Promise<unknown> {
   return new Promise((resolveBody) => {
-    const request = get(url, { timeout: timeoutMs }, (response) => {
+    let settled = false;
+    const settle = (body: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      resolveBody(body);
+    };
+    const request = get(url, (response) => {
       if (response.statusCode !== 200) {
         response.resume();
-        resolveBody(undefined);
+        settle(undefined);
         return;
       }
       let body = "";
       response.setEncoding("utf8");
       response.on("data", (chunk: string) => (body += chunk));
-      response.on("error", () => resolveBody(undefined));
+      response.on("error", () => settle(undefined));
       response.on("end", () => {
         try {
-          resolveBody(JSON.parse(body));
+          settle(JSON.parse(body));
         } catch {
-          resolveBody(undefined);
+          settle(undefined);
         }
       });
     });
-    request.on("timeout", () => request.destroy());
-    request.on("error", () => resolveBody(undefined));
+    // An absolute deadline through the end of the body: node:http's own timeout counts only idle
+    // time, so a reply that keeps trickling would outlast it.
+    const deadline = setTimeout(() => {
+      request.destroy();
+      settle(undefined);
+    }, timeoutMs);
+    request.on("error", () => settle(undefined));
   });
 }
 
