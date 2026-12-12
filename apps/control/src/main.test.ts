@@ -131,7 +131,7 @@ const operatorStatus = async (port: number) =>
   ).operator.status;
 
 /** Run the real CLI with its own home, ledger, operator workspace, and local T3 stand-in. */
-function daemonFixture() {
+function daemonFixture({ omitOpenAiKey = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), "overseerd-owner-"));
   const config = join(home, ".overseer");
   mkdirSync(config);
@@ -152,7 +152,7 @@ function daemonFixture() {
     },
   });
   const settings = {
-    OPENAI_API_KEY: "local-test-key",
+    ...(!omitOpenAiKey && { OPENAI_API_KEY: "local-test-key" }),
     OVERSEER_T3_CREDENTIAL: join(home, "t3.json"),
     OVERSEER_T3_PROJECT_ID: "fixture",
     OVERSEER_PROJECT_DIR: home,
@@ -231,30 +231,49 @@ ${backup}
 
 describe("overseerd route validation", () => {
   for (const existing of [false, true]) {
-    test(`rejects unsupported effort before T3 or ${existing ? "migration" : "ledger creation"}`, async () => {
-      const fixture = daemonFixture();
-      try {
-        const path = join(fixture.config, "overseer.sqlite");
-        const config = join(fixture.home, "routes.toml");
-        writeFileSync(config, quietPrepRoute("medium"));
-        if (existing) {
-          const ledger = new Ledger(path);
-          ledger.database.exec("DROP TABLE watch_event_claims; PRAGMA user_version=50");
-          ledger.close();
+    test.each([
+      ["unsupported effort", "OVERSEER_SUBAGENTS_CONFIG: glm-5.3 does not take effort medium"],
+      ["missing key", "OPENAI_API_KEY is required"],
+      ["invalid endpoint", "brain baseUrl override must point at a loopback host"],
+    ] as const)(
+      `rejects %s before T3 or ${existing ? "migration" : "ledger creation"}`,
+      async (problem, message) => {
+        const fixture = daemonFixture({ omitOpenAiKey: problem === "missing key" });
+        try {
+          const path = join(fixture.config, "overseer.sqlite");
+          const config = join(fixture.home, "routes.toml");
+          writeFileSync(
+            config,
+            quietPrepRoute(problem === "unsupported effort" ? "medium" : "low"),
+          );
+          if (existing) {
+            const ledger = new Ledger(path);
+            ledger.database.exec("DROP TABLE watch_event_claims; PRAGMA user_version=50");
+            ledger.close();
+          }
+          const before = existing ? readFileSync(path) : undefined;
+          const child = fixture.spawn(existing, {
+            OVERSEER_SUBAGENTS_CONFIG: config,
+            ...(problem === "invalid endpoint" && {
+              OVERSEER_BRAIN_BASE_URL: "https://private.invalid",
+            }),
+          });
+          expect(await child.exited).toBe(1);
+          const stderr = await new Response(child.stderr).text();
+          expect(stderr).toContain(message);
+          if (before) expect(readFileSync(path).equals(before)).toBe(true);
+          else expect(existsSync(path)).toBe(false);
+          expect(fixture.requests).toBe(0);
+          expect(stderr).toStartWith("overseerd could not start: ");
+          expect(stderr).not.toContain("private.invalid");
+          expect(stderr).not.toContain("local-test-key");
+          expect(await new Response(child.stdout).text()).toBe("");
+        } finally {
+          await fixture.close();
         }
-        const before = existing ? readFileSync(path) : undefined;
-        const child = fixture.spawn(existing, { OVERSEER_SUBAGENTS_CONFIG: config });
-        expect(await child.exited).toBe(1);
-        expect(await new Response(child.stderr).text()).toContain(
-          "OVERSEER_SUBAGENTS_CONFIG: glm-5.3 does not take effort medium",
-        );
-        if (before) expect(readFileSync(path).equals(before)).toBe(true);
-        else expect(existsSync(path)).toBe(false);
-        expect(fixture.requests).toBe(0);
-      } finally {
-        await fixture.close();
-      }
-    }, 15_000);
+      },
+      15_000,
+    );
   }
 
   test("checks the fallback provider before startup and serves with a valid route", async () => {
@@ -278,7 +297,10 @@ describe("overseerd route validation", () => {
         config,
         quietPrepRoute("low", { provider: "openai-codex", model: "gpt-6.1-terra" }),
       );
-      const accepted = fixture.spawn(false, env);
+      const accepted = fixture.spawn(false, {
+        ...env,
+        OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:1",
+      });
       const reader = accepted.stdout.getReader();
       let output = "";
       while (!output.includes("overseerd listening")) {
@@ -315,7 +337,11 @@ describe("overseerd listener ownership", () => {
         while ((await operatorStatus(fixture.port)) !== "available") await Bun.sleep(20);
         const requests = fixture.requests;
         const otherProject = join(fixture.home, "competing-project");
-        const contender = fixture.spawn(!desktopOwned, { OVERSEER_PROJECT_DIR: otherProject });
+        const contender = fixture.spawn(!desktopOwned, {
+          OVERSEER_PROJECT_DIR: otherProject,
+          OVERSEER_BRAIN_BASE_URL: "https://private.invalid",
+          OPENAI_API_KEY: "",
+        });
         expect(await contender.exited).toBe(1);
         expect(await new Response(contender.stderr).text()).toContain(
           `Port ${fixture.port} is already in use`,

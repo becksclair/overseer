@@ -44,6 +44,7 @@ import {
   ANTHROPIC_PROVIDER,
   anthropicAmbientSettings,
   anthropicCatalog,
+  assertLoopback,
   BRAIN_PROVIDER,
   brainCatalog,
   OLLAMA_CLOUD_PROVIDER,
@@ -243,6 +244,16 @@ async function startDaemon(
   })).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
+  const openAiApiKey = required("OPENAI_API_KEY");
+  const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
+  if (brainBaseUrl) {
+    try {
+      assertLoopback(brainBaseUrl);
+    } catch (error) {
+      throw new StartupError(errorMessage(error), { cause: error });
+    }
+  }
+
   // Prepare each selected API-key manager once. Codex shares the transcript-backed brain below.
   const quietPrepRoutes: Array<{ close(): Promise<void> }> = [];
   const prepareQuietPrep = async (provider: string, lead: string) => {
@@ -389,7 +400,6 @@ async function startDaemon(
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
-  const openAiApiKey = required("OPENAI_API_KEY");
   const decisions = {
     apiKey: openAiApiKey,
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),

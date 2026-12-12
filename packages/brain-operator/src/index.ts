@@ -166,7 +166,7 @@ const noRedirectFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** The endpoint override exists for loopback test fixtures only; anything else could leak the credential. */
-function assertLoopback(baseUrl: string) {
+export function assertLoopback(baseUrl: string) {
   let host: string | undefined;
   try {
     host = new URL(baseUrl).hostname;
