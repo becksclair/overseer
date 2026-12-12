@@ -1245,6 +1245,28 @@ describe("brain operator", () => {
     expect(fixture.requests).toHaveLength(0);
   });
 
+  // Pi resolves an unsupported or incomplete record to no auth; it must not read as absence.
+  test.each([
+    ["an empty record", { "openai-codex": {} }],
+    ["an API-key record", { "openai-codex": { type: "api_key", key: "k" } }],
+    ["an OAuth record without a refresh token", { "openai-codex": { type: "oauth", access: "a" } }],
+    ["a store that is not an object", "openai-codex"],
+  ])(
+    "%s is an invalid credential, not a missing one, and nothing is sent",
+    async (_case, store) => {
+      const { fixture, credentialsFile, manager, operator } = await setup();
+      await writeFile(credentialsFile, JSON.stringify(store));
+      expect(
+        await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" }),
+      ).toMatchObject({
+        kind: "rejected",
+        unavailable: "credential-invalid",
+      });
+      expect(manager.probe()).rejects.toThrow("credential-invalid");
+      expect(fixture.requests).toHaveLength(0);
+    },
+  );
+
   test("text cut short by an abort is not reported as a finalized answer", async () => {
     const { fixture, operator } = await setup();
     fixture.pace(40);

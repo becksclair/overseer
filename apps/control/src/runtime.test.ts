@@ -12977,6 +12977,7 @@ async function quietPrepCall(
     completions,
     messages,
     anthropicKeyFile,
+    credentialsFile,
     picks,
     children,
     manager,
@@ -13242,6 +13243,24 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
+  test.each([
+    ["without a brain credential", { withCredential: false }],
+    ["with background checks off", { backgroundChecksEnabled: false }],
+  ])("%s nothing is sent and T3 is not asked", async (_case, options) => {
+    const call = await quietPrepCall(options);
+    try {
+      await call.prepare();
+      await Bun.sleep(100);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.manager.created).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+describe("a quietPrep child on Ollama Cloud", () => {
   test("prepare_context sends only the fenced excerpt to Ollama Cloud, with its own key and the chosen effort", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
     call.completions.answer((text) =>
@@ -13435,12 +13454,19 @@ describe("a quietPrep child with a static fallback", () => {
   test("requests held before their claim do not use up the call's five checks; a sixth distinct one is refused", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
     call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    const ask = async (id: string, expected: number) => {
+    const claimed = () =>
+      call.runtime.ledger.database
+        .query<{ id: string; outcome: string | null }, []>(
+          "SELECT provider_call_id AS id, outcome FROM quiet_prep_failovers ORDER BY provider_call_id",
+        )
+        .all();
+    // Each child must finish first: a request while one is running joins it instead of counting.
+    const ask = async (id: string) => {
       await call.prepare(`${CONVERSATION}\nHer: request ${id}.`, id);
-      await until(() => call.messages.requests.length === expected);
+      await until(() => claimed().some((c) => c.id === id && c.outcome === "completed"));
     };
     try {
-      await ask("overseer_e1", 1);
+      await ask("overseer_e1");
       // Delivered again, and delivered again while a blocked setting holds both providers.
       for (let i = 0; i < 3; i++) {
         await call.prepare(CONVERSATION, "overseer_e1");
@@ -13457,10 +13483,16 @@ describe("a quietPrep child with a static fallback", () => {
         if (ambient === undefined) delete process.env.ANTHROPIC_API_KEY;
         else process.env.ANTHROPIC_API_KEY = ambient;
       }
-      for (const [n, id] of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"].entries())
-        await ask(id, n + 2);
+      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"]) await ask(id);
+      // Nothing is running now, so the sixth can only be refused by the cap.
       await call.prepare(`${CONVERSATION}\nHer: request six.`, "overseer_e6");
       await Bun.sleep(150);
+      expect(claimed()).toEqual(
+        ["overseer_e1", "overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"].map((id) => ({
+          id,
+          outcome: "completed",
+        })),
+      );
       expect(call.messages.requests).toHaveLength(5);
       expect(call.fixture.requests).toEqual([]);
     } finally {
@@ -13507,6 +13539,29 @@ describe("a quietPrep child with a static fallback", () => {
     } finally {
       hold.restore();
       spy.mockRestore();
+      await call.close();
+    }
+  });
+
+  test("a malformed brain credential is invalid, not missing: neither provider is sent anything", async () => {
+    const call = await quietPrepCall({ fallback: true });
+    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    try {
+      await Bun.write(call.credentialsFile, JSON.stringify({ "openai-codex": {} }));
+      await call.prepare(CONVERSATION, "overseer_emission-malformed");
+      const claims = () =>
+        call.runtime.ledger.database
+          .query("SELECT route, primary_reason, outcome FROM quiet_prep_failovers")
+          .all();
+      await until(() => JSON.stringify(claims()).includes('"refused"'));
+      await Bun.sleep(100);
+      expect(claims()).toEqual([
+        { route: "primary", primary_reason: "credential-invalid", outcome: "refused" },
+      ]);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.messages.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
       await call.close();
     }
   });
