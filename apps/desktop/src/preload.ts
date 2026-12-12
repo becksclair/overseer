@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld("overseer", {
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),
     updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
     operatorDriver: () => ipcRenderer.invoke("settings-operator-driver-get"),
+    learningStatus: () => ipcRenderer.invoke("learning-status"),
     updateOperatorDriver: (body: unknown) =>
       ipcRenderer.invoke("settings-operator-driver-put", body),
   },
