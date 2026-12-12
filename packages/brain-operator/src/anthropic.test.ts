@@ -189,32 +189,14 @@ describe("Anthropic children", () => {
     ]);
   });
 
-  const AMBIENT_CREDENTIALS = {
-    ANTHROPIC_API_KEY: "sk-ant-api03-ambient-environment-key-0000",
-    ANTHROPIC_AUTH_TOKEN: "ambient-bearer",
-    ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-ambient-subscription-token-0000",
-    ANTHROPIC_FEDERATION_RULE_ID: "rule",
-    ANTHROPIC_ORGANIZATION_ID: "org",
-    ANTHROPIC_IDENTITY_TOKEN_FILE: "/nonexistent/token",
-  };
-
-  test("without its own key nothing is sent, whatever key, token or federation the environment holds", async () => {
-    withEnvironment(AMBIENT_CREDENTIALS);
-    const unset = await setup({ credentialsFile: false });
-    await expect(unset.manager.probe()).rejects.toMatchObject({ reason: "credential-missing" });
-    expect(
-      await refused(await unset.manager.createEphemeral("c", model("low"), PROMPT)),
-    ).toMatchObject({ kind: "rejected", unavailable: "credential-missing" });
-    expect(unset.fixture.requests).toHaveLength(0);
-
-    // With its own file, only that key is sent, never a bearer or the ambient key.
-    const { fixture, manager } = await setup();
-    await run(await manager.createEphemeral("c", model("low"), PROMPT), "hi");
-    expect(fixture.requests).toHaveLength(1);
-    expect(fixture.requests[0]).toMatchObject({
-      apiKey: FIXTURE_ANTHROPIC_KEY,
-      authorization: null,
+  test("without its own key file nothing is sent", async () => {
+    const { fixture, manager } = await setup({ credentialsFile: false });
+    await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-missing" });
+    expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-missing",
     });
+    expect(fixture.requests).toHaveLength(0);
   });
 
   test.each([
@@ -223,6 +205,8 @@ describe("Anthropic children", () => {
     ["a key from another provider", "sk-proj-fixture-openai-key-00000000000"],
     ["a short key", "sk-ant-api03-short"],
     ["a space inside", "sk-ant-api03-fixture key-not-real-00000000"],
+    // Pi treats any key containing this marker as a subscription token.
+    ["an API key carrying the subscription marker", "sk-ant-api03-fixture-sk-ant-oat01-00000000"],
   ])("%s in the key file is refused and nothing is sent", async (_case, key) => {
     const { fixture, manager } = await setup({ credentialsFile: await keyFile(key) });
     await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
@@ -233,20 +217,73 @@ describe("Anthropic children", () => {
   });
 
   test.each([
+    ["ANTHROPIC_API_KEY", "sk-ant-api03-ambient-environment-key-0000"],
+    ["ANTHROPIC_AUTH_TOKEN", "ambient-bearer"],
+    ["ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-ambient-subscription-token-0000"],
+    ["ANTHROPIC_FEDERATION_RULE_ID", "rule"],
+    ["ANTHROPIC_IDENTITY_TOKEN_FILE", "/nonexistent/token"],
+    ["ANTHROPIC_BASE_URL", "https://example.com"],
     ["ANTHROPIC_CUSTOM_HEADERS", "authorization: Bearer ambient"],
     ["ANTHROPIC_LOG", "debug"],
     ["PI_CACHE_RETENTION", "long"],
     ["BUN_CONFIG_VERBOSE_FETCH", "curl"],
-  ])("while %s is set the route refuses before anything is sent", async (name, value) => {
-    withEnvironment({ [name]: value });
-    expect(anthropicAmbientSettings()).toEqual([name]);
+  ])(
+    "while %s is set the route refuses, even with its own key, before anything is sent",
+    async (name, value) => {
+      const { fixture, manager } = await setup();
+      await manager.probe();
+      // Set after a passing check, as a later change to the daemon's environment would be.
+      withEnvironment({ [name]: value });
+      expect(anthropicAmbientSettings()).toEqual([name]);
+      await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
+      expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject(
+        {
+          kind: "rejected",
+          unavailable: "credential-invalid",
+        },
+      );
+      expect(fixture.requests).toHaveLength(0);
+    },
+  );
+
+  test("request logging turned on after admission logs nothing and sends nothing", async () => {
     const { fixture, manager } = await setup();
-    await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
-    expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
-      kind: "rejected",
-      unavailable: "credential-invalid",
+    const logged: unknown[] = [];
+    for (const level of ["debug", "info", "log", "warn", "error"] as const) {
+      const original = console[level];
+      console[level] = (...args: unknown[]) => void logged.push(...args);
+      cleanup.push(() => (console[level] = original));
+    }
+    const child = await manager.createEphemeral("c", model("low"), PROMPT);
+    const controller = new AbortController();
+    const events = (await child.events(controller.signal))[Symbol.asyncIterator]();
+    const admitted = await child.dispatch({
+      kind: "prompt",
+      text: "secret excerpt",
+      commandId: "p1",
     });
+    expect(admitted.kind).toBe("accepted");
+    // Admitted under a clean environment; the SDK client is built after this.
+    withEnvironment({ ANTHROPIC_LOG: "debug" });
+    let last: OperatorEvent | undefined;
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      last = next.value;
+      if (["completed", "failed", "cancelled"].includes(last.kind)) break;
+    }
+    controller.abort();
+    expect(last?.kind).toBe("failed");
     expect(fixture.requests).toHaveLength(0);
+    expect(JSON.stringify(logged)).not.toContain("secret excerpt");
+    expect(JSON.stringify(logged)).not.toContain(FIXTURE_ANTHROPIC_KEY);
+  });
+
+  test("an answer that calls a tool fails the child, and the excerpt is sent only once", async () => {
+    const { fixture, manager } = await setup();
+    fixture.callTool();
+    const events = await run(await manager.createEphemeral("c", model("low"), PROMPT), "quote");
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(events.some((e) => e.kind.startsWith("tool"))).toBe(false);
+    expect(fixture.requests).toHaveLength(1);
   });
 
   test("the fetch reaches only the pinned Messages endpoint", async () => {

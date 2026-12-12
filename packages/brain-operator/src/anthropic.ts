@@ -58,10 +58,11 @@ const MODELS: readonly Model<"anthropic-messages">[] = [
 }));
 
 /**
- * An Anthropic API key, and only that shape. Claude subscription tokens (`sk-ant-oat…`) never
- * match: with one, Pi impersonates Claude Code and rewrites the system prompt.
+ * An Anthropic API key, and only that shape. Claude subscription tokens never match: Pi treats any
+ * key containing `sk-ant-oat` as one, and then impersonates Claude Code and rewrites the system
+ * prompt.
  */
-export const ANTHROPIC_API_KEY = /^sk-ant-api\d{2}-[A-Za-z0-9_-]{16,512}$/u;
+export const ANTHROPIC_API_KEY = /^(?!.*sk-ant-oat)sk-ant-api\d{2}-[A-Za-z0-9_-]{16,512}$/u;
 
 /**
  * The stored key, and nothing else: no environment variable, subscription login, federation or
@@ -79,11 +80,19 @@ const storedKeyOnly: ApiKeyAuth = {
 };
 
 /**
- * Process settings the Anthropic SDK, Pi or Bun read on their own and that would change what this
- * route sends or log the excerpt: added headers, request logging, prompt caching, curl tracing.
- * While any is set the route refuses to run.
+ * Process settings Pi 1.6, the Anthropic SDK or Bun read on their own: another credential (an API
+ * key, a bearer or subscription token, workload federation) or endpoint, or a setting that would
+ * change what this route sends or log the excerpt (added headers, request logging, prompt caching,
+ * curl tracing). The route never uses them, and while any is set it refuses to run, at startup,
+ * at admission and again at each send.
  */
 const AMBIENT_SETTINGS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_IDENTITY_TOKEN_FILE",
+  "ANTHROPIC_BASE_URL",
   "ANTHROPIC_CUSTOM_HEADERS",
   "ANTHROPIC_LOG",
   "PI_CACHE_RETENTION",
@@ -124,6 +133,32 @@ export function anthropicProvider(): Provider {
     api: anthropicMessagesApi(),
   });
 }
+
+const AMBIENT_REFUSAL = "an ambient setting would change the Anthropic request";
+
+/** Content a toolless child's answer may hold; a tool call or anything else fails the turn. */
+const ANSWER_BLOCKS = new Set(["text", "thinking", "redacted_thinking"]);
+
+/**
+ * Stream hooks every child request runs with. The SDK fixes its log level from `ANTHROPIC_LOG`
+ * when Pi builds its client, and logs the request before the pinned fetch runs, so the settings
+ * are checked once more after the client exists. An answer that starts a tool call is failed
+ * before Pi can turn it into a tool result and send the excerpt again.
+ */
+export const anthropicStreamGuards = {
+  onPayload: () => {
+    if (anthropicAmbientSettings().length > 0) throw new Error(AMBIENT_REFUSAL);
+    return undefined;
+  },
+  onProviderStreamEvent: (event: unknown) => {
+    const { type, content_block: block } = (event ?? {}) as {
+      type?: unknown;
+      content_block?: { type?: unknown };
+    };
+    if (type === "content_block_start" && !ANSWER_BLOCKS.has(String(block?.type)))
+      throw new Error("Anthropic answered with content this route does not accept");
+  },
+};
 
 /** The only body fields a toolless child's request may carry; anything else is refused. */
 const ALLOWED_FIELDS = new Set([
@@ -173,8 +208,7 @@ export function pinnedMessagesFetch(
     const key = await apiKey(signal);
     if (!key || !ANTHROPIC_API_KEY.test(key)) throw new Error("no usable Anthropic key");
     // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
-    if (anthropicAmbientSettings().length > 0)
-      throw new Error("an ambient setting would change the Anthropic request");
+    if (anthropicAmbientSettings().length > 0) throw new Error(AMBIENT_REFUSAL);
     const response = await fetch(url, {
       method: "POST",
       headers: new Headers({

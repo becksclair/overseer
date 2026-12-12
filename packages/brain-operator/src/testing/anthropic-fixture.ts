@@ -41,6 +41,7 @@ export function startAnthropicFixture() {
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
+  let callTool = false;
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -82,7 +83,7 @@ export function startAnthropicFixture() {
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
-      const events: Array<[string, Record<string, unknown>]> = [
+      const events: SseEvent[] = [
         [
           "message_start",
           {
@@ -97,13 +98,15 @@ export function startAnthropicFixture() {
             },
           },
         ],
-        ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
-        ...(answer.match(/.{1,6}/gs) ?? []).map((delta): [string, Record<string, unknown>] => [
-          "content_block_delta",
-          { index: 0, delta: { type: "text_delta", text: delta } },
-        ]),
+        ...(callTool ? toolCall : textAnswer(answer)),
         ["content_block_stop", { index: 0 }],
-        ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }],
+        [
+          "message_delta",
+          {
+            delta: { stop_reason: callTool ? "tool_use" : "end_turn" },
+            usage: { output_tokens: 5 },
+          },
+        ],
         ["message_stop", {}],
       ];
       const pace = delayMs;
@@ -155,6 +158,10 @@ export function startAnthropicFixture() {
     answer(answer: (lastUserText: string) => string | undefined) {
       answerWith = answer;
     },
+    /** Answer every request with a call to a tool it was never offered, instead of text. */
+    callTool() {
+      callTool = true;
+    },
     fail(status: number, body: string) {
       failure = { status, body };
     },
@@ -179,6 +186,27 @@ export async function fixtureAnthropicCredentials(key = FIXTURE_ANTHROPIC_KEY): 
   await chmod(path, 0o600);
   return path;
 }
+
+type SseEvent = [string, Record<string, unknown>];
+
+const textAnswer = (answer: string): SseEvent[] => [
+  ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
+  ...(answer.match(/.{1,6}/gs) ?? []).map((delta): SseEvent => [
+    "content_block_delta",
+    { index: 0, delta: { type: "text_delta", text: delta } },
+  ]),
+];
+
+const toolCall: SseEvent[] = [
+  [
+    "content_block_start",
+    {
+      index: 0,
+      content_block: { type: "tool_use", id: "toolu_fixture", name: "lookup", input: {} },
+    },
+  ],
+  ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: "{}" } }],
+];
 
 function text(message: Message | undefined): string {
   const content = message?.content;

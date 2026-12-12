@@ -145,31 +145,15 @@ export function ollamaCloudFromEnvironment(
 }
 
 /**
- * The credentials and endpoint Pi 1.6 or the Anthropic SDK would otherwise pick up from the
- * environment: an API key, a bearer or subscription token, workload federation, a base URL. The
- * route never reads them, and refuses to start beside them so no one mistakes what is billed.
- */
-const AMBIENT_ANTHROPIC_CREDENTIALS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_OAUTH_TOKEN",
-  "ANTHROPIC_FEDERATION_RULE_ID",
-  "ANTHROPIC_IDENTITY_TOKEN_FILE",
-  "ANTHROPIC_BASE_URL",
-];
-
-/**
  * The Anthropic manager for a `quietPrep` tandem that names it, built only then. Its key comes
  * only from `OVERSEER_ANTHROPIC_CREDENTIALS`, which is required and must not be the brain's or
  * Ollama Cloud's credential file under any name. Startup stops, naming only the variable, while an
- * ambient Anthropic credential or a setting that would change or log the request is set. It has
+ * ambient Anthropic credential or a setting that would change or log the request is set
+ * (`anthropicAmbientSettings`, checked again before every child and send). It has
  * no endpoint override.
  */
 export function anthropicFromEnvironment(environment: NodeJS.ProcessEnv): AnthropicChildManager {
-  const ambient = [
-    ...AMBIENT_ANTHROPIC_CREDENTIALS.filter((name) => environment[name]),
-    ...anthropicAmbientSettings(environment),
-  ];
+  const ambient = anthropicAmbientSettings(environment);
   if (ambient.length > 0) {
     throw new Error(
       `The Anthropic quietPrep route cannot run while ${ambient.join(", ")} is set; it uses only OVERSEER_ANTHROPIC_CREDENTIALS and sends a fixed request`,

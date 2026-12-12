@@ -234,14 +234,25 @@ test(
     };
     const credentials = await fixtureAnthropicCredentials();
     try {
-      // Ambient keys and tokens are never used: without its own file the child is refused unsent.
-      expect(
-        await runBinary({
-          ANTHROPIC_API_KEY: "sk-ant-api03-ambient-environment-key-0000",
-          ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-ambient-subscription-token-0000",
-          ANTHROPIC_EFFORT: "low",
-        }),
-      ).toEqual({ probe: "credential-missing", dispatched: "rejected", texts: [] });
+      // Without its own file the child is refused unsent; beside an ambient key or token it is
+      // refused even with its own file.
+      expect(await runBinary({ ANTHROPIC_EFFORT: "low" })).toEqual({
+        probe: "credential-missing",
+        dispatched: "rejected",
+        texts: [],
+      });
+      for (const ambient of [
+        { ANTHROPIC_API_KEY: "sk-ant-api03-ambient-environment-key-0000" },
+        { ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-ambient-subscription-token-0000" },
+      ] as Record<string, string>[]) {
+        expect(
+          await runBinary({
+            ...ambient,
+            ANTHROPIC_CREDENTIALS: credentials,
+            ANTHROPIC_EFFORT: "low",
+          }),
+        ).toEqual({ probe: "credential-invalid", dispatched: "rejected", texts: [] });
+      }
       expect(fixture.requests).toHaveLength(0);
 
       for (const effort of ["low", "high"]) {

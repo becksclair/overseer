@@ -21,6 +21,7 @@ import {
   ANTHROPIC_PROVIDER,
   anthropicAmbientSettings,
   anthropicProvider,
+  anthropicStreamGuards,
   pinnedMessagesFetch,
 } from "./anthropic.ts";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
@@ -557,7 +558,7 @@ export class OllamaCloudChildManager extends ApiKeyChildManager {
 /**
  * quietPrep children on Anthropic's Messages API, billed to their own key file. Never a Claude
  * subscription or the environment's key (`anthropicAmbientSettings`). Each request is capped,
- * uncached and sent once.
+ * uncached and sent once, and an answer that calls a tool fails (`anthropicStreamGuards`).
  */
 export class AnthropicChildManager extends ApiKeyChildManager {
   constructor(options: ApiKeyChildOptions = {}) {
@@ -575,6 +576,7 @@ export class AnthropicChildManager extends ApiKeyChildManager {
           maxTokens: ANTHROPIC_MAX_OUTPUT_TOKENS,
           cacheRetention: "none",
           maxRetries: 0,
+          ...anthropicStreamGuards,
         },
       },
       options,
