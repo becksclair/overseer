@@ -98,6 +98,7 @@ interface Window {
       defaults(): Promise<SettingsResponse>;
       updateDefaults(body: unknown): Promise<SettingsResponse>;
       operatorDriver(): Promise<SettingsResponse>;
+      learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       updateOperatorDriver(body: unknown): Promise<SettingsResponse>;
     };
     devices: {

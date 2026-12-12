@@ -16,6 +16,7 @@ import {
 import { registerChatAssets } from "./chat-assets.ts";
 import { version as appVersion } from "../../../package.json";
 import { createGithubPreviewLookup } from "./github-preview.ts";
+import { readLearningStatus } from "./learning-status.ts";
 import { createReadStream, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -618,6 +619,11 @@ function createWindow() {
     if (!fromDesktopPage(event)) return null;
     return githubPreview(href);
   });
+  window.webContents.ipc.handle("learning-status", (event) =>
+    fromDesktopPage(event)
+      ? readLearningStatus((endpoint) => controlHttpRequest(endpoint))
+      : { available: false },
+  );
   // Return failures as values: errors thrown from a handler reach the renderer prefixed with
   // Electron's "Error invoking remote method" text.
   const notFromDesktop = { available: false, reason: "Report must come from the desktop window" };
