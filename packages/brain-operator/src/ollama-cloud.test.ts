@@ -110,6 +110,27 @@ describe("Ollama Cloud children", () => {
     }
   });
 
+  for (const [reason, ending] of [
+    ["truncated answer", { finishReason: "length" }],
+    ["tool stop without a call", { finishReason: "tool_calls" }],
+    ["tool call with a normal stop", { toolCall: "lookup", finishReason: "stop" }],
+  ] as const) {
+    test(`a ${reason} fails without publishing text or sending the excerpt again`, async () => {
+      const { fixture, manager } = await setup();
+      fixture.answer(() => {
+        // Give any unintended second request a normal answer so a regression terminates.
+        fixture.end(fixture.requests.length === 1 ? ending : {});
+        return '"Tomorrow morning"';
+      });
+      const events = await run(
+        await manager.createEphemeral("child", model("low"), PROMPT),
+        "Tomorrow morning",
+      );
+      expect(fixture.requests).toHaveLength(1);
+      expect(events.map((event) => event.kind)).toEqual(["failed"]);
+    });
+  }
+
   for (const id of ["glm-5.3", "deepseek-v4.1-flash"]) {
     test(`${id} sends its bare ID and exactly low or high, and nothing for any other level`, async () => {
       const { fixture, manager } = await setup();
