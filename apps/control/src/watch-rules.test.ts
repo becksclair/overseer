@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { createWatchTriage } from "@overseer/provider-openai";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,37 @@ const failedBuild: WatchEventInput = {
   kind: "failed",
   title: "Test build",
   summary: "Typecheck failed",
+};
+
+/** A stand-in Decisions endpoint that counts its requests. */
+const decisions = (respond: () => Promise<Response>) => {
+  let requests = 0;
+  const fetcher = (async () => {
+    requests += 1;
+    return respond();
+  }) as unknown as typeof fetch;
+  return { fetcher, requests: () => requests };
+};
+
+/** A Decisions answer naming `choice` with `confidence`. */
+const verdict = (choice: string, confidence: number) => () =>
+  Promise.resolve(Response.json({ answers: [{ choice, confidence }] }));
+
+/** How the broker delivers an ambiguous build event triaged through a stubbed Decisions API. */
+const triaged = async (respond: () => Promise<Response>, eventId: string) => {
+  const api = decisions(respond);
+  const errors: unknown[] = [];
+  const broker = new WatchRulesBroker({
+    triageAmbiguous: createWatchTriage({ apiKey: "key", fetch: api.fetcher }),
+    onError: (error) => errors.push(error),
+  });
+  const record = await broker.ingest({ ...failedBuild, eventId, kind: "log" });
+  return {
+    delivery: record?.delivery,
+    unread: broker.unreadBadges().length,
+    errors: errors.length,
+    requests: api.requests(),
+  };
 };
 
 describe("WatchRulesBroker (Phase 3)", () => {
@@ -242,5 +274,29 @@ describe("WatchRulesBroker (Phase 3)", () => {
     database.close();
     triage.resolve("badge");
     expect((await outcomes).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  });
+
+  test("a failed Decisions triage leaves one unread badge and one diagnostic", async () => {
+    // Unavailable or refused: kept for later, reported once.
+    const failed = { delivery: "badge" as const, unread: 1, errors: 1, requests: 1 };
+    expect(await triaged(() => Promise.resolve(new Response("", { status: 503 })), "a")).toEqual(
+      failed,
+    );
+    expect(await triaged(() => Promise.reject(new TypeError("connection refused")), "b")).toEqual(
+      failed,
+    );
+    // Unsure stays quiet, and a confident answer is used as given.
+    expect(await triaged(verdict("nudge", 0.4), "c")).toEqual({
+      delivery: "silent",
+      unread: 0,
+      errors: 0,
+      requests: 1,
+    });
+    expect(await triaged(verdict("silent", 0.9), "d")).toEqual({
+      delivery: "silent",
+      unread: 0,
+      errors: 0,
+      requests: 1,
+    });
   });
 });
