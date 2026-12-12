@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, opendir, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, opendir, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -117,15 +117,7 @@ async function installedCommands(root: string, selection?: string, incoming?: nu
     if (!child.isDirectory() || !plugin.safeParse(child.name).success) continue;
     try {
       using directory = new ContainedDirectory(join(root, child.name));
-      const info = await lstat(join(root, child.name), { bigint: true });
-      const { dev, ino } = directory.identity();
-      if (
-        dev !== info.dev ||
-        ino !== info.ino ||
-        info.uid !== BigInt(process.getuid!()) ||
-        (info.mode & 0o077n) !== 0n
-      )
-        continue;
+      directory.requirePrivate();
       const receipt = await readReceipt(directory);
       if (receipt.plugin !== child.name) continue;
       packages++;
