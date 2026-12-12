@@ -1335,9 +1335,14 @@ test.each(["a linked skills directory", "the home directory"])(
   },
 );
 
-test.each([".AGENTS", ".agents/SKILLS"])(
-  "recovery withdraws an intent whose skills path is now spelled %s, without reading it",
-  async (renamed) => {
+test.each([
+  [".AGENTS", 0o000],
+  [".agents/SKILLS", 0o000],
+  [".agents/skills/RETRY-PLAYBACK", 0o700],
+  [".agents/skills/RETRY-PLAYBACK", 0o000],
+])(
+  "recovery withdraws an intent whose skill path is now spelled %s (mode %o)",
+  async (renamed, mode) => {
     const { db, add } = fixture();
     const workspace = project();
     const ref = add(9);
@@ -1349,12 +1354,10 @@ test.each([".AGENTS", ".agents/SKILLS"])(
     );
     // On a case-insensitive file system the original spelling still finds the renamed directory.
     renameSync(join(workspace, renamed.toLowerCase()), join(workspace, renamed));
-    const skill = join(
-      workspace,
-      renamed.includes("SKILLS") ? renamed : `${renamed}/skills`,
-      "retry-playback",
-    );
-    chmodSync(skill, 0o000);
+    // The skill's directory under its new spelling.
+    const original = ".agents/skills/retry-playback";
+    const skill = join(workspace, renamed + original.slice(renamed.length));
+    chmodSync(skill, mode);
     try {
       expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
     } finally {
