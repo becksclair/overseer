@@ -1374,7 +1374,13 @@ const SOURCE = /^[a-z0-9_-]+$/;
 /** The source of payloads the daemon returns without naming one. */
 const DAEMON_SOURCE = "daemon";
 
-const PERSONAL_SOURCES = new Set(["obsidian", "fastmail", "google-calendar", "google-contacts"]);
+const PERSONAL_SOURCES = new Set([
+  "obsidian",
+  "fastmail",
+  "google-calendar",
+  "google-contacts",
+  "google-drive",
+]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 
 function personalRead(message: AgentMessage) {
