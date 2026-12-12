@@ -17,9 +17,14 @@ export const REMINDER_CREATE_PREFIX = "daemon:reminder-create:";
 
 /**
  * Text a card would render invisibly, reorder or garble: controls, line separators, lone
- * surrogates and format characters other than the joiners emoji and some scripts need.
+ * surrogates, private-use and unassigned code points, blank fillers, and format characters
+ * other than the joiners emoji and some scripts need.
  */
-const HIDDEN_TEXT = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]|(?![\u200C\u200D])\p{Cf}/u;
+const HIDDEN_TEXT =
+  /[\p{Cc}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\u034F\u115F\u1160\u3164\uFFA0]|(?![\u200C\u200D])\p{Cf}/u;
+
+/** The last instant whose ISO string keeps a four-digit year the card schema accepts. */
+const LAST_DUE_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
 /** A named IANA zone exactly as the runtime resolves it, never an offset or a rewritten alias. */
 function namedZone(zone: string) {
@@ -36,6 +41,8 @@ const createReminderInput = z.strictObject({
     .string()
     .min(1)
     .max(500)
+    // The store counts UTF-16 units, so astral characters count twice there.
+    .refine((title) => title.length <= 500, "title must be at most 500 UTF-16 code units")
     .refine((title) => title === title.trim(), "title must not start or end with spaces")
     .refine(
       (title) => !HIDDEN_TEXT.test(title),
@@ -48,7 +55,8 @@ const createReminderInput = z.strictObject({
     .refine(
       (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
       "dueAt must have at most millisecond precision",
-    ),
+    )
+    .refine((dueAt) => Date.parse(dueAt) <= LAST_DUE_AT, "dueAt must be no later than year 9999"),
   timezone: z.string().refine(namedZone, "timezone must be a named IANA time zone"),
 });
 

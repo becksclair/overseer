@@ -267,6 +267,7 @@ test("only an exact instant, a named zone and visible title text are accepted", 
   expect(parse({})).toBe(true);
   expect(parse({ dueAt: "2030-01-03T14:30:00Z" })).toBe(true);
   expect(parse({ dueAt: "2030-01-03T14:30:05.250Z" })).toBe(true);
+  expect(parse({ dueAt: "9999-12-31T23:59:59.999Z" })).toBe(true);
   for (const dueAt of [
     "2030-02-31T10:00:00Z",
     "2030-01-03T14:30:00",
@@ -275,6 +276,7 @@ test("only an exact instant, a named zone and visible title text are accepted", 
     "2030-01-03T14:30:00+0530",
     "2030-01-03t14:30:00z",
     "tomorrow at nine",
+    "9999-12-31T23:59:59-12:00",
   ])
     expect([dueAt, parse({ dueAt })]).toEqual([dueAt, false]);
 
@@ -284,6 +286,7 @@ test("only an exact instant, a named zone and visible title text are accepted", 
     expect([timezone, parse({ timezone })]).toEqual([timezone, false]);
 
   expect(parse({ title: "Call 👨‍👩‍👧 back" })).toBe(true);
+  expect(parse({ title: "\u{1F600}".repeat(250) })).toBe(true);
   for (const title of [
     "",
     " padded",
@@ -294,6 +297,11 @@ test("only an exact instant, a named zone and visible title text are accepted", 
     "isolate⁦text",
     "lone\uD800half",
     "x".repeat(501),
+    "\u{1F600}".repeat(251),
+    "private\uE000use",
+    "unassigned\u0378code",
+    "hangul\u3164filler",
+    "grapheme\u034Fjoiner",
   ])
     expect([title, parse({ title })]).toEqual([title, false]);
   expect(createReminderTool.inputSchema.safeParse({ ...request, cron: "0 9 * * *" }).success).toBe(
