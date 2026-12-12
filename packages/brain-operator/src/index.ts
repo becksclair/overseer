@@ -389,8 +389,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return this.#availability;
   }
 
-  async probe(): Promise<void> {
-    const unavailable = await this.#checkAuth();
+  async probe(signal?: AbortSignal): Promise<void> {
+    const unavailable = await this.#checkAuth(signal);
     if (unavailable) throw new OperatorUnavailableError(unavailable);
   }
 
@@ -417,8 +417,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */
-  async #checkAuth(): Promise<OperatorUnavailableReason | undefined> {
-    const reason = await checkProviderAuth(this.#models, BRAIN_PROVIDER);
+  async #checkAuth(signal?: AbortSignal): Promise<OperatorUnavailableReason | undefined> {
+    const reason = await checkProviderAuth(this.#models, BRAIN_PROVIDER, signal);
+    // A caller that stopped waiting learned nothing about the provider's availability.
+    signal?.throwIfAborted();
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
     return reason;
   }
@@ -428,9 +430,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
 async function checkProviderAuth(
   models: MutableModels,
   providerId: string,
+  signal?: AbortSignal,
 ): Promise<OperatorUnavailableReason | undefined> {
   try {
-    const resolved = await models.getAuth(providerId);
+    const resolved = await models.getAuth(providerId, signal && { signal });
     if (!resolved) return "credential-missing";
     // Pi resolves a stored OAuth record even when its access token is empty.
     if (!resolved.auth.apiKey) return "credential-invalid";

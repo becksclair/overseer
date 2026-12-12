@@ -1235,6 +1235,34 @@ describe("brain operator", () => {
     expect(fixture.requests).toHaveLength(0);
   });
 
+  test("cancelling a probe stops waiting without marking the brain unavailable", async () => {
+    const { manager, fixture } = await setup();
+    await manager.probe();
+    const stopped = new Error("picker cancelled");
+    await expect(manager.probe(AbortSignal.abort(stopped))).rejects.toBe(stopped);
+
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = spyOn(FileCredentialStore.prototype, "read").mockImplementationOnce(async () => {
+      reading.resolve();
+      await release.promise;
+      return undefined;
+    });
+    try {
+      const controller = new AbortController();
+      const probe = manager.probe(controller.signal);
+      await reading.promise;
+      controller.abort(stopped);
+      await expect(probe).rejects.toBe(stopped);
+      expect(manager.availability()).toEqual({ status: "available" });
+    } finally {
+      release.resolve();
+      read.mockRestore();
+    }
+    await manager.probe();
+    expect(fixture.requests).toHaveLength(0);
+  });
+
   test("a stored credential without an access token is rejected before sending", async () => {
     const { fixture, credentialsFile, operator } = await setup();
     const credential = { type: "oauth", access: "", refresh: "r", expires: Date.now() + 3_600_000 };
