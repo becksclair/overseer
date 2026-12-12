@@ -7,6 +7,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
+import { createModels } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
@@ -2058,20 +2059,37 @@ describe("a run's own effort", () => {
 
   test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {
     const { fixture, operator } = await effortSetup();
-    fixture.pace(20);
+    // The first run's request waits until the steer and both queued prompts are accepted.
+    const reached = Promise.withResolvers<void>();
+    const accepted = Promise.withResolvers<void>();
+    const realFetch = globalThis.fetch;
+    let first = true;
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (first && url.endsWith("/codex/responses")) {
+        first = false;
+        reached.resolve();
+        await accepted.promise;
+      }
+      return realFetch(input, init);
+    }) as typeof fetch);
+    cleanup.push(() => spy.mockRestore());
     const events = await subscribe(operator);
-    const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" }, { effort: "high" });
-    await started;
-    await operator.dispatch(
-      { kind: "prompt", text: "and also", commandId: "c2", delivery: "steer" },
-      { effort: "low" },
-    );
-    await operator.dispatch(
-      { kind: "prompt", text: CALL, commandId: "c3" },
-      { effort: "low", tools: lookupTool(() => "found").binding },
-    );
-    await operator.dispatch({ kind: "prompt", text: "then plain", commandId: "c4" });
+    await reached.promise;
+    const results = [
+      await operator.dispatch(
+        { kind: "prompt", text: "and also", commandId: "c2", delivery: "steer" },
+        { effort: "low" },
+      ),
+      await operator.dispatch(
+        { kind: "prompt", text: CALL, commandId: "c3" },
+        { effort: "low", tools: lookupTool(() => "found").binding },
+      ),
+      await operator.dispatch({ kind: "prompt", text: "then plain", commandId: "c4" }),
+    ];
+    expect(results.map((r) => r.kind)).toEqual(["accepted", "accepted", "accepted"]);
+    accepted.resolve();
     for (let run = 0; run < 3; run++) await untilTerminal(events);
     expect(fixture.requests.map((r) => r.reasoningEffort)).toEqual([
       "high",
@@ -2169,6 +2187,33 @@ describe("a run's own effort", () => {
     const unsupported = { effort: "max" } as unknown as { effort: "high" };
     expect(
       await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, unsupported),
+    ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
+    expect(reads).not.toHaveBeenCalled();
+    expect(transcripts.commits).toHaveLength(before);
+    expect(fixture.requests).toEqual([]);
+  });
+
+  test("a model without reasoning is refused any effort before its credential is read", async () => {
+    // Every bundled Codex model reasons, so the bound one is served without it.
+    const prototype = Object.getPrototypeOf(createModels()) as {
+      getModel: (provider: string, id: string) => Record<string, unknown> | undefined;
+    };
+    const realGetModel = prototype.getModel;
+    const getModel = spyOn(prototype, "getModel").mockImplementation(function (
+      this: unknown,
+      provider: string,
+      id: string,
+    ) {
+      const model = realGetModel.call(this, provider, id);
+      return model && { ...model, reasoning: false };
+    });
+    cleanup.push(() => getModel.mockRestore());
+    const { fixture, transcripts, operator } = await effortSetup();
+    const before = transcripts.commits.length;
+    const reads = spyOn(FileCredentialStore.prototype, "read");
+    cleanup.push(() => reads.mockRestore());
+    expect(
+      await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, { effort: "high" }),
     ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
     expect(reads).not.toHaveBeenCalled();
     expect(transcripts.commits).toHaveLength(before);
