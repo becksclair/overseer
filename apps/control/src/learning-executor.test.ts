@@ -20,7 +20,7 @@ import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
-import type { RoutineClaim, RoutineExecutor } from "./routine-runs.ts";
+import type { RoutineClaim, RoutineExecutor, RoutineTandems } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner, routineThreadId } from "./routine-transcripts.ts";
 
 let cleanups: Array<() => unknown> = [];
@@ -31,13 +31,16 @@ afterEach(async () => {
 
 const NEXT = "call:learning_next_evidence {}";
 
-async function harness() {
+const reviewTandem = { provider: "openai-codex", model: "gpt-6.2-sol", effort: "high" };
+const configured = new Map([["learning", reviewTandem]]);
+
+async function harness(tandems?: RoutineTandems) {
   const fixture = startCodexSseFixture();
   cleanups.push(() => fixture.stop());
-  return { ...(await scheduledReview(fixture.baseUrl, 12)), fixture };
+  return { ...(await scheduledReview(fixture.baseUrl, 12, tandems)), fixture };
 }
 
-async function scheduledReview(baseUrl: string, limit: number) {
+async function scheduledReview(baseUrl: string, limit: number, tandems?: RoutineTandems) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-learning-run-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const workspace = join(directory, "project");
@@ -52,7 +55,7 @@ async function scheduledReview(baseUrl: string, limit: number) {
   const ledger = new Ledger(paths.ledger);
   cleanups.push(() => ledger.close());
   const sourceRef = seedEvidence(ledger);
-  const runId = scheduleLearning(ledger, limit);
+  const runId = scheduleLearning(ledger, limit, tandems);
   const execution = () =>
     ledger.database
       .query<{ state: string; ref: string | null; error: string | null }, []>(
@@ -172,10 +175,13 @@ function daemon(
   };
 }
 
-async function scriptedReview(turns: Parameters<typeof reviewProvider>[0]) {
+async function scriptedReview(
+  turns: Parameters<typeof reviewProvider>[0],
+  tandems?: RoutineTandems,
+) {
   const provider = reviewProvider(turns);
   cleanups.push(provider.stop);
-  const h = await scheduledReview(provider.baseUrl, 1);
+  const h = await scheduledReview(provider.baseUrl, 1, tandems);
   return { h, requests: provider.requests };
 }
 
@@ -318,11 +324,10 @@ describe("scheduled review budgets", () => {
   });
 
   test("recovery settles a budget failure after an acknowledged write without replay", async () => {
-    const { h, requests } = await scriptedReview([
-      { calls: [next] },
-      { calls: [write] },
-      { ...final, usage: { total_tokens: 159_971 } },
-    ]);
+    const { h, requests } = await scriptedReview(
+      [{ calls: [next] }, { calls: [write] }, { ...final, usage: { total_tokens: 159_971 } }],
+      configured,
+    );
     // Hold the owner between its durable Brain terminal and the runner's settlement.
     h.ledger.database
       .exec(`CREATE TRIGGER hold_settlement BEFORE UPDATE OF state ON routine_executions
@@ -338,18 +343,83 @@ describe("scheduled review budgets", () => {
       message: "Routine token budget exhausted",
     });
     h.ledger.database.exec("DROP TRIGGER hold_settlement");
+    // A once-supported pin must not be resolved anew just to recover the receipt.
+    h.ledger.database.exec(
+      "UPDATE routine_executions SET action_json=json_set(action_json,'$.tandem.model','retired')",
+    );
     for (let i = 0; i < 2; i++) {
       const peer = daemon(h, "recover");
       expect(await peer.next()).toMatchObject({ state: "failed", pausedBy: null });
       expect(await peer.child.exited).toBe(0);
     }
     expect(h.execution().error).toBe("Routine token budget exhausted");
+    expect(requests.map((request) => request.model)).toEqual(Array(3).fill(reviewTandem.model));
     expect(reviewed(h.paths)).toEqual({ reviewed: [h.sourceRef], intents: [] });
     expect(requests).toHaveLength(3);
   }, 20_000);
 });
 
 describe("scheduled learning runs", () => {
+  test.each([false, true])(
+    "startup keeps an earlier claim (pinned: %j) and routes the next catch-up",
+    async (pinned) => {
+      const h = await harness(pinned ? configured : undefined);
+      const { executor } = inProcess(h, NEXT);
+      const start = () =>
+        createControlService({
+          ledger: h.ledger,
+          authenticate: () => true,
+          routineExecutors: { learning: executor },
+          routineTandems: new Map([["learning", { ...reviewTandem, effort: "low" }]]),
+        });
+      const first = start();
+      try {
+        await until(() => h.execution().state === "completed");
+      } finally {
+        await first.close();
+      }
+
+      // Let the same schedule miss one more occurrence while the daemon is stopped.
+      h.ledger.database.query("UPDATE routines SET next_due_at = ?").run(Date.now() - 60_000);
+      const second = start();
+      cleanups.push(() => second.close());
+      const completed = h.ledger.database.query(
+        "SELECT run_id FROM routine_executions WHERE state = 'completed'",
+      );
+      await until(() => completed.all().length === 2);
+      const old = pinned ? [reviewTandem.model, "high"] : ["gpt-6.1-terra", "none"];
+      const next = [reviewTandem.model, "low"];
+      expect(
+        h.fixture.requests.map(({ model, reasoningEffort }) => [model, reasoningEffort]),
+      ).toEqual([old, old, next, next]);
+    },
+    30_000,
+  );
+
+  test.each([
+    null,
+    { provider: "openai-codex", model: "unsupported", effort: "low" },
+    { provider: "openai-codex", model: "gpt-6.1-terra", effort: "wrong" },
+    { provider: "anthropic", model: "gpt-6.1-terra", effort: "high" },
+  ])("an invalid claimed tandem %j fails before admission without fallback", async (tandem) => {
+    const h = await harness();
+    h.ledger.database
+      .query("UPDATE routine_executions SET action_json=json_set(action_json,'$.tandem',json(?))")
+      .run(JSON.stringify(tandem));
+    const { executor } = inProcess(h, NEXT);
+    const runner = h.ledger.reminders.routineRunner({ learning: executor });
+    cleanups.push(() => runner.stop());
+    runner.drain();
+    await until(() => ["failed", "completed"].includes(h.execution().state));
+    expect(h.execution()).toEqual({
+      state: "failed",
+      ref: null,
+      error: "Invalid or unsupported claimed learning tandem",
+    });
+    expect(h.ledger.routineTranscripts.records(h.runId)).toEqual([]);
+    expect(h.fixture.requests).toHaveLength(0);
+  });
+
   test("a routine cannot read reminders through the foreground tool name", async () => {
     const h = await harness();
     const now = Date.now();
@@ -616,6 +686,27 @@ describe("scheduled learning runs", () => {
 // Tests that spawn a run child allow 50 s: longer than its two 20 s waits plus setup, so a stalled
 // child fails with its own diagnostics on stderr instead of being killed by the test timeout first.
 describe("scheduled learning runs across processes", () => {
+  test("a claim keeps its model and effort when started without the route", async () => {
+    const h = await harness(configured);
+    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT });
+    expect(await owner.next()).toMatchObject({ event: "starting" });
+    expect(await owner.next()).toMatchObject({ event: "running" });
+    expect(await owner.next()).toMatchObject({ event: "settled", state: "completed" });
+    expect(await owner.child.exited).toBe(0);
+    expect(h.fixture.requests).toHaveLength(2);
+    for (const request of h.fixture.requests) {
+      expect(request).toMatchObject({ model: reviewTandem.model, reasoningEffort: "high" });
+      expect(request.tools.toSorted()).toEqual([
+        "learning_list_skills",
+        "learning_next_evidence",
+        "learning_read_skill",
+        "learning_skip_record",
+        "learning_write_skill",
+      ]);
+    }
+    expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
+  }, 50_000);
+
   test("a peer daemon leaves a live owner's run alone", async () => {
     const h = await harness();
     // The owner's admitted run waits on its first tool call until the peer has reconciled.

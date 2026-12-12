@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type {
+  OperatorCatalog,
   OperatorContract,
   OperatorEvent,
   OperatorModelSelection,
@@ -21,6 +22,7 @@ import {
   type RoutineOwner,
   type RoutineTranscriptStore,
 } from "./routine-transcripts.ts";
+import { claimedLearningModel } from "./subagents-config.ts";
 
 export { LEARNING_EXECUTOR } from "./learning-routine.ts";
 
@@ -48,6 +50,7 @@ type Tools = ReturnType<typeof learningRoutineTools>;
 export type LearningExecutorOptions = {
   /** Opens a fresh brain thread for one run, recorded in the routine transcript. */
   brain: {
+    catalog(): Promise<OperatorCatalog>;
     createRoutine(
       runId: string,
       model: OperatorModelSelection,
@@ -55,6 +58,7 @@ export type LearningExecutorOptions = {
     ): Promise<OperatorContract>;
     discard(operator: OperatorContract): Promise<void>;
   };
+  /** The original Brain default, also used for unpinned claims made before opt-in. */
   model: OperatorModelSelection;
   tools: Tools;
   /** The ledger, to check a run is still recorded as running under its ref. */
@@ -87,9 +91,13 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     live.add(runId);
     let operator: OperatorContract;
     try {
+      const selection =
+        claim.tandem === undefined
+          ? model
+          : claimedLearningModel(claim.tandem, await brain.catalog());
       // Next, list, read, write, verify per record. Allow an exhaustion probe, a
       // conflict reread and retry, and one spare call across the whole review.
-      operator = await brain.createRoutine(runId, model, 5 * limit + 4);
+      operator = await brain.createRoutine(runId, selection, 5 * limit + 4);
     } catch (error) {
       live.delete(runId);
       throw new RoutineNotStartedError(describe(error));

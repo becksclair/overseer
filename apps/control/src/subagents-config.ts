@@ -1,7 +1,7 @@
 import type { OperatorCatalog, OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 
-/** Foreground tasks and quietPrep opt in independently to a shared catalog (ADR 0002). */
+/** Foreground tasks, quietPrep and scheduled learning opt in independently (ADR 0002). */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
 const tandemSchema = z.strictObject({
@@ -10,6 +10,9 @@ const tandemSchema = z.strictObject({
   effort: z.enum(["low", "medium", "high"]),
   description: z.string().min(1).max(500),
 });
+
+// Keep only the resolved tuple in the claim. The name and description belong to the TOML.
+const learningTandem = tandemSchema.omit({ description: true }).readonly();
 
 /** The static `quietPrep` tandem may also run on Ollama Cloud or Anthropic (ADR 0002 §3), each with its own key. */
 const staticTandemSchema = tandemSchema.extend({
@@ -38,13 +41,15 @@ const subagentsConfigSchema = z
     tandems: z.record(tandemName, staticTandemSchema),
     subagents: z.strictObject({ quietPrep: quietPrepSchema }).optional(),
     foreground: z.strictObject({ tandem: tandemName, adaptive: adaptiveSchema }).optional(),
+    routines: z.strictObject({ learning: z.strictObject({ tandem: tandemName }) }).optional(),
   })
   .refine(
-    ({ subagents, foreground }) => !!subagents || !!foreground,
+    ({ subagents, foreground, routines }) => !!subagents || !!foreground || !!routines,
     "Configure at least one route",
   );
 
 export type SubagentsConfig = {
+  learning?: z.infer<typeof learningTandem>;
   foreground?: TandemSelection;
   quietPrep?: {
     tandem: string;
@@ -91,7 +96,7 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   const parsed = subagentsConfigSchema.safeParse(raw);
   if (!parsed.success)
     throw new Error(`OVERSEER_SUBAGENTS_CONFIG is invalid: ${z.prettifyError(parsed.error)}`);
-  const { tandems, subagents, foreground } = parsed.data;
+  const { tandems, subagents, foreground, routines } = parsed.data;
   const quiet = subagents?.quietPrep;
   const config: SubagentsConfig = {};
   const used = new Set<string>();
@@ -116,6 +121,14 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
     );
   }
 
+  if (routines) {
+    const name = routines.learning.tandem;
+    const { provider, model, effort } = named(name, "learning tandem");
+    if (provider !== "openai-codex")
+      throw new Error(`${source}: learning requires an openai-codex tandem`);
+    config.learning = learningTandem.parse({ provider, model, effort });
+    resolveModel(source, name, config.learning, catalog);
+  }
   if (foreground) {
     const route = selection("foreground", foreground.tandem, foreground.adaptive.candidates);
     if (route.candidates.some((t) => t.model.model !== route.static.model.model))
@@ -155,6 +168,32 @@ function resolveTandem(
   tandem: z.infer<typeof staticTandemSchema>,
   catalog: OperatorCatalog,
 ): ResolvedTandem {
+  return {
+    name,
+    description: tandem.description,
+    model: resolveModel(source, name, tandem, catalog),
+  };
+}
+
+/** Recheck the claim against the installed catalog, independent of today's routes. */
+export function claimedLearningModel(
+  value: unknown,
+  catalog: OperatorCatalog,
+): OperatorModelSelection {
+  try {
+    return resolveModel("Learning run", "learning", learningTandem.parse(value), catalog);
+  } catch {
+    // Keep untrusted stored values out of the run's durable diagnostic.
+    throw new Error("Invalid or unsupported claimed learning tandem");
+  }
+}
+
+function resolveModel(
+  source: string,
+  name: string,
+  tandem: Omit<z.infer<typeof staticTandemSchema>, "description">,
+  catalog: OperatorCatalog,
+): OperatorModelSelection {
   const model = catalog.providers
     .find((provider) => provider.instanceId === tandem.provider)
     ?.models.find((candidate) => candidate.id === tandem.model);
@@ -163,13 +202,9 @@ function resolveTandem(
   if (!efforts.includes(tandem.effort))
     throw new Error(`${source}: ${tandem.model} does not take effort ${tandem.effort}`);
   return {
-    name,
-    description: tandem.description,
-    model: {
-      instanceId: tandem.provider,
-      model: tandem.model,
-      options: [{ id: "reasoningEffort", value: tandem.effort }],
-    },
+    instanceId: tandem.provider,
+    model: tandem.model,
+    options: [{ id: "reasoningEffort", value: tandem.effort }],
   };
 }
 

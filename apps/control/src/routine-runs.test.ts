@@ -160,6 +160,35 @@ describe("routine runs", () => {
     expect(ledger.reminders.nextDueAt()).toBe(nineInMadrid(11));
   });
 
+  test("only future claims pick up a new tandem and the schedule input stays unchanged", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    learning(ledger);
+    const executor = new FixtureExecutor();
+    const routines = runner(ledger, executor);
+    const a = { provider: "openai-codex", model: "review", effort: "high" };
+    const b = { ...a, effort: "low" };
+    const routes = new Map([["other", a]]);
+    for (const [index, next] of [a, b, undefined].entries()) {
+      const now = nineInMadrid(10 + index);
+      ledger.reminders.fireDue(now, now - HOUR, routes);
+      // Reconfigure before draining. An earlier unpinned claim must stay unpinned too.
+      if (next) routes.set("fixture", next);
+      else routes.delete("fixture");
+      routines.drain();
+      await settle();
+      const claim = executor.starts[index]!;
+      expect(claim.action).toEqual({ limit: 12 });
+      expect(claim.tandem).toEqual([undefined, a, b][index]);
+      executor.finish(claim.runId);
+      await settle();
+    }
+    expect(ledger.reminders.executorRoutine("fixture")?.action).toEqual({
+      executor: "fixture",
+      input: { limit: 12 },
+    });
+  });
+
   test("two daemons draining the same claim start it once", async () => {
     const path = await ledgerPath();
     const first = new Ledger(path);
