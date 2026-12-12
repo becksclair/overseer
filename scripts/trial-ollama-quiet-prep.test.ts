@@ -181,10 +181,16 @@ for (const [label, end] of [
 
 test("the order is fixed when the trial starts", async () => {
   const h = await harness([quote(QUIET_PREP_TRIAL_QUOTE), quote(QUIET_PREP_TRIAL_QUOTE)]);
-  const order = ["glm-5.3", "deepseek-v4.1-flash"] as ["glm-5.3", "deepseek-v4.1-flash"];
-  const legs = compareQuietPrep(h.manager, { order, timeoutMs: 5_000 });
+  const order: string[] = ["glm-5.3", "deepseek-v4.1-flash"];
+  const legs = compareQuietPrep(h.manager, { order: order as never, timeoutMs: 5_000 });
   order.reverse();
+  order.push("glm-5.3");
+  order[1] = "glm-5.3";
   expect((await legs).map((leg) => leg.model)).toEqual(["glm-5.3", "deepseek-v4.1-flash"]);
+  expect(h.fixture.requests.map((request) => request.model)).toEqual([
+    "glm-5.3",
+    "deepseek-v4.1-flash",
+  ]);
 });
 
 test("an already aborted trial sends nothing", async () => {
@@ -206,6 +212,9 @@ test("a trial that names a model twice, another model or a bad timeout is refuse
     { order: [], timeoutMs: 5_000 },
     { order: ["glm-5.3"], timeoutMs: 5_000 },
     { order: ["glm-5.3", "deepseek-v4.1-flash", "glm-5.3"], timeoutMs: 5_000 },
+    // oxlint-disable-next-line no-sparse-arrays
+    { order: [, "glm-5.3"], timeoutMs: 5_000 },
+    { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 2_147_483_648 },
     { order: ["glm-5.3", "gpt-oss:120b"], timeoutMs: 5_000 },
     { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 0 },
     { order: ["glm-5.3", "deepseek-v4.1-flash"], timeoutMs: 1.5 },

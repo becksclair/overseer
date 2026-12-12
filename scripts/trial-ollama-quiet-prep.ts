@@ -25,6 +25,8 @@ const selection = (model: QuietPrepTrialModel): OperatorModelSelection => ({
   model,
   options: [{ id: "reasoningEffort", value: "low" }],
 });
+/** The longest delay a timer can hold. */
+const MAX_TIMER_MS = 2_147_483_647;
 const expectedLine = `From the conversation: "${QUIET_PREP_TRIAL_QUOTE}" (conversation)`;
 
 /**
@@ -55,7 +57,8 @@ export async function compareQuietPrep(
     new Set(order).size !== order.length ||
     !order.every((model) => QUIET_PREP_TRIAL_MODELS.includes(model)) ||
     !Number.isSafeInteger(timeoutMs) ||
-    timeoutMs <= 0
+    timeoutMs <= 0 ||
+    timeoutMs > MAX_TIMER_MS
   )
     throw new Error("A trial times each model once, within a positive whole timeout");
 
