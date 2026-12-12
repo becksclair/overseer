@@ -6,6 +6,8 @@ import {
   type OperatorAvailability,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
+import { PERSONA_VOICE_PATTERNS } from "@overseer/personas";
+import type { Provider } from "@overseer/protocol";
 import {
   DaemonToolApprovals,
   daemonToolScopeKey,
@@ -47,6 +49,14 @@ const listRoutines = {
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
 } as const;
+const getSessionVoice = {
+  name: "get_session_voice",
+  description:
+    "Read the voice provider and voice this conversation is set to. It is the conversation's saved setting, even when no call is active. It does not say whether a call is live or which model is running.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true,
+} as const;
 export const getCallWeather = {
   name: "get_call_weather",
   description:
@@ -76,6 +86,7 @@ export const daemonPolicyToolNames: readonly string[] = [
   listReminders.name,
   listRoutines.name,
   getCurrentModel.name,
+  getSessionVoice.name,
   getCallWeather.name,
   getDaemonHealth.name,
 ];
@@ -130,6 +141,37 @@ export class DaemonToolPolicy {
         return { kind: "untrusted", source: "current-model", data: request.data };
       },
     };
+  }
+
+  /**
+   * Only the service's desktop Brain registry offers this read, for its own bound session. It
+   * reads the provider and voice frozen with the session, never the current defaults.
+   */
+  bindSessionVoiceRead(sessionId: string): OperatorToolBinding {
+    return {
+      tools: [getSessionVoice],
+      invoke: async (name, args) => {
+        if (name !== getSessionVoice.name || !getSessionVoice.inputSchema.safeParse(args).success)
+          return { kind: "denied", reason: "Invalid session voice arguments" };
+        const voice = this.sessionVoice(sessionId);
+        if (!voice) return { kind: "denied", reason: "Session voice unavailable" };
+        return { kind: "untrusted", source: "session-voice", data: voice };
+      },
+    };
+  }
+
+  private sessionVoice(sessionId: string): { provider: Provider; voice: string } | undefined {
+    const provider = this.ledger.actionSession(sessionId)?.provider;
+    if (provider !== "openai" && provider !== "gemini") return;
+    let voice: unknown;
+    try {
+      voice = this.ledger.personaSnapshot(sessionId).voices?.[provider];
+    } catch {
+      return;
+    }
+    return typeof voice === "string" && PERSONA_VOICE_PATTERNS[provider].test(voice)
+      ? { provider, voice }
+      : undefined;
   }
 
   /** Only the service's desktop Brain registry can establish this narrower authority. */

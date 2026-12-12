@@ -2993,6 +2993,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
+            daemonTools.bindSessionVoiceRead(sessionId),
             options.obsidianRead?.()?.bind(desktopBrainCurrent),
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
