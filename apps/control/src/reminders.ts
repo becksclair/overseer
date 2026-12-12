@@ -1437,8 +1437,20 @@ export class ReminderClock {
    */
   update(id: string, patch: ReminderUpdate): ReminderDefinition {
     const now = this.#now();
-    if (this.#running) this.#settle(now);
-    const reminder = this.#store.update(id, patch, now);
+    const drained = !this.#running || this.#settle(now);
+    let reminder: ReminderDefinition;
+    try {
+      reminder = this.#store.update(id, patch, now);
+    } catch (error) {
+      // A failed edit leaves the timer alone, unless its settle left a claimed run unstarted.
+      // The retry still settles by the next due time that settle just read.
+      if (!drained) {
+        clearTimeout(this.#timer);
+        this.#timer = undefined;
+        this.#rearm(now, false);
+      }
+      throw error;
+    }
     this.#tick(true);
     return reminder;
   }
@@ -1502,16 +1514,19 @@ export class ReminderClock {
     };
   }
 
-  #settle(now: number): void {
+  /** Returns false when the drain failed, so a claimed run may be waiting to start. */
+  #settle(now: number): boolean {
     const fired = this.#store.fireDue(now, this.#startedAt, this.#routineTandems);
     this.#nextDueAt = this.#store.nextDueAt();
     this.#hintReadAt = now;
     if (fired.length > 0) this.#onFired?.(fired);
-    // A failed drain must not fail the edit that settled; the next settle drains again.
+    // A failed drain must not fail the edit that settled; a retry settles and drains again.
     try {
       this.#onSettled?.();
+      return true;
     } catch (error) {
       this.#onError?.(error);
+      return false;
     }
   }
 
@@ -1520,24 +1535,31 @@ export class ReminderClock {
     this.#timer = undefined;
     if (!this.#running) return;
     const now = this.#now();
+    let drained = true;
     try {
       if (
         readHint ||
         now - this.#hintReadAt >= DUE_HINT_BACKSTOP_MS ||
         (this.#nextDueAt !== undefined && this.#nextDueAt <= now)
       ) {
-        this.#settle(now);
+        drained = this.#settle(now);
       }
     } catch (error) {
       this.#onError?.(error);
       this.#arm(SETTLE_RETRY_MS, true);
       return;
     }
+    this.#rearm(now, drained);
+  }
+
+  /** Arms for the next due time or wake check, or sooner to retry a failed drain. */
+  #rearm(now: number, drained: boolean): void {
     const delay =
       this.#nextDueAt === undefined
         ? WAKE_CHECK_MS
         : Math.min(Math.max(this.#nextDueAt - now, 0), WAKE_CHECK_MS);
-    this.#arm(delay, false);
+    if (drained) this.#arm(delay, false);
+    else this.#arm(Math.min(delay, SETTLE_RETRY_MS), true);
   }
 
   #arm(delay: number, readHint: boolean): void {

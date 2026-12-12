@@ -13,6 +13,7 @@ import {
   ReminderNotFoundError,
   type ReminderItem,
 } from "./reminders.ts";
+import type { RoutineClaim, RoutineExecutor } from "./routine-runs.ts";
 import { createControlService } from "./service.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -263,6 +264,189 @@ describe("reminder clock refresh retries", () => {
     jest.advanceTimersByTime(30_000);
     expect(fired).toHaveLength(0);
   });
+});
+
+/** Fails the claimed → starting reservation on the clock's own connection until `heal`. */
+const FAIL_RESERVATION = `CREATE TEMP TRIGGER fail_reservation
+  BEFORE UPDATE OF state ON routine_executions WHEN NEW.state = 'starting'
+  BEGIN SELECT RAISE(ABORT, 'reservation write failed'); END`;
+
+async function drainingClock(cron: string, afterError?: () => void) {
+  const ledger = new Ledger(await ledgerPath());
+  const store = ledger.reminders;
+  const starts: RoutineClaim[] = [];
+  const executor: RoutineExecutor = {
+    async start(claim) {
+      starts.push(claim);
+      return { ref: `ref-${claim.runId}`, settled: Promise.resolve({ status: "completed" }) };
+    },
+    async reconcile() {
+      return { status: "unknown" };
+    },
+  };
+  const routines = store.routineRunner({ stub: executor });
+  const errors: unknown[] = [];
+  const fired: ReminderItem[] = [];
+  const drained = jest.fn(() => routines.drain());
+  const clock = new ReminderClock(store, {
+    onFired: (items) => fired.push(...items),
+    onSettled: drained,
+    onError: (error) => {
+      errors.push(error);
+      afterError?.();
+    },
+  });
+  cleanups.push(async () => {
+    clock.stop();
+    jest.useRealTimers();
+    await routines.stop();
+    ledger.close();
+  });
+  jest.useFakeTimers({ now: T0 });
+  store.createRoutine({ title: "Stub", cron, timezone: "UTC", action: { executor: "stub" } }, T0);
+  ledger.database.exec(FAIL_RESERVATION);
+  const heal = () => ledger.database.exec("DROP TRIGGER fail_reservation");
+  const executions = () =>
+    ledger.database
+      .query<{ state: string }, []>(
+        "SELECT state FROM routine_executions ORDER BY claimed_at, run_id",
+      )
+      .all()
+      .map(({ state }) => state);
+  return { store, clock, starts, errors, fired, drained, heal, executions };
+}
+
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+describe("reminder clock drain retries", () => {
+  test.each([
+    ["daily", "0 10 * * *", HOUR],
+    ["one-minute", "* * * * *", 60_000],
+  ])(
+    "a %s routine run whose start could not be reserved starts a second later, once",
+    async (_, cron, period) => {
+      const { clock, starts, errors, drained, heal, executions } = await drainingClock(cron);
+      clock.start();
+      jest.advanceTimersByTime(period);
+      expect(errors).toMatchObject([{ message: "reservation write failed" }]);
+      expect(starts).toHaveLength(0);
+      expect(executions()).toEqual(["claimed"]);
+      heal();
+      jest.advanceTimersByTime(999);
+      expect(starts).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(starts).toHaveLength(1);
+      await flush();
+      expect(executions()).toEqual(["completed"]);
+      expect(errors).toHaveLength(1);
+      // Recovery restores the normal schedule: nothing more is read until a wake needs it.
+      const calls = drained.mock.calls.length;
+      if (period === HOUR) {
+        jest.advanceTimersByTime(599_999);
+        expect(drained).toHaveBeenCalledTimes(calls);
+        jest.advanceTimersByTime(1);
+        expect(drained).toHaveBeenCalledTimes(calls + 1);
+        expect(starts).toHaveLength(1);
+      } else {
+        // The next slot starts on time rather than being skipped as an overlap.
+        jest.advanceTimersByTime(58_999);
+        expect(drained).toHaveBeenCalledTimes(calls);
+        jest.advanceTimersByTime(1);
+        expect(starts).toHaveLength(2);
+        await flush();
+        expect(executions()).toEqual(["completed", "completed"]);
+      }
+    },
+  );
+
+  test("retries a lasting reservation failure once a second without starting twice, until stopped", async () => {
+    const { clock, starts, errors, heal, executions } = await drainingClock("0 10 * * *");
+    clock.start();
+    jest.advanceTimersByTime(HOUR);
+    expect(errors).toHaveLength(1);
+    for (let retry = 2; retry <= 4; retry++) {
+      jest.advanceTimersByTime(999);
+      expect(errors).toHaveLength(retry - 1);
+      jest.advanceTimersByTime(1);
+      expect(errors).toHaveLength(retry);
+    }
+    heal();
+    jest.advanceTimersByTime(6000);
+    expect(starts).toHaveLength(1);
+    await flush();
+    expect(executions()).toEqual(["completed"]);
+    clock.stop();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("a stop during a failed drain leaves no retry armed", async () => {
+    const { clock, starts, errors } = await drainingClock("0 10 * * *", () => clock.stop());
+    clock.start();
+    jest.advanceTimersByTime(HOUR);
+    expect(errors).toHaveLength(1);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.advanceTimersByTime(HOUR);
+    expect(starts).toHaveLength(0);
+  });
+
+  test.each(["succeeds", "fails"])(
+    "an edit that %s after its settle could not reserve a start still retries it",
+    async (edit) => {
+      const { store, clock, starts, errors, heal, executions } = await drainingClock("0 10 * * *");
+      const other = store.create(
+        { title: "Other", dueAt: new Date(T0 + 2 * HOUR).toISOString() },
+        T0,
+      ).reminder;
+      clock.start();
+      // Reach the slot without the timer firing, so the edit's own settle claims it.
+      jest.setSystemTime(T0 + HOUR);
+      const update = () =>
+        clock.update(edit === "succeeds" ? other.id : "missing", {
+          revision: other.revision,
+          title: "Renamed",
+        });
+      if (edit === "succeeds") expect(update().title).toBe("Renamed");
+      else expect(update).toThrow(ReminderNotFoundError);
+      // The edit's own settle fails to drain, and a successful edit's refresh fails again.
+      const failure = { message: "reservation write failed" };
+      expect(errors).toMatchObject(edit === "succeeds" ? [failure, failure] : [failure]);
+      expect(executions()).toEqual(["claimed"]);
+      heal();
+      jest.advanceTimersByTime(999);
+      expect(starts).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+      expect(starts).toHaveLength(1);
+      await flush();
+      expect(executions()).toEqual(["completed"]);
+    },
+  );
+  test.each(["succeeds", "fails"])(
+    "an edit that %s after a failed drain keeps an item due sooner than the retry on time",
+    async (edit) => {
+      const { store, clock, starts, fired, heal } = await drainingClock("0 10 * * *");
+      const dueAt = new Date(T0 + HOUR + 200).toISOString();
+      const soon = store.create({ title: "Soon", dueAt }, T0).reminder;
+      clock.start();
+      jest.setSystemTime(T0 + HOUR);
+      const update = () =>
+        clock.update(edit === "succeeds" ? soon.id : "missing", {
+          revision: soon.revision,
+          title: "Renamed",
+        });
+      if (edit === "succeeds") update();
+      else expect(update).toThrow(ReminderNotFoundError);
+      heal();
+      jest.advanceTimersByTime(199);
+      expect(fired).toHaveLength(0);
+      expect(starts).toHaveLength(0);
+      // The retry settles at the item's due time, starting the claimed run with it.
+      jest.advanceTimersByTime(1);
+      expect(fired).toMatchObject([{ reminderId: soon.id, dueAt }]);
+      expect(starts).toHaveLength(1);
+    },
+  );
 });
 
 describe("one-shot reminders", () => {
