@@ -9,7 +9,8 @@
  * check fails if anything tried to reach the network through it.
  *
  * `--helper <path>` checks one already built helper instead, such as
- * `dist/mac/Overseer.app/Contents/Helpers/overseerd`. `release:mac` runs the same check on the helper
+ * `dist/mac/Overseer.app/Contents/Helpers/overseerd`; a relative path is resolved from the working
+ * directory. `release:mac` runs the same check on the helper
  * it extracts from the ZIP it just built.
  *
  * Usage: bun run smoke:offline-startup [--helper <path to Contents/Helpers/overseerd>]
@@ -17,7 +18,7 @@
 import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const EXPECTED_HEALTH = {
   ok: true,
@@ -198,7 +199,11 @@ export async function smoke(mode: string, command: string[]): Promise<void> {
     );
   } catch (error) {
     if (daemon.exitCode === null) daemon.kill("SIGKILL");
-    const [stdout, stderr] = await output;
+    // A descendant still holding the pipes must not keep the failure from being reported.
+    const [stdout, stderr] = await within(5_000, "reading overseerd's output", output).catch(() => [
+      "",
+      "",
+    ]);
     console.error(`${mode} failed.\n--- stdout\n${stdout}--- stderr\n${stderr}`);
     throw error;
   } finally {
@@ -212,8 +217,7 @@ export async function smoke(mode: string, command: string[]): Promise<void> {
  * overseerd in an app bundle's Contents/Helpers, beside the Resources it loads at startup.
  */
 export async function builtHelper(path: string): Promise<string> {
-  if (!isAbsolute(path)) throw new Error("--helper takes an absolute path");
-  const helper = await realpath(path).catch(() => {
+  const helper = await realpath(resolve(path)).catch(() => {
     throw new Error(`--helper ${path} does not exist`);
   });
   if (!(await stat(helper)).isFile() || basename(helper) !== "overseerd")
@@ -221,7 +225,7 @@ export async function builtHelper(path: string): Promise<string> {
   await access(helper, constants.X_OK).catch(() => {
     throw new Error("--helper must be executable");
   });
-  if (basename(dirname(helper)) !== "Helpers")
+  if (basename(dirname(helper)) !== "Helpers" || basename(dirname(dirname(helper))) !== "Contents")
     throw new Error("--helper must be the overseerd in an app's Contents/Helpers");
   return helper;
 }
