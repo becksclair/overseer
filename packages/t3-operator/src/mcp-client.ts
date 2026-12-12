@@ -35,6 +35,8 @@ export type T3McpClientOptions = {
   /** Bearer token of an approved MCP client session. */
   accessToken: () => string | Promise<string>;
   timeoutMs?: number;
+  redirect?: RequestRedirect;
+  signInHint?: string;
   fetch?: typeof fetch;
   clientName?: string;
 };
@@ -96,6 +98,7 @@ export class T3McpClient {
     try {
       response = await fetchImplementation(`${this.origin}/mcp`, {
         method: "POST",
+        redirect: this.#options.redirect,
         headers: {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
@@ -123,8 +126,10 @@ export class T3McpClient {
       // A fresh sign-in must start a new MCP session, not reuse the revoked one.
       this.#sessionId = undefined;
       this.#initialized = false;
+      const hint =
+        this.#options.signInHint ?? "Run `bun run t3:sign-in` and approve Overseer in T3 Code.";
       throw new T3McpError(
-        `T3 Code at ${this.origin} rejected the Overseer credential (expired or revoked). Run \`bun run t3:sign-in\` and approve Overseer in T3 Code.`,
+        `T3 Code at ${this.origin} rejected the Overseer credential (expired or revoked). ${hint}`,
         "definite",
         "unauthorized",
       );
