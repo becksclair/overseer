@@ -14,17 +14,25 @@ import { BRAIN_PROVIDER, BrainOperatorManager } from "../index.ts";
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const outbound: string[] = [];
 const realFetch = globalThis.fetch;
+const loopback = (url: URL) => {
+  if (url.hostname === "127.0.0.1") return true;
+  outbound.push(url.host);
+  return false;
+};
+const tokenUrl = new URL(process.env.BRAIN_TOKEN_URL!);
+if (!loopback(tokenUrl)) throw new Error("BRAIN_TOKEN_URL must be loopback");
 globalThis.fetch = Object.assign(
   (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.href === OPENAI_TOKEN_URL) return realFetch(process.env.BRAIN_TOKEN_URL!, init);
-    if (url.hostname !== "127.0.0.1") {
-      outbound.push(url.host);
-      return Promise.reject(new Error("outbound request refused"));
-    }
+    if (url.href === OPENAI_TOKEN_URL) return realFetch(tokenUrl, { ...init, redirect: "error" });
+    if (!loopback(url)) return Promise.reject(new Error("outbound request refused"));
     return realFetch(input, init);
   },
-  { preconnect: realFetch.preconnect },
+  {
+    preconnect: (url: string | URL) => {
+      if (loopback(new URL(String(url)))) realFetch.preconnect(url);
+    },
+  },
 );
 
 const manager = new BrainOperatorManager({

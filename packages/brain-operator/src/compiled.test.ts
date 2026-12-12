@@ -42,11 +42,11 @@ test(
     expect(compiled.stderr.toString()).not.toContain("error:");
     expect(compiled.exitCode).toBe(0);
 
+    const credentials = await fixtureCredentials(true, { expired: true });
     const fixture = startCodexSseFixture();
     // Paced so the steer lands while a run is streaming; the abort's answer waits for it.
     fixture.pace(20);
     fixture.holdUntilDisconnect("to abort");
-    const credentials = await fixtureCredentials(true, { expired: true });
     try {
       const child = spawn(binary, [], {
         cwd: work,
@@ -154,6 +154,7 @@ test(
           .slice(7),
       );
     };
+    const credentials = await fixtureOllamaCredentials();
     try {
       // An ambient key is never used: without its own file the child is refused unsent.
       expect(await runBinary({ OLLAMA_API_KEY: "ambient", OLLAMA_EFFORT: "low" })).toEqual({
@@ -163,7 +164,6 @@ test(
       });
       expect(fixture.requests).toHaveLength(0);
 
-      const credentials = await fixtureOllamaCredentials();
       for (const effort of ["low", "high"]) {
         expect(await runBinary({ OLLAMA_CREDENTIALS: credentials, OLLAMA_EFFORT: effort })).toEqual(
           {
@@ -183,6 +183,7 @@ test(
       expect(fixture.requests).toHaveLength(2);
     } finally {
       fixture.stop();
+      await rm(dirname(credentials), { recursive: true, force: true });
     }
   },
   { timeout: 60_000 },
