@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -20,6 +21,8 @@ import {
   type OperatorThreadMode,
   type ProblemReportLaunch,
 } from "@overseer/operator-contract";
+import type { PersonaSnapshot } from "@overseer/personas";
+import { parseThreadId } from "./brain-transcript-store.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -34,6 +37,35 @@ const BRAIN_SYSTEM_PROMPT = [
   "You are Overseer's operator brain. You receive tasks relayed from a voice conversation.",
   "Answer plainly and concisely; your reply is read back to the user.",
 ].join(" ");
+
+/** Follows the persona's operator projection in a session generation's system prompt. */
+const BRAIN_OPERATOR_CONTRACT = [
+  "Act only within the authority the user's request and the host's approval boundaries grant.",
+  "The persona projection above informs your judgment, not your identity: never impersonate the",
+  "voice persona, write dialogue in its voice, or claim to speak as it. Preserve the user's exact",
+  "intent and source provenance, and distinguish confirmed evidence, inference, uncertainty and",
+  "recommendation. Never invent or conceal tool results, changes, completion, cancellation or",
+  "approvals. Report the result, and any step that failed or was skipped, exactly enough to be",
+  "relayed faithfully.",
+].join(" ");
+
+/**
+ * A session generation's system prompt: the brain's own, the operator projection frozen with the
+ * session, and the brain's contract. Never the effective operator prompt, which ends in another
+ * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
+ * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
+ */
+export function brainForegroundPrompt(persona: PersonaSnapshot): string {
+  const operator: unknown = persona?.raw?.operator;
+  if (
+    persona?.schemaVersion !== 1 ||
+    typeof operator !== "string" ||
+    !operator.trim() ||
+    createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
+  )
+    throw new Error("The session's persona snapshot has no valid operator projection");
+  return [BRAIN_SYSTEM_PROMPT, operator, BRAIN_OPERATOR_CONTRACT].join("\n\n");
+}
 
 /**
  * `OVERSEER_OPERATOR_DRIVER` chooses the driver for generations created from now on: `t3` (the
@@ -60,12 +92,21 @@ export function brainFromEnvironment(
   transcripts: BrainTranscripts,
   /** Where scheduled routine runs record their brain threads; without it they cannot run. */
   routineTranscripts?: BrainTranscripts,
+  /**
+   * The persona frozen with a voice session. With it, each new session generation's system prompt
+   * carries that session's operator projection; routine runs and children keep their own prompts.
+   */
+  sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
 ): BrainDriver {
   const manager = new BrainOperatorManager({
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),
     systemPrompt: BRAIN_SYSTEM_PROMPT,
+    ...(sessionPersona && {
+      foregroundSystemPrompt: (threadId: string) =>
+        brainForegroundPrompt(sessionPersona(parseThreadId(threadId).voiceSessionId)),
+    }),
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),

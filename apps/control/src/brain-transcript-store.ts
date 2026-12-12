@@ -72,7 +72,10 @@ export function brainThreadId(voiceSessionId: string, threadGeneration: number):
   return `${voiceSessionId}/${threadGeneration}`;
 }
 
-function parseThreadId(threadId: string): { voiceSessionId: string; threadGeneration: number } {
+export function parseThreadId(threadId: string): {
+  voiceSessionId: string;
+  threadGeneration: number;
+} {
   const slash = threadId.lastIndexOf("/");
   const threadGeneration = Number(threadId.slice(slash + 1));
   if (slash < 1 || !Number.isSafeInteger(threadGeneration) || threadGeneration < 1)

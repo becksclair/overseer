@@ -1759,3 +1759,153 @@ describe("ephemeral children", () => {
     expect(stored).toMatchObject({ access: rotated, refresh: "fixture-refresh-2" });
   });
 });
+
+/** A manager whose new session threads open with `FOREGROUND <thread>`, logging each read. */
+async function foregroundSetup(
+  fixture: Fixture,
+  sessions: ReturnType<typeof memoryTranscripts>,
+  foreground: ((threadId: string) => string) | undefined,
+  routines?: ReturnType<typeof memoryTranscripts>,
+) {
+  const manager = new BrainOperatorManager({
+    credentialsFile: await fixtureCredentials(),
+    systemPrompt: "You are a test brain.",
+    baseUrl: fixture.baseUrl,
+    transcripts: sessions.store,
+    ...(routines && { routineTranscripts: routines.store }),
+    ...(foreground && { foregroundSystemPrompt: foreground }),
+  });
+  cleanup.push(() => void manager.close());
+  return manager;
+}
+
+const logged =
+  (reads: string[], prefix = "FOREGROUND") =>
+  (threadId: string) => {
+    reads.push(threadId);
+    return `${prefix} ${threadId}`;
+  };
+
+/** The system messages recorded for `threadId`, in order. */
+const systemMessages = (transcripts: ReturnType<typeof memoryTranscripts>, threadId: string) =>
+  (transcripts.threads.get(threadId) ?? []).flatMap((record) => {
+    const { message } = record.kind === "message" ? JSON.parse(record.payload) : {};
+    return message?.role === "system" ? [message.content as string] : [];
+  });
+
+function promptFixture() {
+  const fixture = startCodexSseFixture();
+  cleanup.push(() => fixture.stop());
+  return { fixture, sessions: memoryTranscripts(fixture) };
+}
+
+describe("session system prompts", () => {
+  test("a new generation opens with its foreground prompt, and a resumed one keeps its own", async () => {
+    const { fixture, sessions } = promptFixture();
+    const reads: string[] = [];
+    const first = await foregroundSetup(fixture, sessions, logged(reads));
+    const operator = await first.create("voice-1", 1, MODEL, "full-access");
+    expect(reads).toEqual(["voice-1/1"]);
+    // Opening the live thread again reads nothing.
+    expect(await first.bind(operator.target)).toBe(operator);
+    expect(reads).toEqual(["voice-1/1"]);
+    await runOnce(operator, "c1");
+    const sent = fixture.requests[0]!.instructions.join("\n");
+    expect(sent).toStartWith("FOREGROUND voice-1/1\n\n");
+    expect(sent).not.toContain("You are a test brain.");
+    const [recorded] = systemMessages(sessions, "voice-1/1");
+    expect(sent).toContain(recorded!);
+    const nonce = nonceIn(fixture.requests[0]!.instructions);
+    expect(recorded).toStartWith("FOREGROUND voice-1/1\n\n");
+    expect(recorded).toContain(`untrusted_data_${nonce}`);
+    await first.close();
+
+    // A later daemon whose prompt changed resumes the recorded message unchanged, nonce and all.
+    const laterReads: string[] = [];
+    const later = await foregroundSetup(fixture, sessions, logged(laterReads, "CHANGED"));
+    const resumed = await later.bind(operator.target);
+    await runOnce(resumed, "c2");
+    expect(laterReads).toEqual([]);
+    const resent = fixture.requests[1]!.instructions.join("\n");
+    expect(resent).toContain(recorded!);
+    expect(resent).not.toContain("CHANGED");
+    expect(nonceIn(fixture.requests[1]!.instructions)).toBe(nonce!);
+    expect(systemMessages(sessions, "voice-1/1")).toEqual([recorded!]);
+  });
+
+  test("a generation recorded before foreground prompts keeps its old system message", async () => {
+    const { fixture, sessions } = promptFixture();
+    const old = await foregroundSetup(fixture, sessions, undefined);
+    const operator = await old.create("voice-1", 1, MODEL, "full-access");
+    await runOnce(operator, "c1");
+    const [recorded] = systemMessages(sessions, "voice-1/1");
+    expect(recorded).toStartWith("You are a test brain.\n\n");
+    await old.close();
+
+    const reads: string[] = [];
+    const upgraded = await foregroundSetup(fixture, sessions, logged(reads));
+    await runOnce(await upgraded.bind(operator.target), "c2");
+    expect(reads).toEqual([]);
+    expect(fixture.requests[1]!.instructions.join("\n")).toContain(recorded!);
+    expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("FOREGROUND");
+    expect(nonceIn(fixture.requests[1]!.instructions)).toBe(
+      nonceIn(fixture.requests[0]!.instructions)!,
+    );
+  });
+
+  test("a session thread bound with no records opens with its foreground prompt", async () => {
+    const { fixture, sessions } = promptFixture();
+    const reads: string[] = [];
+    const manager = await foregroundSetup(fixture, sessions, logged(reads));
+    const target = { projectId: manager.projectId, threadId: "voice-2/3", model: MODEL };
+    const operator = await manager.bind(target);
+    expect(reads).toEqual(["voice-2/3"]);
+    const [recorded] = systemMessages(sessions, "voice-2/3");
+    expect(recorded).toStartWith("FOREGROUND voice-2/3\n\n");
+    await runOnce(operator, "c1");
+    expect(fixture.requests[0]!.instructions.join("\n")).toContain(recorded!);
+  });
+
+  test("routine runs and children keep their own prompts", async () => {
+    const { fixture, sessions } = promptFixture();
+    const routines = memoryTranscripts(fixture);
+    const reads: string[] = [];
+    const manager = await foregroundSetup(fixture, sessions, logged(reads), routines);
+    await runOnce(await manager.createRoutine("run-1", MODEL), "r1");
+    await runOnce(await manager.createEphemeral("child-1", MODEL, "You quote facts."), "k1");
+    expect(reads).toEqual([]);
+    expect(fixture.requests[0]!.instructions.join("\n")).toStartWith("You are a test brain.\n\n");
+    expect(fixture.requests[1]!.instructions.join("\n")).toStartWith("You quote facts.\n\n");
+    expect(fixture.requests.map((r) => r.instructions.join("\n"))).not.toContainEqual(
+      expect.stringContaining("FOREGROUND"),
+    );
+  });
+
+  test("a foreground prompt that cannot be read opens nothing new, and resumes are unchanged", async () => {
+    const { fixture, sessions } = promptFixture();
+    const good = await foregroundSetup(fixture, sessions, logged([]));
+    const kept = await good.create("voice-1", 1, MODEL, "full-access");
+    await runOnce(kept, "c1");
+    const [recorded] = systemMessages(sessions, "voice-1/1");
+    await good.close();
+
+    const broken = await foregroundSetup(fixture, sessions, () => {
+      throw new Error("no persona snapshot");
+    });
+    await expect(broken.create("voice-9", 1, MODEL, "full-access")).rejects.toThrow(
+      "no persona snapshot",
+    );
+    await expect(
+      broken.bind({ projectId: broken.projectId, threadId: "voice-9/2", model: MODEL }),
+    ).rejects.toThrow("no persona snapshot");
+    expect([...sessions.threads.keys()]).toEqual(["voice-1/1"]);
+    expect(fixture.requests).toHaveLength(1);
+    // The failed open left nothing live, so the next attempt reads the prompt again.
+    await expect(broken.create("voice-9", 1, MODEL, "full-access")).rejects.toThrow(
+      "no persona snapshot",
+    );
+
+    await runOnce(await broken.bind(kept.target), "c2");
+    expect(fixture.requests[1]!.instructions.join("\n")).toContain(recorded!);
+  });
+});
