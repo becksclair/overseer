@@ -878,9 +878,8 @@ describe("brain driver", () => {
       expect(recalled.match(/<\/untrusted_data_/g)).toHaveLength(1);
 
       // 4. A spoken request on the live call runs on the same generation and calls back once.
-      fixture.answer((text) =>
-        text.includes("Summarize the session") ? "Session summary for the call." : undefined,
-      );
+      const report = "Session summary for the call.\n\n| Watches |\n| --- |\n| 1 |";
+      fixture.answer((text) => (text.includes("Summarize the session") ? report : undefined));
       const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { authorization, "Content-Type": "application/json" },
@@ -900,6 +899,12 @@ describe("brain driver", () => {
       });
       const spoken = () => ledger.delegationForProviderCall("voice-1", "first-use-call", "spoken");
       await until(() => spoken()?.callbackState === "sent");
+      const chat = ledger
+        .replay("voice-1", 0)
+        .events.filter(
+          (event) => event.type === "AssistantTurnFinal" && event.payload.text === report,
+        );
+      expect(chat).toHaveLength(1);
       expect(sent.filter((frame) => frame.type === "session.commentary.append")).toEqual([
         expect.objectContaining({
           delegation_id: "spoken",

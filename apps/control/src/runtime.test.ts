@@ -6878,6 +6878,37 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("Brain speaks each part once while the original tables and code stay in chat", async () => {
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const { openAiRealtime, close } = await voiceTask(operator, {
+      ledger,
+      partialReplyDelayMs: 30,
+    });
+    const first = "Four files.\n\n| Files |\n| --- |\n| 4 |";
+    const last = "```text\nmain\n```";
+    try {
+      operatorReply(operator, "count", first);
+      await until(() => openAiRealtime.outputs.length === 1);
+      operatorReply(operator, "branch", last);
+      operatorFinish(operator, "run-1:completed");
+      await until(() => openAiRealtime.outputs.length === 2);
+      expect(openAiRealtime.outputs.map(({ output }) => output)).toEqual([
+        { status: "partial", summary: "Four files." },
+        { status: "completed", summary: "The result is in the chat.", earlierPartsTold: true },
+      ]);
+      const events = ledger.replay("voice-1", 0).events;
+      expect(events.find((event) => event.type === "TaskCompleted")?.payload).toEqual({
+        summary: `${first}\n\n${last}`,
+      });
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("a reply followed promptly by the end of the work is the result, not a partial", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, close } = await voiceTask(operator, { partialReplyDelayMs: 60 });
