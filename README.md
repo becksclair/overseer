@@ -207,6 +207,8 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
+On a typed task from the desktop app, the brain can ask to pause one scheduled reminder (`pause_reminder`). Nothing changes until you answer the card in the chat drawer. The card shows the title, the next time it would fire and its repeat schedule in the reminder's own time zone, and how many other reminders share that title. Pause applies only if the reminder still matches the card: an edit, a delivered slot, or a slot that has come due in the meantime refuses it. Past deliveries are never changed. Routines that run an action, the learning routine included, can't be paused this way, and the tool is not offered to T3, Android, voice or untrusted triggers. To resume a paused reminder, enable it again.
+
 ### Quiet-prep subagent (opt-in)
 
 By default, the background check the voice model asks for mid-call (`prepare_context`) is a T3 look-up that searches her calendar, notes, mail, messages and the web. Setting `OVERSEER_SUBAGENTS_CONFIG` to a TOML file replaces that one check with a `quietPrep` subagent on the brain:

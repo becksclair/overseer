@@ -62,6 +62,11 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
 import {
+  DaemonReminderPauses,
+  isReminderPauseId,
+  pauseReminderTool,
+} from "./daemon-reminder-pauses.ts";
+import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
   getCallWeather,
@@ -99,6 +104,7 @@ import {
   draftMessageSchema,
   type ActionApprovalControlMessage,
   type DraftCardControlMessage,
+  type ReminderPauseControlMessage,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -114,6 +120,7 @@ type SocketData = {
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
   draftCards?: boolean;
+  reminderPauseCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -583,6 +590,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
+  const reminderPauses = new DaemonReminderPauses(ledger);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
@@ -697,8 +705,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
-    const { sessionId, epoch, actionApprovalCards, draftCards } = socket.data;
-    if ((!actionApprovalCards && !draftCards) || !sessionId || !epoch || socket.readyState !== 1)
+    const { sessionId, epoch, actionApprovalCards, draftCards, reminderPauseCards } = socket.data;
+    if (
+      (!actionApprovalCards && !draftCards && !reminderPauseCards) ||
+      !sessionId ||
+      !epoch ||
+      socket.readyState !== 1
+    )
       return;
     try {
       const owner = daemonToolOwner(sessionId, socket);
@@ -718,6 +731,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           draft: owner ? drafts.currentCard(owner, scope) : null,
+        };
+        socket.send(JSON.stringify(message));
+      }
+      if (reminderPauseCards) {
+        const message: ReminderPauseControlMessage = {
+          type: "reminder.pause",
+          sessionId,
+          connectionEpoch: epoch,
+          pause: owner ? reminderPauses.currentCard(owner, scope) : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2355,6 +2377,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.owner = init.owner;
             data.actionApprovalCards = value.actionApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
+            data.reminderPauseCards =
+              data.principal.kind === "admin" &&
+              init.owner === "desktop" &&
+              value.reminderPauseCards === 1;
             if (
               (data.principal.kind === "device" &&
                 init.owner === "android" &&
@@ -2578,6 +2604,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          if (command.type === "ApprovalRespond" && isReminderPauseId(command.payload.approvalId)) {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Reminder pause is outside the current owner");
+            try {
+              const result = lookup
+                ? reminderPauses.lookup(command, owner)
+                : // Only the current owner that shows these cards can approve one.
+                  reminderPauses.respond(command, () =>
+                    socket.data.reminderPauseCards
+                      ? daemonToolScope(command.sessionId, socket)
+                      : undefined,
+                  );
+              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            } finally {
+              reminders.changed();
+              sendApprovalCards(socket);
+            }
+            return;
+          }
           if (
             command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
@@ -2782,6 +2829,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner();
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner();
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
+      // A pause must be shown to be approved, so only an owner client that renders its card gets it.
+      const ownerShowsReminderPauses = () =>
+        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
+      const pauseTool = desktopBrain && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
       const desktopBrainReads = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -2795,6 +2846,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
           name === draftMessageToolName ||
+          name === pauseReminderTool.name ||
           name === fastmailReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
@@ -2809,6 +2861,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         tools: [
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
+          ...(pauseTool ? [pauseTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
@@ -2836,6 +2889,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
             try {
               return await drafts.awaitDecision(draft.draftId, { signal: call.signal, isCurrent });
             } finally {
+              refreshCards();
+            }
+          }
+          if (pauseTool && name === pauseTool.name) {
+            const scope =
+              desktopBrainCurrent() && ownerShowsReminderPauses() && daemonToolScope(sessionId);
+            if (!scope) return denied;
+            const parsed = pauseTool.inputSchema.safeParse(args);
+            if (!parsed.success)
+              return { kind: "denied", reason: "Invalid reminder pause arguments" };
+            const pause = reminderPauses.propose(scope, parsed.data.reminderId);
+            if (pause === "uncertain")
+              return { kind: "denied", reason: "The previous pause's outcome is unknown" };
+            if (pause === "unavailable")
+              return {
+                kind: "denied",
+                reason:
+                  "That reminder can't be paused now: it isn't an active reminder, or it is already due",
+              };
+            refreshCards();
+            // The model can't approve its own pause; it hears the owner's outcome.
+            try {
+              return await reminderPauses.awaitDecision(pause.approvalId, {
+                signal: call.signal,
+                isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
+              });
+            } finally {
+              reminders.changed();
               refreshCards();
             }
           }

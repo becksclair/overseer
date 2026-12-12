@@ -1,0 +1,40 @@
+import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ReminderPauseCard } from "./reminder-pause-card.tsx";
+
+const pending = {
+  state: "pending" as const,
+  approvalId: "daemon:reminder:synthetic",
+  taskId: "task-1",
+  reminderId: "00000000-0000-4000-8000-000000000001",
+  title: "Synthetic stretch break",
+  kind: "recurring" as const,
+  timezone: "Europe/Madrid",
+  cron: "0 9 * * *",
+  nextDueAt: "2026-12-11T08:00:00.000Z",
+  createdAt: "2026-12-01T10:30:00.000Z",
+  sameTitleCount: 2,
+  expiresAt: Date.now() + 60_000,
+};
+
+test("a pending pause shows the exact slot and schedule in the reminder's zone", () => {
+  const html = renderToStaticMarkup(<ReminderPauseCard pause={pending} respond={async () => {}} />);
+  expect(html).toContain("Synthetic stretch break");
+  // 08:00Z is 09:00 in Madrid in December.
+  expect(html).toMatch(/9:00[^<]*\(Europe\/Madrid\)/);
+  expect(html).toContain("<code>0 9 * * *</code> (Europe/Madrid)");
+  expect(html).toContain("2 other reminders have this title.");
+  expect(html).toContain(">Pause</button>");
+  expect(html).toContain(">Keep</button>");
+});
+
+test("a resolved pause shows only its outcome", () => {
+  const html = renderToStaticMarkup(
+    <ReminderPauseCard
+      pause={{ state: "resolved", approvalId: pending.approvalId, outcome: "stale" }}
+      respond={async () => {}}
+    />,
+  );
+  expect(html).toContain("changed or came due");
+  expect(html).not.toContain("<button");
+});

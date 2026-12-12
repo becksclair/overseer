@@ -115,7 +115,7 @@ describe("routine transcripts", () => {
 
     const after = new Ledger(path);
     cleanups.push(() => after.close());
-    expect(after.database.query("PRAGMA user_version").get()).toEqual({ user_version: 45 });
+    expect(after.database.query("PRAGMA user_version").get()).toEqual({ user_version: 46 });
     expect(after.database.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     expect(after.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(rows()).toEqual([

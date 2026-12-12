@@ -903,7 +903,7 @@ describe("routine runs", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 45 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 46 });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(memory()).toEqual(before);
     expect(before[2]).toHaveLength(2);
