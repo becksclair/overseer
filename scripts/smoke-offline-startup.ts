@@ -81,7 +81,8 @@ export function loopbackJson(url: string, timeoutMs: number): Promise<unknown> {
       clearTimeout(deadline);
       resolveBody(body);
     };
-    const request = get(url, (response) => {
+    // No agent: with NODE_USE_ENV_PROXY set, Bun's default agent would honour the proxy too.
+    const request = get(url, { agent: false }, (response) => {
       if (response.statusCode !== 200) {
         response.resume();
         settle(undefined);
