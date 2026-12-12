@@ -2792,19 +2792,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     (t3Inspector
       ? new T3ThreadWatcher({
           inspector: t3Inspector,
-          onEvent: (event) => {
-            void watchRules
-              .ingest({
-                eventId: event.eventId,
-                source: "t3",
-                subjectId: event.threadId,
-                kind: event.kind,
-                title: event.title,
-                summary: event.summary,
-                observedAt: event.observedAt,
-              })
-              .catch((error) => options.onError?.(error));
-          },
+          onEvent: (event) =>
+            watchRules.ingest({
+              eventId: event.eventId,
+              source: "t3",
+              subjectId: event.threadId,
+              kind: event.kind,
+              title: event.title,
+              summary: event.summary,
+              observedAt: event.observedAt,
+            }),
           onError: (error) => options.onError?.(error),
         })
       : undefined);
