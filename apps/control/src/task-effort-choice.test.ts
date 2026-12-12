@@ -67,6 +67,18 @@ describe("task effort choices", () => {
     expect(choices.settle(TASK.commandId, { state: "none", reason: "failed" })).toBe(false);
   });
 
+  test("an open reservation on a claimed task marks it provably unsent", () => {
+    const { database, choices } = store();
+    database.exec("ALTER TABLE task_dispatches ADD COLUMN state TEXT");
+    database.exec("ALTER TABLE task_dispatches ADD COLUMN queued_at TEXT");
+    database.query("UPDATE task_dispatches SET state = 'dispatching'").run();
+    expect(choices.unsentReservations()).toEqual([]);
+    choices.reserve(TASK);
+    expect(choices.unsentReservations()).toEqual([{ commandId: TASK.commandId, queued: false }]);
+    choices.settle(TASK.commandId, { state: "chosen", name: "steady", modelId: "gpt-brain" });
+    expect(choices.unsentReservations()).toEqual([]);
+  });
+
   test("rows belong to a task dispatch and go with it", () => {
     const { database, choices } = store();
     expect(() => choices.reserve({ ...TASK, commandId: "unknown" })).toThrow();
@@ -123,38 +135,39 @@ const chosen = (name: string, effort: "low" | "medium" | "high", modelId = "gpt-
 const stuck = () => new Promise<never>(() => {});
 
 describe("stored effort", () => {
-  test("a stored choice on the bound model passes its effort", () => {
-    expect(storedEffort(chosen("deep", "high"), SELECTION, model("medium"))).toBe("high");
-    // Without the option configured, a stored choice still holds for its task.
-    expect(storedEffort(chosen("deep", "high"), undefined, model("medium"))).toBe("high");
+  test("a stored choice on the bound model passes its effort, whatever is configured now", () => {
+    expect(storedEffort(chosen("deep", "high"), model("medium"))).toBe("high");
   });
 
-  test("passes nothing for the static tandem, another model, or no choice", () => {
-    expect(storedEffort(chosen("steady", "medium"), SELECTION, model("medium"))).toBeUndefined();
+  test("passes nothing for a static choice, another model, or no choice", () => {
+    // A static tandem's choice is stored without an effort.
     expect(
-      storedEffort(chosen("deep", "high", "other"), SELECTION, model("medium")),
+      storedEffort({ state: "chosen", name: "steady", modelId: "gpt-brain" }, model()),
     ).toBeUndefined();
-    expect(
-      storedEffort(chosen("deep", "max" as "high"), SELECTION, model("medium")),
-    ).toBeUndefined();
-    expect(storedEffort({ state: "none", reason: "failed" }, SELECTION, model())).toBeUndefined();
-    expect(storedEffort({ state: "reserved" }, SELECTION, model())).toBeUndefined();
-    expect(storedEffort(undefined, SELECTION, model())).toBeUndefined();
+    expect(storedEffort(chosen("deep", "high", "other"), model("medium"))).toBeUndefined();
+    expect(storedEffort(chosen("deep", "max" as "high"), model("medium"))).toBeUndefined();
+    expect(storedEffort({ state: "none", reason: "failed" }, model())).toBeUndefined();
+    expect(storedEffort({ state: "reserved" }, model())).toBeUndefined();
+    expect(storedEffort(undefined, model())).toBeUndefined();
   });
 });
 
 describe("choosing a tandem", () => {
   const candidates = applicableCandidates(SELECTION, model("medium"))!;
   const run = (
-    options: { probe?: () => Promise<void>; pick?: TandemPicker; timeoutMs?: number },
+    options: {
+      probe?: (signal: AbortSignal) => Promise<void>;
+      pick?: TandemPicker;
+      timeoutMs?: number;
+    },
     request: { signal?: AbortSignal; stillWanted?: () => boolean } = {},
   ) => {
     const calls = { probe: 0, pick: [] as Parameters<TandemPicker>[0][] };
     const outcome = chooseTandem(
       {
-        probe: async () => {
+        probe: async (signal) => {
           calls.probe++;
-          await options.probe?.();
+          await options.probe?.(signal);
         },
         pick: async (input) => {
           calls.pick.push(input);
@@ -207,9 +220,17 @@ describe("choosing a tandem", () => {
     ).toEqual({ state: "none", reason: "failed" });
   });
 
-  test("the deadline covers a stuck probe and a stuck pick", async () => {
-    const probe = run({ probe: stuck, timeoutMs: 20 });
+  test("the deadline covers a stuck probe and a stuck pick, and aborts each", async () => {
+    let probeSignal: AbortSignal | undefined;
+    const probe = run({
+      probe: (signal) => {
+        probeSignal = signal;
+        return stuck();
+      },
+      timeoutMs: 20,
+    });
     expect(await probe.outcome).toEqual({ state: "none", reason: "timeout" });
+    expect(probeSignal?.aborted).toBe(true);
     expect(probe.calls.pick).toHaveLength(0);
 
     let pickSignal: AbortSignal | undefined;
@@ -227,9 +248,20 @@ describe("choosing a tandem", () => {
   test("a cancel aborts a stuck probe, and a late answer is ignored", async () => {
     const abort = new AbortController();
     const probe = Promise.withResolvers<void>();
-    const { outcome, calls } = run({ probe: () => probe.promise }, { signal: abort.signal });
+    let probeSignal: AbortSignal | undefined;
+    const { outcome, calls } = run(
+      {
+        probe: (signal) => {
+          probeSignal = signal;
+          return probe.promise;
+        },
+      },
+      { signal: abort.signal },
+    );
+    await Bun.sleep(0);
     abort.abort();
     expect(await outcome).toEqual({ state: "none", reason: "cancelled" });
+    expect(probeSignal?.aborted).toBe(true);
     probe.resolve();
     await Bun.sleep(0);
     expect(calls.pick).toHaveLength(0);

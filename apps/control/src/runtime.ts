@@ -700,7 +700,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
     migrateTaskEffortChoices(ledger.database);
-    // A choice a previous process was still making is never asked about again.
+    // A choice settles before its task is sent, so a task whose choice a previous process was still
+    // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
+    // Ended first, then abandoned, so a stop between the two repeats only what is left.
+    for (const { commandId, queued } of effortChoices.unsentReservations())
+      if (queued) ledger.requeueTaskDispatch(commandId);
+      else
+        ledger.appendTaskEvent(
+          commandId,
+          {
+            eventId: `dispatch-failed:${commandId}`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskFailed",
+            payload: {
+              code: "operator_unavailable",
+              message: "Overseer stopped before the task was sent",
+              retryable: true,
+            },
+          },
+          "failed",
+        );
+    // The choice is never asked about again.
     effortChoices.abandonUnsettled();
     recovered = ledger.recoverTaskDispatches();
     recoveredActions = ledger.recoverOperatorActions();
@@ -1608,36 +1629,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** The effort the task's stored choice gives a prompt to `operator`, if any. */
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
     driverOf(operator.target) === "brain"
-      ? storedEffort(
-          effortChoices.lookup(task.commandId),
-          options.taskEffort?.selection,
-          operator.target.model,
-        )
+      ? storedEffort(effortChoices.lookup(task.commandId), operator.target.model)
       : undefined;
 
   /**
    * Picks the task's effort once, before its first send, when the option applies to the bound
    * brain model. The reservation comes before anything is asked, so a task is never asked about
    * twice, even across restart; a choice still being made when the owner, the task or the thread
-   * changes ends as cancelled, and its answer is ignored.
+   * changes ends as cancelled, and its answer is ignored. False when the task must not be sent:
+   * overseerd began closing mid-choice, so the reservation stays open and startup ends the task
+   * as unsent.
    */
   const chooseTaskEffort = async (
     claimed: ActiveTask,
     operator: OperatorContract,
     owner: DaemonToolScope,
     isCurrent: () => boolean,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const config = options.taskEffort;
-    if (!config || driverOf(operator.target) !== "brain") return;
+    if (!config || driverOf(operator.target) !== "brain") return true;
     const candidates = applicableCandidates(config.selection, operator.target.model);
-    if (!candidates) return;
+    if (!candidates) return true;
     const stillWanted = () =>
       !closing &&
       !claimed.cancelledBy &&
       canStillSend(claimed, operator) &&
       isCurrent() &&
       service.ownsDesktopBrain(owner);
-    if (!stillWanted() || !effortChoices.reserve(claimed)) return;
+    if (!stillWanted() || !effortChoices.reserve(claimed)) return true;
     const abort = new AbortController();
     effortChoicesInFlight.set(claimed.commandId, abort);
     try {
@@ -1647,17 +1666,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         signal: abort.signal,
         stillWanted,
       });
+      if (closing) return false;
       effortChoices.settle(
         claimed.commandId,
-        outcome.state === "chosen"
-          ? {
+        outcome.state === "none"
+          ? outcome
+          : {
               state: "chosen",
               name: outcome.tandem.name,
               modelId: outcome.tandem.model.model,
-              effort: effortOfTandem(outcome.tandem),
-            }
-          : outcome,
+              // The static tandem is stored without an effort: the generation's own stands.
+              ...(outcome.tandem !== config.selection.static && {
+                effort: effortOfTandem(outcome.tandem),
+              }),
+            },
       );
+      return true;
     } finally {
       effortChoicesInFlight.delete(claimed.commandId);
     }
@@ -1876,18 +1900,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         !claimed.transcriptTail &&
         claimed.ingestionPolicy === "eligible"
       ) {
+        let sendable: boolean;
         try {
-          await chooseTaskEffort(
+          sendable = await chooseTaskEffort(
             claimed,
             operator,
             foregroundTools.scope,
             () => foregroundTools.isCurrent?.() ?? true,
           );
         } catch (error) {
+          // A choice that could not be recorded must not let the task out unrecorded.
           options.onError?.(error);
+          sendable = false;
         }
+        // Closing: the open reservation tells the next start this task was never sent.
+        if (!sendable && closing) return;
+        if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
-      if (operator) {
+      if (operator && !result) {
         if (!canStillSend(claimed, operator))
           result = { ...NOT_SENT, commandId: claimed.commandId };
         else {

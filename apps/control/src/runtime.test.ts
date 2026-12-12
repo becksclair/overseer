@@ -13933,6 +13933,7 @@ const brainTandem = (
     options: [{ id: "reasoningEffort", value: effort }],
   },
 });
+const neverAnswers = () => new Promise<never>(() => {});
 const ended = (events: { type: string }[]) =>
   events.some((e) => ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(e.type));
 
@@ -13948,7 +13949,8 @@ describe("a typed task's effort choice", () => {
     options: {
       ledgerPath?: string;
       pick?: TandemPicker;
-      probe?: () => Promise<void>;
+      probe?: (signal: AbortSignal) => Promise<void>;
+      principal?: "admin" | "device";
       selection?: TaskEffortSelection | null;
       timeoutMs?: number;
       fixture?: ReturnType<typeof startCodexSseFixture>;
@@ -13980,13 +13982,14 @@ describe("a typed task's effort choice", () => {
         ledger.operatorGenerationDriver(id, generation),
       ),
       brainCredentialsConfigured: true,
-      authenticate: () => ({ kind: "admin" }),
+      authenticate: () =>
+        options.principal === "device" ? { kind: "device", deviceId: "phone" } : { kind: "admin" },
       ...(selection && {
         taskEffort: {
           selection,
-          probe: async () => {
+          probe: async (signal) => {
             calls.probes++;
-            await (options.probe ?? (() => brain.manager.probe()))();
+            await (options.probe ?? (() => brain.manager.probe()))(signal);
           },
           pick: (request) => {
             calls.picks.push(request);
@@ -14012,15 +14015,22 @@ describe("a typed task's effort choice", () => {
         );
         connectionEpoch = (await inbox.type("session")).connectionEpoch;
       },
-      async type(commandId: string, instruction: string, type = "TaskSteer") {
+      async type(
+        commandId: string,
+        instruction: string,
+        type = "TaskSteer",
+        extra: { payload?: object; ingestionPolicy?: string; source?: string } = {},
+      ) {
         inbox!.socket.send(
           JSON.stringify({
             ...taskCommand(SESSION, connectionEpoch, commandId),
             type,
-            payload: type === "TaskSteer" ? { instruction } : {},
+            ...(extra.ingestionPolicy && { ingestionPolicy: extra.ingestionPolicy }),
+            ...(extra.source && { source: extra.source }),
+            payload: type === "TaskSteer" ? { instruction, ...extra.payload } : {},
           }),
         );
-        await inbox!.type("command");
+        return inbox!.type("command");
       },
       events: () => ledger.replay(SESSION, 0).events,
       async close(keepFixture = false) {
@@ -14067,7 +14077,12 @@ describe("a typed task's effort choice", () => {
       await d.type("effort-1", "Say hello");
       await until(() => ended(d.events()));
       expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
-      expect(d.choices.lookup("effort-1")).toMatchObject({ state: "chosen", name: "steady" });
+      // Stored without an effort, so no later configuration can turn it into one.
+      expect(d.choices.lookup("effort-1")).toEqual({
+        state: "chosen",
+        name: "steady",
+        modelId: DEFAULT_BRAIN_MODEL,
+      });
     } finally {
       await d.close();
     }
@@ -14094,7 +14109,7 @@ describe("a typed task's effort choice", () => {
   });
 
   test.each([
-    ["the option is absent", { selection: null }, "desktop"],
+    ["the option is absent", { selection: null }],
     [
       "the owner's effort is not the static tandem's",
       {
@@ -14104,12 +14119,10 @@ describe("a typed task's effort choice", () => {
           candidates: [brainTandem("deep", "high")],
         },
       },
-      "desktop",
     ],
     [
       "a candidate runs on another model",
       { selection: { ...SELECTION, candidates: [brainTandem("deep", "high", "another-model")] } },
-      "desktop",
     ],
   ] as const)("nothing is probed or picked when %s", async (_, options) => {
     const d = await daemon(options as Parameters<typeof daemon>[0]);
@@ -14121,6 +14134,20 @@ describe("a typed task's effort choice", () => {
       expect(d.calls.picks).toHaveLength(0);
       expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
       expect(d.choices.lookup("effort-1")).toBeUndefined();
+    } finally {
+      await d.close();
+    }
+  });
+
+  test("a task the Android phone owns is never chosen for", async () => {
+    const d = await daemon({ principal: "device" });
+    try {
+      await d.open("android");
+      await d.type("effort-1", "Say hello", "TaskSteer", { source: "android" });
+      await until(() => ended(d.events()));
+      expect(d.calls.probes + d.calls.picks.length).toBe(0);
+      expect(d.choices.lookup("effort-1")).toBeUndefined();
+      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
     } finally {
       await d.close();
     }
@@ -14214,45 +14241,148 @@ describe("a typed task's effort choice", () => {
     const second = await daemon({ ledgerPath: crashed });
     try {
       expect(second.choices.lookup("effort-1")).toEqual({ state: "none", reason: "abandoned" });
-      await second.open("desktop", "resume");
-      // Claimed before the crash, it is only reconciled: never sent, never chosen for again.
-      await until(
-        () => second.ledger.taskDispatchForCommand("effort-1")?.state === "indeterminate",
-      );
+      // Its choice was still open, so it was provably never sent: it ends, not left in doubt.
+      expect(second.ledger.taskDispatchForCommand("effort-1")?.state).toBe("failed");
+      expect(second.events().find((e) => e.type === "TaskFailed")?.payload).toMatchObject({
+        code: "operator_unavailable",
+        retryable: true,
+      });
       expect(second.calls.probes).toBe(0);
       expect(second.calls.picks).toHaveLength(0);
       expect(second.fixture.requests).toHaveLength(0);
+      // The slot is free: her next task is chosen for and sent.
+      await second.open("desktop", "resume");
+      await second.type("effort-2", "Plan the whole trip");
+      await until(() => second.events().some((e) => e.type === "TaskCompleted"));
+      expect(second.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["high"]);
+      expect(second.calls.picks).toHaveLength(1);
     } finally {
       await second.close();
     }
   });
 
-  test("after a crash mid-run, the reopened daemon's retry runs at the stored effort", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "task-effort-ledger-"));
-    runtimeTemporaryDirectories.push(directory);
-    const crashed = join(directory, "crashed.sqlite");
-    const first = await daemon({ ledgerPath: join(directory, "ledger.sqlite") });
-    first.fixture.holdUntilDisconnect("Plan the whole trip");
+  test.each([
+    ["unchanged", {}],
+    // The picked tandem is now the static one: the stored row still says high.
+    [
+      "changed",
+      {
+        selection: {
+          static: brainTandem("deep", "high"),
+          candidates: [brainTandem("steady", "low")],
+        },
+      },
+    ],
+    ["removed", { selection: null }],
+  ] as const)(
+    "after a crash mid-run, the retry runs at the stored effort with configuration %s",
+    async (_, reopened) => {
+      const directory = mkdtempSync(join(tmpdir(), "task-effort-ledger-"));
+      runtimeTemporaryDirectories.push(directory);
+      const crashed = join(directory, "crashed.sqlite");
+      const first = await daemon({ ledgerPath: join(directory, "ledger.sqlite") });
+      first.fixture.holdUntilDisconnect("Plan the whole trip");
+      try {
+        await first.open();
+        await first.type("effort-1", "Plan the whole trip");
+        await until(() => first.fixture.requests.length === 1);
+        first.ledger.database.exec(`VACUUM INTO '${crashed}'`);
+      } finally {
+        await first.close();
+      }
+      const second = await daemon({ ledgerPath: crashed, ...reopened });
+      try {
+        await second.open("desktop", "resume");
+        await until(() => second.events().some((e) => e.type === "TaskCompleted"));
+        // The brain closed the interrupted run; the one quiet retry reuses the stored choice.
+        expect(second.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["high"]);
+        expect(second.fixture.requests[0]!.lastUserText).toContain("Your last attempt");
+        expect(second.calls.probes).toBe(0);
+        expect(second.calls.picks).toHaveLength(0);
+        expect(second.choices.lookup("effort-1")).toMatchObject({
+          state: "chosen",
+          effort: "high",
+        });
+      } finally {
+        await second.close();
+      }
+    },
+  );
+
+  test.each(["probe", "pick"] as const)(
+    "closing during the %s sends nothing, and the next start ends the task as unsent",
+    async (stage) => {
+      const directory = mkdtempSync(join(tmpdir(), "task-effort-ledger-"));
+      runtimeTemporaryDirectories.push(directory);
+      const ledgerPath = join(directory, "ledger.sqlite");
+      const fixture = startCodexSseFixture();
+      const first = await daemon({
+        ledgerPath,
+        fixture,
+        ...(stage === "probe" ? { probe: neverAnswers } : { pick: neverAnswers }),
+      });
+      try {
+        await first.open();
+        await first.type("effort-1", "Say hello");
+        await until(() =>
+          stage === "probe" ? first.calls.probes === 1 : first.calls.picks.length === 1,
+        );
+      } finally {
+        await first.close(true);
+      }
+      await Bun.sleep(50);
+      expect(fixture.requests).toHaveLength(0);
+      const second = await daemon({ ledgerPath, fixture });
+      try {
+        expect(second.ledger.taskDispatchForCommand("effort-1")?.state).toBe("failed");
+        expect(second.choices.lookup("effort-1")).toEqual({ state: "none", reason: "abandoned" });
+        expect(second.calls.probes + second.calls.picks.length).toBe(0);
+        expect(fixture.requests).toHaveLength(0);
+      } finally {
+        await second.close();
+      }
+    },
+  );
+
+  test("a Cancel during the pick aborts it, and nothing is sent", async () => {
+    let pickSignal: AbortSignal | undefined;
+    const d = await daemon({
+      pick: ({ signal }) => {
+        pickSignal = signal;
+        return new Promise<never>(() => {});
+      },
+    });
     try {
-      await first.open();
-      await first.type("effort-1", "Plan the whole trip");
-      await until(() => first.fixture.requests.length === 1);
-      first.ledger.database.exec(`VACUUM INTO '${crashed}'`);
+      await d.open();
+      await d.type("effort-1", "Say hello");
+      await until(() => d.calls.picks.length === 1);
+      await d.type("cancel-1", "", "TaskCancel");
+      await until(() => ended(d.events()));
+      expect(d.events().some((e) => e.type === "TaskCancelled")).toBe(true);
+      expect(pickSignal?.aborted).toBe(true);
+      expect(d.choices.lookup("effort-1")).toEqual({ state: "none", reason: "cancelled" });
+      await Bun.sleep(50);
+      expect(d.fixture.requests).toHaveLength(0);
     } finally {
-      await first.close();
+      await d.close();
     }
-    const second = await daemon({ ledgerPath: crashed });
+  });
+
+  test.each([
+    ["she asked for the transcript tail", { payload: { includeTranscriptTail: true } }],
+    ["it is excluded from ingestion", { ingestionPolicy: "exclude" }],
+  ] as const)("a typed task is never chosen for when %s", async (_, extra) => {
+    const d = await daemon();
     try {
-      await second.open("desktop", "resume");
-      await until(() => second.events().some((e) => e.type === "TaskCompleted"));
-      // The brain closed the interrupted run; the one quiet retry reuses the stored choice.
-      expect(second.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["high"]);
-      expect(second.fixture.requests[0]!.lastUserText).toContain("Your last attempt");
-      expect(second.calls.probes).toBe(0);
-      expect(second.calls.picks).toHaveLength(0);
-      expect(second.choices.lookup("effort-1")).toMatchObject({ state: "chosen", effort: "high" });
+      await d.open();
+      const receipt = await d.type("effort-1", "Say hello", "TaskSteer", extra);
+      expect(receipt.outcome).toMatchObject({ status: "accepted" });
+      await until(() => ended(d.events()));
+      expect(d.calls.probes + d.calls.picks.length).toBe(0);
+      expect(d.choices.lookup("effort-1")).toBeUndefined();
+      expect(d.fixture.requests.every((r) => r.reasoningEffort === "low")).toBe(true);
     } finally {
-      await second.close();
+      await d.close();
     }
   });
 });

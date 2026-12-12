@@ -21,8 +21,11 @@ export type TaskEffortSelection = {
 
 export type TaskEffortOptions = {
   selection: TaskEffortSelection;
-  /** Production: the brain credential probe. It runs before the picker is asked anything. */
-  probe: () => Promise<void>;
+  /**
+   * Production: the brain credential probe. It runs before the picker is asked anything; the
+   * signal ends it on Cancel, close or the deadline.
+   */
+  probe: (signal: AbortSignal) => Promise<void>;
   /** Sent the raw submitted instruction and the candidates' names and descriptions only. */
   pick: TandemPicker;
   /** Bounds the probe and the pick together. */
@@ -141,6 +144,21 @@ export class TaskEffortChoices {
     };
   }
 
+  /**
+   * Tasks claimed but provably never sent: a reservation settles before its task's first send, so
+   * one still open belongs to a send that never happened. `queued` when she chose to hold it.
+   */
+  unsentReservations(): { commandId: string; queued: boolean }[] {
+    return this.#database
+      .query<{ command_id: string; queued_at: string | null }, []>(`
+        SELECT c.command_id, d.queued_at FROM task_effort_choices c
+        JOIN task_dispatches d ON d.command_id = c.command_id
+        WHERE c.state = 'reserved' AND d.state = 'dispatching'
+      `)
+      .all()
+      .map((row) => ({ commandId: row.command_id, queued: row.queued_at !== null }));
+  }
+
   /** At startup: a reservation a previous process left open is never asked about again. */
   abandonUnsettled(): number {
     return this.#database
@@ -181,16 +199,15 @@ export function applicableCandidates(
 }
 
 /**
- * The effort a settled choice gives a send on `bound`, if any. A choice of the static tandem
- * passes none, so the generation's own effort stands; so does a choice recorded for another model.
+ * The effort a settled choice gives a send on `bound`, if any. A choice of the static tandem is
+ * stored without one, so the generation's own effort stands; so does a choice recorded for another
+ * model. It reads only the row, so a later change of configuration cannot reinterpret it.
  */
 export function storedEffort(
   choice: TaskEffortChoice | undefined,
-  selection: TaskEffortSelection | undefined,
   bound: OperatorModelSelection,
 ): RunEffort | undefined {
   if (choice?.state !== "chosen" || !choice.effort) return undefined;
-  if (choice.name === selection?.static.name) return undefined;
   if (choice.modelId !== bound.model || !isRunEffort(choice.effort)) return undefined;
   return choice.effort;
 }
@@ -227,7 +244,8 @@ export async function chooseTandem(
   });
 
   try {
-    const probed = await Promise.race([options.probe().then(() => "ok" as const), aborted]);
+    // The race still ends the wait for a probe that ignores its signal.
+    const probed = await Promise.race([options.probe(signal).then(() => "ok" as const), aborted]);
     if (probed === ABORTED) return ended() ?? { state: "none", reason: "cancelled" };
   } catch {
     return ended() ?? { state: "none", reason: "failed" };
