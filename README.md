@@ -203,7 +203,7 @@ The brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a
 What the brain offers to memory capture (Hindsight) is narrower than its transcript:
 
 - A request is offered only if its task was eligible for ingestion. Excluded tasks, and tasks with no policy, are never offered.
-- Answers are offered only until an excluded request enters the brain's context. From then on, the brain still remembers that request and answers with it in mind, so none of its later answers in that session are offered, even after a restart. Eligible requests are still offered.
+- An excluded request or a personal connector result stops automatic capture of assistant replies for the rest of that generation. The brain can still use that material in chat, even after a restart. Eligible user requests are still offered.
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
@@ -717,10 +717,10 @@ inside the configured directory. Links and embeds stay literal text.
 If the directory is unavailable or replaced, restore the configuration and
 restart the daemon to use the reader again.
 
-Enabling this option allows returned note text to reach the configured model and
-the durable brain transcript. With Hindsight capture enabled, an eligible
-assistant reply that quotes or summarizes the note may also be retained. Choose
-a directory whose contents you are willing to expose this way.
+The configured model and the local brain transcript receive the note text.
+Once a note or discovery result enters the conversation, automatic Hindsight
+capture skips the answer and later replies until Reset. An eligible request can
+still contain a note path, a search term or text you paste into chat.
 
 To look up a note without knowing its path, also set
 `OVERSEER_OBSIDIAN_DISCOVERY_PATHS` to a JSON array of 1–32 distinct, visible
@@ -827,9 +827,12 @@ unavailable before a write starts, capture retries the pending turn. Capture use
 same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
 replay.
 
-An excluded turn suppresses assistant capture for the rest of that generation, including
-across restarts. Eligible user text is still captured. Reset starts a fresh generation
-that can capture both eligible user text and assistant replies.
+An excluded turn or a result from Obsidian, Fastmail, Google Calendar or Google Contacts
+stops automatic assistant capture for that generation. This includes queued replies from
+older versions after the read. An unavailable or denied read returns no personal result
+and leaves capture unchanged. Eligible user text is still captured. Reset starts a fresh
+generation that can capture both eligible user text and assistant replies. Existing
+Hindsight memories and local transcripts stay intact.
 
 ## Documentation
 
