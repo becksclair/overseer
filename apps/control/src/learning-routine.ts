@@ -19,7 +19,7 @@ export const LEARNING_CUTOVER_RUNBOOK = {
   ],
   rollback: [
     "Pause this routine; it is refused while a run is open.",
-    "If an interrupted run paused it, acknowledge that run with acknowledgeRun on /v1/routines/:id/enable, which reactivates the routine, then pause again before its next slot. Any other open run must settle first.",
+    "If an interrupted run paused it, pass that run as acknowledgeRun to the pause. This closes the run as failed and leaves the routine paused, without reactivating it. Any other open run must settle first.",
     "Re-enable the T3 learning scheduled task only after pause succeeds. A stopped daemon is not a paused routine: on restart it runs one catch-up review.",
   ],
 } as const;
