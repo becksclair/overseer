@@ -5,19 +5,17 @@ import { z } from "zod";
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
 const tandemSchema = z.strictObject({
-  provider: z.literal("openai-codex"),
+  provider: z.enum(["openai-codex", "ollama-cloud", "anthropic"]),
   model: z.string().min(1).max(128),
   effort: z.enum(["low", "medium", "high"]),
   description: z.string().min(1).max(500),
 });
 
 // Keep only the resolved tuple in the claim. The name and description belong to the TOML.
-const learningTandem = tandemSchema.omit({ description: true }).readonly();
-
-/** The static `quietPrep` tandem may also run on Ollama Cloud or Anthropic (ADR 0002 §3), each with its own key. */
-const staticTandemSchema = tandemSchema.extend({
-  provider: z.enum(["openai-codex", "ollama-cloud", "anthropic"]),
-});
+const learningTandem = tandemSchema
+  .omit({ description: true })
+  .extend({ provider: z.literal("openai-codex") })
+  .readonly();
 
 const adaptiveSchema = z.strictObject({
   picker: z.literal("decisions"),
@@ -38,7 +36,7 @@ const quietPrepSchema = z
 const subagentsConfigSchema = z
   .strictObject({
     version: z.literal(1),
-    tandems: z.record(tandemName, staticTandemSchema),
+    tandems: z.record(tandemName, tandemSchema),
     subagents: z.strictObject({ quietPrep: quietPrepSchema }).optional(),
     foreground: z.strictObject({ tandem: tandemName, adaptive: adaptiveSchema }).optional(),
     routines: z.strictObject({ learning: z.strictObject({ tandem: tandemName }) }).optional(),
@@ -131,6 +129,8 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   }
   if (foreground) {
     const route = selection("foreground", foreground.tandem, foreground.adaptive.candidates);
+    if (route.static.model.instanceId !== "openai-codex")
+      throw new Error(`${source}: foreground requires openai-codex candidates`);
     if (route.candidates.some((t) => t.model.model !== route.static.model.model))
       throw new Error(`${source}: foreground candidates must use the same model`);
     config.foreground = route;
@@ -165,7 +165,7 @@ export type ResolvedTandem = { name: string; description: string; model: Operato
 function resolveTandem(
   source: string,
   name: string,
-  tandem: z.infer<typeof staticTandemSchema>,
+  tandem: z.infer<typeof tandemSchema>,
   catalog: OperatorCatalog,
 ): ResolvedTandem {
   return {
@@ -191,7 +191,7 @@ export function claimedLearningModel(
 function resolveModel(
   source: string,
   name: string,
-  tandem: Omit<z.infer<typeof staticTandemSchema>, "description">,
+  tandem: Omit<z.infer<typeof tandemSchema>, "description">,
   catalog: OperatorCatalog,
 ): OperatorModelSelection {
   const model = catalog.providers
@@ -234,6 +234,10 @@ const candidatesSchema = z
       candidates.every((name) => Object.hasOwn(tandems, name)),
     { message: "Define exactly the candidate tandems", path: ["tandems"] },
   )
+  .refine(({ tandems }) => new Set(Object.values(tandems).map((t) => t.provider)).size === 1, {
+    message: "Candidates must use the same provider",
+    path: ["tandems"],
+  })
   .refine(
     ({ tandems }) =>
       new Set(Object.values(tandems).map((t) => `${t.provider}/${t.model}/${t.effort}`)).size ===
@@ -242,9 +246,8 @@ const candidatesSchema = z
   );
 
 /**
- * Validates an adaptive selection against the brain catalog: two to four distinct
- * candidates on the brain's provider, each defined once and runnable, including the static tandem
- * used whenever the picker gives no usable answer.
+ * The daemon selects one provider and checks its credential before it asks the picker.
+ * All candidates, including the default, must run on that provider.
  */
 export function adaptiveCandidates(
   input: unknown,

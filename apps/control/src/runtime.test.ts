@@ -68,10 +68,12 @@ import { TaskEffortChoices } from "./task-effort-choice.ts";
 import {
   ANTHROPIC_PROVIDER,
   anthropicAmbientSettings,
+  anthropicCatalog,
   AnthropicChildManager,
   BRAIN_PROVIDER,
   BrainOperatorManager,
   OLLAMA_CLOUD_PROVIDER,
+  ollamaCloudCatalog,
   OllamaCloudChildManager,
 } from "@overseer/brain-operator";
 import {
@@ -12932,11 +12934,18 @@ async function quietPrepCall(
   // Composed as main.ts does from the file; it replaces the scripted route above.
   const { decisions } = options;
   const configured =
-    decisions && parseSubagentsConfig(decisions.config, await brain.catalog()).quietPrep;
+    decisions &&
+    parseSubagentsConfig(decisions.config, {
+      providers: [
+        ...(await brain.catalog()).providers,
+        ...(ollama ? ollamaCloudCatalog().providers : []),
+        ...(anthropic ? anthropicCatalog().providers : []),
+      ],
+    }).quietPrep;
   const quietPrep =
     decisions && configured
       ? {
-          brain: recordingBrain,
+          brain: ollama ?? anthropic ?? recordingBrain,
           model: configured.model,
           ...(configured.adaptive && {
             adaptive: {
@@ -13801,6 +13810,44 @@ const hanging = (signal: AbortSignal) =>
   );
 
 describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
+  test.each([
+    [OLLAMA_CLOUD_PROVIDER, "gpt-oss:120b", "gpt-oss:120b"],
+    [ANTHROPIC_PROVIDER, "claude-haiku-5-5", "claude-sonnet-5-5"],
+  ])(
+    "picks once on %s using that provider's key without a Codex grant",
+    async (provider, fast, deep) => {
+      const decisions = fakeDecisions(answered("quiet-deep", 1));
+      const config = ADAPTIVE_SUBAGENTS.replaceAll(BRAIN_PROVIDER, provider)
+        .replace("gpt-6.1-terra", fast)
+        .replace("gpt-6.2-sol", deep);
+      const call = await quietPrepCall({
+        withCredential: false,
+        ...(provider === OLLAMA_CLOUD_PROVIDER
+          ? { ollama: { withKey: true } }
+          : { anthropic: true }),
+        decisions: { config, fetch: decisions.fetcher },
+      });
+      try {
+        const endpoint = provider === OLLAMA_CLOUD_PROVIDER ? call.completions : call.messages;
+        endpoint.answer(() => '"Dinner at Casa Lumbre at 8."');
+        await call.prepare();
+        await until(() => call.openAiRealtime.backgrounds.length === 1);
+        expect(decisions.bodies).toHaveLength(1);
+        expect(call.fixture.requests).toEqual([]);
+        expect(call.manager.created).toEqual([]);
+        const requests = [...call.completions.requests, ...call.messages.requests];
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject(
+          provider === OLLAMA_CLOUD_PROVIDER
+            ? { model: deep, reasoningEffort: "high", authorization: "Bearer fixture-ollama-key" }
+            : { model: deep, outputConfig: { effort: "high" }, apiKey: FIXTURE_ANTHROPIC_KEY },
+        );
+      } finally {
+        await call.close();
+      }
+    },
+  );
+
   test("a confident pick runs its tandem on the wire, and Decisions sees only the excerpt and candidates", async () => {
     const decisions = fakeDecisions(answered("quiet-deep", 0.9));
     const call = await quietPrepCall({

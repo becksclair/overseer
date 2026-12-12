@@ -159,6 +159,13 @@ tandem = "quotes"
     ).toThrow("invalid");
   });
 
+  test("foreground still requires Codex even when every candidate uses the same API-key model", () => {
+    const text = foreground
+      .replaceAll("openai-codex", "ollama-cloud")
+      .replaceAll("fixture-reasoner", "gpt-oss:120b");
+    expect(() => parseSubagentsConfig(text, ollamaCloudCatalog())).toThrow("foreground");
+  });
+
   test("rejects a second supported model even on the same provider", () => {
     const provider = catalog.providers[0]!;
     const second = { ...provider.models[0]!, id: "another-reasoner" };
@@ -580,20 +587,20 @@ candidates = ["fast", "deep"]
       "Define exactly the tandems used",
     ],
     [
-      "an Ollama Cloud candidate",
+      "an Ollama Cloud candidate alongside Codex",
       adaptive.replace(
         'provider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "high"',
         'provider = "ollama-cloud"\nmodel = "gpt-oss:120b"\neffort = "high"',
       ),
-      "invalid",
+      "same provider",
     ],
     [
-      "an Anthropic candidate",
+      "an Anthropic candidate alongside Codex",
       adaptive.replace(
         'provider = "openai-codex"\nmodel = "fixture-reasoner"\neffort = "high"',
         'provider = "anthropic"\nmodel = "claude-haiku-5-5"\neffort = "high"',
       ),
-      "invalid",
+      "same provider",
     ],
     [
       "a candidate effort the model lacks",
