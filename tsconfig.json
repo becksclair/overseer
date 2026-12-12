@@ -9,7 +9,6 @@
     { "path": "./packages/personas" },
     { "path": "./packages/protocol" },
     { "path": "./packages/session-core" },
-    { "path": "./packages/opencode-operator" },
     { "path": "./packages/operator-contract" },
     { "path": "./packages/brain-operator" },
     { "path": "./packages/t3-operator" },

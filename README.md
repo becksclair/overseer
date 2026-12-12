@@ -380,7 +380,6 @@ packages/
   provider-gemini/     # WebSocket client, event forwarding, and turn assembly
   operator-contract/   # operator actions, events, recovery, and thread targets
   t3-operator/         # T3 MCP adapter and thread inspection
-  opencode-operator/   # legacy OpenCode adapter
   personas/            # validated Base/Sky packages, composition, and snapshot hashes
 ```
 
@@ -452,7 +451,7 @@ For ongoing Android Gemini live-audio regression testing, the private emulator m
 
 ## Spike commands
 
-The workspace pins Bun `1.4.5`, Java `21.0.13.1`, OpenCode SDK `1.19.6`, and Capacitor `8.6.2`.
+The workspace pins Bun `1.4.5`, Java `21.0.13.1`, and Capacitor `8.6.2`.
 
 ```bash
 bun install
@@ -806,7 +805,7 @@ The runnable daemon/operator boundary and crash-recovery state machine are recor
 The implemented settings ownership, persistence, application, and client contract is recorded in [`docs/architecture/settings-control.md`](docs/architecture/settings-control.md).
 The persona package, immutable snapshot, prompt projection, and unified spoken-execution contract is recorded in [`docs/architecture/persona-packages.md`](docs/architecture/persona-packages.md).
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
-The evidence-only OpenCode dispatch probe and its no-auto-replay limit are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
+The evidence-only OpenCode dispatch probe and its no-auto-replay limit, from before the OpenCode adapter was retired, are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
 The desktop session-library lifecycle gate is recorded in [`docs/testing/desktop-session-library.md`](docs/testing/desktop-session-library.md).
 The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).
 The current voice-first interaction, attachment, QR, and device-management contracts are recorded in [`docs/architecture/desktop-interaction-and-enrollment.md`](docs/architecture/desktop-interaction-and-enrollment.md).

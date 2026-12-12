@@ -44,7 +44,6 @@
     "spike:android-gemini-emulator": "OVERSEER_ENABLE_GEMINI=1 bun run scripts/android-gemini-emulator-voice-acceptance.ts"
   },
   "devDependencies": {
-    "@opencode-ai/sdk": "1.19.6",
     "@types/bun": "1.4.4",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
