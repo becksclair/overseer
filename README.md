@@ -148,9 +148,11 @@ refused while a run is still open. Re-enable the T3 task only after the pause su
 A stopped daemon is not a paused routine. When the daemon restarts, an active routine runs one
 catch-up review for the slots it missed.
 
-If an interrupted run paused the routine, the pause is refused until you acknowledge that run.
-Acknowledge it with `acknowledgeRun` on `POST /v1/routines/:id/enable`. This reactivates the
-routine, so pause it again before its next slot. Any other open run must settle first.
+If an interrupted run paused the routine, a plain pause is refused while that run is open. Name the
+run in the pause instead: `POST /v1/routines/learning/pause {revision, acknowledgeRun}`. In one step
+this closes the run as failed, keeps its explanation, and leaves the routine paused with nothing
+scheduled. Any other open run must settle first. To resume the review in the daemon instead,
+acknowledge the run with `acknowledgeRun` on `POST /v1/routines/:id/enable`.
 
 To move the review to the daemon again later, activate the same routine. The review checkpoint
 and learned skills are kept, so neither scheduler repeats a reviewed record. Pausing never

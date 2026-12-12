@@ -791,14 +791,29 @@ export class ReminderStore {
   /**
    * Pauses a routine at `revision` as its administrator, so nothing it schedules runs until it is
    * activated again. Refused while any run is open, so a paused routine has nothing in flight.
+   * `acknowledgeRun` names the interrupted run that paused it: that run is closed as failed, its
+   * explanation kept, in the same step, so the routine never has to be reactivated first.
    */
-  pauseRoutine(id: string, revision: number, now: number): ExecutorRoutine {
+  pauseRoutine(
+    id: string,
+    revision: number,
+    now: number,
+    acknowledgeRun?: string,
+  ): ExecutorRoutine {
     return this.#transaction(() => {
       const row = this.#routine(id);
       if (!row || row.action === null || (row.paused_at === null && row.next_due_at === null))
         throw new ReminderNotFoundError("No routine with that ID");
       if (row.revision !== revision)
         throw new ReminderConflictError(`Routine is at revision ${row.revision}`);
+      if (acknowledgeRun !== undefined) {
+        if (row.paused_by_run !== acknowledgeRun)
+          throw new ReminderConflictError("The routine was not paused by that run");
+        if (!closeInterruptedRun(this.#database, id, acknowledgeRun, now))
+          throw new RoutineUnresolvedError(
+            "That run is not known to have stopped; it stays open until it settles",
+          );
+      }
       if (hasOpenExecution(this.#database, id))
         throw new RoutineUnresolvedError(
           "A run of this routine is still open; pause it once that run settles",
@@ -1322,8 +1337,8 @@ export class ReminderClock {
     return this.#store.stageRoutine(input, this.#now());
   }
 
-  pauseRoutine(id: string, revision: number) {
-    const routine = this.#store.pauseRoutine(id, revision, this.#now());
+  pauseRoutine(id: string, revision: number, acknowledgeRun?: string) {
+    const routine = this.#store.pauseRoutine(id, revision, this.#now(), acknowledgeRun);
     this.#tick(true);
     return routine;
   }

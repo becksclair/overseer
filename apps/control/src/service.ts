@@ -1507,8 +1507,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (typeof body.revision !== "number" || !Number.isInteger(body.revision))
             throw new Error("revision is required");
           if (!routine) throw new ReminderNotFoundError("No learning routine has been provisioned");
-          if (step === "pause")
-            return json({ routine: reminders.pauseRoutine(routine.id, body.revision) });
+          if (step === "pause") {
+            if (body.acknowledgeRun !== undefined && typeof body.acknowledgeRun !== "string")
+              throw new Error("acknowledgeRun must be a run ID");
+            return json({
+              routine: reminders.pauseRoutine(routine.id, body.revision, body.acknowledgeRun),
+            });
+          }
           if (body.quiesced !== true)
             throw new Error(
               "quiesced must be true: disable the old learning schedule and confirm no review is queued or running first",

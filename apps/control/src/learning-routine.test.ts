@@ -53,7 +53,39 @@ async function harness() {
     ((await (await call("/v1/routines/learning")).json()) as { routine: Routine | null }).routine;
   const routineRows = () =>
     ledger.database.query("SELECT count(*) AS count FROM routines").get() as { count: number };
-  return { ledger, call, routine, routineRows };
+  return { directory, ledger, call, routine, routineRows };
+}
+
+/** Records, as the runner would, that a run whose owner certainly stopped paused the routine. */
+function interruptedRun(ledger: Ledger, routineId: string, now: number, interrupted = true) {
+  const runId = crypto.randomUUID();
+  ledger.database
+    .query(
+      `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+       VALUES (?, ?, ?, ?, 'claimed', ?)`,
+    )
+    .run(runId, routineId, `slot:${now}`, now, now);
+  claimExecution(ledger.database, {
+    runId,
+    routineId,
+    title: "Learning review",
+    action: JSON.stringify({ executor: "learning", input: null }),
+    dueAt: now,
+    now,
+  });
+  ledger.database
+    .query(
+      `UPDATE routine_executions SET state = 'indeterminate', interrupted_at = ?,
+         error = 'The learning run stopped before it finished' WHERE run_id = ?`,
+    )
+    .run(interrupted ? now : null, runId);
+  ledger.database
+    .query(
+      `UPDATE routines SET paused_at = ?, paused_by_run = ?, next_due_at = NULL
+        WHERE routine_id = ?`,
+    )
+    .run(now, runId, routineId);
+  return runId;
 }
 
 const errorOf = async (response: Response) =>
@@ -234,34 +266,7 @@ describe("learning routine provisioning", () => {
       )
       .run(new Date().toISOString());
     // A run whose owner certainly stopped paused the routine, as the runner records it.
-    const runId = crypto.randomUUID();
-    const now = Date.now();
-    ledger.database
-      .query(
-        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
-         VALUES (?, ?, ?, ?, 'claimed', ?)`,
-      )
-      .run(runId, id, `slot:${now}`, now, now);
-    claimExecution(ledger.database, {
-      runId,
-      routineId: id,
-      title: "Learning review",
-      action: JSON.stringify({ executor: "learning", input: null }),
-      dueAt: now,
-      now,
-    });
-    ledger.database
-      .query(
-        `UPDATE routine_executions SET state = 'indeterminate', interrupted_at = ?,
-           error = 'The learning run stopped before it finished' WHERE run_id = ?`,
-      )
-      .run(now, runId);
-    ledger.database
-      .query(
-        `UPDATE routines SET paused_at = ?, paused_by_run = ?, next_due_at = NULL
-          WHERE routine_id = ?`,
-      )
-      .run(now, runId, id);
+    const runId = interruptedRun(ledger, id, Date.now());
 
     const listed = (await (await call("/v1/routines/paused", "GET", undefined, DEVICE)).json()) as {
       routines: Array<{ id: string; revision: number; pausedBy: { interruptedAt?: string } }>;
@@ -321,5 +326,135 @@ describe("learning routine provisioning", () => {
     expect(
       ledger.database.query("SELECT next_due_at FROM routines WHERE routine_id = ?").get(id),
     ).toEqual({ next_due_at: null });
+  });
+
+  test("pausing with acknowledgeRun closes an interrupted run and leaves the routine paused", async () => {
+    const { directory, ledger, call, routine } = await harness();
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    const { id } = (await routine())!;
+    const now = Date.now();
+    const runId = interruptedRun(ledger, id, now);
+
+    const paused = await call("/v1/routines/learning/pause", "POST", {
+      revision: 2,
+      acknowledgeRun: runId,
+    });
+    expect(paused.status).toBe(200);
+    const { routine: after } = (await paused.json()) as { routine: Routine };
+    expect(after).toMatchObject({ id, revision: 3, state: "paused", pausedBy: null });
+    expect(after.nextDueAt).toBeUndefined();
+    // The run is closed as failed, keeping its explanation, and never runs again.
+    expect(
+      ledger.database
+        .query("SELECT state, error, interrupted_at FROM routine_executions WHERE run_id = ?")
+        .get(runId),
+    ).toEqual({
+      state: "failed",
+      error: "The learning run stopped before it finished",
+      interrupted_at: now,
+    });
+    // Its administrator paused it, so an active device cannot resume it.
+    ledger.database
+      .query(
+        `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+         VALUES ('phone', 'Phone', 'fixture-hash', 'active', ?)`,
+      )
+      .run(new Date().toISOString());
+    const deviceEnable = await call(`/v1/routines/${id}/enable`, "POST", { revision: 3 }, DEVICE);
+    expect(deviceEnable.status).toBe(409);
+    expect((await errorOf(deviceEnable)).message).toBe("Routine was paused by its administrator");
+
+    // Nothing is claimed across its next slots, before or after the ledger is reopened.
+    const runs = () =>
+      ledger.database.query("SELECT count(*) AS count FROM routine_runs").get() as {
+        count: number;
+      };
+    ledger.reminders.fireDue(now + 3 * DAY, now - DAY);
+    expect(runs()).toEqual({ count: 1 });
+    ledger.close();
+    const reopened = new Ledger(join(directory, "ledger.sqlite"));
+    cleanups.push(() => reopened.close());
+    reopened.reminders.fireDue(now + 6 * DAY, now + 3 * DAY);
+    expect(reopened.database.query("SELECT count(*) AS count FROM routine_runs").get()).toEqual({
+      count: 1,
+    });
+    expect(reopened.reminders.executorRoutine("learning")).toMatchObject({
+      revision: 3,
+      state: "paused",
+      pausedBy: null,
+    });
+  });
+
+  test("an acknowledging pause that cannot apply changes nothing", async () => {
+    const { ledger, call, routine } = await harness();
+    await call("/v1/routines/learning", "PUT", { ...SCHEDULE, clientRequestId: "cutover" });
+    await call("/v1/routines/learning/activate", "POST", { revision: 1, quiesced: true });
+    const { id } = (await routine())!;
+    const now = Date.now();
+    const state = () => ({
+      routines: ledger.database.query("SELECT * FROM routines").all(),
+      executions: ledger.database.query("SELECT * FROM routine_executions ORDER BY run_id").all(),
+      runs: ledger.database.query("SELECT * FROM routine_runs ORDER BY run_id").all(),
+    });
+    const pause = (body: object, token = ADMIN) =>
+      call("/v1/routines/learning/pause", "POST", body, token);
+
+    // An active routine was paused by no run.
+    const active = state();
+    const notPausedByRun = await pause({ revision: 2, acknowledgeRun: crypto.randomUUID() });
+    expect(notPausedByRun.status).toBe(409);
+    expect((await errorOf(notPausedByRun)).message).toBe("The routine was not paused by that run");
+    expect(state()).toEqual(active);
+
+    // A run whose owner may still be live stays open.
+    const live = interruptedRun(ledger, id, now, false);
+    const before = state();
+    const unresolved = await pause({ revision: 2, acknowledgeRun: live });
+    expect(unresolved.status).toBe(409);
+    expect((await errorOf(unresolved)).message).toBe(
+      "That run is not known to have stopped; it stays open until it settles",
+    );
+    expect(state()).toEqual(before);
+    ledger.database
+      .query("UPDATE routine_executions SET interrupted_at = ? WHERE run_id = ?")
+      .run(now, live);
+    const acknowledgeable = state();
+
+    for (const [body, token, status] of [
+      [{ revision: 1, acknowledgeRun: live }, ADMIN, 409],
+      [{ revision: 2, acknowledgeRun: crypto.randomUUID() }, ADMIN, 409],
+      [{ revision: 2, acknowledgeRun: 7 }, ADMIN, 400],
+      [{ revision: 2, acknowledgeRun: live }, DEVICE, 403],
+    ] as const) {
+      expect((await pause(body, token)).status).toBe(status);
+      expect(state()).toEqual(acknowledgeable);
+    }
+
+    // Once that run has settled, another run may be open (the schema allows one per routine).
+    // Neither run can be acknowledged: the settled one is not interrupted, the open one did not
+    // pause the routine. Nothing changes either way.
+    ledger.database
+      .query("UPDATE routine_executions SET state = 'failed', settled_at = ? WHERE run_id = ?")
+      .run(now, live);
+    const other = crypto.randomUUID();
+    ledger.database
+      .query(
+        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+         VALUES (?, ?, 'slot:other', ?, 'claimed', ?)`,
+      )
+      .run(other, id, now, now);
+    claimExecution(ledger.database, {
+      runId: other,
+      routineId: id,
+      title: "Learning review",
+      action: JSON.stringify({ executor: "learning", input: null }),
+      dueAt: now,
+      now,
+    });
+    const withOther = state();
+    expect((await pause({ revision: 2, acknowledgeRun: live })).status).toBe(409);
+    expect((await pause({ revision: 2, acknowledgeRun: other })).status).toBe(409);
+    expect(state()).toEqual(withOther);
   });
 });
