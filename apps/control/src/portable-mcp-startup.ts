@@ -15,7 +15,8 @@ const capabilitySchema = z.strictObject({
   revision: z.string().regex(/^[a-f0-9]{64}$/),
 });
 const roots = z.array(z.string().refine(isAbsolute)).min(1).optional();
-const namedSource = capabilitySchema.extend({ name: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/) });
+const identifier = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/);
+const namedSource = capabilitySchema.extend({ name: identifier, key: identifier.optional() });
 const sources = z
   .array(namedSource)
   .min(1)
@@ -92,17 +93,20 @@ export function configuredPortableMcpRead(
 
 function statusRead(
   loader: PortableMcp,
-  source: z.infer<typeof capabilitySchema> & { name?: string },
+  source: z.infer<typeof capabilitySchema> | z.infer<typeof namedSource>,
 ) {
-  const { plugin, server, tool, revision, name: alias } = source;
+  const { plugin, server, tool, revision } = source;
+  const { name: alias, key } = "name" in source ? source : {};
   const name = alias ? `portable_status_${alias}` : "portable_status";
   const capability = { plugin, server, tool };
+  const empty = z.strictObject({});
   const read = portableMcpRead(loader, {
     name,
     description: alias
       ? `Read the configured ${alias} status.`
       : "Read the configured status source.",
-    inputSchema: z.strictObject({}),
+    // Pi advertises the schema's input. Only the daemon derives the MCP arguments.
+    inputSchema: key === undefined ? empty : empty.transform(() => ({ key })),
     outputSchema: z.strictObject({ status: z.string().min(1).max(256) }),
     capability,
     revision,
@@ -112,7 +116,9 @@ function statusRead(
         target.server === server &&
         target.tool === tool &&
         pinnedRevision === revision &&
-        Object.keys(args).length === 0
+        (key === undefined
+          ? Object.keys(args).length === 0
+          : Object.keys(args).length === 1 && Object.hasOwn(args, "key") && args.key === key)
       );
     },
   });

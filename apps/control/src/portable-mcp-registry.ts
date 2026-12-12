@@ -30,7 +30,7 @@ export function portableMcpRead(
   return {
     bind({ isCurrent }: { isCurrent: () => boolean }) {
       return {
-        tools: [{ name, description, inputSchema }],
+        tools: [{ name, description, inputSchema, validateRawArguments: true }],
         async invoke(
           requestedName: string,
           args: unknown,
