@@ -334,6 +334,102 @@ test("local mode reads typed steps and their real status from the ledger without
   expect(JSON.stringify(packet)).not.toContain("private");
 });
 
+/** A final reply, which the ledger records with its dispatch's task ID. */
+function recordReply(
+  ledger: Database,
+  sequence: number,
+  eventId: string,
+  options: {
+    session?: string;
+    command?: string;
+    taskId?: string;
+    type?: string;
+    source?: string;
+    policy?: string;
+    displayed?: boolean | number;
+  } = {},
+) {
+  const command = options.command ?? "command-9";
+  ledger.query("INSERT INTO session_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+    eventId,
+    options.session ?? "session",
+    options.type ?? "AssistantTurnFinal",
+    new Date().toISOString(),
+    sequence,
+    command,
+    JSON.stringify({
+      taskId: options.taskId ?? command,
+      source: options.source ?? "operator",
+      ingestionPolicy: options.policy ?? "eligible",
+      payload: {
+        turnId: "reply",
+        text: "private reply",
+        displayed: options.displayed ?? true,
+      },
+    }),
+  );
+}
+
+/** A tool step, then a rich final reply shown as a display (whose item ID contains colons). */
+function richReplyTask(ledger: Database) {
+  recordStep(ledger, 1, "t3:tool:settled:progress", {
+    itemId: "tool",
+    item: { type: "dynamic_tool", local: true, status: "completed", tool: "files.read" },
+  });
+  recordStep(
+    ledger,
+    2,
+    "t3:msg:a:b:display:display",
+    { text: "private display body" },
+    { type: "TaskDisplay", policy: "exclude" },
+  );
+}
+
+test("local mode describes a task whose final reply was also shown as a display", async () => {
+  const { db, add, ledger } = fixture();
+  const ref = add(9);
+  richReplyTask(ledger);
+  recordReply(ledger, 3, "t3:msg:a:b:text:assistant-text");
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(ref);
+  expect(packet?.actions).toEqual([
+    { kind: "dynamic_tool", status: "completed", tool: "files.read" },
+  ]);
+  expect(JSON.stringify(packet)).not.toContain("private");
+});
+
+test("a display is set aside only as the companion of that task's own displayed reply", async () => {
+  for (const reply of [
+    // No reply, or a reply for another item: a display tool's own result.
+    undefined,
+    ["t3:msg:a:text:assistant-text"],
+    ["t3:msg:a:b:display-summary:assistant-text"],
+    // Not the same task's eligible operator reply, before its terminal.
+    ["t3:msg:a:b:text:assistant-text", { displayed: false }],
+    ["t3:msg:a:b:text:assistant-text", { displayed: 1 }],
+    ["t3:msg:a:b:text:assistant-text", { taskId: "command-8" }],
+    ["t3:msg:a:b:text:assistant-text", { command: "command-8" }],
+    ["t3:msg:a:b:text:assistant-text", { session: "other" }],
+    ["t3:msg:a:b:text:assistant-text", { policy: "exclude" }],
+    ["t3:msg:a:b:text:assistant-text", { source: "openai" }],
+    ["t3:msg:a:b:text:assistant-text", { type: "TaskProgress" }],
+  ] as const) {
+    const { db, add, ledger } = fixture();
+    const pending = add(9);
+    richReplyTask(ledger);
+    if (reply) recordReply(ledger, 3, reply[0], reply[1]);
+    expect(await nextEvidence(db, "local")).toBeNull();
+    // The same task is still offered to a T3 read.
+    expect((await nextEvidence(db, empty))?.sourceRef).toBe(pending);
+  }
+  // A reply recorded after the terminal is another turn's.
+  const { db, add, ledger } = fixture();
+  add(9);
+  richReplyTask(ledger);
+  recordReply(ledger, 10, "t3:msg:a:b:text:assistant-text");
+  expect(await nextEvidence(db, "local")).toBeNull();
+});
+
 test("local mode leaves work pending when only T3 can describe a step", async () => {
   for (const [eventId, payload, options] of [
     // An older record names the step only by its title.

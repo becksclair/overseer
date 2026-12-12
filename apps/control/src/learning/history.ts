@@ -150,6 +150,7 @@ type Recorded = {
   type: string;
   policy: string | null;
   payload: string | null;
+  replyDisplay: number;
 };
 
 /**
@@ -160,7 +161,21 @@ type Recorded = {
 function localActionsFor(db: Database, tasks: Task[]) {
   const recorded = db.query<Recorded, [string]>(`
     SELECT p.event_id AS eventId, p.event_type AS type,
-      p.envelope_json ->> '$.ingestionPolicy' AS policy, p.envelope_json ->> '$.payload' AS payload
+      p.envelope_json ->> '$.ingestionPolicy' AS policy,
+      -- Excluded rows are never read, not even to be skipped.
+      CASE WHEN p.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+        THEN p.envelope_json ->> '$.payload' END AS payload,
+      -- A rich final reply is also shown as a display of the same item. It is matched by its
+      -- exact item, task, session, command and position.
+      p.event_type = 'TaskDisplay' AND substr(p.event_id, -16) = ':display:display'
+        AND EXISTS (SELECT 1 FROM ledger.session_events r
+          WHERE r.session_id = t.session_id AND r.command_id = t.command_id
+            AND r.envelope_json ->> '$.taskId' = p.envelope_json ->> '$.taskId'
+            AND r.sequence < t.sequence AND r.event_type = 'AssistantTurnFinal'
+            AND r.event_id = substr(p.event_id, 1, length(p.event_id) - 16) || ':text:assistant-text'
+            AND r.envelope_json ->> '$.source' = 'operator'
+            AND r.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+            AND json_type(r.envelope_json, '$.payload.displayed') = 'true') AS replyDisplay
     FROM ledger.session_events t
     JOIN ledger.session_events p ON p.session_id = t.session_id AND p.command_id = t.command_id
     WHERE t.event_id = ? AND p.sequence < t.sequence AND p.event_id LIKE 't3:%'
@@ -177,7 +192,9 @@ function localActionsFor(db: Database, tasks: Task[]) {
     >();
     let unknown = false;
     for (const event of recorded.all(task.sourceRef)) {
-      // Display rows are excluded from ingestion; their step cannot be described from here.
+      // The final reply is not a step, and its own row is not an action either.
+      if (event.replyDisplay) continue;
+      // Other display rows are excluded from ingestion; their step cannot be described from here.
       if (event.policy !== "eligible" || event.type === "TaskDisplay") {
         unknown = true;
         continue;
