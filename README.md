@@ -430,7 +430,7 @@ candidates = ["quiet-fast", "quiet-deep"]
 
 - **Who receives the excerpt.** Even on Ollama Cloud or Anthropic, picking sends the bounded conversation excerpt to OpenAI's metered Decisions API as well as to the selected provider. Decisions also receives the candidate names and descriptions. The daemon announces the picker at startup. To skip this extra request and its charge to `OPENAI_API_KEY`, leave out the adaptive section and define only the default tandem for this check.
 - **Once per check.** The daemon checks the selected provider's credential before asking Decisions. If that check fails, it sends neither request. Anthropic also requires a usable key at startup. Only a [static route](#static-fallback) can specify a fallback.
-- **When the default runs.** If the pick fails, takes longer than 1.5 seconds, returns an unlisted name or lacks confidence, the check uses its default model and effort. A hang-up, a replacement call or an owner change during selection cancels the pick and starts no child.
+- **When the default runs.** If the pick fails, takes longer than 1.5 seconds, returns an unlisted name or lacks confidence, the check uses its default model and effort. If the call ends, gets replaced or changes owner during selection, the daemon ignores the result and starts no child.
 
 #### Static fallback
 
