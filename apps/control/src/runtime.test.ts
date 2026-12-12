@@ -8326,6 +8326,7 @@ test.each([
   "no live evidence",
   "released",
   "handoff",
+  "handoff before dispatch",
   "resumed",
   "reset",
   "replacement at create",
@@ -8352,6 +8353,16 @@ test.each([
     await call.signal("DELETE");
     await call.signal("POST");
   };
+  const handOffAndBack = () => {
+    for (const owner of ["operator", "desktop"] as const)
+      call.runtime.appendEvent("voice-1", 1, {
+        type: "SessionOwnerChanged",
+        source: "system",
+        ingestionPolicy: "eligible",
+        eventId: crypto.randomUUID(),
+        payload: { owner },
+      });
+  };
   const unavailable = { kind: "untrusted", source: "weather", data: { status: "unavailable" } };
   try {
     await call.signal("POST");
@@ -8370,6 +8381,7 @@ test.each([
       await Bun.sleep(0);
     }
     if (scenario === "warm") await replace();
+    if (scenario === "handoff before dispatch") handOffAndBack();
     if (scenario === "resumed") await call.resume();
     if (scenario === "no live evidence") spyOn(call.gateway, "isCallActive").mockReturnValue(false);
     if (scenario === "reset") await call.command("SessionReset");
@@ -8383,6 +8395,7 @@ test.each([
     const tools = await captured.promise;
     const hidden =
       scenario === "replacement at create" ||
+      scenario === "handoff before dispatch" ||
       scenario === "resumed" ||
       scenario === "reset" ||
       scenario === "no live evidence";
@@ -8412,15 +8425,7 @@ test.each([
       call.gateway.closeCall("voice-1");
     }
     if (scenario === "released") await call.command("SessionRelease");
-    if (scenario === "handoff")
-      for (const owner of ["operator", "desktop"] as const)
-        call.runtime.appendEvent("voice-1", 1, {
-          type: "SessionOwnerChanged",
-          source: "system",
-          ingestionPolicy: "eligible",
-          eventId: crypto.randomUUID(),
-          payload: { owner },
-        });
+    if (scenario === "handoff") handOffAndBack();
     expect(await read()).toMatchObject({ kind: "denied" });
   } finally {
     manager.gate?.resolve();
