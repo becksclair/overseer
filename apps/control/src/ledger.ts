@@ -135,8 +135,10 @@ import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 
-export const SCHEMA_VERSION = 51;
+export { SCHEMA_VERSION };
+
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",

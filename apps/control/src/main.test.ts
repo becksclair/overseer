@@ -6,6 +6,42 @@ import { Ledger } from "./ledger.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
 
+test("offline grant inspection skips daemon startup, ledger migrations and the MCP transport", () => {
+  const home = mkdtempSync(join(tmpdir(), "overseerd-offline-"));
+  try {
+    const database = join(home, "ledger.sqlite");
+    new Ledger(database).close();
+    // Inspect the fresh CLI process, since this test runner already loaded the ledger.
+    const preload = join(home, "imports.js");
+    writeFileSync(
+      preload,
+      'process.on("exit", () => console.error(JSON.stringify(Object.keys(require.cache))));',
+    );
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        "--preload",
+        preload,
+        entrypoint,
+        "plugins",
+        "mcp",
+        "grants",
+      ],
+      { cwd: home, env: { HOME: home, OVERSEER_DATABASE: database } },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe("[]\n");
+    const imports: string[] = JSON.parse(result.stderr.toString());
+    expect(imports).toContain(join(import.meta.dir, "portable-mcp-cli.ts"));
+    expect(imports).not.toContain(join(import.meta.dir, "runtime.ts"));
+    expect(imports).not.toContain(join(import.meta.dir, "ledger.ts"));
+    expect(imports.filter((path) => path.includes("@modelcontextprotocol/sdk/"))).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 function freePort(): number {
   const socket = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = socket.port!;

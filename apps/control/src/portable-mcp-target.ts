@@ -1,4 +1,3 @@
-import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
@@ -150,6 +149,7 @@ export async function resolvePortableMcpTarget(
     )
       throw new PortableMcpError("The plugin working directory is invalid.");
 
+    const { getDefaultEnvironment } = await import("@modelcontextprotocol/sdk/client/stdio.js");
     const target: PortableMcpTarget = {
       type: "stdio",
       command,
