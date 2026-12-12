@@ -110,7 +110,20 @@ export function ReminderPauseCard({
           </>
         )}
         <dt>Created</dt>
-        <dd>{dateInZone(pause.createdAt, pause.timezone)}</dd>
+        <dd>
+          {pause.sameTitleCount > 0
+            ? slotInZone(pause.createdAt, pause.timezone)
+            : dateInZone(pause.createdAt, pause.timezone)}
+        </dd>
+        {pause.sameTitleCount > 0 && (
+          <>
+            {/* Namesakes can share a schedule and creation time; the ID always differs. */}
+            <dt>ID</dt>
+            <dd>
+              <code>{pause.reminderId}</code>
+            </dd>
+          </>
+        )}
       </dl>
       {pause.sameTitleCount > 0 && (
         <p>
