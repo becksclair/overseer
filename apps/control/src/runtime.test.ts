@@ -38,6 +38,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import {
   AcknowledgementFailed,
   type AndroidScreenOffer,
+  createTandemPicker,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { fetchLocalWeather, type WeatherObservation } from "./local-weather.ts";
@@ -49,7 +50,7 @@ import {
   QUIET_PREP_SYSTEM_PROMPT,
   type QuietPrepPicker,
 } from "./quiet-prep.ts";
-import { quietPrepCandidates } from "./subagents-config.ts";
+import { parseSubagentsConfig, quietPrepCandidates } from "./subagents-config.ts";
 import {
   BRAIN_PROVIDER,
   BrainOperatorManager,
@@ -12266,6 +12267,11 @@ async function quietPrepCall(
     pick?: QuietPrepPicker;
     /** Runs the child on Ollama Cloud, with or without its own key; the brain keeps its own. */
     ollama?: { withKey: boolean };
+    /**
+     * Builds the route from a subagents file as the daemon does, with `createTandemPicker` on this
+     * Decisions fetch when the file is adaptive.
+     */
+    decisions?: { config: string; fetch: typeof fetch };
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -12293,16 +12299,17 @@ async function quietPrepCall(
   const picks: string[] = [];
   const children: string[] = [];
   const pick = options.pick;
-  const quietPrep = pick
+  const recordingBrain = {
+    createEphemeral: (...args: Parameters<BrainOperatorManager["createEphemeral"]>) => {
+      children.push(args[1].model);
+      return brain.createEphemeral(...args);
+    },
+    discard: (operator: OperatorContract) => brain.discard(operator),
+    probe: () => brain.probe(),
+  };
+  const scripted = pick
     ? {
-        brain: {
-          createEphemeral: (...args: Parameters<BrainOperatorManager["createEphemeral"]>) => {
-            children.push(args[1].model);
-            return brain.createEphemeral(...args);
-          },
-          discard: (operator: OperatorContract) => brain.discard(operator),
-          probe: () => brain.probe(),
-        },
+        brain: recordingBrain,
         model: QUIET_MODEL,
         adaptive: {
           selection: quietPrepCandidates(
@@ -12336,6 +12343,21 @@ async function quietPrepCall(
     : ollama
       ? { brain: ollama, model: OLLAMA_QUIET_MODEL }
       : { brain, model: QUIET_MODEL };
+  // Composed as main.ts does from the file; it replaces the scripted route above.
+  const { decisions } = options;
+  const configured = decisions && parseSubagentsConfig(decisions.config, await brain.catalog());
+  const quietPrep = configured
+    ? {
+        brain: recordingBrain,
+        model: configured.quietPrep.model,
+        ...(configured.quietPrep.adaptive && {
+          adaptive: {
+            selection: configured.quietPrep.adaptive,
+            pick: createTandemPicker({ apiKey: "fixture-key", fetch: decisions.fetch }),
+          },
+        }),
+      }
+    : scripted;
   const runtime = await createOperatorRuntime({
     operators: manager,
     openAiRealtime,
@@ -12815,4 +12837,181 @@ describe("adaptive quietPrep selection on a call", () => {
       }
     },
   );
+});
+
+const ADAPTIVE_SUBAGENTS = `
+version = 1
+
+[tandems.quiet-fast]
+provider = "openai-codex"
+model = "gpt-6.1-terra"
+effort = "low"
+description = "Quick quotes from a short exchange"
+
+[tandems.quiet-deep]
+provider = "openai-codex"
+model = "gpt-6.2-sol"
+effort = "high"
+description = "Careful quotes from a long, tangled exchange"
+
+[subagents.quietPrep]
+tandem = "quiet-fast"
+
+[subagents.quietPrep.adaptive]
+picker = "decisions"
+candidates = ["quiet-fast", "quiet-deep"]
+`;
+const STATIC_SUBAGENTS = `
+version = 1
+
+[tandems.quiet-fast]
+provider = "openai-codex"
+model = "gpt-6.1-terra"
+effort = "low"
+description = "Quick quotes from a short exchange"
+
+[subagents.quietPrep]
+tandem = "quiet-fast"
+`;
+
+/** A stand-in for the Decisions endpoint: records each request and answers with `respond`. */
+function fakeDecisions(respond: (signal: AbortSignal) => Promise<Response>) {
+  const bodies: any[] = [];
+  const signals: AbortSignal[] = [];
+  const fetcher = (async (input: unknown, init?: RequestInit) => {
+    expect(String(input)).toBe("https://api.openai.com/v1/decisions");
+    bodies.push(JSON.parse(String(init?.body)));
+    signals.push(init!.signal!);
+    return respond(init!.signal!);
+  }) as unknown as typeof fetch;
+  return { bodies, signals, fetcher };
+}
+const answered = (choice: string, confidence: number) => async () =>
+  Response.json({ answers: [{ choice, confidence }] });
+/** Never answers; rejects once the request is cancelled. */
+const hanging = (signal: AbortSignal) =>
+  new Promise<Response>((_resolve, reject) =>
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+  );
+
+describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
+  test("a confident pick runs its tandem on the wire, and Decisions sees only the excerpt and candidates", async () => {
+    const decisions = fakeDecisions(answered("quiet-deep", 0.9));
+    const call = await quietPrepCall({
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    try {
+      await call.prepare();
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.children).toEqual(["gpt-6.2-sol"]);
+      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
+        ["gpt-6.2-sol", "high"],
+      ]);
+      expect(decisions.bodies).toHaveLength(1);
+      const [body] = decisions.bodies;
+      expect(body.input).toHaveLength(2);
+      expect(body.input[1].content).toEqual([{ type: "input_text", text: CONVERSATION }]);
+      expect(body.questions[0].choices).toEqual([
+        { value: "quiet-fast", description: "Quick quotes from a short exchange" },
+        { value: "quiet-deep", description: "Careful quotes from a long, tangled exchange" },
+      ]);
+      // Nothing about the call, the owner or the brain beyond the excerpt and the catalog.
+      expect(JSON.stringify(body)).not.toContain("voice-1");
+      expect(JSON.stringify(body)).not.toContain("Foreground brain prompt");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a static file never asks Decisions", async () => {
+    const decisions = fakeDecisions(answered("quiet-deep", 1));
+    const call = await quietPrepCall({
+      decisions: { config: STATIC_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    try {
+      await call.prepare();
+      await until(() => call.fixture.completed === 1);
+      expect(decisions.bodies).toEqual([]);
+      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
+        ["gpt-6.1-terra", "low"],
+      ]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test.each([
+    ["a name outside the candidates", answered("gpt-6.2-sol", 1)],
+    ["an unconfident pick", answered("quiet-deep", 0.5)],
+    ["a failed request", async () => new Response("down", { status: 500 })],
+  ])("%s runs the static tandem", async (_case, respond) => {
+    const decisions = fakeDecisions(respond);
+    const call = await quietPrepCall({
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    try {
+      await call.prepare();
+      await until(() => call.fixture.completed === 1);
+      expect(decisions.bodies).toHaveLength(1);
+      expect(call.children).toEqual(["gpt-6.1-terra"]);
+      expect(call.fixture.requests.map((r) => [r.model, r.reasoningEffort])).toEqual([
+        ["gpt-6.1-terra", "low"],
+      ]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a late pick is cancelled at the deadline and the static tandem runs", async () => {
+    const decisions = fakeDecisions(hanging);
+    const call = await quietPrepCall({
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    try {
+      await call.prepare();
+      await until(() => call.fixture.completed === 1);
+      expect(decisions.signals).toHaveLength(1);
+      expect(decisions.signals[0]!.aborted).toBeTrue();
+      expect(call.children).toEqual(["gpt-6.1-terra"]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a hang-up during the pick cancels the request and starts no child", async () => {
+    const decisions = fakeDecisions(hanging);
+    const call = await quietPrepCall({
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    try {
+      await call.prepare();
+      await until(() => decisions.signals.length === 1);
+      call.release();
+      await until(() => decisions.signals[0]!.aborted);
+      await Bun.sleep(150);
+      expect(call.children).toEqual([]);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("without a usable brain credential Decisions is never asked", async () => {
+    const decisions = fakeDecisions(answered("quiet-deep", 1));
+    const call = await quietPrepCall({
+      withCredential: false,
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+    });
+    try {
+      await call.prepare();
+      await Bun.sleep(150);
+      expect(decisions.bodies).toEqual([]);
+      expect(call.children).toEqual([]);
+      expect(call.fixture.requests).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
 });

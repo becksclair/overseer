@@ -2,10 +2,11 @@ import type { OperatorCatalog, OperatorModelSelection } from "@overseer/operator
 import { z } from "zod";
 
 /**
- * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1): named `(provider, model, effort)`
- * tandems and the subagent types that use them. This first version supports one static tandem
- * for `quietPrep`, on the brain's provider or on Ollama Cloud; anything else is refused rather
- * than ignored.
+ * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1-2): named `(provider, model, effort)`
+ * tandems and the subagent types that use them. This first version supports `quietPrep` only:
+ * one static tandem on the brain's provider or on Ollama Cloud, or, with `adaptive`, two to four
+ * brain tandems that a Decisions picker chooses between once per child. Anything else is refused
+ * rather than ignored.
  */
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
@@ -21,19 +22,36 @@ const staticTandemSchema = tandemSchema.extend({
   provider: z.enum(["openai-codex", "ollama-cloud"]),
 });
 
-const subagentsConfigSchema = z.strictObject({
-  version: z.literal(1),
-  // Version 1 supports exactly one static tandem, so no unvalidated entry can sit beside it.
-  tandems: z
-    .record(tandemName, staticTandemSchema)
-    .refine((tandems) => Object.keys(tandems).length === 1, "Define exactly one tandem"),
-  subagents: z.strictObject({
-    quietPrep: z.strictObject({ tandem: tandemName }),
-  }),
-});
+const subagentsConfigSchema = z
+  .strictObject({
+    version: z.literal(1),
+    tandems: z.record(tandemName, staticTandemSchema),
+    subagents: z.strictObject({
+      quietPrep: z.strictObject({
+        tandem: tandemName,
+        // Named explicitly, so adaptive routing is never enabled by a candidate list alone.
+        adaptive: z
+          .strictObject({ picker: z.literal("decisions"), candidates: z.array(tandemName) })
+          .optional(),
+      }),
+    }),
+  })
+  // A static route has exactly one tandem, so no unvalidated entry can sit beside it; an adaptive
+  // one defines exactly its candidates, checked with them below.
+  .refine(
+    ({ tandems, subagents }) =>
+      subagents.quietPrep.adaptive !== undefined || Object.keys(tandems).length === 1,
+    { message: "Define exactly one tandem", path: ["tandems"] },
+  );
 
 export type SubagentsConfig = {
-  quietPrep: { tandem: string; model: OperatorModelSelection };
+  quietPrep: {
+    tandem: string;
+    /** The static tandem's selection: the only one, or the adaptive picker's default. */
+    model: OperatorModelSelection;
+    /** Present when the Decisions picker chooses each child's tandem from these candidates. */
+    adaptive?: QuietPrepCandidates;
+  };
 };
 
 /**
@@ -74,6 +92,19 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
   const name = subagents.quietPrep.tandem;
   const tandem = tandems[name];
   if (!tandem) throw new Error(`OVERSEER_SUBAGENTS_CONFIG: quietPrep names unknown tandem ${name}`);
+  const adaptive = subagents.quietPrep.adaptive;
+  if (adaptive) {
+    let selection: QuietPrepCandidates;
+    try {
+      selection = quietPrepCandidates(
+        { tandems, static: name, candidates: adaptive.candidates },
+        catalog,
+      );
+    } catch (error) {
+      throw new Error(`OVERSEER_SUBAGENTS_CONFIG: ${(error as Error).message}`, { cause: error });
+    }
+    return { quietPrep: { tandem: name, model: selection.static.model, adaptive: selection } };
+  }
   return {
     quietPrep: {
       tandem: name,
@@ -144,8 +175,8 @@ const candidatesSchema = z
 
 /**
  * Validates an adaptive `quietPrep` selection against the brain catalog: two to four distinct
- * candidates, each defined once and runnable, including the static tandem used whenever the
- * picker gives no usable answer. Internal for now: no public configuration version carries it.
+ * candidates on the brain's provider, each defined once and runnable, including the static tandem
+ * used whenever the picker gives no usable answer.
  */
 export function quietPrepCandidates(input: unknown, catalog: OperatorCatalog): QuietPrepCandidates {
   const source = "quietPrep adaptive selection";

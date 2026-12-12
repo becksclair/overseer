@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AcknowledgementFailed,
   createAnswerPicker,
+  createTandemPicker,
   createDecisionsClassifier,
   createReplyJudge,
   createWatchTriage,
@@ -1632,5 +1633,92 @@ describe("Decisions judges", () => {
         said: "brave",
       }),
     ).toEqual([undefined, undefined, undefined]);
+  });
+
+  test("a tandem is picked from the excerpt and the candidates alone, or none without confidence", async () => {
+    const candidates = [
+      { name: "fast", description: "Quick quotes" },
+      { name: "deep", description: "Careful quotes" },
+    ];
+    const signal = new AbortController().signal;
+    const picked = answering([{ choice: "deep", confidence: 0.9 }]);
+    expect(
+      await createTandemPicker({ apiKey: "key", fetch: picked.fetcher })({
+        excerpt: "user: meet Ana at 5",
+        candidates,
+        signal,
+      }),
+    ).toBe("deep");
+    const [body] = picked.bodies;
+    expect(body.input.map((item: any) => item.role)).toEqual(["developer", "user"]);
+    expect(body.input[1].content).toEqual([{ type: "input_text", text: "user: meet Ana at 5" }]);
+    expect(body.questions).toEqual([
+      {
+        type: "choice",
+        name: "tandem",
+        instructions: expect.any(String),
+        choices: [
+          { value: "fast", description: "Quick quotes" },
+          { value: "deep", description: "Careful quotes" },
+        ],
+      },
+    ]);
+
+    for (const answer of [
+      { choice: "deep", confidence: 0.5 },
+      { choice: "other", confidence: 1 },
+    ]) {
+      const unsure = answering([answer]);
+      expect(
+        await createTandemPicker({ apiKey: "key", fetch: unsure.fetcher })({
+          excerpt: "x",
+          candidates,
+          signal,
+        }),
+      ).toBeUndefined();
+    }
+    const errors: unknown[] = [];
+    const down = answering([], 500);
+    expect(
+      await createTandemPicker({
+        apiKey: "key",
+        fetch: down.fetcher,
+        onError: (error) => errors.push(error),
+      })({ excerpt: "x", candidates, signal }),
+    ).toBeUndefined();
+    expect(errors).toHaveLength(1);
+  });
+
+  test("the caller's signal cancels a tandem pick, and an ended one is never sent", async () => {
+    const candidates = [
+      { name: "fast", description: "Quick quotes" },
+      { name: "deep", description: "Careful quotes" },
+    ];
+    let requests = 0;
+    let cancelled = false;
+    const hanging = (async (_input: unknown, init?: RequestInit) => {
+      requests++;
+      return new Promise<Response>((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () => {
+          cancelled = true;
+          reject(init.signal!.reason);
+        }),
+      );
+    }) as unknown as typeof fetch;
+    const errors: unknown[] = [];
+    const pick = createTandemPicker({
+      apiKey: "key",
+      fetch: hanging,
+      onError: (error) => errors.push(error),
+    });
+    const lane = new AbortController();
+    const pending = pick({ excerpt: "x", candidates, signal: lane.signal });
+    lane.abort();
+    expect(await pending).toBeUndefined();
+    expect(cancelled).toBe(true);
+    // A cancellation is not a failure worth reporting.
+    expect(errors).toHaveLength(0);
+    expect(await pick({ excerpt: "x", candidates, signal: lane.signal })).toBeUndefined();
+    expect(requests).toBe(1);
   });
 });
