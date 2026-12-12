@@ -186,7 +186,15 @@ export type OperatorToolBinding = {
 };
 
 /** Live authority for this dispatch only. A reconciled action never carries it. */
-export type OperatorDispatchContext = { tools?: OperatorToolBinding };
+export type OperatorDispatchContext = {
+  tools?: OperatorToolBinding;
+  /**
+   * Set by the host, never by a command: the reasoning effort for the run this prompt starts, on
+   * the thread's bound model. A steer that joins a live run keeps that run's effort. A backend
+   * without per-run effort ignores it.
+   */
+  effort?: "low" | "medium" | "high";
+};
 
 export interface OperatorContract {
   readonly target: OperatorTarget;

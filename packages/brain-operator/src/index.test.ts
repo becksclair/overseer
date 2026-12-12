@@ -7,6 +7,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
+import { createModels } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
@@ -2004,5 +2005,234 @@ describe("session system prompts", () => {
 
     await runOnce(await broken.bind(kept.target), "c2");
     expect(fixture.requests[1]!.instructions.join("\n")).toContain(recorded!);
+  });
+});
+
+/** A generation bound at `medium`, whose answers carry signed reasoning, on durable records. */
+async function effortSetup() {
+  const fixture = startCodexSseFixture();
+  fixture.sign();
+  const transcripts = memoryTranscripts(fixture);
+  const credentialsFile = await fixtureCredentials();
+  const open = () => {
+    const manager = new BrainOperatorManager({
+      credentialsFile,
+      systemPrompt: "You are a test brain.",
+      baseUrl: fixture.baseUrl,
+      transcripts: transcripts.store,
+    });
+    cleanup.push(() => void manager.close());
+    return manager;
+  };
+  cleanup.push(() => fixture.stop());
+  const manager = open();
+  const model = { ...MODEL, options: [{ id: "reasoningEffort", value: "medium" }] };
+  const operator = await manager.create("voice-1", 1, model, "full-access");
+  return { fixture, transcripts, manager, operator, open };
+}
+
+const sent = (fixture: Fixture) =>
+  fixture.requests.map((r) => [r.lastUserText, r.model, r.reasoningEffort]);
+
+describe("a run's own effort", () => {
+  test("each run uses its own effort on the bound model, and an ordinary run the default, with signed history kept", async () => {
+    const { fixture, operator } = await effortSetup();
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "deep", commandId: "c1" }, { effort: "high" });
+    await untilTerminal(events);
+    await operator.dispatch({ kind: "prompt", text: "quick", commandId: "c2" }, { effort: "low" });
+    await untilTerminal(events);
+    await operator.dispatch({ kind: "prompt", text: "plain", commandId: "c3" });
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: plain"]);
+    expect(sent(fixture)).toEqual([
+      ["deep", "gpt-6.1-terra", "high"],
+      ["quick", "gpt-6.1-terra", "low"],
+      ["plain", "gpt-6.1-terra", "medium"],
+    ]);
+    // The model never changed, so every earlier signed block is replayed.
+    expect(fixture.requests.map((r) => r.signedReasoning)).toEqual([
+      [],
+      ["signed-1"],
+      ["signed-1", "signed-2"],
+    ]);
+  });
+
+  test("a steer and a tool call continue at their run's effort; a queued prompt runs at its own", async () => {
+    const { fixture, operator } = await effortSetup();
+    // The first run's request waits until the steer and both queued prompts are accepted.
+    const reached = Promise.withResolvers<void>();
+    const accepted = Promise.withResolvers<void>();
+    const realFetch = globalThis.fetch;
+    let first = true;
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (first && url.endsWith("/codex/responses")) {
+        first = false;
+        reached.resolve();
+        await accepted.promise;
+      }
+      return realFetch(input, init);
+    }) as typeof fetch);
+    cleanup.push(() => spy.mockRestore());
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" }, { effort: "high" });
+    await reached.promise;
+    const results = [
+      await operator.dispatch(
+        { kind: "prompt", text: "and also", commandId: "c2", delivery: "steer" },
+        { effort: "low" },
+      ),
+      await operator.dispatch(
+        { kind: "prompt", text: CALL, commandId: "c3" },
+        { effort: "low", tools: lookupTool(() => "found").binding },
+      ),
+      await operator.dispatch({ kind: "prompt", text: "then plain", commandId: "c4" }),
+    ];
+    expect(results.map((r) => r.kind)).toEqual(["accepted", "accepted", "accepted"]);
+    accepted.resolve();
+    for (let run = 0; run < 3; run++) await untilTerminal(events);
+    expect(fixture.requests.map((r) => r.reasoningEffort)).toEqual([
+      "high",
+      "high",
+      // The queued call and the request carrying its output are one run.
+      "low",
+      "low",
+      "medium",
+    ]);
+    expect(fixture.requests.map((r) => r.lastUserText)).toEqual([
+      "first",
+      "and also",
+      CALL,
+      CALL,
+      "then plain",
+    ]);
+  });
+
+  test("a steer its run never reached continues at that run's effort, not its own", async () => {
+    const { fixture, operator } = await effortSetup();
+    const reached = Promise.withResolvers<void>();
+    const fail = Promise.withResolvers<void>();
+    const realFetch = globalThis.fetch;
+    let first = true;
+    // The run's only request fails once the steer is waiting, so the run ends without taking it.
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!first || !url.endsWith("/codex/responses")) return realFetch(input, init);
+      first = false;
+      reached.resolve();
+      await fail.promise;
+      throw new TypeError("fetch failed");
+    }) as typeof fetch);
+    cleanup.push(() => spy.mockRestore());
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" }, { effort: "high" });
+    await reached.promise;
+    expect(
+      await operator.dispatch(
+        { kind: "prompt", text: "and also", commandId: "c2", delivery: "steer" },
+        { effort: "low" },
+      ),
+    ).toMatchObject({ kind: "accepted" });
+    fail.resolve();
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: and also"]);
+    expect(sent(fixture)).toEqual([["and also", "gpt-6.1-terra", "high"]]);
+  });
+
+  test("an aborted run's effort, and a queued one the abort cleared, never reach a later run", async () => {
+    const { fixture, operator } = await effortSetup();
+    // The answer is held until the abort disconnects it, so the abort always lands first.
+    fixture.holdUntilDisconnect("long");
+    const events = await subscribe(operator);
+    const started = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" }, { effort: "high" });
+    await started;
+    await operator.dispatch(
+      { kind: "prompt", text: "waiting", commandId: "c2" },
+      { effort: "low" },
+    );
+    await operator.dispatch({ kind: "abort", commandId: "a1" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    await operator.dispatch({ kind: "prompt", text: "after", commandId: "c3" });
+    expect(texts(await untilTerminal(events))).toEqual(["Echo: after"]);
+    expect(sent(fixture)).toEqual([
+      ["long", "gpt-6.1-terra", "high"],
+      ["after", "gpt-6.1-terra", "medium"],
+    ]);
+  });
+
+  test("a restarted thread runs at the unchanged default, with its signed history intact", async () => {
+    const { fixture, manager, operator, open } = await effortSetup();
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "deep", commandId: "c1" }, { effort: "high" });
+    await untilTerminal(events);
+    const target = operator.target;
+    await manager.close();
+
+    const restarted = await open().bind(target);
+    expect(restarted.target.model).toEqual(target.model);
+    const resumed = await subscribe(restarted);
+    await restarted.dispatch({ kind: "prompt", text: "plain", commandId: "c2" });
+    expect(texts(await untilTerminal(resumed))).toEqual(["Echo: plain"]);
+    expect(sent(fixture).at(-1)).toEqual(["plain", "gpt-6.1-terra", "medium"]);
+    expect(fixture.requests.at(-1)?.signedReasoning).toEqual(["signed-1"]);
+  });
+
+  test("an effort the bound model does not offer is refused with nothing recorded or sent", async () => {
+    const { fixture, transcripts, operator } = await effortSetup();
+    const before = transcripts.commits.length;
+    // Refused before the credential is even read.
+    const reads = spyOn(FileCredentialStore.prototype, "read");
+    cleanup.push(() => reads.mockRestore());
+    const unsupported = { effort: "max" } as unknown as { effort: "high" };
+    expect(
+      await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, unsupported),
+    ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
+    expect(reads).not.toHaveBeenCalled();
+    expect(transcripts.commits).toHaveLength(before);
+    expect(fixture.requests).toEqual([]);
+  });
+
+  test("a model without reasoning is refused any effort before its credential is read", async () => {
+    // Every bundled Codex model reasons, so the bound one is served without it.
+    const prototype = Object.getPrototypeOf(createModels()) as {
+      getModel: (provider: string, id: string) => Record<string, unknown> | undefined;
+    };
+    const realGetModel = prototype.getModel;
+    const getModel = spyOn(prototype, "getModel").mockImplementation(function (
+      this: unknown,
+      provider: string,
+      id: string,
+    ) {
+      const model = realGetModel.call(this, provider, id);
+      return model && { ...model, reasoning: false };
+    });
+    cleanup.push(() => getModel.mockRestore());
+    const { fixture, transcripts, operator } = await effortSetup();
+    const before = transcripts.commits.length;
+    const reads = spyOn(FileCredentialStore.prototype, "read");
+    cleanup.push(() => reads.mockRestore());
+    expect(
+      await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, { effort: "high" }),
+    ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
+    expect(reads).not.toHaveBeenCalled();
+    expect(transcripts.commits).toHaveLength(before);
+    expect(fixture.requests).toEqual([]);
+  });
+
+  test("each dispatch keeps the effort it was given, even if the caller changes the context later", async () => {
+    const { fixture, operator } = await effortSetup();
+    const events = await subscribe(operator);
+    const context: { effort: "high" | "low" } = { effort: "high" };
+    const first = operator.dispatch({ kind: "prompt", text: "one", commandId: "c1" }, context);
+    context.effort = "low";
+    const second = operator.dispatch({ kind: "prompt", text: "two", commandId: "c2" }, context);
+    await Promise.all([first, second]);
+    await untilTerminal(events);
+    await untilTerminal(events);
+    expect(fixture.requests.map((r) => [r.lastUserText, r.reasoningEffort])).toEqual([
+      ["one", "high"],
+      ["two", "low"],
+    ]);
   });
 });
