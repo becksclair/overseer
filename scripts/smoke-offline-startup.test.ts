@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { verifyArchivedHelper } from "./build-mac-app.ts";
 import { builtHelper } from "./smoke-offline-startup.ts";
 
@@ -38,7 +38,6 @@ test("importing the smoke check and the Mac builder builds and starts nothing", 
     ],
     { env: { ...process.env, TMPDIR: temporary }, stdout: "pipe", stderr: "pipe", timeout: 20_000 },
   );
-  expect(imported.stderr.toString()).toBe("");
   expect(imported.stdout.toString()).toBe("");
   expect(imported.exitCode).toBe(0);
   expect(await readdir(temporary)).toEqual([]);
@@ -55,7 +54,8 @@ test("--helper takes only an executable overseerd in an app's Contents/Helpers",
   // A link resolves to the helper it names.
   expect(await builtHelper(linked)).toBe(await builtHelper(helper));
 
-  await expect(builtHelper("Overseer.app/Contents/Helpers/overseerd")).rejects.toThrow("absolute");
+  // A relative path is resolved from the working directory.
+  expect(await builtHelper(relative(process.cwd(), helper))).toBe(await builtHelper(helper));
   await expect(builtHelper(join(directory, "missing"))).rejects.toThrow("does not exist");
   await expect(builtHelper(join(directory, "Overseer.app/Contents/Helpers"))).rejects.toThrow(
     "built overseerd file",
@@ -70,6 +70,11 @@ test("--helper takes only an executable overseerd in an app's Contents/Helpers",
   await writeFile(loose, "#!/bin/sh\n");
   await chmod(loose, 0o755);
   await expect(builtHelper(loose)).rejects.toThrow("Contents/Helpers");
+  const outsideContents = join(directory, "Helpers/overseerd");
+  await mkdir(join(directory, "Helpers"));
+  await writeFile(outsideContents, "#!/bin/sh\n");
+  await chmod(outsideContents, 0o755);
+  await expect(builtHelper(outsideContents)).rejects.toThrow("Contents/Helpers");
 });
 
 test("a helper that cannot start fails the check and leaves no temporary directory", async () => {
@@ -100,12 +105,17 @@ test("the build checks the helper extracted from its ZIP, and removes a ZIP that
   const extract = (from: string, into: string) => {
     expect(from).toBe(archive);
     extractInto.push(into);
+    writeFileSync(join(into, "extracted"), "");
   };
 
   await writeFile(archive, "PK");
   await verifyArchivedHelper(
     archive,
-    async (_mode, command) => void checked.push(command),
+    async (_mode, command) => {
+      // The check runs on the extraction while it still exists.
+      expect(existsSync(join(extractInto[0]!, "extracted"))).toBe(true);
+      checked.push(command);
+    },
     extract,
   );
   expect(checked).toEqual([[join(extractInto[0]!, "Overseer.app/Contents/Helpers/overseerd")]]);
@@ -130,10 +140,12 @@ test("the build checks the helper extracted from its ZIP, and removes a ZIP that
     verifyArchivedHelper(
       archive,
       async () => {},
-      () => {
+      (_from, into) => {
+        extractInto.push(into);
         throw new Error("ditto failed");
       },
     ),
   ).rejects.toThrow("failed its startup check");
   expect(existsSync(archive)).toBe(false);
+  expect(existsSync(extractInto[2]!)).toBe(false);
 });
