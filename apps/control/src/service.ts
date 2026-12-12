@@ -4,6 +4,7 @@ import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -178,6 +179,7 @@ export type ControlServiceOptions = {
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
+  fastmailRead?: FastmailReadBinding;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2747,8 +2749,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               inputSchema: draftMessageSchema,
             }
           : undefined;
-      const obsidianReader = trigger === "user" ? options.obsidianRead?.() : undefined;
-      const hasObsidianOwner = () => {
+      const hasDesktopBrainOwner = () => {
         const target = targetFor(ledger.actionSession(sessionId), false);
         return (
           target?.session.owner === "desktop" &&
@@ -2756,15 +2757,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ledger.operatorGeneration(sessionId)?.driver === "brain"
         );
       };
-      const obsidianCurrent = () => isCurrent() && hasObsidianOwner();
-      const obsidian =
-        obsidianReader && hasObsidianOwner() ? obsidianReader.bind(obsidianCurrent) : undefined;
+      const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner();
+      const desktopBrainReads =
+        trigger === "user" && hasDesktopBrainOwner()
+          ? [
+              options.obsidianRead?.()?.bind(desktopBrainCurrent),
+              options.fastmailRead?.bind(desktopBrainCurrent),
+            ]
+          : [];
       const offered = options.portableRead?.bind({ isCurrent });
       const portable = offered?.tools.some(
         ({ name }) =>
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
           name === draftMessageToolName ||
+          name === fastmailReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )
@@ -2779,7 +2786,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
           ...(memory?.tools ?? []),
-          ...(obsidian?.tools ?? []),
+          ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -2813,10 +2820,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               };
             return result.kind === "retain" ? denied : result;
           }
-          if (obsidian?.tools.some((tool) => tool.name === name)) {
-            if (!obsidianCurrent()) return denied;
-            const result = await obsidian.invoke(name, args, call);
-            return call.signal?.aborted || !obsidianCurrent() ? denied : result;
+          const desktopBrainRead = desktopBrainReads.find((read) =>
+            read?.tools.some((tool) => tool.name === name),
+          );
+          if (desktopBrainRead) {
+            if (!desktopBrainCurrent()) return denied;
+            const result = await desktopBrainRead.invoke(name, args, call);
+            return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
