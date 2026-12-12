@@ -2,8 +2,9 @@
  * A daemon process for scheduled learning tests that need separate OS processes: `run` starts the
  * claimed run and reports as it starts, runs and settles; `recover` boots beside it, and
  * `reconcile` reconciles once.
- * Each line on stdout is one JSON report. With `LEARNING_HOLD_START`, `run` holds the start's answer
- * until the test writes a line to stdin. Test support only; the daemon never imports it.
+ * Each line on stdout is one JSON report. With `LEARNING_HOLD_START`, `run` holds the start's answer,
+ * and with `LEARNING_HOLD_RUN` the admitted run's first tool call, until the test writes a line to
+ * stdin. Test support only; the daemon never imports it.
  */
 import { Database } from "bun:sqlite";
 import { Ledger } from "./ledger.ts";
@@ -33,22 +34,27 @@ const trace = (message: string, detail?: unknown) =>
     `[${mode} ${process.pid} +${Date.now() - began}ms] ${message}`,
     ...(detail === undefined ? [] : [detail]),
   );
+
+/** Resolves on the test's first stdin line, so a hold lasts exactly as long as the test needs. */
+let release: Promise<void> | undefined;
+function released(): Promise<void> {
+  return (release ??= (async () => {
+    const reader = Bun.stdin.stream().getReader();
+    const timeout = setTimeout(() => {
+      trace("timed out waiting for the test to release its hold");
+      process.exit(1);
+    }, 20_000);
+    await reader.read();
+    clearTimeout(timeout);
+    reader.releaseLock();
+  })());
+}
+
 const { manager, executor: learning } = learningParts(ledger, paths, owner, {
   ...(process.env.LEARNING_PROMPT && { prompt: process.env.LEARNING_PROMPT }),
   serveFirst: true,
+  ...(process.env.LEARNING_HOLD_RUN && { beforeTool: released }),
 });
-
-/** Resolves on the test's first stdin line, so a start can be held for exactly as long as it needs. */
-async function released() {
-  const reader = Bun.stdin.stream().getReader();
-  const timeout = setTimeout(() => {
-    trace("timed out waiting for the test to release the start");
-    process.exit(1);
-  }, 20_000);
-  await reader.read();
-  clearTimeout(timeout);
-  reader.releaseLock();
-}
 
 // The runner records running only after the start answers, and admission then lets the run finish
 // at once. Its outcome is passed on only after this process has seen it running, so `run` always

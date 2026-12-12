@@ -145,6 +145,8 @@ export function learningParts(
   options: {
     prompt?: string;
     serveFirst?: boolean;
+    /** Awaited before each tool call, so a test can hold an admitted run in flight. */
+    beforeTool?: () => Promise<void>;
     transcripts?: Pick<Ledger["routineTranscripts"], "records">;
     onOperator?: (operator: OperatorContract) => void;
   } = {},
@@ -159,21 +161,24 @@ export function learningParts(
     statePath: paths.state,
     workspace: paths.workspace,
   });
-  const tools: typeof routine = options.serveFirst
-    ? {
-        bind(run) {
-          const binding = routine.bind(run);
-          return {
-            ...binding,
-            async invoke(name, args, call) {
-              if (name === "learning_write_skill")
-                await binding.invoke("learning_next_evidence", {}, call);
-              return binding.invoke(name, args, call);
-            },
-          };
-        },
-      }
-    : routine;
+  const { serveFirst, beforeTool } = options;
+  const tools: typeof routine =
+    serveFirst || beforeTool
+      ? {
+          bind(run) {
+            const binding = routine.bind(run);
+            return {
+              ...binding,
+              async invoke(name, args, call) {
+                await beforeTool?.();
+                if (serveFirst && name === "learning_write_skill")
+                  await binding.invoke("learning_next_evidence", {}, call);
+                return binding.invoke(name, args, call);
+              },
+            };
+          },
+        }
+      : routine;
   const learning = learningExecutor({
     brain: {
       async createRoutine(runId, model, maxToolCalls) {

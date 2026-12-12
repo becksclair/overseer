@@ -158,7 +158,7 @@ function daemon(
   })();
   return {
     child,
-    /** Lets a start held by `LEARNING_HOLD_START` answer. */
+    /** Lets a start held by `LEARNING_HOLD_START`, or a run held by `LEARNING_HOLD_RUN`, go on. */
     release() {
       child.stdin.write("release\n");
       child.stdin.flush();
@@ -618,10 +618,13 @@ describe("scheduled learning runs", () => {
 describe("scheduled learning runs across processes", () => {
   test("a peer daemon leaves a live owner's run alone", async () => {
     const h = await harness();
-    h.fixture.pace(40);
-    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT });
+    // The owner's admitted run waits on its first tool call until the peer has reconciled.
+    const firstRequest = h.fixture.nextRequest();
+    const owner = daemon(h, "run", { LEARNING_PROMPT: NEXT, LEARNING_HOLD_RUN: "1" });
     expect(await owner.next()).toMatchObject({ event: "starting" });
     expect(await owner.next()).toMatchObject({ event: "running", state: "running" });
+    // Acceptance can come before the brain's first request lands, so the peer waits for it.
+    await firstRequest;
 
     const peer = daemon(h, "reconcile");
     expect(await peer.next()).toMatchObject({
@@ -630,9 +633,11 @@ describe("scheduled learning runs across processes", () => {
       pausedBy: null,
     });
     expect(await peer.child.exited).toBe(0);
-    // The owner was still running its brain run when the peer looked.
+    // The owner was still running its brain run when the peer looked: its tool call is unanswered.
     expect(owner.child.exitCode).toBeNull();
+    expect(h.fixture.requests).toHaveLength(1);
 
+    owner.release();
     expect(await owner.next()).toMatchObject({ event: "settled", state: "completed" });
     expect(await owner.child.exited).toBe(0);
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
