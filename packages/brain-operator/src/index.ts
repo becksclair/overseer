@@ -560,8 +560,9 @@ class ApiKeyChildManager {
       throw new OperatorBackendError(`${label} cannot run ${selection.instanceId} models`);
     const model = this.#models.getModel(providerId, selection.model);
     if (!model) throw new OperatorBackendError(`unknown ${label} model ${selection.model}`);
+    const efforts = this.#route.efforts(model);
     const level = thinkingLevel(selection);
-    if (!level || !this.#route.efforts(model).includes(level))
+    if (!level || !efforts.includes(level))
       throw new OperatorBackendError(`${selection.model} needs a supported effort`);
     const operator = new BrainOperator(
       { projectId: providerId, threadId, model: selection },
@@ -571,6 +572,8 @@ class ApiKeyChildManager {
         thinkingLevel: level,
         systemPrompt: () => systemPrompt,
         toolless: true,
+        // Pi clamps a level the model does not map, so a run's override is held to the route's own.
+        efforts: new Set(efforts),
         ...(budget && { budget }),
         checkAuth: () => this.#checkAuth(),
         ...(admit && { admit }),
@@ -705,6 +708,8 @@ type OperatorDeps = {
   systemPrompt: () => string;
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
+  /** An API-key child's route efforts for its model; a run may not ask for any other. */
+  efforts?: ReadonlySet<string>;
   budget?: RoutineBudget;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
@@ -1002,7 +1007,14 @@ class BrainOperator implements OperatorContract {
           return { kind: "rejected", commandId, reason: "this brain thread takes no tools" };
         }
         // Checked before anything is recorded: only the bound model's own efforts, never another model.
-        if (effort !== undefined && !(this.#deps.model.reasoning && RUN_EFFORTS.has(effort))) {
+        if (
+          effort !== undefined &&
+          !(
+            this.#deps.model.reasoning &&
+            RUN_EFFORTS.has(effort) &&
+            (this.#deps.efforts?.has(effort) ?? true)
+          )
+        ) {
           return { kind: "rejected", commandId, reason: "this brain model takes no such effort" };
         }
         const message = userMessage(action.text, action.deviceContext);
