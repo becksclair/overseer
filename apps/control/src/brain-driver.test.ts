@@ -2118,6 +2118,59 @@ describe("brain driver", () => {
     }
   });
 
+  test("Cancel reports unconfirmed Brain delivery after restarting with T3 as the default", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const ledger = openLedger("brain");
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+    ledger.commitCommand(task("voice-1", epoch, "first", "What day is it?"));
+    const crashed = join(directory, "crashed.sqlite");
+    const { runtime } = await start(ledger);
+    try {
+      await until(() => ledger.taskDispatchForCommand("first")?.state === "completed");
+      // The daemon dies after claiming the next task but before Brain records admission.
+      ledger.commitCommand(task("voice-1", epoch, "second", "Report readiness"));
+      expect(ledger.claimTaskDispatch("second")?.state).toBe("dispatching");
+      ledger.database.exec(`VACUUM INTO '${crashed}'`);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+
+    const recovered = openLedger("t3", crashed);
+    const interrupt = spyOn(recovered, "recordInterrupt");
+    const { runtime: next, t3 } = await start(recovered);
+    const control = await connect(next.port!, "voice-1");
+    try {
+      expect(recovered.operatorGeneration("voice-1")?.driver).toBe("brain");
+      await until(() => recovered.taskDispatchForCommand("second")?.state === "indeterminate");
+      control.send({
+        ...command("voice-1", control.epoch, "cancel"),
+        taskId: "task-second",
+        type: "TaskCancel",
+        payload: {},
+      });
+      const cancel = recovered.database.query<{ state: string; last_error: string }, []>(
+        "SELECT state, last_error FROM operator_actions WHERE command_id = 'cancel'",
+      );
+      await until(() => cancel.get()?.state === "indeterminate");
+      expect(recovered.taskDispatchForCommand("second")?.state).toBe("indeterminate");
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(fixture.requests).toHaveLength(1);
+      expect(t3.actions).toEqual([]);
+      const message = "Overseer could not confirm delivery. No interrupt was sent.";
+      expect(cancel.get()?.last_error).toBe(message);
+      expect(
+        recovered
+          .replay("voice-1", 0)
+          .events.find((event) => event.eventId === "control-indeterminate:cancel"),
+      ).toMatchObject({ type: "TaskProgress", taskId: "task-second", payload: { message } });
+    } finally {
+      control.close();
+      await next.close();
+      recovered.close();
+    }
+  });
+
   test("a Cancel outstanding at a crash settles the task, not the replayed retry", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");

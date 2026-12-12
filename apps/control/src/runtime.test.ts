@@ -11664,8 +11664,16 @@ describe("queued driver probes", () => {
       await voice.askWhileDown("ask", "Report readiness");
       expect(ledger.operatorBinding("voice-1")?.agent).toBe("brain");
       expect(voice.output("ask")).toEqual({ status: "unavailable" });
+      ledger.operatorDriver = "t3";
       await voice.answer("yes", "queue_operator_task");
       expect(voice.output("yes")).toEqual({ status: "queued" });
+      const held = voice.dispatches()[1]!;
+      const progress = () =>
+        ledger
+          .replay("voice-1", 0)
+          .events.filter((event) => event.taskId === held.task_id && event.type === "TaskProgress")
+          .map((event) => event.payload);
+      expect(progress()).toEqual([{ message: "Waiting for Brain to be available" }]);
       await until(() => brainProbe.mock.calls.length > 0 || t3Probe.mock.calls.length > 0);
       expect(t3Probe).not.toHaveBeenCalled();
       await expect(brainProbe.mock.results[0]!.value).rejects.toMatchObject({
@@ -11674,6 +11682,10 @@ describe("queued driver probes", () => {
       expect(fixture.requests).toHaveLength(0);
       await Bun.write(credentials, Bun.file(await fixtureCredentials()));
       await until(() => voice.dispatches()[1]?.state === "completed");
+      expect(progress()).toEqual([
+        { message: "Waiting for Brain to be available" },
+        { message: "Sent to Brain", started: true },
+      ]);
       expect(fixture.requests).toHaveLength(1);
       expect(t3Probe).not.toHaveBeenCalled();
     } finally {
@@ -11869,6 +11881,7 @@ describe("queueing work while T3 is down", () => {
     const voice = await offlineVoiceCall();
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
+      voice.runtime.ledger.operatorDriver = "brain";
       await voice.answer("yes", "queue_operator_task");
       const held = voice.dispatches()[1]!;
       const events = () =>
