@@ -10,6 +10,20 @@ const service = createControlService({
   hostname: "127.0.0.1",
   port: 0,
   ledger,
+  // Accept typed tasks as the runtime would, so the ledger binds their attachments.
+  decide: (command) =>
+    command.type === "TaskSteer"
+      ? [
+          {
+            eventId: `accepted:${command.commandId}`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            taskId: command.taskId ?? command.commandId,
+            type: "TaskAccepted",
+            payload: { title: command.payload.instruction.slice(0, 120) },
+          },
+        ]
+      : [],
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
 });
 console.log(JSON.stringify({ port: service.port }));
