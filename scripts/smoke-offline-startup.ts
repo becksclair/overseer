@@ -17,6 +17,7 @@
  */
 import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -66,17 +67,47 @@ async function within<T>(milliseconds: number, what: string, work: Promise<T>): 
   return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * GETs a loopback URL and returns its JSON body, or undefined. Uses node:http, not fetch: Bun's fetch
+ * sends even loopback requests through an inherited HTTP(S)_PROXY, and this check's own traffic must
+ * reach the daemon directly whatever proxy the caller has.
+ */
+export function loopbackJson(url: string, timeoutMs: number): Promise<unknown> {
+  return new Promise((resolveBody) => {
+    const request = get(url, { timeout: timeoutMs }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        resolveBody(undefined);
+        return;
+      }
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk: string) => (body += chunk));
+      response.on("error", () => resolveBody(undefined));
+      response.on("end", () => {
+        try {
+          resolveBody(JSON.parse(body));
+        } catch {
+          resolveBody(undefined);
+        }
+      });
+    });
+    request.on("timeout", () => request.destroy());
+    request.on("error", () => resolveBody(undefined));
+  });
+}
+
 async function operatorHealth(port: number, daemon: Bun.Subprocess) {
   for (const deadline = Date.now() + 30_000; ; await Bun.sleep(50)) {
     if (daemon.exitCode !== null) throw new Error(`overseerd exited with ${daemon.exitCode}`);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("/health did not report the operator in 30 s");
-    // The signal also bounds reading the body, so a stalled reply ends at the deadline.
-    const body = await fetch(`http://127.0.0.1:${port}/health`, {
-      signal: AbortSignal.timeout(remaining),
-    })
-      .then((response) => (response.ok ? response.json() : undefined))
-      .catch(() => undefined);
+    // The deadline also bounds reading the body, so a stalled reply ends at the deadline.
+    const body = (await within(
+      remaining,
+      "/health",
+      loopbackJson(`http://127.0.0.1:${port}/health`, remaining),
+    ).catch(() => undefined)) as { operator?: { status?: string } } | undefined;
     if (body && body.operator?.status !== "connecting") return body;
   }
 }
@@ -146,32 +177,33 @@ async function publishedToken(path: string): Promise<string> {
  */
 export async function smoke(mode: string, command: string[]): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), "overseerd-offline-"));
-  const temporary = join(home, "tmp");
-  await mkdir(temporary);
-  const port = freePort();
-  const trap = connectionTrap();
-  const daemon = Bun.spawn(command, {
-    cwd: home,
-    env: {
-      PATH: "/usr/bin:/bin",
-      HOME: home,
-      TMPDIR: temporary,
-      OPENAI_API_KEY: "offline-smoke-key",
-      OVERSEER_PORT: String(port),
-      HTTP_PROXY: trap.url,
-      HTTPS_PROXY: trap.url,
-      http_proxy: trap.url,
-      https_proxy: trap.url,
-    },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const output = Promise.all([
-    new Response(daemon.stdout).text(),
-    new Response(daemon.stderr).text(),
-  ]);
+  // Everything after the directory exists is undone below, even a spawn that throws.
+  let trap: ReturnType<typeof connectionTrap> | undefined;
+  let daemon: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  let output: Promise<[string, string]> | undefined;
   try {
+    const temporary = join(home, "tmp");
+    await mkdir(temporary);
+    const port = freePort();
+    trap = connectionTrap();
+    daemon = Bun.spawn(command, {
+      cwd: home,
+      env: {
+        PATH: "/usr/bin:/bin",
+        HOME: home,
+        TMPDIR: temporary,
+        OPENAI_API_KEY: "offline-smoke-key",
+        OVERSEER_PORT: String(port),
+        HTTP_PROXY: trap.url,
+        HTTPS_PROXY: trap.url,
+        http_proxy: trap.url,
+        https_proxy: trap.url,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    output = Promise.all([new Response(daemon.stdout).text(), new Response(daemon.stderr).text()]);
     const health = await operatorHealth(port, daemon);
     if (!Bun.deepEquals(health, EXPECTED_HEALTH))
       throw new Error(`/health returned ${JSON.stringify(health)}`);
@@ -198,16 +230,15 @@ export async function smoke(mode: string, command: string[]): Promise<void> {
       `${mode}: /health ${JSON.stringify(health)}; voice session started and resumed; SIGTERM exit 0; no outbound connections`,
     );
   } catch (error) {
-    if (daemon.exitCode === null) daemon.kill("SIGKILL");
+    if (daemon && daemon.exitCode === null) daemon.kill("SIGKILL");
     // A descendant still holding the pipes must not keep the failure from being reported.
-    const [stdout, stderr] = await within(5_000, "reading overseerd's output", output).catch(() => [
-      "",
-      "",
-    ]);
+    const [stdout, stderr] = output
+      ? await within(5_000, "reading overseerd's output", output).catch(() => ["", ""])
+      : ["", ""];
     console.error(`${mode} failed.\n--- stdout\n${stdout}--- stderr\n${stderr}`);
     throw error;
   } finally {
-    trap.stop();
+    trap?.stop();
     await rm(home, { recursive: true, force: true });
   }
 }
