@@ -54,6 +54,27 @@ async function closeApp() {
     app = undefined;
   }
 }
+/** Answer the guest's native open dialog with these synthetic files. */
+function pick(filePaths) {
+  return app.evaluate(({ dialog }, selected) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: selected });
+  }, filePaths);
+}
+
+async function selectQaSession(page) {
+  const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
+  await card.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(
+    (id) =>
+      document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") === "true",
+    marker,
+  );
+  const library = page.locator(".session-library");
+  await library.getByRole("button", { name: "Close", exact: true }).click();
+  await library.waitFor({ state: "hidden" });
+}
+
 // Synthetic files only: two Unicode names, one ASCII name and one NUL-byte file the daemon rejects.
 async function proveCompleteAttachmentSend(page) {
   const files = join(home, "attachments");
@@ -62,9 +83,6 @@ async function proveCompleteAttachmentSend(page) {
   for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
   await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
   const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
-  await app.evaluate(({ dialog }, filePaths) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths });
-  }, paths);
   // Capture each state in both themes; the hint must use the theme's danger colour.
   const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
   const shot = async (name) => {
@@ -94,7 +112,46 @@ async function proveCompleteAttachmentSend(page) {
   const input = page.locator("#task-input");
   const send = page.locator("#send-task");
   const chips = page.locator(".attachment-chip");
+  const chipStates = () =>
+    chips.evaluateAll((items) =>
+      items.map((item) => [
+        item.querySelector(".attachment-chip__name").textContent,
+        item.dataset.state,
+      ]),
+    );
+
+  // Files uploaded on one connection fail once it is gone, here when New drops it. They stay
+  // failed after reselecting the QA session, Remove clears them locally and the draft stays.
+  // Epoch changes, uploading files and late updates are covered by the unit tests.
   await input.fill("Synthetic attachment check");
+  await pick([paths[0], paths[3]]);
+  await page.locator("#add-attachment").click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.attachment-chip[data-state="ready"]').length === 2,
+    undefined,
+    { timeout: 20000 },
+  );
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
+  await page.locator("#new-session").click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
+  );
+  await selectQaSession(page);
+  assert.deepEqual(await chipStates(), [
+    ["まとめ.md", "failed"],
+    ["plain.md", "failed"],
+  ]);
+  assert.match(await chips.first().getAttribute("title"), /The connection changed/);
+  assert(await send.isDisabled(), "Send must stay disabled after the connection changed");
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  await shot("attachments-stale");
+  for (const name of ["まとめ.md", "plain.md"])
+    await page.getByRole("button", { name: `Remove ${name}` }).click();
+  await page.waitForFunction(() => !document.querySelector(".attachment-chip"));
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+
+  await pick(paths);
   await page.locator("#add-attachment").click();
   await page.waitForFunction(
     () =>
@@ -103,12 +160,7 @@ async function proveCompleteAttachmentSend(page) {
     undefined,
     { timeout: 20000 },
   );
-  const states = await chips.evaluateAll((items) =>
-    items.map((item) => [
-      item.querySelector(".attachment-chip__name").textContent,
-      item.dataset.state,
-    ]),
-  );
+  const states = await chipStates();
   assert.deepEqual(states, [
     ["まとめ.md", "ready"],
     ["🌤.txt", "ready"],
@@ -201,17 +253,7 @@ try {
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
   if (attachments) {
-    await card.focus();
-    await page.keyboard.press("Enter");
-    await page.waitForFunction(
-      (id) =>
-        document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") ===
-        "true",
-      marker,
-    );
-    const library = page.locator(".session-library");
-    await library.getByRole("button", { name: "Close", exact: true }).click();
-    await library.waitFor({ state: "hidden" });
+    await selectQaSession(page);
     await proveCompleteAttachmentSend(page);
     const video = page.video();
     assert(video, "Missing desktop recording");
