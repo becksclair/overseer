@@ -118,7 +118,7 @@ export type FunctionCall = {
    */
   name:
     | "delegate_to_operator"
-    /** She said yes to holding the request that could not start until her computer answers. */
+    /** She said yes to holding the request for a later attempt. */
     | "queue_operator_task"
     | "cancel_operator_task"
     | "steer_operator"
@@ -221,7 +221,7 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
-  /** The request that could not start, offered or held until her computer can be reached. */
+  /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
   offerPassed?: (voiceSessionId: string, offerId: string) => void;
@@ -475,18 +475,17 @@ const REGISTER_CONFIDENCE = 0.75;
 const REGISTER_AGREE_CONFIDENCE = 0.6;
 /** How a compaction re-seed names a request that could not start. */
 const WAITING_STATE = {
-  offered: "Offered to do once her computer can be reached, if she says yes",
-  queued: "Held until her computer can be reached",
+  offered: "Offered to hold this request and try later, awaiting a clear yes",
+  queued: "Held with her consent for a later attempt",
 } as const;
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
 const OFFER_UNCLEAR =
-  "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.";
+  "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.";
 /** What the voice model is told once her words took effect. */
 const ACKNOWLEDGED = {
   steered: "Her addition was passed on to the running work.",
   answered: "Her answer was passed on and the work is going on.",
-  queued:
-    "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+  queued: "Tell her briefly that you're holding the request and will try when you can.",
 } as const;
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
@@ -2209,7 +2208,7 @@ export class OpenAiLiveGateway {
       this.endWork(call, id);
       deliver(
         "commentary",
-        "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+        "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
       );
     } else if (output.status === "queued") deliver("commentary", ACKNOWLEDGED.queued);
     else if (output.status === "not_queued")

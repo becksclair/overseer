@@ -431,7 +431,7 @@ describe("OpenAiLiveGateway", () => {
       {
         delegation_id: "item_maybe",
         content:
-          "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+          "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
       },
     ]);
 
@@ -447,7 +447,7 @@ describe("OpenAiLiveGateway", () => {
   test.each([
     [
       "unsure",
-      "It is not clear whether she wants that done once her computer can be reached, so nothing was set aside. Ask her once, plainly.",
+      "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
     ],
     [
       "none",
@@ -503,8 +503,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking")).toMatchObject([
       {
         delegation_id: "item_yes",
-        content:
-          "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+        content: "Tell her briefly that you're holding the request and will try when you can.",
       },
     ]);
   });
@@ -563,7 +562,7 @@ describe("OpenAiLiveGateway", () => {
       {
         delegation_id: "item_1",
         content:
-          "Nothing was done: her computer cannot be reached right now. Tell her so in a few words, and offer to do it as soon as it can be. It is done then only if she says yes.",
+          "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
       },
     ]);
     // The offer ended the work, so no "still working" nudge follows it.
@@ -582,8 +581,7 @@ describe("OpenAiLiveGateway", () => {
       output: { status: "not_queued" },
     });
     expect(live.appends("commentary")[1]).toMatchObject({
-      content:
-        "It will be done as soon as her computer can be reached again. Tell her so in a few words.",
+      content: "Tell her briefly that you're holding the request and will try when you can.",
     });
     expect(live.appends("thinking")).toMatchObject([
       { content: "Nothing was set aside to do later. Do not say it was." },
@@ -620,15 +618,24 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("instructions")).toHaveLength(1);
   });
 
-  test("a compaction keeps the request held until her computer can be reached", async () => {
+  test("compaction distinguishes an open offer from a request held with consent", async () => {
     const live = harness();
     await live.start();
-    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
-    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
-    live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.31 } });
+    const compact = () => {
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.92 } });
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio: 0.31 } });
+    };
+    live.state.waitingTask = { state: "offered", instruction: "Fix the build", offerId: "offer-1" };
+    compact();
     expect(live.appends("instructions")[0]?.content).toContain(
-      "No work is in progress. Held until her computer can be reached: Fix the build",
+      "No work is in progress. Offered to hold this request and try later, awaiting a clear yes: Fix the build",
     );
+    live.state.waitingTask = { state: "queued", instruction: "Fix the build", taskId: "task-1" };
+    compact();
+    expect(live.appends("instructions")[1]?.content).toContain(
+      "No work is in progress. Held with her consent for a later attempt: Fix the build",
+    );
+    expect(live.calls).toEqual([]);
   });
 
   test("a later compaction's state replaces the earlier one, and a full re-seed fits one append", async () => {
@@ -1510,11 +1517,15 @@ describe("Decisions judges", () => {
     // While the offer is open, a yes to it is never also a new request.
     expect(delegate(verdict.bodies[0])).not.toContain("offer");
     expect(delegate(verdict.bodies[2])).toContain("accepts the assistant's offer to do it");
+    expect(verdict.bodies[0].questions[0].choices).toContainEqual({
+      value: "queue",
+      description: "Clearly accepts the assistant's offer to hold that request and try later",
+    });
     expect(verdict.bodies[0].input[0].content).toContain(
-      'offered to do it as soon as it can be: "Fix the build"',
+      'The assistant could not start this request and offered to hold it and try later: "Fix the build"',
     );
     expect(verdict.bodies[1].input[0].content).toContain(
-      'waiting to run as soon as her computer can be reached: "Fix the build"',
+      'The assistant is holding this request with her consent for a later attempt: "Fix the build"',
     );
   });
 
