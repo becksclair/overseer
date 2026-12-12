@@ -356,6 +356,61 @@ test("a move whose effect cannot commit is reconciled as failed, never moved", (
   }
 });
 
+test("a move whose outcome cannot be proven is indeterminate, and never applied a second time", () => {
+  const { ledger, moves, once, row, proposed } = open();
+  try {
+    const id = once();
+    const move = proposed(id, NOW + 3 * HOUR);
+    const complete = ledger.completeDaemonApprovalReceipt.bind(ledger);
+    let failures = 2;
+    ledger.completeDaemonApprovalReceipt = (command, outcome) => {
+      if (failures-- > 0) throw new Error("disk full");
+      complete(command, outcome);
+    };
+    // Another writer edits the reminder after the effect rolled back and before reconciliation
+    // reads it, so its revision no longer proves that nothing was applied.
+    const core = (moves as unknown as { changes: { revisionOf(id: string): number | null } })
+      .changes;
+    const revisionOf = core.revisionOf.bind(core);
+    let reads = 0;
+    core.revisionOf = (reminderId) => {
+      if (++reads === 2)
+        ledger.database
+          .query("UPDATE routines SET revision = revision + 1 WHERE routine_id = ?")
+          .run(reminderId);
+      return revisionOf(reminderId);
+    };
+
+    const uncertain = {
+      duplicate: false,
+      outcome: { status: "indeterminate" as const, eventRefs: [] },
+    };
+    expect(moves.respond(respond(move.approvalId, "approve"), current)).toEqual(uncertain);
+    expect(row(id)).toMatchObject({
+      revision: 2,
+      run_at: NOW + 2 * HOUR,
+      next_due_at: NOW + 2 * HOUR,
+    });
+    expect(moves.currentCard(scope, scope)).toMatchObject({ outcome: "indeterminate" });
+
+    // The same answer replays its receipt; nothing can apply the move again.
+    expect(moves.respond(respond(move.approvalId, "approve"), current)).toEqual({
+      ...uncertain,
+      duplicate: true,
+    });
+    expect(() => moves.respond(respond(move.approvalId, "again"), current)).toThrow(
+      "Reminder move was already consumed",
+    );
+    expect(moves.propose(scope, id, NOW + 3 * HOUR)).toBe("uncertain");
+    expect(row(id)).toMatchObject({ revision: 2, next_due_at: NOW + 2 * HOUR });
+    expect(ledger.reminders.fireDue(NOW + 3 * HOUR, NOW)).toMatchObject([
+      { dueAt: iso(NOW + 2 * HOUR) },
+    ]);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("schema 50 rebuilds a populated pause queue in place and a pending move survives a restart", () => {
   const directory = mkdtempSync(join(tmpdir(), "overseer-reminder-move-"));
   const path = join(directory, "ledger.sqlite");
