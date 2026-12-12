@@ -175,10 +175,25 @@ The first opt-in trial uses the proven SSE route. Enable WebSocket after the com
 
 ### Exit Gate (Proof Bar)
 
-- **First opt-in gate:** Complete a real read-only lookup, one approved effect, Hindsight recall and a terminal callback to a live voice session. Keep T3 as the default until the user reviews trial results.
+- **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
 - **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
 - **Security & injection gate:** Automated ~15-attack sandboxed prompt-injection test suite passes (fencing + structural gate + taint Decisions gate).
 - **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh check, Ollama Cloud routine turn, and Hindsight MCP connection from a clean temp directory.
+
+### First opt-in trial
+
+On `8b79a861`, the macOS desktop used a fresh profile and a separate `overseerd` process running from source. Only that process selected `brain`. T3 was unavailable. Overseer refreshed its own OAuth grant before the trial. The trial observed SSE data frames on both Codex responses for the voice task.
+
+| Required behavior   | Evidence from the same Brain session                                                                                                                                                                                                            |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local read          | `list_watch_rules` returned the one disposable rule created for the trial.                                                                                                                                                                      |
+| One approved effect | The rule remained present while the desktop card was pending. Selecting **Allow once** produced one successful approval receipt and one removal.                                                                                                |
+| Memory recall       | Two `memory_recall` calls returned the expected synthetic fact from an isolated Hindsight bank, including after a restart. Automatic capture was off.                                                                                           |
+| Live voice callback | During one 35-second GPT-Live call, synthetic speech requested a fresh count. The Brain ran `list_watch_rules` again. One delegation produced one terminal callback and one commentary event. The recording confirmed the spoken count of zero. |
+
+All five tasks completed on generation 1 across two restarts. Two early attempts stopped before voice because the transport observer assumed a response content type and an uncompressed request. The desktop needed cleanup on both attempts. The final desktop and daemon exited normally.
+
+The callback arrived 8.48 seconds after the test question ended. The voice transcript included a brief “No” before the callback and the explicit count afterward. Treat this as one observed result. The trial disabled metered Decisions for typed turns and left it enabled for voice. Broader A/B comparisons, live WebSocket verification and the compiled release gate remain separate.
 
 ---
 
