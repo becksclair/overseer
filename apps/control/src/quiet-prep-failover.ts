@@ -39,14 +39,14 @@ const PROVIDER_CALL_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const SESSION_ID = /^[A-Za-z0-9:_-]{1,200}$/u;
 
 /**
- * The primary refusals that move a child to the fallback: states reported before anything was
- * sent. `credential-invalid` is never one: the brain also reports it for a credential store that
- * failed to read or write, and an API-key route while a process setting could change its request.
+ * The primary refusals that move a child to the fallback: only a credential that is absent or
+ * expired, reported before anything was sent. `credential-invalid` and `unreachable` are not: the
+ * brain derives both from the text of any exception its credential store throws, so a failed read
+ * or write could pass for either.
  */
 export const FAILOVER_REASONS: ReadonlySet<OperatorUnavailableReason> = new Set([
   "credential-missing",
   "credential-expired",
-  "unreachable",
 ]);
 
 const list = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");

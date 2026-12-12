@@ -55,6 +55,7 @@ import { type QuietPrepClaims, QuietPrepFailovers } from "./quiet-prep-failover.
 import { parseSubagentsConfig, quietPrepCandidates } from "./subagents-config.ts";
 import {
   ANTHROPIC_PROVIDER,
+  anthropicAmbientSettings,
   AnthropicChildManager,
   BRAIN_PROVIDER,
   BrainOperatorManager,
@@ -12888,7 +12889,7 @@ async function quietPrepCall(
               settle: (...args) => claims().settle(...args),
               refused: (...args) => claims().refused(...args),
             } satisfies QuietPrepClaims,
-            policyBlocked: () => false,
+            policyBlocked: () => anthropicAmbientSettings().length > 0,
           },
         }
       : ollama
@@ -13491,21 +13492,37 @@ describe("a quietPrep child with a static fallback", () => {
     }
   });
 
-  test("delivered-again requests do not use up the call's five checks", async () => {
+  test("requests held before their claim do not use up the call's five checks; a sixth distinct one is refused", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
     call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    const ask = async (id: string, expected: number) => {
+      await call.prepare(`${CONVERSATION}\nHer: request ${id}.`, id);
+      await until(() => call.messages.requests.length === expected);
+    };
     try {
-      await call.prepare(CONVERSATION, "overseer_emission-1");
-      await until(() => call.messages.requests.length === 1);
-      for (let i = 0; i < 5; i++) {
-        await call.prepare(CONVERSATION, "overseer_emission-1");
+      await ask("overseer_e1", 1);
+      // Delivered again, and delivered again while a blocked setting holds both providers.
+      for (let i = 0; i < 3; i++) {
+        await call.prepare(CONVERSATION, "overseer_e1");
         await Bun.sleep(30);
       }
-      await call.prepare(
-        `${CONVERSATION}\nHer: And the frame for the ticket.`,
-        "overseer_emission-2",
-      );
-      await until(() => call.messages.requests.length === 2);
+      const ambient = process.env.ANTHROPIC_API_KEY;
+      process.env.ANTHROPIC_API_KEY = "fixture-ambient";
+      try {
+        for (let i = 0; i < 3; i++) {
+          await call.prepare(CONVERSATION, "overseer_e1");
+          await Bun.sleep(30);
+        }
+      } finally {
+        if (ambient === undefined) delete process.env.ANTHROPIC_API_KEY;
+        else process.env.ANTHROPIC_API_KEY = ambient;
+      }
+      for (const [n, id] of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"].entries())
+        await ask(id, n + 2);
+      await call.prepare(`${CONVERSATION}\nHer: request six.`, "overseer_e6");
+      await Bun.sleep(150);
+      expect(call.messages.requests).toHaveLength(5);
+      expect(call.fixture.requests).toEqual([]);
     } finally {
       await call.close();
     }

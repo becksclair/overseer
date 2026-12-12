@@ -160,12 +160,8 @@ describe("quietPrep failover receipts", () => {
     }
   });
 
-  test("credential-invalid is never a reason to fail over: it also means a failed store or a blocked setting", () => {
-    expect([...FAILOVER_REASONS].toSorted()).toEqual([
-      "credential-expired",
-      "credential-missing",
-      "unreachable",
-    ]);
+  test("only an absent or expired credential fails over: invalid and unreachable can hide a failed store", () => {
+    expect([...FAILOVER_REASONS].toSorted()).toEqual(["credential-expired", "credential-missing"]);
   });
 });
 
@@ -234,7 +230,7 @@ function run(
 }
 
 describe("quietPrep static fallback", () => {
-  test.each<OperatorUnavailableReason>(["credential-missing", "credential-expired", "unreachable"])(
+  test.each<OperatorUnavailableReason>(["credential-missing", "credential-expired"])(
     "a primary refused as %s before sending moves the child to the fallback once",
     async (reason) => {
       const { claims, rows } = store();
@@ -253,7 +249,7 @@ describe("quietPrep static fallback", () => {
       // The same emission again, redelivered: claimed already, so neither provider is tried.
       expect(await run(primary.brain, { brain: backup.brain, claims })).toEqual({
         completed: false,
-        duplicate: true,
+        unsent: true,
       });
       expect([primary.created.length, backup.created.length, backup.sent.length]).toEqual([
         1, 1, 1,
@@ -274,18 +270,22 @@ describe("quietPrep static fallback", () => {
     expect(rows()).toMatchObject([{ route: "primary", outcome }]);
   });
 
-  test.each(["openai-codex", "anthropic"])(
-    "credential-invalid from %s, such as a credential store that failed to write, is recorded and held",
-    async (provider) => {
+  test.each<[string, OperatorUnavailableReason]>([
+    ["openai-codex", "credential-invalid"],
+    ["anthropic", "credential-invalid"],
+    ["openai-codex", "unreachable"],
+  ])(
+    "%s refused as %s, which a failed credential store can also produce, is recorded and held",
+    async (provider, reason) => {
       const { claims, rows } = store();
       const backup = scripted({ accepted: "completed" });
-      await run(scripted({ unavailable: "credential-invalid" }).brain, {
+      await run(scripted({ unavailable: reason }).brain, {
         brain: backup.brain,
         claims,
         primaryProvider: provider,
       });
       expect(backup.created).toEqual([]);
-      expect(rows()).toMatchObject([{ primary_reason: "credential-invalid", outcome: "refused" }]);
+      expect(rows()).toMatchObject([{ primary_reason: reason, outcome: "refused" }]);
     },
   );
 
@@ -299,7 +299,7 @@ describe("quietPrep static fallback", () => {
         claims: before.claims,
         policyBlocked: () => true,
       }),
-    ).toEqual({ completed: false });
+    ).toEqual({ completed: false, unsent: true });
     expect([primary.created, backup.created, before.rows()]).toEqual([[], [], []]);
 
     // Clear at the first check, set at the refusal, clear again afterwards: the refusal stays policy.
@@ -329,6 +329,21 @@ describe("quietPrep static fallback", () => {
     });
     expect(backup.created).toEqual([]);
     expect(during.rows()).toMatchObject([{ primary_reason: "policy", outcome: "refused" }]);
+
+    // Clear as the refusal arrives and set while the thread is discarded: the fresh read holds it.
+    const after = store();
+    let late = false;
+    const settling = scripted(
+      { unavailable: "credential-missing" },
+      { discard: () => (late = true) },
+    );
+    await run(settling.brain, {
+      brain: backup.brain,
+      claims: after.claims,
+      policyBlocked: () => late,
+    });
+    expect(backup.created).toEqual([]);
+    expect(after.rows()).toMatchObject([{ primary_reason: "policy", outcome: "refused" }]);
   });
 
   test("the fallback's own refusal ends the child: no second hop, no retry", async () => {
@@ -352,6 +367,7 @@ describe("quietPrep static fallback", () => {
     const primary = scripted({ accepted: "completed" });
     expect(await run(primary.brain, { brain: primary.brain, claims: broken.claims })).toEqual({
       completed: false,
+      unsent: true,
     });
     expect(primary.created).toEqual([]);
   });
@@ -459,7 +475,7 @@ describe("quietPrep fallback over loopback", () => {
         },
       });
     expect(await once()).toEqual({ completed: true, brief: BRIEF });
-    expect(await once()).toEqual({ completed: false, duplicate: true });
+    expect(await once()).toEqual({ completed: false, unsent: true });
     expect([primary.fixture.requests.length, backup.fixture.requests.length]).toEqual([0, 1]);
     expect(rows()).toMatchObject([
       { route: "fallback", primary_reason: "credential-missing", outcome: "completed" },

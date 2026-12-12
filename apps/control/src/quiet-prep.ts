@@ -205,6 +205,8 @@ type Attempt =
   | { refused?: undefined; completed: boolean; brief?: string };
 
 const NOT_COMPLETED = { completed: false } as const;
+/** A fallback child held before its claim reached no provider: not one of the call's checks. */
+const UNSENT = { completed: false, unsent: true } as const;
 
 /** How often a child waiting to be admitted checks that its call is still current. */
 const ADMISSION_WATCH_MS = 10;
@@ -225,7 +227,7 @@ export async function runQuietPrepChild(options: {
   adaptive?: QuietPrepAdaptive;
   /** With it, a pre-send refusal from the primary moves the child to this provider, once. */
   fallback?: QuietPrepFallback;
-}): Promise<{ completed: boolean; brief?: string; duplicate?: true }> {
+}): Promise<{ completed: boolean; brief?: string; unsent?: true }> {
   const { brain, signal, adaptive, fallback } = options;
   const excerpt = boundedExcerpt(options.conversation);
   if (!excerpt || signal.aborted) return NOT_COMPLETED;
@@ -263,21 +265,21 @@ async function runWithFallback(
   options: Parameters<typeof runQuietPrepChild>[0],
   fallback: QuietPrepFallback,
   excerpt: string,
-): Promise<{ completed: boolean; brief?: string; duplicate?: true }> {
+): Promise<{ completed: boolean; brief?: string; unsent?: true }> {
   const { signal, current } = options;
   const { claims, invocation } = fallback;
   // Without a stable key a redelivery could not be recognised, so nothing runs.
-  if (!invocation || !claimableInvocation(invocation)) return NOT_COMPLETED;
+  if (!invocation || !claimableInvocation(invocation)) return UNSENT;
   // A process setting that could change either request stops both, before any claim or send.
-  if (fallback.policyBlocked() || !current()) return NOT_COMPLETED;
+  if (fallback.policyBlocked() || !current()) return UNSENT;
   let claimId: string | undefined;
   try {
     claimId = claims.claim(invocation, fallback.primaryProvider);
   } catch {
-    return NOT_COMPLETED;
+    return UNSENT;
   }
   // Any earlier claim, whatever became of it, means this emission already had its one run.
-  if (!claimId) return { completed: false, duplicate: true };
+  if (!claimId) return UNSENT;
   const id = claimId;
   const accepted = () => record(() => claims.settle(id, "accepted"));
   const attempt = async (route: QuietPrepBrain, model: OperatorModelSelection) => {
