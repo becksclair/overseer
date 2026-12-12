@@ -97,6 +97,7 @@ import {
   waitForDocumentVisible,
   type AssistantLaunchConsumption,
 } from "./assistant-launch.ts";
+import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
@@ -119,6 +120,7 @@ import {
   mountActionApprovalCard,
   mountDraftCard,
   mountProblemReporter,
+  mountPausedReminders,
   mountReminderStrip,
   readVoiceOrbBands,
   type VoiceOrbActivity,
@@ -165,6 +167,7 @@ type NativeBridge = {
   getProblemReportDefaultModel(): Promise<unknown>;
   getReminders(): Promise<unknown>;
   ackReminderItem(options: { itemId: string }): Promise<unknown>;
+  resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   getOperatorModel(options: { sessionId: string }): Promise<OperatorModelChoice>;
   setOperatorModel(
@@ -939,10 +942,24 @@ const chatDrawerController = mountChatDrawer(
   },
 );
 mountChatPreferences($("#chat-preferences"));
+const pausedReminders = mountPausedReminders($("#paused-reminders-root"), {
+  resume: (reminderId, revision) =>
+    resumeThroughBridge(
+      (options) => Native.resumeReminder(options),
+      enrolled && !suspended,
+      reminderId,
+      revision,
+    ),
+  refresh: () => reminderStrip.refresh(),
+});
 const reminderStrip = mountReminderStrip($("#reminders-root"), {
-  load: () => {
-    if (!enrolled || suspended) return Promise.reject(new Error("Not connected"));
-    return Native.getReminders();
+  load: async () => {
+    if (!enrolled || suspended) throw new Error("Not connected");
+    const read = pausedReminders.beginRead();
+    const body = await Native.getReminders();
+    // The same read shows paused reminders, so the panel adds no polling of its own.
+    pausedReminders.update(body, read);
+    return body;
   },
   acknowledge: async (itemId) => {
     try {

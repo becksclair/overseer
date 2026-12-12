@@ -263,6 +263,36 @@ h2 {
   position: relative;
   z-index: 1;
 }
+
+/* Fired and paused reminders share one bounded area, so neither can push the orb or controls
+   off a short screen. */
+.reminder-stack {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  width: min(100%, 420px);
+  max-height: min(28vh, 14rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.reminder-stack :is(.reminder-strip, .paused-reminders ul) {
+  max-height: none;
+  overflow: visible;
+}
+
+.reminder-stack > :empty {
+  display: none;
+}
+
+/* A resume outcome stays in view while the paused list scrolls beneath it. */
+.reminder-stack .paused-reminders__notice {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-radius: var(--ui-radius) var(--ui-radius) 0 0;
+  background: var(--t3-card);
+}
 .orb {
   position: relative;
   display: grid;

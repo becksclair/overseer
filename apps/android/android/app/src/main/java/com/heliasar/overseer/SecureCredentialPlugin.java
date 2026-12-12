@@ -470,7 +470,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     private static String safeCode(Exception error) {
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }
 
     @PluginMethod
@@ -844,6 +844,95 @@ public class SecureCredentialPlugin extends Plugin {
         String normalized = itemId.toLowerCase(java.util.Locale.ROOT);
         if (!REMINDER_ITEM_ID.matcher(normalized).matches()) return null;
         return "/v1/reminder-items/" + normalized + "/ack";
+    }
+
+    /** The resume path for a paused reminder, or null for anything but a UUID. */
+    static String reminderResumePath(String reminderId) {
+        if (reminderId == null) return null;
+        String normalized = reminderId.toLowerCase(java.util.Locale.ROOT);
+        if (!REMINDER_ITEM_ID.matcher(normalized).matches()) return null;
+        return "/v1/reminders/" + normalized;
+    }
+
+    /**
+     * The only edit this bridge sends: re-enable exactly the revision the owner saw. Null unless the
+     * revision is a whole number from 1 to JavaScript's largest safe integer.
+     */
+    static JSONObject reminderResumeBody(Object revision) throws JSONException {
+        if (!(revision instanceof Integer || revision instanceof Long)) return null;
+        long value = ((Number) revision).longValue();
+        if (value < 1 || value > 9_007_199_254_740_991L) return null;
+        return new JSONObject().put("revision", value).put("enabled", true);
+    }
+
+    /** Whether a resume call carries exactly its two options. */
+    static boolean onlyResumeOptions(JSONObject options) {
+        java.util.Iterator<String> keys = options.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!key.equals("reminderId") && !key.equals("revision")) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The failure code for a refused resume. The daemon's 400 for a one-off whose time has passed is
+     * the only reason passed through; every other refusal stays a bare status.
+     */
+    static String resumeFailureCode(int status, String responseBody) throws JSONException {
+        if (status == 400 && responseBody != null) {
+            JSONObject error = new JSONObject(responseBody.isEmpty() ? "{}" : responseBody).optJSONObject("error");
+            String message = error == null ? "" : error.optString("message");
+            if (message.startsWith("dueAt has passed")) return "REMINDER_EXPIRED";
+        }
+        return "HTTP_" + status;
+    }
+
+    @PluginMethod
+    public void resumeReminder(PluginCall call) {
+        JSObject options = call.getData();
+        String path = reminderResumePath(call.getString("reminderId"));
+        JSONObject body;
+        try {
+            body = onlyResumeOptions(options) ? reminderResumeBody(options.opt("revision")) : null;
+        } catch (JSONException error) {
+            body = null;
+        }
+        if (path == null || body == null) {
+            call.reject("A paused reminder ID and revision are required", "INVALID_ARGUMENT");
+            return;
+        }
+        JSONObject request = body;
+        // Sent once: an unknown outcome is reported, never retried.
+        runHttp(call, reminderIo, () -> {
+            if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
+            DeviceConfig device = config();
+            Request patch = new Request.Builder()
+                .url(endpoint(device, path))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .patch(RequestBody.create(request.toString(), Clients.JSON))
+                .build();
+            try (Response response = Clients.REQUEST.newCall(patch).execute()) {
+                ResponseBody responseBody = response.body();
+                if (response.isSuccessful()) return new JSONObject();
+                String detail;
+                try {
+                    detail = responseBody == null
+                        ? null
+                        : readBoundedResponse(responseBody.byteStream(), responseBody.contentLength(), 4_096);
+                } catch (IOException unreadable) {
+                    detail = null;
+                }
+                String code;
+                try {
+                    code = resumeFailureCode(response.code(), detail);
+                } catch (JSONException malformed) {
+                    code = "HTTP_" + response.code();
+                }
+                throw new IOException(code);
+            }
+        });
     }
 
     @PluginMethod
