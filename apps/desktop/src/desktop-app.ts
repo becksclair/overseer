@@ -70,7 +70,13 @@ import {
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { composerAttachmentIds, composerSendBlock } from "./attachment-policy.ts";
+import {
+  composerAttachmentIds,
+  type ComposerFenceFile,
+  composerSendBlock,
+  CONNECTION_CHANGED,
+  expireComposerFiles,
+} from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import {
   VoiceOrb,
@@ -290,14 +296,14 @@ let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
 let pendingSubmissionTaskId: string | undefined;
-type ComposerAttachment = {
+type ComposerAttachment = ComposerFenceFile & {
   uploadId: string;
   filename: string;
-  state: "uploading" | "ready" | "failed";
   attachment?: AttachmentMetadata;
-  error?: string;
 };
 const composerAttachments = new Map<string, ComposerAttachment>();
+/** Set when the control socket drops, even while a call keeps the old identity for recovery. */
+let controlLost = false;
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
@@ -1018,7 +1024,16 @@ function resizeTaskInput() {
   taskInput.style.height = `${Math.min(taskInput.scrollHeight, lineHeight * 6 + 20)}px`;
 }
 
+/** Fails files whose connection is gone, so they are never sent or deleted through another. */
+function syncComposerFence() {
+  if (!expireComposerFiles(composerAttachments.values(), controlLost ? undefined : identity))
+    return false;
+  renderAttachments();
+  return true;
+}
+
 function updateComposerAvailability() {
+  if (syncComposerFence()) return;
   const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
   const readyCount = [...composerAttachments.values()].filter(
     (item) => item.state === "ready",
@@ -1099,6 +1114,7 @@ function renderAttachments() {
 }
 
 async function removeAttachment(item: ComposerAttachment) {
+  syncComposerFence();
   if (item.attachment) {
     const result = await window.overseer.attachments.remove(item.attachment.id);
     if (!result.available) throw new Error(result.reason);
@@ -1118,16 +1134,6 @@ async function discardComposerAttachments() {
       if (!result.available && !result.reason.includes("bound")) throw new Error(result.reason);
     }),
   );
-}
-
-function invalidateComposerAttachments(message: string) {
-  for (const item of composerAttachments.values()) {
-    if (item.state !== "ready") continue;
-    item.state = "failed";
-    item.attachment = undefined;
-    item.error = message;
-  }
-  renderAttachments();
 }
 
 function clearTimeline(message = "Start or resume a voice session.") {
@@ -1492,6 +1498,7 @@ function updateOrbAudio() {
 async function reconnectControlForCommand() {
   await window.overseer.control.disconnect();
   identity = undefined;
+  syncComposerFence();
   taskInput.disabled = true;
   return startControl({ reconnect: true });
 }
@@ -1502,6 +1509,14 @@ async function sendCommandNow(
   taskId?: string,
 ) {
   if (!identity) throw new Error("Control session is not ready");
+  if (type === "TaskSteer" && "attachmentIds" in payload && payload.attachmentIds?.length) {
+    // A reconnect since submit leaves these files on an older connection; never send them here.
+    syncComposerFence();
+    if (
+      composerAttachmentIds(composerAttachments.values())?.join() !== payload.attachmentIds.join()
+    )
+      throw new Error(CONNECTION_CHANGED);
+  }
   let command = createDesktopCommand(identity, type, payload, taskId, voiceProvider);
   let result = await window.overseer.control.send(command);
   if (result.sent || type === "ClientAck") return result;
@@ -1556,9 +1571,8 @@ async function sendCommandNow(
     Array.isArray(payload.attachmentIds) &&
     payload.attachmentIds.length > 0
   ) {
-    const message = "The connection changed. Remove these files, reattach them, and send again.";
-    invalidateComposerAttachments(message);
-    throw new Error(message);
+    syncComposerFence();
+    throw new Error(CONNECTION_CHANGED);
   }
   command = {
     ...command,
@@ -1752,6 +1766,7 @@ window.overseer.control.onMessage((raw) => {
     const message = JSON.parse(raw) as Record<string, unknown>;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
+      controlLost = false;
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
@@ -1831,11 +1846,13 @@ window.overseer.control.onStatus(() => {
     new Error("Control disconnected before result recovery completed"),
   );
   void refreshServiceStatus();
+  controlLost = true;
   if (!running) {
     identity = undefined;
     updateComposerAvailability();
     return;
   }
+  syncComposerFence();
   setVoiceStatus("Control disconnected");
   if (voiceProvider === "gemini" && reconnectingCall !== callGeneration) {
     const call = callGeneration;
@@ -2616,6 +2633,7 @@ taskForm.addEventListener("submit", (event) => {
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
   // The button may be stale; never send while a shown file would be left out.
+  syncComposerFence();
   const attachmentIds = composerAttachmentIds(composerAttachments.values());
   if (!instruction || !attachmentIds) return;
   void delegate(instruction, attachmentIds).catch(showError);
@@ -2660,6 +2678,7 @@ addAttachmentButton.addEventListener("click", async () => {
 
 window.overseer.attachments.onUpdate((update) => {
   if (
+    controlLost ||
     !identity ||
     update.sessionId !== identity.sessionId ||
     update.connectionEpoch !== identity.connectionEpoch
@@ -2667,6 +2686,8 @@ window.overseer.attachments.onUpdate((update) => {
     return;
   const item: ComposerAttachment = {
     uploadId: update.uploadId,
+    sessionId: update.sessionId,
+    connectionEpoch: update.connectionEpoch,
     filename: update.filename,
     state: update.state,
     attachment: update.attachment,

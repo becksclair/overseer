@@ -8,6 +8,9 @@ import {
   attachmentSelectionError,
   attachmentUploadHeaders,
   composerAttachmentIds,
+  CONNECTION_CHANGED,
+  type ComposerFenceFile,
+  expireComposerFiles,
   composerSendBlock,
   uploadedAttachment,
 } from "./attachment-policy.ts";
@@ -126,5 +129,55 @@ describe("desktop upload response", () => {
       { attachment: { ...attachment, id: undefined } },
     ])
       expect(() => uploadedAttachment(body)).toThrow("no usable attachment");
+  });
+});
+
+describe("desktop composer connection fence", () => {
+  const fence = { sessionId: "s1", connectionEpoch: 2 };
+  const attachment = { id: "a" };
+  const files = () => [
+    { ...fence, state: "ready" as const, attachment } as ComposerFenceFile,
+    { ...fence, state: "uploading" as const } as ComposerFenceFile,
+    { ...fence, state: "failed" as const, error: "Unsupported" } as ComposerFenceFile,
+    { ...fence, state: "failed" as const, attachment } as ComposerFenceFile,
+  ];
+
+  test("leaves every file alone on the connection that uploaded it", () => {
+    const items = files();
+    expect(expireComposerFiles(items, fence)).toBe(false);
+    expect(items.map((item) => item.state)).toEqual(["ready", "uploading", "failed", "failed"]);
+    expect(items[0]!.attachment).toBe(attachment);
+  });
+
+  test("expires only the files from an older connection", () => {
+    const current = { sessionId: "s1", connectionEpoch: 3 };
+    const items = [
+      { ...fence, state: "ready", attachment } as ComposerFenceFile,
+      { ...current, state: "ready", attachment: { id: "b" } } as ComposerFenceFile,
+    ];
+    expect(expireComposerFiles([], current)).toBe(false);
+    expect(expireComposerFiles(items, current)).toBe(true);
+    expect(items.map((item) => item.state)).toEqual(["failed", "ready"]);
+    expect(composerAttachmentIds(items)).toBeUndefined();
+    expect(composerAttachmentIds(items.slice(1))).toEqual(["b"]);
+  });
+
+  test.each([
+    ["a new epoch on the same session", { sessionId: "s1", connectionEpoch: 3 }],
+    ["another session", { sessionId: "s2", connectionEpoch: 2 }],
+    ["no connection yet", undefined],
+  ])("fails pending and ready files after %s", (_, current) => {
+    const items = files();
+    expect(expireComposerFiles(items, current)).toBe(true);
+    expect(items.map((item) => [item.state, item.attachment])).toEqual([
+      ["failed", undefined],
+      ["failed", undefined],
+      ["failed", undefined],
+      ["failed", undefined],
+    ]);
+    expect(items[0]!.error).toBe(CONNECTION_CHANGED);
+    expect(items[2]!.error).toBe("Unsupported");
+    expect(composerAttachmentIds(items)).toBeUndefined();
+    expect(expireComposerFiles(items, current)).toBe(false);
   });
 });
