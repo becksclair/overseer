@@ -11,6 +11,7 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { gmailLabelReadToolName, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import {
@@ -218,6 +219,7 @@ export type ControlServiceOptions = {
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
   googleContactsRead?: GoogleContactsReadBinding;
+  gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">;
   handoffPush?: HandoffPush;
@@ -3009,6 +3011,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.googleCalendarRead?.bind(desktopBrainCurrent),
             options.googleDriveRead?.bind(expected, desktopBrainCurrent),
             options.googleContactsRead?.bind(expected, desktopBrainCurrent),
+            options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             options.codingWorkers?.bind(expected, desktopBrainCurrent),
           ]
         : [];
@@ -3026,6 +3029,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
+          name === gmailLabelReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )
