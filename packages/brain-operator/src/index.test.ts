@@ -1386,46 +1386,57 @@ const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
 describe("brain tools", () => {
-  test("a personal read stays in chat but keeps later answers out of memory across restart", async () => {
-    const fixture = startCodexSseFixture();
-    const transcripts = memoryTranscripts(fixture);
-    const before = await setup({ fixture, transcripts: transcripts.store });
-    const { binding } = lookupTool(
-      () => ({ kind: "denied", reason: "Unavailable" }),
-      () => ({ kind: "untrusted", source: "weather", data: { temperature: 18 } }),
-      () => ({ kind: "untrusted", source: "google-calendar", data: { title: "Private event" } }),
-    );
-    const run = async (operator: OperatorContract, commandId: string, text: string) => {
-      const events = await subscribe(operator);
-      await operator.dispatch(
-        { kind: "prompt", text, commandId, ingestionPolicy: "eligible" },
-        { tools: binding },
+  test.each([
+    ["google-calendar", { title: "Private event" }, "Private event"],
+    ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
+  ] as const)(
+    "a %s read stays in chat but keeps later answers out of memory across restart",
+    async (source, data, value) => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      const before = await setup({ fixture, transcripts: transcripts.store });
+      const { binding } = lookupTool(
+        () => ({ kind: "denied", reason: "Unavailable" }),
+        () => ({ kind: "unavailable", reason: "Offline" }),
+        () => ({ kind: "untrusted", source: "weather", data: { temperature: 18 } }),
+        () => ({ kind: "untrusted", source, data }),
       );
-      return texts(await untilTerminal(events));
-    };
-    const roles = () => transcripts.commits.flatMap(({ record }) => record.capture?.role ?? []);
-    await run(before.operator, "denied", CALL);
-    await run(before.operator, "weather", CALL);
-    expect(roles()).toEqual(["user", "assistant", "user", "assistant"]);
+      const run = async (operator: OperatorContract, commandId: string, text: string) => {
+        const events = await subscribe(operator);
+        await operator.dispatch(
+          { kind: "prompt", text, commandId, ingestionPolicy: "eligible" },
+          { tools: binding },
+        );
+        return texts(await untilTerminal(events));
+      };
+      const roles = () => transcripts.commits.flatMap(({ record }) => record.capture?.role ?? []);
+      for (const id of ["denied", "unavailable", "weather"]) {
+        const start = roles().length;
+        await run(before.operator, id, CALL);
+        expect(roles().slice(start)).toEqual(["user", "assistant"]);
+      }
 
-    expect((await run(before.operator, "read", CALL)).join("")).toContain("Private event");
-    expect(toolResults(transcripts).at(-1)?.details).toBe("exclude-from-memory");
-    const result = fixture.requests.at(-1)?.toolOutputs.at(-1);
-    expect(result).toContain("Private event");
-    const target = before.operator.target;
-    await before.manager.close();
+      const readStart = roles().length;
+      expect((await run(before.operator, "read", CALL)).join("")).toContain(value);
+      expect(toolResults(transcripts).at(-1)?.details).toBe("exclude-from-memory");
+      const result = fixture.requests.at(-1)?.toolOutputs.at(-1);
+      expect(result).toContain(value);
+      const target = before.operator.target;
+      await before.manager.close();
 
-    const { manager } = await setup({ fixture, transcripts: transcripts.store });
-    fixture.answer(() => "Private event");
-    const reply = await run(await manager.bind(target), "follow-up", "Repeat the title");
-    expect(reply.join("")).toBe("Private event");
-    expect(fixture.requests.at(-1)?.toolOutputs).toContain(result);
-    expect(roles().slice(4)).toEqual(["user", "user"]);
+      const { manager } = await setup({ fixture, transcripts: transcripts.store });
+      fixture.answer(() => value);
+      const reply = await run(await manager.bind(target), "follow-up", "Repeat the result");
+      expect(reply.join("")).toBe(value);
+      expect(fixture.requests.at(-1)?.toolOutputs).toContain(result);
+      expect(roles().slice(readStart)).toEqual(["user", "user"]);
 
-    fixture.answer(() => "Clean");
-    await run(await manager.create("voice-1", 2, MODEL), "clean", "Hello");
-    expect(roles().slice(6)).toEqual(["user", "assistant"]);
-  });
+      const resetStart = roles().length;
+      fixture.answer(() => "Clean");
+      await run(await manager.create("voice-1", 2, MODEL), "clean", "Hello");
+      expect(roles().slice(resetStart)).toEqual(["user", "assistant"]);
+    },
+  );
 
   test("a prompt's tools serve its run, fence untrusted output, and end with it", async () => {
     const fixture = startCodexSseFixture();

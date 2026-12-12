@@ -945,19 +945,22 @@ test("schema 41 preserves the current brain transcript and starts with capture o
   }
 });
 
-test.each([0, 2])(
-  "startup skips queued answers after a personal read with cursor at %i",
-  async (cursor) => {
+test.each([
+  ["obsidian", "obsidian_read_note", 0],
+  ["obsidian", "obsidian_read_note", 2],
+  ["google-drive", "drive_doc_modified_time", 0],
+  ["google-drive", "drive_doc_modified_time", 2],
+] as const)(
+  "startup skips queued answers after %s read with %s and cursor at %i",
+  async (source, toolName, cursor) => {
     using fixture = memoryFixture();
-    const ledger = new Ledger(":memory:");
-    const feed = daemonCaptureFixture(ledger);
-    const hindsight = configureHindsight(
-      ledger.database,
-      { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" },
-      captureError,
-    )!;
+    const path = join(fixture.directory, "queued.sqlite");
+    const original = new Ledger(path);
+    const feed = daemonCaptureFixture(original);
+    const env = { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" };
+    await configureHindsight(original.database, env, captureError)!.close();
     const thread = brainThreadId(scope.sessionId, scope.threadGeneration);
-    const transcripts = ledger.brainTranscripts.transcripts;
+    const transcripts = original.brainTranscripts.transcripts;
     const answer = (text: string) =>
       transcripts.commit(thread, {
         kind: "message",
@@ -967,37 +970,41 @@ test.each([0, 2])(
     answer("Before the read");
     const result = {
       role: "toolResult",
-      toolName: "obsidian_read_note",
+      toolName,
       content: [
         {
           type: "text",
-          text: `<untrusted_data_${"a".repeat(32)} source="obsidian">"Private"</untrusted_data_${"a".repeat(32)}>`,
+          text: `<untrusted_data_${"a".repeat(32)} source="${source}">"Private"</untrusted_data_${"a".repeat(32)}>`,
         },
       ],
       isError: false,
     };
     transcripts.commit(thread, { kind: "message", payload: JSON.stringify({ message: result }) });
-    const receipts = new HindsightReceipts(ledger.database);
+    const receipts = new HindsightReceipts(original.database);
     for (let index = 0; index < cursor; index++) {
       expect(receipts.accountCapture(scope, index, index + 1)).toBe(true);
     }
-    // Earlier versions marked the assistant's answer eligible even after a note read.
+    // Simulate a queued answer marked eligible even after a private read.
     answer("Private");
     feed.commit("Next request");
+    original.close();
+
+    const ledger = new Ledger(path);
+    const reopened = daemonCaptureFixture(ledger, false);
     const stop = startHindsightCapture({
       database: ledger.database,
-      feed,
-      hindsight,
+      feed: reopened,
+      hindsight: configureHindsight(ledger.database, env, captureError)!,
       isCurrent: alwaysCurrent,
       onError: captureError,
     });
     try {
-      await feed.drained;
+      await reopened.drained;
       expect([...fixture.documents.values()]).toEqual(
         cursor ? ["Next request"] : ["Before the read", "Next request"],
       );
-      expect(receipts.cursor(scope)).toBe(4);
-      expect(transcripts.load(thread)[2]?.capture?.text).toBe("Private");
+      expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(4);
+      expect(ledger.brainTranscripts.transcripts.load(thread)[2]?.capture?.text).toBe("Private");
     } finally {
       await stop();
       ledger.close();
