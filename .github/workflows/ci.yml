@@ -37,6 +37,9 @@ jobs:
       - run: bun run check
         env:
           TMPDIR: ${{ runner.temp }}/overseer-tests
+          # Gemini stays off by default; CI turns it on so the opt-in Gemini tests run too.
+          # They use synthetic fixtures only, and no Gemini credential is set.
+          OVERSEER_ENABLE_GEMINI: "1"
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
