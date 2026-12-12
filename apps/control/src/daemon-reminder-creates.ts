@@ -9,6 +9,7 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
+import { LAST_REMINDER_INSTANT } from "./reminders.ts";
 
 const CREATE_LIFETIME_MS = 2 * 60 * 1_000;
 const DECISION_POLL_MS = 100;
@@ -26,11 +27,8 @@ const HIDDEN_TEXT =
 /** Something that draws: joiners and variation selectors alone render as an empty title. */
 const VISIBLE_TEXT = /[^\s\p{Default_Ignorable_Code_Point}]/u;
 
-/** The last instant whose ISO string keeps a four-digit year the card schema accepts. */
-const LAST_DUE_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
-
 /** A named IANA zone exactly as the runtime resolves it, never an offset or a rewritten alias. */
-function namedZone(zone: string) {
+export function namedZone(zone: string) {
   if (!/^(?:UTC|[A-Za-z]+(?:\/[A-Za-z0-9_+-]+)+)$/.test(zone)) return false;
   try {
     return new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone === zone;
@@ -60,7 +58,10 @@ const createReminderInput = z.strictObject({
       (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
       "dueAt must have at most millisecond precision",
     )
-    .refine((dueAt) => Date.parse(dueAt) <= LAST_DUE_AT, "dueAt must be no later than year 9999"),
+    .refine(
+      (dueAt) => Date.parse(dueAt) <= LAST_REMINDER_INSTANT,
+      "dueAt must be no later than year 9999",
+    ),
   timezone: z.string().refine(namedZone, "timezone must be a named IANA time zone"),
 });
 

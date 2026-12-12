@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { ReminderPause } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { displayableTitle } from "./daemon-reminder-creates.ts";
+import { displayableTitle, namedZone } from "./daemon-reminder-creates.ts";
 import {
   daemonToolScopeKey,
   type DaemonApprovalCommand,
@@ -10,6 +10,7 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
+import { LAST_REMINDER_INSTANT } from "./reminders.ts";
 
 const CHANGE_LIFETIME_MS = 2 * 60 * 1_000;
 const DECISION_POLL_MS = 100;
@@ -181,8 +182,8 @@ export const isReminderPauseId = (id: string) => id.startsWith(REMINDER_PAUSE_PR
 export const isReminderMoveId = (id: string) => id.startsWith(REMINDER_MOVE_PREFIX);
 
 const iso = (ms: number) => new Date(ms).toISOString();
-/** Instants a Date can hold, so a card can always render them. */
-const representable = (ms: number) => Number.isSafeInteger(ms) && Math.abs(ms) <= 8.64e15;
+/** Instants every protocol instant can carry, so a card can always show them. */
+const representable = (ms: number) => Number.isSafeInteger(ms) && ms <= LAST_REMINDER_INSTANT;
 
 type Proposal = { action: "pause" } | { action: "move"; dueAt: number };
 
@@ -476,6 +477,8 @@ class DaemonReminderChanges {
     if (
       reminder.kind !== "once" ||
       !displayableTitle(reminder.title) ||
+      !namedZone(reminder.timezone) ||
+      !representable(reminder.nextDueAt) ||
       !representable(dueAt) ||
       dueAt <= now ||
       dueAt === reminder.nextDueAt

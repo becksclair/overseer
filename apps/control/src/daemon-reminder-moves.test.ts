@@ -26,6 +26,12 @@ const HOUR = 60 * MINUTE;
 const NOW = Date.parse("2026-12-11T08:00:00.000Z");
 const NEW_YORK = "America/New_York";
 const iso = (ms: number) => new Date(ms).toISOString();
+const hidden = (code: number) => String.fromCodePoint(code);
+/** A clock whose first reading (the claim) is `claimAt` and every later one `effectAt`. */
+function jumpingClock(claimAt: number, effectAt: number) {
+  let reads = 0;
+  return () => (reads++ < 1 ? claimAt : effectAt);
+}
 
 function respond(
   approvalId: string,
@@ -201,14 +207,28 @@ test("only an unfired one-off with a displayable title can move, and only to a n
     expect(unavailable(id, NOW + 2 * HOUR)).toBe("unavailable");
     expect(unavailable(id, NOW)).toBe("unavailable");
     expect(unavailable(id, NOW - HOUR)).toBe("unavailable");
-    expect(unavailable(id, 8.64e15 + 1)).toBe("unavailable");
+    expect(unavailable(id, Date.UTC(10000, 0, 1))).toBe("unavailable");
     expect(unavailable(id, Number.NaN)).toBe("unavailable");
-    expect(typeof unavailable(id, 8.64e15)).toBe("object");
+    expect(typeof unavailable(id, Date.UTC(9999, 11, 31, 23, 59, 59, 999))).toBe("object");
 
-    // Titles made over HTTP before create's display checks existed.
-    for (const title of ["Pay ‮rent", "‍", "two  \u0007bells"])
+    // Titles and zones stored over HTTP, which never had create's display checks.
+    for (const title of [`Pay ${hidden(0x202e)}rent`, hidden(0x200d), `two ${hidden(0x07)}bells`])
       expect(unavailable(once(title), NOW + 3 * HOUR)).toBe("unavailable");
-    expect(typeof unavailable(once("Gate  B  \u{1F469}‍⚕️"), NOW + 3 * HOUR)).toBe("object");
+    const joined = `${hidden(0x1f469)}${hidden(0x200d)}${hidden(0x2695)}${hidden(0xfe0f)}`;
+    expect(typeof unavailable(once(`Gate  B  ${joined}`), NOW + 3 * HOUR)).toBe("object");
+    // An offset the store accepts but no card zone is.
+    for (const timezone of ["+05:00"]) {
+      const legacy = ledger.reminders.create(
+        { title: `Zone ${timezone}`, dueAt: iso(NOW + 2 * HOUR), timezone },
+        clock.now,
+      ).reminder.id;
+      expect(unavailable(legacy, NOW + 3 * HOUR)).toBe("unavailable");
+    }
+    const farFuture = ledger.reminders.create(
+      { title: "Far future", dueAt: new Date(Date.UTC(10000, 0, 1)).toISOString() },
+      clock.now,
+    ).reminder.id;
+    expect(unavailable(farFuture, NOW + 3 * HOUR)).toBe("unavailable");
 
     const recurring = ledger.reminders.create(
       { title: "Daily", cron: "0 9 * * *", timezone: NEW_YORK },
@@ -226,7 +246,7 @@ test("only an unfired one-off with a displayable title can move, and only to a n
   }
 });
 
-test("pause and move share one queue: each supersedes the other, and neither answers for the other", () => {
+test("pause and move share one queue: each supersedes the other, and neither answers for the other", async () => {
   const { ledger, moves, pauses, once, row, proposed } = open();
   try {
     const id = once();
@@ -251,6 +271,10 @@ test("pause and move share one queue: each supersedes the other, and neither ans
     expect(() => moves.lookup(respond(pause.approvalId, "cross-2"), scope)).toThrow(
       "Reminder move is stale or unavailable",
     );
+    expect(await moves.awaitDecision(pause.approvalId, { isCurrent: () => true })).toEqual({
+      kind: "denied",
+      reason: "Reminder move is stale or unavailable",
+    });
 
     const back = proposed(id, NOW + 3 * HOUR);
     expect(pauses.currentCard(scope, scope)).toBeNull();
@@ -263,11 +287,47 @@ test("pause and move share one queue: each supersedes the other, and neither ans
     expect(() => pauses.lookup(respond(back.approvalId, "cross-4"), scope)).toThrow(
       "Reminder pause is stale or unavailable",
     );
+    expect(await pauses.awaitDecision(back.approvalId, { isCurrent: () => true })).toEqual({
+      kind: "denied",
+      reason: "Reminder pause is stale or unavailable",
+    });
     expect(row(id)).toMatchObject({ revision: 1, next_due_at: NOW + 2 * HOUR });
     expect(moves.respond(respond(back.approvalId, "approve"), current).outcome.status).toBe(
       "succeeded",
     );
     expect(row(id)).toMatchObject({ revision: 2, next_due_at: NOW + 3 * HOUR });
+  } finally {
+    ledger.close();
+  }
+});
+
+test("the effect reads the clock afresh: a slot reached after the claim is never moved", async () => {
+  const { ledger, moves, clock, once, row, proposed } = open();
+  try {
+    // Claimed while both slots are ahead; the effect's own reading finds one of them reached.
+    const cases = [
+      { title: "Old slot reached", due: NOW + 2 * MINUTE, target: NOW + HOUR, outcome: "stale" },
+      { title: "New slot reached", due: NOW + HOUR, target: NOW + 2 * MINUTE, outcome: "elapsed" },
+    ] as const;
+    for (const [index, { title, due, target, outcome }] of cases.entries()) {
+      const at = { ...scope, dispatchId: `jump-${index}` };
+      const id = once(title, due);
+      const move = proposed(id, target, at);
+      const jumping = new DaemonReminderMoves(ledger, jumpingClock(NOW, NOW + 2 * MINUTE));
+      expect(
+        jumping.respond(respond(move.approvalId, `jump-${index}`, "approve", at), () => at),
+      ).toEqual({
+        duplicate: false,
+        outcome: { status: "failed", eventRefs: [] },
+      });
+      expect(row(id)).toMatchObject({ revision: 1, run_at: due, next_due_at: due });
+      expect(await moves.awaitDecision(move.approvalId, { isCurrent: () => true })).toEqual({
+        kind: "approval",
+        approvalId: move.approvalId,
+        outcome,
+      });
+    }
+    clock.now = NOW;
   } finally {
     ledger.close();
   }

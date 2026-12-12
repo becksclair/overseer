@@ -21,6 +21,9 @@ export type ReminderTransaction = <T>(operation: () => T) => T;
  * is overdue regardless.
  */
 export const REMINDER_OVERDUE_GRACE_MS = 60_000;
+
+/** The last instant whose ISO string keeps the four-digit year every protocol instant requires. */
+export const LAST_REMINDER_INSTANT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 const MAX_TITLE_LENGTH = 500;
 const MAX_CLIENT_REQUEST_ID_LENGTH = 200;
 const FOREGROUND_LIST_LIMIT = 5;
@@ -989,7 +992,7 @@ export class ReminderStore {
   ): "moved" | "elapsed" | "stale" | "absent" {
     if (!this.#database.inTransaction)
       throw new Error("A bound reschedule requires its approval transaction");
-    if (!Number.isSafeInteger(dueAt) || Math.abs(dueAt) > 8.64e15 || dueAt === bound.nextDueAt)
+    if (!Number.isSafeInteger(dueAt) || dueAt > LAST_REMINDER_INSTANT || dueAt === bound.nextDueAt)
       throw new Error("The approved time is not a different exact instant");
     if (dueAt <= now) return "elapsed";
     const moved = this.#database
