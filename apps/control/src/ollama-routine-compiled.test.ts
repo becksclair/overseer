@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,8 +98,8 @@ async function harness() {
   };
 
   /** Starts the binary in `mode` in the run's directory, with nothing else in its environment. */
-  const start = (mode: "run" | "reconcile", withKey = true) =>
-    Bun.spawn([binary, mode], {
+  const start = (mode: "run" | "reconcile", withKey = true) => {
+    const child = Bun.spawn([binary, mode], {
       cwd: directory,
       env: {
         PATH: "/usr/bin:/bin",
@@ -112,14 +113,43 @@ async function harness() {
       stdout: "pipe",
       stderr: "pipe",
     });
+    // Released even when an assertion fails first. Only this test's own child is signalled.
+    cleanups.push(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      return child.exited;
+    });
+    return child;
+  };
+  /** The run's state and receipt as another connection sees them while a binary holds the ledger. */
+  const peek = () => {
+    const database = new Database(path, { readonly: true });
+    try {
+      const { state } = database
+        .query<{ state: string }, []>("SELECT state FROM routine_executions")
+        .get()!;
+      const records = database
+        .query<{ kind: string; payload: string }, [string]>(
+          "SELECT kind, payload FROM routine_transcript_entries WHERE run_id = ? ORDER BY sequence",
+        )
+        .all(runId);
+      return { state, receipt: brainRunReceipt(records) };
+    } finally {
+      database.close();
+    }
+  };
   const finish = async (child: ReturnType<typeof start>) => {
     const killer = setTimeout(() => child.kill("SIGKILL"), 30_000);
-    const [stdout, stderr, status] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ]);
-    clearTimeout(killer);
+    let output: [string, string, number];
+    try {
+      output = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+    } finally {
+      clearTimeout(killer);
+    }
+    const [stdout, stderr, status] = output;
     expect(stderr).toBe("");
     expect(status).toBe(0);
     return JSON.parse(
@@ -130,7 +160,7 @@ async function harness() {
     ) as { state: string; error: string | null };
   };
   const run = (mode: "run" | "reconcile", withKey = true) => finish(start(mode, withKey));
-  return { fixture, runId, read, start, run };
+  return { fixture, runId, read, peek, start, run };
 }
 
 test("the compiled routine runner sends one capped toolless request and keeps its receipt", async () => {
@@ -168,12 +198,18 @@ test("the compiled routine runner sends nothing without its own key", async () =
 
 test("a compiled run killed mid-request is recovered as indeterminate and never resent", async () => {
   const h = await harness();
-  // Paced so the run is still streaming when it is killed.
-  h.fixture.pace(1_000);
+  // The answer's first chunk is held for a minute, longer than the test, so the run cannot finish
+  // before it is killed; the request's arrival is the signal to kill it.
+  h.fixture.pace(60_000);
   const arrived = h.fixture.nextRequest();
   const child = h.start("run");
-  await Promise.race([arrived, child.exited]);
+  expect(await Promise.race([arrived.then(() => "request"), child.exited.then(() => "exit")])).toBe(
+    "request",
+  );
   expect(h.fixture.requests).toHaveLength(1);
+  // The admission is durable before the request is answered.
+  expect(h.peek()).toEqual({ state: "running", receipt: { admitted: [h.runId], open: true } });
+  expect(h.fixture.completed).toBe(0);
   child.kill("SIGKILL");
   await child.exited;
   expect(h.read()).toMatchObject({
