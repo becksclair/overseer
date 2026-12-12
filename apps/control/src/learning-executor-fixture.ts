@@ -62,13 +62,13 @@ export function seedEvidence(ledger: Ledger): string {
 }
 
 /** A learning routine with one claimed run, as the clock leaves it. Returns the run ID. */
-export function scheduleLearning(ledger: Ledger): string {
+export function scheduleLearning(ledger: Ledger, limit = 12): string {
   ledger.reminders.createRoutine(
     {
       title: "Daily learning review",
       cron: "0 8 * * *",
       timezone: "UTC",
-      action: { executor: "learning", input: { limit: 12 } },
+      action: { executor: "learning", input: { limit } },
     },
     LEARNING_NOW - 2 * 60 * 60_000,
   );
@@ -76,6 +76,63 @@ export function scheduleLearning(ledger: Ledger): string {
   return ledger.database
     .query<{ run_id: string }, []>("SELECT run_id FROM routine_executions")
     .get()!.run_id;
+}
+
+/** A finite Codex conversation for reviews with several requests or calls in one response. */
+export function reviewProvider(
+  turns: {
+    calls?: { name: string; args?: object }[];
+    text?: string;
+    usage?: object | null;
+  }[],
+) {
+  const requests: { model: string; max_output_tokens?: number }[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = new Uint8Array(await request.arrayBuffer());
+      const bytes =
+        request.headers.get("content-encoding") === "zstd" ? Bun.zstdDecompressSync(body) : body;
+      const id = requests.push(JSON.parse(new TextDecoder().decode(bytes)));
+      const turn = turns[id - 1];
+      if (!turn) return new Response("Unexpected continuation", { status: 400 });
+      const events: object[] = [{ type: "response.created", response: { id: `resp_${id}` } }];
+      const items: object[] = (turn.calls ?? []).map(({ name, args }, i) => ({
+        type: "function_call",
+        id: `fc_${id}_${i}`,
+        call_id: `call_${id}_${i}`,
+        name,
+        arguments: JSON.stringify(args ?? {}),
+      }));
+      if (turn.text)
+        items.push({
+          type: "message",
+          id: `msg_${id}`,
+          role: "assistant",
+          content: [{ type: "output_text", text: turn.text }],
+        });
+      items.forEach((item, output_index) => {
+        events.push(
+          { type: "response.output_item.added", output_index, item },
+          { type: "response.output_item.done", output_index, item },
+        );
+      });
+      const { usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } = turn;
+      events.push({
+        type: "response.completed",
+        response: { id: `resp_${id}`, status: "completed", usage },
+      });
+      return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  return {
+    requests,
+    baseUrl: server.url.origin + "/backend-api/codex",
+    stop: () => server.stop(true),
+  };
 }
 
 /**
@@ -122,8 +179,8 @@ export function learningParts(
     : routine;
   const learning = learningExecutor({
     brain: {
-      async createRoutine(runId, model) {
-        const operator = await brain.manager.createRoutine(runId, model);
+      async createRoutine(runId, model, maxToolCalls) {
+        const operator = await brain.manager.createRoutine(runId, model, maxToolCalls);
         options.onOperator?.(operator);
         return operator;
       },
