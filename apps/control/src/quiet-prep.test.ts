@@ -374,7 +374,12 @@ describe("adaptive quietPrep selection", () => {
       held.resolve();
     }
     // The real check runs to its end, and it learned nothing for a caller that stopped waiting.
-    expect(await check!.then(() => "passed", (error: unknown) => error)).toBeInstanceOf(Error);
+    expect(
+      await check!.then(
+        () => "passed",
+        (error: unknown) => error,
+      ),
+    ).toBeInstanceOf(Error);
     expect(prep.manager.availability()).toEqual(before);
     expect(prep.picks).toEqual([]);
     expect(prep.created).toEqual([]);
