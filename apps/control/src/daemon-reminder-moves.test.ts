@@ -411,7 +411,7 @@ test("a move whose outcome cannot be proven is indeterminate, and never applied 
   }
 });
 
-test("schema 50 rebuilds a populated pause queue in place and a pending move survives a restart", () => {
+test("schema 50 rebuilds a populated schema 49 pause queue in place and a pending move survives a restart", () => {
   const directory = mkdtempSync(join(tmpdir(), "overseer-reminder-move-"));
   const path = join(directory, "ledger.sqlite");
   try {
@@ -446,6 +446,7 @@ test("schema 50 rebuilds a populated pause queue in place and a pending move sur
         scope_key, reminder_id, revision, title, kind, timezone, cron, next_due_at, created_at,
         expires_at, status, response_command_id FROM queue_v50;
       DROP TABLE queue_v50;
+      PRAGMA user_version = 49;
     `);
     expect(
       first.ledger.database

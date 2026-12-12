@@ -200,9 +200,6 @@ class DaemonReminderChanges {
     private readonly now: () => number,
   ) {
     this.database = ledger.database;
-    // Until schema 50 is wired into the ledger, the queue upgrades itself on first use.
-    if (this.database.inTransaction) migrateDaemonReminderChanges(this.database);
-    else this.database.transaction(() => migrateDaemonReminderChanges(this.database)).immediate();
   }
 
   /** Binds the reminder as it is now, replacing any open proposal from the same dispatch. */

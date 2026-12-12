@@ -186,7 +186,7 @@ describe("schema 39", () => {
     ledger.close();
 
     const upgraded = new Ledger(path);
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 50 });
     expect(tables(upgraded)).toEqual([...before.keys(), "brain_transcript_entries"].toSorted());
     for (const [table, contents] of before) {
       if (table === "operator_thread_bindings")

@@ -355,7 +355,7 @@ test("schema 48 adds the create table to an existing ledger and keeps its remind
     const upgraded = open(path);
     try {
       expect(upgraded.ledger.database.query("PRAGMA user_version").get()).toEqual({
-        user_version: 49,
+        user_version: 50,
       });
       expect(upgraded.routines().map(({ title }) => title)).toEqual(["Existing"]);
       const proposal = upgraded.proposed();
