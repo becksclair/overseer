@@ -17,6 +17,8 @@ import {
 import { ownerLost } from "./learning-executor.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { RoutineClaim, RoutineExecutor } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner, routineThreadId } from "./routine-transcripts.ts";
 
@@ -185,6 +187,47 @@ describe("scheduled learning runs", () => {
       await offered[0]!.invoke("list_reminders", {}, { toolCallId: "forged-routine-tool" }),
     ).toMatchObject({ kind: "denied" });
     expect(reads).not.toHaveBeenCalled();
+  });
+
+  test("a routine run cannot propose a watch removal or a draft, while its own read still works", async () => {
+    const h = await harness();
+    const watchRules = new WatchRulesBroker({ store: new WatchRuleStore(h.ledger.database) });
+    const rule = watchRules.addRule({ name: "Disposable fixture watch", action: "badge" });
+    const effect = `call:remove_watch_rule ${JSON.stringify({ ruleId: rule.id })}`;
+    const { executor, offered } = inProcess(h, effect);
+    // The model's answer is paced so the run stays live while the test uses its binding.
+    h.fixture.pace(100);
+    const asked = h.fixture.nextRequest();
+    const runner = h.ledger.reminders.routineRunner({ learning: executor });
+    cleanups.push(() => runner.stop());
+    runner.drain();
+
+    // While the run is live, its binding still serves the routine's own read (the control)...
+    await asked;
+    const tools = offered[0]!;
+    const read = await tools.invoke("learning_next_evidence", {}, { toolCallId: "control" });
+    expect(JSON.stringify(read)).toContain(h.sourceRef);
+    // ...but refuses the foreground effect tools by name.
+    const draft = { recipient: "Fixture", channel: "fixture", body: "Inert fixture body" };
+    for (const [name, args] of [
+      ["remove_watch_rule", { ruleId: rule.id }],
+      ["draft_message", draft],
+    ] as const) {
+      expect(await tools.invoke(name, args, { toolCallId: `forged-${name}` })).toEqual({
+        kind: "denied",
+        reason: `Unknown learning tool ${name}`,
+      });
+    }
+    await until(() => h.execution().state === "completed");
+
+    expect(tools.tools.map(({ name }) => name)).not.toContain("remove_watch_rule");
+    expect(h.fixture.requests[0]!.tools).not.toContain("remove_watch_rule");
+    expect(h.fixture.requests[0]!.tools).not.toContain("draft_message");
+    expect(h.fixture.requests[1]!.toolOutputs).toEqual(["The tool failed"]);
+    expect(watchRules.listRules()).toEqual([rule]);
+    for (const table of ["daemon_tool_approvals", "daemon_drafts"]) {
+      expect(h.ledger.database.query(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+    }
   });
 
   test("a run reads real evidence only once it is recorded running, and its tools end with it", async () => {

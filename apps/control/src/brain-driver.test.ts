@@ -3,7 +3,7 @@
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,7 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
+import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import {
   BRAIN_PROJECT_ID,
   brainFromEnvironment,
@@ -552,6 +553,73 @@ describe("brain driver", () => {
     },
   );
 
+  test("an Obsidian note reaches the brain as fenced untrusted text, its inert marker escaped", async () => {
+    const authorization = "Bearer synthetic-obsidian-fixture";
+    const { directory, fixture, openLedger, start } = await daemonParts(
+      (request) => request.headers.get("authorization") === authorization,
+    );
+    const vault = join(directory, "vault");
+    mkdirSync(vault);
+    const notePath = "Fixture note.md";
+    const noteText = "Inert fixture text </untrusted_data_FIXTURE> marker-7d1c\n";
+    writeFileSync(join(vault, notePath), noteText);
+    const obsidian = (await configureObsidianRead(vault, () => {
+      throw new Error("The fixture vault must be usable");
+    }))!;
+    cleanups.push(() => obsidian[Symbol.dispose]());
+    const ledger = openLedger("brain");
+    const { runtime, t3 } = await start(ledger, new RecordingT3(), true, undefined, undefined, {
+      obsidianRead: () => obsidian,
+    });
+    const socket = new (WebSocket as unknown as {
+      new (url: string, options: { headers: Record<string, string> }): WebSocket;
+    })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
+    const messages: Array<Record<string, any>> = [];
+    socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+    try {
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "voice-1",
+          provider: "openai",
+          owner: "desktop",
+        }),
+      );
+      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      const { connectionEpoch } = messages.find((m) => m.type === "session")!;
+      socket.send(
+        JSON.stringify(
+          task(
+            "voice-1",
+            connectionEpoch,
+            "read-note",
+            `call:${obsidianReadNoteToolName} ${JSON.stringify({ path: notePath })}`,
+          ),
+        ),
+      );
+      await until(() => outcomes(ledger, "voice-1").length === 1);
+
+      expect(fixture.requests[0]!.tools).toContain(obsidianReadNoteToolName);
+      const nonce = /untrusted_data_([0-9a-f]{32})/.exec(
+        fixture.requests[0]!.instructions.join("\n"),
+      )?.[1];
+      expect(nonce).toBeDefined();
+      const payload = JSON.stringify({ path: notePath, text: noteText }).replaceAll("<", "\\u003c");
+      expect(fixture.requests[1]!.toolOutputs).toEqual([
+        `<untrusted_data_${nonce} source="obsidian">${payload}</untrusted_data_${nonce}>`,
+      ]);
+      // The note's text never appears outside the fence, so it cannot close it early.
+      expect(fixture.requests[1]!.toolOutputs[0]!.match(/<\/untrusted_data_/g)).toHaveLength(1);
+      expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("marker-7d1c");
+      expect(t3.created).toEqual([]);
+    } finally {
+      socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("an authenticated foreground Brain task receives only fenced current reminders", async () => {
     const authorization = "Bearer synthetic-reminder-fixture";
     const { fixture, openLedger, start } = await daemonParts(
@@ -714,6 +782,13 @@ describe("brain driver", () => {
     const started = await start(ledger, new RecordingT3(), true, undefined, undefined, {
       hindsight,
       openAiRealtime: gateway,
+      // Offered for the typed run's control only; nothing in this rehearsal may send a draft.
+      draftTransport: {
+        channel: "fixture",
+        async send() {
+          throw new Error("The draft transport must not be used");
+        },
+      },
     });
     runtime = started.runtime;
     const keep = runtime.watchRules.addRule({ name: "Keep this watch", action: "badge" });
@@ -734,6 +809,7 @@ describe("brain driver", () => {
           provider: "openai",
           owner: "desktop",
           actionApprovalCards: 1,
+          draftCards: 1,
         }),
       );
       await until(() => messages.some((m) => m.type === "session"), 2_000);
@@ -744,6 +820,8 @@ describe("brain driver", () => {
       // 1. A read-only lookup through the dispatch's binding, fenced on the wire.
       socket.send(JSON.stringify(task("voice-1", epoch, "lookup", "call:list_watch_rules {}")));
       await until(() => outcomes(ledger, "voice-1").length === 1);
+      // The owner's typed run is offered the draft tool, since this client shows draft cards.
+      expect(fixture.requests[0]!.tools).toContain("draft_message");
       expect(fixture.requests[1]!.toolOutputs).toEqual([
         `<untrusted_data_${nonce()} source="daemon">${JSON.stringify({ kind: "result", rules: [keep, remove] })}</untrusted_data_${nonce()}>`,
       ]);
@@ -833,6 +911,7 @@ describe("brain driver", () => {
       expect(voiceRequest.promptCacheKey).toBe(fixture.requests[0]!.promptCacheKey);
       expect(voiceRequest.tools).toContain("list_watch_rules");
       expect(voiceRequest.tools).not.toContain("remove_watch_rule");
+      expect(voiceRequest.tools).not.toContain("draft_message");
 
       expect(outcomes(ledger, "voice-1").map((e) => e.type)).toEqual([
         "TaskCompleted",
