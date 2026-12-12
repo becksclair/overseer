@@ -580,7 +580,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Architecture review is traceable: every proposed component, runtime, persistence path, or authority boundary must cite a recorded requirement or explicit decision. A deviation must be labeled as a proposed change, explain why it is necessary, state its scope and compatibility impact, and receive explicit approval before implementation.
 - Verified research is evidence, not a template to copy wholesale. Record observed facts separately from inference, reconcile them against Overseer's decision ledger and anti-drift rule, adapt only compatible patterns, and surface conflicts for explicit decision before changing architecture.
 - Enrollment credentials, provider tokens, T3 credentials, and pairing secrets never enter logs or conversation history.
-- Desktop attachments are optional ordered inputs to a non-empty typed instruction. The renderer receives opaque upload state, never host paths; task admission atomically binds ready uploads to the authoritative submission event before T3 receives the attachments.
+- On desktop and Android, you can [attach files to a typed message](docs/architecture/desktop-interaction-and-enrollment.md#chat-attachments) in a T3 session. If a Brain session refuses the message after upload, remove the files to send just the text or choose the files again in a T3 session.
 - Enrollment QR issuance, active-device listing, and generic device revocation are admin-only. An enrolled Android device may revoke only itself through the dedicated self endpoint.
 
 ## Delivery order
