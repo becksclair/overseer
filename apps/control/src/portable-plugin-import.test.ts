@@ -273,6 +273,7 @@ test("only deliberate desktop imports offer bounded, pinned command drafts offli
   using local = fixture();
   for (const name of ["old", "new"]) {
     local.put(name + "/plugin.json", { $schema: agentManifest.shape.$schema.value, name });
+    local.put(name + "/skills/status/SKILL.md", skill);
     local.put(name + "/commands/status.md", "  Compare $ARGUMENTS\n\n`literal`  \n");
   }
   for (const [file, text] of Object.entries({
@@ -411,3 +412,102 @@ test("concurrent desktop imports cannot both reserve the last package slot", asy
   await expect(plan(missing.manifest.name)).rejects.toThrow("256 packages");
   expect(JSON.parse((await local.cli("desktop-commands")).stdout)).toHaveLength(1);
 }, 20000);
+
+test("one selected skill and a same-named command have independent desktop previews", async () => {
+  using local = fixture();
+  const path = "skills/status/SKILL.md";
+  const args = ["import", "kit", "--desktop-commands", "--desktop-skill", path];
+  local.put("kit/.cursor-plugin/plugin.json", { name: "kit" });
+  local.put("kit/" + path, skill);
+  local.put("kit/skills/other/SKILL.md", skill.replace("status", "other"));
+  local.put("kit/commands/status.md", "Run a comparison");
+  local.put(
+    ".overseer/operator/.agents/skills/personal/SKILL.md",
+    skill.replace("status", "personal"),
+  );
+
+  const list = async (): Promise<{ label: string; id: string }[]> =>
+    JSON.parse((await local.cli("desktop-commands")).stdout);
+  const preview = await local.cli(...args, "--preview");
+  expect(preview.status).toBe(0);
+  expect(JSON.parse(preview.stdout)).toMatchObject({
+    desktopSkill: path,
+    desktopCommands: ["status"],
+  });
+  expect(await list()).toEqual([]);
+  expect((await local.cli(...args)).status).toBe(0);
+  const entries = await list();
+  expect(entries).toHaveLength(2);
+  const command = entries.find((item) => item.label === "kit / status")!;
+  const selected = entries.find((item) => item.label === "Skill · kit / status")!;
+  expect(selected.id).not.toBe(command.id);
+  const read = () => local.cli("desktop-commands", selected.id);
+  expect(JSON.parse((await read()).stdout)).toBe("# Status");
+
+  const root = join(local.home, ".overseer/plugins/kit");
+  const file = join(root, path);
+  writeFileSync(file, skill.replace("Show status", "Edited description"));
+  expect((await read()).status).toBe(1);
+  writeFileSync(file, skill + "Changed");
+  expect((await read()).status).toBe(1);
+  rmSync(file);
+  symlinkSync(join(local.home, "kit", path), file);
+  expect((await read()).status).toBe(1);
+  rmSync(join(root, ".overseer-skill.json"));
+  expect(await list()).toEqual([command]);
+  expect(JSON.parse((await local.cli("desktop-commands", command.id)).stdout)).toBe(
+    "Run a comparison",
+  );
+}, 20000);
+
+test("desktop skill selection requires one exact catalogued file and a stable private copy", async () => {
+  using local = fixture();
+  const path = "skills/status/SKILL.md";
+  const args = ["import", "kit", "--desktop-skill", path];
+  const manifest = "kit/.cursor-plugin/plugin.json";
+  local.put(manifest, { name: "kit", skills: ["other"] });
+  local.put("kit/" + path, skill);
+  expect((await local.cli(...args, "--preview")).status).toBe(1);
+
+  local.put(manifest, { name: "kit" });
+  expect((await local.cli(...args, "--root", "elsewhere")).status).toBe(1);
+  expect((await local.cli(...args, "--desktop-skill", path)).status).toBe(1);
+  const plan = () =>
+    planPortablePluginImport(
+      join(local.home, "kit"),
+      join(local.home, ".overseer/plugins"),
+      false,
+      path,
+    );
+  const original = await plan();
+  local.put("kit/" + path, skill.replace("Show status", "Updated"));
+  await expect(installPortablePlugin(original)).rejects.toThrow("Skill changed");
+  expect(readdirSync(original.destinationRoot)).toEqual([]);
+  local.put("kit/" + path, skill.padEnd(4097));
+  await expect(plan()).rejects.toThrow("4096");
+  local.put("kit/" + path, skill.padEnd(4096));
+  local.put("kit/commands/ignored.md", "Never offered");
+  await installPortablePlugin(await plan());
+  const list = async (): Promise<{ label: string; id: string }[]> =>
+    JSON.parse((await local.cli("desktop-commands")).stdout);
+  const choices = await list();
+  expect(choices).toEqual([{ label: "Skill · kit / status", id: expect.any(String) }]);
+  const read = () => local.cli("desktop-commands", choices[0]!.id);
+  expect(JSON.parse((await read()).stdout)).toBe("# Status");
+  chmodSync(join(original.destination, path), 0o644);
+  expect((await read()).status).toBe(1);
+  chmodSync(join(original.destination, ".overseer-skill.json"), 0o644);
+  expect(await list()).toEqual([]);
+}, 20000);
+
+test("skill-only import rejects a package name the desktop chooser cannot list", async () => {
+  using local = fixture();
+  const name = "kit.-alpha";
+  const path = "skills/status/SKILL.md";
+  local.put("kit/plugin.json", { $schema: agentManifest.shape.$schema.value, name });
+  local.put("kit/" + path, skill);
+  const args = ["import", "kit"];
+  expect((await local.cli(...args, "--preview")).status).toBe(0);
+  expect((await local.cli(...args, "--desktop-skill", path)).status).toBe(1);
+  expect(existsSync(join(local.home, ".overseer/plugins", name))).toBe(false);
+});

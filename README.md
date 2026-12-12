@@ -761,22 +761,35 @@ Existing Brain transcripts keep their original instructions. Use Reset to start 
 new generation with the current selection. T3, scheduled routines and child runs
 keep their own prompts.
 
-### Draft a message from an imported command on Mac
+### Draft a message from an imported command or skill on Mac
 
 With **Bundled on this Mac**, opt in when importing a new package into the default
-local directory. The preview lists eligible names under `desktopCommands`.
+local directory. Use `--desktop-commands` for eligible commands, `--desktop-skill`
+for one exact catalogued skill path, or both. The preview reports the selected
+path under `desktopSkill` and eligible command names under `desktopCommands`.
 
 ```sh
-overseerd plugins import /path/to/package --desktop-commands --preview
-overseerd plugins import /path/to/package --desktop-commands
+overseerd plugins import /path/to/package --desktop-commands --desktop-skill skills/status/SKILL.md --preview
+overseerd plugins import /path/to/package --desktop-commands --desktop-skill skills/status/SKILL.md
 ```
 
-Open **Imported commands** in an empty composer with no attachments. Choose a command
-and review the full text. **Insert** copies that preview into your draft. Edit or
-discard it, or press **Send** to submit it as your request to the current session’s
+Open **Imported commands and skills** in an empty composer with no attachments.
+Review the full text. **Insert** copies it into an editable draft. Discard it or
+press **Send** to submit it as your request to the current session’s
 operator and model, including T3 where selected. Only use text you trust and have
-permission to share. Normal tools, approvals, history and configured capture still
-apply. The chooser never executes code, fills in placeholders or changes the system prompt.
+permission to share. The session history and configured memory capture can retain
+what you send. Normal tools and approvals apply. The chooser never executes
+code, fills in placeholders or changes the system prompt.
+
+For a skill, choose a UTF-8 `skills/NAME/SKILL.md` of at most 4,096 bytes including
+the header. Use LF line endings and just two single-line YAML fields, `name`
+matching the directory and `description`, between `---` lines. Only the trimmed
+body appears in the draft. Keep it to plain prose, simple headings and lists.
+Templates, code blocks, file references and tool directives are unsupported.
+A separate private `.overseer-skill.json` pins the entire file, including its
+header. Changing either part invalidates preview. A skill and command can share
+a name. Importing commands alone never offers skills. This feature gives the
+model no skill management tools or access to the learning workspace.
 
 Only plain UTF-8 `commands/NAME.md` files up to 4,096 bytes qualify. Use a simple
 ASCII name and LF line endings. Frontmatter, hidden controls and reserved fence
@@ -786,7 +799,7 @@ manifest. The chooser checks the selected file against that receipt before previ
 Ordinary and older imports stay unchanged and out of the chooser. Custom roots and
 remote service mode are unsupported. The local plugin directory and its ancestors must
 be free of symlinks. Desktop imports allow 64 commands per package and a total of
-256 packages and 256 commands. If an import is interrupted, check that no desktop
+256 packages and 256 drafts across both kinds. If an import is interrupted, check that no desktop
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
 
