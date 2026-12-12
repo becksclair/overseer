@@ -67,3 +67,34 @@ export function composerAttachmentIds(items: Iterable<ComposerFile>): string[] |
   if (composerSendBlock(files)) return undefined;
   return files.map((item) => item.attachment!.id);
 }
+
+export const CONNECTION_CHANGED =
+  "The connection changed. Remove these files, reattach them, and send again.";
+
+export type ComposerFenceFile = ComposerFile & {
+  sessionId: string;
+  connectionEpoch: number;
+  error?: string;
+};
+
+/**
+ * An upload belongs to the connection that made it. Once that connection is gone, its files can
+ * be neither sent nor deleted, so they fail with no metadata and Remove only clears them locally.
+ */
+export function expireComposerFiles(
+  items: Iterable<ComposerFenceFile>,
+  current: { sessionId: string; connectionEpoch: number } | undefined,
+): boolean {
+  let changed = false;
+  for (const item of items) {
+    if (current?.sessionId === item.sessionId && current.connectionEpoch === item.connectionEpoch)
+      continue;
+    // A file that already failed keeps its own reason.
+    if (item.state === "failed" && !item.attachment) continue;
+    item.state = "failed";
+    item.attachment = undefined;
+    item.error = CONNECTION_CHANGED;
+    changed = true;
+  }
+  return changed;
+}
