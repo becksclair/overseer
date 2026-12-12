@@ -19,7 +19,7 @@ const outcomeText: Record<Extract<ReminderPause, { state: "resolved" }>["outcome
  * Shows the exact slot in the reminder's own zone, with its UTC offset (so the two 02:30s of a
  * clock change differ) and any seconds a one-off reminder was set to.
  */
-function slotInZone(instant: string, timeZone: string) {
+export function slotInZone(instant: string, timeZone: string) {
   const date = new Date(instant);
   const withinMinute = date.getUTCSeconds() * 1000 + date.getUTCMilliseconds();
   try {
@@ -134,8 +134,8 @@ export function ReminderPauseCard({
       )}
       <p>
         {pause.kind === "recurring"
-          ? "Pausing stops every future occurrence until it is resumed."
-          : "Pausing stops this reminder from firing."}
+          ? "Pausing stops every future occurrence until you resume it under Paused reminders."
+          : "Pausing stops this reminder from firing. You can resume it under Paused reminders until its time passes; after that, create a new one."}
       </p>
       {error && <p role="alert">{error}</p>}
       {expired ? (

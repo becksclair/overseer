@@ -150,6 +150,7 @@ interface Window {
     reminders: {
       list(): Promise<SettingsResponse>;
       ack(itemId: string): Promise<SettingsResponse>;
+      resume(reminderId: string, revision: number): Promise<SettingsResponse>;
     };
     watchRules: {
       list(): Promise<SettingsResponse>;

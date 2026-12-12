@@ -79,6 +79,7 @@ import {
   problemReportResultSchema,
   parseClientDeliveryControlServerMessage,
   reminderAckPath,
+  reminderResumeRequest,
   type ClientDelivery,
   type ClientDeliveryReceipt,
   type GeminiControlClientMessage,
@@ -1537,6 +1538,19 @@ ipcMain.handle("reminders-ack", (_event, itemId) => {
     return { available: false, reason: "A reminder item ID is required" };
   }
   return controlHttpRequest(ackPath, { method: "POST" });
+});
+ipcMain.handle("reminders-resume", (_event, reminderId, revision) => {
+  let request: ReturnType<typeof reminderResumeRequest>;
+  try {
+    request = reminderResumeRequest(reminderId, revision);
+  } catch {
+    return { available: false, reason: "A paused reminder ID and revision are required" };
+  }
+  return controlHttpRequest(request.path, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(request.body),
+  });
 });
 
 ipcMain.handle("bookmarks-list", (event) => {

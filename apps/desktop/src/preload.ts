@@ -141,6 +141,8 @@ contextBridge.exposeInMainWorld("overseer", {
   reminders: {
     list: () => ipcRenderer.invoke("reminders-list"),
     ack: (itemId: string) => ipcRenderer.invoke("reminders-ack", itemId),
+    resume: (reminderId: string, revision: number) =>
+      ipcRenderer.invoke("reminders-resume", reminderId, revision),
   },
   bookmarks: {
     list: () => ipcRenderer.invoke("bookmarks-list"),
