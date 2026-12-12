@@ -8,6 +8,7 @@ import type { Ledger } from "./ledger.ts";
 import { learningExecutor } from "./learning-executor.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
+import type { RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { startBoundSession } from "./test-support.ts";
 
@@ -61,7 +62,7 @@ export function seedEvidence(ledger: Ledger): string {
 }
 
 /** A learning routine with one claimed run, as the clock leaves it. Returns the run ID. */
-export function scheduleLearning(ledger: Ledger, limit = 12): string {
+export function scheduleLearning(ledger: Ledger, limit = 12, tandems?: RoutineTandems): string {
   ledger.reminders.createRoutine(
     {
       title: "Daily learning review",
@@ -71,7 +72,7 @@ export function scheduleLearning(ledger: Ledger, limit = 12): string {
     },
     LEARNING_NOW - 2 * 60 * 60_000,
   );
-  ledger.reminders.fireDue(LEARNING_NOW, LEARNING_NOW - 2 * 60 * 60_000);
+  ledger.reminders.fireDue(LEARNING_NOW, LEARNING_NOW - 2 * 60 * 60_000, tandems);
   return ledger.database
     .query<{ run_id: string }, []>("SELECT run_id FROM routine_executions")
     .get()!.run_id;
@@ -181,6 +182,7 @@ export function learningParts(
       : routine;
   const learning = learningExecutor({
     brain: {
+      catalog: () => brain.manager.catalog(),
       async createRoutine(runId, model, maxToolCalls) {
         const operator = await brain.manager.createRoutine(runId, model, maxToolCalls);
         options.onOperator?.(operator);

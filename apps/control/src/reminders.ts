@@ -10,6 +10,7 @@ import {
   type RoutineExecutor,
   type RoutineRunnerOptions,
   type RoutineRunStatus,
+  type RoutineTandems,
 } from "./routine-runs.ts";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
@@ -1239,7 +1240,7 @@ export class ReminderStore {
    * `REMINDER_OVERDUE_GRACE_MS` for the two boundaries). Missed slots follow
    * the reminder's missed-run policy; a slot that is on time always fires once.
    */
-  fireDue(now: number, runningSince: number): ReminderItem[] {
+  fireDue(now: number, runningSince: number, tandems?: RoutineTandems): ReminderItem[] {
     const lateOnce = (slot: number) =>
       slot < runningSince || now - slot > REMINDER_OVERDUE_GRACE_MS;
     const missed = (slot: number) => slot < runningSince || now - slot >= REMINDER_OVERDUE_GRACE_MS;
@@ -1285,14 +1286,18 @@ export class ReminderStore {
           if (!claimed || !item || overlaps) return;
           if (executes) {
             // Pin what runs now; later edits to the routine cannot change this run.
-            claimExecution(this.#database, {
-              runId,
-              routineId: row.routine_id,
-              title: row.title,
-              action: row.action!,
-              dueAt,
-              now,
-            });
+            claimExecution(
+              this.#database,
+              {
+                runId,
+                routineId: row.routine_id,
+                title: row.title,
+                action: row.action!,
+                dueAt,
+                now,
+              },
+              tandems,
+            );
             this.#database
               .query(
                 "UPDATE routines SET run_count = run_count + 1, last_fired_at = ? WHERE routine_id = ?",
@@ -1364,6 +1369,7 @@ export class ReminderStore {
 }
 
 export type ReminderClockOptions = {
+  routineTandems?: RoutineTandems;
   now?: () => number;
   onFired?: (items: ReminderItem[]) => void;
   /** Runs after every settle, so claimed routine runs can be started. */
@@ -1378,6 +1384,7 @@ export type ReminderClockOptions = {
  */
 export class ReminderClock {
   readonly #store: ReminderStore;
+  readonly #routineTandems?: RoutineTandems;
   readonly #now: () => number;
   readonly #onFired?: (items: ReminderItem[]) => void;
   readonly #onSettled?: () => void;
@@ -1390,6 +1397,7 @@ export class ReminderClock {
 
   constructor(store: ReminderStore, options: ReminderClockOptions = {}) {
     this.#store = store;
+    this.#routineTandems = options.routineTandems;
     this.#now = options.now ?? Date.now;
     this.#onFired = options.onFired;
     this.#onSettled = options.onSettled;
@@ -1493,7 +1501,7 @@ export class ReminderClock {
   }
 
   #settle(now: number): void {
-    const fired = this.#store.fireDue(now, this.#startedAt);
+    const fired = this.#store.fireDue(now, this.#startedAt, this.#routineTandems);
     this.#nextDueAt = this.#store.nextDueAt();
     this.#hintReadAt = now;
     if (fired.length > 0) this.#onFired?.(fired);

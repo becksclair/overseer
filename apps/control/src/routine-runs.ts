@@ -9,6 +9,12 @@ import type { RoutineOwner } from "./routine-transcripts.ts";
  * became of that run ID; it never starts the work again.
  */
 
+/** Startup policy by executor. The clock snapshots the tuple, never a mutable config name. */
+export type RoutineTandems = ReadonlyMap<
+  string,
+  Readonly<{ provider: string; model: string; effort: string }>
+>;
+
 /** What an executor receives: fixed at claim, untouched by later edits to the routine. */
 export type RoutineClaim = {
   runId: string;
@@ -16,6 +22,8 @@ export type RoutineClaim = {
   title: string;
   executor: string;
   action: unknown;
+  /** Stored separately from action input. Each executor validates it before starting. */
+  tandem?: unknown;
   dueAt: string;
   claimedAt: string;
 };
@@ -215,15 +223,19 @@ export function claimExecution(
     dueAt: number;
     now: number;
   },
+  tandems?: RoutineTandems,
 ): void {
-  const { executor } = JSON.parse(claim.action) as RoutineAction;
+  const action = JSON.parse(claim.action) as RoutineAction;
+  const { executor } = action;
+  const tandem = tandems?.get(executor);
+  const snapshot = tandem ? JSON.stringify({ ...action, tandem }) : claim.action;
   database
     .query(
       `INSERT INTO routine_executions (run_id, routine_id, title, executor, action_json, due_at,
          state, claimed_at)
        VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?)`,
     )
-    .run(claim.runId, claim.routineId, claim.title, executor, claim.action, claim.dueAt, claim.now);
+    .run(claim.runId, claim.routineId, claim.title, executor, snapshot, claim.dueAt, claim.now);
 }
 
 type ExecutionRow = {
@@ -244,13 +256,14 @@ const EXECUTION_COLUMNS = `run_id, routine_id, title, executor, action_json, due
   error, claimed_at, owner`;
 
 function claimOf(row: ExecutionRow): RoutineClaim {
-  const { input } = JSON.parse(row.action_json) as RoutineAction;
+  const { input, tandem } = JSON.parse(row.action_json) as RoutineAction & { tandem?: unknown };
   return {
     runId: row.run_id,
     routineId: row.routine_id,
     title: row.title,
     executor: row.executor,
     action: input ?? null,
+    ...(tandem !== undefined && { tandem }),
     dueAt: new Date(row.due_at).toISOString(),
     claimedAt: new Date(row.claimed_at).toISOString(),
   };

@@ -179,6 +179,40 @@ replays or resumes a run.
 `GET /v1/routines/learning` shows the routine's state. The device-facing
 `/v1/routines/:id/enable` cannot resume a routine its administrator paused.
 
+#### Choose a model and effort for scheduled learning
+
+By default the review uses the daemon's Brain model with no effort override. To select a
+fixed pair, point `OVERSEER_SUBAGENTS_CONFIG` at a TOML file like this one. If you already
+use a version 1 file, add the learning route and define or reuse a named tandem.
+
+```toml
+version = 1
+
+[tandems.review]
+provider = "openai-codex"
+model = "gpt-6.2-sol"
+effort = "high"
+description = "Review completed work for reusable procedures"
+
+[routines.learning]
+tandem = "review"
+```
+
+Learning accepts only a static `openai-codex` selection on the existing Brain account.
+The daemon rejects an invalid route, unknown model or unsupported effort at startup.
+The file alone creates no schedule and changes neither tool access nor the default operator.
+
+The clock records the selection when it claims a run. A restart with a changed or removed
+route preserves that choice. A claim made without a selection still uses the daemon's Brain
+default. If a saved choice is no longer supported, that run fails before sending a request.
+Recovery checks receipts without repeating work.
+
+An active routine can claim missed work immediately on restart using the new configuration.
+For a controlled change, pause the routine first, edit the file and remove unused tandems.
+If you remove the last route, unset `OVERSEER_SUBAGENTS_CONFIG` because the file requires at least one route.
+Restart all daemons sharing the ledger with the same build and settings. After checking that
+T3 is still quiescent, activate the same routine with its current revision and `quiesced: true`.
+
 Optional environment overrides:
 
 | Variable                 | Default                                                  |

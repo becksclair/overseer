@@ -43,6 +43,47 @@ description = "Quick quotes from the conversation"
 tandem = "quiet-fast"
 `;
 
+describe("scheduled learning tandem", () => {
+  const learning = valid.replace("subagents.quietPrep", "routines.learning");
+  test("selects only the Codex tuple and can share it with another lane", () => {
+    const selection = {
+      provider: "openai-codex",
+      model: "fixture-reasoner",
+      effort: "low",
+    } as const;
+    expect(parseSubagentsConfig(learning, catalog)).toEqual({ learning: selection });
+    expect(parseSubagentsConfig(valid, catalog).learning).toBeUndefined();
+    const shared = parseSubagentsConfig(
+      learning + '\n[subagents.quietPrep]\ntandem = "quiet-fast"',
+      catalog,
+    );
+    expect(shared.learning).toEqual(selection);
+    expect(shared.quietPrep?.tandem).toBe("quiet-fast");
+  });
+
+  test("rejects unsupported routes, credentials, models and efforts even for learning alone", () => {
+    const all = {
+      providers: [
+        ...catalog.providers,
+        ...anthropicCatalog().providers,
+        ...ollamaCloudCatalog().providers,
+      ],
+    };
+    for (const invalid of [
+      learning.replace("openai-codex", "anthropic").replace("fixture-reasoner", "claude-haiku-5-5"),
+      learning.replace("openai-codex", "ollama-cloud").replace("fixture-reasoner", "glm-5.3"),
+      learning.replace("fixture-reasoner", "unknown"),
+      learning.replace("fixture-reasoner", "fixture-plain"),
+      learning.replace("low", "max"),
+      learning.replace("routines.learning", "routines.other"),
+      learning.replace('tandem = "quiet-fast"', 'tandem = "missing"'),
+      learning + 'fallbackTandem = "quiet-fast"',
+      learning + '[routines.learning.adaptive]\npicker = "decisions"\ncandidates = ["quiet-fast"]',
+    ])
+      expect(() => parseSubagentsConfig(invalid, all)).toThrow("OVERSEER_SUBAGENTS_CONFIG");
+  });
+});
+
 describe("adaptive effort for typed Brain tasks", () => {
   const foreground = `
 version = 1

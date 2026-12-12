@@ -43,7 +43,7 @@ import {
   LEARNING_ROUTINE_TITLE,
   learningRoutineAction,
 } from "./learning-routine.ts";
-import type { RoutineExecutor } from "./routine-runs.ts";
+import type { RoutineExecutor, RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
@@ -199,6 +199,7 @@ export type ControlServiceOptions = {
   ledgerPath?: string;
   /** Executors for scheduled routines, by name. None by default: routines then fail to start. */
   routineExecutors?: Readonly<Record<string, RoutineExecutor>>;
+  routineTandems?: RoutineTandems;
   /** This process, as its executors know it; recorded with each routine start it reserves. */
   routineOwner?: RoutineOwner;
   authenticate?: AuthPredicate;
@@ -648,6 +649,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     onError: options.onError,
   });
   const reminders = new ReminderClock(ledger.reminders, {
+    routineTandems: options.routineTandems,
     onSettled: () => routines.drain(),
     onError: options.onError,
   });

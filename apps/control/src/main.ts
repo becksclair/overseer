@@ -508,6 +508,9 @@ async function startDaemon(
     port,
     phoneMcpKey: phoneAccess.key,
     routineExecutors: { [LEARNING_EXECUTOR]: learning },
+    ...(subagents?.learning && {
+      routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
+    }),
     routineOwner,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
