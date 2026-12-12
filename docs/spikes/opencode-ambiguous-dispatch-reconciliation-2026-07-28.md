@@ -54,7 +54,7 @@ The existing architecture remains correct and needs no edit. `docs/architecture/
 
 ## Validation
 
-Run the deterministic spike and existing adapter suite together:
+The OpenCode adapter and this spike have since been removed from the workspace. To rerun the deterministic spike and the adapter suite together, check out `28f634f879697dd26ae2dac90243b56abec668a4`, a revision that still contains both test files:
 
 ```sh
 bun test packages/opencode-operator/src/reconciliation-spike.test.ts packages/opencode-operator/src/index.test.ts

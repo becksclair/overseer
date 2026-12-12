@@ -195,7 +195,6 @@ rm -rf -- \
   "$MISE_PROJECT_ROOT/apps/android/node_modules" \
   "$MISE_PROJECT_ROOT/apps/control/node_modules" \
   "$MISE_PROJECT_ROOT/apps/desktop/node_modules" \
-  "$MISE_PROJECT_ROOT/packages/opencode-operator/node_modules" \
   "$MISE_PROJECT_ROOT/packages/protocol/node_modules" \
   "$MISE_PROJECT_ROOT/packages/provider-openai/node_modules" \
   "$MISE_PROJECT_ROOT/packages/session-core/node_modules" \
@@ -207,7 +206,6 @@ rm -rf -- \
   "$MISE_PROJECT_ROOT/packages/protocol/dist" \
   "$MISE_PROJECT_ROOT/packages/provider-gemini/dist" \
   "$MISE_PROJECT_ROOT/packages/provider-openai/dist" \
-  "$MISE_PROJECT_ROOT/packages/opencode-operator/dist" \
   "$MISE_PROJECT_ROOT/packages/session-core/dist"
 '''
 

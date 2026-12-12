@@ -5,7 +5,6 @@
     "": {
       "name": "overseer",
       "devDependencies": {
-        "@opencode-ai/sdk": "1.19.6",
         "@types/bun": "1.4.4",
         "@types/react": "19.3.0",
         "@types/react-dom": "19.3.0",
@@ -80,14 +79,6 @@
         "@earendil-works/pi-agent-core": "1.6.0",
         "@earendil-works/pi-ai": "1.6.0",
         "@overseer/operator-contract": "workspace:*",
-      },
-    },
-    "packages/opencode-operator": {
-      "name": "@overseer/opencode-operator",
-      "dependencies": {
-        "@opencode-ai/sdk": "1.19.6",
-        "@overseer/protocol": "workspace:*",
-        "zod": "4.6.7",
       },
     },
     "packages/operator-contract": {
@@ -274,8 +265,6 @@
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.2.6", "", { "dependencies": { "@tybys/wasm-util": "^0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1 || 2.0.0-beta.2", "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2" } }, "sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw=="],
 
-    "@opencode-ai/sdk": ["@opencode-ai/sdk@1.19.6", "", { "dependencies": { "cross-spawn": "7.0.6" } }, "sha512-jYV7s+Tlc5jDILOyWFIgISkPlfk7z3ByqeC8/T9aESZBgSZosQR784U2UoM3ZrJ8S0LJ2cB+IA9xZN7Jj8tnhQ=="],
-
     "@overseer/android": ["@overseer/android@workspace:apps/android"],
 
     "@overseer/brain-operator": ["@overseer/brain-operator@workspace:packages/brain-operator"],
@@ -283,8 +272,6 @@
     "@overseer/control": ["@overseer/control@workspace:apps/control"],
 
     "@overseer/desktop": ["@overseer/desktop@workspace:apps/desktop"],
-
-    "@overseer/opencode-operator": ["@overseer/opencode-operator@workspace:packages/opencode-operator"],
 
     "@overseer/operator-contract": ["@overseer/operator-contract@workspace:packages/operator-contract"],
 
