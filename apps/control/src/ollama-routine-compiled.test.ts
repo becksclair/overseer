@@ -169,11 +169,26 @@ async function harness() {
           "UPDATE routine_executions SET state = 'running', error = NULL, settled_at = NULL WHERE run_id = ?",
         )
         .run(runId);
+      database
+        .query("UPDATE routine_runs SET state = 'claimed', completed_at = NULL WHERE run_id = ?")
+        .run(runId);
     } finally {
       database.close();
     }
   };
-  return { directory, fixture, runId, read, peek, start, run, unsettle };
+  const occurrence = () => {
+    const database = new Database(path, { readonly: true });
+    try {
+      return database
+        .query<{ state: string; settled: number }, [string]>(
+          "SELECT state, completed_at IS NOT NULL AS settled FROM routine_runs WHERE run_id = ?",
+        )
+        .get(runId)!;
+    } finally {
+      database.close();
+    }
+  };
+  return { directory, fixture, runId, read, peek, start, run, unsettle, occurrence };
 }
 
 test("the compiled routine runner sends one capped toolless request and keeps its receipt", async () => {
@@ -199,11 +214,13 @@ test("the compiled routine runner sends one capped toolless request and keeps it
   // A daemon that died after the answer but before settling: the next boot settles the run from
   // its terminal receipt, under the exited binary's ownership, and sends nothing.
   h.unsettle();
+  expect(h.occurrence()).toEqual({ state: "claimed", settled: 0 });
   expect(h.peek()).toEqual({
     state: "running",
     receipt: { admitted: [h.runId], terminal: { kind: "completed" }, open: false },
   });
   expect(await h.run("reconcile")).toEqual({ state: "completed", error: null });
+  expect(h.occurrence()).toEqual({ state: "completed", settled: 1 });
   expect(h.fixture.requests).toHaveLength(1);
 }, 60_000);
 
