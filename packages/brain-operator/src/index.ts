@@ -458,7 +458,10 @@ export type ApiKeyChildOptions = {
   excludedCredentialFiles?: readonly string[];
 };
 
-export type OllamaCloudChildOptions = ApiKeyChildOptions;
+export type OllamaCloudChildOptions = ApiKeyChildOptions & {
+  /** Durable transcript for routine runs (`createRoutine`). Without it, none can be created. */
+  routineTranscripts?: BrainTranscripts;
+};
 
 /** What sets one API-key route apart: its provider, endpoint pin, key shape and ambient settings. */
 type ApiKeyRoute = {
@@ -480,10 +483,10 @@ type ApiKeyRoute = {
 };
 
 /**
- * Toolless ephemeral children on one API-key route (ADR 0002 §3), and nothing else: it has no
- * foreground, routine or bind path, so no session thread can ever run here. It owns its own
- * provider registry and credential file, apart from the brain's, and no other provider or
- * credential can answer for it. Every request must go to the pinned endpoint without redirects.
+ * Toolless children on one API-key route (ADR 0002 §3), and nothing else: it has no foreground or
+ * bind path, so no session thread can ever run here, and only a subclass opens routine runs. It
+ * owns its own provider registry and credential file, apart from the brain's, and no other
+ * provider or credential can answer for it. Every request must go to the pinned endpoint without redirects.
  */
 class ApiKeyChildManager {
   readonly #route: ApiKeyRoute;
@@ -525,13 +528,32 @@ class ApiKeyChildManager {
     systemPrompt: string,
     { admit }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
-    const { providerId, label } = this.#route;
-    if (this.#closed) throw new OperatorBackendError(`${label} child manager is closed`);
+    if (this.#closed)
+      throw new OperatorBackendError(`${this.#route.label} child manager is closed`);
     const threadId = `ephemeral:${childId}`;
     if (!EPHEMERAL_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
+    return this.openChild(threadId, selection, systemPrompt, { admit });
+  }
+
+  /**
+   * A fresh toolless thread on this route. With `transcripts`, every admission and message is
+   * committed before it takes effect; with `budget`, each request is capped and sent once.
+   */
+  protected openChild(
+    threadId: string,
+    selection: OperatorModelSelection,
+    systemPrompt: string,
+    {
+      admit,
+      transcripts,
+      budget,
+    }: { admit?: () => boolean; transcripts?: BrainTranscripts; budget?: RoutineBudget },
+  ): BrainOperator {
+    const { providerId, label } = this.#route;
+    if (this.#closed) throw new OperatorBackendError(`${label} child manager is closed`);
     if (selection.instanceId !== providerId)
       throw new OperatorBackendError(`${label} cannot run ${selection.instanceId} models`);
     const model = this.#models.getModel(providerId, selection.model);
@@ -547,12 +569,13 @@ class ApiKeyChildManager {
         thinkingLevel: level,
         systemPrompt: () => systemPrompt,
         toolless: true,
+        ...(budget && { budget }),
         checkAuth: () => this.#checkAuth(),
         ...(admit && { admit }),
         // Admitted inside the pinned fetch, after its own awaited key read.
         fetch: admit ? this.#route.pinnedFetch(this.#baseUrl, this.#apiKey, admit) : this.#fetch,
         ...(this.#route.streamOptions && { streamOptions: this.#route.streamOptions }),
-        transcripts: undefined,
+        transcripts,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -587,8 +610,13 @@ class ApiKeyChildManager {
   }
 }
 
-/** quietPrep children on Ollama Cloud, with their own key (`ollamaCloudAmbientSettings`). */
+/**
+ * quietPrep children on Ollama Cloud, with their own key (`ollamaCloudAmbientSettings`), and,
+ * given a routine transcript, single-request toolless routine runs.
+ */
 export class OllamaCloudChildManager extends ApiKeyChildManager {
+  readonly #routineTranscripts: BrainTranscripts | undefined;
+
   constructor(options: OllamaCloudChildOptions = {}) {
     super(
       {
@@ -602,6 +630,34 @@ export class OllamaCloudChildManager extends ApiKeyChildManager {
       },
       options,
     );
+    this.#routineTranscripts = options.routineTranscripts;
+  }
+
+  /**
+   * A fresh thread for one scheduled routine run: toolless, one capped request that is never
+   * retried, recorded in the routine transcript before anything is sent. `admit` is asked when the
+   * prompt is admitted and again just before the request leaves; false sends nothing. It is never
+   * bound again: recovery reads its records with `brainRunReceipt` instead of resuming it.
+   */
+  async createRoutine(
+    runId: string,
+    selection: OperatorModelSelection,
+    systemPrompt: string,
+    admit: () => boolean,
+  ): Promise<OperatorContract> {
+    const threadId = `routine:${runId}`;
+    if (!ROUTINE_THREAD.test(threadId))
+      throw new OperatorBackendError(`Invalid routine run ${runId}`);
+    const transcripts = this.#routineTranscripts;
+    if (!transcripts) throw new OperatorBackendError("Routine runs need a routine transcript");
+    // A run is started once; resuming its records here would answer its prompt from the cache.
+    if (transcripts.load(threadId).length > 0)
+      throw new OperatorBackendError(`Routine run ${runId} has already started`);
+    return this.openChild(threadId, selection, systemPrompt, {
+      admit,
+      transcripts,
+      budget: RoutineBudget.singleRequest(),
+    });
   }
 }
 

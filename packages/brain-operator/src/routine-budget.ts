@@ -10,6 +10,8 @@ export class RoutineBudget {
   #calls: number;
   #requests: number;
   #tokens: number;
+  /** Set for a run offered no tools, so any tool-use stop fails it. */
+  #toolless = false;
   failure?: string;
 
   constructor(maxCalls = MAX_CALLS) {
@@ -18,6 +20,16 @@ export class RoutineBudget {
     this.#calls = maxCalls;
     this.#requests = maxCalls + 1; // Allow a final report after the last tool.
     this.#tokens = TOKENS_PER_REQUEST * this.#requests;
+  }
+
+  /** One request and no tool calls: a toolless run's single answer, capped and never retried. */
+  static singleRequest(): RoutineBudget {
+    const budget = new RoutineBudget(1);
+    budget.#calls = 0;
+    budget.#requests = 1;
+    budget.#tokens = TOKENS_PER_REQUEST;
+    budget.#toolless = true;
+    return budget;
   }
 
   /** Called immediately before streamSimple. The provider may omit the output limit. */
@@ -33,6 +45,8 @@ export class RoutineBudget {
   /** Reserve the entire batch before Pi validates, dispatches or retries any call. */
   response({ usage, content, stopReason }: AssistantMessage) {
     if (stopReason === "length") this.#stop("Routine response was truncated");
+    // A tool-use stop may carry no parsed call; a toolless run must not complete on it.
+    if (this.#toolless && stopReason === "toolUse") this.#stop("Routine tool budget exhausted");
     if (!usage) this.#stop("Routine token usage unavailable");
     // Pi separates cached input and includes reasoning in output. Some replies omit the total.
     const { input, output, reasoning = 0, cacheRead, cacheWrite, totalTokens } = usage;

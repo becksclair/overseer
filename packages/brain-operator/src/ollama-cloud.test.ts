@@ -127,10 +127,13 @@ describe("Ollama Cloud children", () => {
       manager.createEphemeral("c", { ...model("low"), options: [] }, PROMPT),
     ).rejects.toThrow("supported effort");
     await expect(manager.createEphemeral("a/b", model("low"), PROMPT)).rejects.toThrow("Invalid");
-    // Ephemeral only: no foreground, routine or bind entry exists.
-    for (const name of ["create", "createRoutine", "bind", "catalog"]) {
+    // No foreground or bind entry exists, and without a routine transcript no routine run opens.
+    for (const name of ["create", "bind", "catalog"]) {
       expect(name in manager).toBe(false);
     }
+    await expect(manager.createRoutine("r", model("low"), PROMPT, () => true)).rejects.toThrow(
+      "need a routine transcript",
+    );
     // Tools are refused before admission.
     const child = await manager.createEphemeral("c-tools", model("low"), PROMPT);
     const withTools = await child.dispatch(
