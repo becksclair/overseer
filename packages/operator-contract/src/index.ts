@@ -286,6 +286,8 @@ export interface OperatorManagerContract {
   launchProblemReport?(input: ProblemReportLaunch): Promise<{ threadId: string; link: string }>;
   /** The last known connection state. Never waits for a connection, though it may start one. */
   availability?(): OperatorAvailability;
+  /** Last known state without starting a connection or refresh, even if stale. */
+  availabilitySnapshot?(): OperatorAvailability | undefined;
   /** Checks whether the backend answers now. Rejects with OperatorUnavailableError when it does not. */
   probe?(): Promise<void>;
   /** Daemon shutdown: stops runs this manager owns and releases their resources. */

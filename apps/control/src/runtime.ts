@@ -2779,6 +2779,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
+      operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       threadModel: async (sessionId, choice) => {
         if (!options.operators.threadModel) throw new Error("No configurable operator thread");

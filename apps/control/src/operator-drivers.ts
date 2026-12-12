@@ -198,7 +198,15 @@ export class OperatorDrivers implements OperatorManagerContract {
 
   /** Available while either driver is, so brain work is not held for T3. */
   availability(): OperatorAvailability {
-    const t3 = this.#t3.availability?.() ?? { status: "available" };
+    return this.#aggregate(this.#t3.availability?.() ?? { status: "available" });
+  }
+
+  availabilitySnapshot(): OperatorAvailability | undefined {
+    const t3 = this.#t3.availabilitySnapshot?.();
+    return t3 && this.#aggregate(t3);
+  }
+
+  #aggregate(t3: OperatorAvailability): OperatorAvailability {
     if (t3.status === "available") return t3;
     const brain = this.#brain.availability();
     return brain.status === "available" ? brain : t3;

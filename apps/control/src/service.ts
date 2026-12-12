@@ -191,6 +191,8 @@ export type ControlServiceOptions = {
   launchProblemReport?: LaunchReport;
   /** Operator connection state for `/health`; reading it never waits for T3. */
   operatorAvailability?: () => OperatorAvailability | undefined;
+  /** Passive tool reads must never trigger the background refresh used by /health. */
+  operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
   /** Live operator model catalog for the settings capabilities response. */
@@ -562,7 +564,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     new WatchRulesBroker({ store: new WatchRuleStore(ledger.database), deliverNudge: () => false });
   let daemonTools: DaemonToolPolicy;
   try {
-    daemonTools = new DaemonToolPolicy(ledger, { watchRules });
+    daemonTools = new DaemonToolPolicy(ledger, {
+      watchRules,
+      availabilitySnapshot: options.operatorAvailabilitySnapshot,
+    });
   } catch (error) {
     if (ownsLedger) ledger.close();
     throw error;

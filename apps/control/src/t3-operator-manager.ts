@@ -145,6 +145,10 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     this.#settings = settings;
   }
 
+  availabilitySnapshot(): OperatorAvailability {
+    return this.#availability;
+  }
+
   /**
    * Returns the last known state at once. A read when that state is stale asks T3 again in the
    * background, one request at a time, so the next read sees whether T3 still answers.
