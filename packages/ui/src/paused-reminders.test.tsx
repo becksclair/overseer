@@ -42,7 +42,7 @@ const past: PausedReminder = {
   dueAt: "2026-12-11T18:00:00.000Z",
 };
 
-function harness(results: ResumeResult[]) {
+function harness(results: ResumeResult[], now = NOW) {
   const calls: Array<[string, number]> = [];
   let refreshes = 0;
   const pending: Array<() => void> = [];
@@ -55,7 +55,7 @@ function harness(results: ResumeResult[]) {
     refresh: () => void refreshes++,
   };
   return {
-    resumer: new ReminderResumer(actions),
+    resumer: new ReminderResumer(actions, () => now),
     calls,
     refreshes: () => refreshes,
     settle: () => pending.shift()!(),
@@ -81,8 +81,8 @@ test("lists every paused reminder with its schedule, zone and a resume control",
   expect(html).toContain("Repeats <code>0 9 * * *</code> (Europe/Madrid)");
   expect(html).toMatch(/Due Dec 12, 2026[^<]*7:00\s?PM GMT\+1 \(Europe\/Madrid\)/);
   expect(html.match(/aria-label="Resume /g)).toHaveLength(8);
-  // Titles that don't repeat stay uncluttered.
-  expect(html).not.toContain(daily.id);
+  // Titles that don't repeat stay uncluttered: no ID is shown.
+  for (const { id } of [...many, soon]) expect(html).not.toContain(`<code>${id}</code>`);
 });
 
 test("namesakes show their creation instant and ID", () => {
@@ -93,59 +93,93 @@ test("namesakes show their creation instant and ID", () => {
   expect(html).toContain("3:30");
 });
 
-test("a one-off whose time passed offers no resume and says to create a new one", () => {
+test("a one-off whose time passed, or a row without a revision, offers no resume", () => {
   const html = render([past]);
   expect(html).toContain("Its time has passed. Create a new reminder instead.");
   expect(html).not.toContain('aria-label="Resume');
+  const { revision: _revision, ...unversioned } = daily;
+  expect(render([unversioned as PausedReminder])).not.toContain('aria-label="Resume');
 });
 
 test("resume sends the shown revision once, ignores a second click in flight, then refreshes", async () => {
   const h = harness([{ ok: true }, { ok: true }]);
-  const first = h.resumer.resume(daily.id, 4);
+  const first = h.resumer.resume(daily);
   expect(h.resumer.state.busy).toBe(daily.id);
-  await h.resumer.resume(twin.id, 4);
-  await h.resumer.resume(daily.id, 4);
+  await h.resumer.resume(twin);
+  await h.resumer.resume(daily);
   expect(h.calls).toEqual([[daily.id, 4]]);
   expect(h.refreshes()).toBe(0);
   h.settle();
   await first;
-  expect(h.resumer.state).toEqual({ messages: new Map() });
+  expect(h.resumer.state.busy).toBeUndefined();
+  expect(h.resumer.state.notice).toEqual({
+    tone: "status",
+    text: "“Synthetic stretch break” resumed.",
+  });
   expect(h.refreshes()).toBe(1);
 });
 
-test("a stale, missing, expired or unconfirmed resume is explained, never resent, and refreshed", async () => {
+test("a failed or unconfirmed resume is explained above the list, even once its row is gone", async () => {
   const cases: Array<[ResumeResult, string]> = [
     [
       { ok: false, status: 409, message: "Reminder is at revision 5" },
       "changed since it was shown",
     ],
     [{ ok: false, status: 404, message: "No scheduled reminder" }, "no longer exists"],
+    [{ ok: false, status: 410, message: "Gone" }, "no longer exists"],
     [
       { ok: false, status: 400, message: "dueAt has passed; create a new reminder instead" },
       "Create a new reminder instead",
     ],
-    [{ ok: false, message: "control request failed" }, "Couldn't confirm the resume"],
+    [{ ok: false, message: "control request failed" }, "confirm whether"],
   ];
   for (const [result, text] of cases) {
     const h = harness([result]);
-    const pending = h.resumer.resume(daily.id, 4);
+    const pending = h.resumer.resume(daily);
     h.settle();
     await pending;
     expect(h.calls).toEqual([[daily.id, 4]]);
     expect(h.refreshes()).toBe(1);
-    expect(h.resumer.state.busy).toBeUndefined();
-    expect(h.resumer.state.messages.get(daily.id)).toContain(text);
-    expect(render([daily], h.resumer)).toContain('role="alert"');
+    expect(h.resumer.state).toEqual({
+      notice: { tone: "alert", text: expect.stringContaining(text) },
+    });
+    // The refresh removed the row; the explanation stays.
+    const html = render([], h.resumer);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(text);
+    h.resumer.dismiss();
+    expect(render([], h.resumer)).toBe("");
   }
 });
 
-test("a thrown transport error counts as unconfirmed", async () => {
+test("an unconfirmed result doesn't claim the list shows the outcome", async () => {
   const resumer = new ReminderResumer({
     resume: async () => {
       throw new Error("offline");
     },
     refresh: () => {},
   });
-  await resumer.resume(daily.id, 4);
-  expect(resumer.state.messages.get(daily.id)).toContain("Couldn't confirm");
+  await resumer.resume(daily);
+  expect(resumer.state.notice?.text).toBe(
+    "Couldn't confirm whether “Synthetic stretch break” resumed. Check the list before trying again.",
+  );
+});
+
+test("a one-off that reached its time while shown is refused without sending", async () => {
+  const h = harness([{ ok: true }], Date.parse(soon.dueAt));
+  await h.resumer.resume(soon);
+  expect(h.calls).toEqual([]);
+  expect(h.resumer.state.notice?.text).toContain("its time has passed");
+});
+
+test("a list read that began before a resume settled is discarded", async () => {
+  const h = harness([{ ok: true }]);
+  const beforeResume = h.resumer.beginRead();
+  const pending = h.resumer.resume(daily);
+  const duringResume = h.resumer.beginRead();
+  h.settle();
+  await pending;
+  expect(h.resumer.isCurrentRead(beforeResume)).toBe(false);
+  expect(h.resumer.isCurrentRead(duringResume)).toBe(false);
+  expect(h.resumer.isCurrentRead(h.resumer.beginRead())).toBe(true);
 });

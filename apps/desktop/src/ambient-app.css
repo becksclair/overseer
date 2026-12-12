@@ -209,6 +209,27 @@ select {
   opacity: 0.45;
 }
 
+/* Fired and paused reminders share one bounded area, so neither can push the orb or controls
+   off a short window. */
+.reminder-stack {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  width: min(100%, 420px);
+  max-height: min(28vh, 14rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.reminder-stack :is(.reminder-strip, .paused-reminders ul) {
+  max-height: none;
+  overflow: visible;
+}
+
+.reminder-stack > :empty {
+  display: none;
+}
+
 .voice-stage {
   position: relative;
   isolation: isolate;

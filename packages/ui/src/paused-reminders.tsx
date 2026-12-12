@@ -1,5 +1,5 @@
 import { reminderListResponseSchema, type PausedReminder } from "@overseer/protocol";
-import { LoaderCircle, Play } from "lucide-react";
+import { LoaderCircle, Play, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
@@ -15,29 +15,48 @@ export type PausedRemindersActions = {
   refresh(): void;
 };
 
-function failureText(result: Extract<ResumeResult, { ok: false }>) {
-  if (result.status === undefined)
-    return "Couldn't confirm the resume. The list shows whether it took effect.";
-  if (result.status === 409) return "This reminder changed since it was shown. Check it again.";
-  if (result.status === 404 || result.status === 410) return "This reminder no longer exists.";
-  if (result.message.includes("dueAt has passed"))
-    return "Its time has passed. Create a new reminder instead.";
-  return result.message;
-}
+/** The latest resume's outcome. It outlives its row, which a refresh may remove. */
+export type ResumeNotice = { tone: "status" | "alert"; text: string };
+export type ResumeState = { busy?: string; notice?: ResumeNotice };
 
-export type ResumeState = { busy?: string; messages: ReadonlyMap<string, string> };
+/** A one-off whose time has passed can't be resumed: the daemon refuses it. */
+const expired = (reminder: PausedReminder, now: number) =>
+  reminder.kind === "once" && Date.parse(reminder.dueAt) <= now;
+
+const expiredText = (title: string) =>
+  `“${title}” can't be resumed: its time has passed. Create a new reminder instead.`;
+
+function outcome(title: string, result: ResumeResult): ResumeNotice {
+  if (result.ok) return { tone: "status", text: `“${title}” resumed.` };
+  if (result.status === undefined)
+    return {
+      tone: "alert",
+      text: `Couldn't confirm whether “${title}” resumed. Check the list before trying again.`,
+    };
+  if (result.status === 409)
+    return { tone: "alert", text: `“${title}” changed since it was shown. Check it again.` };
+  if (result.status === 404 || result.status === 410)
+    return { tone: "alert", text: `“${title}” no longer exists.` };
+  if (result.message.includes("dueAt has passed"))
+    return { tone: "alert", text: expiredText(title) };
+  return { tone: "alert", text: `“${title}” wasn't resumed: ${result.message}` };
+}
 
 /**
  * Resumes one paused reminder at a time. A second request while one is in flight is ignored, a
- * failure is explained rather than retried, and every outcome re-reads the list.
+ * failure is explained rather than retried, and every sent request re-reads the list. A list read
+ * that began before the latest resume settled may predate it, so it is discarded.
  */
 export class ReminderResumer {
-  #state: ResumeState = { messages: new Map() };
+  #state: ResumeState = {};
+  #settled = 0;
   readonly #listeners = new Set<(state: ResumeState) => void>();
   readonly #actions: PausedRemindersActions;
+  readonly #now: () => number;
 
-  constructor(actions: PausedRemindersActions) {
+  constructor(actions: PausedRemindersActions, now: () => number = Date.now) {
     this.#actions = actions;
+    this.#now = now;
   }
 
   get state(): ResumeState {
@@ -49,20 +68,34 @@ export class ReminderResumer {
     return () => this.#listeners.delete(listener);
   }
 
-  async resume(reminderId: string, revision: number): Promise<void> {
-    if (this.#state.busy !== undefined) return;
-    const messages = new Map(this.#state.messages);
-    messages.delete(reminderId);
-    this.#set({ busy: reminderId, messages });
+  /** Call before reading the list; pass the token to {@link isCurrentRead} with its result. */
+  beginRead(): number {
+    return this.#settled;
+  }
+
+  isCurrentRead(token: number): boolean {
+    return token === this.#settled;
+  }
+
+  dismiss(): void {
+    if (this.#state.notice) this.#set({ busy: this.#state.busy });
+  }
+
+  async resume(reminder: PausedReminder): Promise<void> {
+    if (this.#state.busy !== undefined || reminder.revision === undefined) return;
+    if (expired(reminder, this.#now())) {
+      this.#set({ notice: { tone: "alert", text: expiredText(reminder.title) } });
+      return;
+    }
+    this.#set({ busy: reminder.id });
     let result: ResumeResult;
     try {
-      result = await this.#actions.resume(reminderId, revision);
+      result = await this.#actions.resume(reminder.id, reminder.revision);
     } catch (error) {
       result = { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
-    const next = new Map(this.#state.messages);
-    if (!result.ok) next.set(reminderId, failureText(result));
-    this.#set({ messages: next });
+    this.#settled++;
+    this.#set({ notice: outcome(reminder.title, result) });
     this.#actions.refresh();
   }
 
@@ -72,98 +105,135 @@ export class ReminderResumer {
   }
 }
 
-/** A one-off whose time has passed can't be resumed: the daemon refuses it. */
-const expired = (reminder: PausedReminder, now: number) =>
-  reminder.kind === "once" && Date.parse(reminder.dueAt) <= now;
-
 export function PausedReminders({
   reminders,
   resumer,
-  now = Date.now(),
+  now,
 }: {
   reminders: readonly PausedReminder[];
   resumer: ReminderResumer;
+  /** Fixed for tests; otherwise the current time, re-read when a one-off's time arrives. */
   now?: number;
 }) {
-  const [{ busy, messages }, setState] = useState(resumer.state);
+  const [{ busy, notice }, setState] = useState(resumer.state);
+  const [, setTick] = useState(0);
   useEffect(() => resumer.subscribe(setState), [resumer]);
-  if (reminders.length === 0) return null;
+  const at = now ?? Date.now();
+  // Re-render when the next one-off's time arrives, so its Resume control goes away on time.
+  const nextDeadline = Math.min(
+    ...reminders.flatMap((reminder) =>
+      reminder.kind === "once" && Date.parse(reminder.dueAt) > at
+        ? [Date.parse(reminder.dueAt)]
+        : [],
+    ),
+  );
+  useEffect(() => {
+    if (now !== undefined || !Number.isFinite(nextDeadline)) return;
+    const timer = setTimeout(() => setTick((tick) => tick + 1), nextDeadline - Date.now() + 50);
+    return () => clearTimeout(timer);
+  }, [nextDeadline, now]);
+  if (reminders.length === 0 && !notice) return null;
   const titles = new Map<string, number>();
   for (const { title } of reminders) titles.set(title, (titles.get(title) ?? 0) + 1);
 
   return (
-    <details className="paused-reminders">
-      <summary>Paused reminders ({reminders.length})</summary>
-      <ul>
-        {reminders.map((reminder) => {
-          const namesake = (titles.get(reminder.title) ?? 0) > 1;
-          const gone = expired(reminder, now);
-          const message = messages.get(reminder.id);
-          return (
-            <li className="paused-reminder" data-paused-reminder={reminder.id} key={reminder.id}>
-              <div className="paused-reminder__copy">
-                <strong>{reminder.title}</strong>
-                <span>
-                  {reminder.kind === "recurring" ? (
-                    <>
-                      Repeats <code>{reminder.cron}</code> ({reminder.timezone})
-                    </>
-                  ) : (
-                    <>
-                      Due {slotInZone(reminder.dueAt, reminder.timezone)} ({reminder.timezone})
-                    </>
-                  )}
-                </span>
-                <span>Paused {slotInZone(reminder.pausedAt, reminder.timezone)}</span>
-                {namesake && (
-                  <span>
-                    Created {slotInZone(reminder.createdAt, reminder.timezone)} ·{" "}
-                    <code>{reminder.id}</code>
-                  </span>
-                )}
-                {gone && (
-                  <span role="status">Its time has passed. Create a new reminder instead.</span>
-                )}
-                {message && <span role="alert">{message}</span>}
-              </div>
-              {!gone && reminder.revision !== undefined && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy !== undefined}
-                  aria-label={`Resume ${reminder.title}`}
-                  onClick={() => void resumer.resume(reminder.id, reminder.revision!)}
+    <section className="paused-reminders" aria-label="Paused reminders">
+      {notice && (
+        <p className="paused-reminders__notice" role={notice.tone}>
+          <span>{notice.text}</span>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Dismiss"
+            onClick={() => resumer.dismiss()}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </p>
+      )}
+      {reminders.length > 0 && (
+        <details>
+          <summary>Paused reminders ({reminders.length})</summary>
+          <ul>
+            {reminders.map((reminder) => {
+              const namesake = (titles.get(reminder.title) ?? 0) > 1;
+              const gone = expired(reminder, at);
+              return (
+                <li
+                  className="paused-reminder"
+                  data-paused-reminder={reminder.id}
+                  key={reminder.id}
                 >
-                  {busy === reminder.id ? (
-                    <LoaderCircle aria-hidden="true" />
-                  ) : (
-                    <Play aria-hidden="true" />
+                  <div className="paused-reminder__copy">
+                    <strong>{reminder.title}</strong>
+                    <span>
+                      {reminder.kind === "recurring" ? (
+                        <>
+                          Repeats <code>{reminder.cron}</code> ({reminder.timezone})
+                        </>
+                      ) : (
+                        <>
+                          Due {slotInZone(reminder.dueAt, reminder.timezone)} ({reminder.timezone})
+                        </>
+                      )}
+                    </span>
+                    <span>Paused {slotInZone(reminder.pausedAt, reminder.timezone)}</span>
+                    {namesake && (
+                      <span>
+                        Created {slotInZone(reminder.createdAt, reminder.timezone)} ·{" "}
+                        <code>{reminder.id}</code>
+                      </span>
+                    )}
+                    {gone && <span>Its time has passed. Create a new reminder instead.</span>}
+                  </div>
+                  {!gone && reminder.revision !== undefined && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy !== undefined}
+                      aria-label={`Resume ${reminder.title}`}
+                      onClick={() => void resumer.resume(reminder)}
+                    >
+                      {busy === reminder.id ? (
+                        <LoaderCircle aria-hidden="true" />
+                      ) : (
+                        <Play aria-hidden="true" />
+                      )}
+                      Resume
+                    </Button>
                   )}
-                  Resume
-                </Button>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-    </details>
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+    </section>
   );
 }
 
 /**
  * Lists every paused reminder in `host` with a Resume control. The app feeds it each body it
- * already reads from `GET /v1/reminders`, so it adds no polling of its own.
+ * already reads from `GET /v1/reminders`, taking a {@link ReminderResumer.beginRead} token before
+ * the read, so it adds no polling of its own and a read that predates a resume is ignored.
  */
 export function mountPausedReminders(host: HTMLElement, actions: PausedRemindersActions) {
   const root = createRoot(host);
   const resumer = new ReminderResumer(actions);
+  let reminders: readonly PausedReminder[] = [];
+  const render = () => {
+    host.hidden = reminders.length === 0 && !resumer.state.notice;
+    root.render(<PausedReminders reminders={reminders} resumer={resumer} />);
+  };
+  resumer.subscribe(render);
   return {
-    update(body: unknown) {
+    beginRead: () => resumer.beginRead(),
+    update(body: unknown, read: number) {
+      if (!resumer.isCurrentRead(read)) return;
       const parsed = reminderListResponseSchema.safeParse(body);
       if (!parsed.success) return;
-      const reminders = parsed.data.pausedReminders;
-      host.hidden = reminders.length === 0;
-      root.render(<PausedReminders reminders={reminders} resumer={resumer} />);
+      reminders = parsed.data.pausedReminders;
+      render();
     },
   };
 }

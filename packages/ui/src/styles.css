@@ -1023,6 +1023,19 @@
   font-size: 0.82rem;
 }
 
+.paused-reminders__notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 4px 4px 10px;
+}
+
+.paused-reminders__notice[role="alert"] {
+  color: var(--t3-danger-foreground);
+}
+
 .paused-reminders summary {
   padding: 6px 10px;
   color: var(--t3-foreground-secondary);

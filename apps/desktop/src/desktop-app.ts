@@ -753,10 +753,11 @@ const pausedReminders = mountPausedReminders(element("#paused-reminders-root"), 
 });
 const reminderStrip = mountReminderStrip(element("#reminders-root"), {
   load: async () => {
+    const read = pausedReminders.beginRead();
     const result = await window.overseer.reminders.list();
     if (!result.available) throw new Error(result.reason);
     // The same read shows paused reminders, so the panel adds no polling of its own.
-    pausedReminders.update(result.body);
+    pausedReminders.update(result.body, read);
     return result.body;
   },
   acknowledge: async (itemId) => {
