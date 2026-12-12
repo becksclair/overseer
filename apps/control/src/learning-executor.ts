@@ -48,6 +48,9 @@ ${learningSkill}`;
 
 type Tools = ReturnType<typeof learningRoutineTools>;
 
+/** Fixed, so no error text reaches the run's outcome or receipt. */
+const UNSERVED = "The learning review could not read its evidence";
+
 export type LearningExecutorOptions = {
   /** Opens a fresh brain thread for one run, recorded in the routine transcript. */
   brain: {
@@ -56,6 +59,7 @@ export type LearningExecutorOptions = {
       runId: string,
       model: OperatorModelSelection,
       maxToolCalls: number,
+      routineCompletionFailure: () => string | undefined,
     ): Promise<OperatorContract>;
     discard(operator: OperatorContract): Promise<void>;
   };
@@ -91,6 +95,8 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     const ref = routineThreadId(runId);
     live.add(runId);
     let operator: OperatorContract;
+    /** The run's tools, once bound. */
+    let bound: ReturnType<Tools["bind"]> | undefined;
     try {
       const selection =
         claim.tandem === undefined
@@ -98,7 +104,10 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
           : claimedLearningModel(claim.tandem, await brain.catalog());
       // Next, list, read, write, verify per record. Allow an exhaustion probe, a
       // conflict reread and retry, and one spare call across the whole review.
-      operator = await brain.createRoutine(runId, selection, 5 * limit + 4);
+      operator = await brain.createRoutine(runId, selection, 5 * limit + 4, () =>
+        // Before the tools are bound nothing has run, so nothing could have been read.
+        !bound || bound.unserved() ? UNSERVED : undefined,
+      );
     } catch (error) {
       live.delete(runId);
       throw new RoutineNotStartedError(describe(error));
@@ -109,6 +118,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
       isCurrent: () => !ended && !!recordedRunning.get(runId, ref),
       limit,
     });
+    bound = binding;
     const runTools: OperatorToolBinding = {
       tools: binding.tools,
       invoke: async (name, args, call) =>

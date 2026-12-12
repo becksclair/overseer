@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { openHistory } from "./learning/history.ts";
 import { readSkill, sha256 } from "./learning/skill.ts";
 import { learnedSkill } from "./learning/test-fixture.ts";
 import {
@@ -207,6 +208,118 @@ async function review(turns: Parameters<typeof reviewProvider>[0]) {
   );
   return { h, requests, receipt: brainRunReceipt(records), results };
 }
+
+const UNSERVED = "The learning review could not read its evidence";
+
+/**
+ * A scripted review whose evidence read is blocked by a real filesystem error: an earlier run's
+ * write for the seeded record waits on a skill directory that cannot be read. With `heal`, the
+ * directory is readable again from that tool call on. With `published`, the earlier write holds
+ * the skill, so recovery settles the record and the queue is empty; otherwise the record is served.
+ */
+async function blockedReview(
+  turns: Parameters<typeof reviewProvider>[0],
+  { published = false, heal }: { published?: boolean; heal?: number } = {},
+) {
+  const { h, requests } = await scriptedReview(turns);
+  const skill = join(h.paths.workspace, ".agents/skills/retry-playback");
+  mkdirSync(skill, { recursive: true });
+  const content = learnedSkill("Retry.");
+  if (published) writeFileSync(join(skill, "SKILL.md"), content);
+  mkdirSync(dirname(h.paths.state), { recursive: true });
+  const state = openHistory(h.paths.ledger, h.paths.state);
+  state
+    .query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)")
+    .run(h.sourceRef, h.paths.workspace, sha256(content));
+  state.close();
+  chmodSync(skill, 0o000);
+  cleanups.push(() => chmodSync(skill, 0o700));
+  let calls = 0;
+  const { manager, executor } = learningParts(h.ledger, h.paths, currentOwner(), {
+    beforeTool: async () => {
+      if (++calls === heal) chmodSync(skill, 0o700);
+    },
+  });
+  cleanups.push(() => manager.close());
+  const runner = h.ledger.reminders.routineRunner({ learning: executor });
+  cleanups.push(() => runner.stop());
+  runner.drain();
+  await until(() => ["completed", "failed"].includes(h.execution().state));
+  const records = h.ledger.routineTranscripts.records(h.runId);
+  const outputs = records
+    .filter((r) => r.kind === "message" && JSON.parse(r.payload).message.role === "toolResult")
+    .map((r) => JSON.stringify(JSON.parse(r.payload).message.content));
+  return { h, requests, receipt: brainRunReceipt(records), outputs, executor };
+}
+
+describe("a review that could not read its evidence", () => {
+  const next = { name: "learning_next_evidence" };
+
+  test("fails live and in its recorded receipt when the model then finishes", async () => {
+    const { h, requests, receipt, outputs, executor } = await blockedReview([
+      { calls: [next] },
+      { text: "Nothing to learn." },
+    ]);
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0]).toContain("The tool failed");
+    expect(h.execution()).toMatchObject({ state: "failed", error: UNSERVED });
+    expect(receipt.terminal).toEqual({ kind: "failed", message: UNSERVED });
+    // After a restart, the recorded receipt gives the same outcome.
+    const claim = h.ledger.database
+      .query<Parameters<typeof executor.reconcile>[0], []>(
+        "SELECT run_id AS runId FROM routine_executions",
+      )
+      .get()!;
+    expect(await executor.reconcile(claim, null, null)).toEqual({
+      status: "failed",
+      error: UNSERVED,
+    });
+    // Nothing was sent again, and the record and its write stay pending.
+    expect(requests).toHaveLength(2);
+    expect(reviewed(h.paths)).toEqual({
+      reviewed: [],
+      intents: [[h.sourceRef, "retry-playback"]],
+    });
+  });
+
+  test.each([
+    ["a record", false],
+    ["an empty queue", true],
+  ])("completes once a retry in the same run reads %s", async (_, published) => {
+    const { h, outputs, receipt } = await blockedReview(
+      [{ calls: [next] }, { calls: [next] }, { text: "Done." }],
+      { published, heal: 2 },
+    );
+    expect(outputs[0]).toContain("The tool failed");
+    expect(outputs[1]).not.toContain("The tool failed");
+    expect(outputs[1]).toContain(published ? "empty" : h.sourceRef);
+    expect(h.execution()).toMatchObject({ state: "completed", error: null });
+    expect(receipt.terminal).toEqual({ kind: "completed" });
+  });
+
+  test("stays failed when only a denial, invalid arguments or another tool follow", async () => {
+    const { h, outputs, receipt } = await blockedReview([
+      { calls: [next] },
+      { calls: [{ name: "learning_list_skills" }] },
+      { calls: [{ name: "learning_skip_record" }] },
+      { calls: [{ name: "learning_write_skill", args: { name: "retry-playback" } }] },
+      { text: "Done." },
+    ]);
+    expect(outputs).toHaveLength(4);
+    expect(outputs[0]).toContain("The tool failed");
+    expect(outputs[1]).not.toContain("The tool failed");
+    expect(h.execution()).toMatchObject({ state: "failed", error: UNSERVED });
+    expect(receipt.terminal).toEqual({ kind: "failed", message: UNSERVED });
+  });
+
+  test("keeps a provider failure's own outcome", async () => {
+    // The script ends after the read, so the provider refuses the run's next request.
+    const { h, receipt } = await blockedReview([{ calls: [next] }]);
+    const provider = "The brain's provider returned an error";
+    expect(h.execution()).toMatchObject({ state: "failed", error: provider });
+    expect(receipt.terminal).toEqual({ kind: "failed", message: provider });
+  });
+});
 
 describe("scheduled review budgets", () => {
   const list = { name: "learning_list_skills" };

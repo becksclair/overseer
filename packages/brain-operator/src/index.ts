@@ -252,6 +252,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
     runId: string,
     model: OperatorModelSelection,
     maxToolCalls?: number,
+    /**
+     * Asked synchronously once the model finishes a run that would otherwise complete: a fixed
+     * reason fails it instead, in both the live outcome and the recorded receipt.
+     */
+    routineCompletionFailure?: () => string | undefined,
   ): Promise<OperatorContract> {
     const threadId = `routine:${runId}`;
     if (!ROUTINE_THREAD.test(threadId))
@@ -263,6 +268,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(`Routine run ${runId} has already started`);
     return this.#open(threadId, model, transcripts, () => this.#options.systemPrompt, {
       budget: new RoutineBudget(maxToolCalls),
+      ...(routineCompletionFailure && { routineCompletionFailure }),
     });
   }
 
@@ -326,7 +332,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     model: OperatorModelSelection,
     transcripts: BrainTranscripts | undefined,
     systemPrompt: () => string,
-    policy: Pick<OperatorDeps, "toolless" | "budget"> = {},
+    policy: Pick<OperatorDeps, "toolless" | "budget" | "routineCompletionFailure"> = {},
     admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
@@ -717,6 +723,8 @@ type OperatorDeps = {
   /** An API-key child's route efforts for its model; a run may not ask for any other. */
   efforts?: ReadonlySet<string>;
   budget?: RoutineBudget;
+  /** A routine run's `createRoutine` completion check. */
+  routineCompletionFailure?: () => string | undefined;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
@@ -1285,10 +1293,22 @@ class BrainOperator implements OperatorContract {
             message: "The brain finished without a reply",
           };
         } else {
-          this.#terminal = { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };
+          const failure = this.#routineCompletionFailure();
+          this.#terminal = failure
+            ? { kind: "failed", ...this.#ids(), message: failure }
+            : { kind: "completed", ...this.#ids(), ...(messageID && { messageID }) };
         }
         return;
       }
+    }
+  }
+
+  /** The host's reason to fail a routine run that would otherwise complete; a throw fails it too. */
+  #routineCompletionFailure(): string | undefined {
+    try {
+      return this.#deps.routineCompletionFailure?.();
+    } catch {
+      return "The routine could not confirm its outcome";
     }
   }
 

@@ -183,8 +183,13 @@ export function learningParts(
   const learning = learningExecutor({
     brain: {
       catalog: () => brain.manager.catalog(),
-      async createRoutine(runId, model, maxToolCalls) {
-        const operator = await brain.manager.createRoutine(runId, model, maxToolCalls);
+      async createRoutine(runId, model, maxToolCalls, routineCompletionFailure) {
+        const operator = await brain.manager.createRoutine(
+          runId,
+          model,
+          maxToolCalls,
+          routineCompletionFailure,
+        );
         options.onOperator?.(operator);
         return operator;
       },

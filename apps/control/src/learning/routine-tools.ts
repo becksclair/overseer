@@ -82,6 +82,8 @@ export function learningRoutineTools({
         skipped: number;
         refused: number;
       };
+      /** True while the last evidence read failed and no later read has succeeded. */
+      unserved(): boolean;
       close(): Promise<void>;
     } {
       // A malformed limit falls back to the hard maximum rather than lifting it.
@@ -89,6 +91,7 @@ export function learningRoutineTools({
         ? Math.min(limit, LEARNING_RECORD_LIMIT)
         : LEARNING_RECORD_LIMIT;
       const counts = { served: 0, written: 0, skipped: 0, refused: 0 };
+      let unserved = false;
       let closed = false;
       let db: Database | undefined;
       // The record being settled. A disposition applies only to the record current when it was asked.
@@ -116,6 +119,8 @@ export function learningRoutineTools({
             if (counts.served >= allowance) return { kind: "exhausted" };
             const packet = await nextEvidence(history(), "local");
             if (!live()) return inactive;
+            // Only a read delivered to the model, a record or an empty queue, settles a failed one.
+            unserved = false;
             if (!packet) return { kind: "empty" };
             current = packet;
             counts.served++;
@@ -178,21 +183,27 @@ export function learningRoutineTools({
       return {
         tools,
         counts: () => ({ runId, ...counts }),
+        unserved: () => unserved,
         invoke(name, args, { signal }) {
           const record = current;
           const live = () => !closed && !signal?.aborted && isCurrent();
           const tool = tools.find((candidate) => candidate.name === name);
           const parsed = tool?.inputSchema.safeParse(args);
-          const result = queue.then(() => {
-            if (!live()) return inactive;
-            if (parsed && !parsed.success) {
-              if (name === "learning_write_skill") counts.refused++;
-              return { kind: "refused", code: "invalid", reason: parsed.error.message };
-            }
-            return run(name, parsed?.data, record, live).catch((error: unknown) => {
+          const result = queue.then(async () => {
+            try {
+              if (!live()) return inactive;
+              if (parsed && !parsed.success) {
+                if (name === "learning_write_skill") counts.refused++;
+                return { kind: "refused", code: "invalid", reason: parsed.error.message };
+              }
+              return await run(name, parsed?.data, record, live);
+            } catch (error) {
+              // Any failure while reading evidence, liveness checks and recovery included, leaves
+              // it unread.
+              if (name === "learning_next_evidence") unserved = true;
               if (!(error instanceof SkillWriteError)) throw error;
               return { kind: "refused", code: error.code, reason: error.message };
-            });
+            }
           });
           queue = result.catch(() => {});
           return result;
