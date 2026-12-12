@@ -11,10 +11,12 @@ import {
 } from "@overseer/operator-contract";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { fixtureOllamaCredentials } from "@overseer/brain-operator/testing/completions";
+import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
 import { OPENAI_LIVE_CALL_RULES, OPERATOR_RUNTIME_CONTRACT } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import {
+  anthropicFromEnvironment,
   BRAIN_PROJECT_ID,
   brainForegroundPrompt,
   brainFromEnvironment,
@@ -367,6 +369,69 @@ describe("the Ollama Cloud quietPrep route", () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the Anthropic quietPrep route", () => {
+  test("requires its own key file, refuses every other credential file under any name, and names only variables", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "overseer-anthropic-env-"));
+    const key = await fixtureAnthropicCredentials();
+    try {
+      const brainFile = join(dir, "brain.json");
+      const ollamaFile = join(dir, "ollama.json");
+      await Promise.all([brainFile, ollamaFile].map((file) => Bun.write(file, "{}")));
+      const all = {
+        OVERSEER_BRAIN_CREDENTIALS: brainFile,
+        OVERSEER_OLLAMA_CREDENTIALS: ollamaFile,
+        OVERSEER_ANTHROPIC_CREDENTIALS: key,
+      };
+      const manager = anthropicFromEnvironment(all);
+      await manager.probe();
+      await manager.close();
+
+      // Selected deliberately, so a missing key file stops startup instead of idling.
+      expect(() => anthropicFromEnvironment({ OVERSEER_BRAIN_CREDENTIALS: brainFile })).toThrow(
+        "needs OVERSEER_ANTHROPIC_CREDENTIALS",
+      );
+
+      for (const [name, value] of [
+        ["ANTHROPIC_API_KEY", "sk-ant-api03-ambient-secret-value-0000000"],
+        ["ANTHROPIC_AUTH_TOKEN", "ambient-secret-value"],
+        ["ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-ambient-secret-value"],
+        ["ANTHROPIC_FEDERATION_RULE_ID", "ambient-secret-value"],
+        ["ANTHROPIC_IDENTITY_TOKEN_FILE", "/ambient-secret-value"],
+        ["ANTHROPIC_BASE_URL", "https://ambient-secret-value.example"],
+        ["ANTHROPIC_CUSTOM_HEADERS", "x-ambient-secret-value: 1"],
+        ["ANTHROPIC_LOG", "debug"],
+        ["PI_CACHE_RETENTION", "long"],
+        ["BUN_CONFIG_VERBOSE_FETCH", "curl"],
+      ] as const) {
+        const environment = { ...all, [name]: value };
+        expect(() => anthropicFromEnvironment(environment)).toThrow(
+          new RegExp(`cannot run while ${name} is set`),
+        );
+        expect(() => anthropicFromEnvironment(environment)).not.toThrow(/ambient-secret-value/);
+      }
+
+      const symlinked = join(dir, "symlinked.json");
+      await symlink(brainFile, symlinked);
+      const hardLinked = join(dir, "hard-linked.json");
+      await link(ollamaFile, hardLinked);
+      for (const [alias, owner] of [
+        [brainFile, "the brain's"],
+        [`${brainFile}/../${brainFile.split("/").at(-1)}`, "the brain's"],
+        [symlinked, "the brain's"],
+        [ollamaFile, "Ollama Cloud's"],
+        [hardLinked, "Ollama Cloud's"],
+      ] as const) {
+        expect(() =>
+          anthropicFromEnvironment({ ...all, OVERSEER_ANTHROPIC_CREDENTIALS: alias }),
+        ).toThrow(`must not be ${owner} credential file`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(join(key, ".."), { recursive: true, force: true });
     }
   });
 });

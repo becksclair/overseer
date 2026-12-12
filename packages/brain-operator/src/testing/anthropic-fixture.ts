@@ -1,0 +1,190 @@
+/**
+ * Loopback stand-in for Anthropic's Messages API (`/v1/messages`), SSE only. Each request is
+ * answered with `Echo: <last user text>`, or the text `answer` returns for it, streamed in small
+ * deltas. It records what each request asked for, including refused ones. Exported as
+ * `@overseer/brain-operator/testing/anthropic` for tests only; the daemon never imports it.
+ */
+import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type Message = { role?: string; content?: unknown };
+
+export type MessagesRequest = {
+  /** The query string the request was sent with. */
+  search: string;
+  model: string | undefined;
+  maxTokens: unknown;
+  thinking: unknown;
+  outputConfig: unknown;
+  /** The system field exactly as sent. */
+  system: unknown;
+  apiKey: string | null;
+  authorization: string | null;
+  version: string | null;
+  beta: string | null;
+  userAgent: string | null;
+  /** Every header name the request carried, lowercased and sorted. */
+  headers: string[];
+  /** Every top-level field the request sent, so an unexpected one shows up. */
+  fields: string[];
+  roles: string[];
+  lastUserText: string;
+};
+
+export function startAnthropicFixture() {
+  const requests: MessagesRequest[] = [];
+  let completed = 0;
+  let cancelled = 0;
+  let stray = 0;
+  let redirectTo: string | undefined;
+  let failure: { status: number; body: string } | undefined;
+  let answerWith: ((lastUserText: string) => string | undefined) | undefined;
+  let delayMs = 0;
+  const started: Array<() => void> = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/__state")
+        return Response.json({ requests: requests.length, completed });
+      if (url.pathname !== "/v1/messages" || req.method !== "POST") {
+        stray++;
+        return new Response("not found", { status: 404 });
+      }
+      const body = (await req.json()) as Record<string, unknown> & {
+        model?: string;
+        messages?: Message[];
+      };
+      const messages = body.messages ?? [];
+      const lastUserText = text(messages.findLast((m) => m.role === "user"));
+      requests.push({
+        search: url.search,
+        model: body.model,
+        maxTokens: body.max_tokens,
+        thinking: body.thinking,
+        outputConfig: body.output_config,
+        system: body.system,
+        apiKey: req.headers.get("x-api-key"),
+        authorization: req.headers.get("authorization"),
+        version: req.headers.get("anthropic-version"),
+        beta: req.headers.get("anthropic-beta"),
+        userAgent: req.headers.get("user-agent"),
+        headers: [...req.headers.keys()].toSorted(),
+        fields: Object.keys(body).toSorted(),
+        roles: messages.map((m) => String(m.role)),
+        lastUserText,
+      });
+      // Recorded first, so a refused or redirected request still shows what it asked for.
+      if (redirectTo) return Response.redirect(redirectTo, 307);
+      if (failure) return new Response(failure.body, { status: failure.status });
+      started.shift()?.();
+      const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
+      const events: Array<[string, Record<string, unknown>]> = [
+        [
+          "message_start",
+          {
+            message: {
+              id: "msg_fixture",
+              type: "message",
+              role: "assistant",
+              model: body.model ?? "fixture",
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 10, output_tokens: 1 },
+            },
+          },
+        ],
+        ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
+        ...(answer.match(/.{1,6}/gs) ?? []).map((delta): [string, Record<string, unknown>] => [
+          "content_block_delta",
+          { index: 0, delta: { type: "text_delta", text: delta } },
+        ]),
+        ["content_block_stop", { index: 0 }],
+        ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }],
+        ["message_stop", {}],
+      ];
+      const pace = delayMs;
+      let done = false;
+      const stream = new ReadableStream({
+        async start(controller) {
+          try {
+            for (const [type, data] of events) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`,
+                ),
+              );
+              if (pace) await Bun.sleep(pace);
+            }
+            completed++;
+            done = true;
+            controller.close();
+          } catch {
+            // The client went away (abort); nothing left to send.
+          }
+        },
+        cancel() {
+          if (!done) cancelled++;
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    requests,
+    /** Responses streamed through `message_stop`. */
+    get completed() {
+      return completed;
+    },
+    /** Requests to any other path or method. */
+    get stray() {
+      return stray;
+    },
+    /** Responses the client closed before `message_stop`. */
+    get cancelled() {
+      return cancelled;
+    },
+    redirect(url: string) {
+      redirectTo = url;
+    },
+    answer(answer: (lastUserText: string) => string | undefined) {
+      answerWith = answer;
+    },
+    fail(status: number, body: string) {
+      failure = { status, body };
+    },
+    /** Milliseconds between streamed events. */
+    pace(ms: number) {
+      delayMs = ms;
+    },
+    /** Resolves when a request arrives; each request resolves one waiter, in order. */
+    nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
+    stop: () => server.stop(true),
+  };
+}
+
+/** An invented key in the Anthropic API-key shape; it opens nothing. */
+export const FIXTURE_ANTHROPIC_KEY = "sk-ant-api03-fixture-not-a-real-key-000000";
+
+/** A disposable, private Anthropic key file in a fresh temp directory. */
+export async function fixtureAnthropicCredentials(key = FIXTURE_ANTHROPIC_KEY): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-anthropic-"));
+  const path = join(dir, "anthropic.json");
+  await writeFile(path, JSON.stringify({ anthropic: { type: "api_key", key } }), { mode: 0o600 });
+  await chmod(path, 0o600);
+  return path;
+}
+
+function text(message: Message | undefined): string {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part: { text?: unknown }) => (typeof part.text === "string" ? part.text : ""))
+    .join("");
+}

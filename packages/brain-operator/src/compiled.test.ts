@@ -13,6 +13,11 @@ import {
   fixtureOllamaCredentials,
   startCompletionsFixture,
 } from "./testing/completions-fixture.ts";
+import {
+  FIXTURE_ANTHROPIC_KEY,
+  fixtureAnthropicCredentials,
+  startAnthropicFixture,
+} from "./testing/anthropic-fixture.ts";
 
 // The flags scripts/build-mac-app.ts compiles overseerd with.
 const COMPILE_FLAGS = [
@@ -181,6 +186,92 @@ test(
         });
       }
       expect(fixture.requests).toHaveLength(2);
+    } finally {
+      fixture.stop();
+      await rm(dirname(credentials), { recursive: true, force: true });
+    }
+  },
+  { timeout: 60_000 },
+);
+
+test(
+  "the compiled Anthropic child sends its model, effort and own key, and nothing without it",
+  async () => {
+    const binary = join(work, "anthropic-smoke");
+    const compiled = Bun.spawnSync([
+      process.execPath,
+      ...COMPILE_FLAGS,
+      "--outfile",
+      binary,
+      join(import.meta.dir, "testing/anthropic-compiled-smoke.ts"),
+    ]);
+    expect(compiled.stderr.toString()).not.toContain("error:");
+    expect(compiled.exitCode).toBe(0);
+
+    const fixture = startAnthropicFixture();
+    const runBinary = async (env: Record<string, string>) => {
+      const child = Bun.spawn([binary], {
+        cwd: work,
+        env: { PATH: "/usr/bin:/bin", HOME: work, ANTHROPIC_FIXTURE_URL: fixture.baseUrl, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      const [stdout, stderr, status] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      clearTimeout(killer);
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+      return JSON.parse(
+        stdout
+          .split("\n")
+          .find((l) => l.startsWith("RESULT "))!
+          .slice(7),
+      );
+    };
+    const credentials = await fixtureAnthropicCredentials();
+    try {
+      // Ambient keys and tokens are never used: without its own file the child is refused unsent.
+      expect(
+        await runBinary({
+          ANTHROPIC_API_KEY: "sk-ant-api03-ambient-environment-key-0000",
+          ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-ambient-subscription-token-0000",
+          ANTHROPIC_EFFORT: "low",
+        }),
+      ).toEqual({ probe: "credential-missing", dispatched: "rejected", texts: [] });
+      expect(fixture.requests).toHaveLength(0);
+
+      for (const effort of ["low", "high"]) {
+        expect(
+          await runBinary({ ANTHROPIC_CREDENTIALS: credentials, ANTHROPIC_EFFORT: effort }),
+        ).toEqual({
+          probe: "available",
+          dispatched: "accepted",
+          texts: ["Echo: compiled hello"],
+          terminal: "completed",
+        });
+        expect(fixture.requests.at(-1)).toMatchObject({
+          model: "claude-haiku-5-5",
+          outputConfig: { effort },
+          apiKey: FIXTURE_ANTHROPIC_KEY,
+          authorization: null,
+          beta: null,
+          fields: [
+            "max_tokens",
+            "messages",
+            "model",
+            "output_config",
+            "stream",
+            "system",
+            "thinking",
+          ],
+        });
+      }
+      expect(fixture.requests).toHaveLength(2);
+      expect(fixture.stray).toBe(0);
     } finally {
       fixture.stop();
       await rm(dirname(credentials), { recursive: true, force: true });

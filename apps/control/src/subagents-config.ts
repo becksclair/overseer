@@ -4,7 +4,7 @@ import { z } from "zod";
 /**
  * The typed-subagent configuration (ADR 0001 §4, ADR 0002 §1-2): named `(provider, model, effort)`
  * tandems and the subagent types that use them. This first version supports `quietPrep` only:
- * one static tandem on the brain's provider or on Ollama Cloud, or, with `adaptive`, two to four
+ * one static tandem on the brain's provider, Ollama Cloud or Anthropic, or, with `adaptive`, two to four
  * brain tandems that a Decisions picker chooses between once per child. Anything else is refused
  * rather than ignored.
  */
@@ -17,9 +17,9 @@ const tandemSchema = z.strictObject({
   description: z.string().min(1).max(500),
 });
 
-/** The static `quietPrep` tandem may also run on Ollama Cloud (ADR 0002 §3), with its own key. */
+/** The static `quietPrep` tandem may also run on Ollama Cloud or Anthropic (ADR 0002 §3), each with its own key. */
 const staticTandemSchema = tandemSchema.extend({
-  provider: z.enum(["openai-codex", "ollama-cloud"]),
+  provider: z.enum(["openai-codex", "ollama-cloud", "anthropic"]),
 });
 
 const subagentsConfigSchema = z

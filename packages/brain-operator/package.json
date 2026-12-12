@@ -5,7 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./testing": "./src/testing/codex-sse-fixture.ts",
-    "./testing/completions": "./src/testing/completions-fixture.ts"
+    "./testing/completions": "./src/testing/completions-fixture.ts",
+    "./testing/anthropic": "./src/testing/anthropic-fixture.ts"
   },
   "scripts": {
     "build": "tsc -b",

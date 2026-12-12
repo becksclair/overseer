@@ -30,6 +30,7 @@ import { controlListener } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
+  anthropicFromEnvironment,
   brainFromEnvironment,
   OperatorDrivers,
   operatorDriverFromEnvironment,
@@ -39,9 +40,10 @@ import { phoneOperatorAccess } from "./phone-access.ts";
 import { fcmHandoffPush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
+  ANTHROPIC_PROVIDER,
+  anthropicCatalog,
   BRAIN_PROVIDER,
   OLLAMA_CLOUD_PROVIDER,
-  type OllamaCloudChildManager,
   ollamaCloudCatalog,
 } from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
@@ -237,20 +239,42 @@ async function startDaemon(
   );
   // Unset keeps every lane as it was; a file that names what the brain cannot run stops startup.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
-    providers: [...(await brain.manager.catalog()).providers, ...ollamaCloudCatalog().providers],
+    providers: [
+      ...(await brain.manager.catalog()).providers,
+      ...ollamaCloudCatalog().providers,
+      ...anthropicCatalog().providers,
+    ],
   })).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
-  // An Ollama Cloud tandem gets its own manager and key; any other keeps the brain's.
+  // An Ollama Cloud or Anthropic tandem gets its own manager and key; any other keeps the brain's.
   let quietPrepBrain: QuietPrepBrain = brain.manager;
-  let ollama: OllamaCloudChildManager | undefined;
-  if (subagents?.quietPrep.model.instanceId === OLLAMA_CLOUD_PROVIDER) {
+  let quietPrepRoute: { close(): Promise<void> } | undefined;
+  const quietPrepProvider = subagents?.quietPrep.model.instanceId;
+  if (quietPrepProvider === OLLAMA_CLOUD_PROVIDER) {
     try {
-      quietPrepBrain = ollama = ollamaCloudFromEnvironment(process.env);
+      quietPrepBrain = quietPrepRoute = ollamaCloudFromEnvironment(process.env);
     } catch (error) {
       throw new StartupError(errorMessage(error), { cause: error });
     }
     console.log("quietPrep sends conversation excerpts to Ollama Cloud (ollama.com)");
+  } else if (quietPrepProvider === ANTHROPIC_PROVIDER) {
+    // Selected deliberately, so its key file is required and checked now, and again at each send.
+    try {
+      const anthropic = anthropicFromEnvironment(process.env);
+      quietPrepBrain = quietPrepRoute = anthropic;
+      await anthropic.probe().catch(async (error: unknown) => {
+        await anthropic.close();
+        throw error instanceof OperatorUnavailableError
+          ? new Error(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${error.reason})`)
+          : error;
+      });
+    } catch (error) {
+      throw new StartupError(errorMessage(error), { cause: error });
+    }
+    console.log(
+      "quietPrep sends conversation excerpts to Anthropic (api.anthropic.com), billed to the key in OVERSEER_ANTHROPIC_CREDENTIALS",
+    );
   }
   if (subagents?.quietPrep.adaptive)
     console.log("quietPrep picks each child's tandem by sending its excerpt to the Decisions API");
@@ -501,7 +525,7 @@ async function startDaemon(
       } finally {
         try {
           // The quiet lane only starts discarding its child; wait for it to settle.
-          await ollama?.close();
+          await quietPrepRoute?.close();
         } finally {
           ledger.close();
         }

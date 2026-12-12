@@ -218,6 +218,11 @@ export class PrivateApiKeyFile implements CredentialStore {
     readonly providerId: string,
     /** Other credential files, by any name: this one must never be one of them, checked on every read. */
     readonly excluded: readonly string[] = [],
+    /** The key shape the route sends, and its name in errors. Ollama Cloud's by default. */
+    readonly route: { keyPattern: RegExp; label: string } = {
+      keyPattern: API_KEY,
+      label: "Ollama Cloud",
+    },
   ) {}
 
   async read(providerId: string): Promise<Credential | undefined> {
@@ -234,7 +239,8 @@ export class PrivateApiKeyFile implements CredentialStore {
     }
     const { key } = entry as { key: string };
     if (key === "") return undefined;
-    if (!API_KEY.test(key)) throw new Error("credential file key is not a valid API key");
+    if (!this.route.keyPattern.test(key))
+      throw new Error("credential file key is not a valid API key");
     // Only the key: a stored `env` would let the file supply other settings.
     return { type: "api_key", key };
   }
@@ -246,11 +252,11 @@ export class PrivateApiKeyFile implements CredentialStore {
   }
 
   modify(): Promise<Credential | undefined> {
-    return Promise.reject(new Error("the Ollama Cloud credential file is read-only"));
+    return Promise.reject(new Error(`the ${this.route.label} credential file is read-only`));
   }
 
   delete(): Promise<void> {
-    return Promise.reject(new Error("the Ollama Cloud credential file is read-only"));
+    return Promise.reject(new Error(`the ${this.route.label} credential file is read-only`));
   }
 
   async #load(): Promise<Record<string, unknown> | undefined> {
