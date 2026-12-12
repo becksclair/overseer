@@ -103,8 +103,12 @@ If the session's operator is unavailable before a GPT-Live request starts, Kate 
 later. Say yes to queue that request. It survives a restart and stays with the operator
 chosen for that session (T3 Code or Brain), even if you change the default. The daemon
 checks the oldest queued request first. On reconnect it checks already-active work against
-its recorded thread. If a send may already have reached the operator, the daemon holds the
-request while it checks the outcome to avoid sending it twice.
+its recorded thread.
+
+If delivery is uncertain, the daemon checks for a receipt. Until it can confirm what
+happened, it neither resends the request nor sends an interrupt. This can leave Cancel
+pending and block later work across restarts. If the operator accepted the request but
+the attempt failed, Kate can ask it once to check what it already did and finish the work.
 
 The operator model lives in settings (`operator.provider_instance_id`, `operator.model`, `operator.options`), chosen from T3's live provider catalog. The default is Codex `gpt-6.1-terra` with `reasoningEffort: low` and `serviceTier: priority` (T3's "fast" tier). `operator.settle_on_hangup` controls whether a session's thread is settled in T3 once its work finishes after the call ends. Deleting a session archives its T3 threads.
 
