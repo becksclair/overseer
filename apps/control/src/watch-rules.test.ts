@@ -31,14 +31,14 @@ const verdict = (choice: string, confidence: number) => () =>
   Promise.resolve(Response.json({ answers: [{ choice, confidence }] }));
 
 /** How the broker delivers an ambiguous build event triaged through a stubbed Decisions API. */
-const triaged = async (respond: () => Promise<Response>, eventId: string) => {
+const triaged = async (respond: () => Promise<Response>, event: Partial<WatchEventInput> = {}) => {
   const api = decisions(respond);
   const errors: unknown[] = [];
   const broker = new WatchRulesBroker({
     triageAmbiguous: createWatchTriage({ apiKey: "key", fetch: api.fetcher }),
     onError: (error) => errors.push(error),
   });
-  const record = await broker.ingest({ ...failedBuild, eventId, kind: "log" });
+  const record = await broker.ingest({ ...failedBuild, kind: "log", ...event });
   return {
     delivery: record?.delivery,
     unread: broker.unreadBadges().length,
@@ -276,27 +276,32 @@ describe("WatchRulesBroker (Phase 3)", () => {
     expect((await outcomes).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
   });
 
-  test("a failed Decisions triage leaves one unread badge and one diagnostic", async () => {
-    // Unavailable or refused: kept for later, reported once.
-    const failed = { delivery: "badge" as const, unread: 1, errors: 1, requests: 1 };
-    expect(await triaged(() => Promise.resolve(new Response("", { status: 503 })), "a")).toEqual(
-      failed,
-    );
-    expect(await triaged(() => Promise.reject(new TypeError("connection refused")), "b")).toEqual(
-      failed,
-    );
-    // Unsure stays quiet, and a confident answer is used as given.
-    expect(await triaged(verdict("nudge", 0.4), "c")).toEqual({
-      delivery: "silent",
-      unread: 0,
-      errors: 0,
-      requests: 1,
+  const failed = { delivery: "badge" as const, unread: 1, errors: 1, requests: 1 };
+  const quiet = { delivery: "silent" as const, unread: 0, errors: 0, requests: 1 };
+  test.each([
+    ["HTTP 503", () => Promise.resolve(new Response("", { status: 503 })), failed],
+    ["a refused connection", () => Promise.reject(new TypeError("connection refused")), failed],
+    ["a timeout", () => Promise.reject(new DOMException("timed out", "TimeoutError")), failed],
+    ["a reply that is not JSON", () => Promise.resolve(new Response("not json")), failed],
+    ["an unsure answer", verdict("nudge", 0.4), quiet],
+    ["no answers", () => Promise.resolve(Response.json({})), quiet],
+    ["a choice it was not offered", verdict("bogus", 0.9), quiet],
+    ["a confident answer", verdict("silent", 0.9), quiet],
+  ] as const)("Decisions triage after %s is recorded as expected", async (_, respond, expected) => {
+    // A failed request keeps the event unread and is reported once; an answer is used as given.
+    expect(await triaged(respond)).toEqual(expected);
+  });
+
+  test("a known T3 kind is never sent to a failing Decisions API", async () => {
+    const refused = triaged(() => Promise.reject(new TypeError("connection refused")), {
+      source: "t3",
+      kind: "failed",
     });
-    expect(await triaged(verdict("silent", 0.9), "d")).toEqual({
-      delivery: "silent",
+    expect(await refused).toEqual({
+      delivery: "nudge",
       unread: 0,
       errors: 0,
-      requests: 1,
+      requests: 0,
     });
   });
 });
