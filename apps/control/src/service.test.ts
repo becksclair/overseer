@@ -1011,6 +1011,100 @@ describe("control service", () => {
     }
   });
 
+  test.each(["desktop", "android"] as const)(
+    "refuses a %s task with attachments on a Brain generation and admits its text alone",
+    async (owner) => {
+      const ledger = new Ledger(":memory:");
+      ledger.operatorDriver = "brain";
+      const deviceId = crypto.randomUUID();
+      enrollTestDevice(ledger, deviceId, "b".repeat(43), "Test phone");
+      const service = createControlService({
+        ledger,
+        authenticate: (request) =>
+          request.headers.get("authorization") === "Bearer phone"
+            ? { kind: "device", deviceId }
+            : request.headers.get("authorization") === "Bearer desktop",
+        // Started through the ledger, which pins the new generation to the Brain.
+        prepareSession: async () => ({ commit() {}, rollback() {} }),
+        decide: (input) => [
+          {
+            eventId: `accepted-${input.commandId}`,
+            source: "operator",
+            ingestionPolicy: "eligible",
+            type: "TaskAccepted",
+            taskId: input.taskId ?? input.commandId,
+            payload: { title: "Accepted" },
+          },
+        ],
+      });
+      const base = `127.0.0.1:${service.port}`;
+      const headers: Record<string, string> =
+        owner === "android"
+          ? { Authorization: "Bearer phone" }
+          : { Authorization: "Bearer desktop", "x-client-id": "brain-desktop" };
+      try {
+        const inbox = await SocketInbox.open(`ws://${base}/v1/control`, headers);
+        inbox.socket.send(
+          JSON.stringify({ type: "start", sessionId: "session-1", provider: "openai", owner }),
+        );
+        const session = await inbox.next("session");
+        await inbox.next("event");
+        expect(ledger.operatorGeneration("session-1")?.driver).toBe("brain");
+        const upload = await fetch(`http://${base}/v1/sessions/session-1/attachments`, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "x-connection-epoch": String(session.connectionEpoch),
+            "x-filename": "notes.txt",
+          },
+          body: "synthetic notes",
+        });
+        expect(upload.status).toBe(201);
+        const { attachment } = (await upload.json()) as { attachment: { id: string } };
+
+        const withFile = {
+          ...command(session.connectionEpoch, "with-file"),
+          source: owner,
+          payload: { instruction: "Summarize", attachmentIds: [attachment.id] },
+        };
+        inbox.socket.send(JSON.stringify(withFile));
+        // The very next frame is the refusal: nothing was accepted before it.
+        expect(await inbox.next()).toMatchObject({
+          type: "error",
+          commandId: "with-file",
+          error: {
+            message:
+              "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.",
+          },
+        });
+        expect(await inbox.hasQueued("event")).toBeFalse();
+        expect(ledger.attachmentRecord(attachment.id)?.boundCommandId).toBeUndefined();
+
+        // The client keeps the draft; sending just its text is admitted.
+        inbox.socket.send(
+          JSON.stringify({
+            ...command(session.connectionEpoch, "text-only"),
+            source: owner,
+            taskId: "task-2",
+            payload: { instruction: "Summarize" },
+          }),
+        );
+        expect((await inbox.next("event")).event.payload.submission).toEqual({
+          text: "Summarize",
+          attachments: [],
+        });
+        expect(await inbox.next("command")).toMatchObject({
+          commandId: "text-only",
+          duplicate: false,
+        });
+        inbox.socket.close();
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
+
   test.each(["android", "desktop"] as const)(
     "delivers MCP actions only to the current capable %s owner",
     async (owner) => {

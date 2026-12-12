@@ -839,6 +839,10 @@ function truncateUtf8(value: string, maximum: number): string {
 
 export class SessionAuthorizationError extends Error {}
 
+/** Shown to the client that sent it, which keeps the draft. */
+const BRAIN_ATTACHMENTS_REFUSED =
+  "Brain can't use attachments. Remove the files to send just the text, or use a T3 session.";
+
 /** Client commands the runtime hands to the operator under their own command ID. */
 const OPERATOR_BOUND_COMMANDS = new Set<CommandEnvelope["type"]>([
   "TaskSteer",
@@ -3818,6 +3822,15 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
+      // The Brain cannot read attachments yet. Refused before anything is bound or recorded, so
+      // the client keeps its draft rather than having the task fail after it was accepted.
+      if (
+        command.type === "TaskSteer" &&
+        command.payload.attachmentIds?.length &&
+        this.operatorGeneration(command.sessionId)?.driver === "brain"
+      )
+        throw new Error(BRAIN_ATTACHMENTS_REFUSED);
+
       const transcriptTail =
         frozenTail ??
         (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
