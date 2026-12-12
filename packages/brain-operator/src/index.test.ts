@@ -1417,6 +1417,11 @@ describe("brain tools", () => {
   test.each([
     ["google-calendar", { title: "Private event" }, "Private event"],
     ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
+    [
+      "coding-worker",
+      { status: "idle", latest: "Synthetic worker reply" },
+      "Synthetic worker reply",
+    ],
   ] as const)(
     "a %s read stays in chat but keeps later answers out of memory across restart",
     async (source, data, value) => {

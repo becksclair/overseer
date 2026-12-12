@@ -1490,6 +1490,7 @@ const PERSONAL_SOURCES = new Set([
   "google-calendar",
   "google-contacts",
   "google-drive",
+  "coding-worker",
 ]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 

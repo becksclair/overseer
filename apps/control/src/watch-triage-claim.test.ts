@@ -69,7 +69,7 @@ test("schema 50 upgrades in place and the first retry after process exit recover
   const ledger = new Ledger(path);
   cleanups.push(() => ledger.close());
   const store = new WatchRuleStore(ledger.database);
-  expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 51 });
+  expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
   expect(store.findRule(rule.id)).toEqual(rule);
   const claim = store.triageClaim(build.eventId);
   expect(claim?.digest).toHaveLength(64);

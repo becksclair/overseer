@@ -25,6 +25,8 @@ import {
   operatorSkillsDirectory,
   readT3Credential,
   t3AccessToken,
+  type CodingWorkerHost,
+  type CodingWorkerTarget,
   type T3ReadOnlyInspector,
 } from "@overseer/t3-operator";
 
@@ -264,6 +266,18 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
 
   async launchProblemReport(input: ProblemReportLaunch) {
     return (await this.connect()).launchProblemReport(input);
+  }
+
+  /** Connects on first use, so an offline T3 only makes the lane unsupported until it returns. */
+  codingWorkerHost(target: CodingWorkerTarget): CodingWorkerHost {
+    const host = async () => (await this.connect()).codingWorkerHost(target);
+    return {
+      binding: async () => (await host()).binding(),
+      launch: async (...args) => (await host()).launch(...args),
+      send: async (...args) => (await host()).send(...args),
+      read: async (...args) => (await host()).read(...args),
+      interrupt: async (...args) => (await host()).interrupt(...args),
+    };
   }
 
   readOnlyInspector(): T3ReadOnlyInspector {

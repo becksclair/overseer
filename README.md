@@ -949,6 +949,30 @@ relative paths. An incomplete result means a candidate could not be inspected
 or a result limit was reached. An empty result only covers the configured list.
 A subsequent exact read checks the selected note again.
 
+### Delegate coding to a restricted T3 worker
+
+Set `OVERSEER_CODING_PROJECT_ID` to a T3 project other than the operator's project. Also set
+`OVERSEER_CODING_INSTANCE_ID` and `OVERSEER_CODING_MODEL` to the provider instance and model
+that should run workers. The option is off by default. A partial setting is ignored and logged.
+
+Overseer offers `delegate_coding`, `coding_status`, `coding_steer` and `coding_cancel` only
+during an admitted typed request from the owning admin desktop session on the brain driver. It
+offers them only while T3 advertises its enforced coding worker policy for that instance. That
+policy allows reading and editing files in the project, with no shell, delegation, MCP connectors
+or extensions. Overseer checks T3's launch receipt against the configured project, model and
+policy before sending the task. A launch whose receipt or thread differs gets no task and is left
+untouched.
+
+A job belongs to the conversation and Reset generation that started it, and to the worker binding T3
+issued for it: this client's T3 worker namespace and the configured project, instance and model.
+After Reset the daemon stops the job and keeps retrying until T3 confirms. Until the job is
+confirmed stopped or handed to T3 Code, its conversation history cannot be deleted. An unconfirmed
+message is resent under the same request ID before the job accepts another. Overseer never resends
+or stops a job under a different binding, such as after a new T3 sign-in or a configuration change.
+Its status then asks you to resolve the job in T3 Code. Starting the daemon without the opt-in hands
+any unfinished job to T3 Code the same way. Worker replies reach the model as untrusted data and are
+kept out of Hindsight capture.
+
 ### Enable a portable MCP server
 
 Use the local operator command with the plugin and server names from `plugins list`.
