@@ -132,7 +132,11 @@ export function startCodexSseFixture() {
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
               if (sent === events.length) completed++;
               // Bounded, so a client that never disconnects still gets its whole answer.
-              if (hold && sent === 1) await Promise.race([disconnected.promise, Bun.sleep(10_000)]);
+              if (hold && sent === 1) {
+                const deadline = setTimeout(disconnected.resolve, 10_000);
+                await disconnected.promise;
+                clearTimeout(deadline);
+              }
               if (pace) await Bun.sleep(pace);
             }
             controller.close();
@@ -290,6 +294,18 @@ export function fakeCodexToken(signature = "fixture"): string {
 export const ROTATED_TOKEN = fakeCodexToken("rotated");
 export const ROTATED_REFRESH = "fixture-refresh-rotated";
 
+/** A synthetic grant for a temporary Overseer credential store. */
+export function fakeCodexCredentials(expired = false) {
+  return {
+    "openai-codex": {
+      type: "oauth",
+      access: fakeCodexToken(),
+      refresh: "fixture-refresh",
+      expires: Date.now() + (expired ? -60_000 : 3_600_000),
+    },
+  };
+}
+
 /**
  * A temp owner-only credential file, optionally holding a fake codex credential that is valid
  * for an hour, or already expired with `expired`.
@@ -299,16 +315,7 @@ export async function fixtureCredentials(
   { expired = false } = {},
 ): Promise<string> {
   const path = join(await freshTestDirectory("brain-operator-"), "credentials.json");
-  const credentials = withCredential
-    ? {
-        "openai-codex": {
-          type: "oauth",
-          access: fakeCodexToken(),
-          refresh: "fixture-refresh",
-          expires: Date.now() + (expired ? -60_000 : 3_600_000),
-        },
-      }
-    : {};
+  const credentials = withCredential ? fakeCodexCredentials(expired) : {};
   await writeFile(path, JSON.stringify(credentials), { mode: 0o600 });
   await chmod(path, 0o600);
   return path;

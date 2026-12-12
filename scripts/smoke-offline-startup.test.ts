@@ -102,6 +102,36 @@ test("a helper that cannot start fails the check and leaves no temporary directo
   expect(await readdir(temporary)).toEqual([]);
 }, 60_000);
 
+test("a helper that starts and resumes but cannot recall memory fails the offline check", async () => {
+  const home = await root();
+  const temporary = await mkdtemp(join(home, "tmp-"));
+  const daemon = join(import.meta.dir, "../apps/control/src/main.ts");
+  const smoke = join(import.meta.dir, "smoke-offline-startup.ts");
+  // Run the real daemon without its MCP URL. It can still serve the default session.
+  const command = [
+    process.execPath,
+    "--no-env-file",
+    "-e",
+    `delete process.env.OVERSEER_HINDSIGHT_MCP_URL;
+     const { main } = await import(${JSON.stringify(daemon)});
+     await main();`,
+  ];
+  const checked = Bun.spawnSync(
+    [
+      process.execPath,
+      "--no-env-file",
+      "-e",
+      `const { smoke } = await import(${JSON.stringify(smoke)});
+       await smoke("helper", ${JSON.stringify(command)});`,
+    ],
+    { env: { PATH: process.env.PATH, HOME: home, TMPDIR: temporary }, timeout: 30_000 },
+  );
+  expect(checked.stdout.toString()).toContain("voice session started and resumed");
+  expect(checked.exitCode).not.toBe(0);
+  expect(checked.stderr.toString()).toContain("The Brain did not offer memory_recall");
+  expect(await readdir(temporary)).toEqual([]);
+}, 45_000);
+
 test("the build checks the helper extracted from its ZIP, and removes a ZIP that fails", async () => {
   const directory = await root();
   const archive = join(directory, "Overseer-1.0.0-mac-arm64.zip");
