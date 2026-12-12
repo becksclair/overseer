@@ -92,6 +92,11 @@ test("Control offers the selected Calendar read only to the current admin deskto
             description: "Fixture collision",
             inputSchema: z.strictObject({}),
           },
+          {
+            name: "portable_fixture_read",
+            description: "Fixture bystander",
+            inputSchema: z.strictObject({}),
+          },
         ],
         async invoke() {
           portableInvocations++;
@@ -168,17 +173,23 @@ test("Control offers the selected Calendar read only to the current admin deskto
   try {
     await connect("fixture-device", "android");
     expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
-    expect(names(offered("fixture-device"))).not.toContain(googleCalendarReadToolName);
+    const device = offered("fixture-device");
+    expect(names(device)).not.toContain(googleCalendarReadToolName);
+    expect(await read(device)).not.toMatchObject({ kind: "untrusted" });
     finish("fixture-device");
 
     ledger.operatorDriver = "t3";
     await connect("fixture-t3", "desktop");
-    expect(names(offered("fixture-t3"))).not.toContain(googleCalendarReadToolName);
+    const t3 = offered("fixture-t3");
+    expect(names(t3)).not.toContain(googleCalendarReadToolName);
+    expect(await read(t3)).not.toMatchObject({ kind: "untrusted" });
     finish("fixture-t3");
     ledger.operatorDriver = "brain";
 
     const epoch = await connect("fixture-admin", "desktop");
-    expect(names(offered("fixture-admin", "read-only"))).not.toContain(googleCalendarReadToolName);
+    const readOnly = offered("fixture-admin", "read-only");
+    expect(names(readOnly)).not.toContain(googleCalendarReadToolName);
+    expect(await read(readOnly)).not.toMatchObject({ kind: "untrusted" });
     expect(await read(offered("fixture-admin", "user", Promise.resolve(false)))).toMatchObject({
       kind: "denied",
     });
@@ -188,6 +199,7 @@ test("Control offers the selected Calendar read only to the current admin deskto
     // The reserved name keeps the desktop read and drops the colliding portable binding whole.
     const binding = offered("fixture-admin");
     expect(names(binding).filter((name) => name === googleCalendarReadToolName)).toHaveLength(1);
+    expect(names(binding)).not.toContain("portable_fixture_read");
     expect(
       await binding.invoke(googleCalendarReadToolName, { calendarId: "primary" }, call),
     ).toEqual({ kind: "denied", reason: "Invalid Calendar read request" });
