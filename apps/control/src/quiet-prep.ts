@@ -2,10 +2,12 @@ import type {
   OperatorContract,
   OperatorModelSelection,
   OperatorEvent,
+  OperatorResult,
   OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import {
   claimableInvocation,
+  FAILOVER_REASONS,
   type QuietPrepClaims,
   type QuietPrepInvocation,
   type QuietPrepRefusal,
@@ -194,17 +196,18 @@ export type QuietPrepFallback = {
   claims: QuietPrepClaims;
   /** The emission this child answers; without a stable key the child holds instead. */
   invocation: QuietPrepInvocation | undefined;
-  /** The primary refusals that move the child to the fallback (`failoverReasons`). */
-  failoverOn: ReadonlySet<OperatorUnavailableReason>;
   /** Whether a process setting could change either provider's request; then neither runs. */
   policyBlocked: () => boolean;
 };
 
 type Attempt =
-  | { refused: OperatorUnavailableReason }
+  | { refused: OperatorUnavailableReason; policy: boolean }
   | { refused?: undefined; completed: boolean; brief?: string };
 
 const NOT_COMPLETED = { completed: false } as const;
+
+/** How often a child waiting to be admitted checks that its call is still current. */
+const ADMISSION_WATCH_MS = 10;
 
 /**
  * Runs one child for one `prepare_context`. The signal ends it at any point: the thread is
@@ -222,7 +225,7 @@ export async function runQuietPrepChild(options: {
   adaptive?: QuietPrepAdaptive;
   /** With it, a pre-send refusal from the primary moves the child to this provider, once. */
   fallback?: QuietPrepFallback;
-}): Promise<{ completed: boolean; brief?: string }> {
+}): Promise<{ completed: boolean; brief?: string; duplicate?: true }> {
   const { brain, signal, adaptive, fallback } = options;
   const excerpt = boundedExcerpt(options.conversation);
   if (!excerpt || signal.aborted) return NOT_COMPLETED;
@@ -260,7 +263,7 @@ async function runWithFallback(
   options: Parameters<typeof runQuietPrepChild>[0],
   fallback: QuietPrepFallback,
   excerpt: string,
-): Promise<{ completed: boolean; brief?: string }> {
+): Promise<{ completed: boolean; brief?: string; duplicate?: true }> {
   const { signal, current } = options;
   const { claims, invocation } = fallback;
   // Without a stable key a redelivery could not be recognised, so nothing runs.
@@ -274,12 +277,15 @@ async function runWithFallback(
     return NOT_COMPLETED;
   }
   // Any earlier claim, whatever became of it, means this emission already had its one run.
-  if (!claimId) return NOT_COMPLETED;
+  if (!claimId) return { completed: false, duplicate: true };
   const id = claimId;
   const accepted = () => record(() => claims.settle(id, "accepted"));
   const attempt = async (route: QuietPrepBrain, model: OperatorModelSelection) => {
     try {
-      return await attemptChild(route, model, excerpt, options, accepted);
+      return await attemptChild(route, model, excerpt, options, {
+        accepted,
+        policyBlocked: fallback.policyBlocked,
+      });
     } catch (error) {
       record(() => claims.settle(id, "failed"));
       throw error;
@@ -295,10 +301,10 @@ async function runWithFallback(
     record(() => claims.settle(id, outcomeOf(primary)));
     return primary;
   }
-  // Read once at the refusal: a setting seen here keeps the refusal a policy one even if it is
-  // gone a moment later, so it can never become a credential retry on the other provider.
-  if (fallback.policyBlocked()) return refuse("policy");
-  if (!fallback.failoverOn.has(primary.refused)) return refuse(primary.refused);
+  // Read as the refusal arrived, before any cleanup: a setting seen then keeps the refusal a
+  // policy one even if it is gone a moment later, so it never becomes a retry elsewhere.
+  if (primary.policy || fallback.policyBlocked()) return refuse("policy");
+  if (!FAILOVER_REASONS.has(primary.refused)) return refuse(primary.refused);
   if (signal.aborted || !current()) return refuse(primary.refused);
   // The route change is recorded before the fallback is sent anything; a failed record holds.
   let rerouted = false;
@@ -321,7 +327,7 @@ async function attemptChild(
   model: OperatorModelSelection,
   excerpt: string,
   options: Parameters<typeof runQuietPrepChild>[0],
-  onAccepted?: () => void,
+  hooks: { accepted?: () => void; policyBlocked?: () => boolean } = {},
 ): Promise<Attempt> {
   const { signal } = options;
   const childId = crypto.randomUUID();
@@ -341,21 +347,31 @@ async function attemptChild(
     // sent, with nothing awaited in between.
     if (signal.aborted || !options.current()) return NOT_COMPLETED;
     const nonce = crypto.randomUUID().replaceAll("-", "");
-    const sent = await operator.dispatch({
-      kind: "prompt",
-      text: quietPrepChildPrompt(excerpt, nonce),
-      commandId: childId,
-      ingestionPolicy: "exclude",
-    });
+    // Admission can wait on a credential refresh while the owner changes without ending the
+    // lane; the thread is closed then, which refuses the prompt once the check returns.
+    const watch = setInterval(() => {
+      if (!options.current()) close();
+    }, ADMISSION_WATCH_MS);
+    let sent: OperatorResult;
+    try {
+      sent = await operator.dispatch({
+        kind: "prompt",
+        text: quietPrepChildPrompt(excerpt, nonce),
+        commandId: childId,
+        ingestionPolicy: "exclude",
+      });
+    } finally {
+      clearInterval(watch);
+    }
     if (sent.kind !== "accepted") {
       // Only an admission refusal for a credential, on a lane that is still this call's, can
       // move the child; a closed thread, an ended lane or any other rejection cannot.
       const live = !signal.aborted && options.current();
       return sent.kind === "rejected" && sent.unavailable && live
-        ? { refused: sent.unavailable }
+        ? { refused: sent.unavailable, policy: hooks.policyBlocked?.() ?? false }
         : NOT_COMPLETED;
     }
-    onAccepted?.();
+    hooks.accepted?.();
     let reply: string | undefined;
     let outcome: OperatorEvent["kind"] | undefined;
     for await (const event of events) {

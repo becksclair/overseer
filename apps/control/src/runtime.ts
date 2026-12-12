@@ -3886,7 +3886,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     child?: (
       signal: AbortSignal,
       current: () => boolean,
-    ) => Promise<{ completed: boolean; brief?: string }>,
+    ) => Promise<{ completed: boolean; brief?: string; duplicate?: true }>,
   ): Promise<{ completed: boolean; brief?: string }> => {
     // T3 look-ups wait for T3 Code: while it is down they neither connect nor report errors. A
     // child depends only on the brain, whose pre-turn check refuses it without a credential.
@@ -3952,6 +3952,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       if (child) {
         const result = await child(abort.signal, current);
+        // A delivered-again request ran nowhere, so it does not use up one of the call's checks.
+        if (result.duplicate && kind === "context") lane.count -= 1;
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
         return result;

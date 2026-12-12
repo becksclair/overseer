@@ -51,11 +51,7 @@ import {
   QUIET_PREP_SYSTEM_PROMPT,
   type QuietPrepPicker,
 } from "./quiet-prep.ts";
-import {
-  failoverReasons,
-  type QuietPrepClaims,
-  QuietPrepFailovers,
-} from "./quiet-prep-failover.ts";
+import { type QuietPrepClaims, QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { parseSubagentsConfig, quietPrepCandidates } from "./subagents-config.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -12892,7 +12888,6 @@ async function quietPrepCall(
               settle: (...args) => claims().settle(...args),
               refused: (...args) => claims().refused(...args),
             } satisfies QuietPrepClaims,
-            failoverOn: failoverReasons(BRAIN_PROVIDER),
             policyBlocked: () => false,
           },
         }
@@ -13246,6 +13241,48 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
+  test("an owner change while the child waits on a credential refresh sends nothing", async () => {
+    const call = await quietPrepCall({ expiring: true });
+    const refreshing = Promise.withResolvers<void>();
+    const refreshed = Promise.withResolvers<void>();
+    const realFetch = globalThis.fetch;
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.endsWith("/oauth/token")) return realFetch(input, init);
+      refreshing.resolve();
+      await refreshed.promise;
+      return Response.json({
+        access_token: fakeCodexToken("rotated"),
+        refresh_token: "fixture-refresh-2",
+        expires_in: 3600,
+      });
+    }) as typeof fetch);
+    try {
+      await call.prepare();
+      await refreshing.promise;
+      // Handed away and back on the same connection: the lane goes on, under a new owner.
+      for (const [eventId, owner] of [
+        ["handoff-during-refresh", "operator"],
+        ["handback-during-refresh", "desktop"],
+      ] as const)
+        call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
+          eventId,
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "SessionOwnerChanged",
+          payload: { owner },
+        });
+      await Bun.sleep(50);
+      refreshed.resolve();
+      await Bun.sleep(200);
+      expect(call.fixture.requests).toEqual([]);
+      expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      await call.close();
+    }
+  });
+
   test.each([
     ["without a brain credential", { withCredential: false }],
     ["with background checks off", { backgroundChecksEnabled: false }],
@@ -13449,6 +13486,26 @@ describe("a quietPrep child with a static fallback", () => {
           outcome: "completed",
         },
       ]);
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("delivered-again requests do not use up the call's five checks", async () => {
+    const call = await quietPrepCall({ fallback: true, withCredential: false });
+    call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    try {
+      await call.prepare(CONVERSATION, "overseer_emission-1");
+      await until(() => call.messages.requests.length === 1);
+      for (let i = 0; i < 5; i++) {
+        await call.prepare(CONVERSATION, "overseer_emission-1");
+        await Bun.sleep(30);
+      }
+      await call.prepare(
+        `${CONVERSATION}\nHer: And the frame for the ticket.`,
+        "overseer_emission-2",
+      );
+      await until(() => call.messages.requests.length === 2);
     } finally {
       await call.close();
     }

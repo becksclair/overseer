@@ -23,7 +23,7 @@ import { configureObsidianRead } from "./obsidian-read.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
-import { failoverReasons, QuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
@@ -313,6 +313,9 @@ async function startDaemon(
       quietPrepBrain = await quietPrepBrainFor(model.instanceId, "quietPrep sends");
       if (fallback) {
         const providers = [model.instanceId, fallback.model.instanceId];
+        // Both recipients are disclosed; the brain alone is otherwise not announced.
+        if (model.instanceId === BRAIN_PROVIDER)
+          console.log("quietPrep sends conversation excerpts to the brain");
         if (fallback.model.instanceId === BRAIN_PROVIDER)
           console.log(
             "When its first provider refuses before sending, quietPrep sends conversation excerpts to the brain",
@@ -325,7 +328,6 @@ async function startDaemon(
           model: fallback.model,
           primaryProvider: model.instanceId,
           claims: new QuietPrepFailovers(ledger.database),
-          failoverOn: failoverReasons(model.instanceId),
           // Read at each decision: a setting either API-key route would honour stops both.
           policyBlocked: () =>
             providers.some(

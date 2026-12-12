@@ -13,7 +13,7 @@ import type {
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import {
-  failoverReasons,
+  FAILOVER_REASONS,
   migrateQuietPrepFailovers,
   purgeQuietPrepFailovers,
   type QuietPrepClaims,
@@ -160,15 +160,12 @@ describe("quietPrep failover receipts", () => {
     }
   });
 
-  test("an API-key primary's credential-invalid is a policy question, not a reason to fail over", () => {
-    expect([...failoverReasons("openai-codex")].toSorted()).toEqual([
+  test("credential-invalid is never a reason to fail over: it also means a failed store or a blocked setting", () => {
+    expect([...FAILOVER_REASONS].toSorted()).toEqual([
       "credential-expired",
-      "credential-invalid",
       "credential-missing",
       "unreachable",
     ]);
-    for (const provider of ["anthropic", "ollama-cloud"])
-      expect(failoverReasons(provider).has("credential-invalid")).toBeFalse();
   });
 });
 
@@ -178,7 +175,10 @@ type Script =
   | { accepted: OperatorEvent["kind"] };
 
 /** A provider that answers each child's prompt from its script and counts what was sent. */
-function scripted(script: Script, hooks: { create?: () => void; dispatch?: () => void } = {}) {
+function scripted(
+  script: Script,
+  hooks: { create?: () => void; dispatch?: () => void; discard?: () => void } = {},
+) {
   const sent: string[] = [];
   const created: string[] = [];
   const brain: QuietPrepBrain = {
@@ -205,7 +205,7 @@ function scripted(script: Script, hooks: { create?: () => void; dispatch?: () =>
         },
       } as unknown as OperatorContract;
     },
-    discard: async () => {},
+    discard: async () => hooks.discard?.(),
     probe: async () => {},
   };
   return { brain, sent, created };
@@ -227,7 +227,6 @@ function run(
       model: ANTHROPIC,
       primaryProvider: "openai-codex",
       invocation: invocation(),
-      failoverOn: failoverReasons("openai-codex"),
       policyBlocked: () => false,
       ...fallback,
     },
@@ -235,12 +234,7 @@ function run(
 }
 
 describe("quietPrep static fallback", () => {
-  test.each<OperatorUnavailableReason>([
-    "credential-missing",
-    "credential-expired",
-    "credential-invalid",
-    "unreachable",
-  ])(
+  test.each<OperatorUnavailableReason>(["credential-missing", "credential-expired", "unreachable"])(
     "a primary refused as %s before sending moves the child to the fallback once",
     async (reason) => {
       const { claims, rows } = store();
@@ -259,6 +253,7 @@ describe("quietPrep static fallback", () => {
       // The same emission again, redelivered: claimed already, so neither provider is tried.
       expect(await run(primary.brain, { brain: backup.brain, claims })).toEqual({
         completed: false,
+        duplicate: true,
       });
       expect([primary.created.length, backup.created.length, backup.sent.length]).toEqual([
         1, 1, 1,
@@ -279,18 +274,20 @@ describe("quietPrep static fallback", () => {
     expect(rows()).toMatchObject([{ route: "primary", outcome }]);
   });
 
-  test("an API-key primary's credential-invalid is recorded and held, not failed over", async () => {
-    const { claims, rows } = store();
-    const backup = scripted({ accepted: "completed" });
-    await run(scripted({ unavailable: "credential-invalid" }).brain, {
-      brain: backup.brain,
-      claims,
-      primaryProvider: "anthropic",
-      failoverOn: failoverReasons("anthropic"),
-    });
-    expect(backup.created).toEqual([]);
-    expect(rows()).toMatchObject([{ primary_reason: "credential-invalid", outcome: "refused" }]);
-  });
+  test.each(["openai-codex", "anthropic"])(
+    "credential-invalid from %s, such as a credential store that failed to write, is recorded and held",
+    async (provider) => {
+      const { claims, rows } = store();
+      const backup = scripted({ accepted: "completed" });
+      await run(scripted({ unavailable: "credential-invalid" }).brain, {
+        brain: backup.brain,
+        claims,
+        primaryProvider: provider,
+      });
+      expect(backup.created).toEqual([]);
+      expect(rows()).toMatchObject([{ primary_reason: "credential-invalid", outcome: "refused" }]);
+    },
+  );
 
   test("a process setting stops both providers: before any claim, or at the refusal even if it clears", async () => {
     const before = store();
@@ -317,6 +314,21 @@ describe("quietPrep static fallback", () => {
     expect(at.rows()).toMatchObject([
       { route: "primary", primary_reason: "policy", outcome: "refused" },
     ]);
+
+    // Set as the refusal arrives and cleared while the primary's thread is discarded: still policy.
+    const during = store();
+    let ambient = false;
+    const flickering = scripted(
+      { unavailable: "credential-missing" },
+      { dispatch: () => (ambient = true), discard: () => (ambient = false) },
+    );
+    await run(flickering.brain, {
+      brain: backup.brain,
+      claims: during.claims,
+      policyBlocked: () => ambient,
+    });
+    expect(backup.created).toEqual([]);
+    expect(during.rows()).toMatchObject([{ primary_reason: "policy", outcome: "refused" }]);
   });
 
   test("the fallback's own refusal ends the child: no second hop, no retry", async () => {
@@ -443,12 +455,11 @@ describe("quietPrep fallback over loopback", () => {
           primaryProvider: "openai-codex",
           claims,
           invocation: invocation(),
-          failoverOn: failoverReasons("openai-codex"),
           policyBlocked: () => false,
         },
       });
     expect(await once()).toEqual({ completed: true, brief: BRIEF });
-    expect(await once()).toEqual({ completed: false });
+    expect(await once()).toEqual({ completed: false, duplicate: true });
     expect([primary.fixture.requests.length, backup.fixture.requests.length]).toEqual([0, 1]);
     expect(rows()).toMatchObject([
       { route: "fallback", primary_reason: "credential-missing", outcome: "completed" },
