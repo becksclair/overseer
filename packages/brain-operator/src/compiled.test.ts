@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -292,6 +292,112 @@ test(
       fixture.stop();
       await rm(dirname(credentials), { recursive: true, force: true });
     }
+  },
+  { timeout: 60_000 },
+);
+
+test(
+  "the compiled brain sign-in runs Pi's device-code flow, and sends nothing until consent",
+  async () => {
+    const binary = join(work, "sign-in-smoke");
+    const compiled = Bun.spawnSync([
+      process.execPath,
+      ...COMPILE_FLAGS,
+      "--outfile",
+      binary,
+      join(import.meta.dir, "testing/sign-in-compiled-smoke.ts"),
+    ]);
+    expect(compiled.stderr.toString()).not.toContain("error:");
+    expect(compiled.exitCode).toBe(0);
+
+    const home = join(work, "home");
+    const codex = join(home, ".codex");
+    await mkdir(codex, { recursive: true, mode: 0o700 });
+    await chmod(home, 0o700);
+    // A Codex CLI sign-in stands beside it and must be left exactly as it was.
+    const codexAuth = join(codex, "auth.json");
+    await writeFile(codexAuth, '{"sentinel":true}', { mode: 0o600 });
+    const destination = join(home, ".overseer", "brain-credentials.json");
+    const runBinary = async (env: Record<string, string>) => {
+      const child = Bun.spawn([binary], {
+        cwd: work,
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: home,
+          SIGN_IN_DESTINATION: destination,
+          SIGN_IN_CODEX: codex,
+          ...env,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      const [stdout, stderr, status] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      clearTimeout(killer);
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+      return JSON.parse(
+        stdout
+          .split("\n")
+          .find((l) => l.startsWith("RESULT "))!
+          .slice(7),
+      );
+    };
+
+    // Declined: no request at all, and no file.
+    expect(await runBinary({ SIGN_IN_ANSWER: "n" })).toMatchObject({
+      result: { status: "declined" },
+      requests: [],
+      outbound: [],
+    });
+    expect(await Bun.file(destination).exists()).toBe(false);
+
+    // Cancelled while approval is pending: no file.
+    expect(await runBinary({ SIGN_IN_ANSWER: "y", SIGN_IN_PENDING: "1" })).toMatchObject({
+      result: { status: "failed", error: "Sign-in cancelled" },
+      requests: ["/api/accounts/deviceauth/usercode", "/api/accounts/deviceauth/token"],
+      outbound: [],
+    });
+    expect(await Bun.file(destination).exists()).toBe(false);
+
+    // Approved: the device code is shown, the code is exchanged, and only the credential is stored.
+    const signedIn = await runBinary({ SIGN_IN_ANSWER: "y" });
+    expect(signedIn).toMatchObject({
+      result: { status: "signed-in", destination },
+      requests: [
+        "/api/accounts/deviceauth/usercode",
+        "/api/accounts/deviceauth/token",
+        "/oauth/token",
+      ],
+      outbound: [],
+      codes: [{ verificationUri: "https://auth.openai.com/codex/device", userCode: "WXYZ-1234" }],
+      exchanged: {
+        grant_type: "authorization_code",
+        code: "code-synthetic",
+        code_verifier: "verifier-synthetic",
+        redirect_uri: "https://auth.openai.com/deviceauth/callback",
+      },
+    });
+    const stored = JSON.parse(await readFile(destination, "utf8"));
+    expect(Object.keys(stored)).toEqual(["openai-codex"]);
+    expect(stored["openai-codex"]).toMatchObject({
+      type: "oauth",
+      refresh: "refresh-synthetic",
+      accountId: "acct-synthetic",
+    });
+    expect((await stat(destination)).mode & 0o777).toBe(0o600);
+
+    // A second run refuses the existing file before asking, and changes nothing.
+    expect(await runBinary({ SIGN_IN_ANSWER: "y" })).toMatchObject({
+      result: { status: "failed", error: `${destination} already exists; choose a new file` },
+      requests: [],
+    });
+    expect(JSON.parse(await readFile(destination, "utf8"))).toEqual(stored);
+    expect(await readFile(codexAuth, "utf8")).toBe('{"sentinel":true}');
   },
   { timeout: 60_000 },
 );

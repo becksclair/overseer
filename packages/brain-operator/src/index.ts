@@ -63,6 +63,13 @@ export {
   ollamaCloudCatalog,
 } from "./ollama-cloud.ts";
 export { ANTHROPIC_PROVIDER, anthropicAmbientSettings, anthropicCatalog } from "./anthropic.ts";
+export {
+  BrainSignInError,
+  brainSignInDisclosure,
+  type BrainSignInOptions,
+  type BrainSignInResult,
+  signInToBrain,
+} from "./sign-in.ts";
 
 /** The provider instance id a model selection must name. */
 export const BRAIN_PROVIDER = "openai-codex";

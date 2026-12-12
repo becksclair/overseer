@@ -78,6 +78,20 @@ function bearerMatches(request: Request, expected: string): boolean {
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
 }
 
+/** Applies `~/.overseer/daemon.env` under any variable the environment already sets. */
+async function loadDaemonEnv(): Promise<void> {
+  try {
+    const values = parseEnv(await readFile(join(homedir(), ".overseer", "daemon.env"), "utf8"));
+    for (const [name, value] of Object.entries(values)) {
+      // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
+      if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
+        process.env[name] = value;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 export async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--version") {
@@ -126,6 +140,12 @@ export async function main(): Promise<void> {
     console.log(JSON.stringify(await discoverPortablePlugins(roots), null, 2));
     return;
   }
+  if (args.length === 1 && args[0] === "--brain-sign-in") {
+    // Before the daemon's signal handlers, so Ctrl-C cancels the sign-in and its cleanup runs.
+    await loadDaemonEnv();
+    await import("./brain-sign-in.ts");
+    return;
+  }
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
@@ -149,18 +169,7 @@ export async function main(): Promise<void> {
     process.stdin.once("error", stop);
     process.stdin.resume();
   }
-  if (desktopOwned || signIn) {
-    try {
-      const values = parseEnv(await readFile(join(homedir(), ".overseer", "daemon.env"), "utf8"));
-      for (const [name, value] of Object.entries(values)) {
-        // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
-        if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
-          process.env[name] = value;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
+  if (desktopOwned || signIn) await loadDaemonEnv();
   if (signIn) {
     await import("./t3-sign-in.ts");
     return;
