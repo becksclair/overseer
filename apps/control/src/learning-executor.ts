@@ -7,7 +7,7 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import learningSkill from "../../../packages/t3-operator/skills/kate-learn/SKILL.md" with { type: "text" };
-import type { learningRoutineTools } from "./learning/routine-tools.ts";
+import { LEARNING_RECORD_LIMIT, type learningRoutineTools } from "./learning/routine-tools.ts";
 import {
   RoutineNotStartedError,
   type RoutineClaim,
@@ -48,7 +48,11 @@ type Tools = ReturnType<typeof learningRoutineTools>;
 export type LearningExecutorOptions = {
   /** Opens a fresh brain thread for one run, recorded in the routine transcript. */
   brain: {
-    createRoutine(runId: string, model: OperatorModelSelection): Promise<OperatorContract>;
+    createRoutine(
+      runId: string,
+      model: OperatorModelSelection,
+      maxToolCalls: number,
+    ): Promise<OperatorContract>;
     discard(operator: OperatorContract): Promise<void>;
   };
   model: OperatorModelSelection;
@@ -78,11 +82,14 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
 
   async function start(claim: RoutineClaim, run: RoutineStart) {
     const { runId } = claim;
+    const limit = limitOf(claim.action) ?? LEARNING_RECORD_LIMIT;
     const ref = routineThreadId(runId);
     live.add(runId);
     let operator: OperatorContract;
     try {
-      operator = await brain.createRoutine(runId, model);
+      // Next, list, read, write, verify per record. Allow an exhaustion probe, a
+      // conflict reread and retry, and one spare call across the whole review.
+      operator = await brain.createRoutine(runId, model, 5 * limit + 4);
     } catch (error) {
       live.delete(runId);
       throw new RoutineNotStartedError(describe(error));
@@ -91,7 +98,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     const binding = tools.bind({
       runId,
       isCurrent: () => !ended && !!recordedRunning.get(runId, ref),
-      limit: limitOf(claim.action),
+      limit,
     });
     // No tool acts until the runner has durably recorded this run as running under its ref.
     const admitted: OperatorToolBinding = {

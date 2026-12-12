@@ -142,6 +142,23 @@ step uses the control token (administrator only). The routes are under `/v1/rout
 4. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
    its next future slot. Slots that passed while it was paused are never run.
 
+For a daemon review of up to `N` records (`limit` from 1 to 12, default 12), the brain can
+attempt `5N + 4` tool calls. That allows a lookup, skill list, read, write and verification
+per record, plus four calls across the run for checking exhaustion and handling conflicts.
+Every attempt counts, including invalid or denied calls. If a batch exceeds the remaining
+allowance, none of its tools run.
+
+The review gets one more model request than tool attempts allowed, so it can report the result.
+It shares 16,000 tokens per allowed request across the run. At the default limit that means
+64 tool attempts, 65 requests and 1,040,000 reported tokens. Repeated and cached input count
+on each request. Output includes reasoning. Usage arrives after a response, so the last request
+can exceed the allowance. This limit cannot guarantee a billing ceiling.
+
+Missing or unusable usage, truncated responses and exhausted budgets stop the review before
+further tools or requests. A final report can use exactly the remaining tokens. The daemon
+records a failure if the review cannot finish, keeps acknowledged writes and never replays
+that run. A later occurrence can pick up records still awaiting review.
+
 To hand the review back to T3, call `POST /v1/routines/learning/pause {revision}`. This is
 refused while a run is still open. Re-enable the T3 task only after the pause succeeds.
 

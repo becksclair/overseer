@@ -10,6 +10,7 @@ import { readSkill, sha256 } from "./learning/skill.ts";
 import { learnedSkill } from "./learning/test-fixture.ts";
 import {
   learningParts,
+  reviewProvider,
   scheduleLearning,
   seedEvidence,
   type LearningPaths,
@@ -31,10 +32,14 @@ afterEach(async () => {
 const NEXT = "call:learning_next_evidence {}";
 
 async function harness() {
-  const directory = mkdtempSync(join(tmpdir(), "overseer-learning-run-"));
-  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const fixture = startCodexSseFixture();
   cleanups.push(() => fixture.stop());
+  return { ...(await scheduledReview(fixture.baseUrl, 12)), fixture };
+}
+
+async function scheduledReview(baseUrl: string, limit: number) {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-learning-run-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const workspace = join(directory, "project");
   mkdirSync(join(workspace, ".agents", "skills"), { recursive: true });
   const paths: LearningPaths = {
@@ -42,12 +47,12 @@ async function harness() {
     state: join(directory, "learning", "reviewed.sqlite"),
     workspace,
     credentials: await fixtureCredentials(),
-    baseUrl: fixture.baseUrl,
+    baseUrl,
   };
   const ledger = new Ledger(paths.ledger);
   cleanups.push(() => ledger.close());
   const sourceRef = seedEvidence(ledger);
-  const runId = scheduleLearning(ledger);
+  const runId = scheduleLearning(ledger, limit);
   const execution = () =>
     ledger.database
       .query<{ state: string; ref: string | null; error: string | null }, []>(
@@ -58,7 +63,7 @@ async function harness() {
     ledger.database
       .query<{ by: string | null }, []>("SELECT paused_by_run AS by FROM routines")
       .get()!.by;
-  return { directory, fixture, paths, ledger, sourceRef, runId, execution, pausedBy };
+  return { directory, paths, ledger, sourceRef, runId, execution, pausedBy };
 }
 
 type Harness = Awaited<ReturnType<typeof harness>>;
@@ -125,7 +130,7 @@ const reviewed = (paths: LearningPaths) => {
 
 /** A separate daemon process; each stdout line is one JSON report. */
 function daemon(
-  h: Harness,
+  h: Pick<Harness, "paths">,
   mode: "run" | "recover" | "reconcile",
   env: Record<string, string> = {},
 ) {
@@ -160,6 +165,183 @@ function daemon(
     },
   };
 }
+
+async function scriptedReview(turns: Parameters<typeof reviewProvider>[0]) {
+  const provider = reviewProvider(turns);
+  cleanups.push(provider.stop);
+  const h = await scheduledReview(provider.baseUrl, 1);
+  return { h, requests: provider.requests };
+}
+
+async function review(turns: Parameters<typeof reviewProvider>[0]) {
+  const { h, requests } = await scriptedReview(turns);
+  const { manager, executor } = learningParts(h.ledger, h.paths, currentOwner());
+  cleanups.push(() => manager.close());
+  const runner = h.ledger.reminders.routineRunner({ learning: executor });
+  cleanups.push(() => runner.stop());
+  runner.drain();
+  await until(() => ["completed", "failed"].includes(h.execution().state));
+  const records = h.ledger.routineTranscripts.records(h.runId);
+  const results = records.filter(
+    (r) => r.kind === "message" && JSON.parse(r.payload).message.role === "toolResult",
+  );
+  return { h, requests, receipt: brainRunReceipt(records), results };
+}
+
+describe("scheduled review budgets", () => {
+  const list = { name: "learning_list_skills" };
+  const next = { name: "learning_next_evidence" };
+  const write = {
+    name: "learning_write_skill",
+    args: {
+      name: "retry-playback",
+      expected: "absent",
+      content: learnedSkill("Reselect the speaker."),
+    },
+  };
+  const final = { text: "Review complete" };
+
+  test("repeated lists stop at the crossing response, before another tool or request", async () => {
+    const turn = {
+      calls: [list],
+      usage: { input_tokens: 25_000, output_tokens: 500, total_tokens: 25_500 },
+    };
+    const { h, requests, receipt, results } = await review([
+      ...Array.from({ length: 16 }, () => turn),
+      final,
+    ]);
+    expect(requests).toHaveLength(7);
+    expect(requests[0]!.model).toBe("gpt-6.1-terra");
+    expect(requests.map((r) => r.max_output_tokens)).toEqual([
+      128000, 128000, 109000, 83500, 58000, 32500, 7000,
+    ]);
+    expect(results).toHaveLength(6);
+    expect(receipt.terminal).toEqual({ kind: "failed", message: "Routine token budget exhausted" });
+    expect(h.execution()).toMatchObject({ state: "failed", error: receipt.terminal!.message });
+  });
+
+  test("invalid, unknown and denied attempts count before a mixed batch can publish its first write", async () => {
+    const { h, requests, receipt, results } = await review([
+      {
+        calls: [
+          { name: "unknown" },
+          { name: "learning_read_skill" },
+          write,
+          list,
+          list,
+          list,
+          list,
+        ],
+      },
+      { calls: [next], text: "Working" },
+      { calls: [write, list] },
+      final,
+    ]);
+    expect(requests).toHaveLength(3);
+    expect(results).toHaveLength(8);
+    expect(receipt.terminal).toEqual({ kind: "failed", message: "Routine tool budget exhausted" });
+    expect(reviewed(h.paths)).toEqual({ reviewed: [], intents: [] });
+    expect((await readSkill(h.paths.workspace, write.args.name)).sha256).toBeNull();
+  });
+
+  test("the ninth call can verify a write and the tenth request can finish exactly at the token limit", async () => {
+    const { h, requests, receipt, results } = await review([
+      { calls: [next] },
+      ...Array.from({ length: 6 }, () => ({ calls: [list] })),
+      { calls: [write] },
+      { calls: [{ name: "learning_read_skill", args: { name: write.args.name } }] },
+      {
+        ...final,
+        usage: {
+          input_tokens: 159_765,
+          input_tokens_details: { cached_tokens: 150_000, cache_write_tokens: 9_765 },
+          output_tokens: 100,
+          output_tokens_details: { reasoning_tokens: 95 },
+        },
+      },
+    ]);
+    expect(requests).toHaveLength(10);
+    expect(results).toHaveLength(9);
+    expect(results[8]!.payload).toContain(sha256(write.args.content));
+    expect(receipt.terminal).toEqual({ kind: "completed" });
+    expect(reviewed(h.paths)).toEqual({ reviewed: [h.sourceRef], intents: [] });
+  });
+
+  test.each([
+    ["missing", null],
+    ["zero", { input_tokens: 0, output_tokens: 0, total_tokens: 0 }],
+    [
+      "inconsistent reasoning",
+      { input_tokens: 10, output_tokens: 0, output_tokens_details: { reasoning_tokens: 200_000 } },
+    ],
+  ] as const)("%s usage cannot dispatch a tool, even after earlier text", async (_, usage) => {
+    const { h, requests, receipt, results } = await review([
+      { calls: [next], text: "Working" },
+      { calls: [write], usage },
+      final,
+    ]);
+    expect(receipt.terminal).toEqual({
+      kind: "failed",
+      message: "Routine token usage unavailable",
+    });
+    expect(requests).toHaveLength(2);
+    expect(results).toHaveLength(1);
+    expect(reviewed(h.paths)).toEqual({ reviewed: [], intents: [] });
+  });
+
+  test("cancelling as a tool result commits sends no follow-up and preserves its acknowledgement", async () => {
+    const { h, requests } = await scriptedReview([{ calls: [next] }, { calls: [write] }, final]);
+    const { manager, executor } = learningParts(h.ledger, h.paths, currentOwner());
+    cleanups.push(() => manager.close());
+    const store = h.ledger.routineTranscripts.transcripts;
+    const commit = store.commit;
+    store.commit = (id, record) => {
+      commit(id, record);
+      if (record.kind === "message" && JSON.parse(record.payload).message.toolName === write.name)
+        void manager.close();
+    };
+    const runner = h.ledger.reminders.routineRunner({ learning: executor });
+    cleanups.push(() => runner.stop());
+    runner.drain();
+    await until(() => ["completed", "failed"].includes(h.execution().state));
+    expect(brainRunReceipt(h.ledger.routineTranscripts.records(h.runId)).terminal).toEqual({
+      kind: "cancelled",
+    });
+    expect(requests).toHaveLength(2);
+    expect(reviewed(h.paths)).toEqual({ reviewed: [h.sourceRef], intents: [] });
+  });
+
+  test("recovery settles a budget failure after an acknowledged write without replay", async () => {
+    const { h, requests } = await scriptedReview([
+      { calls: [next] },
+      { calls: [write] },
+      { ...final, usage: { total_tokens: 159_971 } },
+    ]);
+    // Hold the owner between its durable Brain terminal and the runner's settlement.
+    h.ledger.database
+      .exec(`CREATE TRIGGER hold_settlement BEFORE UPDATE OF state ON routine_executions
+      WHEN NEW.state IN ('failed','completed') BEGIN SELECT RAISE(ABORT, 'held'); END`);
+    const owner = daemon(h, "run");
+    const receipt = () => brainRunReceipt(h.ledger.routineTranscripts.records(h.runId));
+    await until(() => !!receipt().terminal);
+    owner.child.kill("SIGKILL");
+    await owner.child.exited;
+    expect(h.execution().state).toBe("running");
+    expect(receipt().terminal).toEqual({
+      kind: "failed",
+      message: "Routine token budget exhausted",
+    });
+    h.ledger.database.exec("DROP TRIGGER hold_settlement");
+    for (let i = 0; i < 2; i++) {
+      const peer = daemon(h, "recover");
+      expect(await peer.next()).toMatchObject({ state: "failed", pausedBy: null });
+      expect(await peer.child.exited).toBe(0);
+    }
+    expect(h.execution().error).toBe("Routine token budget exhausted");
+    expect(reviewed(h.paths)).toEqual({ reviewed: [h.sourceRef], intents: [] });
+    expect(requests).toHaveLength(3);
+  }, 20_000);
+});
 
 describe("scheduled learning runs", () => {
   test("a routine cannot read reminders through the foreground tool name", async () => {

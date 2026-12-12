@@ -47,6 +47,7 @@ import {
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import { FileCredentialStore } from "./credential-store.ts";
+import { RoutineBudget } from "./routine-budget.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
   OLLAMA_CLOUD_PROVIDER,
@@ -217,7 +218,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
    * A fresh thread for one scheduled routine run, recorded in the routine transcript. It is never
    * bound again: recovery reads its records with `brainRunReceipt` instead of resuming it.
    */
-  async createRoutine(runId: string, model: OperatorModelSelection): Promise<OperatorContract> {
+  async createRoutine(
+    runId: string,
+    model: OperatorModelSelection,
+    maxToolCalls?: number,
+  ): Promise<OperatorContract> {
     const threadId = `routine:${runId}`;
     if (!ROUTINE_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid routine run ${runId}`);
@@ -226,7 +231,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
     // A run is started once; resuming its records here would answer its prompt from the cache.
     if (transcripts.load(threadId).length > 0)
       throw new OperatorBackendError(`Routine run ${runId} has already started`);
-    return this.#open(threadId, model, transcripts, () => this.#options.systemPrompt);
+    return this.#open(threadId, model, transcripts, () => this.#options.systemPrompt, {
+      budget: new RoutineBudget(maxToolCalls),
+    });
   }
 
   /**
@@ -246,7 +253,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);
     if (this.#operators.has(threadId))
       throw new OperatorBackendError(`Ephemeral thread ${childId} already exists`);
-    return this.#open(threadId, model, undefined, () => systemPrompt, true, options.admit);
+    return this.#open(
+      threadId,
+      model,
+      undefined,
+      () => systemPrompt,
+      { toolless: true },
+      options.admit,
+    );
   }
 
   async bind(target: OperatorTarget): Promise<OperatorContract> {
@@ -282,7 +296,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     model: OperatorModelSelection,
     transcripts: BrainTranscripts | undefined,
     systemPrompt: () => string,
-    toolless?: true,
+    policy: Pick<OperatorDeps, "toolless" | "budget"> = {},
     admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
@@ -305,7 +319,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         model: piModel,
         thinkingLevel: thinkingLevel(model),
         systemPrompt,
-        toolless,
+        ...policy,
         checkAuth: () => this.#checkAuth(),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
@@ -630,6 +644,7 @@ type OperatorDeps = {
   systemPrompt: () => string;
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
+  budget?: RoutineBudget;
   checkAuth: () => Promise<OperatorUnavailableReason | undefined>;
   /** An ephemeral child's `EphemeralOptions.admit`, asked after the credential check. */
   admit?: () => boolean;
@@ -736,13 +751,16 @@ class BrainOperator implements OperatorContract {
       sessionId: this.#sessionId,
       identity: { attribution: null },
       // SSE until the live WebSocket gate passes.
-      streamFn: (m, ctx, options) =>
-        deps.models.streamSimple(m, ctx, {
+      streamFn: (m, ctx, options) => {
+        if (deps.budget) options?.signal?.throwIfAborted();
+        return deps.models.streamSimple(m, ctx, {
           ...options,
           transport: "sse",
           ...(deps.fetch && { fetch: deps.fetch }),
           ...deps.streamOptions,
-        } as typeof options),
+          ...deps.budget?.request(m.maxTokens, options?.maxTokens),
+        } as typeof options);
+      },
     });
     // A restored transcript keeps the nonce its recorded system message was given, and only that.
     this.#nonce = restored?.messages.length ? recordedNonce(restored.messages[0]) : fresh;
@@ -1124,6 +1142,9 @@ class BrainOperator implements OperatorContract {
         }
         if ((message.role === "user" && !this.#isEligible(message)) || personalRead(message))
           this.#excluded = true;
+        // Pi awaits this listener before any tool starts. Throw outside the storage catch so
+        // the recorded response survives and Pi ends the run without executing a partial batch.
+        if (final) this.#deps.budget?.response(message);
         if (message.role !== "assistant" || !final || !text) return;
         this.#sawText = true;
         const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
@@ -1136,6 +1157,8 @@ class BrainOperator implements OperatorContract {
         const messageID = last?.role === "assistant" ? last.responseId : undefined;
         if (last?.role === "assistant" && last.stopReason === "aborted") {
           this.#terminal = { kind: "cancelled", ...this.#ids(), ...(messageID && { messageID }) };
+        } else if (this.#deps.budget?.failure) {
+          this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
         } else if (last?.role === "assistant" && last.stopReason === "error") {
           // The provider's own error text can echo the request, so it stays in the transcript.
           this.#terminal = {
