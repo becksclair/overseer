@@ -57,7 +57,7 @@ const BRAIN_OPERATOR_CONTRACT = [
  * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
  * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
  */
-export function brainForegroundPrompt(persona: PersonaSnapshot): string {
+export function brainForegroundPrompt(persona: PersonaSnapshot, rule?: string): string {
   const operator: unknown = persona?.raw?.operator;
   if (
     persona?.schemaVersion !== 1 ||
@@ -66,7 +66,12 @@ export function brainForegroundPrompt(persona: PersonaSnapshot): string {
     createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
-  return [BRAIN_SYSTEM_PROMPT, operator, BRAIN_OPERATOR_CONTRACT].join("\n\n");
+  return [
+    BRAIN_SYSTEM_PROMPT,
+    operator,
+    ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
+    BRAIN_OPERATOR_CONTRACT,
+  ].join("\n\n");
 }
 
 /**
@@ -99,6 +104,7 @@ export function brainFromEnvironment(
    * carries that session's operator projection; routine runs and children keep their own prompts.
    */
   sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
+  foregroundRule?: string,
 ): BrainDriver {
   const manager = new BrainOperatorManager({
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
@@ -107,7 +113,10 @@ export function brainFromEnvironment(
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId: string) =>
-        brainForegroundPrompt(sessionPersona(parseThreadId(threadId).voiceSessionId)),
+        brainForegroundPrompt(
+          sessionPersona(parseThreadId(threadId).voiceSessionId),
+          foregroundRule,
+        ),
     }),
     projectId: BRAIN_PROJECT_ID,
     transcripts,

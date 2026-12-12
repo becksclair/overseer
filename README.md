@@ -628,6 +628,39 @@ An interrupted import can leave a hidden `.overseer-import-*` staging directory.
 It is safe to retry the import. When listing across multiple roots, the first
 valid plugin with a given name still wins.
 
+### Use one reviewed rule in the foreground Brain
+
+Preview a local package's rule before copying it. The preview prints the exact text
+as a JSON string and its SHA-256 revision. Review the entire text. It becomes system
+guidance sent to the configured model and stored in the session transcript.
+Only use text you trust and are comfortable sharing with that model.
+
+```sh
+overseerd plugins rule preview /path/to/package rules/units.md
+mkdir -m 700 /path/to/private-copies
+overseerd plugins rule import /path/to/package rules/units.md REVISION /path/to/private-copies
+```
+
+Replace `REVISION` with the preview digest. Both commands require absolute directories
+and a plain UTF-8 `rules/NAME.md` file of at most 4,096 bytes. Use letters and numbers
+from ASCII, dots, underscores or hyphens in the name, starting with a letter or number.
+Use LF line endings. Frontmatter, hidden controls, reserved fence syntax and Cursor
+packages overriding the default rules directory are unsupported. Import checks the
+revision again and creates a read-only private copy without replacing existing files.
+Choose a private destination outside the source package so you can remove the package later.
+Neither command enables the rule, grants tools, connects to MCP or runs plugin code.
+
+To select that copy, set `OVERSEER_BRAIN_RULE` to the exact absolute `snapshot` path
+printed by import and restart the daemon. The filename pins the digest. Startup
+rejects a missing, linked, modified or non-private copy. The daemon reads the copy
+once. Editing or removing the source package has no effect. To update the rule,
+preview and import the new text, select its new path and restart. To disable it,
+remove the setting and restart.
+
+Existing Brain transcripts keep their original instructions. Use Reset to start a
+new generation with the current selection. T3, scheduled routines and child runs
+keep their own prompts.
+
 ### Read an exact Obsidian note
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or
