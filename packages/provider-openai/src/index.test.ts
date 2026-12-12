@@ -31,6 +31,9 @@ const TIMING = {
   recordingPollMs: 5,
 };
 
+const firstBusyCue =
+  "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.";
+
 const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, bytes: number) => ({
   maxItems,
   maxUtf8Bytes,
@@ -785,8 +788,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([
       {
         delegation_id: "item_1",
-        content:
-          "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
+        content: firstBusyCue,
       },
     ]);
   });
@@ -1104,9 +1106,7 @@ describe("OpenAiLiveGateway", () => {
       ["steer_operator", "item_2"],
     ]);
     // The first work keeps its updates.
-    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([
-      "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
-    ]);
+    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
   test("a later hand-off for words already held back is closed the same way", async () => {
@@ -1322,9 +1322,7 @@ describe("OpenAiLiveGateway", () => {
       ["steer_operator", "item_2"],
     ]);
     // The first work still has its updates; nothing says a request could not be started.
-    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([
-      "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
-    ]);
+    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
   test("a turn judged while work ends is not lost", async () => {

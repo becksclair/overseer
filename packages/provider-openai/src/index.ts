@@ -417,8 +417,8 @@ const VISUAL_ALREADY_ANSWERED =
  * in her own words, so each one cues a busy sound rather than a status she would repeat.
  */
 const STILL_WORKING = [
-  "No result yet, and that is not news. Do not mention it. Just make one small busy sound of yours, half under your breath, then go quiet.",
-  "Still no result. Do not say so. One little busy sound or a word to the computer, different from your last one, then quiet.",
+  "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
+  "Let a different little sound trail off under your breath, then go quiet again.",
   "This is taking a while. One dry aside about the wait if you like, then quiet again.",
 ];
 const REGISTER_PREFIX = "Tone guidance, replacing any earlier tone guidance:";
