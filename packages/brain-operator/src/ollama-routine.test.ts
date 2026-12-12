@@ -119,6 +119,26 @@ describe("Ollama Cloud routine runs", () => {
     expect(fixture.requests).toHaveLength(1);
   });
 
+  for (const id of ["glm-5.3", "deepseek-v4.1-flash"]) {
+    test(`a ${id} routine run pins its bare ID, effort and cap`, async () => {
+      const { fixture, manager } = await setup();
+      const selection = {
+        ...MODEL,
+        model: id,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      const operator = await manager.createRoutine(RUN, selection, SYSTEM, () => true);
+      expect((await run(operator, "Summarize the week ahead")).terminal?.kind).toBe("completed");
+      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests[0]).toMatchObject({
+        model: id,
+        reasoningEffort: "high",
+        maxTokens: 16_000,
+        tools: 0,
+      });
+    });
+  }
+
   for (const [ending, message] of [
     [{ usage: false }, "Routine token usage unavailable"],
     [{ finishReason: "length" }, "Routine response was truncated"],

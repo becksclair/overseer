@@ -110,14 +110,56 @@ describe("Ollama Cloud children", () => {
     }
   });
 
+  for (const id of ["glm-5.3", "deepseek-v4.1-flash"]) {
+    test(`${id} sends its bare ID and exactly low or high, and nothing for any other level`, async () => {
+      const { fixture, manager } = await setup();
+      for (const effort of ["low", "high"]) {
+        const child = await manager.createEphemeral(`c-${effort}`, model(effort, id), PROMPT);
+        const events = await run(child, effort);
+        expect(events.at(-1)?.kind).toBe("completed");
+        expect(fixture.requests.at(-1)).toMatchObject({
+          model: id,
+          reasoningEffort: effort,
+          tools: 0,
+          roles: ["system", "user"],
+        });
+        // Only forwarded fields, so no thinking switch or other provider extension leaves.
+        expect(fixture.requests.at(-1)!.fields).toContain("reasoning_effort");
+        for (const field of fixture.requests.at(-1)!.fields)
+          expect([
+            "model",
+            "messages",
+            "stream",
+            "stream_options",
+            "max_tokens",
+            "reasoning_effort",
+          ]).toContain(field);
+      }
+      expect(fixture.requests).toHaveLength(2);
+      // The endpoint would resolve any other name to the model's default, so none is ever sent.
+      for (const effort of ["off", "minimal", "medium", "xhigh", "max", "none", "bogus"]) {
+        await expect(manager.createEphemeral("c", model(effort, id), PROMPT)).rejects.toThrow(
+          "supported effort",
+        );
+      }
+      await expect(
+        manager.createEphemeral("c", { ...model("low", id), options: [] }, PROMPT),
+      ).rejects.toThrow("supported effort");
+      expect(fixture.requests).toHaveLength(2);
+    });
+  }
+
   test("refuses other providers, unknown models, unsupported efforts and any bind path", async () => {
     const { fixture, manager } = await setup();
     await expect(
       manager.createEphemeral("c", { ...model("low"), instanceId: BRAIN_PROVIDER }, PROMPT),
     ).rejects.toThrow("cannot run openai-codex");
-    await expect(manager.createEphemeral("c", model("low", "glm-5.3"), PROMPT)).rejects.toThrow(
-      "unknown Ollama Cloud model",
-    );
+    // The local daemon's tags are not direct IDs, and an unlisted model is refused.
+    for (const id of ["kimi-k2.6", "glm-5.3:cloud", "deepseek-v4.1-flash:cloud"]) {
+      await expect(manager.createEphemeral("c", model("low", id), PROMPT)).rejects.toThrow(
+        "unknown Ollama Cloud model",
+      );
+    }
     for (const effort of ["off", "minimal", "xhigh", "max", "bogus"]) {
       await expect(manager.createEphemeral("c", model(effort), PROMPT)).rejects.toThrow(
         "supported effort",
@@ -153,6 +195,16 @@ describe("Ollama Cloud children", () => {
             id: "gpt-oss:120b",
             label: expect.any(String),
             options: [{ id: "reasoningEffort", values: ["low", "medium", "high"] }],
+          },
+          {
+            id: "glm-5.3",
+            label: expect.any(String),
+            options: [{ id: "reasoningEffort", values: ["low", "high"] }],
+          },
+          {
+            id: "deepseek-v4.1-flash",
+            label: expect.any(String),
+            options: [{ id: "reasoningEffort", values: ["low", "high"] }],
           },
         ],
       }),

@@ -263,14 +263,55 @@ describe("subagents config", () => {
       model: "gpt-oss:120b",
       options: [{ id: "reasoningEffort", value: "low" }],
     });
-    // Only the model this route runs; a brain model does not carry over to it.
-    expect(() =>
-      parseSubagentsConfig(ollama.replace("gpt-oss:120b", "glm-5.3"), withOllama),
-    ).toThrow("unknown model glm-5.3");
+    // Only the models this route runs; a brain model or local tag does not carry over to it.
+    for (const id of ["kimi-k2.6", "glm-5.3:cloud"])
+      expect(() => parseSubagentsConfig(ollama.replace("gpt-oss:120b", id), withOllama)).toThrow(
+        `unknown model ${id}`,
+      );
     expect(() =>
       parseSubagentsConfig(ollama.replace("gpt-oss:120b", "fixture-reasoner"), withOllama),
     ).toThrow("unknown model fixture-reasoner");
   });
+
+  test.each(["glm-5.3", "deepseek-v4.1-flash"])(
+    "the static Ollama tandem may run %s at low or high only",
+    async (id) => {
+      const withOllama = { providers: [...catalog.providers, ...ollamaCloudCatalog().providers] };
+      const ollama = valid
+        .replace('"openai-codex"', '"ollama-cloud"')
+        .replace("fixture-reasoner", id);
+      for (const effort of ["low", "high"])
+        expect(
+          parseSubagentsConfig(ollama.replace('effort = "low"', `effort = "${effort}"`), withOllama)
+            .quietPrep?.model,
+        ).toEqual({
+          instanceId: "ollama-cloud",
+          model: id,
+          options: [{ id: "reasoningEffort", value: effort }],
+        });
+      expect(() =>
+        parseSubagentsConfig(ollama.replace('effort = "low"', 'effort = "medium"'), withOllama),
+      ).toThrow("does not take effort");
+
+      // Startup reads the same file through the environment and stops on the refused effort.
+      const root = mkdtempSync(join(tmpdir(), "overseer-subagents-"));
+      try {
+        const path = join(root, "subagents.toml");
+        await Bun.write(path, ollama);
+        const read = async () => withOllama;
+        expect(
+          (await subagentsConfigFromEnvironment({ OVERSEER_SUBAGENTS_CONFIG: path }, read))
+            ?.quietPrep?.model.model,
+        ).toBe(id);
+        await Bun.write(path, ollama.replace('effort = "low"', 'effort = "medium"'));
+        await expect(
+          subagentsConfigFromEnvironment({ OVERSEER_SUBAGENTS_CONFIG: path }, read),
+        ).rejects.toThrow("does not take effort");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("a static tandem may fall back to one tandem on another provider", () => {
     const withAnthropic = { providers: [...catalog.providers, ...anthropicCatalog().providers] };

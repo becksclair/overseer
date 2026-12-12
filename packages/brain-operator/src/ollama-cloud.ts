@@ -20,39 +20,71 @@ export const OLLAMA_CLOUD_PROVIDER = "ollama-cloud";
 export const OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1";
 
 /**
- * The models this route runs. Direct HTTPS slugs drop the local daemon's `:cloud` suffix. Each
- * level the model does not take is `null`, so a tandem asking for it is refused rather than
- * silently clamped.
+ * Output and context limits this route sets for every model. They are the route's own
+ * conservative caps, not the provider's documented maxima.
  */
-const MODELS: readonly Model<"openai-completions">[] = [
-  {
-    id: "gpt-oss:120b",
-    name: "gpt-oss 120B (Ollama Cloud)",
+const ROUTE_MAX_OUTPUT_TOKENS = 32_768;
+const ROUTE_CONTEXT_WINDOW = 131_072;
+
+/** The same OpenAI-compatible request shape for every model on the direct endpoint. */
+const COMPAT = {
+  supportsStore: false,
+  supportsDeveloperRole: false,
+  supportsReasoningEffort: true,
+  maxTokensField: "max_tokens",
+  thinkingFormat: "openai",
+} as const;
+
+/** Only `low` and `high` map to a wire value; every other level is refused before sending. */
+const LOW_HIGH_ONLY = {
+  off: null,
+  minimal: null,
+  low: "low",
+  medium: null,
+  high: "high",
+  xhigh: null,
+  max: null,
+} as const;
+
+function textModel(
+  id: string,
+  name: string,
+  thinkingLevelMap: Model<"openai-completions">["thinkingLevelMap"],
+) {
+  return {
+    id,
+    name,
     api: "openai-completions",
     provider: OLLAMA_CLOUD_PROVIDER,
     baseUrl: OLLAMA_CLOUD_BASE_URL,
     reasoning: true,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 131_072,
-    maxTokens: 32_768,
-    thinkingLevelMap: {
-      off: null,
-      minimal: null,
-      low: "low",
-      medium: "medium",
-      high: "high",
-      xhigh: null,
-      max: null,
-    },
-    compat: {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      maxTokensField: "max_tokens",
-      thinkingFormat: "openai",
-    },
-  },
+    contextWindow: ROUTE_CONTEXT_WINDOW,
+    maxTokens: ROUTE_MAX_OUTPUT_TOKENS,
+    thinkingLevelMap,
+    compat: COMPAT,
+  } satisfies Model<"openai-completions">;
+}
+
+/**
+ * The models this route runs. Direct HTTPS slugs drop the local daemon's `:cloud` suffix. Each
+ * level the model does not take is `null`, so a tandem asking for it is refused rather than
+ * silently clamped: the endpoint resolves an unsupported effort name to the model's own default.
+ * glm-5.3 and deepseek-v4.1-flash also take other levels; only `low` and `high` are offered here.
+ */
+const MODELS: readonly Model<"openai-completions">[] = [
+  textModel("gpt-oss:120b", "gpt-oss 120B (Ollama Cloud)", {
+    off: null,
+    minimal: null,
+    low: "low",
+    medium: "medium",
+    high: "high",
+    xhigh: null,
+    max: null,
+  }),
+  textModel("glm-5.3", "GLM-5.3 (Ollama Cloud)", LOW_HIGH_ONLY),
+  textModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash (Ollama Cloud)", LOW_HIGH_ONLY),
 ];
 
 /** The efforts a model takes: the levels its map names with a provider value. */
