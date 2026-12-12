@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { ReminderPause } from "@overseer/protocol";
+import type { ReminderMoveCard, ReminderPause } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { displayableTitle, namedZone } from "./daemon-reminder-creates.ts";
@@ -54,27 +54,6 @@ type ChangeDecision =
   | { kind: "denied"; reason: string };
 export type ReminderPauseDecision = ChangeDecision;
 export type ReminderMoveDecision = ChangeDecision;
-
-/** The details a move card shows; both instants are read in the reminder's own zone. */
-export type ReminderMoveCard =
-  | {
-      state: "pending";
-      approvalId: string;
-      taskId: string;
-      reminderId: string;
-      title: string;
-      timezone: string;
-      fromDueAt: string;
-      toDueAt: string;
-      createdAt: string;
-      sameTitleCount: number;
-      expiresAt: number;
-    }
-  | {
-      state: "resolved";
-      approvalId: string;
-      outcome: "moved" | "elapsed" | "stale" | "absent" | "denied" | "failed" | "indeterminate";
-    };
 
 type ChangeRow = {
   approval_id: string;
