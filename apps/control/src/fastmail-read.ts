@@ -19,10 +19,15 @@ const inputSchema = z.strictObject({
         !loneSurrogate.test(value) && Buffer.byteLength(value) <= 128 && value.trim() !== "",
     ),
 });
+export const fastmailApiUrl = z.enum([
+  "https://api.fastmail.com/jmap/api/",
+  "https://jmap.fastmail.com/jmap/api/",
+  "https://ams.api.fastmail.com/jmap/api/",
+]);
 const selectionSchema = z.strictObject({
   accountId: idSchema,
   mailboxId: idSchema,
-  apiUrl: z.enum(["https://api.fastmail.com/jmap/api/", "https://jmap.fastmail.com/jmap/api/"]),
+  apiUrl: fastmailApiUrl,
 });
 const sessionSchema = z.object({
   apiUrl: z.string(),

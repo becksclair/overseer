@@ -20,6 +20,7 @@ import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
+import { configureFastmailRead, configureGoogleCalendarRead } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
@@ -175,6 +176,19 @@ async function startDaemon(
     .catch((error: unknown) => {
       throw new StartupError(errorMessage(error), { cause: error });
     });
+  // Opt-in only: owner-named private files, refused at startup when unsafe or invalid.
+  let fastmailRead: ReturnType<typeof configureFastmailRead>;
+  let googleCalendarRead: ReturnType<typeof configureGoogleCalendarRead>;
+  try {
+    fastmailRead = configureFastmailRead(process.env);
+    googleCalendarRead = configureGoogleCalendarRead(process.env);
+  } catch (error) {
+    throw new StartupError(errorMessage(error), { cause: error });
+  }
+  if (fastmailRead)
+    console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
+  if (googleCalendarRead)
+    console.log("The desktop Brain can list upcoming events in the selected Google calendar");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
@@ -470,6 +484,8 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
     obsidianRead: () => obsidian,
+    fastmailRead,
+    googleCalendarRead,
     codingWorkers,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
