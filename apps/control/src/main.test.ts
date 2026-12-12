@@ -6,6 +6,45 @@ import { Ledger } from "./ledger.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
 
+test("offline grant inspection loads neither the daemon nor the MCP transport", () => {
+  const home = mkdtempSync(join(tmpdir(), "overseerd-offline-"));
+  try {
+    const database = join(home, "ledger.sqlite");
+    new Ledger(database).close();
+    // Inspect the fresh CLI process, since this test runner already loaded the ledger.
+    const preload = join(home, "imports.js");
+    writeFileSync(
+      preload,
+      `
+      process.on("exit", () => {
+        for (const path of Object.keys(require.cache)) {
+          if (path.endsWith("/runtime.ts") || path.includes("@modelcontextprotocol/sdk/"))
+            console.error("Unexpected import", path);
+        }
+      });
+    `,
+    );
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        "--preload",
+        preload,
+        entrypoint,
+        "plugins",
+        "mcp",
+        "grants",
+      ],
+      { cwd: home, env: { HOME: home, OVERSEER_DATABASE: database } },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe("[]\n");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 function freePort(): number {
   const socket = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = socket.port!;

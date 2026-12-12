@@ -1,3 +1,6 @@
+/** A startup problem the operator can fix; reported as one plain line instead of a stack trace. */
+export class StartupError extends Error {}
+
 export type ControlListener = {
   hostname: "127.0.0.1";
   port: number;

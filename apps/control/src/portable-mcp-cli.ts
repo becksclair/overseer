@@ -6,7 +6,6 @@ import { parseArgs } from "node:util";
 import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { PortableMcpGrants, savedPortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
-import { PortableMcp } from "./portable-mcp.ts";
 import { cliLedgerPath, overseerLedgerPath } from "./project-directory.ts";
 
 const usage =
@@ -81,6 +80,7 @@ export async function portableMcpCommand(args: string[]) {
     )
       throw new PortableMcpError(usage);
 
+    const { PortableMcp } = await import("./portable-mcp.ts");
     const databasePath = await overseerLedgerPath(process.env, false);
     ledger = new Ledger(databasePath);
     const mcp = new PortableMcp(
