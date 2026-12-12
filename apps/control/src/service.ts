@@ -71,6 +71,11 @@ import {
   pauseReminderTool,
 } from "./daemon-reminder-pauses.ts";
 import {
+  DaemonReminderCreates,
+  createReminderTool,
+  isReminderCreateId,
+} from "./daemon-reminder-creates.ts";
+import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
   getCallWeather,
@@ -109,6 +114,7 @@ import {
   type ActionApprovalControlMessage,
   type DraftCardControlMessage,
   type ReminderPauseControlMessage,
+  type ReminderCreateControlMessage,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -125,6 +131,7 @@ type SocketData = {
   actionApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
+  reminderCreateCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -596,6 +603,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
+  const reminderCreates = new DaemonReminderCreates(ledger);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
@@ -710,9 +718,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return task && daemonToolScopeForDispatch(sessionId, task, confirmingSocket);
   }
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
-    const { sessionId, epoch, actionApprovalCards, draftCards, reminderPauseCards } = socket.data;
+    const {
+      sessionId,
+      epoch,
+      actionApprovalCards,
+      draftCards,
+      reminderPauseCards,
+      reminderCreateCards,
+    } = socket.data;
     if (
-      (!actionApprovalCards && !draftCards && !reminderPauseCards) ||
+      (!actionApprovalCards && !draftCards && !reminderPauseCards && !reminderCreateCards) ||
       !sessionId ||
       !epoch ||
       socket.readyState !== 1
@@ -745,6 +760,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           pause: owner ? reminderPauses.currentCard(owner, scope) : null,
+        };
+        socket.send(JSON.stringify(message));
+      }
+      if (reminderCreateCards) {
+        const message: ReminderCreateControlMessage = {
+          type: "reminder.create",
+          sessionId,
+          connectionEpoch: epoch,
+          create: owner ? reminderCreates.currentCard(owner, scope) : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2386,6 +2410,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.principal.kind === "admin" &&
               init.owner === "desktop" &&
               value.reminderPauseCards === 1;
+            data.reminderCreateCards =
+              data.principal.kind === "admin" &&
+              init.owner === "desktop" &&
+              value.reminderCreateCards === 1;
             if (
               (data.principal.kind === "device" &&
                 init.owner === "android" &&
@@ -2639,6 +2667,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (
             command.type === "ApprovalRespond" &&
+            isReminderCreateId(command.payload.approvalId)
+          ) {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Reminder create is outside the current owner");
+            try {
+              const result = lookup
+                ? reminderCreates.lookup(command, owner)
+                : // Only the current owner that shows these cards can approve one.
+                  reminderCreates.respond(command, () =>
+                    socket.data.reminderCreateCards
+                      ? daemonToolScope(command.sessionId, socket)
+                      : undefined,
+                  );
+              // Only a fresh approved creation adds a due time, so only it re-arms the clock.
+              if (
+                !lookup &&
+                !result.duplicate &&
+                command.payload.decision === "approve" &&
+                result.outcome.status === "succeeded"
+              )
+                reminders.changed();
+              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            } finally {
+              sendApprovalCards(socket);
+            }
+            return;
+          }
+          if (
+            command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
           ) {
             if (!data.epoch) throw new Error("Control session is incomplete");
@@ -2845,6 +2904,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerShowsReminderPauses = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
       const pauseTool = desktopBrain && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
+      // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
+      const ownerShowsReminderCreates = () =>
+        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderCreateCards ===
+        true;
+      const createTool =
+        desktopBrain && ownerShowsReminderCreates() ? createReminderTool : undefined;
       const desktopBrainReads = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -2860,6 +2925,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           hindsightToolNames.includes(name) ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
+          name === createReminderTool.name ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === obsidianFindNotesToolName ||
@@ -2876,6 +2942,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
           ...(pauseTool ? [pauseTool] : []),
+          ...(createTool ? [createTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
@@ -2928,6 +2995,32 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return await reminderPauses.awaitDecision(pause.approvalId, {
                 signal: call.signal,
                 isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
+              });
+            } finally {
+              refreshCards();
+            }
+          }
+          if (createTool && name === createTool.name) {
+            const scope =
+              desktopBrainCurrent() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
+            if (!scope) return denied;
+            const parsed = createTool.inputSchema.safeParse(args);
+            if (!parsed.success)
+              return {
+                kind: "denied",
+                reason: `Invalid reminder: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+              };
+            const proposal = reminderCreates.propose(scope, parsed.data);
+            if (proposal === "uncertain")
+              return { kind: "denied", reason: "The previous reminder's outcome is unknown" };
+            if (proposal === "elapsed")
+              return { kind: "denied", reason: "That time has already passed" };
+            refreshCards();
+            // The model can't approve its own reminder; it hears the owner's outcome.
+            try {
+              return await reminderCreates.awaitDecision(proposal.approvalId, {
+                signal: call.signal,
+                isCurrent: () => isCurrent() && ownerShowsReminderCreates(),
               });
             } finally {
               refreshCards();

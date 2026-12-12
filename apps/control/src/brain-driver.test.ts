@@ -961,6 +961,109 @@ describe("brain driver", () => {
     }
   });
 
+  test("a desktop Brain task creates one reminder only after the owner allows its card, and it fires once", async () => {
+    const authorization = "Bearer synthetic-create-fixture";
+    const { fixture, openLedger, start } = await daemonParts(
+      (request) => request.headers.get("authorization") === authorization,
+    );
+    const ledger = openLedger("brain");
+    const store = ledger.reminders;
+    const { runtime, t3 } = await start(ledger);
+    const connectOwner = async (sessionId: string, capable: boolean) => {
+      const socket = new (WebSocket as unknown as {
+        new (url: string, options: { headers: Record<string, string> }): WebSocket;
+      })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
+      const messages: Array<Record<string, any>> = [];
+      socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));
+      await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          ...(capable ? { reminderCreateCards: 1 } : {}),
+        }),
+      );
+      await until(() => messages.some((message) => message.type === "session"));
+      const { connectionEpoch } = messages.find((message) => message.type === "session")!;
+      return { socket, messages, connectionEpoch };
+    };
+    const items = () => ledger.database.query("SELECT run_id FROM reminder_items").all();
+    try {
+      // A client that doesn't show create cards is never offered the tool or sent a card.
+      const legacy = await connectOwner("create-legacy", false);
+      legacy.socket.send(
+        JSON.stringify(
+          task("create-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
+        ),
+      );
+      await until(() => outcomes(ledger, "create-legacy").length === 1);
+      expect(fixture.requests[0]!.tools).toContain("list_reminders");
+      expect(fixture.requests[0]!.tools).not.toContain("create_reminder");
+      expect(legacy.messages.some((message) => message.type === "reminder.create")).toBe(false);
+      legacy.socket.close();
+
+      const owner = await connectOwner("create-owner", true);
+      const sessionId = "create-owner";
+      const cards = () =>
+        owner.messages.filter((m) => m.type === "reminder.create").map((m) => m.create);
+      const before = fixture.requests.length;
+      // Due a few seconds out, so the daemon's own clock delivers it during the test.
+      const dueAt = new Date(Math.ceil((Date.now() + 3_000) / 1000) * 1000).toISOString();
+      const effect = task(
+        sessionId,
+        owner.connectionEpoch,
+        "create",
+        `call:create_reminder ${JSON.stringify({ title: "Synthetic call back", dueAt, timezone: "UTC" })}`,
+      );
+      owner.socket.send(JSON.stringify(effect));
+      await until(() => cards().some((card) => card?.state === "pending"));
+      expect(fixture.requests[before]!.tools).toContain("create_reminder");
+      const card = cards().findLast((create) => create?.state === "pending")!;
+      expect(card).toMatchObject({
+        taskId: effect.taskId,
+        title: "Synthetic call back",
+        dueAt,
+        timezone: "UTC",
+      });
+      expect(card.expiresAt).toBeLessThanOrEqual(Date.parse(dueAt));
+      // Nothing exists until the owner answers the card.
+      expect(store.scheduled()).toEqual([]);
+      owner.socket.send(
+        JSON.stringify({
+          ...command(sessionId, owner.connectionEpoch, "allow-create"),
+          taskId: effect.taskId,
+          type: "ApprovalRespond",
+          payload: { approvalId: card.approvalId, decision: "approve" },
+        }),
+      );
+      await until(() => outcomes(ledger, sessionId).length === 1);
+      expect(store.scheduled()).toMatchObject([
+        { title: "Synthetic call back", kind: "once", dueAt, timezone: "UTC" },
+      ]);
+      const created = { kind: "approval", approvalId: card.approvalId, outcome: "created" };
+      expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(created));
+      expect(cards().at(-1)).toEqual({
+        state: "resolved",
+        approvalId: card.approvalId,
+        outcome: "created",
+      });
+
+      // The re-armed clock delivers it once at its instant, and only once.
+      await until(() => items().length === 1, 10_000);
+      await Bun.sleep(1_500);
+      expect(items()).toHaveLength(1);
+      expect(store.scheduled()).toEqual([]);
+      expect(t3.created).toEqual([]);
+      expect(t3.actions).toEqual([]);
+      owner.socket.close();
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  }, 20_000);
+
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
     const authorization = "Bearer first-use-fixture";
     const { fixture, openLedger, start } = await daemonParts(

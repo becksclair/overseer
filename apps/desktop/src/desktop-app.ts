@@ -16,6 +16,7 @@ import {
   actionApprovalControlMessageSchema,
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
+  reminderCreateControlMessageSchema,
   isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -43,6 +44,7 @@ import type {
   ActionApprovalControlMessage,
   DraftCardControlMessage,
   ReminderPauseControlMessage,
+  ReminderCreateControlMessage,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -57,6 +59,7 @@ import {
   mountActionApprovalCard,
   mountDraftCard,
   mountReminderPauseCard,
+  mountReminderCreateCard,
   mountPausedReminders,
   mountProblemReporter,
   mountReminderStrip,
@@ -181,6 +184,10 @@ const reminderPauseCard = mountReminderPauseCard(
   element("#reminder-pause-root"),
   respondToApproval,
 );
+const reminderCreateCard = mountReminderCreateCard(
+  element("#reminder-create-root"),
+  respondToApproval,
+);
 const draftCard = mountDraftCard(element("#draft-card-root"), {
   async respond(pending, action) {
     try {
@@ -252,6 +259,7 @@ let identity: OwningClientSession | undefined;
 let stagedActionApproval: ActionApprovalControlMessage | undefined;
 let stagedDraftCard: DraftCardControlMessage | undefined;
 let stagedReminderPause: ReminderPauseControlMessage | undefined;
+let stagedReminderCreate: ReminderCreateControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
@@ -1095,6 +1103,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   actionApprovalCard.show(null);
   draftCard.show(null);
   reminderPauseCard.show(null);
+  reminderCreateCard.show(null);
   approval.dataset.visible = "false";
   renderQuestion();
   updateComposerAvailability();
@@ -1468,14 +1477,17 @@ async function sendCommandNow(
     });
     if (receipt.sent) return receipt;
     const pause = command.payload.approvalId.startsWith("daemon:reminder:");
-    const subject = pause ? "Reminder pause" : "Tool approval";
+    const create = command.payload.approvalId.startsWith("daemon:reminder-create:");
+    const subject = pause ? "Reminder pause" : create ? "Reminder create" : "Tool approval";
     throw new Error(
       receipt.reason === `${subject} has no committed receipt` ||
         receipt.reason === `${subject} is stale or unavailable`
         ? "No approval decision was recorded. Ask for a fresh approval."
         : pause
           ? "Could not verify the pause. Check the reminder before trying again."
-          : "Could not verify the approval decision. Check the watch rule before trying again.",
+          : create
+            ? "Could not verify whether the reminder was created. Check your reminders before asking again."
+            : "Could not verify the approval decision. Check the watch rule before trying again.",
     );
   }
   if (command.type === "DraftRespond" || command.type === "DraftEdit") {
@@ -1550,6 +1562,7 @@ function clearTaskState(taskId: string | undefined) {
   actionApprovalCard.clearPending(taskId);
   draftCard.clearPending(taskId);
   reminderPauseCard.clearPending(taskId);
+  reminderCreateCard.clearPending(taskId);
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -1659,6 +1672,17 @@ function receiveDraftCard(message: DraftCardControlMessage) {
   if (draft) setChatDrawer(true);
 }
 
+function receiveReminderCreate(message: ReminderCreateControlMessage) {
+  if (!identity) {
+    stagedReminderCreate = message;
+    return;
+  }
+  const { sessionId, connectionEpoch, create } = message;
+  if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
+  reminderCreateCard.show(create);
+  if (create) setChatDrawer(true);
+}
+
 function receiveReminderPause(message: ReminderPauseControlMessage) {
   if (!identity) {
     stagedReminderPause = message;
@@ -1687,6 +1711,10 @@ window.overseer.control.onMessage((raw) => {
         receiveReminderPause(stagedReminderPause);
         stagedReminderPause = undefined;
       }
+      if (stagedReminderCreate) {
+        receiveReminderCreate(stagedReminderCreate);
+        stagedReminderCreate = undefined;
+      }
       clearVoiceNative();
       clearWorkStatus();
       updateComposerAvailability();
@@ -1708,6 +1736,8 @@ window.overseer.control.onMessage((raw) => {
       receiveDraftCard(draftCardControlMessageSchema.parse(message));
     else if (message.type === "reminder.pause")
       receiveReminderPause(reminderPauseControlMessageSchema.parse(message));
+    else if (message.type === "reminder.create")
+      receiveReminderCreate(reminderCreateControlMessageSchema.parse(message));
     else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
@@ -1730,9 +1760,11 @@ window.overseer.control.onStatus(() => {
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
+  stagedReminderCreate = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
   reminderPauseCard.show(null);
+  reminderCreateCard.show(null);
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
@@ -1889,9 +1921,11 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
+  stagedReminderCreate = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
   reminderPauseCard.show(null);
+  reminderCreateCard.show(null);
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");

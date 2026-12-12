@@ -18,6 +18,10 @@
   margin: 0;
 }
 
+.action-approval-card__verbatim {
+  white-space: pre-wrap;
+}
+
 .action-approval-card h2 {
   font-size: 1rem;
 }

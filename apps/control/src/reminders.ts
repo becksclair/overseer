@@ -914,6 +914,44 @@ export class ReminderStore {
   }
 
   /**
+   * Creates the one-off reminder an owner approved exactly as a card showed it. Runs inside the
+   * caller's transaction, which holds the approval's claim and receipt, so the reminder and its
+   * receipt commit together. A request ID that is already taken, even by an identical reminder,
+   * is never mistaken for this approval's creation.
+   */
+  createBound(
+    approved: { title: string; runAt: number; timezone: string; requestId: string },
+    now: number,
+  ): { status: "created"; reminderId: string } | { status: "elapsed" | "collision" } {
+    if (!this.#database.inTransaction)
+      throw new Error("A bound create requires its approval transaction");
+    const { title, runAt, timezone, requestId } = approved;
+    if (
+      validTitle(title) !== title ||
+      validTimezone(timezone) !== timezone ||
+      validRequestId(requestId) !== requestId ||
+      !Number.isSafeInteger(runAt)
+    )
+      throw new Error("The approved reminder is not exactly representable");
+    if (runAt <= now) return { status: "elapsed" };
+    const taken =
+      this.#database.query("SELECT 1 FROM routines WHERE client_request_id = ?").get(requestId) ??
+      this.#database
+        .query("SELECT 1 FROM reminder_request_tombstones WHERE client_request_id = ?")
+        .get(requestId);
+    if (taken) return { status: "collision" };
+    const reminderId = crypto.randomUUID();
+    this.#database
+      .query(
+        `INSERT INTO routines (routine_id, kind, title, timezone, run_at, next_due_at,
+           client_request_id, created_at)
+         VALUES (?, 'once', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(reminderId, title, timezone, runAt, runAt, requestId, now);
+    return { status: "created", reminderId };
+  }
+
+  /**
    * Pauses the reminder only if it is still exactly as a card showed it: the same revision, the
    * same next slot, and that slot still ahead. Runs inside the caller's transaction, which holds
    * the approval's claim and receipt, so the pause and its receipt commit together. Delivered
