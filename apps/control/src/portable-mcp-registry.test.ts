@@ -22,7 +22,7 @@ const daemonTool = {
   outputSchema,
 };
 
-function fixture(acceptsArguments = true) {
+function fixture(acceptsArguments = true, secondServer?: URL) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-mcp-registry-")));
   const database = join(root, "overseer.sqlite");
   const calls: unknown[] = [];
@@ -91,12 +91,16 @@ function fixture(acceptsArguments = true) {
     join(root, "mcp.json"),
     JSON.stringify({
       $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-      mcpServers: { local: { type: "streamable-http", url: remote.url.href } },
+      mcpServers: {
+        local: { type: "streamable-http", url: remote.url.href },
+        ...(secondServer && { other: { type: "streamable-http", url: secondServer.href } }),
+      },
     }),
   );
 
   return {
     root,
+    url: remote.url,
     database,
     calls,
     hooks,
@@ -364,6 +368,90 @@ test("startup configuration accepts only an explicit path and the fixed read sel
   expect(await readPortableMcpSelection(path)).toEqual(selection);
   for (const extra of [{ outputSchema: {} }, { roots: ["relative"] }, { revision: "invalid" }]) {
     writeFileSync(path, JSON.stringify({ ...selection, ...extra }));
+    await expect(readPortableMcpSelection(path)).rejects.toThrow("valid portable read JSON file");
+  }
+  expect(server.requests).toBe(0);
+});
+
+test("named status reads route independently and discard a response revoked in flight", async () => {
+  using deploy = fixture(false);
+  using build = fixture(false, deploy.url);
+  using enabled = await build.enable();
+  const { ledger, loader } = enabled;
+  const other = { ...serverId, server: "other" };
+  await loader.enable(other);
+  const [first] = await loader.tools(serverId);
+  const [second] = await loader.tools(other);
+  const path = join(build.root, "reads.json");
+  const sources = [
+    { ...capability, name: "build", revision: first!.revision },
+    { ...capability, ...other, name: "deploy", revision: second!.revision },
+    { ...capability, server: "missing", name: "offline", revision: "0".repeat(64) },
+  ];
+  writeFileSync(path, JSON.stringify({ sources, roots: [build.root] }));
+  const requests: [number, number] = [build.requests, deploy.requests];
+  const selected = configuredPortableMcpRead(
+    await readPortableMcpSelection(path),
+    ledger.database,
+    build.database,
+  )!;
+  const bind = () => selected.bind({ isCurrent: () => true });
+  const binding = bind();
+  const offered = (read: typeof binding) => read.tools.map(({ name }) => name);
+  expect(offered(binding)).toEqual(["portable_status_build", "portable_status_deploy"]);
+  const call = { toolCallId: "status" };
+  for (const name of ["portable_status", "portable_status_offline", capability.tool])
+    expect(await binding.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
+  expect(await binding.invoke("portable_status_build", { server: "other" }, call)).toMatchObject({
+    kind: "denied",
+  });
+  expect([build.requests, deploy.requests]).toEqual(requests);
+
+  build.setStructuredContent({ status: "running" });
+  deploy.setStructuredContent({ status: "queued" });
+  expect(await binding.invoke("portable_status_deploy", {}, call)).toEqual({
+    kind: "result",
+    value: { trust: "untrusted", data: { status: "queued" } },
+  });
+  expect(build.requests).toBe(requests[0]);
+  expect(deploy.calls).toEqual([{ name: capability.tool, arguments: {} }]);
+
+  deploy.hooks.afterCall = async () => loader.disable(other);
+  expect(await binding.invoke("portable_status_deploy", {}, call)).toMatchObject({
+    kind: "denied",
+  });
+  expect(offered(bind())).toEqual(["portable_status_build"]);
+  const after = deploy.requests;
+  expect(await binding.invoke("portable_status_deploy", {}, call)).toMatchObject({
+    kind: "denied",
+  });
+  expect(deploy.requests).toBe(after);
+  expect(await binding.invoke("portable_status_build", {}, call)).toEqual({
+    kind: "result",
+    value: { trust: "untrusted", data: { status: "running" } },
+  });
+  expect(build.calls).toEqual([{ name: capability.tool, arguments: {} }]);
+  loader.disable(serverId);
+  expect(offered(bind())).toEqual([]);
+});
+
+test("named status selections require distinct bounded names and exact capability pins", async () => {
+  using server = fixture(false);
+  const path = join(server.root, "reads.json");
+  const build = { ...capability, name: "build", revision: "a".repeat(64) };
+  for (const config of [
+    { sources: [] },
+    { sources: [build, { ...build, server: "another" }] },
+    { sources: [build, { ...build, name: "again" }] },
+    { sources: [{ ...build, name: "not a tool" }] },
+    { sources: [{ ...build, name: "s".repeat(33) }] },
+    { sources: [{ ...build, revision: "unknown" }] },
+    { sources: [{ ...build, arguments: {} }] },
+    { sources: [build], roots: ["relative"] },
+    { sources: [build], ...capability, revision: build.revision },
+    { sources: Array.from({ length: 9 }, (_, i) => ({ ...build, name: "a" + i, tool: "t" + i })) },
+  ]) {
+    writeFileSync(path, JSON.stringify(config));
     await expect(readPortableMcpSelection(path)).rejects.toThrow("valid portable read JSON file");
   }
   expect(server.requests).toBe(0);
