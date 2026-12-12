@@ -184,6 +184,34 @@ describe("Anthropic children", () => {
     ]);
   });
 
+  test("a child no longer wanted is refused at admission, or at its pinned fetch, and sends nothing", async () => {
+    const { fixture, manager } = await setup();
+    // Refused after the credential check: nothing is recorded or started.
+    const unwanted = await manager.createEphemeral("c-unwanted", model("low"), PROMPT, {
+      admit: () => false,
+    });
+    expect(await refused(unwanted)).toMatchObject({
+      kind: "rejected",
+      reason: "the child is no longer wanted",
+    });
+    // Admitted, then unwanted before its request leaves: the run fails without a request.
+    let wanted = true;
+    const late = await manager.createEphemeral("c-late", model("low"), PROMPT, {
+      admit: () => {
+        const answer = wanted;
+        wanted = false;
+        return answer;
+      },
+    });
+    const events = await run(late, "quote");
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(0);
+    // Without `admit` nothing changes.
+    expect(
+      texts(await run(await manager.createEphemeral("c-1", model("low"), PROMPT), "q")),
+    ).toEqual(["Echo: q"]);
+  });
+
   test("without its own key file nothing is sent", async () => {
     const { fixture, manager } = await setup({ credentialsFile: false });
     await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-missing" });

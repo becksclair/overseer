@@ -183,6 +183,8 @@ const ANTHROPIC_VERSION = "2023-06-01";
 export function pinnedMessagesFetch(
   baseUrl: string,
   apiKey: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+  /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
+  admit?: () => boolean,
 ): typeof fetch {
   const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/v1/messages`);
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -209,6 +211,7 @@ export function pinnedMessagesFetch(
     if (!key || !ANTHROPIC_API_KEY.test(key)) throw new Error("no usable Anthropic key");
     // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
     if (anthropicAmbientSettings().length > 0) throw new Error(AMBIENT_REFUSAL);
+    if (admit?.() === false) throw new Error("the child is no longer wanted");
     const response = await fetch(url, {
       method: "POST",
       headers: new Headers({

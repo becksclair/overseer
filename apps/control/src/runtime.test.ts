@@ -74,6 +74,7 @@ import {
   fixtureCredentials,
   startCodexSseFixture,
 } from "@overseer/brain-operator/testing";
+import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
@@ -12945,6 +12946,9 @@ async function quietPrepCall(
     messages.stop();
   };
   return {
+    brain,
+    ollama,
+    anthropic,
     fixture,
     completions,
     messages,
@@ -13129,6 +13133,58 @@ describe("the opt-in quietPrep child", () => {
       await call.close();
     }
   });
+
+  // Each route reads its credential more than once before a request leaves: at admission, inside
+  // Pi's stream, and for an API-key route in its pinned fetch. An owner change released at any of
+  // them, with nothing awaited in between, must send nothing.
+  for (const [route, callOptions, provider, reads] of [
+    ["the brain", {}, BRAIN_PROVIDER, 2],
+    ["Ollama Cloud", { ollama: { withKey: true } }, OLLAMA_CLOUD_PROVIDER, 3],
+    ["Anthropic", { anthropic: true }, ANTHROPIC_PROVIDER, 3],
+  ] as const)
+    for (let at = 1; at <= reads; at++)
+      test(`an owner change released at ${route}'s credential read ${at} of ${reads} sends nothing`, async () => {
+        const call = await quietPrepCall(callOptions);
+        call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+        const sends = () =>
+          call.fixture.requests.length +
+          call.messages.requests.length +
+          call.completions.requests.length;
+        // The child discards its thread only once its prompt was refused or its run ended.
+        const manager = call.ollama ?? call.anthropic ?? call.brain;
+        const discard = manager.discard.bind(manager);
+        const settled = Promise.withResolvers<void>();
+        const spy = spyOn(manager, "discard").mockImplementation(async (operator) => {
+          await discard(operator);
+          settled.resolve();
+        });
+        const hold = holdCredentialRead(provider, at);
+        try {
+          await call.prepare();
+          await hold.reached;
+          expect(sends()).toBe(0);
+          for (const [eventId, owner] of [
+            ["handoff-before-send", "operator"],
+            ["handback-before-send", "desktop"],
+          ] as const)
+            call.runtime.appendEvent("voice-1", call.session.connectionEpoch, {
+              eventId,
+              source: "system",
+              ingestionPolicy: "eligible",
+              type: "SessionOwnerChanged",
+              payload: { owner },
+            });
+          hold.release();
+          await settled.promise;
+          expect(sends()).toBe(0);
+          expect(call.openAiRealtime.backgrounds).toEqual([]);
+        } finally {
+          hold.restore();
+          spy.mockRestore();
+          await call.close();
+        }
+      });
 
   test("a hang-up while the child waits on a credential refresh sends nothing", async () => {
     const call = await quietPrepCall({ expiring: true });
