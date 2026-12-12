@@ -13,6 +13,7 @@ const marker = process.env.SKY_BOX_RUN_ID;
 if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use its guest.");
 const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
+const attachments = process.argv.includes("--attachments");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
@@ -53,6 +54,112 @@ async function closeApp() {
     app = undefined;
   }
 }
+// Synthetic files only: two Unicode names, one ASCII name and one NUL-byte file the daemon rejects.
+async function proveCompleteAttachmentSend(page) {
+  const files = join(home, "attachments");
+  await mkdir(files);
+  const ready = ["まとめ.md", "🌤.txt", "plain.md"];
+  for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
+  await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
+  const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
+  await app.evaluate(({ dialog }, filePaths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths });
+  }, paths);
+  // Capture each state in both themes; the hint must use the theme's danger colour.
+  const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
+  const shot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await app.evaluate(({ nativeTheme }, source) => {
+        nativeTheme.themeSource = source;
+      }, theme);
+      // Playwright pins the page's colour scheme, which would override nativeTheme.
+      await page.emulateMedia({ colorScheme: theme });
+      await page.waitForFunction(
+        (dark) => matchMedia("(prefers-color-scheme: dark)").matches === dark,
+        theme === "dark",
+      );
+      const hint = page.locator(".attachment-hint");
+      if (await hint.count())
+        assert.equal(
+          await hint.evaluate((element) => getComputedStyle(element).color),
+          dangerColour[theme],
+        );
+      await delay(800);
+      await page.screenshot({ path: `test-results/${name}-${theme}.png` });
+    }
+  };
+  const cursorKey = `overseer.desktop.cursor.${marker}`;
+  const cursor = () => page.evaluate((key) => localStorage.getItem(key), cursorKey);
+  await mkdir("test-results", { recursive: true });
+  const input = page.locator("#task-input");
+  const send = page.locator("#send-task");
+  const chips = page.locator(".attachment-chip");
+  await input.fill("Synthetic attachment check");
+  await page.locator("#add-attachment").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll(".attachment-chip").length === 4 &&
+      !document.querySelector('.attachment-chip[data-state="uploading"]'),
+    undefined,
+    { timeout: 20000 },
+  );
+  const states = await chips.evaluateAll((items) =>
+    items.map((item) => [
+      item.querySelector(".attachment-chip__name").textContent,
+      item.dataset.state,
+    ]),
+  );
+  assert.deepEqual(states, [
+    ["まとめ.md", "ready"],
+    ["🌤.txt", "ready"],
+    ["binary.txt", "failed"],
+    ["plain.md", "ready"],
+  ]);
+  assert(await send.isDisabled(), "Send must stay disabled while a file has failed");
+  const hint = await page.locator(".attachment-hint").innerText();
+  assert.match(hint, /Remove failed attachments/);
+  await shot("attachments-blocked");
+
+  // Neither Enter nor a submit from a stale button may send a partial set. Every event the
+  // daemon publishes advances the replay cursor, so an unchanged cursor means nothing was admitted.
+  const before = await cursor();
+  await input.focus();
+  await page.keyboard.press("Enter");
+  await send.click({ force: true });
+  await page.evaluate(() => document.querySelector("#task-form").requestSubmit());
+  await delay(1500);
+  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  assert.equal(await chips.count(), 4);
+  assert.equal(await page.locator("#timeline .chat-attachment").count(), 0);
+  assert.equal(await cursor(), before, "A blocked send must not reach the ledger");
+
+  await page.getByRole("button", { name: "Remove binary.txt" }).click();
+  await page.waitForFunction(() => document.querySelectorAll(".attachment-chip").length === 3);
+  assert.equal(await page.locator(".attachment-hint").count(), 0);
+  assert(await send.isEnabled(), "Send must allow the remaining ready files");
+  await shot("attachments-ready");
+
+  await send.click();
+  await page.waitForFunction(
+    () => document.querySelectorAll("#timeline .chat-attachment").length === 3,
+    undefined,
+    { timeout: 20000 },
+  );
+  const sent = await page.locator("#timeline .chat-attachment").allInnerTexts();
+  assert.deepEqual(
+    sent.map((text) => ready.find((name) => text.includes(name))),
+    ready,
+    `Sent attachments were ${JSON.stringify(sent)}`,
+  );
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await chips.count(), 0);
+  await shot("attachments-sent");
+  await writeFile(
+    "test-results/attachments.json",
+    JSON.stringify({ marker, blocked: states, cursorWhileBlocked: before, sent }),
+  );
+}
+
 try {
   const lines = createInterface({ input: fixture.stdout });
   const [line] = await Promise.race([
@@ -93,7 +200,24 @@ try {
   await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
-  if (interactive) {
+  if (attachments) {
+    await card.focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(
+      (id) =>
+        document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") ===
+        "true",
+      marker,
+    );
+    const library = page.locator(".session-library");
+    await library.getByRole("button", { name: "Close", exact: true }).click();
+    await library.waitFor({ state: "hidden" });
+    await proveCompleteAttachmentSend(page);
+    const video = page.video();
+    assert(video, "Missing desktop recording");
+    await closeApp();
+    await video.saveAs("test-results/attachments.webm");
+  } else if (interactive) {
     await writeFile(process.env.SKY_BOX_READY_FILE, marker);
     await Promise.race([once(process, "SIGTERM"), once(process, "SIGINT"), once(app, "close")]);
   } else {
@@ -128,6 +252,7 @@ try {
   }
 } catch (error) {
   await mkdir("test-results", { recursive: true });
+  await writeFile("test-results/failure.txt", String(error?.stack ?? error));
   const windows = app?.windows() ?? [];
   await Promise.all(
     windows.map(async (window, index) => {

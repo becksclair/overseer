@@ -70,6 +70,7 @@ import {
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { composerAttachmentIds, composerSendBlock } from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import {
   VoiceOrb,
@@ -1038,7 +1039,10 @@ function updateComposerAvailability() {
   commandButton.disabled = !commandScope();
   chooser.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
-  sendTaskButton.disabled = !canCompose || !hasText || uploading;
+  const sendBlock = composerSendBlock(composerAttachments.values());
+  sendTaskButton.disabled = !canCompose || !hasText || !!sendBlock;
+  if (sendBlock) sendTaskButton.title = sendBlock;
+  else sendTaskButton.removeAttribute("title");
 }
 
 function renderAttachments() {
@@ -1081,6 +1085,13 @@ function renderAttachments() {
     });
     chip.append(icon, name, state, remove);
     attachmentList.append(chip);
+  }
+  const sendBlock = composerSendBlock(composerAttachments.values());
+  if (sendBlock && [...composerAttachments.values()].some((item) => item.state === "failed")) {
+    const hint = document.createElement("p");
+    hint.className = "attachment-hint";
+    hint.textContent = sendBlock;
+    attachmentList.append(hint);
   }
   renderedAttachmentIds = new Set(composerAttachments.keys());
   attachmentList.hidden = composerAttachments.size === 0;
@@ -2604,10 +2615,9 @@ taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
-  if (!instruction) return;
-  const attachmentIds = [...composerAttachments.values()].flatMap((item) =>
-    item.state === "ready" && item.attachment ? [item.attachment.id] : [],
-  );
+  // The button may be stale; never send while a shown file would be left out.
+  const attachmentIds = composerAttachmentIds(composerAttachments.values());
+  if (!instruction || !attachmentIds) return;
   void delegate(instruction, attachmentIds).catch(showError);
 });
 

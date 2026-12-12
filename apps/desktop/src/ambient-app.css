@@ -679,6 +679,12 @@ select {
   color: var(--t3-foreground-secondary);
   font-size: 0.65rem;
 }
+.attachment-hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--t3-danger-foreground);
+  font-size: 0.68rem;
+}
 .attachment-chip__remove {
   display: grid;
   width: 1.4rem;
