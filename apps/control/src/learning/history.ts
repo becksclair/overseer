@@ -1,5 +1,5 @@
 import { Database, constants } from "bun:sqlite";
-import { lstat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
@@ -455,8 +455,8 @@ export async function recoverSkillWrites(db: Database) {
   for (const write of pending) {
     const intent = [write.sourceRef, write.workspace, write.skill, write.sha256] as const;
     const settle = () => db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
-    // A workspace that no longer exists cannot hold the write.
-    const exists = await lstat(write.workspace).then(
+    // A workspace that no longer exists, even behind a link, cannot hold the write.
+    const exists = await stat(write.workspace).then(
       () => true,
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return false;
@@ -478,11 +478,9 @@ export async function recoverSkillWrites(db: Database) {
         settle();
         return;
       }
-      // A skill that cannot be read as a learned skill, or whose path is not a directory, does not
-      // hold the write.
+      // A skill that cannot be read as a learned skill does not hold the write.
       const skill = await readSkill(write.workspace, write.skill).catch((error: unknown) => {
-        if (error instanceof SkillWriteError || (error as NodeJS.ErrnoException).code === "ENOTDIR")
-          return null;
+        if (error instanceof SkillWriteError) return null;
         throw error;
       });
       if (skill?.learned && skill.sha256 === write.sha256)

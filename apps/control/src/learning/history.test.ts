@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -1060,51 +1060,94 @@ test("a write whose acknowledgement cannot reach the ledger still reports its pu
   expect(receipts(db)).toEqual({ n: 1 });
 });
 
-test("recovery keeps an intent when a path other than its workspace is missing", async () => {
-  const { db, add } = fixture();
-  const workspace = project();
-  const ref = add(9);
-  const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
-  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
-    ref,
-    workspace,
-    written.sha256,
-  );
-  // The workspace is intact; only the home directory the skill lookup resolves is missing.
+/** Makes the home directory the skill lookup resolves fail, while the workspace stays intact. */
+const homeFails = (code: string) => {
   const resolve = fs.realpath;
-  const missingHome = spyOn(fs, "realpath").mockImplementation((async (path: string) => {
-    if (path === homedir()) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+  return spyOn(fs, "realpath").mockImplementation((async (path: string) => {
+    if (path === homedir()) throw Object.assign(new Error(`${code}: ${path}`), { code });
     return resolve(path);
   }) as typeof fs.realpath);
-  try {
-    await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code: "ENOENT" });
-  } finally {
-    missingHome.mockRestore();
-  }
-  expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
-  expect(await nextEvidence(db, "local")).toBeNull();
-  expect(receipts(db)).toEqual({ n: 1 });
-});
+};
 
-test.each(["ineligible", "eligible"])(
-  "recovery withdraws an intent whose skill path is not a directory, with its record %s",
-  async (source) => {
-    const { db, add, ledger } = fixture();
+test.each(["ENOENT", "ENOTDIR"])(
+  "recovery keeps an intent when a path other than its workspace fails with %s",
+  async (code) => {
+    const { db, add } = fixture();
     const workspace = project();
     const ref = add(9);
-    const next = add(10);
+    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
     db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
       ref,
       workspace,
-      sha256(learnedSkill("Retry.")),
+      written.sha256,
     );
-    mkdirSync(join(workspace, ".agents/skills"), { recursive: true });
-    writeFileSync(join(workspace, ".agents/skills/retry-playback"), "not a directory");
-    if (source === "ineligible")
-      ledger.query("DELETE FROM session_events WHERE event_id = ?").run(ref);
-    // Recovery settles the intent, so unrelated records are reviewed again.
-    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(source === "eligible" ? ref : next);
-    expect(intents(db)).toEqual([]);
-    expect(receipts(db)).toEqual({ n: 0 });
+    const home = homeFails(code);
+    try {
+      await expect(nextEvidence(db, "local")).rejects.toMatchObject({ code });
+    } finally {
+      home.mockRestore();
+    }
+    expect(intents(db)).toEqual([{ sha256: written.sha256 }]);
+    expect(await nextEvidence(db, "local")).toBeNull();
+    expect(receipts(db)).toEqual({ n: 1 });
   },
 );
+
+test("recovery withdraws an intent for an ineligible record without reading its skill", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const [ref, next] = [add(9), add(10)];
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    sha256(learnedSkill("Retry.")),
+  );
+  ledger.query("DELETE FROM session_events WHERE event_id = ?").run(ref);
+  // Reading the skill would fail inconclusively, so only checking the record first settles it.
+  const home = homeFails("ENOENT");
+  try {
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(next);
+  } finally {
+    home.mockRestore();
+  }
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery withdraws an intent whose skill path is a file", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    sha256(learnedSkill("Retry.")),
+  );
+  mkdirSync(join(workspace, ".agents/skills"), { recursive: true });
+  writeFileSync(join(workspace, ".agents/skills/retry-playback"), "not a directory");
+  expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
+
+test("recovery withdraws an intent whose workspace link no longer leads anywhere", async () => {
+  const { db, add } = fixture();
+  const target = project();
+  const link = join(project(), "workspace");
+  symlinkSync(target, link);
+  const ref = add(9);
+  const written = await writeSkill(link, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    link,
+    written.sha256,
+  );
+  renameSync(target, `${target}-moved`);
+  try {
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+  } finally {
+    renameSync(`${target}-moved`, target);
+  }
+  expect(intents(db)).toEqual([]);
+  expect(receipts(db)).toEqual({ n: 0 });
+});
