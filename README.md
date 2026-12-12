@@ -934,10 +934,10 @@ and validated arguments.
 
 `OVERSEER_PORTABLE_READ_CONFIG` can point to an absolute path to a JSON file that
 selects enabled tools for admitted foreground requests on the brain driver. The
-single-tool format below offers `portable_status`. Choose a trusted tool whose
-call with `{}` only reads status and returns structured content with one `status`
-string of 1–256 characters. The operator makes this determination from the tool's
-actual behavior. A plugin's `readOnlyHint` does not grant permission.
+single-tool format below offers `portable_status` and sends `{}` to the server.
+Choose a trusted tool and verify that the exact call only reads status and returns
+structured content with one `status` string of 1–256 characters. A plugin's
+`readOnlyHint` does not grant permission.
 
 Run `overseerd plugins mcp tools example tools` against the daemon's database and
 copy the selected tool's `revision` into the file.
@@ -952,7 +952,8 @@ copy the selected tool's `revision` into the file.
 ```
 
 To offer several reads together, give each selection a name. This example offers
-`portable_status_build` and `portable_status_deploy`. Both take empty arguments.
+`portable_status_build` and `portable_status_deploy`. The brain calls both with `{}`.
+The daemon sends `{"key":"readiness"}` to the build tool and `{}` to the deploy tool.
 
 ```json
 {
@@ -962,6 +963,7 @@ To offer several reads together, give each selection a name. This example offers
       "plugin": "example",
       "server": "ci",
       "tool": "read_status",
+      "key": "readiness",
       "revision": "<ci revision>"
     },
     {
@@ -975,11 +977,19 @@ To offer several reads together, give each selection a name. This example offers
 }
 ```
 
-List one to eight distinct plugin, server and tool combinations. Use unique names of
-up to 32 characters, starting with a lowercase ASCII letter and continuing with
-lowercase ASCII letters, digits or underscores. Disabling a server removes its
-reads from future tasks and discards results still in flight. Reads on other
-servers remain available.
+List one to eight distinct plugin, server and tool combinations, even when keys differ.
+Each named source has a unique name and may have one fixed `key`. Both use up to 32
+characters, starting with a lowercase ASCII letter and continuing with lowercase
+ASCII letters, digits or underscores. The model cannot supply or override a key.
+Restart the daemon after changing it.
+
+Use only nonsecret keys and statuses suitable for every admitted foreground brain
+request, including read-only requests. The server sees the key and may echo it in
+the status. The result enters the model context and local transcript. Replies that
+quote it remain eligible for automatic memory capture when enabled.
+
+Disabling a server removes its reads from future tasks and discards results still
+in flight. Reads on other servers remain available.
 
 For a custom plugin directory, add `"roots": ["/absolute/plugin-directory"]` at the top level and
 pass the same directories in order as `--root` options to `enable` and `tools`.

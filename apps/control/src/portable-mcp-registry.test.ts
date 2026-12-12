@@ -2,12 +2,17 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
+import { task } from "./brain-driver-fixture.ts";
 import { Ledger } from "./ledger.ts";
+import { brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { portableMcpRead } from "./portable-mcp-registry.ts";
 import { configuredPortableMcpRead, readPortableMcpSelection } from "./portable-mcp-startup.ts";
 import { PortableMcp } from "./portable-mcp.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 
 const serverId = { plugin: "fixture-status", server: "local" };
 const capability = { ...serverId, tool: "lookup" };
@@ -61,7 +66,7 @@ function fixture(acceptsArguments = true, secondServer?: URL) {
                 inputSchema: {
                   type: "object",
                   ...(acceptsArguments && {
-                    properties: { key: { type: "string" } },
+                    properties: { key: { type: "string", const: "readiness" } },
                     required: ["key"],
                   }),
                 },
@@ -183,7 +188,12 @@ test("the named read needs the daemon's exact claim even after the operator enab
     },
   }).bind({ isCurrent: () => true });
   expect(binding.tools).toEqual([
-    { name: daemonTool.name, description: daemonTool.description, inputSchema },
+    {
+      name: daemonTool.name,
+      description: daemonTool.description,
+      inputSchema,
+      validateRawArguments: true,
+    },
   ]);
   const requests = server.requests;
   expect(
@@ -374,7 +384,7 @@ test("startup configuration accepts only an explicit path and the fixed read sel
 });
 
 test("named status reads route independently and discard a response revoked in flight", async () => {
-  using deploy = fixture(false);
+  using deploy = fixture();
   using build = fixture(false, deploy.url);
   using enabled = await build.enable();
   const { ledger, loader } = enabled;
@@ -385,7 +395,7 @@ test("named status reads route independently and discard a response revoked in f
   const path = join(build.root, "reads.json");
   const sources = [
     { ...capability, name: "build", revision: first!.revision },
-    { ...capability, ...other, name: "deploy", revision: second!.revision },
+    { ...capability, ...other, name: "deploy", key: "readiness", revision: second!.revision },
     { ...capability, server: "missing", name: "offline", revision: "0".repeat(64) },
   ];
   writeFileSync(path, JSON.stringify({ sources, roots: [build.root] }));
@@ -400,6 +410,14 @@ test("named status reads route independently and discard a response revoked in f
   const offered = (read: typeof binding) => read.tools.map(({ name }) => name);
   expect(offered(binding)).toEqual(["portable_status_build", "portable_status_deploy"]);
   const call = { toolCallId: "status" };
+  const keyed = binding.tools.find(({ name }) => name === "portable_status_deploy")!;
+  expect(keyed.validateRawArguments).toBe(true);
+  expect(keyed.inputSchema.toJSONSchema({ io: "input" })).toEqual(
+    z.strictObject({}).toJSONSchema({ io: "input" }),
+  );
+  expect(keyed.description).not.toContain("readiness");
+  for (const extra of [args, { key: "other" }, { arguments: args }, null, []])
+    expect(await binding.invoke(keyed.name, extra, call)).toMatchObject({ kind: "denied" });
   for (const name of ["portable_status", "portable_status_offline", capability.tool])
     expect(await binding.invoke(name, {}, call)).toMatchObject({ kind: "denied" });
   expect(await binding.invoke("portable_status_build", { server: "other" }, call)).toMatchObject({
@@ -414,7 +432,7 @@ test("named status reads route independently and discard a response revoked in f
     value: { trust: "untrusted", data: { status: "queued" } },
   });
   expect(build.requests).toBe(requests[0]);
-  expect(deploy.calls).toEqual([{ name: capability.tool, arguments: {} }]);
+  expect(deploy.calls).toEqual([{ name: capability.tool, arguments: args }]);
 
   deploy.hooks.afterCall = async () => loader.disable(other);
   expect(await binding.invoke("portable_status_deploy", {}, call)).toMatchObject({
@@ -435,6 +453,123 @@ test("named status reads route independently and discard a response revoked in f
   expect(offered(bind())).toEqual([]);
 });
 
+test("a keyed source cannot call through a schema mismatch or a replaced grant", async () => {
+  using server = fixture();
+  using enabled = await server.enable();
+  const { ledger, loader } = enabled;
+  const [selected] = await loader.tools(serverId);
+  const bind = (key: string) =>
+    configuredPortableMcpRead(
+      {
+        sources: [{ ...capability, name: "build", key, revision: selected!.revision }],
+        roots: [server.root],
+      },
+      ledger.database,
+      server.database,
+    )!.bind({ isCurrent: () => true });
+  const run = (binding: ReturnType<typeof bind>) =>
+    binding.invoke("portable_status_build", {}, { toolCallId: "status" });
+  expect(await run(bind("other"))).toMatchObject({ kind: "unavailable" });
+  expect(server.calls).toEqual([]);
+  const valid = bind("readiness");
+  server.hooks.beforeList = () => loader.enable(serverId);
+  expect(await run(valid)).toMatchObject({ kind: "denied" });
+  const after = server.requests;
+  expect(await run(valid)).toMatchObject({ kind: "denied" });
+  expect(server.requests).toBe(after);
+  expect(server.calls).toEqual([]);
+});
+
+test.each(["{}", '{"key":"override"}'])(
+  "Pi invokes a named status with model input %s and only the daemon can supply its key",
+  async (input) => {
+    using server = fixture();
+    using enabled = await server.enable();
+    const { ledger, loader } = enabled;
+    const [selected] = await loader.tools(serverId);
+    const path = join(server.root, "reads.json");
+    const source = { ...capability, name: "build", key: "readiness", revision: selected!.revision };
+    writeFileSync(path, JSON.stringify({ sources: [source], roots: [server.root] }));
+    const requests = server.requests;
+    const credentials = await fixtureCredentials();
+    const model = startCodexSseFixture();
+    try {
+      ledger.operatorDriver = "brain";
+      const brain = brainFromEnvironment(
+        { OVERSEER_BRAIN_CREDENTIALS: credentials, OVERSEER_BRAIN_BASE_URL: model.baseUrl },
+        ledger.brainTranscripts.transcripts,
+      );
+      const t3 = new LazyT3OperatorManager({
+        origin: model.baseUrl,
+        credentialPath: join(server.root, "absent.json"),
+        workspaceRoot: server.root,
+      });
+      const runtime = await createOperatorRuntime({
+        ledger,
+        operators: new OperatorDrivers(t3, brain, (id, generation) =>
+          ledger.operatorGenerationDriver(id, generation),
+        ),
+        brainCredentialsConfigured: true,
+        authenticate: () => ({ kind: "admin" }),
+        portableRead: configuredPortableMcpRead(
+          await readPortableMcpSelection(path),
+          ledger.database,
+          server.database,
+        ),
+      });
+      const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      const done = Promise.withResolvers<void>();
+      const timer = setTimeout(() => done.reject(new Error("Fixture dispatch timed out")), 5_000);
+      try {
+        const sessionId = "portable-fixture";
+        const name = "portable_status_build";
+        socket.addEventListener("open", () =>
+          socket.send(
+            JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
+          ),
+        );
+        socket.addEventListener("message", ({ data }) => {
+          const message = JSON.parse(String(data));
+          if (message.type === "session") {
+            const command = task(
+              sessionId,
+              message.connectionEpoch,
+              "status",
+              `call:${name} ${input}`,
+            );
+            socket.send(JSON.stringify(command));
+          }
+          if (message.event?.type === "TaskCompleted") done.resolve();
+          if (message.event?.type === "TaskFailed" || message.type === "error")
+            done.reject(new Error("Fixture dispatch failed"));
+        });
+        await done.promise;
+        const [initial, next] = model.requests;
+        expect(initial!.tools).toContain(name);
+        if (input === "{}") {
+          expect(server.calls).toEqual([{ name: capability.tool, arguments: args }]);
+          const tag = /untrusted_data_[0-9a-f]{32}/.exec(initial!.instructions.join("\n"))?.[0];
+          expect(tag).toBeDefined();
+          expect(next!.toolOutputs).toEqual([
+            `<${tag} source="portable-mcp">{"status":"fixture-ready"}</${tag}>`,
+          ]);
+        } else {
+          expect(next!.toolOutputs).toEqual(["The tool failed"]);
+          expect(server.requests).toBe(requests);
+          expect(server.calls).toEqual([]);
+        }
+      } finally {
+        clearTimeout(timer);
+        socket.close();
+        await runtime.close();
+      }
+    } finally {
+      model.stop();
+    }
+  },
+  10_000,
+);
+
 test("named status selections require distinct bounded names and exact capability pins", async () => {
   using server = fixture(false);
   const path = join(server.root, "reads.json");
@@ -443,6 +578,11 @@ test("named status selections require distinct bounded names and exact capabilit
     { sources: [] },
     { sources: [build, { ...build, server: "another" }] },
     { sources: [build, { ...build, name: "again" }] },
+    { sources: [build, { ...build, name: "again", key: "readiness" }] },
+    { ...capability, revision: build.revision, key: "readiness" },
+    ...["", "Upper", "two words", "a".repeat(33), 1, null, {}, []].map((key) => ({
+      sources: [{ ...build, key }],
+    })),
     { sources: [{ ...build, name: "not a tool" }] },
     { sources: [{ ...build, name: "s".repeat(33) }] },
     { sources: [{ ...build, revision: "unknown" }] },
