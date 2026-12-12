@@ -283,7 +283,10 @@ export type OperatorRuntimeOptions = Omit<
   "afterCommit" | "decide" | "executeDeletion" | "ledger" | "onSession"
 > & {
   ledger?: Ledger;
-  operators: OperatorManagerContract;
+  operators: OperatorManagerContract & {
+    /** Multi-driver managers can check the generation's own backend before a queue claim. */
+    probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
+  };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   openAiRealtime?: {
     createCall(input: {
@@ -817,11 +820,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     );
   }
-  /** The next attempt to send the queued tasks while T3 does not answer, and its backoff. */
   const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
-  let queueRetry: ReturnType<typeof setTimeout> | undefined;
-  let queueRetryMs = firstQueueRetryMs;
-  let draining = false;
+  /** Only the oldest held request owns a probe or retry. Cancellation can replace it mid-probe. */
+  type QueueHead = {
+    task: TaskDispatch;
+    threadGeneration: number;
+    probing: boolean;
+    retry?: ReturnType<typeof setTimeout>;
+    retryMs: number;
+  };
+  let queueHead: QueueHead | undefined;
   let coordinatorReportDelivery = Promise.resolve();
   let deferredCoordinatorCompletion:
     | { event: Extract<OperatorEvent, { kind: "completed" }>; operatorSessionId: string }
@@ -1988,10 +1996,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (result.kind === "rejected" && claimed.cancelledBy)
       return cancelActive(claimed, claimed.cancelledBy);
     if (unreached && claimed.queuedAt) {
-      // Nothing was sent, and she chose to wait for T3: the task waits in the queue again.
+      // Keep this head's backoff even if its probe answered. The idle wake must respect it.
       ledger.requeueTaskDispatch(claimed.commandId);
       slot.endTask(claimed);
-      retryQueue();
+      if (queueHead?.task.commandId === claimed.commandId) retryQueue(queueHead);
       return;
     }
     // A held task leaves the queue for good once T3 may have it: now it holds the operator.
@@ -3853,43 +3861,63 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovery.retry.unref?.();
   };
 
-  /**
-   * Sends the oldest queued task once T3 answers and nothing holds the operator. It asks T3
-   * first, since the last connection's state says nothing about now, and then claims the task as
-   * any other: a claim that cannot reach the thread sends nothing and queues the task again.
-   */
-  async function drainQueue(): Promise<void> {
-    if (closing || draining || !slot.free) return;
-    if (ledger.queuedTaskDispatches().length === 0) return;
-    draining = true;
-    try {
-      await options.operators.probe?.();
-    } catch (error) {
-      if (!operatorUnreachable(error)) options.onError?.(error);
-      retryQueue();
-      return;
-    } finally {
-      draining = false;
-    }
-    // An owned ledger is closed once shutdown began.
-    if (closing) return;
-    queueRetryMs = firstQueueRetryMs;
-    clearTimeout(queueRetry);
-    queueRetry = undefined;
-    const next = ledger.queuedTaskDispatches()[0];
-    // The claim refuses it if another task took the operator or a Cancel ended it meanwhile.
-    if (next && slot.free) await dispatchPending(next);
+  function currentQueueHead(): QueueHead | undefined {
+    const task = ledger.queuedTaskDispatches()[0];
+    const generation = task && ledger.operatorGeneration(task.sessionId);
+    if (
+      queueHead &&
+      queueHead.task.commandId === task?.commandId &&
+      queueHead.threadGeneration === generation?.threadGeneration
+    )
+      return queueHead;
+    clearTimeout(queueHead?.retry);
+    queueHead = undefined;
+    if (!task) return;
+    if (!generation) throw new Error("Queued task has no active operator generation");
+    queueHead = {
+      task,
+      threadGeneration: generation.threadGeneration,
+      probing: false,
+      retryMs: firstQueueRetryMs,
+    };
+    return queueHead;
   }
 
-  /** Asks T3 again after the backoff, doubling it up to 30 s while T3 does not answer. */
-  function retryQueue(): void {
-    if (closing || queueRetry) return;
-    queueRetry = setTimeout(() => {
-      queueRetry = undefined;
+  /** Probe only the FIFO head. A different head need never wait for an old probe to finish. */
+  async function drainQueue(): Promise<void> {
+    if (closing || !slot.free) return;
+    const head = currentQueueHead();
+    if (!head || head.probing || head.retry) return;
+    head.probing = true;
+    let failure: { error: unknown } | undefined;
+    try {
+      if (options.operators.probeGeneration)
+        await options.operators.probeGeneration(head.task.sessionId, head.threadGeneration);
+      else await options.operators.probe?.();
+    } catch (error) {
+      failure = { error };
+    } finally {
+      head.probing = false;
+    }
+    // Cancel may already be committed even if its idle wake hasn't run yet.
+    if (closing || queueHead !== head) return;
+    if (currentQueueHead() !== head) return drainSoon();
+    if (failure) {
+      if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
+      return retryQueue(head);
+    }
+    if (slot.free) await dispatchPending(head.task);
+  }
+
+  /** Double the delay until this request leaves the queue, up to 30 seconds. */
+  function retryQueue(head: QueueHead): void {
+    if (closing || head.retry) return;
+    head.retry = setTimeout(() => {
+      head.retry = undefined;
       drainQueue().catch((error: unknown) => options.onError?.(error));
-    }, queueRetryMs);
-    queueRetry.unref?.();
-    queueRetryMs = Math.min(queueRetryMs * 2, 30_000);
+    }, head.retryMs);
+    head.retry.unref?.();
+    head.retryMs = Math.min(head.retryMs * 2, 30_000);
   }
 
   let abortRetry: ReturnType<typeof setTimeout> | undefined;
@@ -4929,7 +4957,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       closing = true;
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);
-      clearTimeout(queueRetry);
+      clearTimeout(queueHead?.retry);
+      queueHead = undefined;
       clearTimeout(abortRetry);
       if (slot.task) clearTimeout(slot.task.partialTimer);
       await coordinatorReportDelivery;
