@@ -123,6 +123,7 @@ describe("Ollama Cloud routine runs", () => {
     [{ usage: false }, "Routine token usage unavailable"],
     [{ finishReason: "length" }, "Routine response was truncated"],
     [{ toolCall: "send_message" }, "Routine tool budget exhausted"],
+    [{ finishReason: "tool_calls" }, "Routine tool budget exhausted"],
   ] as const) {
     test(`fails, without another request, on ${JSON.stringify(ending)}`, async () => {
       const { fixture, manager, transcripts } = await setup();
@@ -134,6 +135,16 @@ describe("Ollama Cloud routine runs", () => {
       expect(brainRunReceipt(transcripts.records()).terminal).toEqual({ kind: "failed", message });
     });
   }
+
+  test("a provider failure is not retried", async () => {
+    const { fixture, manager, transcripts } = await setup();
+    fixture.fail(503, "overloaded");
+    const operator = await manager.createRoutine(RUN, MODEL, SYSTEM, () => true);
+    const { terminal } = await run(operator, "Summarize the week ahead");
+    expect(terminal?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(1);
+    expect(brainRunReceipt(transcripts.records()).terminal?.kind).toBe("failed");
+  });
 
   test("admission is asked again just before the request leaves", async () => {
     const { fixture, manager, transcripts } = await setup();
@@ -190,5 +201,10 @@ describe("Ollama Cloud routine runs", () => {
     const anthropic = new AnthropicChildManager();
     cleanup.push(() => anthropic.close());
     expect("createRoutine" in anthropic).toBe(false);
+    // A closed manager still reports itself closed first, before any thread validation.
+    await bare.close();
+    await expect(bare.createEphemeral("a/b", MODEL, SYSTEM)).rejects.toThrow(
+      "Ollama Cloud child manager is closed",
+    );
   });
 });

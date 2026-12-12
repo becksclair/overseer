@@ -528,6 +528,8 @@ class ApiKeyChildManager {
     systemPrompt: string,
     { admit }: EphemeralOptions = {},
   ): Promise<OperatorContract> {
+    if (this.#closed)
+      throw new OperatorBackendError(`${this.#route.label} child manager is closed`);
     const threadId = `ephemeral:${childId}`;
     if (!EPHEMERAL_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid ephemeral thread ${childId}`);

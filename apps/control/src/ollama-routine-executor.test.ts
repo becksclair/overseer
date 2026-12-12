@@ -184,27 +184,26 @@ describe("scheduled Ollama routine runs", () => {
     });
   }
 
-  test("admission is read from the ledger again before the prompt is sent", async () => {
-    const h = await harness();
-    const { executor } = h.parts(currentOwner());
-    // Told it was admitted, but the ledger never recorded the run as running under its ref.
-    const claim = { runId: h.runId, action: INPUT } as RoutineClaim;
-    const { settled } = await executor.start(claim, { admitted: Promise.resolve(true) });
-    expect(await settled).toEqual({
-      status: "failed",
-      error: "the child is no longer wanted",
+  for (const [label, state, ref, admitted, error] of [
+    ["recorded running under another ref", "running", "routine:other", true, "no longer wanted"],
+    ["not recorded running", "starting", null, true, "no longer wanted"],
+    ["recorded running but not admitted", "running", null, false, "was not admitted"],
+  ] as const) {
+    test(`a run ${label} sends nothing`, async () => {
+      const h = await harness();
+      h.ledger.database
+        .query("UPDATE routine_executions SET state = ?, ref = ? WHERE run_id = ?")
+        .run(state, ref ?? routineThreadId(h.runId), h.runId);
+      const { executor } = h.parts(currentOwner());
+      const claim = { runId: h.runId, action: INPUT } as RoutineClaim;
+      const { settled } = await executor.start(claim, { admitted: Promise.resolve(admitted) });
+      const outcome = await settled;
+      expect(outcome.status).toBe("failed");
+      expect(outcome.status === "failed" && outcome.error).toContain(error);
+      expect(h.fixture.requests).toHaveLength(0);
+      expect(brainRunReceipt(h.records()).admitted).toEqual([]);
     });
-    expect(h.fixture.requests).toHaveLength(0);
-    expect(brainRunReceipt(h.records()).admitted).toEqual([]);
-
-    const unadmitted = await harness();
-    const late = unadmitted.parts(currentOwner()).executor;
-    const started = await late.start({ runId: unadmitted.runId, action: INPUT } as RoutineClaim, {
-      admitted: Promise.resolve(false),
-    });
-    expect(await started.settled).toMatchObject({ status: "failed" });
-    expect(unadmitted.fixture.requests).toHaveLength(0);
-  });
+  }
 });
 
 describe("Ollama routine runs across a restart", () => {

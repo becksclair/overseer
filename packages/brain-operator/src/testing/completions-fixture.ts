@@ -31,7 +31,11 @@ export type CompletionsRequest = {
 };
 
 /** How each answer ends: without usage, cut off at its length limit, or calling a tool. */
-export type CompletionsEnding = { usage?: false; finishReason?: "length"; toolCall?: string };
+export type CompletionsEnding = {
+  usage?: false;
+  finishReason?: "length" | "tool_calls";
+  toolCall?: string;
+};
 
 export function startCompletionsFixture() {
   const requests: CompletionsRequest[] = [];
