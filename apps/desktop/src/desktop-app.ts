@@ -97,6 +97,7 @@ import {
   writeSessionCursor,
   type SessionSelection,
 } from "./session-library.ts";
+import { commandChooser } from "./command-chooser.ts";
 import { operatorDriverForm } from "./operator-driver-form.ts";
 import {
   appendSessionCatalogPage,
@@ -707,6 +708,7 @@ function mountIcon(selector: string, icon: typeof Plus, size = 19) {
 }
 
 mountIcon("#add-attachment-icon", Plus, 16);
+mountIcon("#command-icon", FileText, 16);
 mountIcon("#send-task-icon", ArrowUp, 16);
 mountIcon("#jump-latest-icon", ArrowDown);
 mountIcon("#cancel-task-icon", Square, 14);
@@ -875,6 +877,80 @@ chatDrawerToggle.addEventListener("click", (event) => {
   setChatDrawer(opening, opening);
 });
 
+const commandButton = element<HTMLButtonElement>("#choose-command");
+const commandDialog = element<HTMLDialogElement>("#command-dialog");
+const commandContent = element<HTMLElement>("#command-content");
+const commandInsert = element<HTMLButtonElement>("#command-insert");
+commandButton.hidden = !window.overseer.localCommands;
+
+function commandScope() {
+  const selected = selectedCatalogItem();
+  if (
+    commandButton.hidden ||
+    taskInput.disabled ||
+    taskInput.value ||
+    composerAttachments.size ||
+    activeTaskId ||
+    selected?.deletion
+  )
+    return;
+  return JSON.stringify([
+    sessionSelection,
+    selected?.contextEpoch,
+    identity?.sessionId,
+    identity?.connectionEpoch,
+  ]);
+}
+
+const chooser = commandChooser({
+  api: window.overseer.commands,
+  scope: commandScope,
+  close() {
+    commandDialog.close();
+    commandContent.replaceChildren();
+  },
+  insert(text) {
+    taskInput.value = text;
+    taskInput.dispatchEvent(new Event("input"));
+    taskInput.focus();
+  },
+  render(view) {
+    const review = "text" in view;
+    commandInsert.disabled = !review;
+    element<HTMLElement>("#command-disclosure").hidden = !review;
+    element<HTMLElement>("#command-title").textContent = review ? view.label : "Imported commands";
+    commandContent.replaceChildren();
+    if ("status" in view) {
+      commandContent.textContent = view.status;
+    } else if (review) {
+      const preview = document.createElement("pre");
+      preview.textContent = view.text;
+      preview.tabIndex = 0;
+      commandContent.append(preview);
+      preview.focus();
+    } else {
+      for (const choice of view.choices) {
+        const button = document.createElement("button");
+        button.className = "button";
+        button.type = "button";
+        button.textContent = choice.label;
+        button.addEventListener("click", () => void chooser.load(choice));
+        commandContent.append(button);
+      }
+      commandContent.querySelector("button")?.focus();
+    }
+  },
+});
+commandButton.addEventListener("click", () => {
+  if (!commandScope()) return;
+  setChatDrawer(true);
+  commandDialog.showModal();
+  void chooser.load();
+});
+commandDialog.addEventListener("cancel", chooser.cancel);
+element("#command-cancel").addEventListener("click", chooser.cancel);
+commandInsert.addEventListener("click", chooser.insert);
+
 function resizeTaskInput() {
   taskInput.style.height = "auto";
   const lineHeight = Number.parseFloat(getComputedStyle(taskInput).lineHeight) || 22;
@@ -899,6 +975,8 @@ function updateComposerAvailability() {
   );
   const hasText = taskInput.value.trim().length > 0;
   taskInput.disabled = !canCompose;
+  commandButton.disabled = !commandScope();
+  chooser.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   sendTaskButton.disabled = !canCompose || !hasText || uploading;
 }
@@ -1008,6 +1086,7 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 }
 
 function setSessionSelection(selection: SessionSelection) {
+  if (commandDialog.open) chooser.cancel();
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
@@ -2400,7 +2479,8 @@ taskInput.addEventListener("input", () => {
 taskInput.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   event.preventDefault();
-  if (!sendTaskButton.disabled) taskForm.requestSubmit();
+  // Holding Enter on Insert must not submit the newly focused draft.
+  if (!event.repeat && !sendTaskButton.disabled) taskForm.requestSubmit();
 });
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());

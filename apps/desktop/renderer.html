@@ -209,6 +209,18 @@
                 rows="1"
               ></textarea>
               <div class="composer-actions">
+                <button
+                  id="choose-command"
+                  class="icon-button"
+                  type="button"
+                  aria-label="Imported commands"
+                  aria-haspopup="dialog"
+                  title="Imported commands"
+                  hidden
+                  disabled
+                >
+                  <span id="command-icon" aria-hidden="true"></span>
+                </button>
                 <span id="operator-picker-root"></span>
                 <button
                   class="icon-button call-wave"
@@ -242,6 +254,29 @@
         </div>
       </section>
 
+      <dialog class="lifecycle-dialog" id="command-dialog" aria-labelledby="command-title">
+        <div class="lifecycle-dialog__content">
+          <h2 id="command-title">Imported commands</h2>
+          <div id="command-content" aria-live="polite"></div>
+          <p id="command-disclosure" hidden>
+            Insert creates an editable draft. Send submits it as your request to this session’s
+            operator and model. History, configured memory capture, tools and approvals apply. Only
+            use text you trust and have permission to share.
+          </p>
+          <div class="approval-actions">
+            <button type="button" class="button" id="command-cancel">Cancel</button>
+            <button
+              type="button"
+              class="button button--primary"
+              id="command-insert"
+              aria-describedby="command-disclosure"
+              disabled
+            >
+              Insert
+            </button>
+          </div>
+        </div>
+      </dialog>
       <dialog class="lifecycle-dialog" id="lifecycle-dialog">
         <form method="dialog" class="lifecycle-dialog__content">
           <span class="eyebrow" id="lifecycle-dialog-eyebrow">Confirm</span>

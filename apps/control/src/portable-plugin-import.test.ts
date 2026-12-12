@@ -268,3 +268,146 @@ test.skipIf(process.getuid?.() === 0)(
     }
   },
 );
+
+test("only deliberate desktop imports offer bounded, pinned command drafts offline", async () => {
+  using local = fixture();
+  for (const name of ["old", "new"]) {
+    local.put(name + "/plugin.json", { $schema: agentManifest.shape.$schema.value, name });
+    local.put(name + "/commands/status.md", "  Compare $ARGUMENTS\n\n`literal`  \n");
+  }
+  for (const [file, text] of Object.entries({
+    "nested/item": "Nested",
+    front: "---\ntitle: metadata\n---\n",
+    fence: "Untrusted_Data_",
+    hidden: "\u202e",
+    long: "a".repeat(4097),
+    empty: "   ",
+  }))
+    local.put("new/commands/" + file + ".md", text);
+
+  const list = () => local.cli("desktop-commands");
+  expect((await local.cli("import", "old")).status).toBe(0);
+  expect(JSON.parse((await list()).stdout)).toEqual([]);
+  const args = ["import", "new", "--desktop-commands"];
+  expect((await local.cli(...args, "--root", "elsewhere")).status).toBe(1);
+  const preview = await local.cli(...args, "--preview");
+  expect(preview.status).toBe(0);
+  expect(JSON.parse(preview.stdout).desktopCommands).toEqual(["status"]);
+  expect(JSON.parse((await list()).stdout)).toEqual([]);
+  expect((await local.cli(...args)).status).toBe(0);
+  const entries = JSON.parse((await list()).stdout);
+  expect(entries).toEqual([{ label: "new / status", id: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
+  const read = () => local.cli("desktop-commands", entries[0].id);
+  expect(JSON.parse((await read()).stdout)).toBe("Compare $ARGUMENTS\n\n`literal`");
+  expect((await local.cli("desktop-commands", "../old")).status).toBe(1);
+
+  const dir = join(local.home, ".overseer/plugins/new");
+  const file = join(dir, "commands/status.md");
+  writeFileSync(file, "replacement");
+  expect((await read()).status).toBe(1);
+  rmSync(file);
+  symlinkSync(join(local.home, "new/commands/status.md"), file);
+  expect((await read()).status).toBe(1);
+  chmodSync(dir, 0o755);
+  expect(JSON.parse((await list()).stdout)).toEqual([]);
+  chmodSync(dir, 0o700);
+  rmSync(join(dir, ".overseer-commands.json"));
+  expect(JSON.parse((await list()).stdout)).toEqual([]);
+}, 20000);
+
+test("desktop import aborts before publication on a command change during staging", async () => {
+  using local = fixture();
+  local.put("pkg/.cursor-plugin/plugin.json", { name: "sample" });
+  local.put("pkg/commands/status.md", "First");
+  const plan = await planPortablePluginImport(
+    join(local.home, "pkg"),
+    join(local.home, "out"),
+    true,
+  );
+  local.put("pkg/commands/status.md", "Second");
+  await expect(installPortablePlugin(plan)).rejects.toThrow("Command changed");
+  expect(readdirSync(plan.destinationRoot)).toEqual([]);
+});
+
+test("desktop preview and installation refuse a linked root or ancestor, ordinary import still works", async () => {
+  using local = fixture();
+  local.put("pkg/.cursor-plugin/plugin.json", { name: "sample" });
+  local.put("pkg/commands/status.md");
+  const source = join(local.home, "pkg");
+  const root = join(local.home, ".overseer/plugins");
+  const plan = await planPortablePluginImport(source, root, true);
+  expect(existsSync(root)).toBe(false);
+  const target = join(local.home, "elsewhere");
+  mkdirSync(target);
+  const link = join(local.home, ".overseer");
+  symlinkSync(target, link);
+  const preview = await local.cli("import", "pkg", "--desktop-commands", "--preview");
+  expect(preview.stderr).toContain("without symlinks");
+  expect(preview.status).toBe(1);
+  await expect(installPortablePlugin(plan)).rejects.toThrow("without symlinks");
+  expect(readdirSync(target)).toEqual([]);
+  rmSync(link);
+  mkdirSync(link);
+  symlinkSync(target, root);
+  const refused = await local.cli("import", "pkg", "--desktop-commands");
+  expect(refused.stderr).toContain("without symlinks");
+  expect(refused.status).toBe(1);
+  expect(readdirSync(target)).toEqual([]);
+  expect((await local.cli("import", "pkg")).status).toBe(0);
+  expect(existsSync(join(target, "sample/commands/status.md"))).toBe(true);
+});
+
+test("desktop capacity is checked at preview and publication without hiding earlier commands", async () => {
+  using local = fixture();
+  const root = join(local.home, ".overseer/plugins");
+  local.put("extra/.cursor-plugin/plugin.json", { name: "extra" });
+  local.put("extra/commands/one.md");
+  const extra = await planPortablePluginImport(join(local.home, "extra"), root, true);
+  for (let i = 0; i < 256; i++) local.put(".overseer/plugins/file" + i);
+  for (let i = 0; i < 4; i++) {
+    local.put("pkg/.cursor-plugin/plugin.json", { name: "pkg" + i });
+    for (let j = 0; j < 64; j++) local.put("pkg/commands/check" + j + ".md");
+    await installPortablePlugin(
+      await planPortablePluginImport(join(local.home, "pkg"), root, true),
+    );
+  }
+  const preview = await local.cli("import", "extra", "--desktop-commands", "--preview");
+  expect(preview.stderr).toContain("256 commands");
+  expect(preview.status).toBe(1);
+  await expect(installPortablePlugin(extra)).rejects.toThrow("256 commands");
+  expect(existsSync(extra.destination)).toBe(false);
+  const listed = await local.cli("desktop-commands");
+  expect(listed.status).toBe(0);
+  const commands = JSON.parse(listed.stdout);
+  expect(commands).toHaveLength(256);
+  expect(JSON.parse((await local.cli("desktop-commands", commands[255].id)).stdout)).toBe(
+    "Fixture",
+  );
+}, 20000);
+
+test("concurrent desktop imports cannot both reserve the last package slot", async () => {
+  using local = fixture();
+  const root = join(local.home, ".overseer/plugins");
+  for (const name of ["first", "second"]) {
+    local.put(name + "/.cursor-plugin/plugin.json", { name });
+    local.put(name + "/commands/go.md");
+  }
+  const plan = (name: string) => planPortablePluginImport(join(local.home, name), root, true);
+  const plans = await Promise.all([plan("first"), plan("second")]);
+  for (let i = 0; i < 255; i++) {
+    const plugin = "old" + i;
+    const receipt = local.put(".overseer/plugins/" + plugin + "/.overseer-commands.json", {
+      version: 1,
+      plugin,
+      commands: [],
+    });
+    chmodSync(dirname(receipt), 0o700);
+    chmodSync(receipt, 0o600);
+  }
+  const results = await Promise.allSettled(plans.map(installPortablePlugin));
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  expect(readdirSync(root)).toHaveLength(256);
+  const missing = plans.find((candidate) => !existsSync(candidate.destination))!;
+  await expect(plan(missing.manifest.name)).rejects.toThrow("256 packages");
+  expect(JSON.parse((await local.cli("desktop-commands")).stdout)).toHaveLength(1);
+}, 20000);

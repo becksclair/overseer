@@ -114,6 +114,11 @@ export async function main(): Promise<void> {
       await portablePluginImportCommand(args.slice(2));
       return;
     }
+    if (args[1] === "desktop-commands") {
+      const { desktopCommandsCommand } = await import("./portable-command-drafts.ts");
+      await desktopCommandsCommand(args.slice(2));
+      return;
+    }
     if (args[1] === "mcp") {
       const { portableMcpCommand } = await import("./portable-mcp-cli.ts");
       await portableMcpCommand(args.slice(2));

@@ -95,6 +95,11 @@ contextBridge.exposeInMainWorld("overseer", {
     retry: (clientId: string, deletionOperationId: string) =>
       ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
   },
+  localCommands: process.argv.includes("--overseer-local-commands"),
+  commands: {
+    list: () => ipcRenderer.invoke("desktop-commands"),
+    preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
+  },
   attachments: {
     pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
     remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),

@@ -1188,3 +1188,30 @@ select {
     animation: none;
   }
 }
+
+#command-dialog .lifecycle-dialog__content {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+#command-content {
+  display: grid;
+  gap: 0.4rem;
+  max-height: 36vh;
+  overflow: auto;
+}
+#command-content .button {
+  text-align: left;
+  white-space: normal;
+  height: auto;
+  padding: 0.6rem;
+}
+#command-content pre {
+  margin: 0;
+  padding: 0.65rem;
+  border-radius: var(--radius-control);
+  background: var(--t3-screen);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+  line-height: 1.5;
+}

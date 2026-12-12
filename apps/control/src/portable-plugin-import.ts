@@ -15,6 +15,13 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
 import { ContainedDirectory, ContainedFileError as ImportError } from "./contained-directory.ts";
+import {
+  checkDesktopCapacity,
+  checkDesktopRoot,
+  desktopReceipt,
+  publishDesktopPackage,
+  stageDesktopReceipt,
+} from "./portable-command-drafts.ts";
 import { agentManifest, manifestPaths } from "./portable-plugins-schema.ts";
 import {
   portablePluginImportPaths,
@@ -22,7 +29,8 @@ import {
   readPortableSkill,
 } from "./portable-plugins.ts";
 
-const usage = "Usage: overseerd plugins import SOURCE [--preview] [--root DIRECTORY]";
+const usage =
+  "Usage: overseerd plugins import SOURCE [--preview] [--root DIRECTORY | --desktop-commands]";
 const ignoreDiagnostic = () => {};
 const standardSkill = /^skills\/[^/.][^/]*\/SKILL\.md$/;
 
@@ -53,7 +61,11 @@ async function checkCollision(root: string, name: string) {
   }
 }
 
-export async function planPortablePluginImport(source: string, destinationRoot: string) {
+export async function planPortablePluginImport(
+  source: string,
+  destinationRoot: string,
+  desktop = false,
+) {
   const root = await realpath(source);
   using directory = new ContainedDirectory(root);
   const selected = await readPortablePluginManifest(root, ignoreDiagnostic, async (path) => {
@@ -65,6 +77,7 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
   const { format, manifest } = selected;
   const { name, version, description } = manifest;
   const destination = join(destinationRoot, name);
+  if (desktop) checkDesktopRoot(destinationRoot);
   await checkCollision(destinationRoot, name);
 
   const paths = await portablePluginImportPaths(root, manifest, ignoreDiagnostic, format);
@@ -91,6 +104,8 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
     documents.push(path);
   }
 
+  const receipt = desktop ? await desktopReceipt(directory, name, documents) : undefined;
+  if (receipt) await checkDesktopCapacity(destinationRoot, receipt.commands.length);
   return {
     source: root,
     sourceIdentity: directory.identity(),
@@ -104,6 +119,7 @@ export async function planPortablePluginImport(source: string, destinationRoot: 
       description,
     },
     documents: documents.toSorted(),
+    receipt,
   };
 }
 
@@ -116,9 +132,10 @@ export async function installPortablePlugin(
   if (dev !== sourceIdentity.dev || ino !== sourceIdentity.ino)
     throw new ImportError("The source package changed before import.");
 
+  if (plan.receipt) checkDesktopRoot(destinationRoot);
   await mkdir(destinationRoot, { recursive: true, mode: 0o700 });
   await checkCollision(destinationRoot, manifest.name);
-  const root = await realpath(destinationRoot);
+  const root = plan.receipt ? destinationRoot : await realpath(destinationRoot);
   using output = new ContainedDirectory(root);
   const staging = await mkdtemp(join(root, ".overseer-import-"));
 
@@ -136,13 +153,16 @@ export async function installPortablePlugin(
         await readPortableSkill(copied, path);
       }
     }
+    if (plan.receipt) await stageDesktopReceipt(staging, plan.receipt);
     const target = join(staging, manifestPaths[format]);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
     // Finish the manifest privately, then publish the whole package as a single catalog entry.
     const staged = `${target}.importing`;
     await writeFile(staged, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     await rename(staged, target);
-    output.publish(basename(staging), manifest.name);
+    const publish = () => output.publish(basename(staging), manifest.name);
+    if (plan.receipt) await publishDesktopPackage(root, plan.receipt.commands.length, publish);
+    else publish();
   } catch (error) {
     await rm(staging, { force: true, recursive: true });
     if ((error as NodeJS.ErrnoException).code === "EEXIST")
@@ -163,7 +183,11 @@ export async function portablePluginImportCommand(args: string[]) {
       parsed = parseArgs({
         args,
         allowPositionals: true,
-        options: { root: { type: "string", multiple: true }, preview: { type: "boolean" } },
+        options: {
+          "desktop-commands": { type: "boolean" },
+          root: { type: "string", multiple: true },
+          preview: { type: "boolean" },
+        },
       });
     } catch {
       throw new ImportError(usage);
@@ -174,18 +198,22 @@ export async function portablePluginImportCommand(args: string[]) {
       !source?.trim() ||
       parsed.positionals.length !== 1 ||
       roots.length > 1 ||
+      (parsed.values["desktop-commands"] && roots.length !== 0) ||
       roots.some((root) => !root.trim())
     )
       throw new ImportError(usage);
 
     const preview = parsed.values.preview ?? false;
     const root = resolve(roots[0] ?? join(homedir(), ".overseer", "plugins"));
-    const plan = await planPortablePluginImport(source, root);
+    const plan = await planPortablePluginImport(source, root, parsed.values["desktop-commands"]);
     if (!preview) await installPortablePlugin(plan);
     console.log(
       JSON.stringify(
         {
           preview,
+          ...(plan.receipt && {
+            desktopCommands: plan.receipt.commands.map(({ path }) => basename(path, ".md")),
+          }),
           name: plan.manifest.name,
           format: plan.format,
           destination: plan.destination,
