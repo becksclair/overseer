@@ -13654,16 +13654,22 @@ describe("adaptive quietPrep selection on a call", () => {
 
   test("a call's checks ask the picker at most five times", async () => {
     const call = await quietPrepCall({ pick: async () => undefined });
+    const probe = spyOn(call.brain, "probe");
     try {
-      for (let i = 0; i < 7; i++) {
-        await call.prepare(`${CONVERSATION}\nHer: turn ${i}`);
-        await Bun.sleep(30);
+      // Overlapping checks share a child. Wait for each distinct quote to reach the call.
+      for (let i = 1; i <= 7; i++) {
+        const quote = `The meeting starts at ${i} pm.`;
+        call.fixture.answer(() => `"${quote}"`);
+        await call.prepare(`Her: ${quote}`);
+        if (i <= 5) await until(() => call.openAiRealtime.backgrounds.length === i);
       }
-      await until(() => call.fixture.requests.length === 5);
-      await Bun.sleep(50);
+      // An admitted check starts its credential probe before yielding to the picker.
+      expect(probe).toHaveBeenCalledTimes(5);
       expect(call.picks).toHaveLength(5);
       expect(call.children).toEqual(Array(5).fill(QUIET_MODEL.model));
+      expect(call.fixture.requests).toHaveLength(5);
     } finally {
+      probe.mockRestore();
       await call.close();
     }
   });
