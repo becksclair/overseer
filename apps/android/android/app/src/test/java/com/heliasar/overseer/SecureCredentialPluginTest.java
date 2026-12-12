@@ -61,6 +61,43 @@ public class SecureCredentialPluginTest {
     }
 
     @Test
+    public void resumeTakesOnlyItsTwoOptions() throws Exception {
+        assertTrue(SecureCredentialPlugin.onlyResumeOptions(
+            new JSONObject().put("reminderId", "x").put("revision", 1)
+        ));
+        assertFalse(SecureCredentialPlugin.onlyResumeOptions(
+            new JSONObject().put("reminderId", "x").put("revision", 1).put("title", "edited")
+        ));
+    }
+
+    @Test
+    public void passesOnlyTheExpiredOneOffReasonThrough() throws Exception {
+        assertEquals(
+            "REMINDER_EXPIRED",
+            SecureCredentialPlugin.resumeFailureCode(
+                400,
+                "{\"error\":{\"code\":\"invalid_request\",\"message\":\"dueAt has passed; create a new reminder instead\"}}"
+            )
+        );
+        assertEquals(
+            "HTTP_400",
+            SecureCredentialPlugin.resumeFailureCode(
+                400,
+                "{\"error\":{\"code\":\"invalid_request\",\"message\":\"cron never fires\"}}"
+            )
+        );
+        assertEquals(
+            "HTTP_409",
+            SecureCredentialPlugin.resumeFailureCode(
+                409,
+                "{\"error\":{\"code\":\"conflict\",\"message\":\"dueAt has passed\"}}"
+            )
+        );
+        assertEquals("HTTP_400", SecureCredentialPlugin.resumeFailureCode(400, ""));
+        assertEquals("HTTP_400", SecureCredentialPlugin.resumeFailureCode(400, null));
+    }
+
+    @Test
     public void boundsDeclaredOpenAiResponseBeforeReading() {
         assertThrows(
             IOException.class,

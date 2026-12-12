@@ -22,6 +22,9 @@ export async function resumeThroughBridge(
     return { ok: true };
   } catch (error) {
     const code = String((error as { code?: unknown }).code);
+    // The shared panel recognises the daemon's own words for a one-off whose time has passed.
+    if (code === "REMINDER_EXPIRED")
+      return { ok: false, status: 400, message: "dueAt has passed; create a new reminder instead" };
     if (code === "INVALID_ARGUMENT")
       return { ok: false, status: 400, message: "its ID or revision is invalid" };
     const status = /^HTTP_(\d{3})$/.exec(code)?.[1];

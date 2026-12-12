@@ -470,7 +470,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     private static String safeCode(Exception error) {
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }
 
     @PluginMethod
@@ -865,12 +865,36 @@ public class SecureCredentialPlugin extends Plugin {
         return new JSONObject().put("revision", value).put("enabled", true);
     }
 
+    /** Whether a resume call carries exactly its two options. */
+    static boolean onlyResumeOptions(JSONObject options) {
+        java.util.Iterator<String> keys = options.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (!key.equals("reminderId") && !key.equals("revision")) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The failure code for a refused resume. The daemon's 400 for a one-off whose time has passed is
+     * the only reason passed through; every other refusal stays a bare status.
+     */
+    static String resumeFailureCode(int status, String responseBody) throws JSONException {
+        if (status == 400 && responseBody != null) {
+            JSONObject error = new JSONObject(responseBody.isEmpty() ? "{}" : responseBody).optJSONObject("error");
+            String message = error == null ? "" : error.optString("message");
+            if (message.startsWith("dueAt has passed")) return "REMINDER_EXPIRED";
+        }
+        return "HTTP_" + status;
+    }
+
     @PluginMethod
     public void resumeReminder(PluginCall call) {
+        JSObject options = call.getData();
         String path = reminderResumePath(call.getString("reminderId"));
         JSONObject body;
         try {
-            body = reminderResumeBody(call.getData().opt("revision"));
+            body = onlyResumeOptions(options) ? reminderResumeBody(options.opt("revision")) : null;
         } catch (JSONException error) {
             body = null;
         }
@@ -880,7 +904,35 @@ public class SecureCredentialPlugin extends Plugin {
         }
         JSONObject request = body;
         // Sent once: an unknown outcome is reported, never retried.
-        runHttp(call, reminderIo, () -> execute(config(), path, "PATCH", request));
+        runHttp(call, reminderIo, () -> {
+            if (!foreground) throw new IllegalStateException("Android voice is foreground-only");
+            DeviceConfig device = config();
+            Request patch = new Request.Builder()
+                .url(endpoint(device, path))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .patch(RequestBody.create(request.toString(), Clients.JSON))
+                .build();
+            try (Response response = Clients.REQUEST.newCall(patch).execute()) {
+                ResponseBody responseBody = response.body();
+                if (response.isSuccessful()) return new JSONObject();
+                String detail;
+                try {
+                    detail = responseBody == null
+                        ? null
+                        : readBoundedResponse(responseBody.byteStream(), responseBody.contentLength(), 4_096);
+                } catch (IOException unreadable) {
+                    detail = null;
+                }
+                String code;
+                try {
+                    code = resumeFailureCode(response.code(), detail);
+                } catch (JSONException malformed) {
+                    code = "HTTP_" + response.code();
+                }
+                throw new IOException(code);
+            }
+        });
     }
 
     @PluginMethod

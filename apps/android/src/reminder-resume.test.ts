@@ -64,3 +64,14 @@ test("a transport failure is unknown, with no status, and is not retried", async
   expect(result.ok).toBe(false);
   expect("status" in result).toBe(false);
 });
+
+test("a one-off whose time passed in flight gets the shared expired notice", async () => {
+  const result = await resumeThroughBridge(rejecting("REMINDER_EXPIRED"), true, id, 4);
+  expect(result).toMatchObject({ ok: false, status: 400 });
+  expect(result.ok === false && result.message).toContain("dueAt has passed");
+  expect(await resumeThroughBridge(rejecting("HTTP_400"), true, id, 4)).toMatchObject({
+    ok: false,
+    status: 400,
+    message: "Overseer refused it",
+  });
+});
