@@ -17,7 +17,7 @@ import {
   type RoutineStart,
 } from "./routine-runs.ts";
 import {
-  processStarted,
+  ownerLost,
   routineThreadId,
   type RoutineOwner,
   type RoutineTranscriptStore,
@@ -197,23 +197,6 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
   }
 
   return { start, reconcile };
-}
-
-/**
- * True only when the process that reserved a run's start is certainly gone: this process, which
- * no longer has it, or a process on this host that has exited or whose pid now names another
- * process. Anything that cannot be verified counts as possibly live.
- */
-export function ownerLost(runOwner: RoutineOwner | null, self: RoutineOwner): boolean {
-  if (!runOwner || runOwner.host !== self.host) return false;
-  if (runOwner.instance === self.instance) return true;
-  try {
-    process.kill(runOwner.pid, 0);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
-  }
-  const started = processStarted(runOwner.pid);
-  return !!runOwner.started && !!started && started !== runOwner.started;
 }
 
 function settledBy(terminal: NonNullable<ReturnType<typeof brainRunReceipt>["terminal"]>) {

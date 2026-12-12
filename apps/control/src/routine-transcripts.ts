@@ -89,6 +89,23 @@ export function processStarted(pid: number): string | undefined {
   return result.exitCode === 0 && started ? started : undefined;
 }
 
+/**
+ * True only when the process that reserved a run's start is certainly gone: this process, which
+ * no longer has it, or a process on this host that has exited or whose pid now names another
+ * process. Anything that cannot be verified counts as possibly live.
+ */
+export function ownerLost(runOwner: RoutineOwner | null, self: RoutineOwner): boolean {
+  if (!runOwner || runOwner.host !== self.host) return false;
+  if (runOwner.instance === self.instance) return true;
+  try {
+    process.kill(runOwner.pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+  const started = processStarted(runOwner.pid);
+  return !!runOwner.started && !!started && started !== runOwner.started;
+}
+
 export class RoutineTranscriptStore {
   readonly #database: Database;
   readonly #transaction: Transaction;
