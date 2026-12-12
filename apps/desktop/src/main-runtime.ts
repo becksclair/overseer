@@ -1258,6 +1258,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           actionApprovalCards: 1,
           draftCards: 1,
           reminderPauseCards: 1,
+          reminderCreateCards: 1,
           ...(process.platform === "darwin"
             ? { desktopMapActions: 1, desktopSnapshotActions: 1, callLocality: 1 }
             : {}),
