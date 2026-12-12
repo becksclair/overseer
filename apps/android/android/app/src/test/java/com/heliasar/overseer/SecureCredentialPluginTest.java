@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 import org.junit.Test;
 
 public class SecureCredentialPluginTest {
@@ -32,6 +33,31 @@ public class SecureCredentialPluginTest {
         );
         assertNull(SecureCredentialPlugin.reminderAckPath("../v1/reminders"));
         assertNull(SecureCredentialPlugin.reminderAckPath(null));
+    }
+
+    @Test
+    public void resumesOnlyUuidRemindersAtAWholePositiveRevision() throws Exception {
+        assertEquals(
+            "/v1/reminders/0b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d",
+            SecureCredentialPlugin.reminderResumePath("0B6C3C56-2F7F-4D3C-9D0F-1F1C2A3B4C5D")
+        );
+        assertNull(SecureCredentialPlugin.reminderResumePath("../v1/settings"));
+        assertNull(SecureCredentialPlugin.reminderResumePath("0b6c3c56-2f7f-4d3c-9d0f-1f1c2a3b4c5d/run"));
+        assertNull(SecureCredentialPlugin.reminderResumePath(null));
+
+        assertEquals(7, SecureCredentialPlugin.reminderResumeBody(7).getInt("revision"));
+        assertEquals(7L, SecureCredentialPlugin.reminderResumeBody(7L).getLong("revision"));
+        JSONObject body = SecureCredentialPlugin.reminderResumeBody(3);
+        assertTrue(body.getBoolean("enabled"));
+        assertEquals(2, body.length());
+        assertNull(SecureCredentialPlugin.reminderResumeBody(0));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(-1));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(1.5));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(2.0));
+        assertNull(SecureCredentialPlugin.reminderResumeBody("2"));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(true));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(9_007_199_254_740_992L));
+        assertNull(SecureCredentialPlugin.reminderResumeBody(null));
     }
 
     @Test

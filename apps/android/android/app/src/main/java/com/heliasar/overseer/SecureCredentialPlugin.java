@@ -846,6 +846,43 @@ public class SecureCredentialPlugin extends Plugin {
         return "/v1/reminder-items/" + normalized + "/ack";
     }
 
+    /** The resume path for a paused reminder, or null for anything but a UUID. */
+    static String reminderResumePath(String reminderId) {
+        if (reminderId == null) return null;
+        String normalized = reminderId.toLowerCase(java.util.Locale.ROOT);
+        if (!REMINDER_ITEM_ID.matcher(normalized).matches()) return null;
+        return "/v1/reminders/" + normalized;
+    }
+
+    /**
+     * The only edit this bridge sends: re-enable exactly the revision the owner saw. Null unless the
+     * revision is a whole number from 1 to JavaScript's largest safe integer.
+     */
+    static JSONObject reminderResumeBody(Object revision) throws JSONException {
+        if (!(revision instanceof Integer || revision instanceof Long)) return null;
+        long value = ((Number) revision).longValue();
+        if (value < 1 || value > 9_007_199_254_740_991L) return null;
+        return new JSONObject().put("revision", value).put("enabled", true);
+    }
+
+    @PluginMethod
+    public void resumeReminder(PluginCall call) {
+        String path = reminderResumePath(call.getString("reminderId"));
+        JSONObject body;
+        try {
+            body = reminderResumeBody(call.getData().opt("revision"));
+        } catch (JSONException error) {
+            body = null;
+        }
+        if (path == null || body == null) {
+            call.reject("A paused reminder ID and revision are required", "INVALID_ARGUMENT");
+            return;
+        }
+        JSONObject request = body;
+        // Sent once: an unknown outcome is reported, never retried.
+        runHttp(call, reminderIo, () -> execute(config(), path, "PATCH", request));
+    }
+
     @PluginMethod
     public void getReminders(PluginCall call) {
         runHttp(call, reminderIo, () -> execute(config(), "/v1/reminders", "GET", null));
