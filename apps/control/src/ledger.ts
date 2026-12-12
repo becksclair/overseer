@@ -136,7 +136,7 @@ import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 50;
+const SCHEMA_VERSION = 51;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1138,6 +1138,11 @@ export class Ledger {
       this.transaction(() => {
         migrateDaemonReminderChanges(this.database);
         this.database.exec("PRAGMA user_version = 50");
+      });
+    if (version < 51)
+      this.transaction(() => {
+        migrateWatchRules(this.database);
+        this.database.exec("PRAGMA user_version = 51");
       });
   }
 

@@ -596,6 +596,10 @@ export type WatchTriage = (event: {
  */
 const T3_WATCH_KINDS = new Set(["waiting_approval", "waiting_question", "completed", "failed"]);
 
+export function isFreeT3WatchEvent(event: { source: string; kind: string }): boolean {
+  return event.source === "t3" && T3_WATCH_KINDS.has(event.kind);
+}
+
 const WATCH_CHOICES: ReadonlyArray<{ value: WatchDelivery; description: string }> = [
   {
     value: "nudge",
@@ -620,7 +624,7 @@ const WATCH_CHOICES: ReadonlyArray<{ value: WatchDelivery; description: string }
  */
 export function createWatchTriage(options: DecisionsOptions): WatchTriage {
   return async (event) => {
-    if (event.source === "t3" && T3_WATCH_KINDS.has(event.kind)) return "nudge";
+    if (isFreeT3WatchEvent(event)) return "nudge";
     const [choice] = await decide(
       options,
       [

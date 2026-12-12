@@ -5,7 +5,6 @@ import type {
   OperatorEvent,
   OperatorModelSelection,
 } from "@overseer/operator-contract";
-import { ownerLost } from "./learning-executor.ts";
 import {
   RoutineNotStartedError,
   type RoutineClaim,
@@ -14,6 +13,7 @@ import {
   type RoutineStart,
 } from "./routine-runs.ts";
 import {
+  ownerLost,
   routineThreadId,
   type RoutineOwner,
   type RoutineTranscriptStore,

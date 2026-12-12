@@ -58,7 +58,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
-import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
   isDaemonApprovalId,
@@ -1552,6 +1552,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return json({ event, duplicate: false }, 201);
         } catch (error) {
           if (busy(error)) return ledgerBusy();
+          if (error instanceof WatchTriageBusyError)
+            return errorResponse("unavailable", error.message, 503);
           const message = safeMessage(error);
           return errorResponse(
             message.includes("fail closed") ? "forbidden" : "invalid_request",

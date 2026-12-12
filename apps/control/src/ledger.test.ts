@@ -725,7 +725,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     omitted.close();
 
     const empty = new Ledger(":memory:");
@@ -1483,7 +1483,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1864,7 +1864,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2640,7 +2640,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     expect(
       ledger.database
         .query(
@@ -2753,7 +2753,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     for (const row of before) row.queued_at = null;
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
@@ -3400,7 +3400,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(50);
+    ).toBe(51);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")

@@ -40,6 +40,7 @@ export {
   createReplyJudge,
   createTandemPicker,
   createWatchTriage,
+  isFreeT3WatchEvent,
   type AnswerPicker,
   type NarrationJudge,
   type Register,

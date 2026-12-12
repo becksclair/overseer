@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import { WatchRuleStore } from "./watch-rule-store.ts";
+import { isFreeT3WatchEvent } from "@overseer/provider-openai";
+import { currentOwner, ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
+import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
+
+const RECOVER_AFTER_MS = 30_000;
+
+function requireSameInput(expected: string | undefined, actual: string | undefined) {
+  if (expected !== actual) throw new Error("Pending watch event has different input");
+}
 
 export type WatchEventSource = "t3" | "build" | "connector";
 export type WatchDeliveryAction = "nudge" | "silent" | "badge";
@@ -43,6 +51,12 @@ export type AmbiguousEventTriager = (
   event: Omit<WatchEventRecord, "delivery">,
 ) => Promise<WatchDeliveryAction | undefined>;
 
+type PendingCommit = {
+  digest?: string;
+  commit: Promise<WatchEventRecord | undefined>;
+  recoverIfExpired?: () => void;
+};
+
 export interface WatchRulesBrokerOptions {
   store?: WatchRuleStore;
   /** Optional LLM triage (`gpt-6-luna` Decisions) invoked only when no deterministic rule matches. */
@@ -72,7 +86,8 @@ function cleanText(value: string, max: number): string {
  */
 export class WatchRulesBroker {
   private readonly store: WatchRuleStore;
-  private readonly pendingCommits = new Map<string, Promise<WatchEventRecord | undefined>>();
+  private readonly pendingCommits = new Map<string, PendingCommit>();
+  private owner?: RoutineOwner;
   private readonly triageAmbiguous?: AmbiguousEventTriager;
   private readonly readOnlyConnectorLaneAvailable: boolean;
   private readonly deliverNudge?: (event: WatchEventRecord) => boolean;
@@ -163,13 +178,8 @@ export class WatchRulesBroker {
     const summary = cleanText(input.summary, 400);
     if (!kind || !summary) throw new Error("Watch event kind and summary are required");
 
-    const eventId = input.eventId?.trim() || randomUUID();
-    const pending = this.pendingCommits.get(eventId);
-    if (pending) {
-      await pending;
-      return undefined;
-    }
-    if (this.store.hasSeen(eventId)) return undefined;
+    const stableId = input.eventId?.trim();
+    const eventId = stableId || randomUUID();
     const observedAt = input.observedAt ?? new Date(this.now()).toISOString();
     const subjectId = input.subjectId ? cleanText(input.subjectId, 200) : "";
     const event = {
@@ -181,11 +191,27 @@ export class WatchRulesBroker {
       summary,
       observedAt,
     };
-    const commit = Promise.resolve().then(() => this.classifyAndRecord(event));
-    this.pendingCommits.set(eventId, commit);
+    // Hash only normalized caller fields. The server may supply a new timestamp on retry.
+    const fields = [event.source, subjectId, kind, title, summary, input.observedAt ?? null];
+    const digest = stableId
+      ? new Bun.CryptoHasher("sha256").update(JSON.stringify(fields)).digest("hex")
+      : undefined;
+    const pending = this.pendingCommits.get(eventId);
+    if (pending) {
+      requireSameInput(pending.digest, digest);
+      pending.recoverIfExpired?.();
+      await pending.commit;
+      return undefined;
+    }
+    if (this.store.hasSeen(eventId)) return undefined;
+    const attempt: PendingCommit = {
+      digest,
+      commit: Promise.resolve().then(() => this.classifyAndRecord(event, attempt)),
+    };
+    this.pendingCommits.set(eventId, attempt);
     let record: WatchEventRecord | undefined;
     try {
-      record = await commit;
+      record = await attempt.commit;
     } finally {
       this.pendingCommits.delete(eventId);
     }
@@ -196,27 +222,77 @@ export class WatchRulesBroker {
     return record;
   }
 
+  // currentOwner can consult the process table. Only initialize it for durable triage.
+  private get triageOwner(): RoutineOwner {
+    return (this.owner ??= currentOwner());
+  }
+
   private async classifyAndRecord(
     event: Omit<WatchEventRecord, "delivery">,
+    pending: PendingCommit,
   ): Promise<WatchEventRecord | undefined> {
+    const { digest } = pending;
+    const claim = digest ? this.store.triageClaim(event.eventId) : null;
+    if (claim) {
+      requireSameInput(claim.digest, digest);
+      // Check the process outside SQLite. This broker's own in-flight retries joined above.
+      if (
+        this.now() - claim.claimed_at < RECOVER_AFTER_MS &&
+        !ownerLost(JSON.parse(claim.owner), this.triageOwner)
+      )
+        throw new WatchTriageBusyError();
+      // The provider may already have charged. Never re-send or speak an uncertain result.
+      return this.commitEvent({ ...event, delivery: "badge" }, claim.token);
+    }
+
     const matched = this.matchDeterministic(
       event.source,
       event.kind,
       `${event.title} ${event.summary}`,
     );
     let delivery: WatchDeliveryAction = matched?.action ?? "silent";
+    let token: string | undefined;
     if (!matched && this.triageAmbiguous) {
+      let recovery: Promise<"badge"> | undefined;
+      if (digest && !isFreeT3WatchEvent(event)) {
+        const claimedAt = this.now();
+        token = this.store.claimTriage(event.eventId, digest, this.triageOwner, claimedAt);
+        if (!token) return;
+        // A retry can end the wait, but every local caller still shares one SQLite commit.
+        const fallback = Promise.withResolvers<"badge">();
+        recovery = fallback.promise;
+        pending.recoverIfExpired = () => {
+          if (this.now() - claimedAt >= RECOVER_AFTER_MS) fallback.resolve("badge");
+        };
+      }
       try {
-        delivery = (await this.triageAmbiguous(event)) ?? delivery;
+        const answer = this.triageAmbiguous(event);
+        delivery = (await (recovery ? Promise.race([answer, recovery]) : answer)) ?? delivery;
       } catch (error) {
         this.onError?.(error);
         delivery = "badge";
       }
     }
 
-    const record = { ...event, ...(matched ? { matchedRuleId: matched.id } : {}), delivery };
-    const unread = delivery === "badge" || (delivery === "nudge" && !!this.deliverNudge);
-    if (this.store.recordEvent(record, this.now(), this.coalesceWindowMs, unread, this.maxUnread))
+    return this.commitEvent(
+      { ...event, ...(matched ? { matchedRuleId: matched.id } : {}), delivery },
+      token,
+    );
+  }
+
+  private commitEvent(record: WatchEventRecord, token?: string): WatchEventRecord | undefined {
+    const unread =
+      record.delivery === "badge" || (record.delivery === "nudge" && !!this.deliverNudge);
+    if (
+      this.store.recordEvent(
+        record,
+        this.now(),
+        this.coalesceWindowMs,
+        unread,
+        this.maxUnread,
+        token,
+      )
+    )
       return record;
   }
 

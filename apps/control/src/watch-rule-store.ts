@@ -1,8 +1,19 @@
 import { Database } from "bun:sqlite";
+import type { RoutineOwner } from "./routine-transcripts.ts";
 import type { WatchEventRecord, WatchRule } from "./watch-rules.ts";
 
 const RETAINED_ALERTS = 1_000;
 const RETAINED_OTHER_EVENTS = 1_000;
+const MAX_CLAIMS = 1_000;
+const CLAIM_RETENTION_MS = 24 * 60 * 60_000;
+
+type TriageClaim = { digest: string; token: string; owner: string; claimed_at: number };
+
+export class WatchTriageBusyError extends Error {
+  constructor() {
+    super("Watch triage is busy. Retry the request.");
+  }
+}
 
 export function migrateWatchRules(database: Database): void {
   database.exec(`
@@ -28,6 +39,15 @@ export function migrateWatchRules(database: Database): void {
     CREATE INDEX IF NOT EXISTS watch_events_coalescing
       ON watch_events (source, subject_id, received_at)
       WHERE alert = 1 AND subject_id IS NOT NULL;
+
+    -- Schema 51. The caller supplies the event again on recovery. Never spool unclassified text.
+    CREATE TABLE IF NOT EXISTS watch_event_claims (
+      event_id TEXT PRIMARY KEY,
+      digest TEXT NOT NULL,
+      token TEXT NOT NULL,
+      owner TEXT NOT NULL CHECK (json_valid(owner)),
+      claimed_at INTEGER NOT NULL
+    ) STRICT;
   `);
 }
 
@@ -74,6 +94,50 @@ export class WatchRuleStore {
     );
   }
 
+  triageClaim(eventId: string): TriageClaim | null {
+    return this.database
+      .query<TriageClaim, [string]>("SELECT * FROM watch_event_claims WHERE event_id = ?")
+      .get(eventId);
+  }
+
+  /** Reserve a single paid attempt. A concurrent winner may already have settled. */
+  claimTriage(
+    eventId: string,
+    digest: string,
+    owner: RoutineOwner,
+    now: number,
+  ): string | undefined {
+    return this.database
+      .transaction(() => {
+        if (this.hasSeen(eventId)) return;
+        if (this.triageClaim(eventId)) throw new WatchTriageBusyError();
+
+        const count = this.database
+          .query<{ n: number }, []>("SELECT count(*) AS n FROM watch_event_claims")
+          .get()!;
+        if (count.n >= MAX_CLAIMS) {
+          const evicted = this.database
+            .query(`
+              DELETE FROM watch_event_claims WHERE event_id = (
+                SELECT event_id FROM watch_event_claims WHERE claimed_at <= ?
+                ORDER BY claimed_at, rowid LIMIT 1
+              )
+            `)
+            .run(now - CLAIM_RETENTION_MS);
+          if (!evicted.changes) throw new WatchTriageBusyError();
+        }
+        const token = crypto.randomUUID();
+        this.database
+          .query(`
+          INSERT INTO watch_event_claims (event_id, digest, token, owner, claimed_at)
+          VALUES (?, ?, ?, ?, ?)
+        `)
+          .run(eventId, digest, token, JSON.stringify(owner), now);
+        return token;
+      })
+      .immediate();
+  }
+
   /** Commits the delivery decision and any unread fallback before notifying a client. */
   recordEvent(
     event: WatchEventRecord,
@@ -81,10 +145,19 @@ export class WatchRuleStore {
     windowMs: number,
     unread: boolean,
     maxUnread: number,
+    token?: string,
   ): boolean {
     return this.database
       .transaction(() => {
         if (this.hasSeen(event.eventId)) return false;
+        // A recovery and a late answer race for the same token. A rule change or an
+        // unconfigured peer must not bypass a pending claim, even after an eviction.
+        if (token) {
+          const removed = this.database
+            .query("DELETE FROM watch_event_claims WHERE event_id = ? AND token = ?")
+            .run(event.eventId, token);
+          if (!removed.changes) throw new WatchTriageBusyError();
+        } else if (this.triageClaim(event.eventId)) throw new WatchTriageBusyError();
         // Quiet updates refresh the current fact in the voice gateway. Only alerts coalesce here.
         const alert = event.delivery !== "silent";
         const coalesced =
@@ -125,6 +198,7 @@ export class WatchRuleStore {
   recordUnread(event: WatchEventRecord, maxUnread: number): void {
     this.database
       .transaction(() => {
+        if (this.triageClaim(event.eventId)) throw new WatchTriageBusyError();
         this.database
           .query(`
           INSERT INTO watch_events

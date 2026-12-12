@@ -15,13 +15,17 @@ import {
   seedEvidence,
   type LearningPaths,
 } from "./learning-executor-fixture.ts";
-import { ownerLost } from "./learning-executor.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { RoutineClaim, RoutineExecutor, RoutineTandems } from "./routine-runs.ts";
-import { currentOwner, type RoutineOwner, routineThreadId } from "./routine-transcripts.ts";
+import {
+  currentOwner,
+  ownerLost,
+  type RoutineOwner,
+  routineThreadId,
+} from "./routine-transcripts.ts";
 
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
