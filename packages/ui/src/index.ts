@@ -64,4 +64,5 @@ export { mountActionApprovalCard } from "./action-approval-card";
 export { mountDraftCard, type DraftCardActions } from "./draft-card";
 export { mountReminderPauseCard } from "./reminder-pause-card";
 export { mountReminderCreateCard } from "./reminder-create-card";
+export { mountReminderMoveCard } from "./reminder-move-card";
 export { mountPausedReminders } from "./paused-reminders";

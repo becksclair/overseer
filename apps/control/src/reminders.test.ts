@@ -295,7 +295,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 49 });
+    ).toEqual({ user_version: 50 });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {
@@ -1562,7 +1562,7 @@ describe("pausing and enabling", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 50 });
     expect(ledger.reminders.scheduled()).toMatchObject([
       { id: reminder.id, dueAt: new Date(nineInMadrid(12)).toISOString(), runCount: 1 },
     ]);
@@ -1666,5 +1666,160 @@ describe("pausing and enabling", () => {
     const route = `/v1/reminders/${soon.reminder.id}`;
     expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(204);
     expect((await call(base, DESKTOP, route, { method: "DELETE" })).status).toBe(404);
+  });
+});
+
+const NEW_YORK = "America/New_York";
+const at = (offset: number) => new Date(T0 + offset).toISOString();
+
+function rescheduleFixture() {
+  const ledger = new Ledger(":memory:");
+  cleanups.push(() => ledger.close());
+  const move = (
+    id: string,
+    bound: { revision: number; nextDueAt: number },
+    dueAt: number,
+    now: number,
+  ) =>
+    ledger.database
+      .transaction(() => ledger.reminders.rescheduleBound(id, bound, dueAt, now))
+      .immediate();
+  const occurrences = (id: string) =>
+    ledger.database
+      .query("SELECT occurrence_key FROM routine_runs WHERE routine_id = ? ORDER BY claimed_at")
+      .all(id);
+  return { ledger, move, occurrences };
+}
+
+describe("moving a one-shot an owner approved", () => {
+  test("keeps its identity and history, and fires once at the new time only", () => {
+    const { ledger, move, occurrences } = rescheduleFixture();
+    const body = {
+      title: "Call back",
+      dueAt: at(2 * HOUR),
+      timezone: NEW_YORK,
+      clientRequestId: "move-1",
+    };
+    const { reminder } = ledger.reminders.create(body, T0);
+    ledger.reminders.runNow(reminder.id, "manual-1", T0 + 1000);
+
+    expect(
+      move(reminder.id, { revision: 1, nextDueAt: T0 + 2 * HOUR }, T0 + 3 * HOUR, T0 + 60_000),
+    ).toBe("moved");
+    const moved = {
+      id: reminder.id,
+      kind: "once",
+      title: "Call back",
+      timezone: NEW_YORK,
+      createdAt: at(0),
+      revision: 2,
+      runCount: 1,
+      dueAt: at(3 * HOUR),
+    };
+    expect(ledger.reminders.scheduled()).toEqual([expect.objectContaining(moved)]);
+    // Replaying the original create keeps the identity and shows where it now is.
+    expect(ledger.reminders.create(body, T0 + 120_000)).toEqual({
+      reminder: expect.objectContaining(moved),
+      created: false,
+    });
+
+    expect(ledger.reminders.fireDue(T0 + 2 * HOUR, T0)).toEqual([]);
+    expect(ledger.reminders.fireDue(T0 + 3 * HOUR, T0)).toMatchObject([
+      { title: "Call back", dueAt: at(3 * HOUR), overdue: false },
+    ]);
+    expect(ledger.reminders.fireDue(T0 + 4 * HOUR, T0)).toEqual([]);
+    expect(occurrences(reminder.id)).toEqual([
+      { occurrence_key: "manual:manual-1" },
+      { occurrence_key: `once:${T0 + 3 * HOUR}` },
+    ]);
+    expect(ledger.reminders.unacknowledged()).toHaveLength(2);
+  });
+
+  test("a moved reminder paused and enabled again keeps the new time and fires once", () => {
+    const { ledger, move } = rescheduleFixture();
+    const { reminder } = ledger.reminders.create({ title: "Dentist", dueAt: at(2 * HOUR) }, T0);
+    expect(move(reminder.id, { revision: 1, nextDueAt: T0 + 2 * HOUR }, T0 + HOUR, T0)).toBe(
+      "moved",
+    );
+    ledger.reminders.update(reminder.id, { revision: 2, enabled: false }, T0 + 1000);
+    expect(
+      ledger.reminders.update(reminder.id, { revision: 3, enabled: true }, T0 + 2000),
+    ).toMatchObject({
+      dueAt: at(HOUR),
+      revision: 4,
+    });
+    expect(ledger.reminders.fireDue(T0 + HOUR, T0)).toHaveLength(1);
+    expect(ledger.reminders.fireDue(T0 + 2 * HOUR, T0)).toEqual([]);
+  });
+
+  test("refuses anything but the exact unfired one-shot the card showed, writing nothing", () => {
+    const { ledger, move, occurrences } = rescheduleFixture();
+    const create = (title: string, offset = 2 * HOUR) =>
+      ledger.reminders.create({ title, dueAt: at(offset) }, T0).reminder;
+    const bound = { revision: 1, nextDueAt: T0 + 2 * HOUR };
+
+    const target = create("Target");
+    expect(move(target.id, bound, T0 + 1000, T0 + 1000)).toBe("elapsed");
+    expect(() => move(target.id, bound, T0 + 2 * HOUR, T0)).toThrow("different exact instant");
+    expect(() => move(target.id, bound, Number.NaN, T0)).toThrow("different exact instant");
+    expect(() => move(target.id, bound, Date.UTC(10000, 0, 1), T0)).toThrow(
+      "different exact instant",
+    );
+    expect(() => ledger.reminders.rescheduleBound(target.id, bound, T0 + 3 * HOUR, T0)).toThrow(
+      "approval transaction",
+    );
+    // A card bound to a slot the reminder does not have.
+    expect(move(target.id, { revision: 1, nextDueAt: T0 + HOUR }, T0 + 3 * HOUR, T0)).toBe("stale");
+    // Edited while the card waited.
+    ledger.reminders.update(target.id, { revision: 1, title: "Target edited" }, T0);
+    expect(move(target.id, bound, T0 + 3 * HOUR, T0)).toBe("stale");
+    expect(ledger.reminders.scheduled()).toMatchObject([
+      { id: target.id, revision: 2, dueAt: at(2 * HOUR) },
+    ]);
+
+    // Its slot arrived before the clock fired it: stale, then it fires once at the old time.
+    const racing = create("Racing", HOUR);
+    expect(move(racing.id, { revision: 1, nextDueAt: T0 + HOUR }, T0 + 3 * HOUR, T0 + HOUR)).toBe(
+      "stale",
+    );
+    expect(ledger.reminders.fireDue(T0 + HOUR, T0)).toMatchObject([
+      { title: "Racing", dueAt: at(HOUR) },
+    ]);
+    // Once delivered it can no longer move.
+    expect(move(racing.id, { revision: 1, nextDueAt: T0 + HOUR }, T0 + 3 * HOUR, T0 + HOUR)).toBe(
+      "absent",
+    );
+    expect(occurrences(racing.id)).toEqual([{ occurrence_key: `once:${T0 + HOUR}` }]);
+
+    const paused = create("Paused");
+    ledger.reminders.update(paused.id, { revision: 1, enabled: false }, T0);
+    expect(move(paused.id, bound, T0 + 3 * HOUR, T0)).toBe("stale");
+    expect(move(paused.id, { revision: 2, nextDueAt: T0 + 2 * HOUR }, T0 + 3 * HOUR, T0)).toBe(
+      "stale",
+    );
+
+    const recurring = ledger.reminders.create(
+      { title: "Daily", cron: "0 9 * * *", timezone: NEW_YORK },
+      T0,
+    ).reminder as { id: string; dueAt: string };
+    const next = Date.parse(recurring.dueAt);
+    expect(move(recurring.id, { revision: 1, nextDueAt: next }, next + HOUR, T0)).toBe("stale");
+
+    const cancelled = create("Cancelled");
+    ledger.reminders.cancel(cancelled.id, T0);
+    expect(move(cancelled.id, bound, T0 + 3 * HOUR, T0)).toBe("absent");
+    expect(move("00000000-0000-4000-8000-000000000000", bound, T0 + 3 * HOUR, T0)).toBe("absent");
+
+    expect(ledger.reminders.paused()).toMatchObject([
+      { id: paused.id, revision: 2, dueAt: at(2 * HOUR) },
+    ]);
+    const scheduled = ledger.reminders.scheduled();
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: target.id, dueAt: at(2 * HOUR), revision: 2 }),
+        expect.objectContaining({ id: recurring.id, dueAt: recurring.dueAt, revision: 1 }),
+      ]),
+    );
   });
 });

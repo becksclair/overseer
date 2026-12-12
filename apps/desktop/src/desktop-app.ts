@@ -17,6 +17,7 @@ import {
   draftCardControlMessageSchema,
   reminderPauseControlMessageSchema,
   reminderCreateControlMessageSchema,
+  reminderMoveControlMessageSchema,
   isDaemonApprovalId,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
@@ -45,6 +46,7 @@ import type {
   DraftCardControlMessage,
   ReminderPauseControlMessage,
   ReminderCreateControlMessage,
+  ReminderMoveControlMessage,
   ClientDeliveryControlClientMessage,
   OwningClientSession,
 } from "@overseer/protocol";
@@ -60,6 +62,7 @@ import {
   mountDraftCard,
   mountReminderPauseCard,
   mountReminderCreateCard,
+  mountReminderMoveCard,
   mountPausedReminders,
   mountProblemReporter,
   mountReminderStrip,
@@ -188,6 +191,25 @@ const reminderCreateCard = mountReminderCreateCard(
   element("#reminder-create-root"),
   respondToApproval,
 );
+/** A daemon approval's receipt subject, by ID prefix, and what to say when it can't be verified. */
+const DAEMON_LOOKUP_COPY = [
+  [
+    "daemon:reminder:",
+    "Reminder pause",
+    "Could not verify the pause. Check the reminder before trying again.",
+  ],
+  [
+    "daemon:reminder-create:",
+    "Reminder create",
+    "Could not verify whether the reminder was created. Check your reminders before asking again.",
+  ],
+  [
+    "daemon:reminder-move:",
+    "Reminder move",
+    "Could not verify whether the reminder was moved. Check your reminders before asking again.",
+  ],
+] as const;
+const reminderMoveCard = mountReminderMoveCard(element("#reminder-move-root"), respondToApproval);
 const draftCard = mountDraftCard(element("#draft-card-root"), {
   async respond(pending, action) {
     try {
@@ -260,6 +282,7 @@ let stagedActionApproval: ActionApprovalControlMessage | undefined;
 let stagedDraftCard: DraftCardControlMessage | undefined;
 let stagedReminderPause: ReminderPauseControlMessage | undefined;
 let stagedReminderCreate: ReminderCreateControlMessage | undefined;
+let stagedReminderMove: ReminderMoveControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
@@ -1106,6 +1129,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   draftCard.show(null);
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
+  reminderMoveCard.show(null);
   approval.dataset.visible = "false";
   renderQuestion();
   updateComposerAvailability();
@@ -1478,18 +1502,19 @@ async function sendCommandNow(
       command,
     });
     if (receipt.sent) return receipt;
-    const pause = command.payload.approvalId.startsWith("daemon:reminder:");
-    const create = command.payload.approvalId.startsWith("daemon:reminder-create:");
-    const subject = pause ? "Reminder pause" : create ? "Reminder create" : "Tool approval";
+    const { approvalId } = command.payload;
+    const [, subject, unverified] = DAEMON_LOOKUP_COPY.find(([prefix]) =>
+      approvalId.startsWith(prefix),
+    ) ?? [
+      "",
+      "Tool approval",
+      "Could not verify the approval decision. Check the watch rule before trying again.",
+    ];
     throw new Error(
       receipt.reason === `${subject} has no committed receipt` ||
         receipt.reason === `${subject} is stale or unavailable`
         ? "No approval decision was recorded. Ask for a fresh approval."
-        : pause
-          ? "Could not verify the pause. Check the reminder before trying again."
-          : create
-            ? "Could not verify whether the reminder was created. Check your reminders before asking again."
-            : "Could not verify the approval decision. Check the watch rule before trying again.",
+        : unverified,
     );
   }
   if (command.type === "DraftRespond" || command.type === "DraftEdit") {
@@ -1565,6 +1590,7 @@ function clearTaskState(taskId: string | undefined) {
   draftCard.clearPending(taskId);
   reminderPauseCard.clearPending(taskId);
   reminderCreateCard.clearPending(taskId);
+  reminderMoveCard.clearPending(taskId);
   if (voiceNativeState.pending?.fence.taskId === taskId) clearVoiceNative();
   if (pendingApproval?.taskId === taskId) {
     pendingApproval = undefined;
@@ -1686,6 +1712,17 @@ function receiveReminderCreate(message: ReminderCreateControlMessage) {
   if (create) setChatDrawer(true);
 }
 
+function receiveReminderMove(message: ReminderMoveControlMessage) {
+  if (!identity) {
+    stagedReminderMove = message;
+    return;
+  }
+  const { sessionId, connectionEpoch, move } = message;
+  if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
+  reminderMoveCard.show(move);
+  if (move) setChatDrawer(true);
+}
+
 function receiveReminderPause(message: ReminderPauseControlMessage) {
   if (!identity) {
     stagedReminderPause = message;
@@ -1718,6 +1755,10 @@ window.overseer.control.onMessage((raw) => {
         receiveReminderCreate(stagedReminderCreate);
         stagedReminderCreate = undefined;
       }
+      if (stagedReminderMove) {
+        receiveReminderMove(stagedReminderMove);
+        stagedReminderMove = undefined;
+      }
       clearVoiceNative();
       clearWorkStatus();
       updateComposerAvailability();
@@ -1741,6 +1782,8 @@ window.overseer.control.onMessage((raw) => {
       receiveReminderPause(reminderPauseControlMessageSchema.parse(message));
     else if (message.type === "reminder.create")
       receiveReminderCreate(reminderCreateControlMessageSchema.parse(message));
+    else if (message.type === "reminder.move")
+      receiveReminderMove(reminderMoveControlMessageSchema.parse(message));
     else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
@@ -1765,10 +1808,12 @@ window.overseer.control.onStatus(() => {
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
   stagedReminderCreate = undefined;
+  stagedReminderMove = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
+  reminderMoveCard.show(null);
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
@@ -1926,10 +1971,12 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
   stagedReminderCreate = undefined;
+  stagedReminderMove = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
+  reminderMoveCard.show(null);
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");

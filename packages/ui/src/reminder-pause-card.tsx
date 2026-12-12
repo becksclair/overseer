@@ -39,7 +39,7 @@ export function slotInZone(instant: string, timeZone: string) {
   }
 }
 
-function dateInZone(instant: string, timeZone: string) {
+export function dateInZone(instant: string, timeZone: string) {
   try {
     return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone }).format(
       new Date(instant),

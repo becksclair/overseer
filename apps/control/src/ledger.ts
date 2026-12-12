@@ -123,6 +123,7 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { migrateDaemonDrafts, purgeDaemonDrafts } from "./daemon-drafts.ts";
 import {
+  migrateDaemonReminderChanges,
   migrateDaemonReminderPauses,
   purgeDaemonReminderPauses,
 } from "./daemon-reminder-pauses.ts";
@@ -135,7 +136,7 @@ import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 
-const SCHEMA_VERSION = 49;
+const SCHEMA_VERSION = 50;
 const DELETION_PREVIEW_TTL_MS = 5 * 60 * 1_000;
 const LATE_OUTCOME_DECISION_REASONS = [
   "eligible",
@@ -1131,6 +1132,12 @@ export class Ledger {
       this.transaction(() => {
         migrateTaskEffortChoices(this.database);
         this.database.exec("PRAGMA user_version = 49");
+      });
+    // Pause and move approvals share one queue, rebuilt in place from the schema 46 pause table.
+    if (version < 50)
+      this.transaction(() => {
+        migrateDaemonReminderChanges(this.database);
+        this.database.exec("PRAGMA user_version = 50");
       });
   }
 

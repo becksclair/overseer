@@ -439,7 +439,15 @@ select {
 }
 .chat-drawer[data-open="false"] .attachment-list,
 .chat-drawer[data-open="false"]
-  :is(.approval, .question, #action-approval-root, #draft-card-root, #reminder-pause-root) {
+  :is(
+    .approval,
+    .question,
+    #action-approval-root,
+    #draft-card-root,
+    #reminder-pause-root,
+    #reminder-create-root,
+    #reminder-move-root
+  ) {
   display: none;
 }
 

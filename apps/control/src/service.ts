@@ -67,8 +67,11 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
 import {
+  DaemonReminderMoves,
   DaemonReminderPauses,
+  isReminderMoveId,
   isReminderPauseId,
+  moveReminderTool,
   pauseReminderTool,
 } from "./daemon-reminder-pauses.ts";
 import {
@@ -116,6 +119,7 @@ import {
   type DraftCardControlMessage,
   type ReminderPauseControlMessage,
   type ReminderCreateControlMessage,
+  type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type SettingsCapabilities,
 } from "@overseer/protocol";
@@ -133,6 +137,7 @@ type SocketData = {
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
+  reminderMoveCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -606,6 +611,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderCreates = new DaemonReminderCreates(ledger);
+  const reminderMoves = new DaemonReminderMoves(ledger);
   const reports =
     options.launchProblemReport && new ProblemReports(ledger, options.launchProblemReport);
   const databasePath = ledger.database.filename;
@@ -741,9 +747,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       draftCards,
       reminderPauseCards,
       reminderCreateCards,
+      reminderMoveCards,
     } = socket.data;
     if (
-      (!actionApprovalCards && !draftCards && !reminderPauseCards && !reminderCreateCards) ||
+      (!actionApprovalCards &&
+        !draftCards &&
+        !reminderPauseCards &&
+        !reminderCreateCards &&
+        !reminderMoveCards) ||
       !sessionId ||
       !epoch ||
       socket.readyState !== 1
@@ -785,6 +796,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           sessionId,
           connectionEpoch: epoch,
           create: owner ? reminderCreates.currentCard(owner, scope) : null,
+        };
+        socket.send(JSON.stringify(message));
+      }
+      if (reminderMoveCards) {
+        const message: ReminderMoveControlMessage = {
+          type: "reminder.move",
+          sessionId,
+          connectionEpoch: epoch,
+          move: owner ? reminderMoves.currentCard(owner, scope) : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -2430,6 +2450,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.principal.kind === "admin" &&
               init.owner === "desktop" &&
               value.reminderCreateCards === 1;
+            data.reminderMoveCards =
+              data.principal.kind === "admin" &&
+              init.owner === "desktop" &&
+              value.reminderMoveCards === 1;
             if (
               (data.principal.kind === "device" &&
                 init.owner === "android" &&
@@ -2712,6 +2736,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             return;
           }
+          if (command.type === "ApprovalRespond" && isReminderMoveId(command.payload.approvalId)) {
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const owner = daemonToolOwner(command.sessionId, socket);
+            if (!owner) throw new Error("Reminder move is outside the current owner");
+            try {
+              const result = lookup
+                ? reminderMoves.lookup(command, owner)
+                : // Only the current owner that shows these cards can approve one.
+                  reminderMoves.respond(command, () =>
+                    socket.data.reminderMoveCards
+                      ? daemonToolScope(command.sessionId, socket)
+                      : undefined,
+                  );
+              // Only a fresh approved move can change a due time, so only it re-arms the clock.
+              // An indeterminate one may have applied, and an extra re-arm is harmless.
+              if (
+                !lookup &&
+                !result.duplicate &&
+                command.payload.decision === "approve" &&
+                (result.outcome.status === "succeeded" || result.outcome.status === "indeterminate")
+              )
+                reminders.changed();
+              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            } finally {
+              sendApprovalCards(socket);
+            }
+            return;
+          }
           if (
             command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
@@ -2919,6 +2972,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         true;
       const createTool =
         desktopBrain && ownerShowsReminderCreates() ? createReminderTool : undefined;
+      // A move is offered alongside creation, and only to an owner client that renders its card.
+      const ownerShowsReminderMoves = () =>
+        ownerShowsReminderCreates() &&
+        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
+      const moveTool = desktopBrain && ownerShowsReminderMoves() ? moveReminderTool : undefined;
       const desktopBrainReads = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -2936,6 +2994,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
+          name === moveReminderTool.name ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -2954,6 +3013,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(draftTool ? [draftTool] : []),
           ...(pauseTool ? [pauseTool] : []),
           ...(createTool ? [createTool] : []),
+          ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
@@ -2993,7 +3053,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return { kind: "denied", reason: "Invalid reminder pause arguments" };
             const pause = reminderPauses.propose(scope, parsed.data.reminderId);
             if (pause === "uncertain")
-              return { kind: "denied", reason: "The previous pause's outcome is unknown" };
+              return {
+                kind: "denied",
+                reason: "The previous reminder change's outcome is unknown",
+              };
             if (pause === "unavailable")
               return {
                 kind: "denied",
@@ -3032,6 +3095,44 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return await reminderCreates.awaitDecision(proposal.approvalId, {
                 signal: call.signal,
                 isCurrent: () => isCurrent() && ownerShowsReminderCreates(),
+              });
+            } finally {
+              refreshCards();
+            }
+          }
+          if (moveTool && name === moveTool.name) {
+            const scope =
+              desktopBrainCurrent() && ownerShowsReminderMoves() && daemonToolScope(sessionId);
+            if (!scope) return denied;
+            const parsed = moveTool.inputSchema.safeParse(args);
+            if (!parsed.success)
+              return {
+                kind: "denied",
+                reason: `Invalid reminder move: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
+              };
+            const move = reminderMoves.propose(
+              scope,
+              parsed.data.reminderId,
+              Date.parse(parsed.data.dueAt),
+            );
+            if (move === "uncertain")
+              return {
+                kind: "denied",
+                reason: "The previous reminder change's outcome is unknown",
+              };
+            if (move === "unavailable")
+              return {
+                kind: "denied",
+                reason:
+                  "That reminder can't be moved there: it must be an active one-off reminder that " +
+                  "hasn't fired, and the new time must be a different instant in the future",
+              };
+            refreshCards();
+            // The model can't approve its own move; it hears the owner's outcome.
+            try {
+              return await reminderMoves.awaitDecision(move.approvalId, {
+                signal: call.signal,
+                isCurrent: () => isCurrent() && ownerShowsReminderMoves(),
               });
             } finally {
               refreshCards();

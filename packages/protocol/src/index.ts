@@ -9,6 +9,8 @@ export { reminderPauseControlMessageSchema } from "./reminder-pause.ts";
 export type { ReminderPause, ReminderPauseControlMessage } from "./reminder-pause.ts";
 export { reminderCreateControlMessageSchema } from "./reminder-create.ts";
 export type { ReminderCreateCard, ReminderCreateControlMessage } from "./reminder-create.ts";
+export { reminderMoveControlMessageSchema } from "./reminder-move.ts";
+export type { ReminderMoveCard, ReminderMoveControlMessage } from "./reminder-move.ts";
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema, reminderResumeRequest } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";

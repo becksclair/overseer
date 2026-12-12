@@ -9,6 +9,7 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
+import { LAST_REMINDER_INSTANT } from "./reminders.ts";
 
 const CREATE_LIFETIME_MS = 2 * 60 * 1_000;
 const DECISION_POLL_MS = 100;
@@ -26,11 +27,8 @@ const HIDDEN_TEXT =
 /** Something that draws: joiners and variation selectors alone render as an empty title. */
 const VISIBLE_TEXT = /[^\s\p{Default_Ignorable_Code_Point}]/u;
 
-/** The last instant whose ISO string keeps a four-digit year the card schema accepts. */
-const LAST_DUE_AT = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
-
 /** A named IANA zone exactly as the runtime resolves it, never an offset or a rewritten alias. */
-function namedZone(zone: string) {
+export function namedZone(zone: string) {
   if (!/^(?:UTC|[A-Za-z]+(?:\/[A-Za-z0-9_+-]+)+)$/.test(zone)) return false;
   try {
     return new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone === zone;
@@ -38,6 +36,21 @@ function namedZone(zone: string) {
     return false;
   }
 }
+
+/**
+ * A calendar-valid instant with an explicit offset, at most millisecond precision, so the
+ * stored instant is exactly the one requested: nothing is normalized or rounded.
+ */
+export const reminderDueAt = z.iso
+  .datetime({ offset: true })
+  .refine(
+    (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
+    "dueAt must have at most millisecond precision",
+  )
+  .refine(
+    (dueAt) => Date.parse(dueAt) <= LAST_REMINDER_INSTANT,
+    "dueAt must be no later than year 9999",
+  );
 
 const createReminderInput = z.strictObject({
   title: z
@@ -52,17 +65,13 @@ const createReminderInput = z.strictObject({
       (title) => !HIDDEN_TEXT.test(title),
       "title must not contain hidden control or formatting characters",
     ),
-  // A calendar-valid instant with an explicit offset, at most millisecond precision, so the
-  // stored instant is exactly the one requested: nothing is normalized or rounded.
-  dueAt: z.iso
-    .datetime({ offset: true })
-    .refine(
-      (dueAt) => /:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(dueAt),
-      "dueAt must have at most millisecond precision",
-    )
-    .refine((dueAt) => Date.parse(dueAt) <= LAST_DUE_AT, "dueAt must be no later than year 9999"),
+  dueAt: reminderDueAt,
   timezone: z.string().refine(namedZone, "timezone must be a named IANA time zone"),
 });
+
+/** Whether a stored title, however it was created, can be shown exactly on a card. */
+export const displayableTitle = (title: string) =>
+  createReminderInput.shape.title.safeParse(title).success;
 
 /** Offered only to a desktop Brain owner whose client shows reminder create cards. */
 export const createReminderTool = {

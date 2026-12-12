@@ -359,7 +359,7 @@ describe("schema 49", () => {
       ledger.close();
 
       ledger = new Ledger(path);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 50 });
       expect(ledger.taskDispatchForCommand("before")?.state).toBe("pending");
       let choices = new TaskEffortChoices(ledger.database);
       // A task from before the upgrade has no choice, and none is invented for it.
@@ -390,10 +390,10 @@ describe("schema 49", () => {
       ).toBe(true);
       ledger.close();
 
-      // Reopening at 49 is a no-op that keeps every row.
+      // Reopening is a no-op that keeps every row.
       ledger = new Ledger(path);
       choices = new TaskEffortChoices(ledger.database);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 49 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 50 });
       expect(choices.lookup("before")).toEqual(deep);
       expect(choices.lookup("other")).toEqual({ state: "reserved" });
 
