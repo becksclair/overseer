@@ -457,19 +457,20 @@ const absent = (error: NodeJS.ErrnoException) => {
  * Whether the workspace may still hold a project-local file for this skill, checked without
  * creating anything, since reading the skill creates its skills directories. Like
  * `operatorSkillsDirectory`, it resolves the workspace first and treats the home directory, or a
- * linked `.agents` or `skills` directory, as holding no project skill. A missing component, or a
+ * linked `.agents`, `skills` or skill directory, as holding no project skill. A missing component, or a
  * file in place of a directory, holds none either. Any other failure is left to the caller.
  */
 async function mayHoldSkill(workspace: string, skill: string) {
   const root = await realpath(workspace);
   if (root === (await realpath(homedir()))) return false;
   let directory = root;
-  for (const name of [".agents", "skills"]) {
+  // As the writer requires, the skill's own directory must be project-local too.
+  for (const name of [".agents", "skills", skill]) {
     directory = join(directory, name);
     // A link is not a project-local directory; anything else that is not a directory holds none.
     if (!(await lstat(directory).catch(absent))?.isDirectory()) return false;
   }
-  return !!(await lstat(join(directory, skill, "SKILL.md")).catch(absent));
+  return !!(await lstat(join(directory, "SKILL.md")).catch(absent));
 }
 
 /** Finish writes a dead run left unacknowledged; a changed or missing skill leaves the record pending. */

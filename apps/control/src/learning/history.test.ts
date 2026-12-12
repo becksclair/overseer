@@ -1239,26 +1239,61 @@ test("recovery keeps an intent whose skill cannot be inspected, and acknowledges
   expect(receipts(db)).toEqual({ n: 1 });
 });
 
-test("recovery acknowledges a write recorded through a link and a parent step", async () => {
-  const { db, add } = fixture();
-  const root = project();
-  const real = join(root, "parent", "real");
-  mkdirSync(join(real, "child"), { recursive: true });
-  const link = join(root, "link");
-  symlinkSync(join(real, "child"), link);
-  // The link resolves before its parent step, so this names the real directory, not the root.
-  const recorded = `${link}/..`;
-  const ref = add(9);
-  const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
-  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
-    ref,
-    recorded,
-    written.sha256,
-  );
-  expect(await nextEvidence(db, "local")).toBeNull();
-  expect(intents(db)).toEqual([]);
-  expect(receipts(db)).toEqual({ n: 1 });
-});
+test.each(["a link", "a link and a parent step"])(
+  "recovery acknowledges a write recorded through %s",
+  async (through) => {
+    const { db, add } = fixture();
+    const root = project();
+    const real = join(root, "parent", "real");
+    mkdirSync(join(real, "child"), { recursive: true });
+    const link = join(root, "link");
+    symlinkSync(join(real, "child"), link);
+    // A link resolves before a parent step, so `${link}/..` names `real`, not the root.
+    const recorded = through === "a link" ? link : `${link}/..`;
+    const ref = add(9);
+    const written = await writeSkill(recorded, "retry-playback", learnedSkill("Retry."), "absent");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      recorded,
+      written.sha256,
+    );
+    expect(await nextEvidence(db, "local")).toBeNull();
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 1 });
+  },
+);
+
+test.each([
+  ["readable", 0o700],
+  ["inaccessible", 0o000],
+])(
+  "recovery withdraws an intent whose skill directory links to another project's %s copy",
+  async (_, mode) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    // The intent is recorded, but the write never published here.
+    const content = learnedSkill("Retry.");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256(content),
+    );
+    const other = project();
+    await writeSkill(other, "retry-playback", content, "absent");
+    const copy = join(other, ".agents/skills/retry-playback");
+    mkdirSync(join(workspace, ".agents/skills"), { recursive: true });
+    symlinkSync(copy, join(workspace, ".agents/skills/retry-playback"));
+    chmodSync(copy, mode);
+    try {
+      expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    } finally {
+      chmodSync(copy, 0o700);
+    }
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
 
 /** An inaccessible skill outside the project, reached through a link or as the home directory. */
 const sharedSkill = (root: string) => {
