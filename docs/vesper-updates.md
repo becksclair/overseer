@@ -38,7 +38,7 @@ Read the `tag` in Vesper’s stable release record at `https://<vesper-host>/ove
 bun run release:publish vX.Y.Z
 ```
 
-The command builds both clients and checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
+The command builds both clients. It starts the bundled `overseerd` from a fresh extraction of the Mac ZIP, offline and from an empty home, and stops before any upload if that helper cannot serve and exit cleanly. It also checks the signed APK's package and version. It uploads into a temporary directory, checks all file digests, registers the immutable release and downloads the artifacts and feeds through the tailnet HTTPS endpoint to verify what clients will receive. Once those checks pass, it switches `stable` atomically. A failed transfer leaves the previous stable release available. Rerun the same command to resume. A registered release with matching source is reused. To ship a correction, publish a higher patch version.
 
 ## First installation and verification
 

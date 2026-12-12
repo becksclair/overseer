@@ -8,12 +8,16 @@
  * key, and HTTP(S)_PROXY points at a local listener that counts connection attempts. The
  * check fails if anything tried to reach the network through it.
  *
- * Usage: bun run smoke:offline-startup
+ * `--helper <path>` checks one already built helper instead, such as
+ * `dist/mac/Overseer.app/Contents/Helpers/overseerd`. `release:mac` runs the same check on the helper
+ * it extracts from the ZIP it just built.
+ *
+ * Usage: bun run smoke:offline-startup [--helper <path to Contents/Helpers/overseerd>]
  */
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { buildBundledDaemon } from "./build-mac-app.ts";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const EXPECTED_HEALTH = {
   ok: true,
@@ -134,8 +138,15 @@ async function publishedToken(path: string): Promise<string> {
   }
 }
 
-async function smoke(mode: string, command: string[]): Promise<void> {
+/**
+ * Start `command` as overseerd from an empty temporary HOME, working directory and TMPDIR, and
+ * check it serves /health and a voice session, exits cleanly on SIGTERM, and makes no outbound
+ * connection. The temporary directory is removed whether or not the check passes.
+ */
+export async function smoke(mode: string, command: string[]): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), "overseerd-offline-"));
+  const temporary = join(home, "tmp");
+  await mkdir(temporary);
   const port = freePort();
   const trap = connectionTrap();
   const daemon = Bun.spawn(command, {
@@ -143,6 +154,7 @@ async function smoke(mode: string, command: string[]): Promise<void> {
     env: {
       PATH: "/usr/bin:/bin",
       HOME: home,
+      TMPDIR: temporary,
       OPENAI_API_KEY: "offline-smoke-key",
       OVERSEER_PORT: String(port),
       HTTP_PROXY: trap.url,
@@ -195,13 +207,43 @@ async function smoke(mode: string, command: string[]): Promise<void> {
   }
 }
 
-const build = await mkdtemp(join(tmpdir(), "overseerd-offline-build-"));
-try {
-  await smoke("compiled", [await buildBundledDaemon(join(build, "Contents"))]);
-  await smoke("source", [
-    process.execPath,
-    resolve(import.meta.dir, "../apps/control/src/main.ts"),
-  ]);
-} finally {
-  await rm(build, { recursive: true, force: true });
+/**
+ * The real path of a built helper given to `--helper`: an existing executable regular file named
+ * overseerd in an app bundle's Contents/Helpers, beside the Resources it loads at startup.
+ */
+export async function builtHelper(path: string): Promise<string> {
+  if (!isAbsolute(path)) throw new Error("--helper takes an absolute path");
+  const helper = await realpath(path).catch(() => {
+    throw new Error(`--helper ${path} does not exist`);
+  });
+  if (!(await stat(helper)).isFile() || basename(helper) !== "overseerd")
+    throw new Error("--helper must name a built overseerd file");
+  await access(helper, constants.X_OK).catch(() => {
+    throw new Error("--helper must be executable");
+  });
+  if (basename(dirname(helper)) !== "Helpers")
+    throw new Error("--helper must be the overseerd in an app's Contents/Helpers");
+  return helper;
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args.length === 2 && args[0] === "--helper") {
+    await smoke("helper", [await builtHelper(args[1]!)]);
+  } else if (args.length === 0) {
+    // Loaded here only, so build-mac-app can import this file without a cycle.
+    const { buildBundledDaemon } = await import("./build-mac-app.ts");
+    const build = await mkdtemp(join(tmpdir(), "overseerd-offline-build-"));
+    try {
+      await smoke("compiled", [await buildBundledDaemon(join(build, "Contents"))]);
+      await smoke("source", [
+        process.execPath,
+        resolve(import.meta.dir, "../apps/control/src/main.ts"),
+      ]);
+    } finally {
+      await rm(build, { recursive: true, force: true });
+    }
+  } else {
+    throw new Error("Usage: bun run smoke:offline-startup [--helper <path>]");
+  }
 }
