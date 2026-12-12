@@ -1267,6 +1267,40 @@ describe("brain operator", () => {
     },
   );
 
+  test("a record that turns malformed before an expiring credential's refresh read is invalid, not a sign-out", async () => {
+    const { fixture, credentialsFile, operator } = await setup();
+    const stored = JSON.parse(await Bun.file(credentialsFile).text());
+    // Inside Pi's five-minute refresh window, so the first read is followed by a refresh read.
+    stored["openai-codex"].expires = Date.now() + 60_000;
+    await writeFile(credentialsFile, JSON.stringify(stored));
+    const refreshes: string[] = [];
+    const realFetch = globalThis.fetch;
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/oauth/token")) refreshes.push(url);
+      return realFetch(input, init);
+    }) as typeof fetch);
+    const realRead = FileCredentialStore.prototype.read;
+    const read = spyOn(FileCredentialStore.prototype, "read").mockImplementation(async function (
+      this: FileCredentialStore,
+      providerId: string,
+    ) {
+      const credential = await realRead.call(this, providerId);
+      await writeFile(credentialsFile, JSON.stringify({ "openai-codex": {} }));
+      return credential;
+    });
+    cleanup.push(
+      () => read.mockRestore(),
+      () => fetchSpy.mockRestore(),
+    );
+    expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-invalid",
+    });
+    expect(refreshes).toEqual([]);
+    expect(fixture.requests).toHaveLength(0);
+  });
+
   test("text cut short by an abort is not reported as a finalized answer", async () => {
     const { fixture, operator } = await setup();
     fixture.pace(40);

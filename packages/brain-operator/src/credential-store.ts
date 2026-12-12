@@ -19,6 +19,22 @@ function isOAuthCredential(entry: unknown): entry is OAuthCredential {
 }
 
 /**
+ * Only a complete OAuth record is returned, on every read including a refresh's. Anything else
+ * stored under the provider throws, so it reads as an invalid credential: Pi would otherwise
+ * resolve it to no auth, or treat it as a sign-out mid-refresh, the same as absence.
+ */
+function storedEntry(
+  all: Record<string, Credential>,
+  providerId: string,
+): OAuthCredential | undefined {
+  const entry: unknown = all[providerId];
+  if (entry === undefined) return undefined;
+  if (!isOAuthCredential(entry))
+    throw new Error("credential file entry is not an OAuth credential");
+  return entry;
+}
+
+/**
  * Owner-only JSON credential file for the brain's providers. Writes go to a temp file that is
  * renamed into place at 0600, so a crash during a token refresh never tears the file or loses a
  * rotated refresh token. Writes are serialized within this process; one daemon owns the file.
@@ -28,16 +44,8 @@ export class FileCredentialStore implements CredentialStore {
 
   constructor(readonly path: string) {}
 
-  /**
-   * Only a complete OAuth record is returned. Anything else stored under the provider throws, so it
-   * reads as an invalid credential: Pi would otherwise resolve it to no auth, the same as absence.
-   */
   async read(providerId: string): Promise<Credential | undefined> {
-    const entry: unknown = (await this.load())[providerId];
-    if (entry === undefined) return undefined;
-    if (!isOAuthCredential(entry))
-      throw new Error("credential file entry is not an OAuth credential");
-    return entry;
+    return storedEntry(await this.load(), providerId);
   }
 
   async list(): Promise<readonly CredentialInfo[]> {
@@ -53,8 +61,9 @@ export class FileCredentialStore implements CredentialStore {
   ): Promise<Credential | undefined> {
     return this.serial(async () => {
       const all = await this.load();
-      const next = await fn(all[providerId]);
-      if (next === undefined) return all[providerId];
+      const current = storedEntry(all, providerId);
+      const next = await fn(current);
+      if (next === undefined) return current;
       all[providerId] = next;
       await this.save(all);
       return next;
