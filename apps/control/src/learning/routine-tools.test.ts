@@ -221,3 +221,37 @@ test("a write that passed its lock check is acknowledged even if the run closes"
   expect(db.query("SELECT source_ref AS ref FROM reviewed").all()).toEqual([{ ref }]);
   expect(await tools.invoke("learning_next_evidence", {}, call)).toMatchObject({ kind: "denied" });
 });
+
+test("only an evidence read delivered to the model clears an earlier failed one", async () => {
+  // Each liveness check takes the next step: true, false, or a throw like a busy ledger.
+  const steps: (boolean | "throw")[] = [];
+  const { add, tools } = setup(() => {
+    const step = steps.shift() ?? true;
+    if (step === "throw") throw new Error("database is locked");
+    return step;
+  });
+  add(1);
+  add(2);
+  const next = () => tools.invoke("learning_next_evidence", {}, call);
+
+  // A failed check before the read leaves the evidence unread.
+  steps.push("throw");
+  await expect(next()).rejects.toThrow("database is locked");
+  expect(tools.unserved()).toBe(true);
+
+  // A read the run can no longer deliver does not settle it.
+  steps.push(true, false);
+  expect(await next()).toEqual({ kind: "denied", reason: "The learning run is no longer active" });
+  expect(tools.unserved()).toBe(true);
+
+  // A delivered read does.
+  expect(await next()).toMatchObject({ kind: "untrusted" });
+  expect(tools.unserved()).toBe(false);
+  expect(await tools.invoke("learning_skip_record", {}, call)).toEqual({ kind: "skipped" });
+
+  // A failed check after the read leaves it unread again.
+  steps.push(true, "throw");
+  await expect(next()).rejects.toThrow("database is locked");
+  expect(tools.unserved()).toBe(true);
+  await tools.close();
+});

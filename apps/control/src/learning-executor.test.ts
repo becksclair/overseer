@@ -315,9 +315,9 @@ describe("a review that could not read its evidence", () => {
   test("keeps a provider failure's own outcome", async () => {
     // The script ends after the read, so the provider refuses the run's next request.
     const { h, receipt } = await blockedReview([{ calls: [next] }]);
-    expect(h.execution().state).toBe("failed");
-    expect(h.execution().error).not.toBe(UNSERVED);
-    expect(receipt.terminal?.message).not.toBe(UNSERVED);
+    const provider = "The brain's provider returned an error";
+    expect(h.execution()).toMatchObject({ state: "failed", error: provider });
+    expect(receipt.terminal).toEqual({ kind: "failed", message: provider });
   });
 });
 

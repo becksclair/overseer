@@ -117,17 +117,10 @@ export function learningRoutineTools({
           case "learning_next_evidence": {
             if (current) return untrusted(current);
             if (counts.served >= allowance) return { kind: "exhausted" };
-            let packet: Awaited<ReturnType<typeof nextEvidence>>;
-            try {
-              packet = await nextEvidence(history(), "local");
-            } catch (error) {
-              // Opening the review state and recovery included: the evidence could not be read.
-              unserved = true;
-              throw error;
-            }
-            // Only a genuine read, a record or an empty queue, settles an earlier failed one.
-            unserved = false;
+            const packet = await nextEvidence(history(), "local");
             if (!live()) return inactive;
+            // Only a read delivered to the model, a record or an empty queue, settles a failed one.
+            unserved = false;
             if (!packet) return { kind: "empty" };
             current = packet;
             counts.served++;
@@ -196,16 +189,21 @@ export function learningRoutineTools({
           const live = () => !closed && !signal?.aborted && isCurrent();
           const tool = tools.find((candidate) => candidate.name === name);
           const parsed = tool?.inputSchema.safeParse(args);
-          const result = queue.then(() => {
-            if (!live()) return inactive;
-            if (parsed && !parsed.success) {
-              if (name === "learning_write_skill") counts.refused++;
-              return { kind: "refused", code: "invalid", reason: parsed.error.message };
-            }
-            return run(name, parsed?.data, record, live).catch((error: unknown) => {
+          const result = queue.then(async () => {
+            try {
+              if (!live()) return inactive;
+              if (parsed && !parsed.success) {
+                if (name === "learning_write_skill") counts.refused++;
+                return { kind: "refused", code: "invalid", reason: parsed.error.message };
+              }
+              return await run(name, parsed?.data, record, live);
+            } catch (error) {
+              // Any failure while reading evidence, liveness checks and recovery included, leaves
+              // it unread.
+              if (name === "learning_next_evidence") unserved = true;
               if (!(error instanceof SkillWriteError)) throw error;
               return { kind: "refused", code: error.code, reason: error.message };
-            });
+            }
           });
           queue = result.catch(() => {});
           return result;
