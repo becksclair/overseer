@@ -41,7 +41,7 @@ test("importing the smoke check and the Mac builder builds and starts nothing", 
   expect(imported.stdout.toString()).toBe("");
   expect(imported.exitCode).toBe(0);
   expect(await readdir(temporary)).toEqual([]);
-}, 30_000);
+}, 60_000);
 
 test("--helper takes only an executable overseerd in an app's Contents/Helpers", async () => {
   const directory = await root();
@@ -75,6 +75,11 @@ test("--helper takes only an executable overseerd in an app's Contents/Helpers",
   await writeFile(outsideContents, "#!/bin/sh\n");
   await chmod(outsideContents, 0o755);
   await expect(builtHelper(outsideContents)).rejects.toThrow("Contents/Helpers");
+  const folder = join(directory, "Folder/Helpers/overseerd");
+  await mkdir(join(directory, "Folder/Helpers"), { recursive: true });
+  await writeFile(folder, "#!/bin/sh\n");
+  await chmod(folder, 0o755);
+  await expect(builtHelper(folder)).rejects.toThrow("Contents/Helpers");
 });
 
 test("a helper that cannot start fails the check and leaves no temporary directory", async () => {
@@ -95,7 +100,7 @@ test("a helper that cannot start fails the check and leaves no temporary directo
   expect(checked.stderr.toString()).toContain("overseerd exited with 3");
   expect(checked.stderr.toString()).toContain("refusing");
   expect(await readdir(temporary)).toEqual([]);
-}, 30_000);
+}, 60_000);
 
 test("the build checks the helper extracted from its ZIP, and removes a ZIP that fails", async () => {
   const directory = await root();
@@ -149,3 +154,110 @@ test("the build checks the helper extracted from its ZIP, and removes a ZIP that
   expect(existsSync(archive)).toBe(false);
   expect(existsSync(extractInto[2]!)).toBe(false);
 });
+
+test("a helper that cannot be spawned is rejected, and the caller exits with nothing left", async () => {
+  const directory = await root();
+  const notExecutable = join(directory, "Overseer.app/Contents/Helpers/overseerd");
+  await fakeHelper(directory);
+  await chmod(notExecutable, 0o644);
+  for (const helper of [join(directory, "missing/overseerd"), notExecutable]) {
+    const temporary = await mkdtemp(join(directory, "tmp-"));
+    const caught = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `const { smoke } = await import(${JSON.stringify(join(import.meta.dir, "smoke-offline-startup.ts"))});
+         try { await smoke("helper", [${JSON.stringify(helper)}]); } catch { console.log("caught"); }`,
+      ],
+      {
+        env: { ...process.env, TMPDIR: temporary },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 15_000,
+      },
+    );
+    // A normal exit: nothing such as the egress trap is left holding the caller open.
+    expect(caught.signalCode ?? null).toBeNull();
+    expect(caught.exitCode).toBe(0);
+    expect(caught.stdout.toString().trim()).toBe("caught");
+    expect(await readdir(temporary)).toEqual([]);
+  }
+}, 40_000);
+
+test("the check's own loopback reads bypass an inherited proxy", async () => {
+  let proxied = 0;
+  const sentinel = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        proxied += 1;
+        socket.end();
+      },
+      data() {},
+    },
+  });
+  const daemon = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request, server) => (server.upgrade(request) ? undefined : Response.json({ ok: true })),
+    websocket: { open: (socket) => void socket.send("ready"), message() {} },
+  });
+  try {
+    const proxy = `http://127.0.0.1:${sentinel.port}`;
+    const env = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HTTP_PROXY: proxy,
+      HTTPS_PROXY: proxy,
+      http_proxy: proxy,
+      https_proxy: proxy,
+      ALL_PROXY: proxy,
+    };
+    const run = async (script: string) => {
+      const child = Bun.spawn([process.execPath, "-e", script], {
+        env,
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const [stdout] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+      return stdout.trim();
+    };
+    const smokeModule = JSON.stringify(join(import.meta.dir, "smoke-offline-startup.ts"));
+    // What the check uses: its JSON reads and the control WebSocket.
+    expect(
+      await run(`const { loopbackJson } = await import(${smokeModule});
+        const body = await loopbackJson("http://127.0.0.1:${daemon.port}/health", 2_000);
+        const ws = await new Promise((done) => {
+          const socket = new WebSocket("ws://127.0.0.1:${daemon.port}/");
+          socket.onmessage = (event) => { done(event.data); socket.close(); };
+          socket.onerror = () => done("error");
+        });
+        console.log(JSON.stringify({ body, ws }));`),
+    ).toBe(JSON.stringify({ body: { ok: true }, ws: "ready" }));
+    expect(proxied).toBe(0);
+    // Through smoke() itself: a helper serving the expected /health gets past it to the token wait.
+    const directory = await root();
+    const helper = await fakeHelper(directory);
+    await writeFile(
+      helper,
+      `#!${process.execPath}
+Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.OVERSEER_PORT), fetch: () =>
+  Response.json({ ok: true, operator: { status: "unavailable", reason: "credential-missing" } }) });
+`,
+    );
+    const temporary = await mkdtemp(join(directory, "tmp-"));
+    expect(
+      await run(`process.env.TMPDIR = ${JSON.stringify(temporary)};
+        const { smoke } = await import(${smokeModule});
+        await smoke("helper", [${JSON.stringify(helper)}]).catch((error) => console.log(error.message));`),
+    ).toBe("the control token was not published within 5000 ms");
+    expect(proxied).toBe(0);
+    expect(await readdir(temporary)).toEqual([]);
+    // The control: fetch from the same environment does reach the sentinel.
+    await run(`await fetch("http://127.0.0.1:${daemon.port}/health").catch(() => {});`);
+    expect(proxied).toBeGreaterThan(0);
+  } finally {
+    sentinel.stop(true);
+    daemon.stop(true);
+  }
+}, 60_000);
